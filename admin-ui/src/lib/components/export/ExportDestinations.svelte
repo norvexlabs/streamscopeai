@@ -1,5 +1,6 @@
 <script lang="ts">
   /** The products an organisation sends its sessions to. */
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { onMount } from 'svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
@@ -102,14 +103,14 @@
 </script>
 
 <div class="flex justify-end mb-4">
-  <button onclick={() => open(null)} class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors">+ Add product</button>
+  <button onclick={() => open(null)} class="btn-primary px-3 py-1.5 text-xs">+ Add product</button>
 </div>
 
 <div class="rounded-lg border border-(--border) bg-(--bg-card) overflow-hidden">
   {#if loading}
     <div class="px-4 py-3"><Skeleton variant="row" /></div>
   {:else if loadError}
-    <p class="px-4 py-3 text-sm text-(--error)" role="alert">{loadError}</p>
+    <FormError message={loadError} class="mx-4 my-3" />
   {:else if list.length === 0}
     <EmptyState title="No product" body="Add the product your sessions should be sent to." />
   {:else}

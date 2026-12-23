@@ -19,9 +19,9 @@ use std::sync::LazyLock;
 use serde_json::{Map, Value};
 use super::export::keyed_pseudonym;
 use streamscope_core::guardrail::pii::{detect_pii, redact, PiiFinding};
-use streamscope_core::guardrail::settings::PiiSettings;
+use streamscope_core::guardrail::PiiRules;
 
-static DETECTOR: LazyLock<PiiSettings> = LazyLock::new(PiiSettings::default);
+static DETECTOR: LazyLock<PiiRules> = LazyLock::new(PiiRules::default);
 
 /// What a text that does not settle becomes.
 const WHOLE: &str = "[REDACTED]";

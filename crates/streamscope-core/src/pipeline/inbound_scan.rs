@@ -2,14 +2,17 @@
 //!
 //! In observe the injection check changes nothing in a request, so the request
 //! leaves while its texts are read: [`scan_inbound_request`] returns an
-//! [`InboundScan`], the request's meta carries it, and whoever writes the
+//! [`InboundScan`], as the reading of its tools' descriptions does
+//! ([`super::tool_descriptions`]); the request's meta carries the two as one
+//! ([`InboundScan::with`]), and whoever writes the
 //! request's row takes it and has the finished row wait for it
 //! ([`Scan::write_on`], on a task of its own: `proxy::late_row`).
 //!
 //! Invariants to preserve:
 //! - a scan is on one row: [`InboundScan::take`] gives it once;
 //! - an item is recorded as screened only when a row carries its verdict: a
-//!   scan dropped before that gives up its [`Claim`]s;
+//!   scan dropped before that gives up its [`Claim`]s, and what it was the
+//!   first to say of a tool ([`Told`]);
 //! - the texts are read as the client sent them, copied before any edit.
 //!
 //! [`scan_inbound_request`]: super::request::scan_inbound_request
@@ -23,6 +26,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::audit::badge::{AuditBadge, BadgeBuilder, GuardrailAction};
 use crate::audit::AuditRecord;
+use crate::guardrail::reported::Told;
 use crate::guardrail::screened::{Claim, Screened};
 use crate::guardrail::{Withheld, INCOMPLETE_SCAN_REASON};
 use crate::memory_budget::{Hold, MemoryBudget};
@@ -112,9 +116,11 @@ pub struct Outcome {
     /// when the reading did not finish.
     pub scan: Option<(Duration, bool)>,
     /// The items read, each with its verdict, and the settings they were read
-    /// under (`screened::fingerprint`).
+    /// under (`Deciding::fingerprint`).
     pub items: Vec<(Arc<Claim>, Option<Screened>)>,
     pub fingerprint: String,
+    /// The findings on tools this row is the first to show.
+    pub told: Told,
 }
 
 /// A scan under way beside its request.
@@ -123,9 +129,12 @@ pub struct InboundScan(Mutex<Option<Scan>>);
 /// A scan taken by the row it goes on.
 pub struct Scan {
     began: std::time::Instant,
-    work: Work,
+    /// What reads for it, each on its own.
+    works: Vec<Work>,
     /// The items it reads, given up with it.
     claims: Claims,
+    /// What the request already knew, and its row is the first to show.
+    told: Told,
     /// Whether the row is a turn of its conversation ([`Self::of_a_failed_request`]).
     of_a_turn: bool,
 }
@@ -172,7 +181,28 @@ impl InboundScan {
             drop(holds);
             Work::Done(Box::new(work.await))
         };
-        Self(Mutex::new(Some(Scan { began, work, claims, of_a_turn: true })))
+        Self(Mutex::new(Some(Scan { began, works: vec![work], claims, told: Told::default(), of_a_turn: true })))
+    }
+
+    /// Nothing left to read: `told` alone waits for the row.
+    pub fn of_told(told: Told) -> Self {
+        let (began, claims) = (std::time::Instant::now(), Claims(Vec::new()));
+        Self(Mutex::new(Some(Scan { began, works: Vec::new(), claims, told, of_a_turn: true })))
+    }
+
+    /// This scan and `other`, on one row.
+    pub fn with(self, other: Self) -> Self {
+        let scan = match (self.take(), other.take()) {
+            (Some(mut scan), Some(mut other)) => {
+                scan.began = scan.began.min(other.began);
+                scan.works.append(&mut other.works);
+                scan.claims.0.append(&mut other.claims.0);
+                scan.told = std::mem::take(&mut scan.told).and(other.told);
+                Some(scan)
+            }
+            (one, other) => one.or(other),
+        };
+        Self(Mutex::new(scan))
     }
 
     /// The scan, to whoever asks first.
@@ -183,7 +213,7 @@ impl InboundScan {
     /// Whether its reading ended, its row still to come.
     #[cfg(test)]
     pub(crate) fn has_read(&self) -> bool {
-        matches!(&self.0.lock().unwrap().as_ref().unwrap().work, Work::Underway(task) if task.is_finished())
+        self.0.lock().unwrap().as_ref().unwrap().works.iter().all(|w| matches!(w, Work::Underway(task) if task.is_finished()))
     }
 }
 
@@ -215,39 +245,62 @@ impl Scan {
     /// Whether [`Self::write_on`] ends without waiting, not even for a task
     /// that has finished: a caller dropped at that wait would lose its row.
     pub fn is_done(&self) -> bool {
-        matches!(self.work, Work::Done(_))
+        self.works.iter().all(|work| matches!(work, Work::Done(_)))
     }
 
     /// Put what the scan found on its request's finished row, waiting for it
     /// until `due`, and record its items. The caller sends the row.
     pub async fn write_on(self, record: &mut AuditRecord, stats: &dyn ProxyStatsTrait, due: &CancellationToken) {
-        let found = match self.work {
-            Work::Done(found) => *found,
-            Work::Underway(task) => tokio::select! {
-                biased;
-                found = finished(task) => found,
-                () = due.cancelled() => Outcome::unread("timeout"),
-            },
-        };
-        add_badges(record, found.badges);
+        // All are waited for before any is written: a caller dropped at a wait
+        // leaves no item recorded that no row carries.
+        let mut found = Vec::with_capacity(self.works.len());
+        for work in self.works {
+            found.push(match work {
+                Work::Done(found) => *found,
+                Work::Underway(task) => tokio::select! {
+                    biased;
+                    found = finished(task) => found,
+                    () = due.cancelled() => Outcome::unread("timeout"),
+                },
+            });
+        }
         // The steps quote the request, so they are on a row that logs it.
         if record.conversation_session_id.is_some()
-            && !found.steps.is_empty()
+            && let Ok(serde_json::Value::Array(mut steps)) =
+                serde_json::to_value(found.iter().flat_map(|f| &f.steps).collect::<Vec<_>>())
+            && !steps.is_empty()
             && let Some(diff) = record.transform_diff.get_or_insert_with(|| serde_json::json!({})).as_object_mut()
-            && let Ok(serde_json::Value::Array(mut steps)) = serde_json::to_value(&found.steps)
         {
             if let Some(serde_json::Value::Array(inline)) = diff.remove("inbound_guardrail_steps") {
                 steps.extend(inline);
             }
             diff.insert("inbound_guardrail_steps".to_string(), serde_json::Value::Array(steps));
         }
-        // One that did not finish is a check that read nothing.
-        let (took, read) = found.scan.unwrap_or_else(|| (self.began.elapsed(), false));
-        stats.record_guardrail_scan(took, read);
-        for (claim, verdict) in found.items {
-            let verdict = verdict.filter(|v| self.of_a_turn || !v.found);
-            claim.settle(&found.fingerprint, verdict);
+        // They read side by side. One that did not finish is a check that read
+        // nothing.
+        let unfinished = (self.began.elapsed(), false);
+        let scans = found.iter().map(|f| f.scan.unwrap_or(unfinished));
+        if let Some((took, read)) = scans.reduce(|a, b| (a.0.max(b.0), a.1 && b.1)) {
+            stats.record_guardrail_scan(took, read);
         }
+        let mut shown = self.told;
+        for Outcome { badges, items, fingerprint, told, .. } in found {
+            shown = shown.and(told);
+            add_badges(record, badges);
+            for (claim, verdict) in items {
+                let verdict = verdict.filter(|v| self.of_a_turn || !v.found);
+                claim.settle(&fingerprint, verdict);
+            }
+        }
+        // A failed request's row is no turn: the next try says it.
+        if self.of_a_turn {
+            shown.written();
+        }
+    }
+
+    /// The row of this scan, which had nothing left to read, is written.
+    pub fn written(self) {
+        self.told.written();
     }
 }
 

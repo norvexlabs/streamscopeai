@@ -10,7 +10,7 @@ use clap::Args;
 use crate::api::{ClientAccess, Requirement};
 use crate::sandbox::{self, LaunchSpec, SandboxChoice};
 use crate::state::{
-    gateway_bundle_file, gateway_ca_file, resolve_scope, ClientAccessRecord, ManagedClient, Manifest,
+    gateway_bundle_file, gateway_ca_file, resolve_scope, ManagedClient, Manifest,
     ManifestScope, Paths, WorkspaceManifest,
 };
 use streamscope_client_templates::destination::Policy;
@@ -100,7 +100,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
     // the attached destination lists beside the gateway (a learn run the
     // gateway alone). Unknown (never
     // recorded, gateway unreachable): the gateway alone.
-    let access = current_access(&resolved.access_source()).await;
+    let access = current_access(&resolved.access_source(args.host.as_deref())).await?;
     if let Some(a) = &access
         && !a.clients.contains(&resolved.client_id)
     {
@@ -506,12 +506,15 @@ pub(crate) async fn key_outside_a_run(client: &str, workspace: Option<uuid::Uuid
     let mut scopes = vec![resolve_scope(None, false, false)?];
     if !matches!(scopes[0], ManifestScope::Global) {
         scopes.push(ManifestScope::Global);
+    } else if let Some(left) = crate::places::still_keyed_in_home() {
+        // Last: tools set up again globally are on their new key.
+        scopes.push(left.scope);
     }
     // One provisioned on a pass-through key holds none to give: the config
     // that asks is another scope's.
     let (mut found, mut keyless) = (None, false);
     for scope in scopes {
-        let manifest = Manifest::load(&Paths::for_scope(&scope)?)?;
+        let manifest = Manifest::load_whoever_wrote(&Paths::for_scope(&scope)?)?;
         found = manifest
             .hosts
             .iter()
@@ -523,8 +526,7 @@ pub(crate) async fn key_outside_a_run(client: &str, workspace: Option<uuid::Uuid
                 let source = AccessSource {
                     host_key: host_key.clone(),
                     workspace_id: ws.workspace_id,
-                    manifest_scope: scope.clone(),
-                    client_access: ws.client_access.clone(),
+                    named: None,
                 };
                 Some((key, source))
             });
@@ -551,8 +553,7 @@ pub(crate) async fn key_outside_a_run(client: &str, workspace: Option<uuid::Uuid
 /// decides while it is fresh, then the gateway does, on the request itself.
 async fn enforced_now(source: &AccessSource) -> bool {
     let fresh = source
-        .client_access
-        .as_ref()
+        .recorded()
         .filter(|r| record_is_fresh(r.fetched_at, chrono::Utc::now()))
         .map(|r| r.access.sandbox.settings.requirement);
     if fresh == Some(Requirement::Off) {
@@ -785,12 +786,9 @@ struct ResolvedClient {
     command: String,
     proxy_origins: Vec<String>,
     /// The gateway (`origin#slug`) and workspace the client is provisioned
-    /// for, the manifest recording it, and what that record says the
-    /// workspace offers.
+    /// for.
     host_key: String,
     workspace_id: Option<uuid::Uuid>,
-    manifest_scope: ManifestScope,
-    client_access: Option<ClientAccessRecord>,
     /// The project root inside a provisioned project, else the current dir.
     confine_root: PathBuf,
     /// The directory holding the client's main config, when the client was
@@ -820,7 +818,8 @@ struct ResolvedClient {
 /// written globally — they only ever appear in the global manifest. Falling
 /// back to it here is what makes `ssai run` work for them. A
 /// project-provisioned client keeps the project as its confinement root; a
-/// global one confines to the current directory.
+/// global one confines to the current directory — never the home folder
+/// ([`crate::places::check`]).
 fn resolve_client(client: &str, host: Option<&str>) -> Result<ResolvedClient> {
     let scope = resolve_scope(None, false, false)?;
     // Both manifest scopes feed `confine_root` into the sandbox's `(subpath …)`
@@ -837,6 +836,9 @@ fn resolve_client(client: &str, host: Option<&str>) -> Result<ResolvedClient> {
             ))?,
         ManifestScope::Global => cwd_or_friendly_error().and_then(resolve_real_root)?,
     };
+    // Before any sandbox is chosen or any gateway asked: no sandbox, and no
+    // run without one, has the home folder as its project.
+    crate::places::check(&confine_root)?;
 
     // Project manifest first (when inside a provisioned project), then global
     // — read only when the project does not resolve the client, so a global
@@ -887,8 +889,6 @@ fn resolve_client(client: &str, host: Option<&str>) -> Result<ResolvedClient> {
             proxy_origins: ws.proxy_origins.clone(),
             host_key: host_key.clone(),
             workspace_id: ws.workspace_id,
-            manifest_scope: if *is_project { scope.clone() } else { ManifestScope::Global },
-            client_access: ws.client_access.clone(),
             confine_root,
             project_config_dir,
             opencode: crate::opencode_global::gateway_of(managed).map(|(provider, config)| sandbox::OpencodeLaunch {
@@ -978,26 +978,31 @@ pub(crate) async fn sandbox_target(
     host: Option<&str>,
 ) -> Result<(PathBuf, String, Option<streamscope_client_templates::sandbox_image::DefaultImage>)> {
     let resolved = resolve_client(client, host)?;
-    let default_image = current_access(&resolved.access_source()).await.and_then(|a| a.sandbox.settings.default_image);
+    let default_image = current_access(&resolved.access_source(host)).await?.and_then(|a| a.sandbox.settings.default_image);
     Ok((resolved.confine_root.clone(), resolved.command.clone(), default_image))
 }
 
-/// Where what a workspace offers is recorded: the gateway and workspace, the
-/// manifest recording them, and its record.
+/// The gateway and workspace whose offer a run asks for.
 struct AccessSource {
     host_key: String,
     workspace_id: Option<uuid::Uuid>,
-    manifest_scope: ManifestScope,
-    client_access: Option<ClientAccessRecord>,
+    /// The command's `--host`, when given.
+    named: Option<String>,
+}
+
+impl AccessSource {
+    /// What it was last answered to offer.
+    fn recorded(&self) -> Option<crate::state::ClientAccessRecord> {
+        crate::state::recorded_access(&self.host_key, self.workspace_id?)
+    }
 }
 
 impl ResolvedClient {
-    fn access_source(&self) -> AccessSource {
+    fn access_source(&self, host: Option<&str>) -> AccessSource {
         AccessSource {
             host_key: self.host_key.clone(),
             workspace_id: self.workspace_id,
-            manifest_scope: self.manifest_scope.clone(),
-            client_access: self.client_access.clone(),
+            named: host.map(String::from),
         }
     }
 }
@@ -1005,17 +1010,21 @@ impl ResolvedClient {
 /// What the client's workspace offers: the record, asked again when it is
 /// older than [`ACCESS_MAX_AGE_MINUTES`] (and recorded); the record as it is
 /// when the gateway cannot be asked, with a warning. `None`: never recorded
-/// and not answered.
-async fn current_access(resolved: &AccessSource) -> Option<ClientAccess> {
-    let recorded = resolved.client_access.as_ref();
-    let fresh = recorded.is_some_and(|r| record_is_fresh(r.fetched_at, chrono::Utc::now()));
-    if fresh {
-        return recorded.map(|r| r.access.clone());
+/// and not answered. An error only for a gateway that answered that this CLI
+/// is too old for it: such a CLI may not know a requirement the workspace now
+/// has, so it updates before it runs anything.
+async fn current_access(resolved: &AccessSource) -> Result<Option<ClientAccess>> {
+    let recorded = resolved.recorded();
+    if let Some(r) = &recorded
+        && record_is_fresh(r.fetched_at, chrono::Utc::now())
+    {
+        return Ok(Some(r.access.clone()));
     }
     match refresh_access(resolved).await {
-        Ok(access) => Some(access),
+        Ok(access) => Ok(Some(access)),
+        Err(e) if e.chain().any(|c| c.is::<crate::UpgradeRequired>()) => Err(e),
         Err(e) => {
-            match recorded {
+            match &recorded {
                 Some(r) => crate::ui::warn("", format_args!(
                     "could not ask the gateway what this workspace offers ({e:#}) — using the answer of {}",
                     r.fetched_at.format("%Y-%m-%d %H:%M UTC")
@@ -1025,7 +1034,7 @@ async fn current_access(resolved: &AccessSource) -> Option<ClientAccess> {
                      gateway only"
                 )),
             }
-            recorded.map(|r| r.access.clone())
+            Ok(recorded.map(|r| r.access))
         }
     }
 }
@@ -1038,23 +1047,42 @@ fn record_is_fresh(fetched_at: chrono::DateTime<chrono::Utc>, now: chrono::DateT
     age >= chrono::Duration::zero() && age < chrono::Duration::minutes(ACCESS_MAX_AGE_MINUTES)
 }
 
+/// The first of the job's URLs that is at the origin of the manifest's
+/// gateway `host_key` (`origin#slug`).
+fn named_by_the_job(host_key: &str, urls: [Option<String>; 2]) -> Option<String> {
+    let (recorded, _) = host_key.rsplit_once('#')?;
+    urls.into_iter().flatten().find(|url| crate::oauth::parse_portal_url(url).is_ok_and(|(origin, _)| origin == recorded))
+}
+
 /// Ask the gateway what the workspace offers.
 async fn ask_access(resolved: &AccessSource) -> Result<ClientAccess> {
     let workspace_id = resolved.workspace_id.context("no workspace is recorded — re-run: ssai sync")?;
+    // An automation key goes to the gateway the job names, never to one that
+    // only a project's file names; and by the job's own URL, whose tenant part
+    // is what finds the API where it is on another host.
+    let selector = if crate::state::in_ci() {
+        named_by_the_job(&resolved.host_key, [std::env::var("STREAMSCOPE_URL").ok(), resolved.named.clone()]).with_context(|| {
+            format!(
+                "neither STREAMSCOPE_URL nor --host is a URL of {}, the gateway recorded here, so STREAMSCOPE_AK is not sent there",
+                resolved.host_key
+            )
+        })?
+    } else {
+        resolved.host_key.clone()
+    };
     // The session opens outside the timeout: it may rotate the refresh token,
     // and an answer dropped after the rotation would retire the login.
-    let session = super::session::open(Some(&resolved.host_key)).await?;
+    let session = super::session::open(Some(&selector)).await?;
     tokio::time::timeout(ACCESS_TIMEOUT, session.api.client_access(workspace_id)).await.context("the gateway did not answer")?
 }
 
 /// [`ask_access`], and record the answer.
 async fn refresh_access(resolved: &AccessSource) -> Result<ClientAccess> {
     let access = ask_access(resolved).await?;
-    let paths = Paths::for_scope(&resolved.manifest_scope)?;
-    let mut manifest = Manifest::load(&paths)?;
-    if let Some(ws) = manifest.hosts.get_mut(&resolved.host_key) {
-        ws.client_access = Some(ClientAccessRecord::now(access.clone()));
-        manifest.save(&paths)?;
+    if let Some(workspace) = resolved.workspace_id
+        && let Err(e) = crate::state::record_access(&resolved.host_key, workspace, access.clone())
+    {
+        crate::ui::warn("", format_args!("what this workspace offers could not be recorded ({e:#}) — this run uses the gateway's answer"));
     }
     Ok(access)
 }
@@ -1104,10 +1132,9 @@ pub(crate) async fn access_for_host(host: Option<&str>) -> Result<(String, Clien
         let source = AccessSource {
             host_key: host_key.clone(),
             workspace_id: ws.workspace_id,
-            manifest_scope,
-            client_access: ws.client_access.clone(),
+            named: host.map(String::from),
         };
-        let access = current_access(&source).await.context(
+        let access = current_access(&source).await?.context(
             "what this workspace offers is not recorded, and the gateway did not answer — run: ssai sync",
         )?;
         return Ok((host_key.clone(), access, ws.proxy_origins.clone()));
@@ -1407,6 +1434,21 @@ fn select_client<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_automation_key_goes_to_the_gateway_the_job_names_alone() {
+        let named = |env: Option<&str>, host: Option<&str>| {
+            named_by_the_job("https://ai.example.com#acme", [env.map(String::from), host.map(String::from)])
+        };
+        let (portal, bare) = ("https://ai.example.com/portal/t/acme", "https://ai.example.com");
+        assert_eq!(named(Some(portal), Some(bare)).as_deref(), Some(portal), "the URL that names the tenant");
+        assert_eq!(named(None, Some(bare)).as_deref(), Some(bare));
+        assert_eq!(named(Some("https://other.example"), Some(bare)).as_deref(), Some(bare));
+        for other in ["https://evil.example", "https://ai.example.com.evil.example", "http://ai.example.com", "https://ai.example.com:8443", "acme", ""] {
+            assert_eq!(named(Some(other), Some(other)), None, "{other}");
+        }
+        assert_eq!(named(None, None), None);
+    }
 
     #[test]
     fn a_variable_the_developer_sets_wins_over_the_runs_key() {

@@ -136,6 +136,7 @@
     <button
       type="button"
       onclick={toggle}
+      aria-expanded={expanded}
       class="w-full flex items-center gap-2 px-4 py-2.5 text-left hover:bg-(--bg-elevated) transition-colors"
     >
       <span class="inline-block text-[10px] transition-transform text-(--text-secondary) {expanded ? 'rotate-90' : ''}">&#9654;</span>
@@ -200,6 +201,7 @@
                       <button
                         type="button"
                         onclick={() => (expandedTools = { ...expandedTools, [i]: !(expandedTools[i] ?? false) })}
+                        aria-expanded={expandedTools[i] ?? false}
                         class="ml-auto text-[10px] text-(--accent) hover:underline inline-flex items-center gap-1"
                       >
                         <span class="inline-block text-[9px] transition-transform {expandedTools[i] ? 'rotate-90' : ''}">&#9654;</span>

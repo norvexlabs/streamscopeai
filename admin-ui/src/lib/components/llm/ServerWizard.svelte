@@ -30,6 +30,7 @@
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import Callout from '#lib/components/Callout.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import Spinner from '#lib/components/Spinner.svelte';
   import ProviderIcon from '#lib/components/ProviderIcon.svelte';
   import ByokBadge from '#lib/components/ByokBadge.svelte';
@@ -209,9 +210,7 @@
     <!-- Nothing is offered before the catalog lands: every default on every
          step comes from it, and a field filled in the meantime would either be
          seeded from the build's stale copy or wiped when the real one arrives. -->
-    <div class="flex items-center gap-3 py-10 justify-center text-sm text-(--text-secondary)">
-      <Spinner ariaLabel="Loading the provider catalog" /> Loading providers…
-    </div>
+    <Skeleton height="3.5rem" />
   {:else if step === 'provider'}
     <div class="space-y-4">
       <FormField label="Name" for="wiz-name" help="How this server is named across the console — not the model names it serves.">
@@ -345,9 +344,9 @@
             <dd class="text-(--text-primary) break-all {mono ? 'font-mono text-xs' : ''}">{value}</dd>
           </div>
         {/snippet}
-        {@render row('Name', form.name.trim() || '—', false)}
+        {@render row('Name', form.name.trim() || '--', false)}
         {@render row('Provider', `${providerLabel} · ${formatLabel}`, false)}
-        {@render row('First endpoint', form.upstream_url.trim() || seed.url || '—', true)}
+        {@render row('First endpoint', form.upstream_url.trim() || seed.url || '--', true)}
         {@render row('Transport', UPSTREAM_TRANSPORTS.find((t) => t.value === form.transport)?.label ?? form.transport, false)}
         {@render row('Authentication', byok ? 'BYOK pass-through (keyless)' : form.api_key ? 'API key (managed)' : 'API key (managed) — none given', false)}
       </dl>
@@ -379,7 +378,7 @@
           onclick={() => create()}
           disabled={creating || !form.name.trim()}
           data-testid="wizard-create"
-          class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-colors disabled:opacity-50 inline-flex items-center gap-2"
+          class="btn-primary inline-flex items-center gap-2"
         >
           {#if creating}<Spinner />{/if}
           Create server
@@ -389,7 +388,7 @@
           onclick={next}
           disabled={!canAdvance}
           data-testid="wizard-next"
-          class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-colors disabled:opacity-50"
+          class="btn-primary"
         >Continue</button>
       {/if}
     </div>

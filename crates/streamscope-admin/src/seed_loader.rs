@@ -17,6 +17,9 @@
 
 use std::path::{Path, PathBuf};
 
+use streamscope_core::config::tool_profile_seed::{self, ToolProfile, ToolProfileSeed};
+use streamscope_core::config::tool_rules::Rule;
+
 use crate::routes::analytics::AppInfo;
 use streamscope_client_templates::ClientProfile;
 use streamscope_core::pricing::Rates;
@@ -534,6 +537,31 @@ impl SeedLoader {
                 Vec::new()
             }
         }
+    }
+
+    /// The ready-made tool profiles of `seeds/tool-policy/profiles.json`, each
+    /// with every rule it holds. `None` when either file cannot be read or does
+    /// not parse: a profile short of its blocks is never written.
+    pub fn load_tool_profiles(&self) -> Option<Vec<ToolProfile>> {
+        let path = self.base_dir.join("tool-policy/profiles.json");
+        let seeds: Result<Vec<ToolProfileSeed>, String> = std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()));
+        let base: Result<Vec<Rule>, String> = self
+            .load_tool_rules()
+            .into_iter()
+            .map(|rule| serde_json::from_value(rule).map_err(|e| e.to_string()))
+            .collect();
+        let expanded = seeds.and_then(|seeds| {
+            let base = base?;
+            if base.is_empty() {
+                return Err("no rule in rules.json".to_string());
+            }
+            tool_profile_seed::expand(&seeds, &base)
+        });
+        expanded
+            .inspect_err(|e| tracing::error!(path = %path.display(), error = %e, "invalid tool profile seed"))
+            .ok()
     }
 
     /// Load tool field profiles from the curated + machine-imported seed

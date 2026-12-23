@@ -4,41 +4,41 @@
   // workspace is never guarded.
   import { adminApi } from '#lib/api-client.js';
   import { extractSettings, extractError, extractErrorCode, updateSettings } from '#lib/api-helpers.js';
+  import SaveRow from '#lib/components/forms/SaveRow.svelte';
+  import StoredForm from '#lib/components/forms/StoredForm.svelte';
   import LoopGuardFields from '#lib/components/limits/LoopGuardFields.svelte';
+  import { useDraft } from '#lib/draft.svelte.js';
   import { LOOP_GUARD_DEFAULT, LOOP_GUARD_HELP, loopGuardProblem, type LoopGuardSettings } from '#lib/loop-guard.js';
   import { toast } from '#lib/toast.svelte.js';
   import { onMount } from 'svelte';
 
-  let guard = $state<LoopGuardSettings>({ ...LOOP_GUARD_DEFAULT });
-  let loaded = $state(false);
+  const draft = useDraft<LoopGuardSettings>({ ...LOOP_GUARD_DEFAULT });
+  let loading = $state(true);
+  let loadError = $state('');
   let saving = $state(false);
 
   async function loadConfig() {
+    loading = true;
     const { data, error: err } = await adminApi.GET('/api/v1/admin/settings');
-    if (err) {
-      toast.error('Failed to load the agent loop guard', {
-        body: extractError(err),
-        code: extractErrorCode(err) ?? undefined,
+    loadError = err ? extractError(err) : '';
+    if (data) {
+      const s = extractSettings(data);
+      draft.seed({
+        mode: s.loop_guard_mode ?? LOOP_GUARD_DEFAULT.mode,
+        nudge_at: s.loop_guard_nudge_at ?? LOOP_GUARD_DEFAULT.nudge_at,
+        stop_at: s.loop_guard_stop_at ?? LOOP_GUARD_DEFAULT.stop_at,
       });
-      return;
     }
-    if (!data) return;
-    const s = extractSettings(data);
-    guard = {
-      mode: s.loop_guard_mode ?? LOOP_GUARD_DEFAULT.mode,
-      nudge_at: s.loop_guard_nudge_at ?? LOOP_GUARD_DEFAULT.nudge_at,
-      stop_at: s.loop_guard_stop_at ?? LOOP_GUARD_DEFAULT.stop_at,
-    };
-    loaded = true;
+    loading = false;
   }
 
   async function handleSave() {
-    if (loopGuardProblem(guard)) return;
     saving = true;
+    const sent = draft.snapshot();
     const { error: err } = await updateSettings({
-      loop_guard_mode: guard.mode,
-      loop_guard_nudge_at: guard.nudge_at,
-      loop_guard_stop_at: guard.stop_at,
+      loop_guard_mode: sent.mode,
+      loop_guard_nudge_at: sent.nudge_at,
+      loop_guard_stop_at: sent.stop_at,
     });
     if (err) {
       toast.error('Failed to save the agent loop guard', {
@@ -46,6 +46,7 @@
         code: extractErrorCode(err) ?? undefined,
       });
     } else {
+      draft.saved(sent);
       toast.success('Agent loop guard saved');
     }
     saving = false;
@@ -63,15 +64,10 @@
     </p>
   </div>
 
+  <StoredForm {loading} error={loadError} onretry={loadConfig}>
   <div class="card p-6">
-    <LoopGuardFields bind:value={guard} idPrefix="tenant-loop-guard" disabled={!loaded} />
-    <div class="flex items-center gap-3 mt-5">
-      <button
-        onclick={handleSave}
-        disabled={saving || !loaded || loopGuardProblem(guard) !== null}
-        data-testid="tenant-loop-guard-save"
-        class="px-5 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-colors disabled:opacity-50"
-      >{saving ? 'Saving…' : 'Save'}</button>
-    </div>
+    <LoopGuardFields bind:value={draft.value} idPrefix="tenant-loop-guard" />
+    <SaveRow {draft} {saving} onsave={handleSave} problem={loopGuardProblem(draft.value) ? 'Correct the value marked above.' : null} />
   </div>
+  </StoredForm>
 </div>

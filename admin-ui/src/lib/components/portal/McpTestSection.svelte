@@ -9,6 +9,7 @@
    * surfaces "needs_connection", one waiting for a header only the client
    * sends "needs_client_header", and a redirect is reported, never followed.
    */
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { portalApi } from '#lib/portal-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
@@ -87,9 +88,7 @@
 </script>
 
 <div>
-  {#if pageError}
-    <div class="mb-3 px-3 py-2 rounded-lg bg-(--error)/10 text-(--error) text-sm">{pageError}</div>
-  {/if}
+  <FormError message={pageError} class="mb-3" />
 
   {#if loading}
     <div class="text-sm text-(--text-secondary)">{m.portal_comp_loading()}</div>

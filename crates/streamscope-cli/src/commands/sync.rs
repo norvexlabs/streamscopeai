@@ -1,18 +1,20 @@
 //! `ssai sync [--watch]` — converge the provisioned tool configs with
-//! the gateway: re-pull a bundle per manifest group (mode × provider), no-op
+//! the gateway, in every place that applies here (the project's tools, then
+//! the global ones — [`crate::places`]): re-pull a bundle per manifest group (mode × provider), no-op
 //! when nothing changed (per-group etag), re-render + structured-merge when
 //! templates/placeholders moved, and re-mint + rewrite a group when its
 //! gateway key was revoked.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use anyhow::{bail, Context, Result};
 use clap::Args;
 
 use crate::api::{BundleRequest, BundleSelection, KeySpec};
-use super::provision::KeyChoice;
+use super::provision::{Group, KeyChoice, WithdrawReason};
+use crate::places::{self, Place};
 use crate::state::{
-    expand_tilde, resolve_scope, sha256_hex, ManagedClient, Manifest, Paths,
-    ToolKeys, UpdateCheckFile,
+    expand_tilde, sha256_hex, HostKey, HostsFile, ManagedClient, Manifest, ManifestKey, ManifestScope,
+    ToolKey, ToolKeys, UpdateCheckFile,
 };
 use crate::PartialWrite;
 
@@ -20,7 +22,7 @@ use super::provision::{
     external_gateway_key, group_plans, parse_ttl, prune_unused_keys, provision_one,
     record_group, resolve_bundle_plaintext, ClientPlan, Mode, WriteMode,
 };
-use super::session::{self, confirm};
+use super::session::{self, confirm, ActiveSession};
 
 #[derive(Args)]
 pub struct SyncArgs {
@@ -44,7 +46,8 @@ pub struct SyncArgs {
     /// Mutually exclusive with --client.
     #[arg(long = "skip")]
     pub skip: Vec<String>,
-    /// Gateway to sync when logged into several (origin or origin#slug).
+    /// Sync only the tools of this gateway (origin or origin#slug). By default
+    /// each tool is synced with the gateway it was set up for.
     #[arg(long)]
     pub host: Option<String>,
 }
@@ -90,90 +93,422 @@ pub async fn run(args: SyncArgs) -> Result<()> {
 }
 
 async fn sync_once(args: &SyncArgs) -> Result<()> {
-    // Before the gateway is asked for anything: no commit may pick up the
-    // tokens and keys the run records.
-    crate::state::keep_global_state_out_of_git()?;
-    let session = session::open(args.host.as_deref()).await?;
-    let api = &session.api;
-    update_notice(api, &session.key, session.ci, false).await?;
-    let yes = args.yes || session.ci;
-
-    // Auto-resolve the scope from the cwd: inside a provisioned project (one with
-    // a `.streamscopeai/`) sync that project; otherwise the global set.
-    let paths = Paths::for_scope(&resolve_scope(None, false, false)?)?;
-    // Whether this manifest is a project's: its clients with a project form
-    // are written at their project-local path.
-    let in_project = paths.project_root().is_some();
-    crate::state::keep_project_state_out_of_git(&paths)?;
-    let mut manifest = Manifest::load(&paths)?;
-    // What a backup run of this sync restores the manifest to.
-    let manifest_before = manifest.clone();
-    // Exact `origin#slug` key first; fall back to a unique same-origin entry
-    // so a provision run keyed with a slugged portal URL still syncs when
-    // this invocation got a bare origin (or vice versa) — only then: two
-    // different slugs are two tenants, never one another's entry.
-    let entry_key = if manifest.hosts.contains_key(&session.key) {
-        session.key.clone()
-    } else {
-        let origin = session.key.split('#').next().unwrap_or(&session.key);
-        let session_bare = !session.key.contains('#');
-        let same_origin: Vec<&String> = manifest
-            .hosts
-            .keys()
-            .filter(|k| k.split('#').next() == Some(origin) && (session_bare || !k.contains('#')))
-            .collect();
-        match same_origin.len() {
-            1 => same_origin[0].clone(),
-            _ => session.key.clone(),
-        }
-    };
-    let ws = manifest
-        .hosts
-        .get(&entry_key)
-        .cloned()
-        .filter(|w| !w.clients.is_empty())
-        .with_context(|| {
-            format!(
-                "nothing provisioned for {} yet — run: ssai provision",
-                session.key
-            )
-        })?;
-    let others = manifest.files_of_other_hosts(&entry_key);
-    let workspace_id = ws
-        .workspace_id
-        .context("the local manifest records no workspace — run: ssai provision")?;
-
-    // ----- Client filter (this run only — the manifest set is unchanged) -----
     if !args.clients.is_empty() && !args.skip.is_empty() {
         bail!("--client and --skip can't be combined");
     }
-    let provisioned: Vec<String> = ws.clients.iter().map(|c| c.client_id.clone()).collect();
-    for c in args.clients.iter().chain(args.skip.iter()) {
-        if !provisioned.contains(c) {
-            bail!(
-                "{c:?} isn't provisioned for {} — provisioned: {}",
-                entry_key,
-                provisioned.join(", ")
-            );
+    // Before the gateway is asked for anything: no commit may pick up the
+    // tokens and keys the run records.
+    crate::state::keep_global_state_out_of_git()?;
+
+    // ----- Sign-ins -----
+    // A gateway the command or the environment names, or a CI job's, is the
+    // one gateway of the run: its key is sent nowhere else. Otherwise each
+    // place is synced with the login of its own gateway.
+    let ci = crate::state::in_ci();
+    let named = ci || args.host.is_some() || env_set("STREAMSCOPE_URL");
+    let logins: Vec<HostKey> = if named { Vec::new() } else { HostsFile::load()?.hosts.into_keys().collect() };
+    let mut sessions: Vec<ActiveSession> = Vec::new();
+    // With no login at all, this is what says how to log in.
+    if named || logins.is_empty() {
+        open_session(&mut sessions, args.host.as_deref()).await?;
+    }
+    let only = sessions.first().map(|s| s.key.clone());
+
+    // ----- The places with tools: this project's, and the global ones -----
+    let mut failed: Vec<(String, anyhow::Error)> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
+    let mut empty: Vec<String> = Vec::new();
+    // A key given to the command (an operator's, a CI job's) is for the project
+    // it is run in, where that one has tools: the global tools are a person's.
+    // They are no part of such a run, whatever becomes of them, but for what
+    // their workspace took back. Whose key a global tool is on is not looked
+    // at: the record cannot tell for each tool.
+    let operators = env_set("STREAMSCOPE_GATEWAY_KEY");
+    let mut aside: Option<Found> = None;
+    let here = places::here()?;
+    // Whether the project has tools of its own, of any gateway; one whose record
+    // does not read may.
+    let mut project_has_tools = false;
+    for place in here {
+        let is_project = matches!(place.scope, ManifestScope::Project(_));
+        // The project comes first.
+        let not_ours = !is_project && project_has_tools && (operators || ci);
+        let read = crate::state::keep_project_state_out_of_git(&place.paths).and_then(|()| Manifest::load(&place.paths));
+        let manifest = match read {
+            Ok(manifest) => manifest,
+            Err(e) if not_ours => {
+                crate::ui::warn("", format_args!("{}: {UNCHECKED} ({e:#})", place.label()));
+                continue;
+            }
+            Err(e) => {
+                project_has_tools |= is_project;
+                failed.push((place.label(), e));
+                continue;
+            }
+        };
+        project_has_tools |= is_project && manifest.hosts.keys().any(|key| places::has_tools(&manifest, key));
+        let login = match &only {
+            Some(key) => places::entry_of(&manifest, key)
+                .filter(|entry| places::has_tools(&manifest, entry))
+                .map(|entry| Ok((key.clone(), entry.clone()))),
+            None => manifest
+                .hosts
+                .keys()
+                .any(|key| places::has_tools(&manifest, key))
+                .then(|| places::login_of(&manifest, &logins)),
+        };
+        let Some(login) = login else {
+            if !not_ours {
+                empty.push(place.label());
+            }
+            continue;
+        };
+        let tools: BTreeSet<String> = manifest
+            .hosts
+            .iter()
+            .filter(|(key, _)| login.as_ref().map_or(true, |(_, entry)| entry == *key))
+            .flat_map(|(_, ws)| ws.clients.iter().map(|c| c.client_id.clone()))
+            .collect();
+        let this = Found { place, manifest, login, tools };
+        if not_ours {
+            aside = Some(this);
+        } else {
+            found.push(this);
         }
     }
-    let selected: std::collections::HashSet<String> = if !args.clients.is_empty() {
-        args.clients.iter().cloned().collect()
-    } else if !args.skip.is_empty() {
-        provisioned
-            .iter()
-            .filter(|c| !args.skip.contains(*c))
-            .cloned()
-            .collect()
-    } else {
-        provisioned.iter().cloned().collect()
-    };
-    if selected.is_empty() {
+    let wanted =
+        |tool: &String| if args.clients.is_empty() { !args.skip.contains(tool) } else { args.clients.contains(tool) };
+    // One name for the run in every place, so `restore` undoes it whole.
+    let run_stamp = crate::state::new_run_stamp("");
+    let mut withdrew = false;
+    if let Some(global) = aside {
+        let label = global.place.label();
+        crate::ui::note("", format_args!(
+            "{label}: left as is — with {} set, a sync in a project is for the project's tools",
+            if operators { "STREAMSCOPE_GATEWAY_KEY" } else { "STREAMSCOPE_AK" },
+        ));
+        match only_withdraw(&mut sessions, global, wanted, &run_stamp).await {
+            Ok(mut taken) => {
+                withdrew = taken.changed;
+                if let Some(e) = taken.unfinished() {
+                    failed.push((label, e));
+                }
+            }
+            // A refusal included: the project's own gateway, if it is the one, says it again below.
+            Err(e) => crate::ui::warn("", format_args!("{label}: {UNCHECKED} ({e:#})")),
+        }
+    }
+    if found.is_empty() {
+        places::conclude(failed.len(), failed)?;
+        if sessions.is_empty() {
+            open_session(&mut sessions, None).await?;
+        }
+        let gateway = sessions.first().map(|s| s.key.as_str()).unwrap_or_default();
+        bail!("nothing provisioned for {gateway} yet — run: ssai provision");
+    }
+    for label in &empty {
+        crate::ui::note("", format_args!(
+            "{label}: no tool is set up{} — nothing to sync there",
+            only.as_deref().map(|key| format!(" for {key}")).unwrap_or_default()
+        ));
+    }
+
+    // ----- Client filter (this run only — the managed set is unchanged) -----
+    let known: BTreeSet<&str> = found.iter().flat_map(|f| f.tools.iter().map(String::as_str)).collect();
+    if let Some(unknown) = args.clients.iter().chain(&args.skip).find(|c| !known.contains(c.as_str())) {
+        // It may be a tool of the place that could not be read.
+        places::conclude(failed.len(), failed)?;
+        let at = match found.as_slice() {
+            [Found { login: Ok((_, entry)), .. }] => format!("for {entry}"),
+            _ => "here".to_string(),
+        };
+        bail!("{unknown:?} isn't provisioned {at} — provisioned: {}", known.into_iter().collect::<Vec<_>>().join(", "));
+    }
+    found.retain(|f| f.tools.iter().any(wanted));
+    if found.is_empty() {
         bail!("--skip leaves nothing to sync");
     }
-    let partial = selected.len() < ws.clients.len();
 
-    let run_stamp = crate::state::new_run_stamp("");
+    // ----- Every place settled before any file is written -----
+    // A value that does not read ends the run, but only once every place's
+    // withdrawals are done ([`settle`]).
+    let external = external_gateway_key();
+    let ttl = args
+        .key_ttl
+        .as_deref()
+        .map(parse_ttl)
+        .transpose()
+        .context("--key-ttl");
+    let (external, ttl, misread) = match (external, ttl) {
+        (Ok(external), Ok(ttl)) => (external, ttl, None),
+        (Err(e), _) | (_, Err(e)) => (None, None, Some(e)),
+    };
+    let ttl = ttl.or_else(|| ci.then(|| chrono::Duration::hours(2)));
+    // The device's per-tool keys: only a run that may reuse or record one reads
+    // them (a CI runner may have no writable HOME).
+    let device_keys = external.is_none() && misread.is_none() && !ci;
+    let mut keys = Keys {
+        external,
+        expires_at: ttl.map(|t| chrono::Utc::now() + t),
+        own_ttl: args.key_ttl.is_some(),
+        device_keys,
+        device: if device_keys { ToolKeys::load_or_warn() } else { ToolKeys::default() },
+        minted: ToolKeys::default(),
+    };
+    let mut settled: Vec<Settled> = Vec::new();
+    let mut pass = Pass { misread: misread.is_some(), withdrew };
+    let several = found.len() > 1;
+    let lead = found.first().map(|f| f.place.label());
+    // A gateway that refuses this CLI as too old stops its own place at once,
+    // and is the run's answer once the other place is done. A watch goes on for
+    // the first place where only the other one is refused.
+    let mut too_old: Option<anyhow::Error> = None;
+    let ends_the_run = |label: &String, e: &anyhow::Error| refused(e) && !(args.watch && Some(label) != lead.as_ref());
+    for Found { place, manifest, login, tools } in found {
+        let label = place.label();
+        let (login, entry_key) = match login {
+            Ok(login) => login,
+            Err(e) => {
+                failed.push((label, e));
+                continue;
+            }
+        };
+        let open = sessions.iter().position(|s| s.key == login);
+        let session = match open {
+            Some(open) => open,
+            None => match open_session(&mut sessions, Some(&login)).await {
+                Ok(opened) => opened,
+                Err(e) if ends_the_run(&label, &e) => {
+                    too_old = Some(e);
+                    continue;
+                }
+                Err(e) => {
+                    failed.push((label, e));
+                    continue;
+                }
+            },
+        };
+        let selected: HashSet<String> = tools.into_iter().filter(|t| wanted(t)).collect();
+        // Beside a project's, global tools on an operator's key are left aside.
+        let beside = several && matches!(place.scope, ManifestScope::Global);
+        let found = Chosen { place, manifest, entry_key, selected, beside };
+        match settle(&sessions[session], session, found, &keys, &mut pass, &run_stamp).await {
+            Ok(s) => settled.extend(s),
+            Err(e) if ends_the_run(&label, &e) => too_old = Some(e),
+            Err(e) => failed.push((label, e)),
+        }
+    }
+    let total = failed.len() + settled.len();
+    let stop = match misread {
+        Some(e) => Err(e),
+        None => ask_for_new_keys(&settled, args.yes || ci, pass.withdrew),
+    };
+    if let Err(e) = stop {
+        places::say(&failed);
+        // Said, never returned: that would update this CLI and run the command
+        // again for someone who just stopped it.
+        if let Some(refusal) = too_old {
+            crate::ui::error("", format_args!("{refusal:#}"));
+        }
+        return Err(e);
+    }
+
+    for s in settled {
+        let label = s.place.label();
+        if total > 1 {
+            println!("{label}:");
+        }
+        let session = &sessions[s.session];
+        // Before a key is created: the answer to the question above, or another
+        // sync, may have left time for a record this one would write over.
+        match s.manifest.is_still_saved(&s.place.paths) {
+            Ok(true) => {}
+            Ok(false) => {
+                failed.push((label, anyhow::anyhow!("another ssai command changed this setup meanwhile — run ssai sync again")));
+                continue;
+            }
+            Err(e) => {
+                failed.push((label, e));
+                continue;
+            }
+        }
+        match write(s, session, &mut keys, &run_stamp).await {
+            Ok(()) => {}
+            Err(e) if ends_the_run(&label, &e) => too_old = Some(e),
+            Err(e) => failed.push((label, e)),
+        }
+    }
+    if let Some(e) = too_old {
+        places::say(&failed);
+        return Err(e);
+    }
+    // A watch goes on without its global tools, never without its project: a
+    // sign-in to renew there ends it, whatever was done for the others.
+    if args.watch
+        && let Some(i) = failed.iter().position(|(label, e)| Some(label) == lead.as_ref() && e.is::<crate::AuthRequired>())
+    {
+        let (label, e) = failed.remove(i);
+        places::say(&failed);
+        return Err(e.context(label));
+    }
+    let failed = if args.watch { places::of_a_watch(lead.as_deref(), failed) } else { failed };
+    places::conclude(total, failed)
+}
+
+/// Whether the variable `name` is set, and not to nothing.
+fn env_set(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| !v.is_empty())
+}
+
+const OPERATORS_KEY_NEEDED: &str = "set up with STREAMSCOPE_GATEWAY_KEY — run `ssai sync` with it set, outside any project \
+     (or `ssai provision --global` without it, to mint a gateway key)";
+
+/// What is said of global tools that are no part of a run, where they could not
+/// be looked at.
+const UNCHECKED: &str = "could not check for local MCP servers your administrator took back";
+
+/// Withdraw the local MCP servers the tools of `found` may no longer have, and
+/// nothing else. No gateway is asked when they have none.
+async fn only_withdraw(
+    sessions: &mut Vec<ActiveSession>,
+    found: Found,
+    wanted: impl Fn(&String) -> bool,
+    run_stamp: &str,
+) -> Result<Withdrawn> {
+    let Found { place, mut manifest, login, tools } = found;
+    let selected: HashSet<String> = tools.into_iter().filter(|t| wanted(t)).collect();
+    let has_local = manifest
+        .hosts
+        .values()
+        .flat_map(|ws| &ws.clients)
+        .any(|c| selected.contains(&c.client_id) && !c.mcp_local_servers.is_empty());
+    if !has_local {
+        return Ok(Withdrawn::default());
+    }
+    let (login, entry_key) = login?;
+    let session = match sessions.iter().position(|s| s.key == login) {
+        Some(open) => open,
+        None => open_session(sessions, Some(&login)).await?,
+    };
+    Ok(take_back(&sessions[session], &place, &mut manifest, &entry_key, &selected, run_stamp).await?.withdrawn)
+}
+
+/// Sign in to `selector`'s gateway ([`session::open`]) and make its daily
+/// new-version check; its place in `sessions`.
+async fn open_session(sessions: &mut Vec<ActiveSession>, selector: Option<&str>) -> Result<usize> {
+    let session = session::open(selector).await?;
+    update_notice(&session.api, &session.key, session.ci, false).await?;
+    sessions.push(session);
+    Ok(sessions.len() - 1)
+}
+
+/// A place with tools, as its manifest records them.
+struct Found {
+    place: Place,
+    manifest: Manifest,
+    /// The login that syncs it and its gateway as the manifest spells it, or
+    /// why there is none.
+    login: Result<(HostKey, HostKey)>,
+    /// The tools of that gateway; of every gateway when there is no login.
+    tools: BTreeSet<String>,
+}
+
+/// A place this run syncs.
+struct Chosen {
+    place: Place,
+    manifest: Manifest,
+    entry_key: HostKey,
+    selected: HashSet<String>,
+    /// Tools on an operator's key that was not given are left aside with a
+    /// note, and the others synced; otherwise that is an error.
+    beside: bool,
+}
+
+/// What the places of one run have in common while they are settled.
+struct Pass {
+    /// A key or a lifetime given to the run does not read: only withdraw.
+    misread: bool,
+    /// A place's files were changed by a withdrawal, whatever became of it.
+    withdrew: bool,
+}
+
+/// The keys of one run, shared by its places.
+struct Keys {
+    /// `STREAMSCOPE_GATEWAY_KEY`.
+    external: Option<String>,
+    /// When a key created by this run expires.
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// `--key-ttl` was given: a tool gets a key of this run's, never the
+    /// device's, which would ignore it.
+    own_ttl: bool,
+    /// Whether this run reuses and records the device's keys.
+    device_keys: bool,
+    device: ToolKeys,
+    /// The keys created by this run, under any policy: a tool set up in both
+    /// places gets one.
+    minted: ToolKeys,
+}
+
+type Templates = BTreeMap<String, Vec<streamscope_client_templates::ClientProfileTemplate>>;
+
+/// One place's sync, decided: what is left is to write it.
+struct Settled {
+    /// The manifest as the run found it: what a restore brings back.
+    manifest_before: Manifest,
+    place: Place,
+    /// The place of its sign-in among the run's.
+    session: usize,
+    manifest: Manifest,
+    entry_key: HostKey,
+    workspace_id: uuid::Uuid,
+    selected: HashSet<String>,
+    local_slugs: BTreeMap<uuid::Uuid, String>,
+    withdrawn: Withdrawn,
+    plans: Vec<ClientPlan>,
+    recorded_templates: Templates,
+    groups: Vec<Group>,
+    choices: HashMap<String, KeyChoice>,
+    /// The names and ids of the keys that no longer work.
+    dead: Vec<(String, uuid::Uuid)>,
+    /// The tools that leave a key they share, each with that key's name.
+    splitting: Vec<String>,
+    /// The hash of the operator's key that tools left aside are on: the record
+    /// of the others may not drop it.
+    keep_operators: Option<String>,
+}
+
+/// One place once what its workspace took back is out of its files.
+struct TakenBack {
+    /// The manifest as the run found it.
+    manifest_before: Manifest,
+    workspace_id: uuid::Uuid,
+    /// The slugs of the local MCP servers, by id.
+    local_slugs: BTreeMap<uuid::Uuid, String>,
+    plans: Vec<ClientPlan>,
+    recorded_templates: Templates,
+    withdrawn: Withdrawn,
+}
+
+/// Withdraw at once each local MCP server the selected tools of a place may no
+/// longer have, and say what each tool is left with.
+async fn take_back(
+    session: &ActiveSession,
+    place: &Place,
+    manifest: &mut Manifest,
+    entry_key: &HostKey,
+    selected: &HashSet<String>,
+    run_stamp: &str,
+) -> Result<TakenBack> {
+    let manifest_before = manifest.clone();
+    let api = &session.api;
+    let ws = manifest
+        .hosts
+        .get(entry_key)
+        .cloned()
+        .with_context(|| format!("nothing provisioned for {entry_key} yet — run: ssai provision"))?;
+    let workspace_id = ws
+        .workspace_id
+        .context("the local manifest records no workspace — run: ssai provision")?;
 
     // ----- Local MCP servers the workspace no longer offers -----
     // A server an administrator revoked, disabled or deleted is dropped from
@@ -199,7 +534,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
             }
         }
     };
-    let kept_local = super::provision::split_offered_local(&ws.clients, &selected, offered.as_ref());
+    let kept_local = super::provision::split_offered_local(&ws.clients, selected, offered.as_ref());
     // Slugs by id, for the lines and the record: what is offered, and what
     // was recorded.
     let mut local_slugs: BTreeMap<uuid::Uuid, String> = offered.clone().unwrap_or_default();
@@ -225,8 +560,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
     // setup still write one?) or has no server and no provider at all (is it
     // a setup of MCP servers only, with nothing to write?). One whose
     // template cannot be read keeps its selection, and its bundle answers.
-    let mut recorded_templates: BTreeMap<String, Vec<streamscope_client_templates::ClientProfileTemplate>> =
-        BTreeMap::new();
+    let mut recorded_templates: Templates = BTreeMap::new();
     for c in ws.clients.iter().filter(|c| {
         selected.contains(&c.client_id)
             && (!c.mcp_local_servers.is_empty() || (c.mcp_server_ids.is_empty() && c.provider_id.is_none()))
@@ -244,14 +578,11 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
 
     // ----- Local MCP servers that left a client's selection -----
     // The rule `provision` applies, through the same function: a local server
-    // goes only to a template with a form for one. Each server that left —
-    // no longer offered, or its client's setup no longer writing local
-    // servers — is withdrawn from that client's files now, and the record
-    // saved at once: its own entry, nothing else, whatever becomes of the
-    // client's sync below.
+    // goes only to a template with a form for one. Each server that left — no
+    // longer offered, or its client's setup no longer writing local servers —
+    // is withdrawn now.
     let offered_ids: Option<BTreeSet<uuid::Uuid>> = offered.as_ref().map(|o| o.keys().copied().collect());
-    let mut withdraw_failed: Vec<String> = Vec::new();
-    let mut withdrew = false;
+    let mut withdrawals = Vec::new();
     for plan in plans.iter_mut().filter(|p| selected.contains(&p.client_id)) {
         let asked = plan.mcp_local_server_ids.len();
         if recorded_templates.contains_key(&plan.client_id) {
@@ -260,11 +591,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
             });
         }
         let lost_form = plan.mcp_local_server_ids.len() < asked;
-        let Some(client) = manifest
-            .hosts
-            .get_mut(&entry_key)
-            .and_then(|entry| entry.clients.iter_mut().find(|c| c.client_id == plan.client_id))
-        else {
+        let Some(client) = ws.clients.iter().find(|c| c.client_id == plan.client_id) else {
             continue;
         };
         let gone = super::provision::local_withdrawals(
@@ -273,59 +600,98 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
             offered_ids.as_ref(),
             lost_form,
         );
-        match super::provision::withdraw_local_servers(client, &gone, &others, &run_stamp, &paths, false) {
-            Ok(changed) => withdrew |= changed,
-            Err(e) => {
-                crate::ui::error("", format_args!("{}: {e:#}", plan.client_id));
-                withdraw_failed.push(plan.client_id.clone());
-            }
-        }
+        withdrawals.push((plan.client_id.clone(), gone));
     }
-    if withdrew {
-        if let Err(e) = crate::state::backup_manifest_into_run(&paths, &run_stamp, &manifest_before) {
-            crate::ui::warn("  ", format_args!("the record of what ssai manages was not backed up with this run ({e:#}) — `ssai restore` cannot bring it back"));
-        }
-        manifest.save(&paths)?;
+    let withdrawn = withdraw(place, manifest, &manifest_before, entry_key, &withdrawals, run_stamp);
+    Ok(TakenBack { manifest_before, workspace_id, local_slugs, plans, recorded_templates, withdrawn })
+}
+
+/// Decide one place's sync. Changes nothing but what [`take_back`] withdraws.
+/// `None` when that is all this run may do.
+///
+/// INVARIANT: the withdrawal comes before everything that can end the run (a
+/// key that is missing, refused or not agreed to). The server is a command that
+/// runs on this computer, and an administrator took it back.
+async fn settle(
+    session: &ActiveSession,
+    session_index: usize,
+    chosen: Chosen,
+    keys: &Keys,
+    pass: &mut Pass,
+    run_stamp: &str,
+) -> Result<Option<Settled>> {
+    let Chosen { place, mut manifest, entry_key, mut selected, beside } = chosen;
+    let external = keys.external.as_deref();
+    let api = &session.api;
+    let TakenBack { manifest_before, workspace_id, local_slugs, plans, recorded_templates, mut withdrawn } =
+        take_back(session, &place, &mut manifest, &entry_key, &selected, run_stamp).await?;
+    pass.withdrew |= withdrawn.changed;
+    // With a record that cannot be saved, a key would be created and lost.
+    if (pass.misread || withdrawn.unsaved.is_some())
+        && let Some(e) = withdrawn.unfinished()
+    {
+        return Err(e);
     }
-    // The record as it now stands is what the writes below merge against.
-    let ws = manifest.hosts.get(&entry_key).cloned().unwrap_or(ws);
-    // Each client's sign-in flag as the gateway answered it this run, applied
-    // to the record at the end ([`crate::state::ManagedClient::sign_in`]).
-    let mut sign_in_seen: Vec<(String, bool)> = Vec::new();
-    let records = crate::state::FileRecords { ws: &ws, others: &others };
-    // A client on a setup of MCP servers only, left with none, has nothing to
-    // write: it is left alone below — no key settled, no config asked for.
-    let idle = |group: &super::provision::Group| {
-        let kind = group.indices.first().and_then(|&i| {
-            recorded_templates.get(&plans[i].client_id).and_then(|t| t.get(plans[i].template_index)).map(|t| t.kind)
-        });
-        super::provision::nothing_to_write(kind, group)
-    };
+    if pass.misread {
+        return Ok(None);
+    }
+    // The record as it now stands.
+    let ws = manifest
+        .hosts
+        .get(&entry_key)
+        .cloned()
+        .with_context(|| format!("nothing provisioned for {entry_key} yet — run: ssai provision"))?;
     let groups = group_plans(&plans);
 
     // ----- Key strategy (mirrors provision's precedence, per group) -----
-    let external_key = external_gateway_key()?;
-    if external_key.is_some() && super::provision::distinct_key_scopes(&groups) > 1 {
+    // The last run used an out-of-band key but the env var is gone now: no key
+    // of ours — the tool's own or the device's — stands in for the operator's,
+    // for the tools that run wrote (recorded with no key of ours). A tool with
+    // its own key syncs as usual.
+    if external.is_none() && ws.external_key_sha256.is_some() {
+        let on_it: BTreeSet<&str> = ws
+            .clients
+            .iter()
+            .filter(|c| selected.contains(&c.client_id) && c.key_id.is_none())
+            .map(|c| c.client_id.as_str())
+            .collect();
+        if beside && !on_it.is_empty() {
+            crate::ui::note("", format_args!(
+                "{}: {} left as is — {OPERATORS_KEY_NEEDED}",
+                place.label(),
+                on_it.iter().copied().collect::<Vec<_>>().join(", ")
+            ));
+            selected.retain(|tool| !on_it.contains(tool.as_str()));
+            if selected.is_empty() {
+                return withdrawn.unfinished().map_or(Ok(None), Err);
+            }
+        } else if !on_it.is_empty() && matches!(place.scope, ManifestScope::Global) {
+            // In a project the key would go to the project's tools.
+            bail!("these tools were {OPERATORS_KEY_NEEDED}");
+        } else if !on_it.is_empty() {
+            bail!(
+                "the last provision used STREAMSCOPE_GATEWAY_KEY — set it again \
+                 (or re-run ssai provision to mint a gateway key)"
+            );
+        }
+    }
+    // The tools this run leaves out may be on that key too, and their next sync
+    // must still know it.
+    let keep_operators = ws
+        .external_key_sha256
+        .clone()
+        .filter(|_| external.is_none() && ws.clients.iter().any(|c| c.key_id.is_none() && !selected.contains(&c.client_id)));
+    let synced = |group: &Group| {
+        group.indices.iter().any(|&i| selected.contains(&plans[i].client_id)) && !idle(group, &plans, &recorded_templates)
+    };
+    if external.is_some() && super::provision::distinct_key_scopes(groups.iter().filter(|g| synced(g))) > 1 {
         bail!(
             "STREAMSCOPE_GATEWAY_KEY can't serve mixed BYOK/gateway clients — \
              sync them in separate runs, or re-run ssai provision"
         );
     }
-    let external_sha = external_key.as_deref().map(|k| sha256_hex(k.as_bytes()));
-    let ttl = args
-        .key_ttl
-        .as_deref()
-        .map(parse_ttl)
-        .transpose()
-        .context("--key-ttl")?
-        .or_else(|| session.ci.then(|| chrono::Duration::hours(2)));
-    let expires_at = ttl.map(|t| chrono::Utc::now() + t);
-    // The device's per-tool keys: only a run that may reuse or record one reads
-    // them (a CI runner may have no writable HOME).
-    let device_keys = external_key.is_none() && !session.ci;
-    let mut tool_keys = if device_keys { ToolKeys::load_or_warn() } else { ToolKeys::default() };
-    let live_keys = if external_key.is_none()
-        && (!ws.keys.is_empty() || tool_keys.hosts.get(&session.key).is_some_and(|l| !l.is_empty()))
+    let live_keys = if external.is_none()
+        && (!ws.keys.is_empty() || keys.device.hosts.get(&session.key).is_some_and(|l| !l.is_empty()))
     {
         Some(api.quickstart_keys(workspace_id).await?)
     } else {
@@ -336,55 +702,22 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
             .as_ref()
             .is_some_and(|lk| lk.iter().any(|k| k.id == id && k.forward_auth == fa))
     };
-
-    // ----- Per-group bundle + render -----
-    let write_mode = WriteMode { dry_run: false, print: false, verbose: false };
-    // A client whose withdrawal failed is a failed client, whatever follows.
-    let mut failures: Vec<String> = withdraw_failed;
-    // Written project configs (holding a key) that could not be git-ignored.
-    let mut unignored: Vec<String> = Vec::new();
-    let mut wrote_total = 0usize;
-    let mut total_selected = 0usize;
-    let mut any_change = withdrew;
-    // Every selected tool's key, settled BEFORE anything is written, so one
-    // prompt covers the run and declining it changes nothing.
-    let mut choices: std::collections::HashMap<String, KeyChoice> = std::collections::HashMap::new();
-    let mut dead: Vec<String> = Vec::new();
-    let mut dead_ids: Vec<uuid::Uuid> = Vec::new();
+    let mut choices: HashMap<String, KeyChoice> = HashMap::new();
+    let mut dead: Vec<(String, uuid::Uuid)> = Vec::new();
     let mut splitting: Vec<String> = Vec::new();
-    // The last run used an out-of-band key but the env var is gone now: no key
-    // of ours — the tool's own or the device's — stands in for the operator's,
-    // for the tools that run wrote (recorded with no key of ours). A tool with
-    // its own key syncs as usual.
-    let on_external_key = |id: &str| ws.clients.iter().any(|c| c.client_id == id && c.key_id.is_none());
-    if external_key.is_none()
-        && ws.external_key_sha256.is_some()
-        && selected.iter().any(|id| on_external_key(id))
-    {
-        bail!(
-            "the last provision used STREAMSCOPE_GATEWAY_KEY — set it again \
-             (or re-run ssai provision to mint a gateway key)"
-        );
-    }
-    if external_key.is_none() {
-        for group in &groups {
-            if !group.indices.iter().any(|&i| selected.contains(&plans[i].client_id)) || idle(group) {
-                continue;
-            }
+    if external.is_none() {
+        for group in groups.iter().filter(|g| synced(g)) {
             let forward_auth = matches!(group.mode, Mode::Byok);
-            // `--key-ttl` asks for a key of its own: the device's would ignore it.
-            let device = tool_keys
+            let device = keys
+                .device
                 .find(&session.key, workspace_id, &group.client_id, group.mode.as_str(), group.provider_id)
-                .filter(|k| args.key_ttl.is_none() && is_live(k.id, forward_auth))
+                .filter(|k| !keys.own_ttl && is_live(k.id, forward_auth))
                 .cloned();
             let choice = super::provision::choose_key(&ws, group, |id| is_live(id, forward_auth), device);
             // Each tool replaces its own key, so a filtered run is fine: a tool
             // left out keeps the dead key until its own sync replaces it.
-            if let KeyChoice::Mint { replaces: Some(old), old_live: false, .. } = &choice
-                && !dead.contains(&old.name)
-            {
-                dead.push(old.name.clone());
-                dead_ids.push(old.id);
+            if let KeyChoice::Mint { replaces: Some(old), old_live: false, .. } = &choice {
+                dead.push((old.name.clone(), old.id));
             }
             // A live key that is not the tool's own (shared with another tool,
             // or of the wrong kind for its mode): it gets its own, which rewrites
@@ -395,37 +728,188 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
             choices.insert(group.signature(), choice);
         }
     }
+    Ok(Some(Settled {
+        manifest_before,
+        place,
+        session: session_index,
+        manifest,
+        entry_key,
+        workspace_id,
+        selected,
+        local_slugs,
+        withdrawn,
+        plans,
+        recorded_templates,
+        groups,
+        choices,
+        dead,
+        splitting,
+        keep_operators,
+    }))
+}
+
+/// Whether a client on a setup of MCP servers only, left with none, has
+/// nothing to write: it is left alone — no key settled, no config asked for.
+fn idle(group: &Group, plans: &[ClientPlan], templates: &Templates) -> bool {
+    let kind = group
+        .indices
+        .first()
+        .and_then(|&i| templates.get(&plans[i].client_id).and_then(|t| t.get(plans[i].template_index)).map(|t| t.kind));
+    super::provision::nothing_to_write(kind, group)
+}
+
+/// What [`withdraw`] did in one place.
+#[derive(Default)]
+struct Withdrawn {
+    changed: bool,
+    /// The clients whose files could not be changed: failed, whatever follows.
+    failed: Vec<String>,
+    /// Why the record of the changed files could not be saved.
+    unsaved: Option<anyhow::Error>,
+}
+
+impl Withdrawn {
+    /// What was to be withdrawn and is not, or is not recorded.
+    fn unfinished(&mut self) -> Option<anyhow::Error> {
+        let failed = (!self.failed.is_empty())
+            .then(|| anyhow::anyhow!("taking a local MCP server out of {} failed", self.failed.join(", ")));
+        match (self.unsaved.take(), failed) {
+            (Some(e), Some(failed)) => Some(e.context(failed)),
+            (e, failed) => e.or(failed),
+        }
+    }
+}
+
+/// Take the local MCP servers that left each client's selection out of its
+/// files — each server's own entry, nothing else — and save the record at once.
+fn withdraw(
+    place: &Place,
+    manifest: &mut Manifest,
+    before: &Manifest,
+    entry_key: &str,
+    gone_from: &[(String, Vec<(uuid::Uuid, WithdrawReason)>)],
+    run_stamp: &str,
+) -> Withdrawn {
+    let others = manifest.files_of_other_hosts(entry_key);
+    let mut out = Withdrawn::default();
+    for (client_id, gone) in gone_from {
+        let Some(client) = manifest
+            .hosts
+            .get_mut(entry_key)
+            .and_then(|entry| entry.clients.iter_mut().find(|c| &c.client_id == client_id))
+        else {
+            continue;
+        };
+        match super::provision::withdraw_local_servers(client, gone, &others, run_stamp, &place.paths, false) {
+            Ok(changed) => out.changed |= changed,
+            Err(e) => {
+                crate::ui::error("", format_args!("{client_id}: {e:#}"));
+                out.failed.push(client_id.clone());
+            }
+        }
+    }
+    if out.changed {
+        if let Err(e) = crate::state::backup_manifest_into_run(&place.paths, run_stamp, before) {
+            crate::ui::warn("  ", format_args!("the record of what ssai manages was not backed up with this run ({e:#}) — `ssai restore` cannot bring it back"));
+        }
+        out.unsaved = manifest.save(&place.paths).context("the record of what ssai manages could not be saved").err();
+    }
+    out
+}
+
+/// Say which tools get a new key, in every place, and ask once. Asked before
+/// anything is written, so a no changes nothing.
+fn ask_for_new_keys(settled: &[Settled], yes: bool, withdrew: bool) -> Result<()> {
+    let mut dead: Vec<String> = Vec::new();
+    for (name, _) in settled.iter().flat_map(|s| &s.dead) {
+        let name = format!("\"{name}\"");
+        if !dead.contains(&name) {
+            dead.push(name);
+        }
+    }
+    let splitting: BTreeSet<&str> = settled.iter().flat_map(|s| s.splitting.iter().map(String::as_str)).collect();
     if !dead.is_empty() {
         println!(
             "Gateway key(s) {} no longer work (revoked or expired) — each tool using one gets a new key, \
              written into its config.",
-            dead.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ")
+            dead.join(", ")
         );
     }
     if !splitting.is_empty() {
         println!(
             "These tools share a gateway key with another tool; each gets a key of its own, written into its config: {}.",
-            splitting.join(", ")
+            splitting.iter().copied().collect::<Vec<_>>().join(", ")
         );
     }
-    if !dead.is_empty() || !splitting.is_empty() {
-        if !yes && !confirm("Create the new key(s)?")? {
-            bail!("aborted — nothing was changed");
-        }
-        // Tools this filtered run leaves out keep the dead key until their own sync.
-        let left_out: Vec<&str> = ws
-            .clients
-            .iter()
-            .filter(|c| !selected.contains(&c.client_id) && c.key_id.is_some_and(|id| dead_ids.contains(&id)))
-            .map(|c| c.client_id.as_str())
-            .collect();
-        if !left_out.is_empty() {
-            println!(
-                "  {} also use a key that no longer works and are not in this run — run `ssai sync` for them too.",
-                left_out.join(", ")
-            );
-        }
+    if dead.is_empty() && splitting.is_empty() {
+        return Ok(());
     }
+    if !yes && !confirm("Create the new key(s)?")? {
+        if withdrew {
+            bail!("aborted — no key was created; only the MCP servers named above were taken out of your tools");
+        }
+        bail!("aborted — nothing was changed");
+    }
+    // Tools this filtered run leaves out keep the dead key until their own sync.
+    let left_out: BTreeSet<&str> = settled
+        .iter()
+        .flat_map(|s| {
+            s.manifest.hosts.get(&s.entry_key).into_iter().flat_map(|ws| &ws.clients).filter(move |c| {
+                !s.selected.contains(&c.client_id) && c.key_id.is_some_and(|id| s.dead.iter().any(|(_, dead)| *dead == id))
+            })
+        })
+        .map(|c| c.client_id.as_str())
+        .collect();
+    if !left_out.is_empty() {
+        println!(
+            "  {} also use a key that no longer works and are not in this run — run `ssai sync` for them too.",
+            left_out.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Write one place's sync, as [`settle`] decided it.
+async fn write(settled: Settled, session: &ActiveSession, keys: &mut Keys, run_stamp: &str) -> Result<()> {
+    let Settled {
+        manifest_before,
+        place: Place { paths, .. },
+        mut manifest,
+        entry_key,
+        workspace_id,
+        selected,
+        local_slugs,
+        withdrawn,
+        plans,
+        recorded_templates,
+        groups,
+        mut choices,
+        keep_operators,
+        ..
+    } = settled;
+    let api = &session.api;
+    // Whether this manifest is a project's: its clients with a project form
+    // are written at their project-local path.
+    let in_project = paths.project_root().is_some();
+    let others = manifest.files_of_other_hosts(&entry_key);
+    // The record as it now stands is what the writes below merge against.
+    let ws = manifest.hosts.get(&entry_key).cloned().unwrap_or_default();
+    let partial = selected.len() < ws.clients.len();
+    // Each client's sign-in flag as the gateway answered it this run, applied
+    // to the record at the end ([`crate::state::ManagedClient::sign_in`]).
+    let mut sign_in_seen: Vec<(String, bool)> = Vec::new();
+    let records = crate::state::FileRecords { ws: &ws, others: &others };
+    let external_sha = keys.external.as_deref().map(|k| sha256_hex(k.as_bytes()));
+
+    // ----- Per-group bundle + render -----
+    let write_mode = WriteMode { dry_run: false, print: false, verbose: false };
+    // A client whose withdrawal failed is a failed client, whatever follows.
+    let mut failures: Vec<String> = withdrawn.failed;
+    // Written project configs (holding a key) that could not be git-ignored.
+    let mut unignored: Vec<String> = Vec::new();
+    let mut wrote_total = 0usize;
+    let mut total_selected = 0usize;
+    let mut any_change = withdrawn.changed;
     // Refresh the egress allowlist (`ssai run`) from this run's base URLs.
     let mut proxy_origins: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     // What the workspace offers, as the last bundle answered.
@@ -448,7 +932,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
             continue;
         }
         total_selected += selected_here.len();
-        if idle(group) {
+        if idle(group, &plans, &recorded_templates) {
             println!("{}", super::provision::nothing_to_write_line(&group.client_id));
             continue;
         }
@@ -462,12 +946,23 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
         // device key: one it kept may be a `provision --key-name`/`--key-ttl`
         // key, which is not the tool's to share.
         let mut minted = false;
-        let key_spec = if let Some(ext) = &external_key {
+        let key_spec = if let Some(ext) = &keys.external {
             Some(KeySpec::external(ext.starts_with("vk-")))
         } else {
             let choice = choices
                 .remove(&group_sig)
                 .ok_or_else(|| anyhow::anyhow!("no key was settled for {}", group.client_id))?;
+            // The key this command created for the tool in the place before
+            // this one serves it here too: a tool has one key per workspace.
+            let choice = match choice {
+                KeyChoice::Mint { replaces, old_live, had_key: true } => {
+                    match keys.minted.find(&session.key, workspace_id, &group.client_id, group.mode.as_str(), group.provider_id) {
+                        Some(key) => KeyChoice::Device { key: key.clone(), replaces },
+                        None => KeyChoice::Mint { replaces, old_live, had_key: true },
+                    }
+                }
+                settled => settled,
+            };
             match choice {
                 KeyChoice::Own(k) => {
                     reused_plaintext = Some(k.plaintext);
@@ -503,7 +998,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
                     // replacement (above), or — nothing recorded, spec-OAuth
                     // MCP-only — one the server mints only if a template embeds
                     // a key, honouring the same TTL rules.
-                    Some(KeySpec::mint(None, Some(super::provision::key_prefix(session.ci, group)), expires_at, forward_auth))
+                    Some(KeySpec::mint(None, Some(super::provision::key_prefix(session.ci, group)), keys.expires_at, forward_auth))
                 }
             }
         };
@@ -513,7 +1008,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
         let bundle = api
             .provision_bundle(&BundleRequest {
                 // Not for a key `ssai run-key` could not look up.
-                run_keys: external_key.is_none(),
+                run_keys: keys.external.is_none(),
                 workspace_id,
                 clients: group_clients
                     .iter()
@@ -556,7 +1051,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
         let plaintext = resolve_bundle_plaintext(
             &bundle,
             reused_plaintext,
-            external_key.as_deref(),
+            keys.external.as_deref(),
             "re-run ssai provision to converge",
         )?;
 
@@ -564,17 +1059,32 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
         // `ToolKeys`); a CI or out-of-band key is not ours to hand on, and one
         // minted under `--key-ttl` expires on every project that would reuse it.
         if minted
-            && device_keys
-            && args.key_ttl.is_none()
             && let (Some(k), Some(plain)) = (&bundle.key, &plaintext)
         {
-            super::provision::record_device_key(&mut tool_keys, &session.key, workspace_id, group, k, plain);
+            keys.minted.record(
+                &session.key,
+                ToolKey {
+                    workspace_id,
+                    client_id: group.client_id.clone(),
+                    mode: group.mode.as_str().to_string(),
+                    provider_id: group.provider_id,
+                    key: ManifestKey {
+                        id: k.id,
+                        name: k.name.clone(),
+                        plaintext: plain.clone(),
+                        forward_auth: k.forward_auth,
+                    },
+                },
+            );
+            if keys.device_keys && !keys.own_ttl {
+                super::provision::record_device_key(&mut keys.device, &session.key, workspace_id, group, k, plain);
+            }
         }
 
         // No-op detection for this group.
         let unchanged = ws.group_etags.get(&group_sig).map(String::as_str)
             == Some(bundle.bundle_etag.as_str())
-            && ws.external_key_sha256 == external_sha
+            && (ws.external_key_sha256 == external_sha || keep_operators.is_some())
             && !key_changed;
         // Whether each client is on a sign-in pass-through is read from this
         // answer whatever else changed: a record written before the field
@@ -624,7 +1134,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
             if !write_set.contains(cb.client_id.as_str()) {
                 continue;
             }
-            match provision_one(cb, plaintext.as_deref(), &write_mode, &run_stamp, &records, &paths, &mut unignored) {
+            match provision_one(cb, plaintext.as_deref(), &write_mode, run_stamp, &records, &paths, &mut unignored) {
                 Ok(Some(mut m)) => {
                     m.mode = group.mode.as_str().to_string();
                     m.provider_id = group.provider_id;
@@ -668,7 +1178,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
             bundle.key.as_ref(),
             &bundle.bundle_etag,
             plaintext.as_deref(),
-            external_key.as_deref(),
+            keys.external.as_deref(),
             &group_sig,
             stamp_etag,
             managed,
@@ -686,7 +1196,10 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
             entry.proxy_origins = proxy_origins.into_iter().collect();
         }
         if let Some(access) = client_access.take() {
-            entry.client_access = Some(crate::state::ClientAccessRecord::now(access));
+            super::provision::record_access(&entry_key, workspace_id, access);
+        }
+        if keep_operators.is_some() {
+            entry.external_key_sha256 = keep_operators;
         }
         super::provision::prune_unused_etags(entry);
         // Only prune orphaned keys after a clean run — a failed group records a
@@ -698,7 +1211,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
         }
         // Best effort: the configs are written, and the manifest recording them
         // (with the keys they hold) must be saved even if its backup copy fails.
-        if let Err(e) = crate::state::backup_manifest_into_run(&paths, &run_stamp, &manifest_before) {
+        if let Err(e) = crate::state::backup_manifest_into_run(&paths, run_stamp, &manifest_before) {
             crate::ui::warn("  ", format_args!("the record of what ssai manages was not backed up with this run ({e:#}) — `ssai restore` cannot bring it back"));
         }
         manifest.save(&paths)?;
@@ -823,8 +1336,8 @@ mod update_check_tests {
 mod key_choice_tests {
     use super::*;
     use std::assert_matches;
-    use crate::commands::provision::{choose_key, Group, KeyChoice};
-    use crate::state::{ManifestKey, WorkspaceManifest};
+    use crate::commands::provision::choose_key;
+    use crate::state::WorkspaceManifest;
 
     const A: &str = "aaaaaaaa-0000-0000-0000-000000000001";
     const B: &str = "bbbbbbbb-0000-0000-0000-000000000002";

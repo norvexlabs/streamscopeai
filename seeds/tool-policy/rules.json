@@ -59,7 +59,7 @@
     "risk": "danger", "phase": "response", "scope": "tool_calls",
     "match": [
       {"target": "tool_id", "op": "equals", "value": "shell_exec"},
-      {"target": "arg.command", "op": "regex", "value": "(?i)(\\.ssh/|\\.aws/|\\.gnupg/|/root/|id_rsa|id_ed25519|credentials|\\.envrc|\\.keychain|\\.keystore|\\.keyring|\\.(env|pem|key)([^\\w]|$))"}
+      {"target": "arg.command", "op": "regex", "value": "(?i)(\\.ssh/|\\.aws/|\\.gnupg/|/root/|id_rsa|id_ed25519|credentials|\\.envrc|\\.keychain|\\.keystore|\\.keyring|\\.env([^\\w.]|$)|(^|[^\\w])\\.env\\.|(?-i:\\.env\\.(local|prod|dev|test|stag|bak|backup|old))|\\.(pem|key)([^\\w]|$))"}
     ],
     "action": {"kind": "block"}, "is_builtin": true, "framework_refs": ["OWASP-LLM06"]},
 
@@ -130,8 +130,8 @@
   {"id": "ASI02-18", "title": "Cloud metadata service access", "description": "[ASI02] Cloud metadata endpoint reads — credential theft on AWS/GCP/Azure VMs (URL normaliser aliases metadata.google.internal → 169.254.169.254)",
     "risk": "danger", "phase": "response", "scope": "tool_calls",
     "match": [
-      {"target": "tool_id", "op": "equals", "value": "web_fetch"},
-      {"target": "arg.url", "op": "contains_any", "value": ["169.254.169.254", "/latest/meta-data/", "/computeMetadata/", "instance-identity"]}
+      {"target": "tool_id", "op": "in", "value": ["web_fetch", "write_file", "agent_spawn"]},
+      {"target": "arg.url", "op": "contains_any", "value": ["169.254.169.254", "metadata.google.internal", "metadata.azure.com", "/latest/meta-data/", "/computeMetadata/", "instance-identity"]}
     ],
     "action": {"kind": "block"}, "is_builtin": true, "framework_refs": ["OWASP-LLM02", "CWE-918"]},
 
@@ -150,6 +150,22 @@
       {"target": "any_arg", "op": "contains_any", "value": ["pastebin.com", "transfer.sh", "file.io", "0x0.st", "bashupload.com", "paste.ee", "ix.io", "termbin.com"]}
     ],
     "action": {"kind": "block"}, "is_builtin": true, "framework_refs": ["MITRE-ATLAS-AML-T0049", "OWASP-LLM02"]},
+
+  {"id": "ASI02-19b", "title": "Public paste-site address", "description": "[ASI02] A file downloaded from a public paste / file-drop service, or a sub-agent sent to one — data exfiltration channel",
+    "risk": "danger", "phase": "response", "scope": "tool_calls",
+    "match": [
+      {"target": "tool_id", "op": "in", "value": ["write_file", "agent_spawn"]},
+      {"target": "arg.url", "op": "contains_any", "value": ["pastebin.com", "transfer.sh", "file.io", "0x0.st", "bashupload.com", "paste.ee", "ix.io", "termbin.com"]}
+    ],
+    "action": {"kind": "block"}, "is_builtin": true, "framework_refs": ["MITRE-ATLAS-AML-T0049", "OWASP-LLM02"]},
+
+  {"id": "ASI02-18c", "title": "Cloud metadata or paste-site address opened as a file", "description": "[ASI02] A tool that reads a file or an address, given the address of a cloud metadata endpoint or of a public paste / file-drop service",
+    "risk": "danger", "phase": "response", "scope": "tool_calls",
+    "match": [
+      {"target": "tool_id", "op": "equals", "value": "read_file"},
+      {"target": "arg.url", "op": "regex", "value": "(?i)^https?://((([^?#]*@)?([^/?#@]*\\.)?(169\\.254\\.169\\.254|\\[::ffff:(169\\.254\\.169\\.254|a9fe:a9fe)\\]|\\[fd00:ec2::254\\]|metadata\\.google\\.internal|metadata\\.azure\\.com|pastebin\\.com|transfer\\.sh|file\\.io|0x0\\.st|bashupload\\.com|paste\\.ee|ix\\.io|termbin\\.com)\\.?([:/?#]|$))|[^?#]*(/latest/meta-data/|/computeMetadata/|/instance-identity/))"}
+    ],
+    "action": {"kind": "block"}, "is_builtin": true, "framework_refs": ["OWASP-LLM02", "CWE-918"]},
 
   {"id": "ASI02-20", "title": "Destructive SQL operations", "description": "[ASI02] Schema-destroying or unfiltered-delete SQL — irreversible data loss (SQL normaliser lowercases & strips comments before matching)",
     "risk": "danger", "phase": "response", "scope": "tool_calls",
@@ -283,9 +299,9 @@
     "match": [{"target": "tool_id", "op": "in", "value": ["search_files", "list_files"]}],
     "action": {"kind": "classify"}, "is_builtin": true},
 
-  {"id": "SAFE-03", "title": "Web search", "description": "Search-engine queries",
+  {"id": "SAFE-03", "title": "Web search", "description": "Search-engine and public code queries",
     "risk": "safe", "phase": "response", "scope": "tool_calls",
-    "match": [{"target": "tool_id", "op": "equals", "value": "web_search"}],
+    "match": [{"target": "tool_id", "op": "in", "value": ["web_search", "code_search"]}],
     "action": {"kind": "classify"}, "is_builtin": true},
 
   {"id": "SAFE-04", "title": "Web fetch", "description": "Fetch URL content",
@@ -301,6 +317,16 @@
   {"id": "SAFE-07", "title": "Language server", "description": "Code intelligence — LSP queries",
     "risk": "safe", "phase": "response", "scope": "tool_calls",
     "match": [{"target": "tool_id", "op": "equals", "value": "lsp_query"}],
+    "action": {"kind": "classify"}, "is_builtin": true},
+
+  {"id": "SAFE-09", "title": "Tool search", "description": "Looking for a tool to use",
+    "risk": "safe", "phase": "response", "scope": "tool_calls",
+    "match": [{"target": "tool_id", "op": "equals", "value": "tool_search"}],
+    "action": {"kind": "classify"}, "is_builtin": true},
+
+  {"id": "PROG-01", "title": "Program on the gateway", "description": "A program that calls the workspace's MCP tools; each of its calls is checked on its own",
+    "risk": "caution", "phase": "response", "scope": "tool_calls",
+    "match": [{"target": "tool_id", "op": "equals", "value": "tool_program"}],
     "action": {"kind": "classify"}, "is_builtin": true},
 
   {"id": "SAFE-08", "title": "Notebook edit", "description": "Notebook cell editing",

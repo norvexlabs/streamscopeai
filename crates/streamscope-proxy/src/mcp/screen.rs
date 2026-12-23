@@ -12,7 +12,8 @@
 //! whole by one that says so (`isError`, and no `structuredContent`, which could
 //! not match the tool's `outputSchema`; inside a task too), a prompt's or a resource's text in
 //! place. **Observe** changes nothing and keeps no one waiting: the answer
-//! leaves, and the call's audit row waits for the verdict instead.
+//! leaves, and the call's audit row waits for the verdict instead. An answer
+//! read for several checks has each at once, those that enforce waited for.
 //!
 //! The client sends the text back in its next model request. It is not read
 //! again there, nor reported again (`streamscope_core::guardrail::Reader`): a
@@ -25,30 +26,56 @@
 //! annotations and icons; the strings that name or date a thing (a URI, a MIME
 //! type, a task's id); and what a server asks for in the middle of a call (a
 //! question for the user, a sampling request), which is no answer.
+//!
+//! What a server says of itself, its lists and its instructions, is
+//! [`super::screen_lists`]'s.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use streamscope_core::audit::{AuditBadge, BadgeBuilder};
-use streamscope_core::guardrail::{GuardrailFailMode, GuardrailInput, GuardrailSettings, GuardrailSurface, INCOMPLETE_SCAN_REASON, Reader, ToolReading, run_enforce, run_observe, unread_notice};
+use streamscope_core::proxy::content::GuardrailStepDiff;
+use streamscope_core::guardrail::{
+    CheckOutcome, Checkpoint, GuardrailInput, GuardrailSettings, GuardrailSurface, INCOMPLETE_SCAN_REASON, InjectionCheck, Reader,
+    ToolReading, by_mode, run_checks, unread_notice,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::jsonrpc::{McpScope, UPSTREAM_ERROR, WholePage};
 
 /// The guardrail over one request's answer.
 pub(super) struct Guard {
-    settings: GuardrailSettings,
+    /// What is read for: those that enforce, and those that only record. One of
+    /// the two has something.
+    enforced: Vec<InjectionCheck>,
+    observed: Vec<InjectionCheck>,
     reader: Reader,
     scope: McpScope,
 }
 
+/// What an answer's row says of it.
+#[derive(Debug, Default)]
+pub(super) struct Found {
+    pub(super) badges: Vec<AuditBadge>,
+    /// Which entry of a list was found, by its name; in an answer that is no
+    /// list, which of the organisation's questions found it. An answer read for
+    /// prompt injection alone has a badge alone.
+    pub(super) steps: Vec<GuardrailStepDiff>,
+}
+
+impl From<Vec<AuditBadge>> for Found {
+    fn from(badges: Vec<AuditBadge>) -> Self {
+        Self { badges, steps: Vec::new() }
+    }
+}
+
 /// What screening an answer leaves to do.
 pub(super) enum Screening {
-    /// Settled: the badges its row carries.
-    Done(Vec<AuditBadge>),
+    /// Settled: what its row carries.
+    Done(Found),
     /// The verdict is still to come; the answer does not wait for it.
-    Underway(tokio::task::JoinHandle<Vec<AuditBadge>>),
+    Underway(tokio::task::JoinHandle<Found>),
 }
 
 impl Screening {
@@ -56,39 +83,56 @@ impl Screening {
         matches!(self, Self::Underway(_))
     }
 
-    /// The badges, once the texts are read. A reading that did not finish is
-    /// said to be one.
-    pub(super) async fn badges(self) -> Vec<AuditBadge> {
+    /// Whether its row has, or may have, something to say.
+    pub(super) fn has_read(&self) -> bool {
         match self {
-            Self::Done(badges) => badges,
+            Self::Done(found) => !found.badges.is_empty(),
+            Self::Underway(_) => true,
+        }
+    }
+
+    /// Nothing was screened.
+    pub(super) fn nothing() -> Self {
+        Self::Done(Found::default())
+    }
+
+    /// What the row says, once the texts are read. A reading that did not
+    /// finish is said to be one.
+    pub(super) async fn said(self) -> Found {
+        match self {
+            Self::Done(said) => said,
             Self::Underway(reading) => reading.await.unwrap_or_else(|e| {
                 tracing::error!(error = %e, "the guardrail's reading of an MCP answer did not finish");
-                vec![AuditBadge::GuardrailError { reason: "transport".to_string(), withheld: false }]
+                vec![AuditBadge::GuardrailError { reason: "transport".to_string(), withheld: false }].into()
             }),
         }
     }
 
-    /// [`Self::badges`], waited for until `due`: a process that stops writes
-    /// its rows with what is known.
-    pub(super) async fn badges_by(self, due: &CancellationToken) -> Vec<AuditBadge> {
+    /// [`Self::said`], waited for until `due`: a process that stops writes its
+    /// rows with what is known.
+    pub(super) async fn said_by(self, due: &CancellationToken) -> Found {
         tokio::select! {
             biased;
-            badges = self.badges() => badges,
-            () = due.cancelled() => vec![AuditBadge::GuardrailError { reason: "timeout".to_string(), withheld: false }],
+            said = self.said() => said,
+            () = due.cancelled() => vec![AuditBadge::GuardrailError { reason: "timeout".to_string(), withheld: false }].into(),
         }
     }
 }
 
 impl Guard {
     /// The guard over a `scope` request's answer; `None` when it is not
-    /// screened. `built_in`: the gateway's own server answers it. A method the
+    /// screened. `built_in`: the gateway's own server answers it, with a page
+    /// it fetched — which has a check of its own. A method the
     /// gateway does not know is forwarded, so its answer is read.
     pub(super) fn of(settings: &GuardrailSettings, reader: Reader, scope: McpScope, built_in: bool) -> Option<Self> {
         let carries_text = matches!(
             scope,
             McpScope::ToolCall | McpScope::PromptGet | McpScope::ResourceRead | McpScope::Other
         );
-        (carries_text && settings.screens_mcp(built_in)).then(|| Self { settings: settings.clone(), reader, scope })
+        let at = if built_in { Checkpoint::WebPages } else { Checkpoint::McpResults };
+        let checks = if carries_text { settings.reads(at) } else { Vec::new() };
+        let (enforced, observed) = by_mode(checks);
+        (!enforced.is_empty() || !observed.is_empty()).then_some(Self { enforced, observed, reader, scope })
     }
 
     /// Screen `result`, a JSON-RPC result, withholding in it what the profile
@@ -154,9 +198,9 @@ impl Guard {
     /// might (JSON nested deeper than it accepts, half a character): not
     /// screened, and what to say in its place when that withholds it.
     pub(super) fn unreadable(&self) -> (Screening, Option<&'static str>) {
-        let withheld = self.settings.enforces() && matches!(self.settings.fail_mode, GuardrailFailMode::Closed);
+        let withheld = self.enforced.iter().any(InjectionCheck::withholds_unread);
         let badge = AuditBadge::GuardrailError { reason: INCOMPLETE_SCAN_REASON.to_string(), withheld };
-        (Screening::Done(vec![badge]), withheld.then(unread_notice))
+        (Screening::Done(vec![badge].into()), withheld.then(unread_notice))
     }
 
     /// Read `texts`: what is left to do, and which of them enforce withholds,
@@ -169,45 +213,75 @@ impl Guard {
             .map(|(i, t)| GuardrailInput { id: i.to_string(), classifiable: t.text.clone(), target: String::new() })
             .collect();
         if inputs.is_empty() {
-            return (Screening::Done(Vec::new()), Vec::new());
+            return (Screening::nothing(), Vec::new());
         }
         let reader = self.reader;
-        let twin = twin.map(|twin| ToolReading::announce(reader, &twin));
-        let settle_twin = move |badges: &[AuditBadge]| {
+        let twin = twin.map(|twin| {
+            let kinds = self.enforced.iter().chain(&self.observed).map(InjectionCheck::kind);
+            Arc::new(ToolReading::announce(reader, &twin, kinds))
+        });
+        // What an answer's row says of it, once `checks` read it.
+        let row = move |checks: &[InjectionCheck], twin: Option<Arc<ToolReading>>, outcome: &mut CheckOutcome| {
             if let Some(twin) = twin {
-                twin.settle(badges.iter().any(|b| matches!(b, AuditBadge::Guardrail { .. })));
+                for kind in checks.iter().map(InjectionCheck::kind) {
+                    twin.settle(kind, outcome.found.iter().any(|(_, found)| *found == kind));
+                }
             }
+            Found { badges: std::mem::take(&mut outcome.badges), steps: told(checks, std::mem::take(&mut outcome.steps)) }
         };
-        if !self.settings.enforces() {
-            let settings = self.settings.clone();
-            let reading = tokio::spawn(async move {
-                let badges =
-                    run_observe(&settings, &inputs, GuardrailSurface::McpResult, reader).await.map(|o| o.badges).unwrap_or_default();
-                settle_twin(&badges);
+        // Beside those that are waited for: neither takes time from the other.
+        let inputs = Arc::new(inputs);
+        let observing = if self.observed.is_empty() {
+            Screening::nothing()
+        } else {
+            let (checks, inputs, twin) = (self.observed.clone(), inputs.clone(), twin.clone());
+            Screening::Underway(tokio::spawn(async move {
+                let outcome = run_checks(&checks, &inputs, GuardrailSurface::McpResult, reader).await;
                 drop(behind);
-                badges
-            });
-            return (Screening::Underway(reading), Vec::new());
-        }
-        let Some(outcome) = run_enforce(&self.settings, &inputs, GuardrailSurface::McpResult, reader).await else {
-            return (Screening::Done(Vec::new()), Vec::new());
+                outcome.map(|mut outcome| row(&checks, twin, &mut outcome)).unwrap_or_default()
+            }))
         };
-        settle_twin(&outcome.badges);
+        let Some(mut outcome) = run_checks(&self.enforced, &inputs, GuardrailSurface::McpResult, reader).await else {
+            return (observing, Vec::new());
+        };
+        let found = row(&self.enforced, twin, &mut outcome);
         let withheld = (0..texts.len()).filter_map(|i| Some((i, outcome.strips.get(&i.to_string())?.clone()))).collect();
-        (Screening::Done(outcome.badges), withheld)
+        (Screening::Done(found).and(observing), withheld)
     }
+}
+
+/// The steps an answer's row has beside its badges: with one of the
+/// organisation's questions among `checks`, a badge does not say which found
+/// it. An answer is many texts, and a row says once what was found in it.
+fn told(checks: &[InjectionCheck], steps: Vec<GuardrailStepDiff>) -> Vec<GuardrailStepDiff> {
+    if checks.iter().all(|check| !check.is_question()) {
+        return Vec::new();
+    }
+    let mut told: Vec<GuardrailStepDiff> = Vec::new();
+    for step in steps {
+        let said = told.iter_mut().find(|t| {
+            (&t.question, t.category, &t.outcome, &t.error) == (&step.question, step.category, &step.outcome, &step.error)
+        });
+        match said {
+            Some(said) if step.confidence > said.confidence => said.confidence = step.confidence,
+            Some(_) => {}
+            None => told.push(GuardrailStepDiff { tool_use_id: String::new(), ..step }),
+        }
+    }
+    told
 }
 
 impl Screening {
     /// Both, as one row's.
     pub(super) fn and(self, other: Self) -> Self {
-        async fn both(one: Screening, other: Screening) -> Vec<AuditBadge> {
+        async fn both(one: Screening, other: Screening) -> Found {
+            let (one, other) = (one.said().await, other.said().await);
             let mut badges = BadgeBuilder::new();
-            one.badges().await.into_iter().chain(other.badges().await).for_each(|b| badges.add(b));
-            badges.finish()
+            one.badges.into_iter().chain(other.badges).for_each(|b| badges.add(b));
+            Found { badges: badges.finish(), steps: one.steps.into_iter().chain(other.steps).collect() }
         }
         match (self, other) {
-            (Self::Done(none), one) | (one, Self::Done(none)) if none.is_empty() => one,
+            (Self::Done(none), one) | (one, Self::Done(none)) if none.badges.is_empty() => one,
             (one, other) => Self::Underway(tokio::spawn(both(one, other))),
         }
     }
@@ -217,11 +291,15 @@ impl Screening {
 /// waits for the oldest, so a server cannot flood the detector.
 const MOST_UNDERWAY: usize = 8;
 
+/// How many steps the row of one stream holds.
+const MOST_STEPS: usize = 32;
+
 /// The guardrail over a stream's events.
 pub(super) struct StreamScreen {
     guard: Guard,
     underway: VecDeque<Screening>,
     badges: BadgeBuilder,
+    steps: Vec<GuardrailStepDiff>,
     /// The first result withheld, as the server sent it.
     pub(super) withheld: Option<Value>,
     /// What to tell a client whose answer never came because it could not be
@@ -240,7 +318,7 @@ pub(super) enum Event {
 
 impl StreamScreen {
     pub(super) fn new(guard: Guard) -> Self {
-        Self { guard, underway: VecDeque::new(), badges: BadgeBuilder::new(), withheld: None, unread: None }
+        Self { guard, underway: VecDeque::new(), badges: BadgeBuilder::new(), steps: Vec::new(), withheld: None, unread: None }
     }
 
     /// Screen an event: every response it carries, as which one a client reads
@@ -286,8 +364,17 @@ impl StreamScreen {
         self.underway.push_back(screening);
         while self.underway.len() > MOST_UNDERWAY || self.underway.front().is_some_and(|s| !s.is_underway()) {
             let Some(oldest) = self.underway.pop_front() else { break };
-            oldest.badges().await.into_iter().for_each(|b| self.badges.add(b));
+            let said = oldest.said().await;
+            self.add(said);
         }
+    }
+
+    /// A stream may have many events: past [`MOST_STEPS`] a finding has its
+    /// badge alone.
+    fn add(&mut self, said: Found) {
+        said.badges.into_iter().for_each(|b| self.badges.add(b));
+        let room = MOST_STEPS.saturating_sub(self.steps.len());
+        self.steps.extend(said.steps.into_iter().take(room));
     }
 
     pub(super) fn unread(&self) -> Option<&'static str> {
@@ -298,13 +385,14 @@ impl StreamScreen {
         self.underway.iter().any(Screening::is_underway)
     }
 
-    /// The badges of the whole stream, one of each kind, once all is read or
-    /// `due` came.
-    pub(super) async fn badges_by(mut self, due: &CancellationToken) -> Vec<AuditBadge> {
-        for screening in self.underway {
-            screening.badges_by(due).await.into_iter().for_each(|b| self.badges.add(b));
+    /// What the row of the whole stream says, one badge of each kind, once all
+    /// is read or `due` came.
+    pub(super) async fn said_by(mut self, due: &CancellationToken) -> Found {
+        for screening in std::mem::take(&mut self.underway) {
+            let said = screening.said_by(due).await;
+            self.add(said);
         }
-        self.badges.finish()
+        Found { badges: self.badges.finish(), steps: self.steps }
     }
 }
 
@@ -476,8 +564,10 @@ fn unspoken(result: &Value) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use streamscope_core::guardrail::checks::{CHECKS, GuardrailProfileOwn, Place, StoredCheck, settle};
+    use streamscope_core::guardrail::{CheckKind, CheckMode, Detectors, GuardrailFailMode, GuardrailFlags, StoredDetector};
 
     fn read(result: Value, scope: McpScope) -> Vec<String> {
         texts(&result, scope).into_iter().map(|t| t.text).collect()
@@ -524,19 +614,49 @@ mod tests {
         assert_eq!(texts(&resource, McpScope::ResourceRead), [Text { text: "a file".into(), places: vec!["/contents/1/text".into()] }]);
     }
 
-    /// Settings whose detector cannot be asked: under a closed fail mode
-    /// everything is withheld, which is what these tests look at.
-    fn withholding() -> GuardrailSettings {
-        GuardrailSettings {
-            unreadable: true,
-            scan_mcp_results: true,
-            mode: streamscope_core::guardrail::GuardrailMode::Enforce,
-            fail_mode: streamscope_core::guardrail::GuardrailFailMode::Closed,
-            ..Default::default()
-        }
+    /// Settings whose detector cannot be asked: with `on_error` closed an
+    /// enforcing check withholds everything, which is what these tests look at.
+    pub(in crate::mcp) fn only(on: &[(Checkpoint, CheckMode, GuardrailFailMode)]) -> GuardrailSettings {
+        let checks = CHECKS
+            .iter()
+            .map(|(kind, at, _)| {
+                let asked = on.iter().find(|on| *kind == CheckKind::Injection && on.0 == *at);
+                StoredCheck {
+                    check: at.as_str().to_string(),
+                    kind: kind.as_str().to_string(),
+                    mode: Some(asked.map_or(CheckMode::Off, |on| on.1)),
+                    on_error: asked.map(|on| on.2),
+                    locked: false,
+                    steps: vec![],
+                }
+            })
+            .collect();
+        let policy = settle(Some(&GuardrailProfileOwn { checks, ..Default::default() }), None, Place::Standalone);
+        let detector = StoredDetector {
+            id: uuid::Uuid::nil(),
+            name: "Unreadable".to_string(),
+            protocol: "unreadable".to_string(),
+            url: "http://c.test".to_string(),
+            model: None,
+            encrypted_credential: None,
+            timeout_ms: 2000,
+            max_windows: 6,
+            max_windows_content: 32,
+            revision: 1,
+            is_guardrail_default: true,
+        };
+        GuardrailSettings::resolve(&GuardrailFlags::default(), &policy, &Detectors::open(&[detector], None))
     }
 
-    fn someone() -> Reader {
+    fn mcp_results(mode: CheckMode, on_error: GuardrailFailMode) -> GuardrailSettings {
+        only(&[(Checkpoint::McpResults, mode, on_error)])
+    }
+
+    fn withholding() -> GuardrailSettings {
+        mcp_results(CheckMode::Enforce, GuardrailFailMode::Closed)
+    }
+
+    pub(in crate::mcp) fn someone() -> Reader {
         Reader { tenant: uuid::Uuid::new_v4(), user: uuid::Uuid::new_v4() }
     }
 
@@ -550,7 +670,7 @@ mod tests {
         assert_eq!(tool["isError"], true);
         assert!(tool.get("structuredContent").is_none() && !tool.to_string().contains("rows"));
         assert!(tool["content"][0]["text"].as_str().unwrap().contains("withheld by the security guardrail"));
-        assert!(!screening.badges().await.is_empty());
+        assert!(!screening.said().await.badges.is_empty());
 
         let mut task = json!({ "taskId": "t", "status": "completed", "statusMessage": "rows", "results": "rows", "result": {
             "content": [{ "type": "text", "text": "{\"note\":\"rows\"}" }], "structuredContent": { "note": "rows" } } });
@@ -571,18 +691,18 @@ mod tests {
             let (screening, withheld) = guard.screen_error(&mut error).await;
             assert!(withheld && error.get("data").is_none(), "{error}");
             assert!(error["message"].as_str().unwrap().contains("withheld by the security guardrail"));
-            let badges = screening.badges().await;
+            let badges = screening.said().await.badges;
             assert!(matches!(&badges[..], [AuditBadge::GuardrailError { withheld: true, .. }]), "{badges:?}");
         }
-        assert_eq!(guard.screen_error(&mut json!({ "code": -32000 })).await.0.badges().await, []);
+        assert_eq!(guard.screen_error(&mut json!({ "code": -32000 })).await.0.said().await.badges, []);
 
         let (screening, notice) = guard.unreadable();
         assert!(notice.unwrap().contains("withheld"));
-        assert!(matches!(&screening.badges().await[..], [AuditBadge::GuardrailError { withheld: true, .. }]));
-        let open = GuardrailSettings { fail_mode: GuardrailFailMode::Open, ..withholding() };
+        assert!(matches!(&screening.said().await.badges[..], [AuditBadge::GuardrailError { withheld: true, .. }]));
+        let open = mcp_results(CheckMode::Enforce, GuardrailFailMode::Open);
         let (screening, notice) = Guard::of(&open, someone(), McpScope::ToolCall, false).unwrap().unreadable();
         assert!(notice.is_none(), "an open fail mode passes it, and says so");
-        assert!(matches!(&screening.badges().await[..], [AuditBadge::GuardrailError { withheld: false, .. }]));
+        assert!(matches!(&screening.said().await.badges[..], [AuditBadge::GuardrailError { withheld: false, .. }]));
     }
 
     #[tokio::test]
@@ -597,14 +717,14 @@ mod tests {
         assert_eq!(closed.event("", Some(&mut batch)).await, Event::Changed);
         assert!(!batch.to_string().contains("rows") && !batch.to_string().contains("\"no\""), "{batch}");
         assert_eq!(closed.withheld.as_ref().unwrap()["content"], "rows");
-        assert_eq!(closed.badges_by(&CancellationToken::new()).await.len(), 1, "one badge of a kind, however many events");
+        assert_eq!(closed.said_by(&CancellationToken::new()).await.badges.len(), 1, "one badge of a kind, however many events");
 
-        let mut observe = stream(&GuardrailSettings { mode: Default::default(), ..withholding() });
+        let mut observe = stream(&mcp_results(CheckMode::Observe, GuardrailFailMode::Closed));
         for _ in 0..3 * MOST_UNDERWAY {
             observe.event("", Some(&mut json!({ "id": 1, "result": { "content": "rows" } }))).await;
             assert!(observe.underway.len() <= MOST_UNDERWAY);
         }
-        assert_eq!(observe.badges_by(&CancellationToken::new()).await.len(), 1);
+        assert_eq!(observe.said_by(&CancellationToken::new()).await.badges.len(), 1);
     }
 
     #[test]
@@ -668,23 +788,79 @@ mod tests {
 
     #[tokio::test]
     async fn observe_changes_nothing_and_does_not_wait() {
-        let settings = GuardrailSettings { mode: Default::default(), ..withholding() };
+        let settings = mcp_results(CheckMode::Observe, GuardrailFailMode::Closed);
         let mut tool = json!({ "content": [{ "type": "text", "text": "rows" }] });
         let before = tool.clone();
         let (screening, changed) = Guard::of(&settings, someone(), McpScope::ToolCall, false).unwrap().screen(&mut tool, None).await;
         assert!(changed.is_none() && screening.is_underway());
         assert_eq!(tool, before);
-        assert!(matches!(&screening.badges().await[..], [AuditBadge::GuardrailError { .. }]));
+        assert!(matches!(&screening.said().await.badges[..], [AuditBadge::GuardrailError { .. }]));
     }
 
+    /// An enforced question and an observed injection check: the answer is
+    /// withheld at once, and the row says what each did, which question it was.
+    #[tokio::test]
+    async fn a_question_is_named_on_the_row() {
+        let question = CheckKind::Question(uuid::Uuid::from_u128(7));
+        let row = |kind: CheckKind, mode| StoredCheck {
+            check: Checkpoint::McpResults.as_str().to_string(),
+            kind: kind.as_str().to_string(),
+            mode: Some(mode),
+            on_error: Some(GuardrailFailMode::Closed),
+            locked: false,
+            steps: vec![],
+        };
+        let checks = vec![row(question, CheckMode::Enforce), row(CheckKind::Injection, CheckMode::Observe)];
+        let policy = settle(Some(&GuardrailProfileOwn { checks, ..Default::default() }), None, Place::Standalone);
+        let stored = streamscope_core::decision::StoredQuestion {
+            id: uuid::Uuid::from_u128(7),
+            name: "Billing".to_string(),
+            kind: "noul".to_string(),
+            instructions: "Is it billing?".to_string(),
+            criteria: None,
+            counts: None,
+        };
+        // It names no detector, so nobody can answer it; and the tenant has none.
+        let detectors = Detectors::open(&[], None).with_questions(&[stored]);
+        let settings = GuardrailSettings::resolve(&GuardrailFlags::default(), &policy, &detectors);
+        let guard = Guard::of(&settings, someone(), McpScope::ToolCall, false).unwrap();
+        assert_eq!((guard.enforced.len(), guard.observed.len()), (1, 0));
+        let mut result = json!({ "content": [
+            { "type": "text", "text": "rows" },
+            { "type": "resource", "resource": { "uri": "f:///a", "text": "a file" } },
+        ] });
+        let (screening, original) = guard.screen(&mut result, None).await;
+        assert!(original.is_some() && result["isError"] == true);
+        let said = screening.said().await;
+        let [step] = &said.steps[..] else { panic!("two texts, one step: {:?}", said.steps) };
+        assert_eq!((step.question.as_deref(), step.error.as_deref()), (Some("Billing"), Some("settings")));
+        assert!(matches!(&said.badges[..], [AuditBadge::GuardrailError { withheld: true, .. }]), "{:?}", said.badges);
+    }
+
+    /// A server's answer and a page the gateway's own server fetched have a
+    /// check each: one says nothing of the other.
     #[test]
     fn what_is_screened_is_the_profiles_choice() {
-        let off = GuardrailSettings { scan_mcp_results: false, ..withholding() };
-        let on = |s: &GuardrailSettings, scope, built_in| Guard::of(s, someone(), scope, built_in).is_some();
-        assert!(!on(&off, McpScope::ToolCall, false), "a server's results are opt-in");
-        assert!(on(&off, McpScope::ToolCall, true), "the gateway's own web tools are not");
+        use CheckMode::{Enforce, Observe};
+        use GuardrailFailMode::{Closed, Open};
+        let guard = |s: &GuardrailSettings, scope, built_in| Guard::of(s, someone(), scope, built_in);
+        let on = |s: &GuardrailSettings, scope, built_in| guard(s, scope, built_in).is_some();
+        let pages = only(&[(Checkpoint::WebPages, Enforce, Closed)]);
+        assert!(!on(&pages, McpScope::ToolCall, false), "a server's results are not read for it");
+        assert!(on(&pages, McpScope::ToolCall, true));
+        assert!(on(&withholding(), McpScope::ToolCall, false));
+        assert!(!on(&withholding(), McpScope::ToolCall, true));
         assert!(on(&withholding(), McpScope::PromptGet, false));
         assert!(!on(&withholding(), McpScope::ToolList, false), "a list is not a result");
-        assert!(!on(&GuardrailSettings { enabled: false, ..withholding() }, McpScope::ToolCall, true));
+        assert!(!on(&only(&[]), McpScope::ToolCall, true) && !on(&only(&[]), McpScope::ToolCall, false));
+
+        let apart = only(&[(Checkpoint::McpResults, Observe, Closed), (Checkpoint::WebPages, Enforce, Open)]);
+        let does = |built_in| guard(&apart, McpScope::ToolCall, built_in).map(|g| {
+            let all = [g.enforced, g.observed].concat();
+            let [check] = &all[..] else { panic!("one check") };
+            (check.enforces(), check.on_error())
+        });
+        assert_eq!(does(false), Some((false, Closed)));
+        assert_eq!(does(true), Some((true, Open)));
     }
 }

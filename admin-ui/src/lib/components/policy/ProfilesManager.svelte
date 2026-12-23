@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { untrack } from 'svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
@@ -276,7 +277,7 @@
 {#if loading}
   <div class="text-sm text-(--text-secondary)">Loading…</div>
 {:else if loadError}
-  <div class="px-3 py-2 rounded-lg bg-(--error-bg) border border-(--error-border) text-sm text-(--error-text)">{loadError}</div>
+  <FormError message={loadError} />
 {:else}
   {#if profiles.length === 0}
     <EmptyState title={`No ${noun}s`} body={`Create one to apply a distinct ${info.distinct} to a workspace.`} />
@@ -298,7 +299,7 @@
               {/if}
               {#if p.effective_tool_enforcement === 'observe'}
                 <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--tag-blue-bg) text-(--tag-blue-text)" data-testid="profile-observe"
-                  title="Block and rewrite rules are recorded, not applied">{!p.tool_enforcement && !p.is_default && !p.standalone ? 'Observe (Default)' : 'Observe'}</span>
+                  title="Block, ask and rewrite rules are recorded, not applied">{!p.tool_enforcement && !p.is_default && !p.standalone ? 'Observe (Default)' : 'Observe'}</span>
               {/if}
             </div>
             {#if p.description}<p class="text-xs text-(--text-secondary) truncate">{p.description}</p>{/if}
@@ -314,7 +315,9 @@
             <a href={manageLink(p.id)} class="text-xs text-(--accent) hover:underline">Edit →</a>
             <button onclick={() => openEdit(p)} class="text-xs text-(--text-secondary) hover:text-(--text-primary)">Rename</button>
             {#if !p.is_default}
-              <button onclick={() => askDefault(p)} class="text-xs text-(--text-secondary) hover:text-(--text-primary)">Set as default</button>
+              {#if !p.ready_made}
+                <button onclick={() => askDefault(p)} class="text-xs text-(--text-secondary) hover:text-(--text-primary)">Set as default</button>
+              {/if}
               <button onclick={() => askDelete(p)} class="text-xs text-(--error) hover:underline">Delete</button>
             {/if}
           </div>
@@ -359,13 +362,13 @@
       </SelectInput>
     </FormField>
     {#if isTools}
-    <FormField label="Mode" help="Observe records what block and rewrite rules would do, without applying them.">
+    <FormField label="Mode" help="Observe records what block, ask and rewrite rules would do, without applying them.">
       <SelectInput bind:value={newEnforcement} onchange={() => (enforcementForced = false)}>
         {#if newMode === 'layered'}
           <option value="follow">Follow the Default</option>
         {/if}
         <option value="observe">Observe — record only, change nothing</option>
-        <option value="enforce">Enforce — block and rewrite</option>
+        <option value="enforce">Enforce — block, ask and rewrite</option>
       </SelectInput>
     </FormField>
     {/if}
@@ -404,7 +407,7 @@
   title="Set as default"
   message={isClientAccess
     ? `Make ${confirmDefault?.name ?? 'this profile'} the Default? Every workspace with no profile of its own, and the Agent and Inline AI workspaces, follow its clients and sandbox rules at their developers' next provision, sync or run; the portal Quickstart follows on its next load.`
-    : `Make ${confirmDefault?.name ?? 'this profile'} the Default? The Default keeps its mode, so ${confirmDefault?.name ?? 'this profile'} will run in ${promotionMode === 'observe' ? 'Observe — its block and rewrite rules recorded, not applied' : 'Enforce — its block and rewrite rules applied'} in the workspaces that use it.`}
+    : `Make ${confirmDefault?.name ?? 'this profile'} the Default? The Default keeps its mode, so ${confirmDefault?.name ?? 'this profile'} will run in ${promotionMode === 'observe' ? 'Observe — its block, ask and rewrite rules recorded, not applied' : 'Enforce — its block, ask and rewrite rules applied'} in the workspaces that use it.`}
   confirmLabel="Set as default"
   onconfirm={() => confirmDefault && setDefault(confirmDefault)}
   oncancel={() => (confirmDefault = null)}

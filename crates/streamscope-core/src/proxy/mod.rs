@@ -1802,8 +1802,8 @@ async fn proxy_request(
     let effective_tool_rules = ctx.config.effective_tool_rules(ctx.user.workspace_id, ctx.user.provenance);
     let effective_transforms = ctx.config.effective_transforms(ctx.user.workspace_id);
     // Request phase: the transform chain followed by the inbound-prompt
-    // injection guardrail (P1/P2 — opt-in via `guardrail.scan_inbound`, a
-    // no-op otherwise; enforce mode replaces a flagged user message / folded
+    // guardrail (each text by the check of where it comes from, a no-op with
+    // none on; an enforcing one replaces a flagged user message / folded
     // tool-result with a placeholder before the model sees it). One shared
     // entry point with the out-of-band `/v1/analyze` RPC so both apply
     // identical policy in identical order.
@@ -1836,10 +1836,12 @@ async fn proxy_request(
     .await
     {
         Ok(p) => p,
-        Err(e) => {
-            send_error_audit(&state, &err_ctx, &e).await;
+        Err(failed) => {
+            err_ctx.guardrail_badges = failed.badges;
+            err_ctx.inbound_scan = failed.beside.map(Arc::new);
+            send_error_audit(&state, &err_ctx, &failed.error).await;
             state.proxy_stats.inc_errors();
-            return Err(e);
+            return Err(failed.error);
         }
     };
     err_ctx.guardrail_badges.clone_from(&phase.guardrail.badges);

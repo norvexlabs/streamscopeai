@@ -22,6 +22,7 @@ pub mod changelog;
 pub mod destination_lists;
 pub mod downstream;
 pub mod expert_profiles;
+pub mod detectors;
 pub mod guardrail;
 pub mod internal_platform;
 pub mod key_lifecycle;
@@ -71,6 +72,7 @@ pub mod tenants;
 pub mod tool_field_profiles;
 pub mod profiles;
 pub mod qos_classes;
+pub mod questions;
 pub mod tool_rules;
 pub mod transforms;
 pub mod server_analytics;
@@ -889,8 +891,9 @@ pub enum ApiErrorCode {
     McpOauthClientAuthorization,
     /// A choice the profile kind does not take: a client-access profile that
     /// would be Layered or start blank, a workspace turned Off for client
-    /// access, or a client-access profile assigned to the Agent or Inline AI
-    /// workspace. Append-only.
+    /// access, a client-access profile assigned to the Agent or Inline AI
+    /// workspace, or a workspace turned Off for the guardrail while the Default
+    /// profile locks a check. Append-only.
     ProfileChoiceUnsupported,
     /// Two profiles of one kind were set as default at the same time, and the
     /// other one won: reload and try again. Append-only.
@@ -1065,6 +1068,23 @@ pub enum ApiErrorCode {
     /// header from the client, or uses the legacy SSE transport), on a virtual
     /// server some workspace reaches through it.
     McpSearchNotSupported,
+    /// A guardrail profile asks for less than the Default profile's lock on
+    /// that check. Append-only.
+    GuardrailCheckLocked,
+    /// No detector with that id in this organisation. Append-only.
+    DetectorNotFound,
+    /// Another detector of the organisation has this name. Append-only.
+    DetectorNameTaken,
+    /// The detector cannot be deleted: something uses it, which the message
+    /// names, or it is the default while there are others. Append-only.
+    DetectorInUse,
+    /// No question with that id in this organisation. Append-only.
+    QuestionNotFound,
+    /// Another question of the organisation has this name. Append-only.
+    QuestionNameTaken,
+    /// The question cannot be deleted: something asks it, which the message
+    /// names. Append-only.
+    QuestionInUse,
 }
 
 /// Structured error response body matching the proxy's `ErrorResponse` format.
@@ -2800,16 +2820,12 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
             "/web/actions/test",
             post(web::test_web),
         )
-        // Guardrail — settings for the inline injection guardrail on untrusted
-        // web search/fetch. Settings live in `system_settings.guardrail`.
+        // Guardrail — the tenant-wide switches. Who reads is `/detectors`, what
+        // each check does is a profile's.
         .route(
             "/settings/guardrail",
             get(guardrail::get_guardrail_settings)
                 .patch(guardrail::update_guardrail_settings),
-        )
-        .route(
-            "/settings/guardrail/actions/test",
-            post(guardrail::test_guardrail_classifier),
         )
         // Response cache — tenant-wide switch + entry-size ceiling. Per-alias
         // policy rides the named cache preset a route references.
@@ -3179,6 +3195,8 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
         .nest("/oidc-apps", oidc_apps::oidc_apps_router())
         // Session export: destinations and deliveries.
         .nest("/export", export::export_router())
+        .nest("/detectors", detectors::detectors_router())
+        .nest("/questions", questions::questions_router())
         // Config sync status (tenant-scoped)
         .route("/config-sync/tenant-status", get(crate::edge_v2::status::tenant_sync_status))
         // Changelog

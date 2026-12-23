@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Callout from '#lib/components/Callout.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import type { WorkspaceSummary } from '#lib/api-types.js';
@@ -93,9 +94,7 @@
   {/snippet}
 
   {#if loadError}
-    <div class="px-3 py-2 rounded-lg bg-(--error-bg) border border-(--error-border) text-sm text-(--error-text)">
-      {loadError}
-    </div>
+    <Callout severity="error" title={loadError} />
   {/if}
 
   {#if loading}
@@ -125,12 +124,15 @@
             {const toolsProfile = $derived(ws.assigned_profiles?.find((p) => p.kind === 'tools'))}
             <tr
               class="border-b border-(--border) last:border-0 hover:bg-(--bg-elevated) cursor-pointer"
-              onclick={() => goto(thref(slug, `/workspaces/${ws.id}`))}
+              onclick={(e) => {
+                // The name is the link; the rest of the row is a larger target for it.
+                if (!(e.target as Element).closest('a')) goto(thref(slug, `/workspaces/${ws.id}`));
+              }}
             >
               <td class="px-6 py-3">
                 <span class="inline-flex items-center gap-2 text-(--text-primary) font-medium">
                   <Icon name="building" size="sm" tone="neutral" />
-                  {ws.name}
+                  <a href={thref(slug, `/workspaces/${ws.id}`)} class="hover:underline">{ws.name}</a>
                   {#if ws.role === 'default'}
                     <span class="px-1.5 py-0.5 text-[10px] font-medium rounded-full bg-(--accent)/10 text-(--accent) border border-(--accent)">Default</span>
                   {/if}
@@ -172,9 +174,7 @@
     <FormField label="Description">
       <TextInput bind:value={newDescription} placeholder="Optional" />
     </FormField>
-    {#if createError}
-      <FormError message={createError} />
-    {/if}
+    <FormError message={createError} />
     <div class="flex items-center justify-end gap-2">
       <button
         onclick={() => (showCreate = false)}

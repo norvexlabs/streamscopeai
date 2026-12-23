@@ -1,5 +1,5 @@
 //! Outbound HTTP to a tenant-configured extension endpoint — the web search
-//! backend (`web.endpoint`) and the guardrail classifier (`classifier_url`).
+//! backend (`web.endpoint`) and the guardrail detectors.
 //!
 //! Both URLs are written by a TENANT admin, so every call goes through the
 //! shared SSRF guard ([`streamscope_mcp_auth::ssrf`]): a [`GuardedResolver`]
@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 use streamscope_mcp_auth::egress::Surface;
-use streamscope_mcp_auth::ssrf::{Egress, GuardedResolver, GuardedResolverHandle, SsrfError, check_url_for};
+use streamscope_mcp_auth::ssrf::{Egress, GuardedResolver, GuardedResolverHandle, SsrfError, check_url_for, is_internal_ip};
 use url::Url;
 
 /// What an extension endpoint may reach, unless its client is built for
@@ -57,6 +57,8 @@ const MEMORY_CAP: usize = 1024;
 enum ResolveFailure {
     /// The shared guard refused the resolved address.
     Refused,
+    /// A public address, for a client that reaches private ones alone.
+    Public,
     NoAddresses,
     Lookup(String),
 }
@@ -73,6 +75,7 @@ impl ResolveFailure {
     fn to_ssrf(&self) -> SsrfError {
         match self {
             Self::Refused => SsrfError::InternalAddress,
+            Self::Public => SsrfError::PlainHttp,
             Self::NoAddresses => SsrfError::NoAddresses,
             Self::Lookup(m) => SsrfError::DnsLookup(m.clone()),
         }
@@ -81,6 +84,7 @@ impl ResolveFailure {
     fn kind(&self) -> &'static str {
         match self {
             Self::Refused => "refused",
+            Self::Public => "public",
             Self::NoAddresses | Self::Lookup(_) => "lookup",
         }
     }
@@ -125,6 +129,11 @@ impl ResolverState {
             ResolveFailure::Refused => {
                 self.warn_refused(extension, surface, host, &SsrfError::InternalAddress);
             }
+            ResolveFailure::Public => {
+                if self.first_time(failure.kind(), host) {
+                    tracing::warn!(extension, host, "{extension} endpoint refused: {}", SsrfError::PlainHttp);
+                }
+            }
             ResolveFailure::NoAddresses | ResolveFailure::Lookup(_) => {
                 if self.first_time(failure.kind(), host) {
                     tracing::warn!(extension, host, "{extension} endpoint host lookup failed");
@@ -152,6 +161,8 @@ struct LoggingResolver {
     extension: &'static str,
     surface: Surface,
     state: Arc<ResolverState>,
+    /// Refuse a name that has a public address.
+    private_only: bool,
 }
 
 impl reqwest::dns::Resolve for LoggingResolver {
@@ -161,8 +172,17 @@ impl reqwest::dns::Resolve for LoggingResolver {
         let (extension, surface) = (self.extension, self.surface);
         let handle = self.handle.clone();
         let state = self.state.clone();
+        let private_only = self.private_only;
         Box::pin(async move {
             let out = fut.await;
+            if private_only && let Ok(addrs) = out {
+                let addrs: Vec<std::net::SocketAddr> = addrs.collect();
+                if addrs.iter().any(|a| !is_internal_ip(a.ip())) {
+                    state.record(extension, surface, &host, ResolveFailure::Public);
+                    return Err(Box::new(SsrfError::PlainHttp) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                return Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs);
+            }
             if out.is_err() {
                 // The guard stashes its typed verdict in the handle just before
                 // returning the error; draining it here, with no await between,
@@ -189,6 +209,8 @@ pub struct ExtensionClients {
     surface: Surface,
     base: Box<dyn Fn() -> reqwest::ClientBuilder + Send + Sync>,
     client: streamscope_mcp_auth::egress::Cached<reqwest::Client>,
+    /// The client for plain http that must stay off a public network.
+    private: streamscope_mcp_auth::egress::Cached<reqwest::Client>,
     state: Arc<ResolverState>,
 }
 
@@ -216,23 +238,29 @@ impl ExtensionClients {
             surface,
             base: Box::new(base),
             client: streamscope_mcp_auth::egress::Cached::new(),
+            private: streamscope_mcp_auth::egress::Cached::new(),
             state: Arc::new(ResolverState::default()),
         };
-        this.client()?;
+        this.client(false)?;
         Ok(this)
     }
 
-    fn client(&self) -> Result<reqwest::Client, reqwest::Error> {
+    fn client(&self, private_only: bool) -> Result<reqwest::Client, reqwest::Error> {
         let egress = Egress::Surface(self.surface);
-        self.client.get_or_try_build(egress, || {
+        let held = if private_only { &self.private } else { &self.client };
+        held.get_or_try_build(egress, || {
             let (inner, handle) = GuardedResolver::pair(egress);
-            (self.base)()
-                .dns_resolver(Arc::new(LoggingResolver {
+            let base = (self.base)();
+            // A proxy would look the name up itself, and carry what is sent in
+            // clear to wherever it leads.
+            let base = if private_only { base.no_proxy() } else { base };
+            base.dns_resolver(Arc::new(LoggingResolver {
                     inner,
                     handle: Arc::new(handle),
                     extension: self.extension,
                     surface: self.surface,
                     state: self.state.clone(),
+                    private_only,
                 }))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -244,10 +272,32 @@ impl ExtensionClients {
     /// is classified by the client's resolver at connect — after a failed send,
     /// [`Self::take_refusal`] recovers that verdict.
     pub fn for_endpoint(&self, endpoint: &str) -> Result<reqwest::Client, SsrfError> {
+        self.guarded(endpoint, false)
+    }
+
+    /// [`Self::for_endpoint`], where plain http reaches a listed private address
+    /// alone: what is sent never crosses a public network in clear. INVARIANT:
+    /// a name is judged by the addresses that are connected to, in the client's
+    /// own resolver, never by a lookup of its own.
+    pub fn for_https_or_private(&self, endpoint: &str) -> Result<reqwest::Client, SsrfError> {
+        let url = check_url_for(endpoint, Egress::Surface(self.surface));
+        let plain = url.as_ref().is_ok_and(|url| url.scheme() != "https");
+        let public = |url: &Url| match url.host() {
+            Some(url::Host::Ipv4(ip)) => !is_internal_ip(ip.into()),
+            Some(url::Host::Ipv6(ip)) => !is_internal_ip(ip.into()),
+            _ => false,
+        };
+        if plain && url.as_ref().is_ok_and(public) {
+            return Err(SsrfError::PlainHttp);
+        }
+        self.guarded(endpoint, plain)
+    }
+
+    fn guarded(&self, endpoint: &str, private_only: bool) -> Result<reqwest::Client, SsrfError> {
         match check_url_for(endpoint, Egress::Surface(self.surface)) {
             // A client that cannot be rebuilt (its TLS roots fail to load) is
             // no client: reported as the endpoint being unusable.
-            Ok(_) => self.client().map_err(|e| SsrfError::DnsLookup(format!("client unavailable: {e}"))),
+            Ok(_) => self.client(private_only).map_err(|e| SsrfError::DnsLookup(format!("client unavailable: {e}"))),
             Err(e) => {
                 let target = Url::parse(endpoint)
                     .map(|u| u.origin().ascii_serialization())
@@ -381,6 +431,65 @@ mod tests {
         assert_matches!(c.for_endpoint("http://127.0.0.1:8080/"), Err(SsrfError::InternalAddress));
         // A public literal needs no listing.
         assert!(c.for_endpoint("http://93.184.216.34/").is_ok());
+    }
+
+    #[tokio::test]
+    async fn plain_http_reaches_a_private_address_alone() {
+        use reqwest::dns::Resolve;
+        let c = clients();
+        assert!(c.for_https_or_private("http://10.0.0.5:8080/").is_ok());
+        assert!(c.for_https_or_private("https://93.184.216.34/").is_ok());
+        assert_matches!(c.for_https_or_private("http://93.184.216.34/"), Err(SsrfError::PlainHttp));
+        assert_matches!(c.for_https_or_private("http://[2606:2800:220:1::1]/"), Err(SsrfError::PlainHttp));
+        assert_matches!(c.for_https_or_private("http://10.0.0.6:8080/"), Err(SsrfError::InternalAddress));
+        assert!(c.for_https_or_private("http://judge.example/").is_ok(), "a name is judged when it is connected to");
+
+        // The addresses a name has at that moment, all of them.
+        struct Answers(Vec<std::net::SocketAddr>);
+        impl Resolve for Answers {
+            fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                let addrs = self.0.clone();
+                Box::pin(async move { Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs) })
+            }
+        }
+        let resolves = async |private_only: bool, ips: &[&str]| {
+            let (_, handle) = GuardedResolver::pair(EGRESS);
+            let state = Arc::new(ResolverState::default());
+            let resolver = LoggingResolver {
+                inner: Arc::new(Answers(ips.iter().map(|ip| std::net::SocketAddr::new(ip.parse().unwrap(), 0)).collect())),
+                handle: Arc::new(handle),
+                extension: "test",
+                surface: Surface::Extensions,
+                state: state.clone(),
+                private_only,
+            };
+            let count = resolver.resolve("judge.example".parse().unwrap()).await.ok().map(Iterator::count);
+            (count, state.take("judge.example").map(|f| f.kind()))
+        };
+        assert_eq!(resolves(true, &["10.0.0.5", "10.0.0.7"]).await, (Some(2), None));
+        assert_eq!(resolves(true, &["93.184.216.34"]).await, (None, Some("public")));
+        assert_eq!(resolves(true, &["10.0.0.5", "93.184.216.34"]).await, (None, Some("public")));
+        assert_eq!(resolves(false, &["93.184.216.34"]).await, (Some(1), None));
+    }
+
+    #[tokio::test]
+    async fn plain_http_that_must_stay_private_goes_through_no_proxy() {
+        crate::test_egress::install();
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", proxy.local_addr().unwrap());
+        let c = ExtensionClients::build("test", move || {
+            reqwest::Client::builder().proxy(reqwest::Proxy::all(&at).unwrap()).timeout(std::time::Duration::from_secs(5))
+        })
+        .unwrap();
+        let through_the_proxy = async |client: reqwest::Client| {
+            tokio::select! {
+                biased;
+                _ = proxy.accept() => true,
+                sent = client.get("http://judge.invalid/").send() => { assert!(sent.is_err()); false }
+            }
+        };
+        assert!(!through_the_proxy(c.for_https_or_private("http://judge.invalid/").unwrap()).await);
+        assert!(through_the_proxy(c.for_endpoint("http://judge.invalid/").unwrap()).await, "control");
     }
 
     #[test]

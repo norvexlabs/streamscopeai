@@ -133,6 +133,11 @@ pub struct ProvisionArgs {
 }
 
 pub async fn run(mut args: ProvisionArgs) -> Result<()> {
+    if (args.local || args.dir.is_some())
+        && let ManifestScope::Project(root) = resolve_scope(args.dir.as_deref(), args.local, false)?
+    {
+        crate::places::check(&root)?;
+    }
     // Before the gateway is asked for anything: no commit may pick up the
     // tokens and keys the run records.
     crate::state::keep_global_state_out_of_git()?;
@@ -393,15 +398,18 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
         && selections.iter().any(|(_, _, t)| t.project_filename.is_some())
     {
         let here = std::env::current_dir()?;
-        let choice = pick(
-            "Where should these configs be written?",
-            &[
-                Choice::new("Globally").hint("your home-dir config"),
-                Choice::new("Into this project").hint(here.display().to_string()),
-            ],
-        )?;
-        if choice == 1 {
-            scope = ManifestScope::Project(here);
+        // A folder that cannot be a project leaves nothing to choose.
+        if crate::places::check(&here).is_ok() {
+            let choice = pick(
+                "Where should these configs be written?",
+                &[
+                    Choice::new("Globally").hint("your home-dir config"),
+                    Choice::new("Into this project").hint(here.display().to_string()),
+                ],
+            )?;
+            if choice == 1 {
+                scope = ManifestScope::Project(here);
+            }
         }
     }
 
@@ -974,7 +982,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
                 ws.proxy_origins = proxy_origins.into_iter().collect();
             }
             if let Some(access) = client_access.take() {
-                ws.client_access = Some(crate::state::ClientAccessRecord::now(access));
+                record_access(&session.key, workspace.id, access);
             }
             ws.external_key_sha256 = None;
             // A refused run did not reach every group: as a failure, it stamps and prunes nothing.
@@ -2656,14 +2664,24 @@ struct GroupResult {
 /// MCP selection splits a BUNDLE — one call carries one set — but never a key,
 /// so two gateway clients that differ only in their MCP servers still share the
 /// one key an out-of-band `STREAMSCOPE_GATEWAY_KEY` can be.
-pub(crate) fn distinct_key_scopes(groups: &[Group]) -> usize {
+pub(crate) fn distinct_key_scopes<'a>(groups: impl IntoIterator<Item = &'a Group>) -> usize {
     let mut scopes: Vec<(Mode, Option<uuid::Uuid>)> =
-        groups.iter().map(|g| (g.mode, g.provider_id)).collect();
+        groups.into_iter().map(|g| (g.mode, g.provider_id)).collect();
     scopes.sort_by_key(|(mode, provider)| {
         (*mode == Mode::Byok, provider.map(|u| u.to_string()).unwrap_or_default())
     });
     scopes.dedup();
     scopes.len()
+}
+
+/// Record what the workspace offers, as its bundle answered. Only a cache:
+/// the next run asks again when it could not be written. Nothing to say where
+/// there is no folder to write it in (a CI runner without a home).
+pub(crate) fn record_access(host: &str, workspace: uuid::Uuid, access: crate::api::ClientAccess) {
+    if crate::state::config_dir().is_ok()
+        && let Err(e) = crate::state::record_access(host, workspace, access) {
+        crate::ui::warn("", format_args!("what this workspace offers could not be recorded ({e:#}) — the next run asks again"));
+    }
 }
 
 /// Drop etags no managed client's group claims any more. An etag answers "is

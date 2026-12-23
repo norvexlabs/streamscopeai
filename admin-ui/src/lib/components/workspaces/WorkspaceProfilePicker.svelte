@@ -22,6 +22,9 @@
     /** Whether the kind can be turned off for a workspace. A kind every
      *  workspace must resolve (Portal & clients) offers no Off. */
     allowOff?: boolean;
+    /** Why this workspace cannot be turned Off now; unset where it can. One
+     *  already Off stays shown as Off: only the locked checks run for it. */
+    offRefused?: string;
     /** What the profile decides, for the help line. Defaults to "applies to
      *  this workspace's traffic". */
     help?: string;
@@ -33,7 +36,7 @@
     onchanged?: () => void;
   }
 
-  let { kind, label, workspaceId, current, profiles, manageHref, onchanged, allowOff = true, help }: Props = $props();
+  let { kind, label, workspaceId, current, profiles, manageHref, onchanged, allowOff = true, offRefused, help }: Props = $props();
 
   // Local selection mirrors the current state; falls back to 'inherit'. A
   // kind with no Off reads a stored "off" as the Default, as the server does.
@@ -72,12 +75,13 @@
       onchange={(e) => assign((e.currentTarget as HTMLSelectElement).value)}
     >
       <option value="inherit">Default (tenant default){profiles.find((p) => p.is_default)?.observing ? ' — Observe' : ''}</option>
-      {#if allowOff}<option value="off">Off (no policy)</option>{/if}
+      {#if allowOff}<option value="off" disabled={!!offRefused && sel !== 'off'}>{offRefused && sel === 'off' ? 'Off, except the locked checks' : 'Off (no policy)'}</option>{/if}
       {#each profiles as p (p.id)}
         {#if !p.is_default}<option value={p.id}>{p.name}{p.observing ? ' — Observe' : ''}</option>{/if}
       {/each}
     </SelectInput>
   </FormField>
+  {#if allowOff && offRefused}<p class="text-xs text-(--text-secondary)" data-testid="off-refused">{offRefused}</p>{/if}
   {#if manageHref && sel !== 'inherit' && sel !== 'off'}
     <a
       href={scopeHref(page.params.slug ?? '', page.url.pathname, manageHref(sel))}

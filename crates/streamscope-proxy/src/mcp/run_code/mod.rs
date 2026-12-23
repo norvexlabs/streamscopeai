@@ -16,6 +16,8 @@
 //! - **Whatever ends a program, the model can go on without it**: it reads a tool result, never a
 //!   protocol error, which says which calls were made (they are not undone), with what arguments,
 //!   and that `call` makes those that are left.
+//! - **Arguments the guardrail refused are not repeated**: what is told of a program goes to the
+//!   model and into the program's audit row, and neither may hold the number that was found.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -47,7 +49,7 @@ use memory::{EACH, Memory, NoMemory, Share, answer_in};
 
 pub(super) use reply::read as read_reply;
 
-pub(super) const RUN_CODE: &str = "run_code";
+pub(super) const RUN_CODE: &str = streamscope_core::config::tool_names::MERGED_RUN_CODE;
 
 /// A whole program, its calls included. With [`WAIT_FOR_PLACE`], under the minute after which
 /// clients give up.
@@ -63,6 +65,10 @@ const MOST_PLACES: usize = 1024;
 /// Characters of a call's arguments that a failure shows, and bytes of all of them together.
 const ARGUMENTS_SHOWN: usize = 120;
 const ALL_ARGUMENTS_SHOWN: usize = 3 << 10;
+/// In place of the arguments of a call that an enforcing guardrail did not read whole and let go
+/// as the program wrote them: refused, rewritten by a rule, or not read. And of one whose arguments
+/// are malformed, which is never sent.
+const NOT_SHOWN: &str = "(arguments not shown: they were not checked, or did not pass a check)";
 /// The part of the places one person may take: one in this many.
 const PERSONS_PART: usize = 8;
 
@@ -284,12 +290,19 @@ struct Made {
     tool: String,
     /// The name `call` takes, where it is another.
     called: Option<String>,
-    /// The start of its arguments, by the names `call` takes.
+    /// The start of its arguments, by the names `call` takes: read through [`Self::shown`].
     arguments: String,
     /// `None` while there is no answer.
     outcome: Option<Result<(), String>>,
     /// Tells its audit row why the gateway stopped it.
     stop: Stop,
+}
+
+impl Made {
+    /// Its arguments, unless the guardrail keeps them from being told.
+    fn shown(&self) -> &str {
+        if self.stop.hides_arguments() { NOT_SHOWN } else { &self.arguments }
+    }
 }
 
 /// What a program did so far.
@@ -422,6 +435,8 @@ where
             };
             let shown = arguments.as_ref().map_or_else(|_| asked.arguments.clone(), |a| json!(a).to_string());
             let stop = Stop::default();
+            // Never sent, so no check reads them: what they hold is not known.
+            stop.hide_arguments(arguments.is_err());
             let i = {
                 let mut journal = journal();
                 journal.unsent = journal.unsent.saturating_sub(1);
@@ -571,12 +586,12 @@ fn calls_made(made: &[Made], arguments: bool) -> String {
         });
         let line = &mut lines[at].1;
         match &m.outcome {
-            Some(Ok(())) => line.answered.push(&m.arguments),
+            Some(Ok(())) => line.answered.push(m.shown()),
             Some(Err(why)) => {
-                line.failed.push(&m.arguments);
+                line.failed.push(m.shown());
                 line.why.get_or_insert(why);
             }
-            None => line.unknown.push(&m.arguments),
+            None => line.unknown.push(m.shown()),
         }
     }
     let (mut out, mut left) = (String::new(), ALL_ARGUMENTS_SHOWN);

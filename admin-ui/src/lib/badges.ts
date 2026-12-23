@@ -2,6 +2,7 @@
 // per `AuditBadge` code. Extends with each new variant added to the enum
 // in `streamscope_core::audit::AuditBadge` — codes are append-only.
 
+import { askOutcomeChip, askOutcomeLabel } from '#lib/askOutcome.js';
 import { formatCost } from './formatters';
 import type { components } from './generated/api-types';
 import type { IconName } from './icons';
@@ -54,6 +55,9 @@ export type BadgeFamily =
 type BadgeRegistryEntry = {
   /** Short user-facing label rendered in the chip. */
   label: string;
+  /** The chip's text when it depends on this badge's own detail. A filter, which
+   *  names the code alone, keeps `label`. */
+  chip?: (badge: AuditBadge) => string;
   /** What the badge means and what to do about it, in the viewer's language.
    *  Required: a badge the server adds does not compile until it has one. */
   help: () => string;
@@ -83,6 +87,7 @@ export const GUARDRAIL_CATEGORY_LABELS: Record<string, string> = {
   prompt_injection: 'prompt injection',
   jailbreak: 'jailbreak',
   pii: 'PII',
+  policy: 'policy',
 };
 
 /** One inline-guardrail finding attached to a rendered conversation event — a
@@ -104,11 +109,29 @@ export function guardrailsTone(gs: Pick<GuardrailInfo, 'outcome'>[]): 'error' | 
   return gs.some((g) => g.outcome === 'blocked') ? 'error' : 'warning';
 }
 
+/** An MCP call's guardrail findings, as a session's timeline carries them: the
+ *  row's own `steps`, then those its badges alone tell. */
+export function guardrailsOfCall(
+  steps: readonly GuardrailInfo[] | null | undefined,
+  badges: readonly AuditBadge[] | null | undefined,
+  target: string,
+): GuardrailInfo[] {
+  const own = steps ?? [];
+  // A step says more than the badge of the same finding, which is left out.
+  const told = (b: AuditBadge) =>
+    (b.code === 'guardrail' && b.categories.length > 0 && b.categories.every((c) => own.some((s) => s.category === c))) ||
+    (b.code === 'guardrail_error' && own.some((s) => s.error === b.reason));
+  return [...own, ...guardrailsOfBadges((badges ?? []).filter((b) => !told(b)), target)];
+}
+
 /** The guardrail findings an audit row's badges state, in the shape a session's
  *  timeline carries them. */
-export function guardrailsOfBadges(badges: readonly AuditBadge[] | null | undefined, target: string): GuardrailInfo[] {
-  const of = { name: 'guardrail:classifier', phase: 'response' as const, target, tool_use_id: '' };
-  return (badges ?? []).flatMap((b): GuardrailInfo[] => {
+function guardrailsOfBadges(badges: readonly AuditBadge[], target: string): GuardrailInfo[] {
+  return badges.flatMap((b): GuardrailInfo[] => {
+    // Personal information is looked for in a call's arguments alone.
+    const of = isPersonalInformation(b)
+      ? { name: 'guardrail:pii', phase: 'request' as const, target, tool_use_id: '' }
+      : { name: 'guardrail:classifier', phase: 'response' as const, target, tool_use_id: '' };
     if (b.code === 'guardrail') {
       return [{ ...of, category: b.categories[0], confidence: b.max_confidence, outcome: b.action === 'block' ? 'blocked' : 'flagged' }];
     }
@@ -117,6 +140,12 @@ export function guardrailsOfBadges(badges: readonly AuditBadge[] | null | undefi
     }
     return [];
   });
+}
+
+/** The finding is about what a tool of the request says of itself, not about a
+ *  message: the step is anchored by `tool:` and names the tool in `target`. */
+export function isToolDescription(g: Pick<GuardrailInfo, 'tool_use_id'>): boolean {
+  return g.tool_use_id.startsWith('tool:');
 }
 
 /** Category-distinct glyph for a guardrail finding, so a stack of findings on
@@ -163,6 +192,7 @@ const ATTENTION_BADGE_CODES: ReadonlySet<AuditBadge['code']> = new Set([
   'modified_not_applied',
   'tool_blocked',
   'tool_block_not_applied',
+  'tool_asked',
   'tool_blocked_overflow',
   'block_overflow',
   'script_error',
@@ -275,6 +305,12 @@ export function parseBadgeFilter(value: string | undefined): BadgeCode[] {
   return [...seen];
 }
 
+/** A guardrail badge that only a personal-information check can have raised. */
+function isPersonalInformation(b: AuditBadge): boolean {
+  if (b.code === 'guardrail') return b.categories.every((c) => c === 'pii');
+  return b.code === 'guardrail_error' && b.reason.startsWith('pii_');
+}
+
 /** Collapse badges to one per code, preserving first-seen order. Several audit
  *  badges legitimately repeat on a single row — e.g. one `tool_blocked` per
  *  blocked call — but the chips are at-a-glance indicators and the
@@ -282,7 +318,10 @@ export function parseBadgeFilter(value: string | undefined): BadgeCode[] {
  *  would throw `each_key_duplicate` and blank the whole list. Render each distinct
  *  code once here; the full per-instance breakdown lives in the kind-specific
  *  detail body. For `agent_alert` the representative kept is the highest-severity
- *  instance (by `level`), so the collapsed chip's tooltip names the worst alert. */
+ *  instance (by `level`), so the collapsed chip's tooltip names the worst alert.
+ *  An MCP call can carry one guardrail badge for its arguments and one for the
+ *  server's answer: the answer's is kept, since the arguments' has a banner of its
+ *  own in the detail and the answer's has only the chip. */
 export function dedupeBadgesByCode(badges: readonly AuditBadge[] | null | undefined): AuditBadge[] {
   const order: AuditBadge['code'][] = [];
   const repr = new Map<AuditBadge['code'], AuditBadge>();
@@ -293,11 +332,13 @@ export function dedupeBadgesByCode(badges: readonly AuditBadge[] | null | undefi
       repr.set(b.code, b);
       continue;
     }
-    // Keep the most-severe agent_alert; every other code keeps first-seen (its
-    // repeated instances are equivalent for the collapsed chip).
+    // Every code not named here keeps first-seen (its repeated instances are
+    // equivalent for the collapsed chip).
     if (b.code === 'agent_alert' && existing.code === 'agent_alert') {
       const better = (AGENT_ALERT_LEVEL_RANK[b.level] ?? 0) > (AGENT_ALERT_LEVEL_RANK[existing.level] ?? 0);
       if (better) repr.set(b.code, b);
+    } else if (isPersonalInformation(existing) && !isPersonalInformation(b)) {
+      repr.set(b.code, b);
     }
   }
   return order.map((c) => repr.get(c) as AuditBadge);
@@ -348,6 +389,14 @@ function guardrailErrorText(reason: string): string {
   // The stored classifier settings do not parse: no classifier was asked.
   if (reason === 'settings') {
     return 'Injection guardrail could not run — the stored classifier settings cannot be read. Save them again under Settings → Guardrail. The per-profile fail-mode decided the outcome; content went unscored.';
+  }
+  // The personal-information detector runs in the gateway: it asks no classifier
+  // and has no fail mode.
+  if (reason === 'pii_incomplete') {
+    return 'The arguments of this tool call were too long or too deep to be read in full for personal information. The part that was not read was not checked, and the call was not refused for it.';
+  }
+  if (reason === 'pii_unfinished') {
+    return 'The personal-information check did not finish. The content was not checked, and it was not withheld for it.';
   }
   return `Injection guardrail detector errored (${reason}) — fail-mode decided the outcome; content went unscored`;
 }
@@ -615,7 +664,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
         [-32503]: 'user oauth refresh failed',
         [-32504]: 'oauth client not configured',
         [-32505]: 'ssrf refused',
-        [-32506]: 'blocked by policy',
+        [-32506]: 'blocked by a tool rule or by the guardrail',
         [-32507]: 'upstream session lost',
         [-32508]: 'upstream configuration unsupported',
         [-32509]: 'upstream input unsupported',
@@ -653,6 +702,16 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       'Upstream sampling/createMessage was answered by the gateway via the LLM pipeline (auth, budgets, audit, transforms) instead of being forwarded to the agent',
     classes: 'bg-(--accent)/15 text-(--accent) border border-(--accent)',
     iconName: 'shield',
+  },
+  tool_asked: {
+    label: 'Ask rule',
+    chip: (b) => (b.code === 'tool_asked' ? askOutcomeChip(b.outcome) : ''),
+    help: () => m.badge_help_tool_asked(),
+    family: 'policy',
+    surfaces: ['mcp'],
+    tooltip: (b) => (b.code === 'tool_asked' ? askOutcomeLabel(b.outcome) : ''),
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
+    iconName: 'user',
   },
   mcp_tool_search: {
     label: 'Via search',
@@ -948,6 +1007,11 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       const cats = b.categories
         .map((c) => GUARDRAIL_CATEGORY_LABELS[c] ?? c)
         .join(', ');
+      if (isPersonalInformation(b)) {
+        return b.action === 'block'
+          ? 'Personal information was found, and the guardrail acted on it: the values were masked, or the tool call was refused.'
+          : 'Personal information was found and only recorded. The content was not changed.';
+      }
       const verb =
         b.action === 'block'
           ? 'blocked (content stripped to a placeholder)'
@@ -1147,11 +1211,14 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     label: 'Already Reported',
     help: () => m.badge_help_guardrail_repeat(),
     family: 'guardrail',
-    surfaces: ['llm'],
+    surfaces: ['llm', 'mcp'],
     tooltip: (b) => {
       if (b.code !== 'guardrail_repeat') return '';
       const cats = b.categories.map((c) => GUARDRAIL_CATEGORY_LABELS[c] ?? c).join(', ');
-      return `This request carries a tool result the guardrail already flagged on the tool call: ${cats}. It is counted there, not here.`;
+      if (b.described) {
+        return `A tool's description was withheld again: ${cats}. The finding is counted on the request that had it first, not here.`;
+      }
+      return `The guardrail already reported this on an earlier call: ${cats}. It is counted there, not here.`;
     },
     classes: 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)',
     iconName: 'shield',

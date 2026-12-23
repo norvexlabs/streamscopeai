@@ -35,7 +35,7 @@ fn tools(names: &[&str]) -> Tools {
     let row = server("git-hub");
     let server = named(&row);
     let schema = json!({"properties": {"from": {"type": "integer"}, "n": {"type": "integer"}}});
-    let found: Vec<_> = names.iter().map(|n| Found { server: &server, tool: json!({"name": n, "inputSchema": schema}) }).collect();
+    let found: Vec<_> = names.iter().map(|n| Found { server: &server, tool: json!({"name": n, "inputSchema": schema}), built_in: false }).collect();
     Tools::new(&found, vec!["jira: sign in first".into()])
 }
 
@@ -243,6 +243,37 @@ async fn a_failed_call_is_an_error_the_program_can_catch() {
     let (ended, made) = run_on(&capacity(), source, &["x"], |_, _| async { Err("blocked by a rule".into()) }).await;
     assert_eq!(ended.result.unwrap().text, "\"blocked by a rule\"");
     assert_eq!(made[0].outcome, Some(Err("blocked by a rule".into())));
+}
+
+/// The number the guardrail found is told to nobody again; the arguments of a call that failed for
+/// another reason are.
+#[tokio::test]
+async fn the_arguments_the_guardrail_refused_are_not_shown() {
+    let source = "for n in [4111, 5500]:\n    try:\n        await git_hub__x(n=n)\n    except RuntimeError:\n        pass";
+    let (_, made) = run_on(&capacity(), source, &["x"], |_, arguments| async move {
+        // As the guardrail's gate does; the answer need not be its own words.
+        let stop = Stop::current();
+        stop.hide_arguments(true);
+        if arguments["n"] != 4111 {
+            stop.hide_arguments(false);
+        }
+        Err("no such page".into())
+    })
+    .await;
+    let journal = Journal { made, unsent: 0, unavailable: Vec::new() };
+    let why = super::told(&End::OutOfTime, &journal).unwrap_err();
+    assert!(!why.contains("4111"), "{why}");
+    assert!(why.contains(&format!("failed: {NOT_SHOWN}; {{\"n\":5500}}")), "{why}");
+}
+
+/// A number too large for JSON's reader fails the call before any check reads it. The value is put
+/// together by the program: its failure quotes the line it wrote.
+#[tokio::test]
+async fn arguments_nothing_could_read_are_not_shown() {
+    let source = "await git_hub__x(card=' '.join(['4111'] * 2), n=10**400)";
+    let (ended, made) = run_on(&capacity(), source, &["x"], |_, _| async { panic!("called") }).await;
+    let why = super::told(&End::Ended(ended), &Journal { made, unsent: 0, unavailable: Vec::new() }).unwrap_err();
+    assert!(why.contains("malformed") && why.contains(NOT_SHOWN) && !why.contains("4111 4111"), "{why}");
 }
 
 #[test]

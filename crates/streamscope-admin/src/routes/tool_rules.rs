@@ -671,6 +671,7 @@ pub async fn update_tool_rule(
         content_changed = true;
         rule.conditions = conditions;
     }
+    let writes_action = body.action.is_some();
     if let Some(action) = body.action {
         content_changed = true;
         rule.action = action;
@@ -740,7 +741,7 @@ pub async fn update_tool_rule(
 
     // Single-row content write, then (if requested) a single-row seq reorder —
     // both inside one tx so a mid-sequence failure rolls back together.
-    write_rule(&mut tx, tenant_id, &updated).await?;
+    write_rule(&mut tx, tenant_id, &updated, writes_action).await?;
     if let Some(new_pos) = body.position {
         reorder_rule(&mut tx, tenant_id, &id, new_pos).await?;
     }
@@ -931,9 +932,13 @@ pub async fn reset_tool_rules(
     // is load-bearing — a reset must not let a user rule reordered to a low `seq`
     // interleave ahead of a builtin). Push every user rule's `seq` above the
     // highest builtin `seq` (`seq` here is one step past the last builtin),
-    // preserving their relative order.
+    // preserving their relative order. A ready-made profile inherits nothing
+    // from the Default: moving only its edited rules would put an edited block
+    // after the classifications it must run before.
     sqlx::query(
-        "UPDATE tool_policy_rules SET seq = seq + $2 WHERE tenant_id = $1 AND NOT is_builtin",
+        "UPDATE tool_policy_rules r SET seq = seq + $2 WHERE tenant_id = $1 AND NOT is_builtin \
+           AND NOT EXISTS (SELECT 1 FROM seeded_profiles s \
+                WHERE s.tenant_id = r.tenant_id AND s.profile_id = r.profile_id)",
     )
     .bind(tenant_id)
     .bind(seq)
@@ -1092,19 +1097,20 @@ pub async fn test_tool_rule(
         // so operators can test rules against named samples without having
         // to declare a profile first. Real evaluation always resolves
         // tool_id from the field-profile registry.
-        let streamscope_core::config::tool_names::ToolName { local: effective_name, mcp_server, .. } =
-            streamscope_core::config::tool_names::resolve_tool_name(
-                name,
-                None,
-                Some(&mcp_names),
-                Some(&field_profiles),
-            );
+        let call = streamscope_core::config::tool_names::resolve_tool_call(
+            name,
+            sample_args,
+            None,
+            Some(&mcp_names),
+            Some(&field_profiles),
+        );
+        let streamscope_core::config::tool_names::ToolName { local: effective_name, mcp_server, .. } = call.tool;
         let synthetic_tool_id = effective_name.to_string();
         let hit = match (rule.phase, rule.scope) {
             (Phase::Response, Scope::ToolCalls) => {
                 let resolver = tool_rules::ToolCallResolver {
                     name: effective_name,
-                    arguments: sample_args,
+                    arguments: call.arguments.as_deref(),
                     field_profiles: Some(&field_profiles),
                     app_id: None,
                     mcp_server,
@@ -1124,7 +1130,7 @@ pub async fn test_tool_rule(
             (Phase::Request, Scope::ToolResults) => {
                 let resolver = tool_rules::ToolResultResolver {
                     name: effective_name,
-                    arguments: sample_args,
+                    arguments: call.arguments.as_deref(),
                     content: body.sample_content.as_deref().unwrap_or(""),
                     field_profiles: Some(&field_profiles),
                     app_id: None,
@@ -1246,6 +1252,10 @@ fn map_validate(result: Result<(), ValidationError>) -> Result<(), ApiError> {
             "outside_sandbox_only is accepted on a block rule only, not on {action:?}"
         ))
         .code(ApiErrorCode::ToolRiskRuleActionInvalid)),
+        Err(ValidationError::AskTakesNoFilter { filter }) => Err(ApiError::bad_request(format!(
+            "an ask rule takes no {filter}: an MCP call does not state it, so the user would not be asked"
+        ))
+        .code(ApiErrorCode::ToolRiskRuleActionInvalid)),
         Err(ValidationError::AmbiguousReplaceAction) => Err(ApiError::bad_request(
             "Replace action must specify at least one of `regex`, `with`, or `drop: true` — \
              omitting all three is almost always unintentional",
@@ -1294,7 +1304,7 @@ impl RuleRow {
             phase: serde_json::from_value(serde_json::Value::String(self.phase))?,
             scope: serde_json::from_value(serde_json::Value::String(self.scope))?,
             conditions: serde_json::from_value(self.conditions)?,
-            action: serde_json::from_value(self.action)?,
+            action: streamscope_core::config::tool_rules::stored_action(self.action)?,
             priority: self.priority,
             model_filter: self.model_filter,
             app_filter: self.app_filter,
@@ -1375,12 +1385,21 @@ pub(crate) async fn load_rules(
 /// executor — the connection's `app.tenant_id` GUC confines the read, so no
 /// explicit tenant bind (the classifier/inventory readers already hold such a
 /// handle). Keep the column list in sync with [`RULE_COLUMNS`] / [`RuleRow`].
+///
+/// The shipped rules of a ready-made profile are left out. These readers match a call against every rule at once, whatever its
+/// workspace: such a profile's classifications are copies of the Default's, and
+/// its blocks would describe calls of workspaces that never chose it. A call it
+/// did block carries its own record. A rule an administrator added there or
+/// changed is read like one on any profile of theirs.
 pub(crate) async fn load_rules_rls(executor: &mut Scoped) -> Result<Vec<ToolRule>, sqlx::Error> {
     let rows = sqlx::query_as::<_, RuleRow>(
         "SELECT rule_id, profile_id, title, description, risk, phase, scope, conditions, action, \
                 priority, model_filter, app_filter, mcp_server_filter, a2a_agent_filter, \
                 outside_sandbox_only, enabled, framework_refs, forked_from, is_builtin \
-         FROM tool_policy_rules WHERE NOT suppressed ORDER BY seq, id",
+         FROM tool_policy_rules r WHERE NOT suppressed \
+           AND NOT (r.is_builtin AND EXISTS (SELECT 1 FROM seeded_profiles s \
+                           WHERE s.tenant_id = r.tenant_id AND s.profile_id = r.profile_id)) \
+         ORDER BY seq, id",
     )
     .fetch_all(executor)
     .await?;
@@ -1547,6 +1566,74 @@ pub(crate) async fn upsert_builtin_rule(
     Ok(())
 }
 
+/// [`upsert_builtin_rule`] for the rules of a ready-made profile, in their order.
+pub(crate) async fn upsert_builtin_rules(
+    conn: &mut Scoped,
+    tenant_id: uuid::Uuid,
+    rules: &[ToolRule],
+    profile_id: uuid::Uuid,
+) -> Result<(), sqlx::Error> {
+    for (seq, rule) in (0i64..).step_by(SEQ_STEP as usize).zip(rules) {
+        upsert_builtin_rule(conn, tenant_id, rule, seq, profile_id).await?;
+    }
+    Ok(())
+}
+
+/// The shipped profile `profile_id` was delivered as, or `None` when it is not
+/// one (or is no longer shipped). Unreadable seeds are an error: the caller would
+/// take the profile for one an administrator made.
+pub(crate) async fn seeded_profile(
+    conn: &mut Scoped,
+    tenant_id: uuid::Uuid,
+    profile_id: uuid::Uuid,
+) -> Result<Option<streamscope_core::config::tool_profile_seed::ToolProfile>, ApiError> {
+    let key: Option<String> =
+        sqlx::query_scalar("SELECT seed_key FROM seeded_profiles WHERE tenant_id = $1 AND profile_id = $2")
+            .bind(tenant_id)
+            .bind(profile_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| {
+                tracing::error!("read seeded tool profile: {e}");
+                ApiError::internal("failed to read the shipped tool profiles")
+            })?;
+    let Some(key) = key else { return Ok(None) };
+    let profiles = crate::seed_loader::SeedLoader::new()
+        .load_tool_profiles()
+        .ok_or_else(|| ApiError::internal("failed to read the shipped tool profiles"))?;
+    Ok(profiles.into_iter().find(|p| p.key == key))
+}
+
+/// Give a ready-made profile its shipped rules back, whatever was edited,
+/// deleted or added on it. Returns the count, or `None` when `profile_id` is not
+/// one (or is no longer shipped): the caller resets it as any other profile.
+pub(crate) async fn reset_seeded_profile(
+    conn: &mut Scoped,
+    tenant_id: uuid::Uuid,
+    profile_id: uuid::Uuid,
+) -> Result<Option<i64>, ApiError> {
+    let failed = |e: sqlx::Error| {
+        tracing::error!("reset seeded tool profile: {e}");
+        ApiError::internal("failed to seed tool rules")
+    };
+    let Some(profile) = seeded_profile(conn, tenant_id, profile_id).await? else { return Ok(None) };
+    let ids: Vec<&str> = profile.rules.iter().map(|r| r.id.as_str()).collect();
+    // By id too: a shipped rule an administrator moved elsewhere comes back. Only
+    // a seeded row: a rule of theirs that has the id is not ours to remove.
+    sqlx::query(
+        "DELETE FROM tool_policy_rules \
+         WHERE tenant_id = $1 AND ((rule_id = ANY($3) AND seeded) OR profile_id = $2)",
+    )
+    .bind(tenant_id)
+    .bind(profile_id)
+    .bind(&ids)
+    .execute(&mut *conn)
+    .await
+    .map_err(failed)?;
+    upsert_builtin_rules(conn, tenant_id, &profile.rules, profile_id).await.map_err(failed)?;
+    Ok(Some(profile.rules.len() as i64))
+}
+
 /// Replace a profile's own tool rules with a fresh copy of the builtin seed set
 /// (the "seed" content adapter — used by reset-to-seed and create-from-seed).
 /// `as_default = true` keeps the original `rule_id`s and `is_builtin = true` (the
@@ -1641,11 +1728,12 @@ async fn write_rule(
     conn: &mut Scoped,
     tenant_id: uuid::Uuid,
     rule: &ToolRule,
+    writes_action: bool,
 ) -> Result<(), ApiError> {
     sqlx::query(
         "UPDATE tool_policy_rules SET \
             profile_id = $3, title = $4, description = $5, risk = $6, phase = $7, scope = $8, \
-            conditions = $9, action = $10, priority = $11, model_filter = $12, app_filter = $13, \
+            conditions = $9, action = CASE WHEN $20 THEN $10 ELSE action END, priority = $11, model_filter = $12, app_filter = $13, \
             mcp_server_filter = $14, a2a_agent_filter = $18, outside_sandbox_only = $19, enabled = $15, \
             framework_refs = $16, is_builtin = $17, updated_at = now() \
          WHERE tenant_id = $1 AND rule_id = $2",
@@ -1669,6 +1757,7 @@ async fn write_rule(
     .bind(rule.is_builtin)
     .bind(rule.a2a_agent_filter.as_deref())
     .bind(rule.outside_sandbox_only)
+    .bind(writes_action)
     .execute(conn)
     .await
     .map_err(|e| {
@@ -1977,4 +2066,3 @@ async fn renumber_rules(
     }
     Ok(())
 }
-

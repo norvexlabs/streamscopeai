@@ -7,6 +7,7 @@
    * "set", a blank field keeps it, and Clear erases it. Values the
    * administrator set are not listed at all.
    */
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { portalApi } from '#lib/portal-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import { portalInputsInitial, portalInputsMissing, portalInputsPatch } from '#lib/mcp/headerInputs.js';
@@ -133,9 +134,7 @@
         <p class="text-xs text-(--text-secondary)">{m.portal_mcp_inputs_then_sign_in()}</p>
       {/if}
       <p class="text-xs text-(--text-secondary)" data-testid="inputs-propagation">{m.portal_mcp_inputs_propagation()}</p>
-      {#if error}
-        <div class="rounded-lg border border-(--error-border) bg-(--error-bg) px-3 py-2 text-xs text-(--error-text)" data-testid="inputs-error">{error}</div>
-      {/if}
+      <FormError message={error} data-testid="inputs-error" />
     </div>
   {/if}
 

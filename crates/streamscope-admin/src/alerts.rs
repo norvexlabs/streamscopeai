@@ -497,7 +497,7 @@ async fn produce_unusable_mcp_upstreams(db: &mut TenantConn, tenant_id: Uuid) {
 /// category. A category-blind count would mislabel a PII redaction as a
 /// prompt-injection (and point the operator at the wrong audit row).
 async fn produce_guardrail_detections(db: &mut TenantConn, tenant_id: Uuid) {
-    let backend = match crate::routes::guardrail::load_backend(db.conn()).await {
+    let flags = match crate::routes::guardrail::load_flags(db.conn()).await {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(tenant_id = %tenant_id, "alert: guardrail settings load failed: {e:?}");
@@ -505,10 +505,10 @@ async fn produce_guardrail_detections(db: &mut TenantConn, tenant_id: Uuid) {
         }
     };
     // Only alarm when the operator opted into the observe-mode alarm
-    // (tenant-wide backend setting). Default off keeps the FP-bake phase silent.
+    // (tenant-wide setting). Default off keeps the FP-bake phase silent.
     // Whether the guardrail is "on" is now per-profile; the detection counts
     // below only exist when it actually ran, so the notify flag is the gate.
-    if !backend.notify_on_detection {
+    if !flags.notify_on_detection {
         return;
     }
 
@@ -545,10 +545,12 @@ enum GuardrailAlarm {
     Injection,
     /// Sensitive-data (PII) detections.
     Pii,
+    /// What a question of the organisation's own found.
+    Policy,
 }
 
 impl GuardrailAlarm {
-    const ALL: [GuardrailAlarm; 2] = [GuardrailAlarm::Injection, GuardrailAlarm::Pii];
+    const ALL: [GuardrailAlarm; 3] = [GuardrailAlarm::Injection, GuardrailAlarm::Pii, GuardrailAlarm::Policy];
 
     /// Which alarm a category belongs to. **Exhaustive over `GuardrailCategory`**
     /// — a new variant fails to compile here until it is assigned an alarm, so a
@@ -559,6 +561,7 @@ impl GuardrailAlarm {
                 GuardrailAlarm::Injection
             }
             GuardrailCategory::Pii => GuardrailAlarm::Pii,
+            GuardrailCategory::Policy => GuardrailAlarm::Policy,
         }
     }
 
@@ -566,6 +569,7 @@ impl GuardrailAlarm {
         match self {
             GuardrailAlarm::Injection => "Prompt-injection detected",
             GuardrailAlarm::Pii => "Sensitive data (PII) detected",
+            GuardrailAlarm::Policy => "Policy violation detected",
         }
     }
 
@@ -574,6 +578,7 @@ impl GuardrailAlarm {
         match self {
             GuardrailAlarm::Injection => "prompt-injection",
             GuardrailAlarm::Pii => "PII",
+            GuardrailAlarm::Policy => "policy violation",
         }
     }
 
@@ -582,6 +587,7 @@ impl GuardrailAlarm {
         match self {
             GuardrailAlarm::Injection => "guardrail_detection",
             GuardrailAlarm::Pii => "pii_detection",
+            GuardrailAlarm::Policy => "policy_detection",
         }
     }
 }

@@ -765,6 +765,25 @@ impl MessagesRequest {
             })
     }
 
+    /// [`Self::system_tool_definitions`], to write to.
+    pub(crate) fn system_tool_definitions_mut(&mut self) -> impl Iterator<Item = &mut Value> {
+        self.messages
+            .iter_mut()
+            .filter(|m| m.role == "system")
+            .filter_map(|m| match &mut m.content {
+                AnthropicContent::Blocks(blocks) => Some(blocks),
+                AnthropicContent::Text(_) => None,
+            })
+            .flatten()
+            .filter_map(|block| match block {
+                ContentBlock::Unknown(value) if value.get("type").and_then(Value::as_str) == Some("tool_addition") => value
+                    .get_mut("tool")
+                    .filter(|t| t.get("type").and_then(Value::as_str) == Some("tool_definition"))
+                    .and_then(|t| t.get_mut("definition")),
+                _ => None,
+            })
+    }
+
     /// The tools the system messages' `tool_addition` / `tool_removal`
     /// blocks name — by reference (`tool_reference`) or, in an addition, by
     /// value (`tool_definition`) — that `should_strip` picks, each once, in

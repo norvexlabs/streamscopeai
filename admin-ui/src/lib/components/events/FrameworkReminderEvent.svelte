@@ -28,6 +28,7 @@
 <div class="rounded-xl border border-dashed border-(--text-secondary) bg-(--bg-secondary)/30 overflow-hidden {prior ? 'opacity-40' : ''}">
   <button
     onclick={() => (expanded = !expanded)}
+    aria-expanded={expanded}
     class="w-full flex items-center gap-2 px-4 py-2 text-left hover:bg-(--bg-elevated) transition-colors"
   >
     <span class="inline-block text-[10px] transition-transform {expanded ? 'rotate-90' : ''} text-(--text-secondary)">&#9654;</span>

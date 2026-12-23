@@ -14,7 +14,7 @@
 //!
 //! | Capability                                          | macOS native outcome |
 //! | --------------------------------------------------- | -------------------- |
-//! | FS read allow + targeted deny (secret subpaths)     | **enforced** (`file-read*` clauses); preferences readable through cfprefsd's shared memory (`apple.cfprefs.` segments), never writable |
+//! | FS read allow + targeted deny (secret subpaths, the CLI's own config folder but the run's certificates) | **enforced** (`file-read*` clauses); preferences readable through cfprefsd's shared memory (`apple.cfprefs.` segments), never writable |
 //! | FS write confined to the project + agent state dirs | **enforced** (`file-write*` clauses) — every temp variable names the run's private scratch dir (`sandbox::scratch`); the per-user folders tree runtimes reach through `confstr` is pinned to the *current user's* `/private/var/folders/<2>/<8>` subtree (parent of canonicalized `$TMPDIR`), not the whole per-host parent |
 //! | TCP egress pinned to one loopback guard port        | **enforced** at `connect()` (EPERM) |
 //! | UDP egress pinned to one loopback guard port        | **enforced** at `sendto()` (EPERM) — `socket(AF_INET, SOCK_DGRAM)` itself is permitted, irrelevant since no packet escapes |
@@ -173,27 +173,31 @@ fn profile_with_ttys(
     // The shared read list's files inside a Seatbelt-only deny (`~/.ssh`'s
     // config and known hosts), read again as on Linux. After every deny, since
     // the last match wins; a file only, never a tree, and never one a shared
-    // deny names — at the path written and in its folder's real path, with
-    // each link below the home on the way (`~/.ssh` itself) readable so that
-    // it can be followed: the folder it leads to stays denied.
+    // deny names.
     let home = crate::state::home_dir().ok();
     for s in seatbelt_reallowed() {
         let path = expand_tilde(s).with_context(|| format!("the native sandbox can't expand {s:?} (HOME may be unset)"))?;
-        push_allow_read_file(&mut p, &path);
-        // The folders on the way resolved, never the file: a link at the
-        // file's own name is followed to its target, which stays denied in
-        // `~/.ssh` (a `known_hosts` → `deploy_key` is not re-allowed).
-        if let (Some(dir), Some(name)) = (path.parent(), path.file_name())
-            && let Some(real_dir) = real_path(dir)
-        {
-            push_allow_read_file(&mut p, &real_dir.join(name));
-        }
-        if let Some(home) = &home {
-            for link in path.ancestors().skip(1).take_while(|a| a.starts_with(home) && a != home) {
-                if link.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-                    push_allow_read_file(&mut p, link);
-                }
-            }
+        push_allow_file_in_denied(&mut p, &path);
+    }
+    // The CLI's own configuration folder — the sign-in, every tool's key, the
+    // approvals of project network choices — is denied whole, where it is and
+    // where it usually is (another shell's `ssai` may keep its sign-in there).
+    // Then the certificate files are read again, those alone.
+    let config = std::path::absolute(crate::state::config_dir()?).context("locate the CLI's configuration folder")?;
+    let usual = home.as_ref().map(|h| h.join(".config").join("streamscopeai"));
+    let own: Vec<PathBuf> = std::iter::once(config).chain(usual).flat_map(|d| real_path(&d).into_iter().chain([d])).collect();
+    for dir in &own {
+        // The folder alone, not `push_deny_read`'s name prefix: a link may lead
+        // to a short name with the developer's own folders beside it.
+        p.push_str(&format!("(deny file-read* (subpath \"{}\"))\n", sbpl_escape(&dir.to_string_lossy())));
+    }
+    // The gateway's, also in a run given another bundle (`--ca-file`): the
+    // developer's shell files and the tools' own point at them by name.
+    let gateway = [crate::state::gateway_bundle_file(), crate::state::gateway_ca_file()];
+    for ca in spec.ca_files.iter().chain(gateway.iter().flatten()) {
+        let ca = std::path::absolute(ca).with_context(|| format!("locate {}", ca.display()))?;
+        if own.iter().any(|dir| ca.starts_with(dir)) {
+            push_allow_file_in_denied(&mut p, &ca);
         }
     }
     let mut writes: Vec<String> = vec![
@@ -221,8 +225,18 @@ fn profile_with_ttys(
         );
     }
     writes.extend(project.extra_rw.iter().map(|d| d.to_string_lossy().into_owned()));
-    for w in writes {
-        push_allow_write(&mut p, &w);
+    for w in &writes {
+        push_allow_write(&mut p, w);
+    }
+    // Never the CLI's own folder, which a run started in the home (or with
+    // `XDG_CONFIG_HOME` in the project) would hold among its writes.
+    for dir in &own {
+        p.push_str(&format!("(deny file-write* (subpath \"{}\"))\n", sbpl_escape(&dir.to_string_lossy())));
+        // Nor a folder above it renamed: under another name, nothing here
+        // would hold it. What those folders hold beside it stays writable.
+        for above in dir.ancestors().skip(1).filter(|a| writes.iter().any(|w| a.starts_with(w))) {
+            p.push_str(&format!("(deny file-write* (literal \"{}\"))\n", sbpl_escape(&above.to_string_lossy())));
+        }
     }
     // What the agent must not change inside the writable project (`protect`):
     // after every write allow, since the last match wins.
@@ -329,6 +343,26 @@ fn seatbelt_reallowed() -> impl Iterator<Item = &'static str> {
 /// `(allow file-read* (literal …))` for one path: the file, or the link, alone.
 fn push_allow_read_file(p: &mut String, path: &Path) {
     p.push_str(&format!("(allow file-read* (literal \"{}\"))\n", sbpl_escape(&path.to_string_lossy())));
+}
+
+/// Read `path` again, a file inside a folder denied above: as written and in
+/// its folder's real path, with each link on the way readable so that it can
+/// be followed; the folder it leads to stays denied.
+fn push_allow_file_in_denied(p: &mut String, path: &Path) {
+    push_allow_read_file(p, path);
+    // The folders on the way resolved, never the file: a link at the file's
+    // own name is followed to its target, which stays denied in the same
+    // folder (a `known_hosts` → `deploy_key` is not re-allowed).
+    if let (Some(dir), Some(name)) = (path.parent(), path.file_name())
+        && let Some(real_dir) = real_path(dir)
+    {
+        push_allow_read_file(p, &real_dir.join(name));
+    }
+    for link in path.ancestors().skip(1) {
+        if link.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+            push_allow_read_file(p, link);
+        }
+    }
 }
 
 /// `path` where a read really reaches it, when that differs: its longest
@@ -641,6 +675,35 @@ mod tests {
         assert_eq!(prof.matches("(allow file-read* (literal \"/private/tmp/fake-home/.ssh").count(), 2, "{prof}");
         assert!(!prof.contains("(allow file-read* (subpath \"/private/tmp/fake-home/.ssh"), "{prof}");
         assert_eq!(seatbelt_reallowed().collect::<Vec<_>>(), ["~/.ssh/config", "~/.ssh/known_hosts"]);
+    }
+
+    /// The CLI's configuration folder is denied, and only the certificate
+    /// files the run was handed are read in it, after the deny; one outside it
+    /// needs no clause.
+    #[test]
+    fn the_clis_folder_is_unreadable_but_for_the_runs_certificates() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        // SAFETY: serialized via ENV_LOCK.
+        unsafe { std::env::set_var("HOME", "/private/tmp/fake-home"); }
+        let own = crate::state::config_dir().unwrap();
+        let mut spec = sample_spec();
+        spec.ca_files = vec![own.join("gateway-bundle.pem"), PathBuf::from("/etc/ssl/other.pem")];
+        let prof = profile(&spec, &[12345], Path::new(SCRATCH), &ProjectGrants::default()).unwrap();
+        let own = own.to_string_lossy();
+        let deny = prof.rfind(&format!("(deny file-read* (subpath \"{own}\"))")).expect("denied whole");
+        assert!(prof.contains("(deny file-read* (subpath \"/private/tmp/fake-home/.config/streamscopeai\"))"), "{prof}");
+        assert!(!prof.contains(&format!("(deny file-read* (regex #\"^{}", profiles::seatbelt_deny_regex(&own))), "a name beside it is read: {prof}");
+        let allow = prof.find(&format!("(allow file-read* (literal \"{own}/gateway-bundle.pem\"))")).expect("the bundle is read");
+        assert!(allow > deny, "{prof}");
+        assert_eq!(prof.matches(&format!("(allow file-read* (literal \"{own}")).count(), 1, "{prof}");
+        assert!(!prof.contains("/etc/ssl/other.pem"), "{prof}");
+        // Nor written, after every write allow: a run started in the home
+        // would hold it.
+        let held = prof.find(&format!("(deny file-write* (subpath \"{own}\"))")).expect("held");
+        assert!(held > prof.rfind("(allow file-write*").unwrap(), "{prof}");
+        // The control: a run handed no certificate reads nothing there.
+        let prof = profile(&sample_spec(), &[12345], Path::new(SCRATCH), &ProjectGrants::default()).unwrap();
+        assert!(!prof.contains(&format!("(allow file-read* (literal \"{own}")), "{prof}");
     }
 
     /// A home whose `~/.ssh` links to a dotfiles folder: `real` (canonical).

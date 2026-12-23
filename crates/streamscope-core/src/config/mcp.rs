@@ -527,7 +527,8 @@ impl McpConfig {
                     })
                 })
                 .collect(),
-        ));
+        )
+        .with_merged(virtual_servers.values().filter(|vs| vs.merged.is_some()).map(|vs| vs.slug.clone()).collect()));
 
         Self {
             upstream_servers,

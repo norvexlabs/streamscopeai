@@ -217,7 +217,7 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
         .and_then(|r| r.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|v| match serde_json::from_value::<streamscope_core::config::tool_rules::Rule>(v.clone()) {
+                .filter_map(|v| match streamscope_core::config::tool_rules::stored_rule(v.clone()) {
                     Ok(r) => Some(r),
                     Err(e) => {
                         tracing::warn!(error = %e, raw = %v, "skipping tool_rules rule that failed to deserialize");
@@ -306,83 +306,48 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
             &standalone_ids,
         );
 
-    // Guardrail: the tenant-wide backend (`system_settings.guardrail`, a
-    // `GuardrailBackendSettings`) folded with each reachable guardrail
-    // profile's policy (`system_settings.guardrail_profiles[<id>]`, default when
-    // absent) into one resolved `GuardrailSettings` per profile.
-    let (guardrail_by_profile, guardrail_default) = {
-        // Backend.
-        let backend = streamscope_core::guardrail::GuardrailBackendSettings::from_stored(s.get("guardrail"));
-        // Per-profile policy map (id → GuardrailPolicy); absent/invalid → none.
-        let policies: std::collections::HashMap<uuid::Uuid, streamscope_core::guardrail::GuardrailPolicy> = s
-            .get("guardrail_profiles")
-            .and_then(|v| v.as_object())
-            .map(|obj| {
-                obj.iter()
-                    .filter_map(|(k, v)| {
-                        let id = uuid::Uuid::parse_str(k).ok()?;
-                        match serde_json::from_value::<streamscope_core::guardrail::GuardrailPolicy>(v.clone()) {
-                            Ok(p) => Some((id, p)),
-                            Err(e) => {
-                                tracing::warn!(error = %e, profile = %k, "skipping invalid guardrail policy");
-                                None
-                            }
-                        }
-                    })
-                    .collect()
+    // Guardrail: the tenant's detectors with each reachable profile's values,
+    // the Default's locks applied to every one of them and to a workspace set to Off. Settled here once: a request reads the
+    // values and never whose they are.
+    let (guardrail_by_profile, guardrail_default, guardrail_off) = {
+        use streamscope_core::guardrail::checks::{GuardrailProfileOwn, Place, settle};
+        use streamscope_core::guardrail::{Detectors, GuardrailFlags, GuardrailSettings};
+        let flags = GuardrailFlags::from_stored(s.get("guardrail"));
+        // Each credential is opened once, whichever checks ask its detector.
+        let detectors = Detectors::open(&resp.detectors, streamscope_core::crypto::get_encryption_key().as_ref())
+            .with_questions(&resp.questions);
+        let unknown = unknown_guardrail_checks(&resp.guardrail_profiles);
+        if !unknown.is_empty() {
+            tracing::error!(
+                checks = %unknown.join(", "),
+                "the configuration holds guardrail checks this build does not know: they do not run"
+            );
+        }
+        let own_of = |pid: uuid::Uuid| -> Option<&GuardrailProfileOwn> {
+            resp.guardrail_profiles.iter().find(|own| own.profile_id == pid)
+        };
+        let default_id = default_profiles.get(&ProfileKind::Guardrail).copied();
+        let default_own = default_id.and_then(own_of);
+        let settled = |own: Option<&GuardrailProfileOwn>, place: Place| {
+            GuardrailSettings::resolve(&flags, &settle(own, default_own, place), &detectors)
+        };
+        // Every reachable guardrail profile (default ∪ assigned), one that owns
+        // nothing included: a Layered one follows the Default, any other runs
+        // the built-in checks.
+        let by_profile: std::collections::HashMap<uuid::Uuid, GuardrailSettings> = reachable_of_kind(ProfileKind::Guardrail)
+            .into_iter()
+            .map(|pid| {
+                let place = if Some(pid) == default_id {
+                    Place::Default
+                } else if standalone_ids.contains(&pid) {
+                    Place::Standalone
+                } else {
+                    Place::Layered
+                };
+                (pid, settled(own_of(pid), place))
             })
-            .unwrap_or_default();
-
-        // A hosted classifier's credential, opened once for the endpoint the
-        // backend names (absent unless sealed for that protocol and host).
-        let credential = streamscope_core::guardrail::VendorCredential::open(
-            s.get(streamscope_core::guardrail::GUARDRAIL_CREDENTIAL_KEY),
-            streamscope_core::crypto::get_encryption_key().as_ref(),
-            &backend,
-        );
-        // Resolve a profile's policy under the Default-as-base model. The Default
-        // (and any Standalone) uses its own row, falling back to the default
-        // policy when absent. A Layered profile with no own row INHERITS the
-        // Default guardrail profile's policy (its diff is whole-policy: inherit, or
-        // carry a full own row that overrides).
-        let default_guardrail_id = default_profiles.get(&ProfileKind::Guardrail).copied();
-        let policy_for = |pid: &uuid::Uuid| -> streamscope_core::guardrail::GuardrailPolicy {
-            if let Some(own) = policies.get(pid) {
-                return own.clone();
-            }
-            let is_layered =
-                Some(*pid) != default_guardrail_id && !standalone_ids.contains(pid);
-            if is_layered
-                && let Some(did) = default_guardrail_id
-                && let Some(def) = policies.get(&did)
-            {
-                return def.clone();
-            }
-            streamscope_core::guardrail::GuardrailPolicy::default()
-        };
-        // Bucket every reachable guardrail profile (default ∪ assigned), even if it
-        // has no stored policy (→ inherited/default), mirroring tool buckets.
-        let by_profile: std::collections::HashMap<uuid::Uuid, streamscope_core::guardrail::GuardrailSettings> =
-            reachable_of_kind(ProfileKind::Guardrail)
-                .iter()
-                .map(|pid| {
-                    (
-                        *pid,
-                        streamscope_core::guardrail::GuardrailSettings::resolve(&backend, &policy_for(pid), &credential),
-                    )
-                })
-                .collect();
-        // Fallback for a workspace that resolves to no guardrail profile: backend
-        // folded with the default profile's policy (or a default policy).
-        let default = match default_guardrail_id {
-            Some(pid) => streamscope_core::guardrail::GuardrailSettings::resolve(&backend, &policy_for(&pid), &credential),
-            None => streamscope_core::guardrail::GuardrailSettings::resolve(
-                &backend,
-                &streamscope_core::guardrail::GuardrailPolicy::default(),
-                &credential,
-            ),
-        };
-        (by_profile, default)
+            .collect();
+        (by_profile, settled(default_own, Place::Default), settled(None, Place::OffUnderLocks))
     };
 
     streamscope_core::config::TenantConfig {
@@ -536,6 +501,7 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
         // (computed above with the rest of the guardrail folding).
         guardrail_by_profile,
         guardrail_default,
+        guardrail_off,
         // The two public URLs ship as **resolved** values on `ConfigResponse`
         // — admin-api collapses the SYSTEM-default-with-tenant-override
         // layering at snapshot time so the proxy never has to think about
@@ -545,6 +511,7 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
         admin_public_url: resp.admin_public_url.clone(),
         api_public_url: resp.api_public_url.clone(),
         default_workspace_id: resp.default_workspace_id,
+        agent_workspace_id: resp.agent_workspace_id,
         loop_guard: resp.loop_guard,
         workspace_sandbox: resp.workspace_sandbox.clone(),
         workspace_loop_guard: resp.workspace_loop_guard.clone(),
@@ -565,6 +532,15 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
             }
         },
     }
+}
+
+/// The stored checks this build does not run, each with its profile: a later
+/// release's, or a hand edit.
+fn unknown_guardrail_checks(profiles: &[streamscope_core::guardrail::checks::GuardrailProfileOwn]) -> Vec<String> {
+    profiles
+        .iter()
+        .flat_map(|own| own.checks.iter().filter(|c| !c.is_known()).map(|c| format!("{} {}/{}", own.profile_id, c.kind, c.check)))
+        .collect()
 }
 
 /// A tenant's live keys, by the raw SHA-256 of the key; a body naming one by
@@ -1192,6 +1168,10 @@ pub(crate) mod tests {
             admin_public_url: None,
             api_public_url: None,
             default_workspace_id: None,
+            agent_workspace_id: None,
+            guardrail_profiles: Vec::new(),
+            detectors: Vec::new(),
+            questions: Vec::new(),
             workspace_profiles: Vec::new(),
             default_profiles: Vec::new(),
             profile_modes: Vec::new(),
@@ -1419,6 +1399,10 @@ pub(crate) mod tests {
             admin_public_url: None,
             api_public_url: None,
             default_workspace_id: None,
+            agent_workspace_id: None,
+            guardrail_profiles: Vec::new(),
+            detectors: Vec::new(),
+            questions: Vec::new(),
             workspace_profiles: Vec::new(),
             default_profiles: Vec::new(),
             profile_modes: Vec::new(),
@@ -1693,6 +1677,10 @@ pub(crate) mod tests {
             admin_public_url: None,
             api_public_url: None,
             default_workspace_id: None,
+            agent_workspace_id: None,
+            guardrail_profiles: Vec::new(),
+            detectors: Vec::new(),
+            questions: Vec::new(),
             workspace_profiles: Vec::new(),
             default_profiles: Vec::new(),
             profile_modes: Vec::new(),
@@ -1748,6 +1736,154 @@ pub(crate) mod tests {
             assert_eq!(enforcing.effective_tool_enforcement(ws), Enforce);
         }
         assert_eq!(enforcing.effective_tool_enforcement(id(12)), Observe);
+    }
+
+    /// Every workspace runs its profile's values under the Default's locks: a
+    /// Layered one follows the Default, an Off one runs what is locked, and the
+    /// Agent workspace nothing.
+    #[test]
+    fn each_workspace_gets_its_profiles_checks_under_the_locks() {
+        use streamscope_core::config::ProfileKind;
+        use streamscope_core::guardrail::checks::{GuardrailProfileOwn, StoredCheck, StoredStep};
+        use streamscope_core::guardrail::{CheckKind, CheckMode, Checkpoint, GuardrailSettings, StoredDetector};
+        let id = |n: u128| uuid::Uuid::from_u128(n);
+        let row = |kind: CheckKind, at: Checkpoint, mode, locked| StoredCheck {
+            check: at.as_str().to_string(),
+            kind: kind.as_str().to_string(),
+            mode: Some(mode),
+            on_error: None,
+            locked,
+            steps: vec![],
+        };
+        let (default, follows, standalone) = (id(1), id(2), id(3));
+        let kind = ProfileKind::Guardrail;
+        let mut resp = make_response(vec![]);
+        // The keys an edge of the previous release reads make no check here.
+        resp.settings.insert("guardrail".to_string(), serde_json::json!({ "classifier_url": "http://old.test" }));
+        let detector = |n: u128, protocol: &str| StoredDetector {
+            id: id(n),
+            name: format!("d{n}"),
+            protocol: protocol.to_string(),
+            url: format!("http://d{n}.test"),
+            model: None,
+            encrypted_credential: None,
+            timeout_ms: 2000,
+            max_windows: 6,
+            max_windows_content: 32,
+            revision: 1,
+            is_guardrail_default: n == 20,
+        };
+        resp.detectors = vec![detector(20, "guardrail_check"), detector(21, "guardrail_check"), detector(22, "one_day")];
+        resp.default_profiles = vec![(kind, default)];
+        resp.profile_modes = vec![(default, kind, true), (follows, kind, false), (standalone, kind, true)];
+        resp.workspace_profiles = vec![
+            (id(10), kind, Some(follows)),
+            (id(11), kind, Some(standalone)),
+            (id(12), kind, None),
+            (id(13), kind, None),
+        ];
+        resp.agent_workspace_id = Some(id(13));
+        resp.guardrail_profiles = vec![
+            GuardrailProfileOwn {
+                profile_id: default,
+                checks: vec![
+                    row(CheckKind::Injection, Checkpoint::UserMessages, CheckMode::Enforce, true),
+                    row(CheckKind::Injection, Checkpoint::McpResults, CheckMode::Observe, false),
+                ],
+                ..Default::default()
+            },
+            GuardrailProfileOwn {
+                profile_id: standalone,
+                checks: vec![row(CheckKind::Injection, Checkpoint::UserMessages, CheckMode::Off, false)],
+                ..Default::default()
+            },
+        ];
+        let cfg = build_tenant_config(&resp);
+        // The user's messages, enforced; what MCP servers answered, read; the
+        // user's personal information, looked for.
+        let does = |ws| {
+            let of: &GuardrailSettings = cfg.effective_guardrail(ws);
+            (
+                of.injection(Checkpoint::UserMessages).map(|c| c.enforces()),
+                of.injection(Checkpoint::McpResults).is_some(),
+                of.pii(Checkpoint::UserMessages).is_some(),
+            )
+        };
+        assert_eq!(does(id(99)), (Some(true), true, true), "a workspace on the Default");
+        assert_eq!(does(id(10)), (Some(true), true, true), "a Layered profile that owns nothing");
+        assert_eq!(does(id(11)), (Some(true), false, true), "a Standalone one: its own, and the lock");
+        assert_eq!(does(id(12)), (Some(true), false, false), "Off: the lock alone");
+        assert_eq!(does(id(13)), (None, false, false), "the Agent workspace");
+        // A profile no workspace of the body names, or a kind never set, is the Default's.
+        assert_eq!(cfg.guardrail_default, *cfg.effective_guardrail(id(99)));
+
+        // A locked check asks whom the Default says, another the profile's pick;
+        // one this build cannot read is asked in vain, never left out.
+        let asks = |cfg: &streamscope_core::config::TenantConfig, ws, at| cfg.effective_guardrail(ws).injection(at).map(|c| (c.classifier().url, c.classifier().unreadable));
+        let pick = |n: u128| vec![StoredStep { step: 1, detector_id: id(n), clean_below: None, flag_from: None }];
+        resp.guardrail_profiles[1].checks[0].steps = pick(21);
+        resp.guardrail_profiles[1].checks.push(StoredCheck { steps: pick(21), ..row(CheckKind::Injection, Checkpoint::WebPages, CheckMode::Observe, false) });
+        resp.guardrail_profiles[1].checks.push(StoredCheck { steps: pick(22), ..row(CheckKind::Injection, Checkpoint::McpResults, CheckMode::Observe, false) });
+        let picked = build_tenant_config(&resp);
+        assert_eq!(asks(&picked, id(11), Checkpoint::UserMessages), Some(("http://d20.test".to_string(), false)));
+        assert_eq!(asks(&picked, id(11), Checkpoint::WebPages), Some(("http://d21.test".to_string(), false)));
+        assert_eq!(asks(&picked, id(11), Checkpoint::McpResults).map(|(_, unreadable)| unreadable), Some(true));
+        assert_eq!(asks(&picked, id(99), Checkpoint::McpResults), Some(("http://d20.test".to_string(), false)));
+        // A question is asked of the decision model its check names, and one
+        // with nobody to ask is asked in vain: never the default detector.
+        let asked = id(30);
+        resp.questions = vec![streamscope_core::decision::StoredQuestion {
+            id: asked, name: "Billing".into(), kind: "noul".into(), instructions: "Is it billing?".into(), criteria: None, counts: None,
+        }];
+        resp.detectors.push(detector(23, "decision"));
+        let model = |flag_from| vec![StoredStep { step: 1, detector_id: id(23), clean_below: None, flag_from }];
+        let mut reads = |steps: Vec<StoredStep>| {
+            let question = StoredCheck { steps, ..row(CheckKind::Question(asked), Checkpoint::McpResults, CheckMode::Enforce, false) };
+            resp.guardrail_profiles[1].checks.retain(|c| c.kind != question.kind);
+            resp.guardrail_profiles[1].checks.push(question);
+            let cfg = build_tenant_config(&resp);
+            let found = cfg.effective_guardrail(id(11)).reads(Checkpoint::McpResults);
+            let [_, question] = &found[..] else { panic!("the question, beside prompt injection: {found:?}") };
+            assert_eq!(question.kind(), CheckKind::Question(asked));
+            let asks = question.classifier();
+            (asks.url, asks.unreadable, asks.threshold)
+        };
+        assert_eq!(reads(model(Some(0.3))), ("http://d23.test".to_string(), false, 0.3));
+        for nobody in [vec![], model(None), pick(21)] {
+            assert!(reads(nobody.clone()).1, "{nobody:?}");
+        }
+        assert_eq!(asks(&build_tenant_config(&resp), id(99), Checkpoint::McpResults), Some(("http://d20.test".to_string(), false)));
+        resp.guardrail_profiles[1].checks.pop();
+        // A tenant with no detector reads nothing.
+        let detectors = std::mem::take(&mut resp.detectors);
+        resp.guardrail_profiles[1].checks.truncate(1);
+        assert_eq!(asks(&build_tenant_config(&resp), id(99), Checkpoint::UserMessages), None);
+        resp.detectors = detectors;
+
+        // Nothing locked: Off reads nothing.
+        resp.guardrail_profiles[0].checks[0].locked = false;
+        let cfg = build_tenant_config(&resp);
+        assert!(!cfg.effective_guardrail(id(12)).request_checks().any());
+        assert_eq!(cfg.effective_guardrail(id(11)).injection(Checkpoint::UserMessages), None);
+    }
+
+    #[test]
+    fn a_stored_check_this_build_does_not_know_is_named() {
+        use streamscope_core::guardrail::checks::{GuardrailProfileOwn, StoredCheck};
+        let row = |kind: &str, check: &str| StoredCheck {
+            check: check.to_string(),
+            kind: kind.to_string(),
+            mode: None,
+            on_error: None,
+            locked: false,
+            steps: vec![],
+        };
+        let id = uuid::Uuid::from_u128(7);
+        let own = |checks| vec![GuardrailProfileOwn { profile_id: id, checks, ..Default::default() }];
+        assert!(unknown_guardrail_checks(&own(vec![row("injection", "user_messages")])).is_empty());
+        // A kind, a place, and a pair that does not exist.
+        let unknown = own(vec![row("toxicity", "user_messages"), row("pii", "user_messages"), row("pii", "web_pages")]);
+        assert_eq!(unknown_guardrail_checks(&unknown), [format!("{id} toxicity/user_messages"), format!("{id} pii/web_pages")]);
     }
 
     /// Two tenants whose bodies carry the same profiles and registry share
@@ -1820,6 +1956,10 @@ pub(crate) mod tests {
             admin_public_url: None,
             api_public_url: None,
             default_workspace_id: None,
+            agent_workspace_id: None,
+            guardrail_profiles: Vec::new(),
+            detectors: Vec::new(),
+            questions: Vec::new(),
             workspace_profiles: Vec::new(),
             default_profiles: Vec::new(),
             profile_modes: Vec::new(),
@@ -1881,6 +2021,10 @@ pub(crate) mod tests {
             admin_public_url: None,
             api_public_url: None,
             default_workspace_id: None,
+            agent_workspace_id: None,
+            guardrail_profiles: Vec::new(),
+            detectors: Vec::new(),
+            questions: Vec::new(),
             workspace_profiles: Vec::new(),
             default_profiles: Vec::new(),
             profile_modes: Vec::new(),

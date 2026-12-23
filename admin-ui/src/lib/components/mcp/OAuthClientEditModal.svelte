@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
@@ -123,11 +124,7 @@
 
 {#if open}
   <Modal {open} title={editing ? 'Edit OAuth Client' : 'New OAuth Client'} {onclose} onCloseRequest={dirty.confirmDiscard}>
-    {#if formError}
-      <div class="bg-(--error-bg) border border-(--error-border) text-(--error-text) p-2 rounded-sm mb-3 text-sm">
-        {formError}
-      </div>
-    {/if}
+    <FormError message={formError} class="mb-3" />
     {#if createdClientId}
       <div class="bg-(--success-bg) border border-(--success-border) text-(--text-primary) p-3 rounded-sm mb-3 space-y-2">
         <div class="text-sm font-semibold text-(--text-primary)">OAuth client registered.</div>
@@ -189,7 +186,7 @@
       {#if !createdClientId}
         <button
           type="button"
-          class="px-3 py-1 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) rounded-lg text-sm font-medium"
+          class="btn-primary px-3 py-1"
           onclick={save}>Save</button>
       {/if}
     </div>

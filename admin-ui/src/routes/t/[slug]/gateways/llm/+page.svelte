@@ -1,4 +1,6 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import Switch from '#lib/components/forms/Switch.svelte';
   import { fromAction } from 'svelte/attachments';
   import { focusTrap } from '#lib/actions/focusTrap.js';
   import { adminApi } from '#lib/api-client.js';
@@ -37,6 +39,7 @@
   import Callout from '#lib/components/Callout.svelte';
   import Modal from '#lib/components/Modal.svelte';
   import PresetEditor from '#lib/components/PresetEditor.svelte';
+  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import ImpactModal from '#lib/components/ImpactModal.svelte';
   import FilterInput from '#lib/components/FilterInput.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
@@ -44,6 +47,7 @@
   import { goto } from '$app/navigation';
   import { thref } from '#lib/tenant.js';
   import ProviderIcon from '#lib/components/ProviderIcon.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import Spinner from '#lib/components/Spinner.svelte';
   import CapabilityInheritSelect from '#lib/components/CapabilityInheritSelect.svelte';
   import RatesEditor from '#lib/components/RatesEditor.svelte';
@@ -934,8 +938,38 @@
     }
   }
 
+  // What the open confirmation deletes, copied when it opens: a reload of the
+  // lists meanwhile changes neither its text nor its target.
+  let pendingDelete = $state<{ title: string; message: string; confirmLabel: string; run: () => Promise<void> } | null>(null);
+
+  function confirmPendingDelete() {
+    const pending = pendingDelete;
+    pendingDelete = null;
+    void pending?.run();
+  }
+
+  function askDeleteRoute(provider: DownstreamProvider, route: DownstreamRoute) {
+    const alias = route.alias || '--';
+    pendingDelete = {
+      title: provider.byok ? 'Delete override' : 'Delete route',
+      message: provider.byok
+        ? `Delete the override "${alias}" of "${provider.name}"? Its settings are lost, and it no longer redirects the model to your own upstream.`
+        : `Delete the route "${alias}" to ${route.upstream_model || 'no model'} from "${provider.name}"? Its settings are lost, and requests for the alias no longer reach this model through it.`,
+      confirmLabel: 'Delete',
+      run: () => handleDeleteRoute(provider.id, route.id),
+    };
+  }
+
+  function askDeletePassthrough(provider: DownstreamProvider, policy: RoutePolicyRow) {
+    pendingDelete = {
+      title: 'Remove forwarded path',
+      message: `Remove the forwarded path "${policy.path_pattern}" from "${provider.name}"? Requests to it are no longer forwarded by this rule.`,
+      confirmLabel: 'Remove',
+      run: () => handleDeletePassthrough(provider.id, policy.id),
+    };
+  }
+
   async function handleDeleteRoute(providerId: string, routeId: string) {
-    if (!confirm('Delete this route?')) return;
     routeError = '';
     try {
       const { error: err } = await adminApi.DELETE('/api/v1/admin/downstream-providers/{id}/routes/{route_id}', { params: { path: { id: providerId, route_id: routeId } } });
@@ -1028,7 +1062,6 @@
   }
 
   async function handleDeletePassthrough(providerId: string, policyId: string) {
-    if (!confirm('Remove this forwarded path?')) return;
     passthroughError = { ...passthroughError, [providerId]: '' };
     const { error: err } = await adminApi.DELETE('/api/v1/admin/route-policies/{id}', {
       params: { path: { id: policyId } },
@@ -1700,9 +1733,7 @@
         </p>
       {/if}
       <p class="text-xs text-(--error) text-center mt-3">This action cannot be undone.</p>
-      {#if deleteError}
-        <div class="mt-3 px-3 py-2 bg-(--error)/10 border border-(--error) rounded-lg text-xs text-(--error)">{deleteError}</div>
-      {/if}
+      <FormError message={deleteError} class="mt-3" />
       <div class="flex gap-3 mt-6">
         <button onclick={cancelDelete} class="flex-1 px-4 py-2.5 rounded-lg border border-(--border) text-sm font-medium text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors">Cancel</button>
         <button onclick={executeDelete} disabled={deleting} class="flex-1 px-4 py-2.5 rounded-lg bg-(--error) hover:bg-(--error)/85 text-(--error-fg) text-sm font-medium transition-colors disabled:opacity-50 flex items-center justify-center gap-2">
@@ -1726,9 +1757,7 @@
       <h3 class="text-lg font-semibold text-(--text-primary) text-center">Disable All Models?</h3>
       <p class="text-sm text-(--text-secondary) text-center mt-2">This will disable all <strong>{bulkModelConfirm.modelCount}</strong> models on <strong>{bulkModelConfirm.serverName}</strong>.</p>
       <p class="text-xs text-(--error) text-center mt-2">No traffic will be routed to this server until models are re-enabled.</p>
-      {#if bulkModelError}
-        <div class="mt-3 px-3 py-2 bg-(--error)/10 border border-(--error) rounded-lg text-xs text-(--error)">{bulkModelError}</div>
-      {/if}
+      <FormError message={bulkModelError} class="mt-3" />
       <div class="flex gap-3 mt-6">
         <button onclick={() => bulkModelConfirm = null} class="flex-1 px-4 py-2.5 rounded-lg border border-(--border) text-sm font-medium text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors">Cancel</button>
         <button onclick={() => { if (bulkModelConfirm) handleBulkUpdateModels(bulkModelConfirm.serverId, false); }} disabled={bulkModelUpdating} class="flex-1 px-4 py-2.5 rounded-lg bg-(--error) hover:bg-(--error)/85 text-(--error-fg) text-sm font-medium transition-colors disabled:opacity-50 flex items-center justify-center gap-2">
@@ -1758,9 +1787,7 @@
         <p class="text-sm text-(--text-secondary) text-center mt-2">This will remove all <strong>{catalog.length}</strong> entries (built-in and custom), then re-seed from the default model database.</p>
         <p class="text-xs text-(--error) text-center mt-2">Custom pricing and manually added entries will be lost.</p>
       {/if}
-      {#if catalogBulkError}
-        <div class="mt-3 px-3 py-2 bg-(--error)/10 border border-(--error) rounded-lg text-xs text-(--error)">{catalogBulkError}</div>
-      {/if}
+      <FormError message={catalogBulkError} class="mt-3" />
       <div class="flex gap-3 mt-6">
         <button onclick={() => catalogBulkAction = null} class="flex-1 px-4 py-2.5 rounded-lg border border-(--border) text-sm font-medium text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors">Cancel</button>
         <button onclick={handleCatalogBulkAction} disabled={catalogBulkLoading} class="flex-1 px-4 py-2.5 rounded-lg bg-(--error) hover:bg-(--error)/85 text-(--error-fg) text-sm font-medium transition-colors disabled:opacity-50 flex items-center justify-center gap-2">
@@ -1793,10 +1820,7 @@
       Discovering models...
     </div>
   {:else if syncError && !syncResult}
-    <div class="flex items-start gap-2 px-3.5 py-3 bg-(--error)/10 border border-(--error) rounded-lg">
-      <span class="shrink-0 mt-0.5"><Icon name="errorCircle" size="sm" tone="error" /></span>
-      <p class="text-sm text-(--error)">{syncError}</p>
-    </div>
+    <FormError message={syncError} />
   {:else if syncResult}
     {const sync = $derived(syncResult)}
     {#if sync.endpoints.length > 1 || sync.endpoints.some((e) => !e.answered || e.kept)}
@@ -1909,17 +1933,12 @@
       </div>
     {/if}
 
-    {#if syncError}
-      <div class="flex items-start gap-2 px-3.5 py-3 bg-(--error)/10 border border-(--error) rounded-lg mb-4">
-        <span class="shrink-0 mt-0.5"><Icon name="errorCircle" size="sm" tone="error" /></span>
-        <p class="text-sm text-(--error)">{syncError}</p>
-      </div>
-    {/if}
+    <FormError message={syncError} class="mb-4" />
   {/if}
 
   <div class="flex gap-3 mt-4">
     {#if syncResult && (syncSelectedNew.size > 0 || syncSelectedRemoved.size > 0)}
-      <button onclick={applySyncChanges} disabled={syncApplying} class="px-5 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-all disabled:opacity-50 flex items-center gap-2">
+      <button onclick={applySyncChanges} disabled={syncApplying} class="btn-primary px-5 flex items-center gap-2">
         {#if syncApplying}<Spinner />{/if}
         Apply Changes ({syncSelectedNew.size} add, {syncSelectedRemoved.size} remove)
       </button>
@@ -1984,7 +2003,7 @@
                         </tr>
                       </thead>
                       <tbody>
-                        {#each visibleRoutes as route}
+                        {#each visibleRoutes as route (route.id)}
                           <tr class="border-b border-(--border) hover:bg-(--bg-elevated) transition-colors">
                             <td class="px-5 py-2.5 font-medium text-(--text-primary) font-mono">
                               {route.alias || '--'}
@@ -2015,14 +2034,14 @@
                             <td class="px-5 py-2.5 text-right font-mono text-(--text-secondary)">{route.priority ?? 0}/{route.weight ?? 1}</td>
                             <td class="px-5 py-2.5 text-center">
                               <div class="flex items-center justify-center gap-1">
-                                <button
-                                  onclick={() => handleToggleRouteEnabled(provider.id, route)}
+                                <Switch
+                                  size="sm"
+                                  checked={route.enabled}
+                                  label="Enable {route.alias || 'route'}"
+                                  save={() => handleToggleRouteEnabled(provider.id, route)}
                                   disabled={route.model_id === null}
-                                  class="w-7 h-3.5 rounded-full relative transition-colors {route.enabled ? 'bg-(--success)' : 'bg-(--toggle-off)'} {route.model_id === null ? 'opacity-40 cursor-not-allowed' : ''}"
                                   title={route.model_id === null ? 'Orphaned — its model was deleted. Repoint (Edit) or delete this route.' : (route.enabled ? 'Enabled' : 'Disabled')}
-                                >
-                                  <span class="absolute top-0.5 {route.enabled ? 'right-0.5' : 'left-0.5'} w-2.5 h-2.5 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all"></span>
-                                </button>
+                                />
                                 {#if route.auto_synced}
                                   <span class="text-[9px] text-(--tag-blue-text)" title="Auto-synced from upstream">S</span>
                                 {/if}
@@ -2036,7 +2055,7 @@
                             <td class="px-5 py-2.5 text-right">
                               <div class="flex items-center justify-end gap-3">
                                 <button onclick={() => openEditRoute(provider.id, route)} class="text-xs text-(--accent) hover:underline font-medium">Edit</button>
-                                <button onclick={() => handleDeleteRoute(provider.id, route.id)} class="text-xs text-(--error) hover:underline font-medium">Delete</button>
+                                <button onclick={() => askDeleteRoute(provider, route)} class="text-xs text-(--error) hover:underline font-medium">Delete</button>
                               </div>
                             </td>
                           </tr>
@@ -2048,17 +2067,13 @@
                       No routes configured. Add a route to map model aliases to upstream servers.
                     </div>
                   {/if}
-                  {#if routeError}
-                    <div class="flex items-start gap-2 px-3.5 py-3 mx-4 mb-3 bg-(--error)/10 border border-(--error) rounded-lg">
-                      <span class="shrink-0 mt-0.5"><Icon name="errorCircle" size="sm" tone="error" /></span>
-                      <p class="text-sm text-(--error)">{routeError}</p>
-                    </div>
-                  {/if}
+                  <FormError message={routeError} class="mx-4 mb-3" />
 
                   <!-- Forwarded paths -->
                   <div class="border-t border-(--border)">
                     <button
                       onclick={() => togglePassthroughSection(provider.id)}
+                      aria-expanded={ptExpanded}
                       class="flex items-center gap-2 w-full px-5 py-3 text-left hover:bg-(--bg-elevated) transition-colors"
                     >
                       <span class="inline-flex transition-transform {ptExpanded ? 'rotate-90' : ''}"><Icon name="chevronRight" size="sm" tone="neutral" /></span>
@@ -2069,10 +2084,7 @@
                     {#if ptExpanded}
                       <div class="px-5 pb-4">
                         {#if ptLoading}
-                          <div class="flex items-center gap-2 py-4 justify-center text-(--text-secondary) text-sm">
-                            <div class="w-4 h-4 border-2 border-(--accent) border-t-transparent rounded-full animate-spin"></div>
-                            Loading forwarded paths…
-                          </div>
+                          <div class="py-2"><Skeleton count={2} /></div>
                         {:else}
                           {#if ptPolicies.length > 0}
                             <table class="w-full text-sm mb-3">
@@ -2084,20 +2096,20 @@
                                 </tr>
                               </thead>
                               <tbody>
-                                {#each ptPolicies as policy}
+                                {#each ptPolicies as policy (policy.id)}
                                   <tr class="border-b border-(--border) hover:bg-(--bg-elevated) transition-colors">
                                     <td class="px-4 py-2 font-mono text-sm text-(--text-primary)">{policy.path_pattern}</td>
                                     <td class="px-4 py-2 text-center">
-                                      <button
-                                        onclick={() => handleTogglePassthrough(provider.id, policy)}
-                                        class="w-7 h-3.5 rounded-full relative transition-colors {policy.enabled ? 'bg-(--success)' : 'bg-(--toggle-off)'}"
+                                      <Switch
+                                        size="sm"
+                                        checked={policy.enabled}
+                                        label="Enable {policy.path_pattern}"
+                                        save={() => handleTogglePassthrough(provider.id, policy)}
                                         title={policy.enabled ? 'Enabled' : 'Disabled'}
-                                      >
-                                        <span class="absolute top-0.5 {policy.enabled ? 'right-0.5' : 'left-0.5'} w-2.5 h-2.5 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all"></span>
-                                      </button>
+                                      />
                                     </td>
                                     <td class="px-4 py-2 text-right">
-                                      <button onclick={() => handleDeletePassthrough(provider.id, policy.id)} class="text-xs text-(--error) hover:underline font-medium">Remove</button>
+                                      <button onclick={() => askDeletePassthrough(provider, policy)} class="text-xs text-(--error) hover:underline font-medium">Remove</button>
                                     </td>
                                   </tr>
                                 {/each}
@@ -2107,12 +2119,7 @@
                             <p class="text-sm text-(--text-secondary) py-2">No forwarded paths. Add a path to forward it as-is through this downstream provider (no analysis or filtering).</p>
                           {/if}
 
-                          {#if ptError}
-                            <div class="flex items-start gap-2 px-3.5 py-3 mb-3 bg-(--error)/10 border border-(--error) rounded-lg">
-                              <span class="shrink-0 mt-0.5"><Icon name="errorCircle" size="sm" tone="error" /></span>
-                              <p class="text-sm text-(--error)">{ptError}</p>
-                            </div>
-                          {/if}
+                          <FormError message={ptError} class="mb-3" />
 
                           {#if ptShowAdd}
                             <div class="flex items-center gap-2 mt-2">
@@ -2125,7 +2132,7 @@
                               <button
                                 onclick={() => handleCreatePassthrough(provider.id)}
                                 disabled={!(passthroughNewPath[provider.id] ?? '').trim()}
-                                class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50 transition-colors"
+                                class="btn-primary px-3 py-1.5 text-xs"
                               >
                                 Save
                               </button>
@@ -2159,9 +2166,9 @@
 >
   {#snippet actions()}
     {#if tab.current === 'upstream' || tab.current === 'passthrough'}
-      <button onclick={() => (showWizard = true)} data-testid="add-server" class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-colors">+ Add Server</button>
+      <button onclick={() => (showWizard = true)} data-testid="add-server" class="btn-primary">+ Add Server</button>
     {:else if tab.current === 'downstream'}
-      <button onclick={() => showNewProvider = !showNewProvider} class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-colors">
+      <button onclick={() => showNewProvider = !showNewProvider} class="btn-primary">
         {showNewProvider ? 'Cancel' : '+ New Downstream'}
       </button>
     {/if}
@@ -2195,13 +2202,8 @@
             {/each}
           </div>
         </div>
-        {#if providerError}
-          <div class="flex items-start gap-2 px-3.5 py-3 bg-(--error)/10 border border-(--error) rounded-lg mb-4">
-            <span class="shrink-0 mt-0.5"><Icon name="errorCircle" size="sm" tone="error" /></span>
-            <p class="text-sm text-(--error)">{providerError}</p>
-          </div>
-        {/if}
-        <button onclick={handleCreateProvider} disabled={creatingProvider || !newProviderName.trim()} class="px-5 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium disabled:opacity-50">
+        <FormError message={providerError} class="mb-4" />
+        <button onclick={handleCreateProvider} disabled={creatingProvider || !newProviderName.trim()} class="btn-primary px-5">
           {creatingProvider ? 'Creating…' : 'Create Downstream'}
         </button>
       </div>
@@ -2209,10 +2211,7 @@
 
 
     {#if providerError && !showNewProvider && !editingProviderId}
-      <div class="flex items-start gap-2 px-3.5 py-3 bg-(--error)/10 border border-(--error) rounded-lg">
-        <span class="shrink-0 mt-0.5"><Icon name="errorCircle" size="sm" tone="error" /></span>
-        <p class="text-sm text-(--error)">{providerError}</p>
-      </div>
+      <FormError message={providerError} />
     {/if}
 
     {#if passthroughProviders.length > 0}
@@ -2222,10 +2221,7 @@
       </p>
     {/if}
     {#if downstreamView.skeleton}
-      <div class="flex items-center gap-3 py-12 justify-center text-(--text-secondary)">
-        <div class="w-5 h-5 border-2 border-(--accent) border-t-transparent rounded-full animate-spin"></div>
-        Loading downstream providers…
-      </div>
+      <Skeleton height="4rem" rounded="rounded-xl" />
     {:else if visibleDownstreamProviders.length === 0}
       <div class="card py-12 text-center">
         <p class="text-(--text-secondary)">No downstream providers configured</p>
@@ -2236,12 +2232,13 @@
         <FilterInput bind:value={downstreamFilter} placeholder="Filter providers..." matchInfo={downstreamFilterInfo} />
       </div>
       <div class="space-y-4">
-        {#each filteredDownstreamProviders as provider}
+        {#each filteredDownstreamProviders as provider (provider.id)}
           <div class="card overflow-hidden hover:border-(--accent) transition-colors">
             <!-- Provider header -->
             <div class="flex items-center justify-between px-6 py-4">
               <button
                 onclick={() => toggleProvider(provider.id)}
+                aria-expanded={expandedProviderIds.has(provider.id)}
                 class="flex items-center gap-3 text-left hover:opacity-80 transition-opacity"
               >
                 <span class="inline-flex transition-transform {expandedProviderIds.has(provider.id) ? 'rotate-90' : ''}"><Icon name="chevronRight" tone="neutral" /></span>
@@ -2259,7 +2256,7 @@
               </button>
               <div class="flex items-center gap-2">
                 <button onclick={() => openEditProvider(provider)} class="px-3 py-1.5 text-xs text-(--accent) hover:underline font-medium">Edit</button>
-                <button onclick={() => openAddRoute(provider.id)} class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors">+ Add Route</button>
+                <button onclick={() => openAddRoute(provider.id)} class="btn-primary px-3 py-1.5 text-xs">+ Add Route</button>
                 <button onclick={() => handleDeleteProvider(provider.id)} class="px-3 py-1.5 text-xs text-(--error) hover:underline font-medium">Delete</button>
               </div>
             </div>
@@ -2281,17 +2278,11 @@
       straight to the provider with the client's own credential. Switch a provider on here, then grant it from a workspace's Access tab.
     </p>
     {#if providerError && !editingProviderId}
-      <div class="flex items-start gap-2 px-3.5 py-3 bg-(--error)/10 border border-(--error) rounded-lg">
-        <span class="shrink-0 mt-0.5"><Icon name="errorCircle" size="sm" tone="error" /></span>
-        <p class="text-sm text-(--error)">{providerError}</p>
-      </div>
+      <FormError message={providerError} />
     {/if}
     <!-- A card reads its server (switch, endpoint, Delete): both lists load first. -->
     {#if downstreamView.skeleton || configView.skeleton}
-      <div class="flex items-center gap-3 py-12 justify-center text-(--text-secondary)">
-        <Spinner />
-        Loading pass-through providers…
-      </div>
+      <Skeleton variant="card" rounded="rounded-xl" />
     {:else if passthroughProviders.length === 0}
       <div class="card py-12 text-center">
         <p class="text-(--text-secondary)">No pass-through providers</p>
@@ -2303,7 +2294,7 @@
           {const server = $derived(serverOf(provider))}
           <div class="card overflow-hidden" data-testid="passthrough-card">
             <div class="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
-              <button onclick={() => togglePassthroughCard(provider.id)} class="flex items-center gap-3 text-left hover:opacity-80 transition-opacity">
+              <button onclick={() => togglePassthroughCard(provider.id)} aria-expanded={expandedPassthroughIds.has(provider.id)} class="flex items-center gap-3 text-left hover:opacity-80 transition-opacity">
                 <span class="inline-flex transition-transform {expandedPassthroughIds.has(provider.id) ? 'rotate-90' : ''}"><Icon name="chevronRight" tone="neutral" /></span>
                 <ProviderIcon name={provider.icon || server?.provider || 'custom'} size="lg" className="text-(--text-secondary) shrink-0" />
                 <span class="text-sm font-semibold text-(--text-primary)">{provider.name}</span>
@@ -2315,24 +2306,20 @@
               </button>
               <div class="flex items-center gap-3">
                 {#if server}
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={server.enabled}
-                    aria-label={server.enabled ? `Turn off ${provider.name}` : `Turn on ${provider.name}`}
-                    onclick={() => toggleServerEnabled(server)}
+                  <Switch
+                    size="sm"
+                    checked={server.enabled}
+                    label="Enable {provider.name}"
+                    save={() => toggleServerEnabled(server)}
                     data-testid="toggle-server-enabled"
                     title={server.enabled ? 'On — turn off: the gateway stops passing traffic through, and workspaces can no longer be granted it' : 'Off — turn on: it can then be granted to workspaces (including Inline AI, to intercept it)'}
-                    class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors {server.enabled ? 'bg-(--accent)' : 'bg-(--toggle-off)'}"
-                  >
-                    <span class="inline-block h-3.5 w-3.5 transform rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-transform {server.enabled ? 'translate-x-4' : 'translate-x-1'}"></span>
-                  </button>
+                  />
                   <a href={thref(tenantSlug, `/gateways/llm/servers/${server.id}?tab=server`)} class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium" data-testid="edit-server" title="Endpoint, API format and the server's other settings">Server</a>
                 {/if}
                 {#if !provider.is_builtin}
                   <button onclick={() => openEditProvider(provider)} class="text-xs text-(--accent) hover:underline font-medium" title="Name, description and icon">Edit</button>
                 {/if}
-                <button onclick={() => openAddRoute(provider.id)} class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors">+ Override a model</button>
+                <button onclick={() => openAddRoute(provider.id)} class="btn-primary px-3 py-1.5 text-xs">+ Override a model</button>
                 {#if !provider.is_builtin}
                   <button onclick={() => deletePassThroughUnit(provider, server)} class="px-3 py-1.5 text-xs text-(--error) hover:underline font-medium" data-testid="delete-passthrough" title="Delete the pass-through and its server, with its overrides and grants; keys bound to it are revoked">Delete</button>
                 {/if}
@@ -2340,9 +2327,9 @@
             </div>
             <dl class="grid grid-cols-1 md:grid-cols-[auto_1fr] gap-x-6 gap-y-1.5 px-6 pb-4 text-xs">
               <dt class="text-(--text-secondary)">Endpoint</dt>
-              <dd class="font-mono text-(--text-primary) break-all">{server?.upstream_url ?? '—'}</dd>
+              <dd class="font-mono text-(--text-primary) break-all">{server?.upstream_url ?? '--'}</dd>
               <dt class="text-(--text-secondary)">API format</dt>
-              <dd>{#if server}<span class="px-1.5 py-0.5 rounded-sm font-medium bg-(--accent)/10 text-(--accent)">{formatUpstreamApiFormat(server.upstream_api_format)}</span>{:else}—{/if}</dd>
+              <dd>{#if server}<span class="px-1.5 py-0.5 rounded-sm font-medium bg-(--accent)/10 text-(--accent)">{formatUpstreamApiFormat(server.upstream_api_format)}</span>{:else}--{/if}</dd>
               <dt class="text-(--text-secondary)">Granted to</dt>
               <dd class="flex flex-wrap gap-1.5" data-testid="granted-to">
                 {#each provider.granted_workspaces as w (w.id)}
@@ -2364,10 +2351,7 @@
   <!-- ===== Configuration Tab ===== -->
   {#if active === 'upstream'}
     {#if configView.skeleton}
-      <div class="flex items-center gap-3 py-12 justify-center text-(--text-secondary)">
-        <div class="w-5 h-5 border-2 border-(--accent) border-t-transparent rounded-full animate-spin"></div>
-        Loading configuration…
-      </div>
+      <Skeleton count={6} />
     {:else}
 
       <div class="max-w-sm">
@@ -2407,7 +2391,7 @@
                 </tr>
               </thead>
               <tbody>
-                {#each filteredServers as server}
+                {#each filteredServers as server (server.id)}
                   {const models = $derived(modelsByServer[server.id] || [])}
                   {const srvPi = $derived(getProviderIcon(server.provider))}
                   {const st = $derived(syncStatus(server))}
@@ -2458,16 +2442,13 @@
                            answered. The STATUS is shown whenever recorded. -->
                       {#if canModelSync(server)}
                         <div class="flex flex-col gap-1">
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={server.auto_sync_enabled}
-                            onclick={() => toggleAutoSync(server)}
+                          <Switch
+                            size="sm"
+                            checked={server.auto_sync_enabled}
+                            label="Enable auto-sync of {server.name}"
+                            save={() => toggleAutoSync(server)}
                             title={server.auto_sync_enabled ? 'Auto-sync on — discovers models + keeps the mirror downstream in sync; click to disable (freezes the mirror)' : 'Auto-sync off — manual server (no discovery, no mirror); click to enable'}
-                            class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors {server.auto_sync_enabled ? 'bg-(--accent)' : 'bg-(--toggle-off)'}"
-                          >
-                            <span class="inline-block h-3.5 w-3.5 transform rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-transform {server.auto_sync_enabled ? 'translate-x-4' : 'translate-x-1'}"></span>
-                          </button>
+                          />
                           {#if st}
                             <span class="text-[10px] {st.ok ? 'text-(--text-tertiary)' : 'text-(--error-text)'}" title={st.detail}>{st.label}</span>
                           {/if}
@@ -2518,14 +2499,14 @@
           </div>
         {:else}
           <div class="space-y-4">
-            {#each filteredServers as server}
+            {#each filteredServers as server (server.id)}
               {const models = $derived(modelsByServer[server.id] || [])}
               {const shownModels = $derived(filteredModelsByServer[server.id] ?? [])}
               {const msPi = $derived(getProviderIcon(server.provider))}
               {#if models.length > 0 || filteredServers.length <= 3}
                 <div class="card overflow-hidden">
                   <!-- Server subheader -->
-                  <div class="px-5 py-3 flex items-center gap-3 bg-(--bg-primary)/40 border-b border-(--border) cursor-pointer hover:bg-(--bg-elevated) transition-colors" onclick={() => toggleServer(server.id)} role="button" tabindex="0" onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleServer(server.id); } }}>
+                  <div class="px-5 py-3 flex items-center gap-3 bg-(--bg-primary)/40 border-b border-(--border) cursor-pointer hover:bg-(--bg-elevated) transition-colors" onclick={() => toggleServer(server.id)} role="button" tabindex="0" aria-expanded={expandedServers.has(server.id)} onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleServer(server.id); } }}>
                     <span class="inline-flex transition-transform {expandedServers.has(server.id) ? 'rotate-90' : ''}"><Icon name="chevronRight" size="sm" tone="neutral" /></span>
                     <span class="font-medium text-(--text-primary) text-sm">{server.name}</span>
                     <span class="inline-flex items-center gap-1 text-xs font-medium text-(--text-secondary)">
@@ -2571,11 +2552,11 @@
                                 </td>
                                 <td class="px-5 py-2.5 text-right">
                                   {#if model.context_window}<span class="font-mono text-sm text-(--text-secondary)">{(model.context_window / 1000).toFixed(0)}k</span>
-                                  {:else}<span class="text-sm text-(--text-secondary)">&mdash;</span>{/if}
+                                  {:else}<span class="text-sm text-(--text-secondary)">--</span>{/if}
                                 </td>
                                 <td class="px-5 py-2.5 text-right">
                                   {#if model.max_output_tokens}<span class="font-mono text-sm text-(--text-secondary)">{(model.max_output_tokens / 1000).toFixed(0)}k</span>
-                                  {:else}<span class="text-sm text-(--text-secondary)">&mdash;</span>{/if}
+                                  {:else}<span class="text-sm text-(--text-secondary)">--</span>{/if}
                                 </td>
                                 <td class="px-5 py-2.5">
                                   <span class="px-1.5 py-0.5 rounded-sm text-xs font-medium bg-(--accent)/10 text-(--accent)">{formatUpstreamApiFormat(model.upstream_api_format)}</span>
@@ -2595,13 +2576,13 @@
                                   </div>
                                 </td>
                                 <td class="px-5 py-2.5 text-center">
-                                  <button
-                                    onclick={() => handleToggleModelEnabled(model)}
-                                    class="w-7 h-3.5 rounded-full relative transition-colors {model.enabled ? 'bg-(--success)' : 'bg-(--toggle-off)'}"
-                                    title="{model.enabled ? 'Enabled' : 'Disabled'}"
-                                  >
-                                    <span class="absolute top-0.5 {model.enabled ? 'right-0.5' : 'left-0.5'} w-2.5 h-2.5 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all"></span>
-                                  </button>
+                                  <Switch
+                                    size="sm"
+                                    checked={model.enabled}
+                                    label="Enable {model.upstream_model}"
+                                    save={() => handleToggleModelEnabled(model)}
+                                    title={model.enabled ? 'Enabled' : 'Disabled'}
+                                  />
                                 </td>
                                 <td class="px-5 py-2.5 text-right">
                                   <div class="flex items-center justify-end gap-3">
@@ -2652,15 +2633,12 @@
               <button onclick={() => { catalogBulkAction = 'remove-seeded'; catalogBulkError = ''; }} disabled={catalogBulkLoading} class="text-xs font-medium text-(--text-secondary) hover:text-(--text-primary) bg-(--bg-primary) hover:bg-(--bg-elevated) px-3 py-1.5 rounded-lg border border-(--border) transition-colors disabled:opacity-50">Remove Seeded</button>
             {/if}
             <button onclick={() => { catalogBulkAction = 'reset'; catalogBulkError = ''; }} disabled={catalogBulkLoading} class="text-xs font-medium text-(--warning) hover:text-(--error) bg-(--bg-primary) hover:bg-(--bg-elevated) px-3 py-1.5 rounded-lg border border-(--border) transition-colors disabled:opacity-50">Reset</button>
-            <button onclick={openAddCatalog} class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-colors">+ New Entry</button>
+            <button onclick={openAddCatalog} class="btn-primary">+ New Entry</button>
           </div>
         </div>
 
         {#if catalogView.skeleton}
-          <div class="flex items-center gap-3 py-12 justify-center text-(--text-secondary)">
-            <div class="w-5 h-5 border-2 border-(--accent) border-t-transparent rounded-full animate-spin"></div>
-            Loading catalog…
-          </div>
+          <Skeleton count={6} />
         {:else}
           <div class="card overflow-x-auto">
             <table class="w-full">
@@ -2776,14 +2754,9 @@
           {/each}
         </div>
       </div>
-      {#if providerError}
-        <div class="flex items-start gap-2 px-3.5 py-3 bg-(--error)/10 border border-(--error) rounded-lg">
-          <span class="shrink-0 mt-0.5"><Icon name="errorCircle" size="sm" tone="error" /></span>
-          <p class="text-sm text-(--error)">{providerError}</p>
-        </div>
-      {/if}
+      <FormError message={providerError} />
       <div class="flex gap-2 pt-2">
-        <button onclick={handleSaveProvider} disabled={savingProvider || !editProviderName.trim()} class="px-5 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium disabled:opacity-50">
+        <button onclick={handleSaveProvider} disabled={savingProvider || !editProviderName.trim()} class="btn-primary px-5">
           {savingProvider ? 'Saving…' : 'Save'}
         </button>
         <button onclick={() => editingProviderId = null} class="px-5 py-2 bg-(--bg-secondary) border border-(--border) rounded-lg text-(--text-primary) text-sm font-medium">Cancel</button>
@@ -2922,12 +2895,7 @@
         </span>
       </div>
       {/if}
-      {#if routeError}
-        <div class="flex items-start gap-2 px-3.5 py-3 bg-(--error)/10 border border-(--error) rounded-lg">
-          <span class="shrink-0 mt-0.5"><Icon name="errorCircle" size="sm" tone="error" /></span>
-          <p class="text-sm text-(--error)">{routeError}</p>
-        </div>
-      {/if}
+      <FormError message={routeError} />
       {#if routeConflictMsg}
         <Callout severity="warning" title="Default already assigned">
           {routeConflictMsg} Reassigning moves the default to this route and clears it from the other.
@@ -2940,7 +2908,7 @@
             {savingRoute ? 'Saving…' : 'Reassign default & save'}
           </button>
         {:else}
-          <button onclick={() => handleSaveRoute()} disabled={savingRoute} class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium disabled:opacity-50 transition-colors">
+          <button onclick={() => handleSaveRoute()} disabled={savingRoute} class="btn-primary">
             {savingRoute ? 'Saving…' : editingRouteId ? 'Update' : 'Create'}
           </button>
         {/if}
@@ -2972,12 +2940,12 @@
         {/key}
       {:else}
         <div class="flex justify-end">
-          <button onclick={openAddPreset} class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-colors">+ Add preset</button>
+          <button onclick={openAddPreset} class="btn-primary px-3 py-1.5">+ Add preset</button>
         </div>
       {/if}
 
       {#if presetsLoading}
-        <div class="py-6 text-center text-sm text-(--text-secondary)">Loading presets…</div>
+        <Skeleton height="3.5rem" rounded="rounded-lg" />
       {:else if presetsList.length === 0}
         <div class="py-6 text-center text-sm text-(--text-secondary)">No presets yet.</div>
       {:else}
@@ -3059,7 +3027,7 @@
             {/if}
           {/if}
         </span>
-        <EntityPicker search={searchCatalog} value={selectedCatalog} onselect={onSelectCatalog} placeholder="Search the catalog…" emptyText="No catalog entries" />
+        <EntityPicker label="Inherited catalog model" search={searchCatalog} value={selectedCatalog} onselect={onSelectCatalog} placeholder="Search the catalog…" emptyText="No catalog entries" />
         {#if selectedCatalog}
           <p class="text-[10px] text-(--text-secondary)">Inheriting from <span class="font-mono text-(--text-tertiary)">{selectedCatalog.label}</span></p>
         {/if}
@@ -3132,14 +3100,9 @@
       {/if}
     </div>
 
-    {#if modelError}
-      <div class="flex items-start gap-2 px-3.5 py-3 bg-(--error)/10 border border-(--error) rounded-lg">
-        <span class="shrink-0 mt-0.5"><Icon name="errorCircle" size="sm" tone="error" /></span>
-        <p class="text-sm text-(--error)">{modelError}</p>
-      </div>
-    {/if}
+    <FormError message={modelError} />
     <div class="flex gap-3">
-      <button onclick={handleSaveModel} disabled={savingModel || (!editingModelData && !modelModalForm.upstream_model)} class="px-5 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-all disabled:opacity-50 flex items-center gap-2">
+      <button onclick={handleSaveModel} disabled={savingModel || (!editingModelData && !modelModalForm.upstream_model)} class="btn-primary px-5 flex items-center gap-2">
         {#if savingModel}<Spinner />{/if}
         {editingModelData ? 'Update Model' : 'Add Model'}
       </button>
@@ -3245,18 +3208,23 @@
       </div>
     </div>
 
-    {#if catalogError}
-      <div class="flex items-start gap-2 px-3.5 py-3 bg-(--error)/10 border border-(--error) rounded-lg">
-        <span class="shrink-0 mt-0.5"><Icon name="errorCircle" size="sm" tone="error" /></span>
-        <p class="text-sm text-(--error)">{catalogError}</p>
-      </div>
-    {/if}
+    <FormError message={catalogError} />
     <div class="flex gap-3">
-      <button onclick={handleSaveCatalog} disabled={!editingCatalogData && !catalogModalForm.model} class="px-5 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-all disabled:opacity-50">{editingCatalogData ? 'Update Entry' : 'Create Entry'}</button>
+      <button onclick={handleSaveCatalog} disabled={!editingCatalogData && !catalogModalForm.model} class="btn-primary px-5">{editingCatalogData ? 'Update Entry' : 'Create Entry'}</button>
       <button onclick={() => { showCatalogModal = false; editingCatalogData = null; }} class="px-5 py-2 border border-(--border) rounded-lg text-(--text-secondary) text-sm hover:text-(--text-primary) transition-colors">Cancel</button>
     </div>
   </div>
 </Modal>
+
+<ConfirmDialog
+  open={pendingDelete !== null}
+  title={pendingDelete?.title}
+  message={pendingDelete?.message ?? ''}
+  confirmLabel={pendingDelete?.confirmLabel}
+  destructive
+  onconfirm={confirmPendingDelete}
+  oncancel={() => (pendingDelete = null)}
+/>
 
 <ImpactModal
   open={impactModal.open}

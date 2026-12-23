@@ -338,7 +338,7 @@ pub enum GuardrailStepOutcome {
     /// would-have-blocked signal).
     Flagged,
     /// Enforce mode — flagged content stripped to a visible placeholder before
-    /// the model saw it.
+    /// the model saw it, or a tool call refused for its arguments.
     Blocked,
     /// The classifier call failed; the tenant's `fail_mode` decided whether the
     /// content passed (open) or was withheld (closed).
@@ -359,17 +359,29 @@ pub struct GuardrailStepDiff {
     /// string) of the flagged user message, folded tool-result, or assistant
     /// turn holding a built-in tool's output (`call_id` names which), resolved
     /// against the rendered message count in `build_events` (reverse so it
-    /// survives the session view's dedup filter).
+    /// survives the session view's dedup filter). A finding about what a tool of
+    /// the request says of itself has `tool:` and the tool's place here, and the
+    /// tool's name in `target`. Empty on an MCP call's own row.
     pub tool_use_id: String,
     /// Stable step name shown in the trace (`guardrail:classifier`).
     pub name: String,
+    /// Which of the tenant's detectors read it, by the name it had then. `None`
+    /// on what the gateway finds itself (`guardrail:pii`), and on a check that
+    /// had no detector to ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detector: Option<String>,
+    /// Which of the organisation's own questions it was read for, by the name it
+    /// had then. `None` on every other check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
     /// Pipeline phase the scan ran in (the web fold-back is `response`).
     pub phase: crate::audit::Phase,
     /// What was scanned — the fetched URL or the search query, truncated; on a
     /// response PII step, the answer it is in when not the first
-    /// (`choices[1]`, `candidates[1]`).
+    /// (`choices[1]`, `candidates[1]`); on a tool call's arguments, the tool.
     pub target: String,
-    /// Finding category as classified (prompt-injection on the web surface).
+    /// Finding category as classified: prompt injection, personal information,
+    /// or `policy` for a question of the organisation's own.
     /// `None` on a no-verdict step (a detector `Error` / incomplete scan) — there
     /// is no classification to report; the paired `error` reason describes why.
     #[serde(default, skip_serializing_if = "Option::is_none")]

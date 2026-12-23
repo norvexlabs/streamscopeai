@@ -107,6 +107,7 @@
       type="button"
       class="w-full flex flex-col gap-1 px-4 py-2 text-left {canExpand ? 'hover:bg-(--bg-elevated) cursor-pointer transition-colors' : 'cursor-default'}"
       onclick={() => { if (canExpand) expanded = !expanded; }}
+      aria-expanded={canExpand ? expanded : undefined}
       disabled={!canExpand}
     >
       <!-- Line 1 — WHO called WHOM. The single fact the surface exists to make

@@ -23,6 +23,6 @@
     data-audit-badge={badge.code}
   >
     <Icon name={entry.iconName} size="xs" color="currentColor" />
-    {entry.label}
+    {entry.chip?.(badge) || entry.label}
   </span>
 {/if}

@@ -1,4 +1,7 @@
 <script lang="ts">
+  import Callout from '#lib/components/Callout.svelte';
+  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import Switch from '#lib/components/forms/Switch.svelte';
   import type { TransformProgram } from '#lib/api-types.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
@@ -18,6 +21,7 @@
   let programs = $state<TransformProgram[]>([]);
   let profiles = $state<ProfileLite[]>([]);
   let error = $state<string | null>(null);
+  let confirmDelete = $state<TransformProgram | null>(null);
 
   async function loadData() {
     try {
@@ -76,18 +80,20 @@
     editorOpen = true;
   }
 
-  async function toggleProgram(p: TransformProgram) {
+  async function toggleProgram(p: TransformProgram, next: boolean) {
     const { error: err } = await adminApi.PATCH('/api/v1/admin/transforms/programs/{id}', {
       params: { path: { id: p.id } },
-      body: { enabled: !p.enabled },
+      body: { enabled: next },
     });
     if (err) error = extractError(err, 'Failed to toggle program');
-    else programs = programs.map((prog) => (prog.id === p.id ? { ...prog, enabled: !prog.enabled } : prog));
+    else programs = programs.map((prog) => (prog.id === p.id ? { ...prog, enabled: next } : prog));
   }
-  async function removeProgram(pid: string) {
-    if (!confirm('Delete this program?')) return;
+  async function removeProgram() {
+    const p = confirmDelete;
+    confirmDelete = null;
+    if (!p) return;
     const { error: err } = await adminApi.DELETE('/api/v1/admin/transforms/programs/{id}', {
-      params: { path: { id: pid } },
+      params: { path: { id: p.id } },
     });
     if (err) error = extractError(err, 'Failed to delete program');
     else await loadData();
@@ -97,7 +103,7 @@
 <ProfileDetailShell kind="transform">
   {#snippet children()}
     {#if error}
-      <div class="p-3 rounded-lg bg-(--error-bg) text-(--error) text-sm mb-4">{error}</div>
+      <div class="mb-4"><Callout severity="error" title={error} /></div>
     {/if}
 
     {#each ['request', 'response'] as phase (phase)}
@@ -105,7 +111,7 @@
       <section class="mb-8">
         <div class="flex items-center justify-between mb-3">
           <h2 class="text-sm font-semibold text-(--text-primary) capitalize">{phase} programs</h2>
-          <button onclick={() => openCreate(phase)} class="px-3 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover)">+ Create {phase} program</button>
+          <button onclick={() => openCreate(phase)} class="btn-primary px-3 py-1.5">+ Create {phase} program</button>
         </div>
 
         {#if ownPhase.length === 0}
@@ -126,11 +132,9 @@
                   {#if p.description}<p class="text-xs text-(--text-secondary) mt-1 line-clamp-2">{p.description}</p>{/if}
                 </div>
                 <div class="flex items-center gap-4 shrink-0">
-                  <button onclick={() => toggleProgram(p)} aria-label="{p.enabled ? 'Disable' : 'Enable'} {p.name}" class="w-11 h-6 rounded-full transition-colors {p.enabled ? 'bg-(--success)' : 'bg-(--toggle-off)'} relative">
-                    <span class="absolute top-0.5 {p.enabled ? 'right-0.5' : 'left-0.5'} w-5 h-5 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all"></span>
-                  </button>
+                  <Switch checked={p.enabled} label="Enable {p.name}" save={(next) => toggleProgram(p, next)} />
                   <button onclick={() => openEdit(p)} class="text-(--accent) hover:underline text-sm">Edit</button>
-                  <button onclick={() => removeProgram(p.id)} class="text-(--error) hover:underline text-sm">Delete</button>
+                  <button onclick={() => (confirmDelete = p)} class="text-(--error) hover:underline text-sm">Delete</button>
                 </div>
               </div>
             {/each}
@@ -167,3 +171,13 @@
     />
   {/snippet}
 </ProfileDetailShell>
+
+<ConfirmDialog
+  open={confirmDelete !== null}
+  title="Delete program"
+  message={confirmDelete ? `Delete “${confirmDelete.name}”? Its script is removed and no longer runs.` : ''}
+  confirmLabel="Delete"
+  destructive
+  onconfirm={removeProgram}
+  oncancel={() => (confirmDelete = null)}
+/>

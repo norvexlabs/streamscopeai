@@ -99,6 +99,24 @@ pub struct ConfigResponse {
     /// synthetic `UserContext`s minted post-validation (spec-OAuth JWT path).
     /// `None` only in degenerate states (tenant created without seeding).
     pub default_workspace_id: Option<uuid::Uuid>,
+    /// The tenant's Agent workspace id: the one workspace whose guardrail set to
+    /// Off runs no locked check either.
+    pub agent_workspace_id: Option<uuid::Uuid>,
+    /// What each guardrail profile owns, by profile id and then by kind and
+    /// check; a profile absent here owns nothing. The proxy settles the values
+    /// and the Default's locks with [`Self::profile_modes`] and
+    /// [`Self::default_profiles`]. Required: a proxy never runs on assumed
+    /// values.
+    pub guardrail_profiles: Vec<streamscope_core::guardrail::checks::GuardrailProfileOwn>,
+    /// The tenant's detectors that a guardrail profile picks for a check, and
+    /// its default one, by id; no other. A check that picks one absent here is
+    /// a check whose detector did not answer. Each credential is sealed.
+    /// Required, as the profiles are.
+    pub detectors: Vec<streamscope_core::guardrail::StoredDetector>,
+    /// The organisation's questions that a guardrail check asks; no other. A
+    /// check that asks one absent here is a check whose detector did not
+    /// answer. Required, as the profiles are.
+    pub questions: Vec<streamscope_core::decision::StoredQuestion>,
     /// `(workspace_id, kind, profile_id)` — explicit per-(workspace, kind)
     /// profile choices (`workspace_profile_assignments`). Only workspaces with a
     /// row for a kind appear; the rest inherit [`Self::default_profiles`].
@@ -503,6 +521,15 @@ impl ConfigResponse {
         self.default_profiles.sort();
         self.profile_modes.sort();
         self.tool_profile_enforcement.sort();
+        self.guardrail_profiles.sort_by_key(|p| p.profile_id);
+        for profile in &mut self.guardrail_profiles {
+            profile.checks.sort_by(|a, b| (&a.kind, &a.check).cmp(&(&b.kind, &b.check)));
+            for check in &mut profile.checks {
+                check.steps.sort_by_key(|s| (s.step, s.detector_id));
+            }
+        }
+        self.detectors.sort_by_key(|d| d.id);
+        self.questions.sort_by_key(|q| q.id);
         for classes in self.qos.route_classes.values_mut() {
             classes.sort();
         }
@@ -575,13 +602,34 @@ mod tests {
                 { "workspace_id": uuid(1), "members": [member("b", 4), member("a", 5), member("a", 3)] },
             ],
         });
+        let guard_check = |check: &str, kind: &str| {
+            serde_json::json!({ "check": check, "kind": kind, "mode": "observe", "on_error": null, "locked": false })
+        };
+        let detector = |id: u8| {
+            serde_json::json!({
+                "id": uuid(id), "name": format!("d{id}"), "protocol": "guardrail_check", "url": "http://d.lan",
+                "timeout_ms": 2000, "max_windows": 6, "max_windows_content": 32, "revision": 1, "is_guardrail_default": id == 1,
+            })
+        };
+        let question = |id: u8| {
+            serde_json::json!({
+                "id": uuid(id), "name": format!("q{id}"), "type": "score", "instructions": "How bad is it?",
+                "criteria": ["fail", "partial", "pass"], "counts": [0],
+            })
+        };
+        let step = |step: i32, id: u8| serde_json::json!({ "step": step, "detector_id": uuid(id) });
+        let picks = |check: &str| {
+            let mut check = guard_check(check, "injection");
+            check["steps"] = serde_json::json!([step(1, 2), step(2, 1), step(1, 1)]);
+            check
+        };
         let route = |id: u8, vs: u8, position: i32| {
             serde_json::json!({
                 "id": uuid(id), "tenant_id": uuid(0), "virtual_server_id": uuid(vs),
                 "upstream_server_id": uuid(9), "position": position, "prefix": "p", "enabled": true,
             })
         };
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "version": 0,
             "tenant_slug": "acme",
             "model_mappings": [
@@ -615,12 +663,23 @@ mod tests {
             "default_profiles": [["tools", uuid(7)], ["guardrail", uuid(6)]],
             "profile_modes": [[uuid(5), "tools", true], [uuid(4), "tools", false]],
             "tool_profile_enforcement": [[uuid(7), "observe"], [uuid(5), "enforce"]],
+            "agent_workspace_id": null,
+            "guardrail_profiles": [
+                { "profile_id": uuid(6), "checks": [
+                    guard_check("user_messages", "pii"), picks("web_pages"), guard_check("user_messages", "injection"),
+                ], "threshold": 0.8, "pii_threshold": null, "pii_entities": ["US_SSN"], "pii_placeholder": null },
+                { "profile_id": uuid(5), "checks": [],
+                  "threshold": null, "pii_threshold": 0.4, "pii_entities": null, "pii_placeholder": null },
+            ],
             "loop_guard": { "mode": "observe", "nudge_at": 3, "stop_at": 8 },
             "workspace_sandbox": { uuid(1).to_string(): "observe", uuid(2).to_string(): "enforce" },
             "workspace_loop_guard": { uuid(2).to_string(): { "mode": "off", "nudge_at": 3, "stop_at": 8 } },
             "qos": { "route_classes": { uuid(1).to_string(): [uuid(3), uuid(1), uuid(2)] } },
             "web_destinations": { "allow": ["b.lan:443", "a.lan:443"], "block": ["c.lan:443"] },
         });
+        // Set apart: one literal of every field passes the macro's recursion limit.
+        body["detectors"] = serde_json::json!([detector(3), detector(1), detector(2)]);
+        body["questions"] = serde_json::json!([question(2), question(1)]);
         serde_json::from_value(body).expect("fixture parses")
     }
 
@@ -657,6 +716,15 @@ mod tests {
             shuffle(&mut shuffled.default_profiles, seed ^ 6);
             shuffle(&mut shuffled.profile_modes, seed ^ 7);
             shuffle(&mut shuffled.tool_profile_enforcement, seed ^ 10);
+            shuffle(&mut shuffled.guardrail_profiles, seed ^ 15);
+            for profile in &mut shuffled.guardrail_profiles {
+                shuffle(&mut profile.checks, seed ^ 16);
+                for check in &mut profile.checks {
+                    shuffle(&mut check.steps, seed ^ 17);
+                }
+            }
+            shuffle(&mut shuffled.detectors, seed ^ 18);
+            shuffle(&mut shuffled.questions, seed ^ 19);
             for classes in shuffled.qos.route_classes.values_mut() {
                 shuffle(classes, seed ^ 8);
             }

@@ -85,7 +85,7 @@
       {/if}
       Everyone who can use the app can use all of them: the gateway does not know the groups the app makes.
     </p>
-    {#if workspaceError}<FormError message={workspaceError} />{/if}
+    <FormError message={workspaceError} />
   </section>
 
   <section class="space-y-2" data-testid="app-setup-provider">
@@ -174,7 +174,7 @@
       class="px-3 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50"
       data-testid="app-token-check"
     >{checking ? 'Checking…' : 'Check the token'}</button>
-    {#if checkError}<FormError message={checkError} />{/if}
+    <FormError message={checkError} />
     {#if report}
       <div data-testid="app-token-report" data-ok={report.ok}>
         <Callout severity={report.ok ? 'success' : 'error'} title={report.ok ? 'The gateway accepts this token' : 'The gateway refuses this token'} />

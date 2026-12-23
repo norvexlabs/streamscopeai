@@ -1,16 +1,19 @@
 //! `ssai restore` — roll provisioned tool configs back to a pre-write
 //! backup. Every provision/sync run snapshots each file it is about to
-//! overwrite under `~/.config/streamscopeai/backups/<run>/`; restore copies a
-//! run's snapshots back over the live files, first snapshotting the current
-//! state so the restore is itself undoable.
+//! overwrite under `~/.config/streamscopeai/backups/<run>/` (a project's under
+//! its `.streamscopeai/backups/<run>/`); restore copies a run's snapshots back
+//! over the live files, first snapshotting the current state so the restore is
+//! itself undoable. A run that wrote both the project and the global configs
+//! has one name in both places, and is restored whole.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::Args;
 
 use super::session::confirm;
-use crate::state::{self, resolve_scope, BackupRun, ManagedClient, Manifest, ManifestScope, Paths};
+use crate::places::{self, Place};
+use crate::state::{self, BackupRun, ManagedClient, Manifest, ManifestScope};
 
 #[derive(Args)]
 pub struct RestoreArgs {
@@ -24,73 +27,83 @@ pub struct RestoreArgs {
     /// Don't ask for confirmation.
     #[arg(long, short = 'y')]
     pub yes: bool,
-    /// Act on the home-directory backups even inside a provisioned project
-    /// (where a project run wrote a global-only client's config).
+    /// Inside a provisioned project, restore only what a run changed in your
+    /// home folder. Without it, the project's files are restored too.
     #[arg(long)]
     pub global: bool,
 }
 
-pub async fn run(args: RestoreArgs) -> Result<()> {
-    // Inside a provisioned project, restore that project's backups.
-    let scope = resolve_scope(None, false, args.global)?;
-    let paths = Paths::for_scope(&scope)?;
-    let runs = state::list_backup_runs(paths.base())?;
-    // A project run that wrote a global-only client backed that file up in the
-    // home-directory scope; say where, so an empty project list is not the end.
-    let global_hint = || -> Result<()> {
-        if matches!(scope, ManifestScope::Project(_)) {
-            let global = state::list_backup_runs(Paths::for_scope(&ManifestScope::Global)?.base())?;
-            if !global.is_empty() {
-                println!(
-                    "{} home-directory backup run(s) also exist — list them with: ssai restore --global --list",
-                    global.len()
-                );
-            }
-        }
-        Ok(())
-    };
-    if args.list {
-        print_runs(&runs, &paths.manifest());
-        global_hint()?;
-        return Ok(());
-    }
-    if runs.is_empty() {
-        println!("No backups yet — provision and sync each save one before changing a file.");
-        global_hint()?;
-        return Ok(());
-    }
+/// What a run changed in one place, read from its backup.
+struct Part {
+    place: Place,
+    /// The tool configs as they were before the run; `None` for a file it
+    /// created.
+    snapshot: Vec<(PathBuf, Option<Vec<u8>>)>,
+    /// The manifest as the run found it, when the backup holds one.
+    before: Option<Manifest>,
+    /// The manifest as it is now.
+    live: Manifest,
+}
 
-    let run = match &args.run {
-        Some(stamp) => runs.into_iter().find(|r| &r.stamp == stamp).ok_or_else(|| {
-            anyhow::anyhow!("no backup run {stamp:?} — list them with: ssai restore --list")
-        })?,
-        None => runs.into_iter().next().expect("non-empty checked above"),
+pub async fn run(args: RestoreArgs) -> Result<()> {
+    let here = places::here()?;
+    let mut places: Vec<(Place, Vec<BackupRun>)> = Vec::new();
+    for place in here.iter().filter(|p| !args.global || matches!(p.scope, ManifestScope::Global)) {
+        places.push((place.clone(), state::list_backup_runs(place.paths.base())?));
+    }
+    if args.list {
+        print_runs(&places);
+        return Ok(());
+    }
+    let Some(latest) = places.iter().flat_map(|(_, runs)| runs.iter().map(|r| r.stamp.clone())).max() else {
+        println!("No backups yet — provision and sync each save one before changing a file.");
+        return Ok(());
     };
+    let stamp = args.run.clone().unwrap_or(latest);
 
     // Read the snapshot fully into memory before touching anything — taking a
     // pre-restore backup below can evict the oldest run (possibly this one).
     // The manifest is not a file to copy back: the clients whose files this
     // run restores take their record from it, every other client is left as
     // it is now (a later run's clients stay managed).
-    let manifest_path = paths.manifest();
-    let (manifest_snapshot, snapshot): (Vec<_>, Vec<_>) = state::load_backup_run_contents(&run)?
-        .into_iter()
-        .partition(|(p, _)| state::same_file(p, &manifest_path));
-    let before: Option<Manifest> = manifest_snapshot
-        .first()
-        .map(|(_, bytes)| bytes.as_deref().map(serde_json::from_slice).transpose())
-        .transpose()
-        .with_context(|| format!("backup {} holds an unreadable manifest", run.stamp))?
-        .map(Option::unwrap_or_default);
-    if snapshot.is_empty() {
-        bail!("backup {} holds no tool config to restore", run.stamp);
+    let mut parts: Vec<Part> = Vec::new();
+    let mut found = false;
+    for (place, runs) in places {
+        let Some(run) = runs.into_iter().find(|r| r.stamp == stamp) else { continue };
+        found = true;
+        let manifest_path = place.paths.manifest();
+        let contents = state::load_backup_run_contents(&run)?;
+        if !state::backup_is_ours(&place.paths, &run.stamp, &contents)? {
+            bail!(
+                "backup {} is not used: it is not as this ssai made it (an earlier ssai made it, its run was cut short, or \
+                 something changed it since) — look at the files in {} and copy back by hand what you want",
+                run.stamp,
+                run.dir.display()
+            );
+        }
+        let (manifest_snapshot, snapshot): (Vec<_>, Vec<_>) = contents
+            .into_iter()
+            .partition(|(p, _)| state::same_file(p, &manifest_path));
+        let before: Option<Manifest> = manifest_snapshot
+            .first()
+            .map(|(_, bytes)| bytes.as_deref().map(serde_json::from_slice).transpose())
+            .transpose()
+            .with_context(|| format!("backup {} holds an unreadable manifest", run.stamp))?
+            .map(Option::unwrap_or_default);
+        if !snapshot.is_empty() {
+            let live = Manifest::load(&place.paths)?;
+            parts.push(Part { place, snapshot, before, live });
+        }
     }
+    if !found {
+        bail!("no backup run {stamp:?} — list them with: ssai restore --list");
+    }
+    if parts.is_empty() {
+        bail!("backup {stamp} holds no tool config to restore");
+    }
+    let snapshot: Vec<(PathBuf, Option<Vec<u8>>)> = parts.iter().flat_map(|p| p.snapshot.iter().cloned()).collect();
 
-    println!(
-        "Restoring {} file(s) from backup {}:",
-        snapshot.len(),
-        run.stamp
-    );
+    println!("Restoring {} file(s) from backup {stamp}:", snapshot.len());
     for (path, contents) in &snapshot {
         match contents {
             Some(_) => println!("  {}", path.display()),
@@ -104,26 +117,22 @@ pub async fn run(args: RestoreArgs) -> Result<()> {
     // A file is put back as it was, a gateway key included — and one the
     // repository has started tracking since would carry that key into its next
     // commit. Checked before any file is written or backed up.
-    // The keys the CLI recorded: this scope's manifest now and then, the
-    // other scope's (a project run writes a global-only client's file), and
-    // the device's key store.
-    let live = Manifest::load(&paths)?;
-    let other = match &scope {
-        ManifestScope::Project(_) => Some(ManifestScope::Global),
-        // `--global` inside a provisioned project: that project's.
-        ManifestScope::Global => Some(resolve_scope(None, false, false)?).filter(|s| matches!(s, ManifestScope::Project(_))),
-    };
-    let other = match other.map(|s| Paths::for_scope(&s).and_then(|p| Manifest::load(&p))) {
-        Some(Ok(m)) => Some(m),
-        Some(Err(e)) => {
-            crate::ui::warn("  ", format_args!("the other scope's manifest could not be read ({e:#}) — its keys are not looked for"));
-            None
+    // The keys the CLI recorded: every manifest that applies here, now and
+    // then, and the device's key store.
+    let mut others: Vec<Manifest> = Vec::new();
+    for place in here.iter().filter(|h| !parts.iter().any(|p| p.place.paths.base() == h.paths.base())) {
+        match Manifest::load(&place.paths) {
+            Ok(manifest) => others.push(manifest),
+            Err(e) => crate::ui::warn(
+                "  ",
+                format_args!("{}: what ssai manages there could not be read ({e:#}) — its keys are not looked for", place.label()),
+            ),
         }
-        None => None,
-    };
-    let mut keys: std::collections::BTreeSet<String> = [Some(&live), before.as_ref(), other.as_ref()]
-        .into_iter()
-        .flatten()
+    }
+    let mut keys: std::collections::BTreeSet<String> = parts
+        .iter()
+        .flat_map(|p| std::iter::once(&p.live).chain(&p.before))
+        .chain(&others)
         .flat_map(|m| m.hosts.values())
         .flat_map(|ws| ws.keys.values().map(|k| k.plaintext.clone()))
         .collect();
@@ -138,12 +147,30 @@ pub async fn run(args: RestoreArgs) -> Result<()> {
 
     // Snapshot the current state first so this restore can itself be undone.
     let undo_stamp = state::new_run_stamp("-pre-restore");
-    for (path, _) in &snapshot {
-        state::backup_file(paths.base(), &undo_stamp, path)?;
+    for part in &parts {
+        for (path, _) in &part.snapshot {
+            state::backup_file(part.place.paths.base(), &undo_stamp, path)?;
+        }
+        state::backup_manifest_into_run(&part.place.paths, &undo_stamp, &part.live)?;
     }
-    state::backup_manifest_into_run(&paths, &undo_stamp, &live)?;
 
-    for (path, contents) in &snapshot {
+    for part in &parts {
+        put_back(part)?;
+    }
+    crate::ui::success_out(
+        "",
+        format_args!(
+            "Restored {} file(s). What they held before is saved as backup {undo_stamp}.",
+            snapshot.len()
+        ),
+    );
+    Ok(())
+}
+
+/// Write `part`'s files as they were before the run, and its place's record of
+/// the clients they belong to.
+fn put_back(part: &Part) -> Result<()> {
+    for (path, contents) in &part.snapshot {
         match contents {
             Some(bytes) => state::restore_file(path, bytes)?,
             None => {
@@ -159,27 +186,20 @@ pub async fn run(args: RestoreArgs) -> Result<()> {
             }
         }
     }
-    let restored: Vec<&Path> = snapshot.iter().map(|(p, _)| p.as_path()).collect();
-    match &before {
+    let restored: Vec<&Path> = part.snapshot.iter().map(|(p, _)| p.as_path()).collect();
+    match &part.before {
         Some(before) => {
-            let mut manifest = Manifest::load(&paths)?;
+            let mut manifest = Manifest::load(&part.place.paths)?;
             for line in reconcile_manifest(&mut manifest, before, &restored) {
                 println!("  {line}");
             }
-            manifest.save(&paths)?;
+            manifest.save(&part.place.paths)?;
         }
         None => println!(
             "  This backup holds no record of what was managed then — run `ssai status` \
              and re-provision a tool whose file no longer matches."
         ),
     }
-    crate::ui::success_out(
-        "",
-        format_args!(
-            "Restored {} file(s). What they held before is saved as backup {undo_stamp}.",
-            snapshot.len()
-        ),
-    );
     Ok(())
 }
 
@@ -188,13 +208,13 @@ pub async fn run(args: RestoreArgs) -> Result<()> {
 /// exposed one locally. Every file is judged before any is excluded, so such
 /// a refusal changes nothing; an exclusion that fails (a `.gitignore` rule
 /// re-including the file) refuses after the files before it were excluded.
-fn keep_restored_keys_out_of_git(snapshot: &[(std::path::PathBuf, Option<Vec<u8>>)], keys: &[String]) -> Result<()> {
+fn keep_restored_keys_out_of_git(snapshot: &[(PathBuf, Option<Vec<u8>>)], keys: &[String]) -> Result<()> {
     let holds_a_key = |bytes: &[u8]| {
         keys.iter().filter(|k| !k.is_empty()).any(|k| bytes.windows(k.len()).any(|w| w == k.as_bytes()))
     };
-    let holding: Vec<&std::path::PathBuf> =
+    let holding: Vec<&PathBuf> =
         snapshot.iter().filter(|(_, c)| c.as_deref().is_some_and(holds_a_key)).map(|(p, _)| p).collect();
-    let check = |path: &std::path::PathBuf| {
+    let check = |path: &PathBuf| {
         state::keep_out_of_git(
             state::GitTarget::File(path),
             "the gateway key it held then",
@@ -305,22 +325,28 @@ fn reconcile_manifest(live: &mut Manifest, before: &Manifest, restored: &[&Path]
     lines
 }
 
-/// The runs and the tool configs each puts back — not the manifest, which a
-/// restore reconciles rather than copies.
-fn print_runs(runs: &[BackupRun], manifest: &Path) {
-    if runs.is_empty() {
+/// Each place's runs and the tool configs each puts back — not the manifest,
+/// which a restore reconciles rather than copies.
+fn print_runs(places: &[(Place, Vec<BackupRun>)]) {
+    if places.iter().all(|(_, runs)| runs.is_empty()) {
         println!("No backups yet — provision and sync each save one before changing a file.");
         return;
     }
     println!("Available backups (newest first):");
-    for r in runs {
-        let files: Vec<_> =
-            r.files.iter().filter(|f| !state::same_file(Path::new(&f.original), manifest)).collect();
-        println!("  {} — {} file(s)", r.stamp, files.len());
-        for f in files {
-            match f.stored {
-                Some(_) => println!("      {}", f.original),
-                None => println!("      {} (created by that run)", f.original),
+    for (place, runs) in places.iter().filter(|(_, runs)| !runs.is_empty()) {
+        if places.len() > 1 {
+            println!("{}:", place.label());
+        }
+        let manifest = place.paths.manifest();
+        for r in runs {
+            let files: Vec<_> =
+                r.files.iter().filter(|f| !state::same_file(Path::new(&f.original), &manifest)).collect();
+            println!("  {} — {} file(s)", r.stamp, files.len());
+            for f in files {
+                match f.stored {
+                    Some(_) => println!("      {}", f.original),
+                    None => println!("      {} (created by that run)", f.original),
+                }
             }
         }
     }

@@ -15,6 +15,7 @@ mod api;
 mod commands;
 mod oauth;
 mod opencode_global;
+mod places;
 mod program;
 mod progress;
 mod run_keys;
@@ -174,8 +175,9 @@ enum Command {
     /// Set up your AI tools to use the gateway: writes each tool's config
     /// with a gateway key (your other settings in it are kept).
     Provision(commands::provision::ProvisionArgs),
-    /// Bring your tools' configs up to date with the gateway (nothing changes
-    /// when nothing changed; a revoked or expired key is replaced).
+    /// Bring your tools' configs up to date with the gateway: the ones of the
+    /// project you are in and your global ones (nothing changes when nothing
+    /// changed; a revoked or expired key is replaced).
     Sync(commands::sync::SyncArgs),
     /// Update ssai to the version the gateway offers (checksum-verified).
     Update {
@@ -186,14 +188,16 @@ enum Command {
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Show what you are signed in to and the state of your tools' configs.
+    /// Show what you are signed in to and the state of your tools' configs, in
+    /// the project you are in and global.
     Status {
         /// Gateway to inspect when logged into several (origin or origin#slug).
         #[arg(long)]
         host: Option<String>,
     },
     /// Stop managing tools: `sync` no longer changes their configs (the files
-    /// are left as they are).
+    /// are left as they are). A tool set up in the project you are in is
+    /// forgotten there first, otherwise in your global setup.
     Forget {
         /// The tool(s) to forget, e.g. claude-code.
         #[arg(required = true)]
@@ -216,7 +220,7 @@ enum Command {
     },
     /// Start a provisioned tool in the sandbox: it can change files only in
     /// the project and reach only the gateway (and what your network profile
-    /// allows).
+    /// allows). Run it in a project folder: your home folder is refused.
     Run(commands::run::RunArgs),
     /// The sandbox's network profiles: list them, show what one allows, check
     /// a destination against one.

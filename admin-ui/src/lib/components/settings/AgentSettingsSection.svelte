@@ -1,7 +1,10 @@
 <script lang="ts">
   import { adminApi } from '#lib/api-client.js';
   import { extractSettings, extractError, extractErrorCode, updateSettings } from '#lib/api-helpers.js';
+  import { useDraft } from '#lib/draft.svelte.js';
   import { toast } from '#lib/toast.svelte.js';
+  import SaveRow from '#lib/components/forms/SaveRow.svelte';
+  import StoredForm from '#lib/components/forms/StoredForm.svelte';
   import NumberSetting from '#lib/components/forms/NumberSetting.svelte';
   import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
@@ -17,12 +20,19 @@
   let { onAgentToggled }: Props = $props();
 
   let agentEnabled = $state(false);
-  let agentInterval = $state(3600);
-  let agentCooldown = $state(30);
+  const interval = useDraft({ secs: 3600 });
+  const cooldown = useDraft({ mins: 30 });
+  let savingInterval = $state(false);
+  let savingCooldown = $state(false);
   let runWindowEnabled = $state(false);
   let runWindowStart = $state(22);
   let runWindowEnd = $state(6);
+  /** One change of the window at a time: each sends all three values. */
+  let savingWindow = $state(false);
+  /** The run window as stored: a refused change goes back to it. */
+  let storedWindow = { enabled: false, start: 22, end: 6 };
   let settingsLoading = $state(true);
+  let loadError = $state('');
 
   // Local-timezone preview of the configured UTC window — helpful since the
   // setting is stored as UTC but operators usually think in local time.
@@ -38,73 +48,83 @@
 
   async function loadSettings() {
     settingsLoading = true;
-    try {
-      const { data: res } = await adminApi.GET('/api/v1/admin/settings');
-      if (res) {
-        const s = extractSettings(res);
-        agentEnabled = s.agent_enabled === true;
-        agentInterval = s.agent_interval_secs ?? 3600;
-        agentCooldown = (s.agent_session_cooldown_mins as number) ?? 30;
-        runWindowEnabled = s.agent_run_window_enabled === true;
-        runWindowStart = s.agent_run_window_start_hour_utc ?? 22;
-        runWindowEnd = s.agent_run_window_end_hour_utc ?? 6;
-      }
-    } catch (e) {
-      console.warn('Failed to load settings:', e);
-    } finally {
-      settingsLoading = false;
+    const { data, error: err } = await adminApi.GET('/api/v1/admin/settings');
+    loadError = err ? extractError(err) : '';
+    if (data) {
+      const s = extractSettings(data);
+      agentEnabled = s.agent_enabled === true;
+      interval.seed({ secs: s.agent_interval_secs ?? 3600 });
+      cooldown.seed({ mins: s.agent_session_cooldown_mins ?? 30 });
+      storedWindow = {
+        enabled: s.agent_run_window_enabled === true,
+        start: s.agent_run_window_start_hour_utc ?? 22,
+        end: s.agent_run_window_end_hour_utc ?? 6,
+      };
+      showStoredWindow();
     }
+    settingsLoading = false;
   }
 
-  async function saveAgentEnabled(next: boolean) {
+  function showStoredWindow() {
+    runWindowEnabled = storedWindow.enabled;
+    runWindowStart = storedWindow.start;
+    runWindowEnd = storedWindow.end;
+  }
+
+  async function saveAgentEnabled(next: boolean): Promise<boolean> {
     const { error: err } = await updateSettings({ agent_enabled: next });
     if (err) {
       toast.error('Failed to save', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
-      agentEnabled = !next;
-      return;
+      return false;
     }
     toast.success(next ? 'Agent enabled' : 'Agent disabled');
-    if (onAgentToggled) await onAgentToggled();
+    void onAgentToggled?.();
+    return true;
   }
 
   async function saveInterval() {
-    const { error: err } = await updateSettings({ agent_interval_secs: agentInterval });
+    savingInterval = true;
+    const sent = interval.snapshot();
+    const { error: err } = await updateSettings({ agent_interval_secs: sent.secs });
     if (err) {
       toast.error('Failed to save interval', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
-      return;
+    } else {
+      interval.saved(sent);
+      toast.success('Interval saved');
     }
-    toast.success('Interval saved');
+    savingInterval = false;
   }
 
   async function saveCooldown() {
-    const { error: err } = await updateSettings({ agent_session_cooldown_mins: agentCooldown });
+    savingCooldown = true;
+    const sent = cooldown.snapshot();
+    const { error: err } = await updateSettings({ agent_session_cooldown_mins: sent.mins });
     if (err) {
       toast.error('Failed to save cooldown', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
-      return;
+    } else {
+      cooldown.saved(sent);
+      toast.success('Cooldown saved');
     }
-    toast.success('Cooldown saved');
+    savingCooldown = false;
   }
 
-  async function saveRunWindow() {
-    const start = Math.max(0, Math.min(23, Math.trunc(runWindowStart)));
-    const end = Math.max(0, Math.min(23, Math.trunc(runWindowEnd)));
-    runWindowStart = start;
-    runWindowEnd = end;
+  async function saveRunWindow(enabled: boolean): Promise<boolean> {
+    const next = { enabled, start: runWindowStart, end: runWindowEnd };
+    savingWindow = true;
     const { error: err } = await updateSettings({
-      agent_run_window_enabled: runWindowEnabled,
-      agent_run_window_start_hour_utc: start,
-      agent_run_window_end_hour_utc: end,
+      agent_run_window_enabled: next.enabled,
+      agent_run_window_start_hour_utc: next.start,
+      agent_run_window_end_hour_utc: next.end,
     });
+    savingWindow = false;
     if (err) {
+      showStoredWindow();
       toast.error('Failed to save run window', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
-      return;
+      return false;
     }
+    storedWindow = next;
     toast.success('Run window saved');
-  }
-
-  async function toggleRunWindow(next: boolean) {
-    runWindowEnabled = next;
-    await saveRunWindow();
+    return true;
   }
 
   onMount(() => {
@@ -118,51 +138,39 @@
     <p class="text-xs text-(--text-secondary) mt-0.5">Configure the background agent that analyzes sessions and proposes transform programs. The judge model is set per expert profile (Experts → Profiles).</p>
   </div>
 
-  {#if settingsLoading}
-    <div class="card p-5">
-      <div class="w-32 h-4 bg-(--bg-primary) rounded-sm animate-pulse"></div>
-    </div>
-  {:else}
+  <StoredForm loading={settingsLoading} error={loadError} onretry={loadSettings}>
     <div class="card p-5 mb-4">
       <ToggleSetting
         label="Enable Agent"
         description="When enabled, the agent periodically analyzes sessions through expert lenses — flagging alerts, proposing transforms and tool rules, and detecting session linkage"
         bind:value={agentEnabled}
-        onValueChange={saveAgentEnabled}
+        save={saveAgentEnabled}
       />
     </div>
 
     <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
       <div class="card p-5">
-        <div class="flex items-center gap-2">
-          <div class="flex-1 min-w-0">
-            <NumberSetting
-              label="Analysis Interval"
-              description="Seconds between analysis cycles"
-              bind:value={agentInterval}
-              min={60}
-              max={86400}
-              unit="sec"
-            />
-          </div>
-          <button onclick={saveInterval} class="self-end px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-colors">Save</button>
-        </div>
+        <NumberSetting
+          label="Analysis Interval"
+          description="Seconds between analysis cycles"
+          bind:value={interval.value.secs}
+          min={60}
+          max={86400}
+          unit="sec"
+        />
+        <SaveRow draft={interval} saving={savingInterval} onsave={saveInterval} />
       </div>
 
       <div class="card p-5">
-        <div class="flex items-center gap-2">
-          <div class="flex-1 min-w-0">
-            <NumberSetting
-              label="Session Cooldown"
-              description="Minutes of inactivity before a session is eligible for analysis (0 = immediate)"
-              bind:value={agentCooldown}
-              min={0}
-              max={1440}
-              unit="min"
-            />
-          </div>
-          <button onclick={saveCooldown} class="self-end px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-colors">Save</button>
-        </div>
+        <NumberSetting
+          label="Session Cooldown"
+          description="Minutes of inactivity before a session is eligible for analysis (0 = immediate)"
+          bind:value={cooldown.value.mins}
+          min={0}
+          max={1440}
+          unit="min"
+        />
+        <SaveRow draft={cooldown} saving={savingCooldown} onsave={saveCooldown} />
       </div>
 
       <div class="card p-5 md:col-span-2">
@@ -170,7 +178,8 @@
           label="Restrict to Run Window"
           description="When enabled, the agent only runs analysis cycles inside the configured UTC hour window. Outside the window, cycles skip with a log line. Useful for reserving on-premise LLM capacity for off-hours."
           bind:value={runWindowEnabled}
-          onValueChange={toggleRunWindow}
+          disabled={savingWindow}
+          save={saveRunWindow}
         />
         {#if runWindowEnabled}
           <div class="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4 pt-4 border-t border-(--border)">
@@ -179,7 +188,8 @@
               <SelectInput
                 id="agent-run-window-start"
                 bind:value={runWindowStart}
-                onchange={saveRunWindow}
+                disabled={savingWindow}
+                onchange={() => saveRunWindow(true)}
               >
                 {#each Array(24) as _, h (h)}
                   <option value={h}>{h.toString().padStart(2, '0')}:00</option>
@@ -191,7 +201,8 @@
               <SelectInput
                 id="agent-run-window-end"
                 bind:value={runWindowEnd}
-                onchange={saveRunWindow}
+                disabled={savingWindow}
+                onchange={() => saveRunWindow(true)}
               >
                 {#each Array(24) as _, h (h)}
                   <option value={h}>{h.toString().padStart(2, '0')}:00</option>
@@ -214,5 +225,5 @@
         {/if}
       </div>
     </div>
-  {/if}
+  </StoredForm>
 </section>

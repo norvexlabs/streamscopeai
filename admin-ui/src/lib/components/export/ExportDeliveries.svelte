@@ -1,5 +1,6 @@
 <script lang="ts">
   /** What was sent, what waits, and what failed. */
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { page } from '$app/state';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
@@ -75,7 +76,7 @@
   {#if loading && list.length === 0}
     <div class="px-4 py-3"><Skeleton variant="row" /></div>
   {:else if error}
-    <p class="px-4 py-3 text-sm text-(--error)" role="alert">{error}</p>
+    <FormError message={error} class="mx-4 my-3" />
   {:else if list.length === 0}
     <EmptyState title="Nothing here" body="A session appears once a rule or an administrator asks for it to be sent." />
   {:else}

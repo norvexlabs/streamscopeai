@@ -3,6 +3,7 @@
   // download. The plane says where the document is read (`fetchExport`) and
   // whether a full export carries the raw wire view; the API decides what each
   // level holds and whether the caller may export at all.
+  import FormError from '#lib/components/forms/FormError.svelte';
   import type { Snippet } from 'svelte';
   import Modal from '#lib/components/Modal.svelte';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
@@ -106,9 +107,7 @@
         </label>
       {/each}
     </fieldset>
-    {#if error}
-      <p class="text-sm text-(--error)" role="alert" data-testid="session-export-error">{error}</p>
-    {/if}
+    <FormError message={error} data-testid="session-export-error" />
     <div class="flex justify-end gap-2 pt-2">
       <button
         type="button"

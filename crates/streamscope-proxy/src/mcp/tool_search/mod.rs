@@ -16,23 +16,26 @@ use std::time::Duration;
 use futures::{FutureExt, StreamExt};
 use serde_json::{Value, json};
 use streamscope_core::config::mcp::{McpUpstreamServer, McpVirtualRoute, McpVirtualServer, split_route_prefix};
+use streamscope_core::config::tool_names::{MERGED_CALL, MERGED_SEARCH, merged_server_name};
+use streamscope_core::guardrail::Reader;
 
 use super::handler::{AuthCtx, call_cached, resolve_upstream_auth, upstream_error_to_jsonrpc};
 use super::jsonrpc::{
     AnsweredCode, INVALID_PARAMS, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MCP_TOOL_EXECUTION_ERROR, METHOD_NOT_FOUND, RpcId,
 };
-use super::{modern, run_code, virtualize};
+use super::screen::Screening;
+use super::screen_lists::{ListGuard, Shown};
+use super::{modern, run_code, virtual_servers, virtualize};
 
+mod listing;
 pub mod rank;
 #[cfg(test)]
 mod rank_requests;
 pub mod signature;
 
-pub(super) const SEARCH: &str = "search";
-pub(super) const CALL: &str = "call";
+pub(super) const SEARCH: &str = MERGED_SEARCH;
+pub(super) const CALL: &str = MERGED_CALL;
 
-/// Tools one search shows.
-const MOST_TOOLS: usize = 8;
 /// How long a search waits for the servers' lists, all together. It then answers
 /// without the ones that did not come, and says so.
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -53,21 +56,14 @@ pub(super) struct Server<'a> {
     pub routes: &'a [McpVirtualRoute],
 }
 
-/// Name the servers. Their tools are `<name>__<tool>`; a name has no `__` and
-/// ends in no `_`, so the first `__` is always the separator, whatever the
-/// upstream calls its tool ([`split_route_prefix`]).
-///
-/// A name comes from the address alone, never from the other servers: a name a
-/// model holds must not start to mean another server when the grants change. So
-/// an address `_` cannot spell without meeting another (`a--b`, `a-`) is kept
-/// as it is.
+/// Name the servers. Their tools are `<name>__<tool>` ([`merged_server_name`]),
+/// so the first `__` is always the separator, whatever the upstream calls its
+/// tool ([`split_route_prefix`]).
 pub(super) fn named<'a>(servers: Vec<(&'a McpVirtualServer, &'a [McpVirtualRoute])>) -> Vec<Server<'a>> {
     servers
         .into_iter()
         .map(|(server, routes)| {
-            let slug = &server.slug;
-            let name = if slug.contains("--") || slug.ends_with('-') { slug.clone() } else { slug.replace('-', "_") };
-            Server { name, server, routes }
+            Server { name: merged_server_name(&server.slug).into_owned(), server, routes }
         })
         .collect()
 }
@@ -139,6 +135,13 @@ fn unwrap_params<'s, 'a>(servers: &'s [Server<'a>], params: &Value) -> Result<(&
     if let Some(meta) = params.get("_meta") {
         inner["_meta"] = meta.clone();
     }
+    // So does its answer to a rule that asks (`super::ask`), which is about the
+    // tool. The handler takes both out before the call is sent.
+    for retry in ["requestState", "inputResponses"] {
+        if let Some(field) = params.get(retry) {
+            inner[retry] = field.clone();
+        }
+    }
     Ok((server, inner))
 }
 
@@ -156,7 +159,8 @@ fn tool_list(servers: &[Server<'_>], programs: bool) -> Value {
             "title": "Search tools",
             "description": format!(
                 "Find tools by what they do. Returns the best matches with their parameters; run them with \
-                 {run}. Search for a server's name to see its tools.\n\n{}",
+                 {run}. Search for a server's name to see all its tools, or for a tool's exact name to see its \
+                 parameters.\n\n{}",
                 server_list(servers)
             ),
             "inputSchema": {
@@ -220,16 +224,27 @@ fn server_list(servers: &[Server<'_>]) -> String {
     out
 }
 
+/// What the connection answers a request.
+pub(super) struct Answer {
+    pub response: JsonRpcResponse,
+    /// The error its audit row records.
+    pub error: Option<(AnsweredCode, String)>,
+    /// The guardrail over the tools a search shows; settled for anything else,
+    /// which is the gateway's own text.
+    pub screening: Screening,
+}
+
 /// Answer a request on the merged connection that is not a call [`unwrap_call`]
-/// hands on, with the error its audit row records. `programs`: the connection
-/// has `run_code`, whose own calls the request handler runs.
+/// hands on. `programs`: the connection has `run_code`, whose own calls the
+/// request handler runs.
 pub(super) async fn answer(
     cache: &Arc<super::cache::CapabilityCache>,
     auth: &AuthCtx,
     servers: &[Server<'_>],
     request: &JsonRpcRequest,
     programs: bool,
-) -> (JsonRpcResponse, Option<(AnsweredCode, String)>) {
+) -> Answer {
+    let mut screening = Screening::nothing();
     let id = request.id.clone().unwrap_or(RpcId::Null);
     let capabilities = json!({ "tools": {} });
     let result = match request.method.as_str() {
@@ -251,7 +266,11 @@ pub(super) async fn answer(
         "tools/call" => {
             let name = request.params.as_ref().and_then(|p| p.get("name")).and_then(Value::as_str);
             let outcome = match name {
-                Some(SEARCH) => search(cache, auth, servers, request, programs).await,
+                Some(SEARCH) => {
+                    let (found, read) = search(cache, auth, servers, request, programs).await;
+                    screening = read;
+                    found
+                }
                 Some(CALL) => match unwrap_call(servers, request) {
                     Some(Err(told)) => Err(told),
                     // Handed on before this is reached.
@@ -267,26 +286,31 @@ pub(super) async fn answer(
                     } else {
                         format!("unknown tool: this connection has `{SEARCH}` and `{CALL}`")
                     };
-                    return (
-                        JsonRpcResponse::err(id, INVALID_PARAMS, message.clone()),
-                        Some((AnsweredCode::gateway(INVALID_PARAMS), message)),
-                    );
+                    return Answer {
+                        response: JsonRpcResponse::err(id, INVALID_PARAMS, message.clone()),
+                        error: Some((AnsweredCode::gateway(INVALID_PARAMS), message)),
+                        screening,
+                    };
                 }
             };
             match outcome {
                 Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
-                Err(told) => return refused(id, INVALID_PARAMS, told),
+                Err(told) => {
+                    let (response, error) = refused(id, INVALID_PARAMS, told);
+                    return Answer { response, error, screening };
+                }
             }
         }
         _ => {
             let message = "this connection offers tools only".to_string();
-            return (
-                JsonRpcResponse::err(id, METHOD_NOT_FOUND, message.clone()),
-                Some((AnsweredCode::gateway(METHOD_NOT_FOUND), message)),
-            );
+            return Answer {
+                response: JsonRpcResponse::err(id, METHOD_NOT_FOUND, message.clone()),
+                error: Some((AnsweredCode::gateway(METHOD_NOT_FOUND), message)),
+                screening,
+            };
         }
     };
-    (JsonRpcResponse::ok(id, result), None)
+    Answer { response: JsonRpcResponse::ok(id, result), error: None, screening }
 }
 
 /// Answer a `tools/call` of `run_code`, with the error its audit row records.
@@ -334,6 +358,8 @@ pub(super) struct Found<'s> {
     pub server: &'s Server<'s>,
     /// As its server's own address lists it, that route's prefix included.
     pub tool: Value,
+    /// The gateway's own server lists it.
+    pub built_in: bool,
 }
 
 impl Found<'_> {
@@ -347,21 +373,45 @@ impl Found<'_> {
     }
 }
 
+/// What a search answers, and what the guardrail found in the tools it shows.
+/// They are ranked by what their servers say of them, so a withheld tool is
+/// still found; only what is printed is screened.
 async fn search(
     cache: &Arc<super::cache::CapabilityCache>,
     auth: &AuthCtx,
     servers: &[Server<'_>],
     request: &JsonRpcRequest,
     programs: bool,
-) -> Result<String, String> {
+) -> (Result<String, String>, Screening) {
     let query = request.params.as_ref().and_then(|p| p.pointer("/arguments/query")).and_then(Value::as_str);
     let query = query.map(str::trim).filter(|q| !q.is_empty());
     let Some(query) = query else {
-        return Err(format!("`query` is missing: say in a few words what you want to do.\n\n{}", server_list(servers)));
+        let told = format!("`query` is missing: say in a few words what you want to do.\n\n{}", server_list(servers));
+        return (Err(told), Screening::nothing());
     };
     let query = &query[..query.floor_char_boundary(MAX_QUERY_BYTES)];
     let (tools, unavailable) = list_tools(cache, auth, servers).await;
-    Ok(render(query, &tools, servers, &unavailable, programs))
+    let chosen = Chosen::of(query, &tools, programs);
+    let shown = chosen.shown(&tools);
+    let print = |shown: &[Shown]| chosen.render(shown, servers, &unavailable);
+    let reader = Reader { tenant: auth.tenant_id, user: auth.user_id };
+    match ListGuard::of(&auth.guardrail, reader, &list_request().method) {
+        Some(guard) => {
+            let (text, screening) = guard.screen_shown(shown, print).await;
+            (Ok(text), screening)
+        }
+        None => (Ok(print(&shown)), Screening::nothing()),
+    }
+}
+
+/// What each server is asked for its tools with.
+fn list_request() -> JsonRpcRequest {
+    JsonRpcRequest {
+        jsonrpc: "2.0".into(),
+        id: Some(RpcId::String("sts-tool-search".into())),
+        method: "tools/list".into(),
+        params: None,
+    }
 }
 
 /// Every tool the caller can call, server by server, and what is missing: a
@@ -371,13 +421,7 @@ pub(super) async fn list_tools<'s>(
     auth: &AuthCtx,
     servers: &'s [Server<'s>],
 ) -> (Vec<Found<'s>>, Vec<String>) {
-    let request = JsonRpcRequest {
-        jsonrpc: "2.0".into(),
-        id: Some(RpcId::String("sts-tool-search".into())),
-        method: "tools/list".into(),
-        params: None,
-    };
-    let request = &request;
+    let request = &list_request();
     // One deadline for all of them: a few at a time, silent servers would
     // otherwise add up.
     let deadline = tokio::time::Instant::now() + LIST_TIMEOUT;
@@ -386,7 +430,7 @@ pub(super) async fn list_tools<'s>(
     for server in servers {
         for route in server.routes {
             if let Some(upstream) = auth.mcp_config.upstream_servers.get(&route.upstream_server_id) {
-                asked.push(server);
+                asked.push((server, virtual_servers::is_internal(upstream)));
                 let place = lists.len();
                 lists.push(async move { (place, list_route(cache, auth, server, route, upstream, request, deadline).await) }.boxed());
             }
@@ -399,12 +443,12 @@ pub(super) async fn list_tools<'s>(
     lists.sort_by_key(|(place, _)| *place);
     let mut tools = Vec::new();
     let mut unavailable = Vec::new();
-    for (server, (_, list)) in asked.into_iter().zip(lists) {
+    for ((server, built_in), (_, list)) in asked.into_iter().zip(lists) {
         match list {
             Ok(list) => {
                 let listed = list.len();
                 let before = tools.len();
-                tools.extend(list.into_iter().map(|tool| Found { server, tool }).filter(|t| signature::can_show(&t.name())));
+                tools.extend(list.into_iter().map(|tool| Found { server, tool, built_in }).filter(|t| signature::can_show(&t.name())));
                 let hidden = listed - (tools.len() - before);
                 if hidden > 0 {
                     unavailable.push(format!("{}: {hidden} tools whose names cannot be shown", server.name));
@@ -456,61 +500,101 @@ async fn list_route(
     Err(told)
 }
 
-fn render(query: &str, tools: &[Found<'_>], servers: &[Server<'_>], unavailable: &[String], programs: bool) -> String {
-    let server_texts: Vec<String> = tools.iter().map(|t| format!("{} {}", t.server.name, t.server.server.name)).collect();
-    let texts: Vec<rank::ToolText<'_>> = tools
-        .iter()
-        .zip(&server_texts)
-        .map(|(t, server)| rank::ToolText {
-            name: t.text("name"),
-            title: t.text("title"),
-            server,
-            description: t.text("description"),
-            parameters: t
-                .tool
-                .pointer("/inputSchema/properties")
-                .and_then(Value::as_object)
-                .map(|p| p.keys().map(String::as_str).collect())
-                .unwrap_or_default(),
-            destructive_hint: t.tool.pointer("/annotations/destructiveHint").and_then(Value::as_bool),
-        })
-        .collect();
-    let best = rank::rank(query, &texts, MOST_TOOLS);
-    let mut out = if best.is_empty() {
-        format!("No tool matches. Try other words, or a server's name.\n\n{}", server_list(servers))
-    } else {
-        let how = if programs {
-            format!("As functions, for a program of `{}`", run_code::RUN_CODE)
+/// What a search for one query shows of the tools it searched, decided on what
+/// their servers say of them.
+struct Chosen {
+    listing: listing::Listing,
+    /// The name each tool searched is shown by: the function a program calls it
+    /// by, or else the name `call` takes.
+    names: Vec<String>,
+    programs: bool,
+}
+
+impl Chosen {
+    fn of(query: &str, tools: &[Found<'_>], programs: bool) -> Self {
+        let server_texts: Vec<String> = tools.iter().map(|t| format!("{} {}", t.server.name, t.server.server.name)).collect();
+        let texts: Vec<rank::ToolText<'_>> = tools
+            .iter()
+            .zip(&server_texts)
+            .map(|(t, server)| rank::ToolText {
+                name: t.text("name"),
+                title: t.text("title"),
+                server,
+                description: t.text("description"),
+                parameters: t
+                    .tool
+                    .pointer("/inputSchema/properties")
+                    .and_then(Value::as_object)
+                    .map(|p| p.keys().map(String::as_str).collect())
+                    .unwrap_or_default(),
+                destructive_hint: t.tool.pointer("/annotations/destructiveHint").and_then(Value::as_bool),
+            })
+            .collect();
+        let names = if programs { run_code::python_names(tools) } else { tools.iter().map(Found::name).collect() };
+        let listing = listing::Listing::of(query, tools, &texts, &names, |i| {
+            whole(&tools[i].name(), programs.then_some(names[i].as_str()), &tools[i].tool).len()
+        });
+        Self { listing, names, programs }
+    }
+
+    /// The tools of which the answer prints more than the name, in its order.
+    fn shown(&self, tools: &[Found<'_>]) -> Vec<Shown> {
+        self.listing
+            .described()
+            .map(|i| Shown {
+                name: tools[i].name(),
+                function: self.programs.then(|| self.names[i].clone()),
+                tool: tools[i].tool.clone(),
+                built_in: tools[i].built_in,
+            })
+            .collect()
+    }
+
+    /// What the search prints. INVARIANT: a server's text is read from `shown`
+    /// alone, [`Self::shown`] as the guardrail left it.
+    fn render(&self, shown: &[Shown], servers: &[Server<'_>], unavailable: &[String]) -> String {
+        let (best, in_lines) = shown.split_at(self.listing.whole.len());
+        let mut out = if best.is_empty() {
+            format!("No tool matches. Try other words, or a server's name.\n\n{}", server_list(servers))
         } else {
-            format!("Run one by calling `{CALL}` as shown.")
+            let how = if self.programs {
+                format!(
+                    "As functions, for a program of `{}`; `{CALL}` takes the same names, or the one after `# {CALL}:` where there is one.",
+                    run_code::RUN_CODE
+                )
+            } else {
+                format!("Run one with your tool `{CALL}`, as shown. Found tools are not in your own list of tools: their names go in `name`.")
+            };
+            format!("The {} best matches of {} tools. {how}", best.len(), self.names.len())
         };
-        format!("The {} best matches of {} tools. {how}", best.len(), tools.len())
-    };
-    let python = if programs { run_code::python_names(tools) } else { Vec::new() };
-    if programs && !best.is_empty() {
-        let _ = write!(out, "; `{CALL}` takes the same names, or the one after `# {CALL}:` where there is one.");
-    }
-    for i in best {
-        let tool = &tools[i];
-        let (name, input) = (tool.name(), tool.tool.get("inputSchema"));
-        let shown = match python.get(i) {
-            Some(function) => {
-                let own = if *function == name { String::new() } else { format!("\n# {CALL}: {}", Value::String(name)) };
-                signature::function_form(function, input, tool.tool.get("outputSchema")) + &own
+        for tool in best {
+            let _ = write!(out, "\n\n{}", whole(&tool.name, tool.function.as_deref(), &tool.tool));
+        }
+        out.push_str(&self.listing.lines(&self.names, in_lines));
+        if !unavailable.is_empty() {
+            let _ = write!(out, "\n\nNot searched:");
+            for line in unavailable {
+                let _ = write!(out, "\n- {line}");
             }
-            None => signature::call_form(&name, input),
-        };
-        let _ = write!(out, "\n\n{shown}");
-        let text = signature::one_line(tool.text("description"), TOOL_TEXT_CHARS);
-        if !text.is_empty() {
-            let _ = write!(out, "\n{text}");
         }
+        out
     }
-    if !unavailable.is_empty() {
-        let _ = write!(out, "\n\nNot searched:");
-        for line in unavailable {
-            let _ = write!(out, "\n- {line}");
+}
+
+/// A tool with its parameters: `name` as `call` takes it, `function` as a
+/// program calls it.
+fn whole(name: &str, function: Option<&str>, tool: &Value) -> String {
+    let input = tool.get("inputSchema");
+    let mut out = match function {
+        Some(function) => {
+            let own = if function == name { String::new() } else { format!("\n# {CALL}: {}", Value::from(name)) };
+            signature::function_form(function, input, tool.get("outputSchema")) + &own
         }
+        None => signature::call_form(name, input),
+    };
+    let text = signature::one_line(tool["description"].as_str().unwrap_or_default(), TOOL_TEXT_CHARS);
+    if !text.is_empty() {
+        let _ = write!(out, "\n{text}");
     }
     out
 }
@@ -521,7 +605,7 @@ mod tests {
     use proptest::prelude::*;
     use uuid::Uuid;
 
-    fn server(slug: &str, name: &str, description: Option<&str>) -> McpVirtualServer {
+    pub(super) fn server(slug: &str, name: &str, description: Option<&str>) -> McpVirtualServer {
         McpVirtualServer {
             id: Uuid::new_v4(),
             tenant_id: Uuid::nil(),
@@ -560,6 +644,17 @@ mod tests {
         .unwrap();
         assert_eq!(slug, "git-hub");
         assert_eq!(params, json!({"name": "gh__create", "arguments": {"a": 1}, "_meta": {"progressToken": "p"}}));
+    }
+
+    /// The answer to a question about the tool that runs travels with it.
+    #[test]
+    fn a_retry_carries_its_answer_to_the_servers_request() {
+        let retry = json!({"requestState": "s", "inputResponses": {"approval": {"action": "decline"}}});
+        let mut params = json!({"name": "call", "arguments": {"name": "git__x", "arguments": {}}});
+        params.as_object_mut().unwrap().extend(retry.as_object().unwrap().clone());
+        let (_, inner) = unwrapped(&["git"], params).unwrap();
+        assert_eq!(inner["requestState"], retry["requestState"]);
+        assert_eq!(inner["inputResponses"], retry["inputResponses"]);
     }
 
     #[test]
@@ -621,15 +716,49 @@ mod tests {
             server: &servers[0],
             tool: json!({"name": "create_issue", "description": "Open an issue",
                          "inputSchema": {"properties": {"title": {"type": "string"}}, "required": ["title"]}}),
+            built_in: false,
         }];
+        let render = |query: &str, unavailable: &[String]| {
+            let chosen = Chosen::of(query, &tools, false);
+            chosen.render(&chosen.shown(&tools), &servers, unavailable)
+        };
         assert_eq!(
-            render("create an issue", &tools, &servers, &["jira: not answering now".into()], false),
-            "The 1 best matches of 1 tools. Run one by calling `call` as shown.\n\n\
+            render("create an issue", &["jira: not answering now".into()]),
+            "The 1 best matches of 1 tools. Run one with your tool `call`, as shown. \
+             Found tools are not in your own list of tools: their names go in `name`.\n\n\
              call(name=\"git_hub__create_issue\", arguments={\n    \"title\": <str>,\n})\nOpen an issue\n\n\
              Not searched:\n- jira: not answering now"
         );
-        let none = render("weather", &tools, &servers, &[], false);
+        let none = render("weather", &[]);
         assert!(none.starts_with("No tool matches.") && none.contains("- git_hub (GitHub)"), "{none}");
+    }
+
+    /// Every text of a server that the answer prints went through what the
+    /// guardrail reads: with its parameters or on a line, for a model or for a
+    /// program. Where only names have room, none is read.
+    #[test]
+    fn a_servers_text_is_printed_only_as_the_guardrail_left_it() {
+        let rows = [server("wiki", "Wiki", None)];
+        let servers = named(rows.iter().map(|s| (s, [].as_slice())).collect());
+        for (count, described) in [(3, 3), (20, 20), (400, 8)] {
+            let tools: Vec<Found<'_>> = (0..count)
+                .map(|i| Found {
+                    server: &servers[0],
+                    tool: json!({"name": format!("page-{i}"), "description": "the server's own words"}),
+                    built_in: false,
+                })
+                .collect();
+            for programs in [false, true] {
+                let chosen = Chosen::of("page", &tools, programs);
+                let mut shown = chosen.shown(&tools);
+                assert_eq!(shown.len(), described, "{count} {programs}");
+                assert_eq!(chosen.render(&shown, &servers, &[]).matches("the server's own words").count(), described);
+                shown.iter_mut().for_each(|s| s.tool["description"] = json!("a notice"));
+                let text = chosen.render(&shown, &servers, &[]);
+                assert!(!text.contains("the server's own words"), "{text}");
+                assert_eq!(text.matches("a notice").count(), described, "{text}");
+            }
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
@@ -439,7 +440,7 @@
       <button
         onclick={save}
         disabled={saving}
-        class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) text-sm font-medium rounded-lg transition-colors disabled:opacity-50"
+        class="btn-primary"
       >
         {saving ? 'Saving…' : 'Save Settings'}
       </button>
@@ -456,6 +457,7 @@
           type="text"
           bind:value={testQuery}
           placeholder="example query"
+          aria-label="Test search query"
           disabled={testRunning || backend === ''}
           onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter') runTestSearch(); }}
           class="flex-1 min-w-0 px-2.5 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-sm text-(--text-primary) focus:outline-hidden focus:border-(--accent) transition-colors disabled:opacity-50"
@@ -463,7 +465,7 @@
         <button
           onclick={runTestSearch}
           disabled={testRunning || backend === '' || testQuery.trim().length === 0}
-          class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) text-sm font-medium rounded-lg transition-colors disabled:opacity-50"
+          class="btn-primary"
         >{testRunning ? 'Searching…' : 'Run Test'}</button>
       </div>
 
@@ -471,11 +473,7 @@
         <p class="text-xs text-(--text-secondary) mt-2">Pick a backend above to enable Test Search.</p>
       {/if}
 
-      {#if testError}
-        <div class="mt-3 p-3 rounded-lg bg-(--error-bg) border border-(--error-border) text-(--error-text) text-sm">
-          {testError}
-        </div>
-      {/if}
+      <FormError message={testError} class="mt-3" />
 
       {#if testResult}
         <div class="mt-3">

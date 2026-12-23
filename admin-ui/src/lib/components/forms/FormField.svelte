@@ -20,16 +20,32 @@
     /** Helper paragraph rendered under the control. Snippets accept inline
      *  HTML such as `<code>` spans; plain strings render verbatim. */
     help?: Snippet | string;
+    /** What is wrong with the value; shown in place of `help`. */
+    error?: string | null;
     /** Extra classes on the wrapping `<div>` (e.g. `col-span-2`). */
     class?: string;
     /** The control itself. */
     children: Snippet;
   }
 
-  let { label, for: forId, hint, help, class: cls = '', children }: Props = $props();
+  let { label, for: forId, hint, help, error = null, class: cls = '', children }: Props = $props();
+
+  const uid = $props.id();
+
+  /** Ties the error to the control `for` names, for a screen reader. */
+  function describeControl(field: HTMLElement) {
+    if (!error || !forId) return;
+    const control = field.querySelector(`#${CSS.escape(forId)}`);
+    control?.setAttribute('aria-invalid', 'true');
+    control?.setAttribute('aria-describedby', `${uid}-error`);
+    return () => {
+      control?.removeAttribute('aria-invalid');
+      control?.removeAttribute('aria-describedby');
+    };
+  }
 </script>
 
-<div class={cls}>
+<div class={cls} {@attach describeControl}>
   {#if forId}
     <label
       class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1"
@@ -43,7 +59,9 @@
     </span>
   {/if}
   {@render children()}
-  {#if help}
+  {#if error}
+    <p id="{uid}-error" class="text-xs text-(--error-text) mt-1">{error}</p>
+  {:else if help}
     {#if typeof help === 'string'}
       <p class="text-[10px] text-(--text-secondary) mt-1">{help}</p>
     {:else}

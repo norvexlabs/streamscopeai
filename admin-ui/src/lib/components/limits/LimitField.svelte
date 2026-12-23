@@ -45,7 +45,8 @@
 
 <FormField {label} for="{uid}-mode">
   <div class="flex gap-2">
-    <div class="w-44 shrink-0">
+    <!-- The inherited value is the end of the label: with no number beside it, the choice takes the whole width. -->
+    <div class={limit.kind === 'inherit' ? 'flex-1 min-w-0' : 'w-44 shrink-0'}>
       <SelectInput id="{uid}-mode" value={limit.kind} onchange={onMode} {disabled}>
         {#if allowsInherit(encoding)}
           <option value="inherit">{inheritedLabel ? m.limits_state_inherit_value({ value: inheritedLabel }) : m.limits_state_inherit()}</option>

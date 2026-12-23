@@ -13,8 +13,10 @@
   import CurrencyInput from '#lib/components/forms/CurrencyInput.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
   import Icon from '#lib/components/Icon.svelte';
-  import Skeleton from '#lib/components/Skeleton.svelte';
+  import SaveRow from '#lib/components/forms/SaveRow.svelte';
+  import StoredForm from '#lib/components/forms/StoredForm.svelte';
   import { toast } from '#lib/toast.svelte.js';
+  import { useDraft } from '#lib/draft.svelte.js';
   import { onMount } from 'svelte';
 
   /** One editable conversion pair. The wire shape is `{from: {to: rate}}`; a
@@ -31,13 +33,13 @@
   /** The currency as the server currently holds it — the comparison that
    *  decides whether saving will restart the open spend windows. */
   let savedCurrency = $state('');
-  let currency = $state('');
-  let rows = $state<FxRow[]>([]);
+  const draft = useDraft<{ currency: string; rows: FxRow[] }>({ currency: '', rows: [] });
+  let loadError = $state('');
   let currenciesInUse = $state<string[]>([]);
   let unconvertible = $state<string[]>([]);
 
   const currencyChanged = $derived(
-    currency.trim().toUpperCase() !== savedCurrency.toUpperCase() && currency.trim().length > 0,
+    draft.value.currency.trim().toUpperCase() !== savedCurrency.toUpperCase() && draft.value.currency.trim().length > 0,
   );
 
   /** Duplicate pairs would silently drop on the way to the nested wire shape —
@@ -45,7 +47,7 @@
   const duplicatePairs = $derived.by(() => {
     const seen = new Set<string>();
     const dupes = new Set<string>();
-    for (const r of rows) {
+    for (const r of draft.value.rows) {
       const key = `${r.from.toUpperCase()}>${r.to.toUpperCase()}`;
       if (r.from && r.to) {
         if (seen.has(key)) dupes.add(key);
@@ -56,7 +58,7 @@
   });
 
   const incompleteRows = $derived(
-    rows.some((r) => !r.from || !r.to || r.rate === undefined || !(r.rate > 0)),
+    draft.value.rows.some((r) => !r.from || !r.to || r.rate === undefined || !(r.rate > 0)),
   );
 
   function toRows(fx: Record<string, Record<string, number>>): FxRow[] {
@@ -79,39 +81,39 @@
   async function load() {
     loading = true;
     const { data, error: err } = await adminApi.GET('/api/v1/admin/settings/pricing');
-    loading = false;
-    if (err) {
-      toast.error('Failed to load accounting settings', {
-        body: extractError(err),
-        code: extractErrorCode(err) ?? undefined,
-      });
-      return;
+    loadError = err ? extractError(err) : '';
+    if (data) {
+      draft.seed({ currency: data.accounting_currency, rows: toRows(data.fx) });
+      showStored(data);
     }
-    if (!data) return;
+    loading = false;
+  }
+
+  /** What the page says about the stored settings, beside the form itself. */
+  function showStored(data: { accounting_currency: string; currencies_in_use: string[]; unconvertible: string[] }) {
     savedCurrency = data.accounting_currency;
-    currency = data.accounting_currency;
-    rows = toRows(data.fx);
     currenciesInUse = data.currencies_in_use;
     unconvertible = data.unconvertible;
     setAccountingCurrency(data.accounting_currency);
   }
 
   function addRow() {
-    rows = [...rows, { from: '', to: currency || '', rate: undefined }];
+    draft.value.rows.push({ from: '', to: draft.value.currency, rate: undefined });
   }
 
   function removeRow(i: number) {
-    rows = rows.filter((_, idx) => idx !== i);
+    draft.value.rows.splice(i, 1);
   }
 
   async function handleSave() {
     saving = true;
+    const sent = draft.snapshot();
     // `fx` replaces the table wholesale, so the full edited set goes up every
     // time — a per-pair merge would leave a deleted row alive on the server.
     const { data, error: err } = await adminApi.PATCH('/api/v1/admin/settings/pricing', {
       body: {
-        accounting_currency: currency.trim().toUpperCase() || null,
-        fx: toFx(rows),
+        accounting_currency: sent.currency.trim().toUpperCase() || null,
+        fx: toFx(sent.rows),
       },
     });
     saving = false;
@@ -123,12 +125,8 @@
       return;
     }
     if (data) {
-      savedCurrency = data.accounting_currency;
-      currency = data.accounting_currency;
-      rows = toRows(data.fx);
-      currenciesInUse = data.currencies_in_use;
-      unconvertible = data.unconvertible;
-      setAccountingCurrency(data.accounting_currency);
+      draft.saved(sent, { currency: data.accounting_currency, rows: toRows(data.fx) });
+      showStored(data);
     }
     toast.success('Accounting settings saved');
   }
@@ -146,9 +144,7 @@
     </p>
   </div>
 
-  {#if loading}
-    <Skeleton variant="card" />
-  {:else}
+  <StoredForm {loading} error={loadError} onretry={load}>
     {#if unconvertible.length > 0}
       <Callout severity="error" title="Some models are being billed as unstated">
         <p>
@@ -168,7 +164,7 @@
           for="accounting-currency"
           help="Three-letter ISO 4217 code."
         >
-          <CurrencyInput id="accounting-currency" bind:value={currency} />
+          <CurrencyInput id="accounting-currency" bind:value={draft.value.currency} />
         </FormField>
         <div class="sm:col-span-2">
           <span class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1">
@@ -209,7 +205,7 @@
             The running daily and monthly totals are denominated in
             <span class="font-mono">{savedCurrency}</span>, so they cannot be carried over —
             saving restarts both windows at zero in
-            <span class="font-mono">{currency.trim().toUpperCase()}</span>. Rows already written
+            <span class="font-mono">{draft.value.currency.trim().toUpperCase()}</span>. Rows already written
             keep the currency they were written in.
           </p>
         </Callout>
@@ -233,14 +229,14 @@
         >+ Add pair</button>
       </div>
 
-      {#if rows.length === 0}
+      {#if draft.value.rows.length === 0}
         <p class="text-xs text-(--text-secondary) py-2">
           No conversion rates configured. Only models already priced in
           <span class="font-mono">{savedCurrency}</span> can be billed.
         </p>
       {:else}
         <div class="space-y-2">
-          {#each rows as row, i (row)}
+          {#each draft.value.rows as row, i (row)}
             {const dupe = $derived(duplicatePairs.has(`${row.from.toUpperCase()}>${row.to.toUpperCase()}`))}
             <div class="flex items-center gap-2">
               <div class="w-24"><CurrencyInput bind:value={row.from} placeholder="From" /></div>
@@ -265,22 +261,18 @@
         </div>
       {/if}
 
-      <div class="flex items-center gap-3 pt-2">
-        <button
-          onclick={handleSave}
-          disabled={saving || duplicatePairs.size > 0}
-          class="px-5 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-colors disabled:opacity-50"
-        >{saving ? 'Saving…' : 'Save'}</button>
-        {#if duplicatePairs.size > 0}
-          <span class="text-xs text-(--error-text)">
-            Two rows describe the same pair — remove one before saving.
-          </span>
-        {:else if incompleteRows}
+      <SaveRow
+        {draft}
+        {saving}
+        onsave={handleSave}
+        problem={duplicatePairs.size > 0 ? 'Two rows describe the same pair — remove one before saving.' : null}
+      >
+        {#if incompleteRows}
           <span class="text-xs text-(--text-secondary)">
             Rows missing a currency or a positive rate are dropped on save.
           </span>
         {/if}
-      </div>
+      </SaveRow>
     </div>
-  {/if}
+  </StoredForm>
 </div>

@@ -200,7 +200,7 @@
       >+ Add app</button>
     </div>
 
-    {#if loadError}<FormError message={loadError} />{/if}
+    <FormError message={loadError} />
     {#each missing as m (m.problem)}
       {const fix = $derived(fixLink(m.problem))}
       <div data-testid="app-missing">

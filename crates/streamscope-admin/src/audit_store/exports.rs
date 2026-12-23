@@ -121,7 +121,9 @@ impl MarkedRow {
     /// - a tool is blocked when the model's call was refused. In the request
     ///   phase the policy only took a declared tool out: nobody called it.
     ///
-    /// A call has no steps, and its badge is about that one call.
+    /// On a call the badges are read, not the steps: each is about that one call,
+    /// and what was found in its arguments is a badge apart from what was found in
+    /// its answer.
     fn detection(self, call: bool) -> Detection {
         let badges = self.badges.0.into_iter().filter_map(|b| serde_json::from_value::<AuditBadge>(b).ok());
         let mut findings: Vec<Finding> = Vec::new();
@@ -131,7 +133,9 @@ impl MarkedRow {
                     let blocked = action == GuardrailAction::Block;
                     findings.extend(categories.into_iter().map(|category| Finding::Guardrail { category, blocked }));
                 }
-                AuditBadge::GuardrailRepeat { categories, .. } if call => {
+                // A list withholds a description each time it is asked for: the
+                // finding is the first one's.
+                AuditBadge::GuardrailRepeat { categories, described: false, .. } if call => {
                     findings.extend(categories.into_iter().map(|category| Finding::Guardrail { category, blocked: false }));
                 }
                 AuditBadge::ToolBlocked { phase, .. } | AuditBadge::ToolBlockedOverflow { phase, .. }
@@ -294,5 +298,8 @@ mod tests {
         // Reported before by a call that may be in no session.
         let repeat = json!([{ "code": "guardrail_repeat", "categories": ["prompt_injection"], "max_confidence": 1.0 }]);
         assert_eq!(found(true, repeat, json!([])), [Finding::Guardrail { category: PromptInjection, blocked: false }]);
+        // A tool's description withheld again is the finding of the row that had it first.
+        let described = json!([{ "code": "guardrail_repeat", "categories": ["prompt_injection"], "max_confidence": 1.0, "described": true }]);
+        assert!(found(true, described, json!([])).is_empty());
     }
 }

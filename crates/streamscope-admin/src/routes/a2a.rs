@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use streamscope_core::a2a::domain::{TextSlot, card_text_slots};
 use streamscope_core::guardrail::{
-    ClassifierConfig, GuardrailError, GuardrailFailMode, GuardrailSurface, Round, ScanResult, classify_with_shared_client,
+    checks::Checkpoint, GuardrailError, GuardrailFailMode, GuardrailSurface, Round, ScanResult, classify_with_shared_client,
 };
 
 use super::mcp::{encrypt_mcp_credential, is_valid_slug};
@@ -199,20 +199,20 @@ async fn fetch_and_validate_card(card_url: &str) -> Result<FetchedCard, ApiError
 /// Admission is binary: observe-vs-enforce governs *traffic* (pass and
 /// badge), but a stored config artifact has no badge channel, and a flagged
 /// card would be served pre-auth from the cache to every client — so an
-/// active default policy rejects a flagged card outright in either mode.
+/// check that is on rejects a flagged card outright in either mode.
 /// Prose the classifier could not FULLY scan (window-cap truncation) is
 /// rejected too: accepting it would make padding past the window cap a
-/// trivial bypass. Guardrail inert (disabled / no classifier) ⇒ the card
-/// passes unscreened, the same posture every other surface has. A classifier
-/// error honors the profile's `fail_mode` (open → accept + warn, closed →
-/// reject).
+/// trivial bypass. No classifier, or the Default's injection check of agent
+/// content Off ⇒ the card passes unscreened, the same posture every other
+/// surface has. A classifier error honors that check's `on_error` (open →
+/// accept + warn, closed → reject).
 async fn screen_card(
     conn: &mut Scoped,
     tenant_id: Uuid,
     card: &serde_json::Value,
 ) -> Result<(), ApiError> {
     let settings = super::guardrail::load_default_resolved(conn, tenant_id).await?;
-    let Some(cfg) = ClassifierConfig::from_settings(&settings) else {
+    let Some(check) = settings.injection(Checkpoint::AgentContent) else {
         return Ok(());
     };
     let slots = card_text_slots(card);
@@ -226,12 +226,12 @@ async fn screen_card(
     crate::custom_ca::refresh_from_conn(conn).await;
     // A failure mid-round is the classifier's, as one before it: the fail mode
     // decides — unless a slot read before it was flagged, which rejects anyway.
-    let outcome = classify_with_shared_client(cfg, &texts, GuardrailSurface::A2aAgent, None)
+    let outcome = classify_with_shared_client(check.classifier(), &texts, GuardrailSurface::A2aAgent, None)
         .await
         .and_then(|round| card_round_outcome(round, &prose));
     match outcome {
         Ok((results, cut_short)) => card_screen_decision(&prose, &results, &cut_short),
-        Err(e) => match settings.fail_mode {
+        Err(e) => match check.on_error() {
             GuardrailFailMode::Open => {
                 tracing::warn!(
                     error = %e,

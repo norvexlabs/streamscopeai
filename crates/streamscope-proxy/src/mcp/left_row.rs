@@ -24,6 +24,7 @@
 
 use streamscope_core::audit::ErrorCategory;
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -45,15 +46,30 @@ pub(crate) struct Why {
 /// Where the one who may drop a call says why, before dropping it: the first
 /// reason given counts, and none means the client left.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Stop(Arc<OnceLock<Why>>);
+pub(crate) struct Stop {
+    why: Arc<OnceLock<Why>>,
+    hides: Arc<AtomicBool>,
+}
 
 impl Stop {
     pub(crate) fn because(&self, why: Why) {
-        let _ = self.0.set(why);
+        let _ = self.why.set(why);
     }
 
     pub(crate) fn why(&self) -> Option<Why> {
-        self.0.get().copied()
+        self.why.get().copied()
+    }
+
+    /// Whether the call's arguments must not be told again. Under an enforcing
+    /// check they are hidden from the start of the call until the guardrail's gate
+    /// lets it go, and after it when what the caller wrote was not what the gate read
+    /// whole: a call refused, stopped or rewritten keeps its number to itself.
+    pub(crate) fn hide_arguments(&self, hide: bool) {
+        self.hides.store(hide, Ordering::Release);
+    }
+
+    pub(crate) fn hides_arguments(&self) -> bool {
+        self.hides.load(Ordering::Acquire)
     }
 
     /// Makes a call that this may stop.

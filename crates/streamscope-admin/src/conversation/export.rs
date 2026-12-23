@@ -654,6 +654,8 @@ impl Redactor {
             let streamscope_core::proxy::content::GuardrailStepDiff {
                 tool_use_id: _,
                 name: _,
+                detector: _,
+                question: _,
                 phase: _,
                 target: _,
                 category: _,

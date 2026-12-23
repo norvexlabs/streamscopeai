@@ -23,9 +23,12 @@
 //! cap, or a server key the developer chose, is never placed on a virtual
 //! server; it resolves as the client wrote it.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::config::mcp::resolve_route_prefix;
+use serde_json::Value;
+
+use crate::config::mcp::{resolve_route_prefix, split_route_prefix};
 use crate::config::tool_rules::{FieldProfileSet, matches_glob};
 
 /// The clients whose MCP tool name is the BARE `<server>_<tool>` — no lead
@@ -35,6 +38,38 @@ use crate::config::tool_rules::{FieldProfileSet, matches_glob};
 /// a field profile's `app_filter`. Every other client's forms
 /// (`mcp__…__`, `mcp_…_`) mark themselves and are read for any client.
 const BARE_FORM_CLIENTS: &[&str] = &["opencode|opencode*"];
+
+/// The server name a merged connection's own tools carry. No upstream is behind
+/// them, so the gateway names it, as it names `builtin-web`; the shipped field
+/// profiles are keyed on it.
+pub const MERGED_SERVER: &str = "builtin-tools";
+
+/// The tool of a merged connection that finds the others.
+pub const MERGED_SEARCH: &str = "search";
+/// The tool of it that runs one of them: the model names the tool and gives its
+/// arguments inside.
+pub const MERGED_CALL: &str = "call";
+/// The tool of it that runs a program calling them.
+pub const MERGED_RUN_CODE: &str = "run_code";
+
+/// The clients whose own tool runs another of their tools, named inside its
+/// arguments as [`MERGED_CALL`] names one: `(app_filter, tool)`.
+const CLIENT_WRAPPERS: &[(&str, &str)] = &[("qwen*", "tool_call")];
+
+/// The name a server's tools carry on a merged connection: `<name>__<tool>`.
+///
+/// It comes from the address alone, never from the other servers: a name a
+/// model holds must not start to mean another server when the grants change. An
+/// address that `_` cannot spell without meeting another (`a--b`, `a-`) is kept
+/// as it is, so a name has no `__` and ends in no `_`, and the first `__` is
+/// always the separator.
+pub fn merged_server_name(slug: &str) -> Cow<'_, str> {
+    if slug.contains("--") || slug.ends_with('-') || !slug.contains('-') {
+        Cow::Borrowed(slug)
+    } else {
+        Cow::Owned(slug.replace('-', "_"))
+    }
+}
 
 /// One route of a virtual server, as the resolver needs it.
 #[derive(Debug, Clone)]
@@ -76,6 +111,9 @@ pub struct McpToolNames {
     servers: Vec<VirtualServerNames>,
     /// Every non-empty route prefix → the upstream of its lowest-id route.
     prefixes: HashMap<String, String>,
+    /// The addresses of the workspaces' merged connections, which have tools of
+    /// their own and no route.
+    merged: Vec<String>,
 }
 
 impl McpToolNames {
@@ -114,7 +152,24 @@ impl McpToolNames {
                 }
             }
         }
-        Self { servers, prefixes }
+        Self { servers, prefixes, merged: Vec::new() }
+    }
+
+    /// Adds the merged connections' addresses.
+    pub fn with_merged(mut self, mut slugs: Vec<String>) -> Self {
+        slugs.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        self.merged = slugs;
+        self
+    }
+
+    /// The tool a merged connection's `call` names in `name`, read as the
+    /// gateway routes it.
+    fn named_inside<'a>(&'a self, name: &'a str) -> Option<ToolName<'a>> {
+        let server = |written: &str| self.servers.iter().find(|vs| merged_server_name(&vs.slug) == written);
+        let (written, tool) = split_route_prefix(name, |written| server(written).is_some())?;
+        let (upstream, local) = server(written)?.route(tool)?;
+        // The client calls the connection, at the gateway.
+        Some(ToolName { names_its_server: true, ..ToolName::served(local, upstream) })
     }
 }
 
@@ -152,15 +207,19 @@ pub struct ToolName<'a> {
     /// The name was read as a tool of one of the tenant's virtual servers —
     /// a tool the gateway itself serves — rather than one the client brought.
     pub gateway: bool,
+    /// The name states the gateway's server the client calls the tool at: a virtual
+    /// server, or a workspace's merged connection. Not `<prefix>__<tool>`, which is
+    /// `gateway` too and may be a tool of the client's own.
+    pub names_its_server: bool,
 }
 
 impl<'a> ToolName<'a> {
     fn bare(name: &'a str) -> Self {
-        Self { local: name, mcp_server: None, gateway: false }
+        Self { local: name, mcp_server: None, gateway: false, names_its_server: false }
     }
 
     pub(crate) fn served(local: &'a str, upstream: &'a str) -> Self {
-        Self { local, mcp_server: Some(upstream), gateway: true }
+        Self { local, mcp_server: Some(upstream), gateway: true, names_its_server: false }
     }
 }
 
@@ -179,6 +238,10 @@ impl<'a> ToolName<'a> {
 /// 4. `<prefix>__<tool>`, a route prefix of the tenant, read as that route's
 ///    upstream.
 /// 5. Otherwise the whole name, of no MCP server.
+///
+/// In forms 1 to 3 the address of a merged connection is read too, for its own
+/// tools alone ([`MERGED_SERVER`]). [`resolve_tool_call`] reads which tool its
+/// `call` runs.
 ///
 /// A `-` in a slug matches a client's `_` ([`slug_eq`]); where two slugs fit,
 /// the longer is read. `app_id` is what the client claims to be: it only adds
@@ -203,7 +266,7 @@ pub fn resolve_tool_name<'a>(
             && !server.is_empty()
             && !tool.is_empty()
         {
-            return ToolName { local: tool, mcp_server: Some(server), gateway: false };
+            return ToolName { local: tool, mcp_server: Some(server), gateway: false, names_its_server: false };
         }
     }
     let Some(servers) = servers else {
@@ -238,11 +301,123 @@ fn read_slug_form<'a>(
     sep: &str,
     bare: bool,
 ) -> Option<ToolName<'a>> {
-    servers.servers.iter().filter(|vs| !(bare && vs.slug == "mcp")).find_map(|vs| {
+    let own = servers.servers.iter().filter(|vs| !(bare && vs.slug == "mcp")).find_map(|vs| {
         let tool = strip_slug(rest, &vs.slug, sep, bare).filter(|t| !t.is_empty())?;
         let (upstream, local) = vs.route(tool)?;
-        Some(ToolName::served(local, upstream))
+        Some((vs.slug.len(), ToolName { names_its_server: true, ..ToolName::served(local, upstream) }))
+    });
+    let merged = servers.merged.iter().filter(|slug| !(bare && *slug == "mcp")).find_map(|slug| {
+        let tool = strip_slug(rest, slug, sep, bare)?;
+        [MERGED_SEARCH, MERGED_CALL, MERGED_RUN_CODE]
+            .contains(&tool)
+            // Nobody can be asked about a program: a rule that asks about one has
+            // to block it, so it does not say that the gateway asks.
+            .then(|| {
+                let read = ToolName::served(tool, MERGED_SERVER);
+                (slug.len(), ToolName { names_its_server: tool != MERGED_RUN_CODE, ..read })
+            })
+    });
+    // The longer address is read, as between two servers.
+    match (own, merged) {
+        (Some(own), Some(merged)) => Some(if merged.0 > own.0 { merged.1 } else { own.1 }),
+        (own, merged) => own.or(merged).map(|(_, tool)| tool),
+    }
+}
+
+/// A call as the rules read it: the tool that runs, with its own arguments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallReading<'a> {
+    pub tool: ToolName<'a>,
+    pub arguments: Option<Cow<'a, Value>>,
+    /// How many tools the call was made through ([`resolve_tool_call`]):
+    /// `arguments` are the ones on the wire (0), or that many `arguments` deep
+    /// in them.
+    pub through: usize,
+}
+
+/// Read a call the model made. A tool that runs another one never hides it: a
+/// merged connection's `call`, and the clients' own in [`CLIENT_WRAPPERS`], are
+/// read as the tool they name. A client's own may name the connection's `call`,
+/// which is read through too. Nothing else nests. A call whose inner name is no
+/// tool here is read as the wrapper: the gateway refuses it. `arguments` are the
+/// call's [`opened_arguments`].
+pub fn resolve_tool_call<'a>(
+    name: &'a str,
+    arguments: Option<&'a Value>,
+    app_id: Option<&str>,
+    servers: Option<&'a McpToolNames>,
+    profiles: Option<&FieldProfileSet>,
+) -> CallReading<'a> {
+    let tool = resolve_tool_name(name, app_id, servers, profiles);
+    if let Some(inner) = client_wrapped_name(name, arguments, app_id) {
+        let inner = resolve_tool_name(inner, app_id, servers, profiles);
+        return match through_merged(&inner, arguments.and_then(|a| a.get("arguments")), servers) {
+            Some((tool, arguments)) => CallReading { tool, arguments, through: 2 },
+            None => CallReading { tool: inner, arguments: arguments.and_then(inner_arguments), through: 1 },
+        };
+    }
+    match through_merged(&tool, arguments, servers) {
+        Some((tool, arguments)) => CallReading { tool, arguments, through: 1 },
+        None => CallReading { tool, arguments: arguments.map(Cow::Borrowed), through: 0 },
+    }
+}
+
+/// The tool a merged connection's `call` runs, with its arguments; `None` when
+/// `tool` is not that `call`, or names no tool here.
+fn through_merged<'a>(
+    tool: &ToolName<'_>,
+    arguments: Option<&'a Value>,
+    servers: Option<&'a McpToolNames>,
+) -> Option<(ToolName<'a>, Option<Cow<'a, Value>>)> {
+    if !(tool.gateway && tool.mcp_server == Some(MERGED_SERVER) && tool.local == MERGED_CALL) {
+        return None;
+    }
+    let arguments = arguments?;
+    let named = servers?.named_inside(inner_name(arguments)?)?;
+    Some((named, inner_arguments(arguments)))
+}
+
+/// `arguments` as [`resolve_tool_call`] reads them: a call through the client's
+/// own wrapper ([`CLIENT_WRAPPERS`]) whose tool is given its arguments as JSON
+/// text has them as the object that text spells.
+pub fn opened_arguments<'v>(
+    name: &str,
+    arguments: Option<&'v Value>,
+    app_id: Option<&str>,
+) -> Option<Cow<'v, Value>> {
+    let sent = arguments?;
+    if client_wrapped_name(name, arguments, app_id).is_none() {
+        return Some(Cow::Borrowed(sent));
+    }
+    Some(match (inner_arguments(sent), sent) {
+        (Some(Cow::Owned(object)), Value::Object(wrapper)) => {
+            let mut wrapper = wrapper.clone();
+            wrapper.insert("arguments".to_string(), object);
+            Cow::Owned(Value::Object(wrapper))
+        }
+        _ => Cow::Borrowed(sent),
     })
+}
+
+/// The tool a call through the client's own wrapper ([`CLIENT_WRAPPERS`]) names,
+/// as the client declares it.
+pub fn client_wrapped_name<'a>(name: &str, arguments: Option<&'a Value>, app_id: Option<&str>) -> Option<&'a str> {
+    let app = app_id?;
+    CLIENT_WRAPPERS.iter().any(|(g, t)| *t == name && matches_glob(app, g)).then(|| inner_name(arguments?)).flatten()
+}
+
+fn inner_name(arguments: &Value) -> Option<&str> {
+    arguments.get("name").and_then(Value::as_str).filter(|n| !n.is_empty())
+}
+
+/// The arguments a wrapped call gives its tool. Some models write the object as
+/// its JSON text, which the gateway reads too.
+fn inner_arguments(outer: &Value) -> Option<Cow<'_, Value>> {
+    match outer.get("arguments")? {
+        object @ Value::Object(_) => Some(Cow::Borrowed(object)),
+        Value::String(text) => serde_json::from_str(text).ok().filter(Value::is_object).map(Cow::Owned),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -263,6 +438,31 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    /// Whether a rule that asks can be left to the gateway: only for a tool the
+    /// client calls there, by its own address or through a merged connection.
+    #[test]
+    fn a_name_says_whether_its_call_comes_to_the_gateway() {
+        let s = names(&[("web", "", "builtin-web"), ("all", "db", "db-up")]).with_merged(vec!["tools".into()]);
+        let through = |name: &str| serde_json::json!({"name": name, "arguments": {}});
+        for (name, args, app, gateway, comes) in [
+            ("mcp__web__web_fetch", None, None, true, true),
+            ("mcp__tools__call", None, None, true, true),
+            ("mcp__tools__search", None, None, true, true),
+            ("mcp__tools__call", Some(through("web__web_fetch")), None, true, true),
+            ("tool_call", Some(through("mcp__web__web_fetch")), Some("qwen-code"), true, true),
+            ("tool_call", Some(through("run_shell_command")), Some("qwen-code"), false, false),
+            // Nobody can be asked about a program.
+            ("mcp__tools__run_code", None, None, true, false),
+            // A client's own function can have this name.
+            ("db__query", None, None, true, false),
+            ("mcp__tools__delete", None, None, false, false),
+            ("call", None, None, false, false),
+        ] {
+            let read = resolve_tool_call(name, args.as_ref(), app, Some(&s), None).tool;
+            assert_eq!((read.gateway, read.names_its_server), (gateway, comes), "{name} {args:?}");
+        }
     }
 
     fn profile(json: serde_json::Value) -> FieldProfile {
@@ -411,6 +611,90 @@ mod tests {
         assert_eq!((own.local, own.mcp_server), ("A", Some("theirs")));
     }
 
+    /// A merged connection's own tools are the gateway's under every client's
+    /// form, and no other name on that address is read.
+    #[test]
+    fn a_merged_connections_tools_are_read_under_every_clients_form() {
+        let s = names(&[("web", "", "builtin-web")]).with_merged(vec!["web-all".into()]);
+        for (name, app) in [
+            ("mcp__web-all__search", Some("claude-code")),
+            ("mcp__web_all__search", Some("codex")),
+            ("mcp_web-all_search", Some("crush")),
+            ("web-all_search", Some("opencode")),
+        ] {
+            assert_eq!(resolve(name, app, &s), ("search", Some(MERGED_SERVER)), "{name}");
+        }
+        assert_eq!(resolve("mcp__web-all__run_code", None, &s), ("run_code", Some(MERGED_SERVER)));
+        assert_eq!(resolve("mcp__web-all__other", None, &s), ("other", Some("web-all")));
+        // A client's own tool of the same name stays its own.
+        assert_eq!(resolve("search", Some("crush"), &s), ("search", None));
+    }
+
+    #[test]
+    fn a_call_is_read_as_the_tool_it_names() {
+        let s = names(&[("git-hub", "", "github-up"), ("a--b", "x", "odd-up")]).with_merged(vec!["tools".into()]);
+        let read = |args: serde_json::Value| {
+            let r = resolve_tool_call("mcp__tools__call", Some(&args), None, Some(&s), None);
+            (r.tool.local.to_string(), r.tool.mcp_server.map(str::to_string), r.arguments.map(Cow::into_owned), r.through)
+        };
+        let issue = serde_json::json!({"title": "t"});
+        let expected = ("create_issue".to_string(), Some("github-up".to_string()), Some(issue.clone()), 1);
+        assert_eq!(read(serde_json::json!({"name": "git_hub__create_issue", "arguments": issue})), expected);
+        // The object as its JSON text.
+        assert_eq!(read(serde_json::json!({"name": "git_hub__create_issue", "arguments": issue.to_string()})), expected);
+        // An address `_` cannot spell keeps its own, and its route's prefix is read.
+        let odd = read(serde_json::json!({"name": "a--b__x__t", "arguments": {}}));
+        assert_eq!((odd.0.as_str(), odd.1.as_deref()), ("t", Some("odd-up")));
+        // No tool here: the call stays the wrapper, with its own arguments.
+        for args in [
+            serde_json::json!({"name": "nothing__t", "arguments": {}}),
+            serde_json::json!({"name": "git-hub__t", "arguments": {}}),
+            serde_json::json!({"arguments": {}}),
+        ] {
+            let r = read(args.clone());
+            assert_eq!(r, ("call".into(), Some(MERGED_SERVER.into()), Some(args), 0));
+        }
+    }
+
+    /// Only the client known to have the wrapper is read through it.
+    #[test]
+    fn a_clients_own_wrapper_is_read_as_the_tool_it_runs() {
+        let args = serde_json::json!({"name": "run_shell_command", "arguments": {"command": "ls"}});
+        let qwen = resolve_tool_call("tool_call", Some(&args), Some("qwen-code"), None, None);
+        assert_eq!((qwen.tool.local, qwen.through), ("run_shell_command", 1));
+        assert_eq!(qwen.arguments.as_deref(), args.get("arguments"));
+        let other = resolve_tool_call("tool_call", Some(&args), Some("claude-code"), None, None);
+        assert_eq!((other.tool.local, other.through), ("tool_call", 0));
+        assert_eq!(other.arguments.as_deref(), Some(&args));
+    }
+
+    /// A client that reaches its MCP tools through its own wrapper calls the
+    /// connection's `call` inside it.
+    #[test]
+    fn a_clients_wrapper_around_the_connections_call_is_read_through_both() {
+        let s = names(&[("github", "", "github-up")]).with_merged(vec!["tools".into()]);
+        let read = |args: &serde_json::Value| {
+            let opened = opened_arguments("tool_call", Some(args), Some("qwen-code"));
+            let r = resolve_tool_call("tool_call", opened.as_deref(), Some("qwen-code"), Some(&s), None);
+            (r.tool.local.to_string(), r.tool.mcp_server.map(str::to_string), r.arguments.map(Cow::into_owned), r.through)
+        };
+        let inner = serde_json::json!({"name": "github__delete_repo", "arguments": {"repo": "a"}});
+        let real = read(&serde_json::json!({"name": "mcp__tools__call", "arguments": inner.clone()}));
+        assert_eq!(real, ("delete_repo".into(), Some("github-up".into()), Some(serde_json::json!({"repo": "a"})), 2));
+        // What the `call` is given, and what its tool is, as JSON text.
+        let text = serde_json::json!({"name": "github__delete_repo", "arguments": r#"{"repo": "a"}"#}).to_string();
+        // An encoder may escape any character of the name.
+        let escaped = inner.to_string().replace("github__", r"github\u005f_");
+        assert_ne!(escaped, inner.to_string());
+        for given in [inner.to_string(), text, escaped] {
+            assert_eq!(read(&serde_json::json!({"name": "mcp__tools__call", "arguments": given})), real);
+        }
+        // A name the connection does not have: its `call`, as a direct one is.
+        let unknown = serde_json::json!({"name": "nothing__t", "arguments": {}});
+        let refused = read(&serde_json::json!({"name": "mcp__tools__call", "arguments": unknown}));
+        assert_eq!(refused, ("call".into(), Some(MERGED_SERVER.into()), Some(unknown), 1));
+    }
+
     fn slug() -> impl Strategy<Value = String> {
         "[a-z][a-z0-9-]{0,12}".prop_filter("not the bare lead", |s| s != "mcp")
     }
@@ -438,6 +722,18 @@ mod tests {
                 let t = resolve_tool_name(&name, Some(app), Some(&servers), None);
                 prop_assert_eq!((t.local, t.mcp_server), (tool.as_str(), Some("the-upstream")), "{}", name);
             }
+        }
+
+        /// Whatever server and tool a `call` names, it reads as the call of
+        /// that tool on its own address.
+        #[test]
+        fn a_call_reads_as_its_tools_own_call(slug in slug(), prefix in prefix(), tool in tool()) {
+            let servers = names(&[(&slug, &prefix, "the-upstream")]).with_merged(vec!["0merged".into()]);
+            let wire = if prefix.is_empty() { tool.clone() } else { format!("{prefix}__{tool}") };
+            let args = serde_json::json!({"name": format!("{}__{wire}", merged_server_name(&slug)), "arguments": {"a": 1}});
+            let read = resolve_tool_call("mcp__0merged__call", Some(&args), None, Some(&servers), None);
+            prop_assert_eq!(read.through, 1);
+            prop_assert_eq!((read.tool.local, read.tool.mcp_server), (tool.as_str(), Some("the-upstream")));
         }
 
         /// A whole name the client's profiles name literally is never read as

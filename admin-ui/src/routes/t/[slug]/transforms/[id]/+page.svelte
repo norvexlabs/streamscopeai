@@ -1,4 +1,7 @@
 <script lang="ts">
+  import Callout from '#lib/components/Callout.svelte';
+  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { goto } from '$app/navigation';
   import { thref } from '#lib/tenant.js';
   import type { PageProps } from './$types';
@@ -12,6 +15,7 @@
   import TagBadge from '#lib/components/TagBadge.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
+  import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
   import { scopeColor, filterChipColor } from '#lib/colormaps/transforms.js';
 
   let program = $state<TransformProgram | null>(null);
@@ -19,6 +23,7 @@
   let saving = $state(false);
   let error = $state('');
   let success = $state('');
+  let confirmDelete = $state(false);
 
   // Editor state
   let name = $state('');
@@ -132,7 +137,7 @@
   }
 
   async function handleDelete() {
-    if (!confirm(`Delete program "${name}"?`)) return;
+    confirmDelete = false;
     const { error: err } = await adminApi.DELETE('/api/v1/admin/transforms/programs/{id}', {
       params: { path: { id } },
     });
@@ -176,9 +181,7 @@
     <div class="animate-spin rounded-full h-8 w-8 border-b-2 border-(--accent)"></div>
   </div>
 {:else if error && !program}
-  <div class="rounded-xl border border-(--error)/30 bg-(--error-bg) p-6 text-(--error)">
-    {error}
-  </div>
+  <Callout severity="error" title={error} />
 {:else if program}
   <div class="space-y-6 max-w-5xl">
     <!-- Header -->
@@ -216,12 +219,13 @@
       <div class="flex items-center gap-2">
         <button
           onclick={() => (showTestPanel = !showTestPanel)}
+          aria-expanded={showTestPanel}
           class="px-4 py-2 rounded-lg border border-(--border) text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors text-sm"
         >
           {showTestPanel ? 'Hide' : 'Show'} Test Panel
         </button>
         <button
-          onclick={handleDelete}
+          onclick={() => (confirmDelete = true)}
           class="px-4 py-2 rounded-lg border border-(--error)/30 text-(--error) hover:bg-(--error-bg) transition-colors text-sm"
         >
           Delete
@@ -230,15 +234,11 @@
     </div>
 
     {#if error}
-      <div class="rounded-lg border border-(--error)/30 bg-(--error-bg) px-4 py-3 text-sm text-(--error)">
-        {error}
-      </div>
+      <Callout severity="error" title={error} />
     {/if}
 
     {#if success}
-      <div class="rounded-lg border border-(--success)/30 bg-(--success-bg) px-4 py-3 text-sm text-(--success)">
-        {success}
-      </div>
+      <Callout severity="success" title={success} />
     {/if}
 
     <div class="grid grid-cols-1 {showTestPanel ? 'lg:grid-cols-2' : ''} gap-6">
@@ -351,13 +351,7 @@
             {/if}
           </div>
 
-          <div class="flex items-center gap-3">
-            <label class="relative inline-flex items-center cursor-pointer">
-              <input type="checkbox" bind:checked={enabled} class="sr-only peer" />
-              <div class="w-9 h-5 bg-(--toggle-off) peer-focus:ring-2 peer-focus:ring-(--accent) rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-(--toggle-knob) after:ring-1 after:ring-(--bg-primary)/60 after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-(--accent)"></div>
-            </label>
-            <span class="text-sm text-(--text-secondary)">Enabled</span>
-          </div>
+          <ToggleSetting label="Enabled" bind:value={enabled} />
         </div>
 
         <!-- Source editor -->
@@ -388,9 +382,7 @@
             spellcheck="false"
           ></textarea>
           {#if validationStatus === 'invalid' && validationError}
-            <div class="px-4 py-2 bg-(--error-bg) border-t border-(--error)/30 text-xs text-(--error) font-mono">
-              {validationError}
-            </div>
+            <FormError message={validationError} class="m-3" />
           {/if}
         </div>
 
@@ -399,7 +391,7 @@
           <button
             onclick={save}
             disabled={saving || spanNeedsTrigger}
-            class="px-6 py-2.5 rounded-lg bg-(--accent) text-(--accent-fg) font-medium text-sm hover:bg-(--accent-hover) transition-all disabled:opacity-50"
+            class="btn-primary px-6 py-2.5"
           >
             {saving ? 'Saving…' : 'Save Program'}
           </button>
@@ -418,7 +410,7 @@
               <button
                 onclick={runTest}
                 disabled={testing}
-                class="px-3 py-1.5 rounded-lg bg-(--accent) text-(--accent-fg) text-xs font-medium hover:bg-(--accent-hover) transition-all disabled:opacity-50"
+                class="btn-primary px-3 py-1.5 text-xs"
               >
                 {testing ? 'Running…' : 'Run Test'}
               </button>
@@ -431,12 +423,7 @@
             ></textarea>
           </div>
 
-          {#if testError}
-            <div class="rounded-xl border border-(--error)/30 bg-(--error-bg) p-4">
-              <p class="text-sm font-medium text-(--error) mb-1">Test Error</p>
-              <pre class="text-xs text-(--error) font-mono whitespace-pre-wrap">{testError}</pre>
-            </div>
-          {/if}
+          <FormError message={testError} />
 
           {#if testResult}
             <div class="rounded-xl border border-(--success)/30 bg-(--success-bg) overflow-hidden">
@@ -451,3 +438,13 @@
     </div>
   </div>
 {/if}
+
+<ConfirmDialog
+  open={confirmDelete}
+  title="Delete program"
+  message={`Delete “${program?.name ?? name}”? Its script is removed and no longer runs.`}
+  confirmLabel="Delete"
+  destructive
+  onconfirm={handleDelete}
+  oncancel={() => (confirmDelete = false)}
+/>

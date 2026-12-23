@@ -810,15 +810,15 @@
           <div class="text-sm space-y-1">
             <div class="flex justify-between">
               <span class="text-(--text-secondary)">Interface</span>
-              <span class="font-mono">{network?.live.interface ?? '—'}</span>
+              <span class="font-mono">{network?.live.interface ?? '--'}</span>
             </div>
             <div class="flex justify-between">
               <span class="text-(--text-secondary)">Address</span>
-              <span class="font-mono">{network?.live.addresses?.length ? network.live.addresses.join(', ') : '—'}</span>
+              <span class="font-mono">{network?.live.addresses?.length ? network.live.addresses.join(', ') : '--'}</span>
             </div>
             <div class="flex justify-between">
               <span class="text-(--text-secondary)">Gateway</span>
-              <span class="font-mono">{network?.live.gateway ?? '—'}</span>
+              <span class="font-mono">{network?.live.gateway ?? '--'}</span>
             </div>
             {#if network?.live.gateways6?.length}
               <div class="flex justify-between">
@@ -828,7 +828,7 @@
             {/if}
             <div class="flex justify-between">
               <span class="text-(--text-secondary)">DNS</span>
-              <span class="font-mono">{network?.live.dns?.length ? network.live.dns.join(', ') : '—'}</span>
+              <span class="font-mono">{network?.live.dns?.length ? network.live.dns.join(', ') : '--'}</span>
             </div>
             <div class="flex justify-between">
               <span class="text-(--text-secondary)">Set by</span>
@@ -990,12 +990,12 @@
           {/if}
           <div class="text-sm space-y-1">
             <div class="flex justify-between"><span class="text-(--text-secondary)">Destination</span><span class="font-mono">{backupCfg?.keep_local ? 'the appliance' : backupCfg?.configured ? backupCfg.destination : 'not set'}</span></div>
-            <div class="flex justify-between"><span class="text-(--text-secondary)">Schedule</span><span class="font-mono">{backupCfg?.schedule ?? '—'}</span></div>
-            <div class="flex justify-between"><span class="text-(--text-secondary)">Profile / retention</span><span class="font-mono">{backupCfg?.profile ?? '—'} / {backupCfg?.keep_local ? `latest ${backupCfg.keep_local}` : backupCfg?.retention_days ? `${backupCfg.retention_days}d` : 'keep all'}</span></div>
+            <div class="flex justify-between"><span class="text-(--text-secondary)">Schedule</span><span class="font-mono">{backupCfg?.schedule ?? '--'}</span></div>
+            <div class="flex justify-between"><span class="text-(--text-secondary)">Profile / retention</span><span class="font-mono">{backupCfg?.profile ?? '--'} / {backupCfg?.keep_local ? `latest ${backupCfg.keep_local}` : backupCfg?.retention_days ? `${backupCfg.retention_days}d` : 'keep all'}</span></div>
             <div class="flex justify-between"><span class="text-(--text-secondary)">Credentials</span><span>{backupCfg?.keep_local ? 'none needed' : backupCfg?.rclone_config_set ? (backupCfg.rclone_config_from === 'unknown' ? 'not known to be the operator’s — not run' : 'configured') : 'not set'}</span></div>
             <div class="flex justify-between"><span class="text-(--text-secondary)">Encrypted to</span><span class="font-mono">{backupCfg?.recipients?.length ? `${backupCfg.recipients.length} key${backupCfg.recipients.length > 1 ? 's' : ''}` : 'no key'}</span></div>
             {#if backupStatus}
-              <div class="flex justify-between"><span class="text-(--text-secondary)">Next run</span><span>{backupStatus.running ? 'running now' : backupCfg?.rclone_config_from === 'unknown' ? 'none: the config is not run' : (backupStatus.next ?? '—')}</span></div>
+              <div class="flex justify-between"><span class="text-(--text-secondary)">Next run</span><span>{backupStatus.running ? 'running now' : backupCfg?.rclone_config_from === 'unknown' ? 'none: the config is not run' : (backupStatus.next ?? '--')}</span></div>
               {#if backupStatus.last}
                 <div class="flex justify-between">
                   <span class="text-(--text-secondary)">Last run</span>

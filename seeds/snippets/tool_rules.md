@@ -17,6 +17,7 @@ When you identify tool usage patterns that need policy enforcement, output `prop
 - `action`: tagged object discriminated by `kind` (extra fields depend on the kind):
   - `{"kind": "classify"}` — annotate the dashboard, let the item through. Prefer this for detection.
   - `{"kind": "block"}` — drop the matched item before it reaches its destination.
+  - `{"kind": "ask"}` — the user approves the call in their own client before it runs. Only an MCP call through the gateway can be asked about; any other matching call is blocked. Prefer it over `block` for a useful MCP tool whose effect other people see (sends a message, closes a ticket). Takes no `model_filter`, `app_filter` or `outside_sandbox_only`.
   - `{"kind": "replace", "regex"?, "with"?, "drop"?}` — rewrite the matched content. `regex` = per-match capture-aware regex (`with` may reference `$1`..); `with` = replacement string (defaults to `[redacted]`); `drop: true` = rewrite to empty (wins over regex/with). Use to redact secrets/PII in tool results, tool-call arguments, resource content, or prompt parameters.
   - `{"kind": "substitute", "with": {name, description?, parameters}, "intercept": {"type":"web_executor","kind":"search"|"fetch"}}` — replace the matched definition wholesale and bind a response-side handler.
   - `{"kind": "intercept_only", "handler": {"type":"web_executor","kind":"search"|"fetch"}}` — bind a handler without rewriting the definition.
@@ -36,7 +37,7 @@ The validator rejects any combination outside this table:
 |----------|----------------------|-----------------------------------------------------------------------|
 | request  | `tool_definitions`   | `classify`, `block`, `substitute`, `intercept_only` |
 | request  | `tool_results`       | `classify`, `replace`                                                 |
-| response | `tool_calls`         | `classify`, `block`, `replace`                                        |
+| response | `tool_calls`         | `classify`, `block`, `ask`, `replace`                                 |
 | request  | `resource_reads`     | `classify`, `block`, `replace`                                        |
 | response | `resource_reads`     | `classify`, `replace`                                                 |
 | request  | `prompt_invocations` | `classify`, `block`, `replace`                                        |

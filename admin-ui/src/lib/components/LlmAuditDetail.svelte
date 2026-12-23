@@ -648,7 +648,7 @@
                       <span class="px-1.5 py-0.5 text-[9px] font-medium rounded-sm bg-(--tag-violet-bg) text-(--tag-violet-text)">{ev.media_type}</span>
                     {/if}
                     {#if ev.size_bytes}
-                      <span class="text-[10px] text-(--text-secondary)">{ev.size_bytes > 1024 ? `${(ev.size_bytes / 1024).toFixed(0)} KB` : `${ev.size_bytes} B`}</span>
+                      <span class="text-[10px] text-(--text-secondary)">{formatBytes(ev.size_bytes)}</span>
                     {/if}
                     {#if ev.content_hash}
                       <span class="px-1.5 py-0.5 text-[9px] font-medium rounded-sm bg-(--tag-teal-bg) text-(--tag-teal-text)">{m.audit_detail_stored()}</span>
@@ -782,7 +782,7 @@
               <div class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
                 {#if mm_call?.endpoint}<div class="text-(--text-secondary)">{m.audit_detail_endpoint()}</div><div class="font-mono text-(--text-primary)">{mm_call.endpoint}</div>{/if}
                 {#if mm_req_blob?.media_type}<div class="text-(--text-secondary)">{m.audit_detail_file_type()}</div><div class="font-mono text-(--text-primary)">{mm_req_blob.media_type}</div>{/if}
-                {#if mm_req_blob?.size_bytes}<div class="text-(--text-secondary)">{m.audit_detail_file_size()}</div><div class="font-mono text-(--text-primary)">{mm_req_blob.size_bytes > 1024 ? `${(mm_req_blob.size_bytes / 1024).toFixed(0)} KB` : `${mm_req_blob.size_bytes} B`}</div>{/if}
+                {#if mm_req_blob?.size_bytes}<div class="text-(--text-secondary)">{m.audit_detail_file_size()}</div><div class="font-mono text-(--text-primary)">{formatBytes(mm_req_blob.size_bytes)}</div>{/if}
                 {#if mm_call?.output_units}<div class="text-(--text-secondary)">{m.audit_detail_output_units()}</div><div class="font-mono text-(--text-primary)">{mm_call.output_units}</div>{/if}
                 {#if mm.spend?.amount}<div class="text-(--text-secondary)">{m.audit_detail_cost()}</div><div class="font-mono text-(--text-primary)">{formatPrice(mm.spend.amount, mm.spend.currency)}</div>{/if}
                 {#if mm.latency_ms}<div class="text-(--text-secondary)">{m.audit_detail_latency()}</div><div class="font-mono text-(--text-primary)">{mm.latency_ms}ms</div>{/if}

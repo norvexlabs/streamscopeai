@@ -1,7 +1,9 @@
 //! Local state under `${XDG_CONFIG_HOME:-~/.config}/streamscopeai/`
 //! (`%LOCALAPPDATA%\streamscopeai\config\` on Windows):
 //! `hosts.json` (token pairs per gateway), `manifest.json` (what we wrote
-//! where, with per-leaf ownership), and `backups/` (pre-write copies).
+//! where, with per-leaf ownership), `workspace-access.json` (what each
+//! workspace was last answered to offer), `project-records.json` (the digest
+//! of each project's manifest), and `backups/` (pre-write copies).
 //! Directory is 0700, files 0600 (owner-only access lists on Windows) — they
 //! hold tokens and key plaintext
 //! (the same plaintext the provisioned tool configs themselves hold).
@@ -278,6 +280,10 @@ const GLOBAL_STATE: &[&str] = &[
     "tool-keys.json.lock",
     "manifest.json",
     "manifest.json.old",
+    "workspace-access.json",
+    "workspace-access.json.lock",
+    "project-records.json",
+    "project-records.json.lock",
     "backups/",
     "sandbox-user.json",
     "sandbox-grants.json",
@@ -655,7 +661,8 @@ pub fn keep_project_state_out_of_git(paths: &Paths) -> Result<()> {
 /// Resolve this invocation's manifest scope. An explicit `--global` forces the
 /// home-dir scope even inside a provisioned project; `--dir`/`--local` force a
 /// project; otherwise walk up from the cwd for an existing `.streamscopeai/` (so
-/// `sync`, `status`, … "just work" inside a provisioned project); else global.
+/// `sync`, `status`, … "just work" inside a provisioned project — one in the
+/// home folder is none, see [`crate::places`]); else global.
 pub fn resolve_scope(dir: Option<&Path>, local: bool, global: bool) -> Result<ManifestScope> {
     if global {
         return Ok(ManifestScope::Global);
@@ -666,14 +673,9 @@ pub fn resolve_scope(dir: Option<&Path>, local: bool, global: bool) -> Result<Ma
     if local {
         return Ok(ManifestScope::Project(project_root_path(&std::env::current_dir()?)?));
     }
-    let mut cur = std::env::current_dir()?;
-    loop {
-        if cur.join(".streamscopeai").is_dir() {
-            return Ok(ManifestScope::Project(project_root_path(&cur)?));
-        }
-        if !cur.pop() {
-            return Ok(ManifestScope::Global);
-        }
+    match crate::places::project_at_or_above(&std::env::current_dir()?) {
+        Some(root) => Ok(ManifestScope::Project(project_root_path(&root)?)),
+        None => Ok(ManifestScope::Global),
     }
 }
 
@@ -1187,13 +1189,6 @@ pub struct WorkspaceManifest {
     /// `base_url` at provision/sync time. Empty when no client recorded one →
     /// `run` asks the user to re-sync.
     pub proxy_origins: Vec<String>,
-    /// What the workspace was last answered to offer: the clients `ssai run`
-    /// may launch and what their sandbox may reach besides the gateway. `None`
-    /// until a provision, sync or run has asked, and for a record this version
-    /// cannot read: it is dropped, the next answer replaces it, and the rest
-    /// of the manifest still reads.
-    #[serde(default, deserialize_with = "readable_access")]
-    pub client_access: Option<ClientAccessRecord>,
     pub clients: Vec<ManagedClient>,
 }
 
@@ -1211,54 +1206,73 @@ impl ClientAccessRecord {
     }
 }
 
-/// A recorded [`ClientAccessRecord`], or `None` for any record this version
-/// cannot read (an earlier or later release's, or an edited one): a record is
-/// a cache of the gateway's answer, so it is dropped rather than failing the
-/// whole manifest, and the next answer replaces it.
-/// A drop is noted in [`DROPPED_ACCESS`], which [`Manifest::read`] clears
-/// before it parses and reports once the whole manifest has read.
-fn readable_access<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<ClientAccessRecord>, D::Error> {
-    let Some(value) = Option::<serde_json::Value>::deserialize(d)? else {
-        return Ok(None);
-    };
-    Ok(serde_json::from_value(value)
-        .map_err(|e| {
-            DROPPED_ACCESS.with(|d| {
-                d.borrow_mut().get_or_insert(e.to_string());
-            });
-        })
-        .ok())
+/// `workspace-access.json`: what each workspace was last answered to offer
+/// (the clients `ssai run` may launch, what their sandbox may reach), by
+/// gateway (`origin#slug`) and workspace. In the CLI's configuration folder
+/// whichever manifest names the workspace: a project's manifest is a file the
+/// tool being confined may write (on Linux the sandbox cannot hold a folder of
+/// the project), so what limits a run is never read from it.
+///
+/// A record is a cache of the gateway's answer: one this version cannot read
+/// (another release's, a damaged one) is left out, and the next answer
+/// replaces it.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct AccessFile {
+    #[serde(default)]
+    hosts: BTreeMap<HostKey, BTreeMap<uuid::Uuid, serde_json::Value>>,
 }
 
-thread_local! {
-    /// Why [`readable_access`] dropped a record during the parse running on
-    /// this thread, if it did.
-    static DROPPED_ACCESS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Say that the manifest at `path`, which read, dropped an access record —
-/// once per manifest and process. A manifest that did not read says so
-/// itself.
-fn report_dropped_access(path: &Path, manifest_read: bool) {
-    static SAID: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-    let Some(why) = DROPPED_ACCESS.with(|d| d.borrow_mut().take()) else {
-        return;
-    };
-    let first = SAID.lock().is_ok_and(|mut said| {
-        let new = !said.iter().any(|p| p == path);
-        if new {
-            said.push(path.to_path_buf());
+impl AccessFile {
+    fn read(path: &Path) -> Result<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("read {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
         }
-        new
-    });
-    if manifest_read && first {
-        crate::ui::warn("", format_args!(
-            "{}: the recorded answer about what your workspace offers cannot be read ({why}) — it is asked \
-             again; until the gateway answers, a run applies none of the workspace's requirements (the \
-             clients it offers, a required sandbox), and a sandboxed run reaches the gateway only",
-            path.display()
-        ));
     }
+}
+
+/// The record of `workspace` on the gateway `host`; `None` when there is none
+/// this version can read, said once per process.
+pub fn recorded_access(host: &str, workspace: uuid::Uuid) -> Option<ClientAccessRecord> {
+    let path = access_path().ok()?;
+    recorded_access_at(&path, host, workspace).unwrap_or_else(|e| {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| crate::ui::warn("", format_args!(
+            "the recorded answer about what your workspace offers cannot be read ({e:#}) — it is asked \
+             again; until the gateway answers, a run applies none of the workspace's requirements (the \
+             clients it offers, a required sandbox), and a sandboxed run reaches the gateway only"
+        )));
+        None
+    })
+}
+
+fn recorded_access_at(path: &Path, host: &str, workspace: uuid::Uuid) -> Result<Option<ClientAccessRecord>> {
+    AccessFile::read(path)?
+        .hosts
+        .remove(host)
+        .and_then(|mut of_host| of_host.remove(&workspace))
+        .map(|record| serde_json::from_value(record).with_context(|| format!("read {}", path.display())))
+        .transpose()
+}
+
+/// Record `access` as the gateway's answer, now, about `workspace` on `host`.
+pub fn record_access(host: &str, workspace: uuid::Uuid, access: crate::api::ClientAccess) -> Result<()> {
+    record_access_at(&access_path()?, host, workspace, &ClientAccessRecord::now(access))
+}
+
+fn record_access_at(path: &Path, host: &str, workspace: uuid::Uuid, record: &ClientAccessRecord) -> Result<()> {
+    // Held across the read and the write: another run may be recording
+    // another workspace's.
+    let _held = lock_beside(path)?;
+    // A file that does not read is replaced: every answer can be asked again.
+    let mut file = AccessFile::read(path).unwrap_or_default();
+    file.hosts.entry(host.to_string()).or_default().insert(workspace, serde_json::to_value(record)?);
+    write_private(path, &serde_json::to_vec_pretty(&file)?)
+}
+
+fn access_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("workspace-access.json"))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1275,9 +1289,26 @@ pub struct Manifest {
 impl Manifest {
     /// The scope's manifest; one that does not read as this version's stops
     /// the command ([`unreadable_manifest`]) and is left as it is.
+    ///
+    /// So does a project's that `ssai` did not write ([`ProjectRecords`]).
     pub fn load(paths: &Paths) -> Result<Self> {
         let path = paths.manifest();
-        Self::read(&path)?.map_err(|e| unreadable_manifest(&path, &e))
+        let (bytes, read) = Self::read(&path)?;
+        let manifest = read.map_err(|e| unreadable_manifest(&path, &e))?;
+        if let Some(bytes) = bytes {
+            ProjectRecords::admit(paths, &bytes)?;
+        }
+        Ok(manifest)
+    }
+
+    /// [`Self::load`] whoever wrote it, for two readers that act on nothing in
+    /// it: the warning about tools left in the home folder, and `ssai run-key`
+    /// outside a run, which hands a tool the key this very file holds. The
+    /// gateway it names is asked only with this computer's own sign-in to it,
+    /// or with the automation key it was given for that gateway (`ask_access`).
+    pub fn load_whoever_wrote(paths: &Paths) -> Result<Self> {
+        let path = paths.manifest();
+        Self::read(&path)?.1.map_err(|e| unreadable_manifest(&path, &e))
     }
 
     /// [`Self::load`] for `provision`, which starts a fresh record in place of
@@ -1293,9 +1324,28 @@ impl Manifest {
     pub fn load_for_provision(paths: &Paths, writes: bool) -> Result<Self> {
         let path = paths.manifest();
         match Self::read(&path)? {
-            Ok(manifest) => Ok(manifest),
-            Err(e) if !writes => Err(unreadable_manifest(&path, &e)),
-            Err(e) => {
+            // The records are read now: a file that does not read must stop
+            // this run before it mints a key or writes a config, not at `save`.
+            (None, Ok(manifest)) => {
+                ProjectRecords::readable(paths)?;
+                Ok(manifest)
+            }
+            (Some(bytes), Ok(manifest)) => match ProjectRecords::admit(paths, &bytes) {
+                Ok(()) => Ok(manifest),
+                Err(e) if !writes || !e.is::<NotOurs>() => Err(e),
+                Err(e) => {
+                    crate::ui::warn("  ", format_args!(
+                        "{e:#}\nThis run starts a fresh record, once it saves: a client the old one names that \
+                         this run does not provision is no longer managed by ssai: its files stay as they are, a tool \
+                         that asks ssai for its key stops working until you provision it again, and a key it recorded \
+                         stays valid until you revoke it in the portal"
+                    ));
+                    Ok(Self { replaces_unreadable: std::cell::Cell::new(true), ..Self::default() })
+                }
+            },
+            (_, Err(e)) if !writes => Err(unreadable_manifest(&path, &e)),
+            (_, Err(e)) => {
+                ProjectRecords::readable(paths)?;
                 crate::ui::warn("  ", format_args!(
                     "{} could not be read ({e}) — a run that saves moves it to {}; a client it \
                      recorded that this run does not provision is no longer managed by ssai (its \
@@ -1319,7 +1369,7 @@ impl Manifest {
         if !path.exists() {
             return Ok(None);
         }
-        let manifest = Self::read(path)?.map_err(|e| unreadable_manifest(path, &e))?;
+        let manifest = Self::read(path)?.1.map_err(|e| unreadable_manifest(path, &e))?;
         Ok(Some(
             manifest
                 .hosts
@@ -1335,22 +1385,31 @@ impl Manifest {
     }
 
     /// The manifest at `path` — empty when there is none — or why its bytes do
-    /// not parse; an error reading the file is the outer one.
-    fn read(path: &Path) -> Result<std::result::Result<Self, serde_json::Error>> {
+    /// not parse, with those bytes (one read: what is compared with the
+    /// records is what is used); an error reading the file is the outer one.
+    fn read(path: &Path) -> Result<(Option<Vec<u8>>, serde_json::Result<Self>)> {
         match std::fs::read(path) {
             Ok(bytes) => {
-                DROPPED_ACCESS.with(|d| d.borrow_mut().take());
                 let parsed = serde_json::from_slice(&bytes);
-                report_dropped_access(path, parsed.is_ok());
-                Ok(parsed)
+                Ok((Some(bytes), parsed))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ok(Self::default())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((None, Ok(Self::default()))),
             Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
         }
     }
 
+    /// Whether the record at `paths` is still this one, as a run that read it a
+    /// while ago is about to write it: another command may have saved its own.
+    pub fn is_still_saved(&self, paths: &Paths) -> Result<bool> {
+        Ok(serde_json::to_value(Self::load(paths)?)? == serde_json::to_value(self)?)
+    }
+
     pub fn save(&self, paths: &Paths) -> Result<()> {
         let path = paths.manifest();
+        let bytes = serde_json::to_vec_pretty(self)?;
+        // Before the old one moves, and held until the new one is written: of
+        // two saves at once, each records its own beside the one on disk.
+        let _held = ProjectRecords::wrote(paths, &path, &bytes)?;
         if self.replaces_unreadable.get() {
             let aside = set_aside_path(&path);
             match std::fs::rename(&path, &aside) {
@@ -1364,7 +1423,7 @@ impl Manifest {
             }
             self.replaces_unreadable.set(false);
         }
-        write_private(&path, &serde_json::to_vec_pretty(self)?)
+        write_private(&path, &bytes)
     }
 
     /// The files every gateway but `host` manages from this manifest: one
@@ -1378,6 +1437,179 @@ impl Manifest {
             .flat_map(|(_, ws)| ws.clients.iter().flat_map(|c| c.files.iter().cloned()))
             .collect()
     }
+}
+
+/// `project-records.json`, in the CLI's configuration folder: the digests of
+/// the manifests `ssai` wrote in each project, by the project's canonical
+/// folder. A project's manifest says which gateway, workspace, addresses and
+/// command its runs use, and a tool may write one where the sandbox cannot
+/// hold a folder of the project (Linux), where the project had none, or where
+/// no sandbox applies. One whose digest is not here is not used, whether the
+/// project has other digests or none (provisioned by an earlier `ssai`, moved,
+/// copied, or planted): `provision` starts a fresh one. It is never offered
+/// for acceptance: what it makes a run do cannot be judged from a question.
+///
+/// Every manifest `ssai` writes has its digest here first, beside that of the
+/// one it replaces: a write that fails or is cut short leaves on disk a
+/// manifest that is still known. A failure to record refuses the write.
+///
+/// A CI job (`STREAMSCOPE_AK`) compares nothing: it keeps no state between
+/// jobs. It still records what it writes, so that the same project is known
+/// to a command run later without the key.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ProjectRecords {
+    #[serde(default)]
+    manifests: BTreeMap<String, Vec<String>>,
+    /// Of each backup run of the project, by its stamp: the digest of every
+    /// file it holds and of where it goes back.
+    #[serde(default)]
+    backups: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// The backup runs known for a project, the latest: more than are kept.
+const MAX_BACKUP_DIGESTS: usize = 16;
+
+/// A project's manifest that is not known to be `ssai`'s.
+#[derive(Debug)]
+struct NotOurs(String);
+
+impl std::fmt::Display for NotOurs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotOurs {}
+
+impl ProjectRecords {
+    /// The records' file and the project's name in it. `None`: nothing to
+    /// compare — the global scope, whose manifest is in the CLI's own folder,
+    /// or no home to keep the records in.
+    fn of(paths: &Paths) -> Option<(PathBuf, String)> {
+        let root = dunce::canonicalize(paths.project_root()?).ok()?;
+        Some((config_dir().ok()?.join("project-records.json"), root.to_string_lossy().into_owned()))
+    }
+
+    /// The records in `file`; empty only when there is no file. One that is
+    /// there and does not read is an error, never "no record": a tool that
+    /// cannot write it may still take its permissions away.
+    fn read(file: &Path) -> Result<Self> {
+        match std::fs::read(file) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("read {} — delete it, then run `ssai provision` again in each project", file.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("read {} (ssai needs it to know its own project records)", file.display())),
+        }
+    }
+
+    /// An error where the project's records are there and do not read.
+    fn readable(paths: &Paths) -> Result<()> {
+        match Self::of(paths) {
+            Some((file, _)) if !in_ci() => Self::read(&file).map(drop),
+            _ => Ok(()),
+        }
+    }
+
+    /// Let the project's manifest, whose text is `bytes`, be used: `ssai`
+    /// wrote it. [`NotOurs`] otherwise.
+    fn admit(paths: &Paths, bytes: &[u8]) -> Result<()> {
+        let Some((file, root)) = Self::of(paths).filter(|_| !in_ci()) else { return Ok(()) };
+        let path = paths.manifest();
+        let why = match Self::read(&file)?.knows(&root, bytes) {
+            Some(true) => return Ok(()),
+            Some(false) => "was changed by something other than this ssai: a tool that ran here, or ssai on another \
+                            computer or account. Look at what ran here, then",
+            None => "is not one this ssai wrote on this computer: an earlier ssai wrote it, the project was moved or \
+                     copied, or a tool put it there. It says which gateway this project's tools use and what starts \
+                     them, so it is not used:",
+        };
+        bail!(NotOurs(format!(
+            "{} {why} run `ssai provision` again for the clients configured in this project (it moves this record to \
+             {} and starts a fresh one), or delete the file when there are none. In a CI job, delete the file before \
+             the job's `ssai provision`",
+            path.display(),
+            set_aside_path(&path).display()
+        )))
+    }
+
+    /// Record `new`, about to be written to `path` as the project's manifest.
+    /// A CI job writes it all the same when it cannot be recorded, and leaves
+    /// one it took unknown from the disk unknown: what it carries over was
+    /// compared with nothing. A job that deletes that one first is recorded.
+    fn wrote(paths: &Paths, path: &Path, new: &[u8]) -> Result<Option<std::fs::File>> {
+        let Some((file, root)) = Self::of(paths) else { return Ok(None) };
+        if !in_ci() {
+            return Self::record(&file, &root, path, new).map(Some);
+        }
+        let known = |c: Vec<u8>| Self::read(&file).is_ok_and(|r| r.knows(&root, &c) == Some(true));
+        let ours = std::fs::read(path).ok().is_none_or(known);
+        Ok(ours.then(|| Self::record(&file, &root, path, new).ok()).flatten())
+    }
+
+    /// Whether `bytes` is a manifest recorded for `root`; `None` when none is.
+    fn knows(&self, root: &str, bytes: &[u8]) -> Option<bool> {
+        Some(self.manifests.get(root)?.contains(&sha256_hex(bytes)))
+    }
+
+    /// Record `new` for `root`, about to replace what is at `path`, whose
+    /// digest stays when it was known: read under the lock, or it could be one
+    /// another save has since replaced. The lock is the caller's to hold until
+    /// `new` is written.
+    fn record(file: &Path, root: &str, path: &Path, new: &[u8]) -> Result<std::fs::File> {
+        let held = lock_beside(file)?;
+        let current = std::fs::read(path).ok();
+        let mut records = Self::read(file)?;
+        let current = current.filter(|c| records.knows(root, c) == Some(true)).map(|c| sha256_hex(&c));
+        let mut digests: Vec<String> = current.into_iter().chain([sha256_hex(new)]).collect();
+        digests.dedup();
+        records.manifests.insert(root.to_string(), digests);
+        write_private(file, &serde_json::to_vec_pretty(&records)?)?;
+        Ok(held)
+    }
+
+    /// Record the project's backup run `stamp`, which holds `contents`.
+    fn record_backup(paths: &Paths, stamp: &str, contents: &[(PathBuf, Option<Vec<u8>>)]) -> Result<()> {
+        let Some((file, root)) = Self::of(paths) else { return Ok(()) };
+        let _held = lock_beside(&file)?;
+        let mut records = Self::read(&file)?;
+        let runs = records.backups.entry(root).or_default();
+        runs.insert(stamp.to_string(), contents_digest(contents));
+        // A stamp starts with its time: the first is the oldest.
+        while runs.len() > MAX_BACKUP_DIGESTS {
+            runs.pop_first();
+        }
+        write_private(&file, &serde_json::to_vec_pretty(&records)?)
+    }
+}
+
+/// Whether this is a CI job: signed in with an automation key.
+pub fn in_ci() -> bool {
+    std::env::var("STREAMSCOPE_AK").is_ok_and(|v| !v.is_empty())
+}
+
+/// The digest of a backup run's files, each with the path it goes back to.
+/// Every part is preceded by its length, a file the run created by none.
+fn contents_digest(contents: &[(PathBuf, Option<Vec<u8>>)]) -> String {
+    let mut all = Vec::new();
+    for (path, bytes) in contents {
+        let path = path.as_os_str().as_encoded_bytes();
+        all.extend((path.len() as u64).to_be_bytes());
+        all.extend(path);
+        all.push(u8::from(bytes.is_some()));
+        if let Some(bytes) = bytes {
+            all.extend((bytes.len() as u64).to_be_bytes());
+            all.extend(bytes);
+        }
+    }
+    sha256_hex(&all)
+}
+
+/// Whether the project's backup run `stamp`, read as `contents`, is as `ssai`
+/// made it: a tool may write the backups wherever it may write the manifest,
+/// and `restore` writes each file where the run says it goes.
+pub fn backup_is_ours(paths: &Paths, stamp: &str, contents: &[(PathBuf, Option<Vec<u8>>)]) -> Result<bool> {
+    let Some((file, root)) = ProjectRecords::of(paths).filter(|_| !in_ci()) else { return Ok(true) };
+    Ok(ProjectRecords::read(&file)?.backups.get(&root).and_then(|runs| runs.get(stamp)) == Some(&contents_digest(contents)))
 }
 
 /// Where `provision` moves a manifest that does not read as this version's.
@@ -1808,6 +2040,10 @@ pub fn backup_manifest_into_run(paths: &Paths, run_stamp: &str, before: &Manifes
     if backups_dir(paths.base())?.join(run_stamp).is_dir() {
         let bytes = serde_json::to_vec_pretty(before)?;
         backup_bytes(paths.base(), run_stamp, &paths.manifest(), Some(&bytes))?;
+        // The whole run as it now stands, each time a group of files joined it.
+        if let Some(run) = list_backup_runs(paths.base())?.iter().find(|r| r.stamp == run_stamp) {
+            ProjectRecords::record_backup(paths, run_stamp, &load_backup_run_contents(run)?)?;
+        }
     }
     Ok(())
 }
@@ -2064,49 +2300,128 @@ mod manifest_tests {
         Paths { base: dir.to_path_buf(), root: None }
     }
 
-    /// A manifest written by the previous release, whose recorded access is
-    /// in the old shape (flattened entries, a posture, a revision), still
-    /// loads: that record reads as none, and every other field as written.
-    #[test]
-    fn a_manifest_with_an_earlier_access_record_drops_it_and_reads_the_rest() {
-        let earlier = serde_json::json!({
+    fn an_answer(list: &str) -> crate::api::ClientAccess {
+        serde_json::from_value(serde_json::json!({
             "clients": ["claude-code"],
             "sandbox": {
-                "allow": ["github.com:22,443"], "block": ["pastebin.com"],
-                "settings": {"require_sandbox": false, "docker_tier": true, "network": "open", "default_image": null},
-                "revision": "0123456789abcdef01234567"
-            },
-            "fetched_at": "2026-11-01T00:00:00Z"
-        });
-        let host = |access: serde_json::Value| serde_json::json!({
+                "groups": [{"handle": list, "name": list, "description": "", "entries": ["github.com"]}],
+                "workspace": {"allow_lists": [list], "block_lists": []},
+                "presets": [],
+                "settings": {"require_sandbox": true, "docker_tier": true, "local_profiles": true, "default_image": null}
+            }
+        }))
+        .unwrap()
+    }
+
+    /// A project's manifest carries no say in what limits a run: an access
+    /// record planted in one is not read, and is gone once it is saved.
+    #[test]
+    fn a_manifest_holds_no_access_record() {
+        let planted = serde_json::to_value(ClientAccessRecord::now(an_answer("planted"))).unwrap();
+        let m: Manifest = serde_json::from_value(serde_json::json!({
             "hosts": { "https://gw#acme": {
                 "workspace_id": null, "keys": {}, "external_key_sha256": null, "group_etags": {"m:p": "e"},
-                "proxy_origins": ["https://gw"], "client_access": access, "clients": []
+                "proxy_origins": ["https://gw"], "client_access": planted, "clients": []
             } }
-        });
-        let m: Manifest = serde_json::from_value(host(earlier)).unwrap();
-        let ws = &m.hosts["https://gw#acme"];
-        assert!(ws.client_access.is_none(), "a record in an earlier shape is dropped");
-        let required = serde_json::json!({"clients": ["claude-code"], "sandbox": {"settings": {"require_sandbox": true, "docker_tier": false}}});
-        let m: Manifest = serde_json::from_value(host(required)).unwrap();
-        assert!(m.hosts["https://gw#acme"].client_access.is_none(), "a restricting one too: the next answer restores it");
-        assert_eq!(ws.proxy_origins, vec!["https://gw".to_string()], "the rest reads as written");
-        assert_eq!(ws.group_etags.len(), 1);
+        }))
+        .unwrap();
+        assert_eq!(m.hosts["https://gw#acme"].proxy_origins, ["https://gw"], "the rest reads as written");
+        assert!(!serde_json::to_string(&m).unwrap().contains("planted"));
+    }
 
-        // The positive control: a record in this version's shape reads.
-        let current = serde_json::json!({
-            "clients": ["claude-code"],
-            "sandbox": {
-                "groups": [{"handle": "github", "name": "GitHub", "description": "", "entries": ["github.com"]}],
-                "workspace": {"allow_lists": ["github"], "block_lists": []},
-                "presets": [],
-                "settings": {"require_sandbox": false, "docker_tier": true, "local_profiles": true, "default_image": null}
-            },
-            "fetched_at": "2026-11-01T00:00:00Z"
-        });
-        let m: Manifest = serde_json::from_value(host(current)).unwrap();
-        let access = m.hosts["https://gw#acme"].client_access.as_ref().expect("read");
-        assert_eq!(access.access.sandbox.workspace.allow_lists, vec!["github".to_string()]);
+    /// Each gateway's workspace has its own record, and recording one keeps
+    /// the others; a record in another release's shape is said and left out,
+    /// beside one that reads; a damaged file is replaced by the next answer.
+    #[test]
+    fn an_answer_is_recorded_for_its_gateway_and_workspace_alone() {
+        let dir = std::env::temp_dir().join(format!("ss-access-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("workspace-access.json");
+        let (one, two) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let list = |host: &str, ws| {
+            recorded_access_at(&path, host, ws).unwrap().map(|r| r.access.sandbox.workspace.allow_lists[0].clone())
+        };
+        assert_eq!(list("https://gw#acme", one), None, "no file, no record");
+        for (host, ws, name) in [("https://gw#acme", one, "a"), ("https://gw#acme", two, "b"), ("https://gw#other", one, "c")] {
+            record_access_at(&path, host, ws, &ClientAccessRecord::now(an_answer(name))).unwrap();
+        }
+        assert_eq!(list("https://gw#acme", one).as_deref(), Some("a"));
+        assert_eq!(list("https://gw#acme", two).as_deref(), Some("b"));
+        assert_eq!(list("https://gw#other", one).as_deref(), Some("c"));
+        assert_eq!(list("https://gw#other", two), None);
+
+        let mut file = AccessFile::read(&path).unwrap();
+        file.hosts.get_mut("https://gw#acme").unwrap().insert(one, serde_json::json!({"clients": []}));
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        assert!(recorded_access_at(&path, "https://gw#acme", one).is_err());
+        assert_eq!(list("https://gw#acme", two).as_deref(), Some("b"));
+
+        std::fs::write(&path, "{").unwrap();
+        assert!(recorded_access_at(&path, "https://gw#acme", two).is_err());
+        record_access_at(&path, "https://gw#acme", two, &ClientAccessRecord::now(an_answer("d"))).unwrap();
+        assert_eq!(list("https://gw#acme", two).as_deref(), Some("d"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A project's manifest is known by what `ssai` wrote for it, the one on
+    /// disk included until it is replaced; any other is not, and a project
+    /// never recorded is neither.
+    #[test]
+    fn a_projects_manifest_is_known_by_what_ssai_wrote() {
+        let dir = std::env::temp_dir().join(format!("ss-records-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("project-records.json");
+        let knows = |root: &str, bytes: &[u8]| ProjectRecords::read(&file).unwrap().knows(root, bytes);
+        let on_disk = dir.join("manifest.json");
+        let record = |current: Option<&[u8]>, new: &[u8]| {
+            if let Some(current) = current {
+                std::fs::write(&on_disk, current).unwrap();
+            }
+            drop(ProjectRecords::record(&file, "/a", &on_disk, new).unwrap());
+        };
+        assert_eq!(knows("/a", b"one"), None, "no file");
+        record(None, b"one");
+        assert_eq!(knows("/a", b"one"), Some(true));
+        assert_eq!(knows("/a", b"planted"), Some(false));
+        assert_eq!(knows("/b", b"one"), None, "another project's record says nothing of this one");
+        // Writes that fail, however many: the manifest still on disk is known.
+        record(Some(b"one"), b"two");
+        record(Some(b"one"), b"three");
+        assert_eq!((knows("/a", b"one"), knows("/a", b"two"), knows("/a", b"three")), (Some(true), Some(false), Some(true)));
+        // One planted on disk is not made known by the write replacing it.
+        record(Some(b"planted"), b"four");
+        assert_eq!((knows("/a", b"planted"), knows("/a", b"four")), (Some(false), Some(true)));
+        // There and not readable is an error, never a project without a record.
+        std::fs::write(&file, "{").unwrap();
+        assert!(ProjectRecords::read(&file).is_err());
+        assert!(ProjectRecords::record(&file, "/a", &on_disk, b"five").is_err());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(ProjectRecords::read(&file).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A backup run is known by every file it holds and where each goes back:
+    /// a changed one, a moved one, one left out and one taken as created are
+    /// all another run.
+    #[test]
+    fn a_backup_run_is_known_by_its_files_and_where_they_go() {
+        let run = |files: &[(&str, Option<&str>)]| {
+            contents_digest(&files.iter().map(|(p, b)| (PathBuf::from(p), b.map(|b| b.as_bytes().to_vec()))).collect::<Vec<_>>())
+        };
+        let made = run(&[("/p/a", Some("one")), ("/p/m", Some("{}"))]);
+        assert_eq!(made, run(&[("/p/a", Some("one")), ("/p/m", Some("{}"))]));
+        for other in [
+            run(&[("/p/a", Some("two")), ("/p/m", Some("{}"))]),
+            run(&[("/home/.bashrc", Some("one")), ("/p/m", Some("{}"))]),
+            run(&[("/q/a", Some("one")), ("/p/m", Some("{}"))]),
+            run(&[("/p/a", Some("one"))]),
+            run(&[("/p/a", None), ("/p/m", Some("{}"))]),
+            run(&[("/p/ao", Some("ne")), ("/p/m", Some("{}"))]),
+        ] {
+            assert_ne!(made, other);
+        }
     }
 
     /// A manifest this version cannot read stops every command but

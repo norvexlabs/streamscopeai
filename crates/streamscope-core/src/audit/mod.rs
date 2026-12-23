@@ -393,6 +393,7 @@ pub mod blob_type;
 pub mod category;
 pub mod mcp;
 pub use badge::{
+    AskOutcome,
     AlertLevel, AuditBadge, AuditBadgeCode, BadgeBuilder, BlockKind, GuardrailAction, Phase, ToolLoopAction,
 };
 pub use blob_type::{BlobRef, BlobType};

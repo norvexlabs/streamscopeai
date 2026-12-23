@@ -724,9 +724,9 @@ fn run(source: &str, mode: Mode, input: &Input<'_>, budget: &mut Budget) -> Resu
 
 /// `redact_pii(text)` in a script: every personal-information type the guardrail knows, masked in place.
 fn redact_pii(text: &str) -> String {
-    let settings = crate::guardrail::PiiSettings { enabled: true, ..Default::default() };
-    let findings = crate::guardrail::detect_pii(text, &settings);
-    crate::guardrail::redact(text, &findings, &settings.redaction_placeholder)
+    let rules = crate::guardrail::PiiRules::default();
+    let findings = crate::guardrail::detect_pii(text, &rules);
+    crate::guardrail::redact(text, &findings, &rules.redaction_placeholder)
 }
 
 /// Runs a span script over each text `each_text` visits: `transform(m)` is asked about every match of

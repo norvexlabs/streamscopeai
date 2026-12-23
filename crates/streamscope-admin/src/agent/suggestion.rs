@@ -140,7 +140,7 @@ pub struct ProposedToolRule {
     /// AND-of-conditions. Empty = catch-all (rare for proposals).
     #[serde(default, rename = "match")]
     pub conditions: Vec<streamscope_core::config::tool_rules::MatchCondition>,
-    /// Tagged action enum: `classify` | `block` | `replace { regex?, with?,
+    /// Tagged action enum: `classify` | `block` | `ask` | `replace { regex?, with?,
     /// drop }` | `substitute { with, intercept }` | `intercept_only { handler }`.
     /// The scope/phase governs which kinds `validate` accepts.
     pub action: streamscope_core::config::tool_rules::RuleAction,

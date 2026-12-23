@@ -7,6 +7,7 @@
    * actions submit back through SvelteKit form actions — no client-side
    * state, no JS-required.
    */
+  import FormError from '#lib/components/forms/FormError.svelte';
   import ConsentShell from '#lib/components/portal/ConsentShell.svelte';
   import ConsentError from '#lib/components/portal/ConsentError.svelte';
   import { m } from '#lib/paraglide/messages.js';
@@ -95,9 +96,7 @@
         </div>
 
         {#if form?.error}
-          <div class="bg-(--error)/10 border border-(--error) text-(--error) p-2 rounded-lg text-xs">
-            {form.error}
-          </div>
+          <FormError message={form.error} />
         {/if}
 
         <form method="POST" action="?/approve" class="space-y-3">

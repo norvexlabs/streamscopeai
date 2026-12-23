@@ -96,7 +96,10 @@ impl SeedGroup {
             Self::AppRegistry => sync_app_registry(tid, c, loader).await.map(drop),
             Self::ClientProfiles => sync_client_profiles(tid, c, loader).await.map(drop),
             Self::DestinationLists => sync_destination_lists(tid, c, loader).await.map(drop),
-            Self::ToolRules => sync_tool_rules(tid, c, loader).await.map(drop),
+            Self::ToolRules => {
+                sync_tool_rules(tid, c, loader).await?;
+                sync_tool_profiles(tid, c, loader).await
+            }
             Self::ToolFieldProfiles => sync_tool_field_profiles(tid, c, loader).await.map(drop),
             Self::Workspaces => write_workspaces(c, tid, seeding).await,
         }
@@ -631,9 +634,8 @@ pub(crate) async fn ensure_default_tool_profile(
     .await
 }
 
-/// Provision the tenant's default **guardrail** profile. Its policy content lives
-/// in `system_settings.guardrail_profiles` keyed by this id; an absent entry
-/// resolves to the default policy, so no content seed is required.
+/// Provision the tenant's default **guardrail** profile. It owns no value, which
+/// is the built-in policy, so no content seed is required.
 pub(crate) async fn ensure_default_guardrail_profile(
     conn: &mut Scoped,
     tenant_id: uuid::Uuid,
@@ -1887,6 +1889,90 @@ async fn sync_tool_rules(
     }
     tracing::debug!(%tenant_id, synced, "synced tool risk rules");
     Ok(synced)
+}
+
+/// Deliver each ready-made tool profile once, and refresh the rules of the ones
+/// still there. A profile the administrator deleted is not made again, and a
+/// rule they edited or deleted stays as they left it ([`crate::routes::tool_rules::upsert_builtin_rule`]).
+async fn sync_tool_profiles(
+    tenant_id: uuid::Uuid,
+    conn: &mut Scoped,
+    loader: &SeedLoader,
+) -> Result<(), sqlx::Error> {
+    // The previous release can make one the Default; it then holds the shared rules
+    // and is an ordinary profile, as if the administrator had made it.
+    sqlx::query(
+        "UPDATE seeded_profiles s SET profile_id = NULL FROM profiles p \
+         WHERE s.tenant_id = $1 AND p.tenant_id = $1 AND p.id = s.profile_id AND p.is_default",
+    )
+    .bind(tenant_id)
+    .execute(&mut *conn)
+    .await?;
+    for profile in loader.load_tool_profiles().unwrap_or_default() {
+        // This row decides who creates the profile: of two replicas starting
+        // together, the second waits here for the first's transaction.
+        let first = sqlx::query(
+            "INSERT INTO seeded_profiles (tenant_id, seed_key) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(tenant_id)
+        .bind(&profile.key)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected()
+            == 1;
+        if first {
+            let id = create_seeded_tool_profile(conn, tenant_id, &profile.name, &profile.description).await?;
+            sqlx::query("UPDATE seeded_profiles SET profile_id = $3 WHERE tenant_id = $1 AND seed_key = $2")
+                .bind(tenant_id)
+                .bind(&profile.key)
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
+        }
+        // Locked: a deletion in flight commits before this read, or waits for it.
+        let id: Option<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT p.id FROM seeded_profiles s JOIN profiles p ON p.tenant_id = s.tenant_id AND p.id = s.profile_id \
+             WHERE s.tenant_id = $1 AND s.seed_key = $2 FOR KEY SHARE OF p",
+        )
+        .bind(tenant_id)
+        .bind(&profile.key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(id) = id {
+            crate::routes::tool_rules::upsert_builtin_rules(conn, tenant_id, &profile.rules, id).await?;
+        }
+    }
+    Ok(())
+}
+
+/// A new Standalone profile that enforces: assigning it to a workspace is the
+/// decision to block. A name the organisation already uses is left to its own
+/// profile, and this one takes another.
+async fn create_seeded_tool_profile(
+    conn: &mut Scoped,
+    tenant_id: uuid::Uuid,
+    name: &str,
+    description: &str,
+) -> Result<uuid::Uuid, sqlx::Error> {
+    let id = uuid::Uuid::new_v4();
+    for name in [name.to_string(), format!("{name} (built-in)"), format!("{name} ({id})")] {
+        let created = sqlx::query(
+            "INSERT INTO profiles (tenant_id, id, kind, name, description, is_default, standalone, tool_enforcement) \
+             VALUES ($1, $2, 'tools', $3, $4, false, true, 'enforce') \
+             ON CONFLICT (tenant_id, kind, name) DO NOTHING",
+        )
+        .bind(tenant_id)
+        .bind(id)
+        .bind(&name)
+        .bind(description)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        if created == 1 {
+            break;
+        }
+    }
+    Ok(id)
 }
 
 // ---------------------------------------------------------------------------

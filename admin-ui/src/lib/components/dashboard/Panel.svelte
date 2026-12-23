@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
 	import type { Snippet } from 'svelte';
 	import { page } from '$app/state';
 	import { scopeHref } from '#lib/tenant.js';
@@ -92,7 +93,7 @@
 				</div>
 			{/if}
 		{:else if error && shownEmpty}
-			<p class="text-sm text-(--error-text) py-4 {flush ? 'px-5' : ''}">{error}</p>
+			<FormError message={error} class={flush ? 'mx-5 my-3' : 'mb-3'} />
 		{:else if shownEmpty}
 			{#if emptySlot}
 				{@render emptySlot()}
@@ -100,7 +101,7 @@
 				<p class="text-sm text-(--text-secondary) py-4 text-center">{emptyMessage}</p>
 			{/if}
 		{:else}
-			{#if error}<p class="text-xs text-(--error-text) mb-3 {flush ? 'px-5 pt-3' : ''}">{error}</p>{/if}
+			<FormError message={error} class={flush ? 'mx-5 my-3' : 'mb-3'} />
 			{@render children()}
 		{/if}
 	</div>

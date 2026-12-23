@@ -117,7 +117,7 @@
   let pendingTokens = $derived(new Set(cfg?.edges.flatMap((e) => e.restart_pending) ?? []));
 
   function effective(token: string): string {
-    return repEdge?.effective[token] ?? '—';
+    return repEdge?.effective[token] ?? '--';
   }
 </script>
 
@@ -265,7 +265,7 @@
                   </td>
                   <td class="px-4 py-2.5 align-top text-xs text-(--text-secondary)">
                     {s.description}
-                    <span class="text-(--text-tertiary)">Default: <span class="font-mono">{s.default || '—'}</span></span>
+                    <span class="text-(--text-tertiary)">Default: <span class="font-mono">{s.default || '--'}</span></span>
                   </td>
                 </tr>
               {/each}
@@ -301,7 +301,7 @@
                 <tr class="border-t border-(--border)">
                   <td class="px-4 py-2.5 align-top"><Copyable value={s.token} /></td>
                   <td class="px-4 py-2.5 align-top font-mono text-xs text-(--text-secondary)">
-                    {cfg.admin_values[s.token] || s.default || '—'}
+                    {cfg.admin_values[s.token] || s.default || '--'}
                   </td>
                   <td class="px-4 py-2.5 align-top text-xs text-(--text-secondary)">{s.description}</td>
                 </tr>

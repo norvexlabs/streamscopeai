@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
   import type { components } from '#lib/generated/api-types.js';
@@ -224,7 +225,7 @@
       <button
         type="button"
         data-testid="catalog-new"
-        class="px-4 py-2 bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) rounded-lg text-sm font-medium"
+        class="btn-primary"
         onclick={() => openCreate(false)}
       >
         New entry
@@ -259,9 +260,7 @@
   {#if loading}
     <div class="flex justify-center py-12"><Spinner /></div>
   {:else if error}
-    <div class="m-4 bg-(--error-bg) border border-(--error-border) rounded-lg p-3 text-sm text-(--error-text)">
-      {error}
-    </div>
+    <FormError message={error} class="m-4" />
   {:else if filtered.length === 0}
     <EmptyState
       title={entries.length === 0 ? 'No catalog entries' : 'No servers match your filters'}
@@ -493,7 +492,7 @@
     {#if (selected?.server_json.remotes ?? []).length > 0}
       <button
         type="button"
-        class="rounded-lg bg-(--accent) px-3 py-2 text-sm font-medium text-(--accent-fg) hover:bg-(--accent-hover)"
+        class="btn-primary px-3"
         data-testid="catalog-adopt"
         onclick={() => selected && openAdopt(selected)}
       >

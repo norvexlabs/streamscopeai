@@ -1175,8 +1175,9 @@ pub(crate) async fn cross_attention(
     //    as the server list and the server dashboard), and the gate refusals in
     //    the window. Health is tenant-wide: a server serves every workspace.
     let health_sql = format!(
-        "SELECT s.id, s.enabled, {} FROM upstream_servers s WHERE s.enabled",
-        crate::routes::upstream_endpoints::server_health_columns_sql()
+        "WITH {} SELECT s.id, s.enabled, {} FROM upstream_servers s WHERE s.enabled",
+        crate::routes::upstream_endpoints::server_health_sources_sql(),
+        crate::routes::upstream_endpoints::SERVER_HEALTH_COLUMNS,
     );
     let servers: Vec<(Uuid, bool, i64, i64, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(&*health_sql))
         .fetch_all(db.conn())

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
 	import { adminApi } from '#lib/api-client.js';
 	import { thref } from '#lib/tenant.js';
 	import { auditHref } from '#lib/deeplinks.js';
@@ -519,13 +520,9 @@
 			href={budgetHref}
 		/>
 	</MetricGrid>
-	{#if attentionError}
-		<p class="text-xs text-(--error) mb-4">{attentionError}</p>
-	{/if}
+	<FormError message={attentionError} class="mb-4" />
 
-	{#if overviewError}
-		<p class="text-xs text-(--error) mb-4">{overviewError}</p>
-	{/if}
+	<FormError message={overviewError} class="mb-4" />
 	<MetricGrid class="mb-6">
 		{#each headline as card (card.label)}
 			<MetricCard {loading} {period} {...card} />

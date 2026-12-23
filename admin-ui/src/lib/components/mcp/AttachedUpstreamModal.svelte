@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import type { components } from '#lib/generated/api-types.js';
@@ -172,11 +173,7 @@
 
 {#if open}
   <Modal {open} title={editing ? 'Edit attached upstream' : 'Attach upstream'} {onclose}>
-    {#if formError}
-      <div class="bg-(--error-bg) border border-(--error-border) text-(--error-text) p-2 rounded-sm mb-3 text-sm">
-        {formError}
-      </div>
-    {/if}
+    <FormError message={formError} class="mb-3" />
 
     <div class="space-y-4">
       <!-- Endpoint is always locked — create flow inherits it from the
@@ -324,7 +321,7 @@
         onclick={onclose}>Cancel</button>
       <button
         type="button"
-        class="px-3 py-1 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) rounded-lg text-sm font-medium"
+        class="btn-primary px-3 py-1"
         onclick={save}>Save</button>
     </div>
   </Modal>

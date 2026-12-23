@@ -116,11 +116,11 @@
 
   // ── Display helpers ────────────────────────────────────────────────────
   function endpointName(uuid: string | null | undefined): string {
-    if (!uuid) return '—';
+    if (!uuid) return '--';
     return virtualServers.find((v) => v.id === uuid)?.slug ?? uuid.slice(0, 8) + '…';
   }
   function upstreamName(uuid: string | null | undefined): string {
-    if (!uuid) return '—';
+    if (!uuid) return '--';
     return upstreams.find((u) => u.id === uuid)?.name ?? uuid.slice(0, 8) + '…';
   }
   /** The previous period, when all of it is still retained. */

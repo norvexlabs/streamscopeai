@@ -63,6 +63,58 @@ pub const DEFAULT_TOKEN_TTL_SECS: u64 = 24 * 3600;
 /// close cross-user and cross-request reuse independently.
 pub const DEFAULT_REQUEST_STATE_TTL_SECS: u64 = 300;
 
+/// How long the gateway's own question about a tool call stays answerable, and
+/// how long the approval then holds for the legs of that one call: a person has
+/// to notice it and read it.
+pub const APPROVAL_TTL_SECS: u64 = 600;
+
+/// What a `requestState` says about a tool rule that asks: the gateway's own
+/// question, or the approval a call already has. Only this decides whether an
+/// answer is an approval — never the key of the answer, which an upstream could
+/// choose too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateApproval {
+    #[serde(rename = "k")]
+    pub stage: ApprovalStage,
+    /// Told apart from every other state, so one is used once.
+    #[serde(rename = "j")]
+    pub nonce: Uuid,
+    #[serde(rename = "r")]
+    pub rule_id: String,
+    /// The call the person was shown: what would have been sent, and where.
+    #[serde(rename = "c")]
+    pub call: String,
+    /// When the question was asked. Kept by the approval it becomes, so an
+    /// upstream that keeps asking does not extend it.
+    #[serde(rename = "t")]
+    pub asked_at_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStage {
+    /// The retry carries the person's answer to the gateway's question.
+    Asking,
+    /// The call is approved, and the retry answers a question of its upstream.
+    Approved,
+}
+
+impl StateApproval {
+    /// A question asked now about `call`.
+    pub fn asking(rule_id: &str, call: String) -> Self {
+        Self { stage: ApprovalStage::Asking, nonce: Uuid::new_v4(), rule_id: rule_id.to_string(), call, asked_at_secs: now_secs() }
+    }
+
+    /// The approval it is once answered, for the next leg of the same call.
+    pub fn approved(&self) -> Self {
+        Self { stage: ApprovalStage::Approved, nonce: Uuid::new_v4(), ..self.clone() }
+    }
+
+    pub fn expired(&self) -> bool {
+        now_secs() > self.asked_at_secs.saturating_add(APPROVAL_TTL_SECS)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum TokenError {
     #[error("token missing prefix")]
@@ -165,6 +217,7 @@ pub struct DecodedRequestState {
     /// The upstream's own `requestState`, verbatim. Opaque to the gateway:
     /// only the upstream that minted it can read it.
     pub upstream_state: Option<String>,
+    pub approval: Option<StateApproval>,
 }
 
 #[derive(Serialize)]
@@ -184,6 +237,9 @@ struct RequestStatePayload<'a> {
     /// `x` for the upstream's own opaque state.
     #[serde(skip_serializing_if = "Option::is_none")]
     x: Option<&'a str>,
+    /// `a` for the approval of a tool rule that asks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    a: Option<&'a StateApproval>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -199,6 +255,8 @@ struct RequestStatePayloadOwned {
     s: Option<Uuid>,
     #[serde(default)]
     x: Option<String>,
+    #[serde(default)]
+    a: Option<StateApproval>,
 }
 
 /// What we recover from an SSE-event id token. Used by `Last-Event-ID`
@@ -473,6 +531,7 @@ pub fn encode_request_state(
     method: &str,
     params_digest: &str,
     upstream: Option<(Uuid, Option<&str>)>,
+    approval: Option<&StateApproval>,
 ) -> Result<String, TokenError> {
     let payload = RequestStatePayload {
         v: SCHEMA_VERSION,
@@ -484,6 +543,7 @@ pub fn encode_request_state(
         t: now_secs(),
         s: upstream.map(|(id, _)| id),
         x: upstream.and_then(|(_, state)| state),
+        a: approval,
     };
     let json = serde_json::to_vec(&payload).map_err(|_| TokenError::Payload)?;
     let secret = token_secret(REQUEST_STATE_DOMAIN)?;
@@ -496,7 +556,9 @@ pub fn encode_request_state(
 }
 
 /// Decode an MRTR `requestState` blob minted by [`encode_request_state`].
-/// Validates the HMAC tag, schema version, and TTL. The caller MUST still
+/// Validates the HMAC tag, schema version, and TTL. The gateway's own question
+/// about a call has no TTL here: an answer that comes too late is not an error, it
+/// is asked for again ([`StateApproval::expired`]). The caller MUST still
 /// assert the principal and request identity against the inbound request —
 /// this function proves only that *we* minted the blob and that it has not
 /// lapsed, not that it belongs to the call presenting it.
@@ -519,6 +581,10 @@ pub fn decode_request_state(
     if parsed.v != SCHEMA_VERSION {
         return Err(TokenError::UnknownVersion(parsed.v));
     }
+    let ttl_secs = match &parsed.a {
+        Some(a) if a.stage == ApprovalStage::Asking => 0,
+        _ => ttl_secs,
+    };
     if ttl_secs > 0 {
         let now = now_secs();
         if now > parsed.t.saturating_add(ttl_secs) {
@@ -534,6 +600,7 @@ pub fn decode_request_state(
         minted_at_secs: parsed.t,
         upstream_id: parsed.s,
         upstream_state: parsed.x,
+        approval: parsed.a,
     })
 }
 
@@ -727,6 +794,7 @@ mod tests {
                 "tools/call",
                 "digest",
                 Some((upstream, Some("upstream-opaque-blob"))),
+                None,
             )
             .unwrap();
             let decoded = decode_request_state(&token, DEFAULT_REQUEST_STATE_TTL_SECS).unwrap();
@@ -763,6 +831,7 @@ mod tests {
                 "tools/call",
                 "digest",
                 None,
+                None,
             )
             .unwrap();
             let decoded = decode_request_state(&token, DEFAULT_REQUEST_STATE_TTL_SECS).unwrap();
@@ -787,6 +856,7 @@ mod tests {
                 "tools/call",
                 "digest",
                 Some((upstream, None)),
+                None,
             )
             .unwrap();
             let decoded = decode_request_state(&token, DEFAULT_REQUEST_STATE_TTL_SECS).unwrap();
@@ -1081,6 +1151,41 @@ mod tests {
                 decode_event_id("ssevt.!notb64.!notb64", 0),
                 Err(TokenError::Base64)
             );
+        });
+    }
+
+    /// The approval travels whole under the signature. A late answer to the
+    /// gateway's own question is read, and is then too old to approve anything; a
+    /// late answer to an upstream's question is an error.
+    #[test]
+    fn a_state_carries_an_approval_and_a_late_answer_to_it_is_read_as_late() {
+        with_test_secret(|| {
+            let asking = StateApproval::asking("R-1", "call".into());
+            assert!(!asking.expired());
+            let mint = |a: Option<&StateApproval>| {
+                encode_request_state(Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), "tools/call", "d", None, a).unwrap()
+            };
+            let back = decode_request_state(&mint(Some(&asking)), DEFAULT_REQUEST_STATE_TTL_SECS).unwrap();
+            assert_eq!(back.approval.as_ref(), Some(&asking));
+            assert_eq!(decode_request_state(&mint(None), 0).unwrap().approval, None);
+
+            let aged = |a: Option<&StateApproval>, secs: u64| {
+                let payload = RequestStatePayload {
+                    v: SCHEMA_VERSION, n: Uuid::nil(), o: Uuid::nil(), g: Uuid::nil(), m: "tools/call", d: "d",
+                    t: now_secs() - secs, s: None, x: None, a,
+                };
+                let json = serde_json::to_vec(&payload).unwrap();
+                let tag = sign(&token_secret(REQUEST_STATE_DOMAIN).unwrap(), &json);
+                decode_request_state(
+                    &format!("{REQUEST_STATE_PREFIX}{}.{}", B64.encode(&json), B64.encode(&tag)),
+                    DEFAULT_REQUEST_STATE_TTL_SECS,
+                )
+            };
+            let late = StateApproval { asked_at_secs: now_secs() - APPROVAL_TTL_SECS - 5, ..asking.clone() };
+            assert!(aged(Some(&late), APPROVAL_TTL_SECS + 5).unwrap().approval.unwrap().expired());
+            // Under an approval, the question is the upstream's.
+            assert!(matches!(aged(Some(&asking.approved()), DEFAULT_REQUEST_STATE_TTL_SECS + 5), Err(TokenError::Expired)));
+            assert!(matches!(aged(None, DEFAULT_REQUEST_STATE_TTL_SECS + 5), Err(TokenError::Expired)));
         });
     }
 }

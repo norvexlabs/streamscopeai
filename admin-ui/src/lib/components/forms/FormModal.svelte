@@ -8,6 +8,7 @@
   // Body content (form fields) is passed as children. The host owns the
   // form state and the save function; the host's `useDirtyForm` instance
   // is passed in so navigation away from the page is also guarded.
+  import FormError from '#lib/components/forms/FormError.svelte';
   import type { Snippet } from 'svelte';
   import Modal from '#lib/components/Modal.svelte';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
@@ -65,9 +66,7 @@
 
 <Modal {open} {title} {onclose} {maxWidth} onCloseRequest={form.confirmDiscard}>
   <div class="space-y-4 py-2">
-    {#if error}
-      <div class="p-3 rounded-lg bg-(--error-bg) text-(--error) text-sm">{error}</div>
-    {/if}
+    <FormError message={error} />
     {@render children()}
   </div>
 

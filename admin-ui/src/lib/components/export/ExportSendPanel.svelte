@@ -5,6 +5,8 @@
    * session goes as a delivery, followed until the product took it or it failed;
    * a single request is sent in the call itself.
    */
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { onDestroy, untrack } from 'svelte';
   import { page } from '$app/state';
@@ -96,7 +98,7 @@
 <div class="border-t border-(--border) pt-4 space-y-2" data-testid="export-send-panel">
   <h3 class="text-sm font-medium text-(--text-primary)">Send to a product</h3>
   {#if list === null && !error}
-    <p class="text-xs text-(--text-secondary)">Loading…</p>
+    <Skeleton variant="row" count={1} />
   {:else if list?.length === 0}
     <p class="text-xs text-(--text-secondary)">
       The export profile of this session's workspace offers no send by hand.
@@ -126,7 +128,5 @@
       </div>
     {/each}
   {/if}
-  {#if error}
-    <p class="text-xs text-(--error)" role="alert">{error}</p>
-  {/if}
+  <FormError message={error} />
 </div>

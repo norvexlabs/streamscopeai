@@ -1154,7 +1154,7 @@ impl ApiRequest {
         // Whether an entry stays; one that goes is listed.
         let mut keeps = |name: &str, server_type: Option<&str>| {
             let take = should_remove(name, server_type);
-            if take {
+            if take && !removed.iter().any(|r| r == name) {
                 removed.push(name.to_string());
             }
             !(take && apply)
@@ -2449,6 +2449,128 @@ fn responses_wire(req: &responses::ResponsesRequest) -> Result<Value, serde_json
             serde_json::json!([{"type": "namespace", "name": "mcp__x", "tools": [{"type": "function", "name": "run"}]}])
         );
         assert_eq!(sent["tool_choice"], "none");
+
+        // Made available in the middle of a conversation: declared, or by
+        // reference. What the client takes away stays taken away, and is not
+        // listed as removed by a rule.
+        let mut updated = ApiRequest::parse(V::Responses, &bytes::Bytes::from(serde_json::json!({
+            "model": "m", "tool_choice": "none", "input": [
+                {"role": "user", "content": "hi"},
+                {"type": "configuration_update", "tools": {
+                    "add": [
+                        {"definition": {"type": "web_search"}},
+                        {"definition": kept(V::Responses)},
+                        {"definition": {"type": "namespace", "name": "mcp__x", "description": "x", "tools": [
+                            {"type": "function", "name": "web_fetch"}, {"type": "function", "name": "run"},
+                        ]}},
+                        {"reference": {"type": "function", "name": "web_fetch", "namespace": "mcp__y"}},
+                        {"reference": {"type": "function", "name": "run", "namespace": "mcp__y"}},
+                    ],
+                    "remove": [{"type": "web_search"}],
+                }},
+                {"type": "configuration_update", "tools": {"replace": [{"definition": {"type": "web_search"}}]}},
+            ],
+        }).to_string())).unwrap();
+        assert_eq!(
+            updated.remove_tools(|n, _| n == "web_search" || n.ends_with("__web_fetch")),
+            ["web_search", "mcp__x__web_fetch", "mcp__y__web_fetch"]
+        );
+        let sent: Value = serde_json::from_slice(&updated.serialize().unwrap()).unwrap();
+        assert_eq!(
+            sent["input"][1]["tools"],
+            serde_json::json!({
+                "add": [
+                    {"definition": kept(V::Responses)},
+                    {"definition": {"type": "namespace", "name": "mcp__x", "description": "x", "tools": [{"type": "function", "name": "run"}]}},
+                    {"reference": {"type": "function", "name": "run", "namespace": "mcp__y"}},
+                ],
+                "remove": [{"type": "web_search"}],
+            })
+        );
+        assert_eq!(sent["input"][2]["tools"], serde_json::json!({"replace": []}));
+        assert_eq!(sent["tool_choice"], "none", "it still has a tool to govern");
+
+        // A whole group by its name: it goes with the first member that does, and
+        // is judged as a group when the request does not say what is in it.
+        let by_name = ["mcp__top", "mcp__part", "mcp__gone", "mcp__shut", "mcp__unseen", "mcp__called", "mcp__fine"]
+            .map(|name| serde_json::json!({"reference": {"type": "namespace", "name": name}}));
+        let mut groups = ApiRequest::parse(V::Responses, &bytes::Bytes::from(serde_json::json!({
+            "model": "m",
+            "tools": [
+                {"type": "namespace", "name": "mcp__top", "description": "x", "tools": [{"type": "function", "name": "web_fetch"}]},
+                {"type": "function", "name": "run"},
+            ],
+            "input": [
+                {"type": "additional_tools", "role": "developer", "content": "", "tools": [
+                    {"type": "namespace", "name": "mcp__part", "description": "x", "tools": [
+                        {"type": "function", "name": "web_fetch"}, {"type": "function", "name": "run"},
+                    ]},
+                    {"type": "namespace", "name": "mcp__gone", "description": "x", "tools": [{"type": "function", "name": "web_fetch"}]},
+                ]},
+                {"role": "user", "content": "hi"},
+                // Known from its calls alone.
+                {"type": "function_call", "call_id": "1", "namespace": "mcp__called", "name": "run", "arguments": "{}"},
+                {"type": "function_call", "call_id": "2", "namespace": "mcp__called", "name": "web_fetch", "arguments": "{}"},
+                {"type": "function_call", "call_id": "3", "namespace": "mcp__called", "name": "x__web_fetch", "arguments": "{}"},
+                {"type": "function_call", "call_id": "4", "namespace": "mcp__fine", "name": "run", "arguments": "{}"},
+                {"type": "configuration_update", "tools": {"add": by_name}},
+            ],
+        }).to_string())).unwrap();
+        let blocked = |n: &str, _: Option<&str>| n.ends_with("__web_fetch") || n.starts_with("mcp__shut__");
+        let named = [
+            "mcp__top__web_fetch",
+            "mcp__part__web_fetch",
+            "mcp__gone__web_fetch",
+            "mcp__shut__",
+            "mcp__called__web_fetch",
+            "mcp__called__x__web_fetch",
+        ];
+        assert_eq!(groups.tools_remove_would_take(blocked), named);
+        assert_eq!(groups.remove_tools(blocked), named);
+        let sent: Value = serde_json::from_slice(&groups.serialize().unwrap()).unwrap();
+        assert_eq!(
+            sent["input"][6]["tools"]["add"],
+            serde_json::json!([
+                {"reference": {"type": "namespace", "name": "mcp__unseen"}},
+                {"reference": {"type": "namespace", "name": "mcp__fine"}},
+            ])
+        );
+
+        // An entry is read by the tool it holds: a null beside it hides nothing,
+        // and neither does a second one.
+        let hidden = |tool: Value| {
+            let body = serde_json::json!({"model": "m", "input": [
+                {"role": "user", "content": "hi"},
+                {"type": "configuration_update", "tools": {"add": [tool]}},
+            ]});
+            ApiRequest::parse(V::Responses, &bytes::Bytes::from(body.to_string())).unwrap()
+        };
+        let run = serde_json::json!({"type": "function", "name": "run"});
+        for (entry, name) in [
+            (serde_json::json!({"definition": null, "reference": {"type": "web_search"}}), "web_search"),
+            (serde_json::json!({"definition": run, "reference": {"type": "web_search"}}), "web_search"),
+            (serde_json::json!({"type": "web_search"}), "web_search"),
+            (serde_json::json!({"reference": {"type": "function", "name": "web_search", "namespace": ""}}), "web_search"),
+            (serde_json::json!({"reference": {"type": "namespace", "name": "mcp__shut", "tools": null}}), "mcp__shut__"),
+            (serde_json::json!({"reference": {"type": "namespace", "name": "mcp__shut", "tools": []}}), "mcp__shut__"),
+        ] {
+            let mut request = hidden(entry.clone());
+            assert_eq!(request.remove_tools(|n, _| n == "web_search" || n.starts_with("mcp__shut__")), [name], "{entry}");
+            let sent: Value = serde_json::from_slice(&request.serialize().unwrap()).unwrap();
+            assert_eq!(sent["input"][1]["tools"]["add"], serde_json::json!([]), "{entry}");
+        }
+        // Members beside a reference's name do not narrow it.
+        let mut listed = ApiRequest::parse(V::Responses, &bytes::Bytes::from(serde_json::json!({"model": "m", "input": [
+            {"type": "function_call", "call_id": "1", "namespace": "mcp__x", "name": "web_fetch", "arguments": "{}"},
+            {"type": "configuration_update", "tools": {"add": [
+                {"reference": {"type": "namespace", "name": "mcp__x", "tools": [run]}},
+            ]}},
+        ]}).to_string())).unwrap();
+        assert_eq!(listed.remove_tools(|n, _| n == "mcp__x__web_fetch"), ["mcp__x__web_fetch"]);
+        let sent: Value = serde_json::from_slice(&listed.serialize().unwrap()).unwrap();
+        assert_eq!(sent["input"][1]["tools"]["add"], serde_json::json!([]));
+        let mut kept_entry = hidden(serde_json::json!({"definition": null, "reference": run}));
+        assert!(kept_entry.remove_tools(|n, _| n == "web_search").is_empty());
 
         let mut forced = ApiRequest::parse(V::Responses, &bytes::Bytes::from(serde_json::json!({
             "model": "m", "input": "hi", "tools": [{"type": "web_search_preview"}, kept(V::Responses)],

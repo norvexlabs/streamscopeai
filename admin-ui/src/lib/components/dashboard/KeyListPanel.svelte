@@ -84,7 +84,7 @@
           <div class="flex-1 min-w-0">
             <p class="text-sm text-(--text-primary) truncate">{getName(item)}</p>
             <p class="text-[10px] text-(--text-secondary) mt-0.5 font-mono flex items-center gap-1.5 flex-wrap">
-              <span>{email || '—'}</span>
+              <span>{email || '--'}</span>
               {#if provider}
                 <span class="opacity-40">·</span>
                 <span class="inline-flex items-center gap-1">

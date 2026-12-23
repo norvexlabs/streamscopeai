@@ -23,7 +23,7 @@
   import ToolDefEditor from '#lib/components/policy/ToolDefEditor.svelte';
   import InterceptKindEditor from '#lib/components/policy/InterceptKindEditor.svelte';
 
-  type ActionKind = 'classify' | 'block' | 'replace' | 'substitute' | 'intercept_only';
+  type ActionKind = 'classify' | 'block' | 'ask' | 'replace' | 'substitute' | 'intercept_only';
   const DEFAULT_TOOL_DEF: ToolDefValue = {
     name: '',
     description: null,
@@ -135,7 +135,7 @@
       agent_calls: ['classify', 'block', 'replace'],
     },
     response: {
-      tool_calls: ['classify', 'block', 'replace'],
+      tool_calls: ['classify', 'ask', 'block', 'replace'],
       resource_reads: ['classify', 'replace'],
       agent_calls: ['classify', 'replace'],
     },
@@ -150,8 +150,8 @@
   // MCP scopes.
   const TARGETS_BY_SCOPE: Record<Scope, string[]> = {
     tool_definitions: ['tool_id'],
-    tool_results: ['tool_id', 'any_arg', 'arg.<field>', 'argv', 'argv[<n>]', 'content'],
-    tool_calls: ['tool_id', 'any_arg', 'arg.<field>', 'argv', 'argv[<n>]'],
+    tool_results: ['tool_id', 'any_arg', 'arg.<field>', 'argv', 'argv[<n>]', 'command', 'content'],
+    tool_calls: ['tool_id', 'any_arg', 'arg.<field>', 'argv', 'argv[<n>]', 'command'],
     resource_reads: ['resource_id', 'uri', 'arg.<field>', 'content'],
     prompt_invocations: ['prompt_id', 'arg.<field>'],
     agent_calls: ['content', 'data'],
@@ -194,6 +194,8 @@
       };
     } else if (actionKind === 'block') {
       action = { kind: 'block' };
+    } else if (actionKind === 'ask') {
+      action = { kind: 'ask' };
     } else if (actionKind === 'substitute') {
       action = { kind: 'substitute', with: toolDef, intercept: interceptKind };
     } else if (actionKind === 'intercept_only') {
@@ -212,8 +214,9 @@
       match: cleanConditions,
       action,
       priority,
-      model_filter: modelFilter || null,
-      app_filter: appFilter || null,
+      // An ask rule takes neither: both fields are hidden for it.
+      model_filter: actionKind === 'ask' ? null : modelFilter || null,
+      app_filter: actionKind === 'ask' ? null : appFilter || null,
       mcp_server_filter: mcpServerFilter || null,
       a2a_agent_filter: a2aAgentFilter || null,
       // Accepted on a block rule only: the box is hidden for any other action.
@@ -303,6 +306,8 @@
         replaceDrop = ('drop' in a && a.drop) || false;
       } else if (a.kind === 'block') {
         actionKind = 'block';
+      } else if (a.kind === 'ask') {
+        actionKind = 'ask';
       } else if (a.kind === 'substitute') {
         actionKind = 'substitute';
         toolDef = a.with;
@@ -540,6 +545,9 @@
       }
       return 'Response-side block: matching tool calls are suppressed after the model emits them; client sees a notice in their place.';
     }
+    if (actionKind === 'ask') {
+      return 'Ask first: the user sees the tool and its arguments in their own client, and the call runs only if they choose "Allow once". This works for the MCP servers behind this gateway, with a client that supports MCP 2026-07-28 and its form questions. Every other matching call is blocked: a tool the client runs itself, a call from a program, a client that cannot ask. A block rule that matches the same call wins, whatever the priorities.';
+    }
     if (actionKind === 'replace') {
       if (scope === 'tool_results') {
         return replaceDrop
@@ -645,9 +653,11 @@
       <FormField label="Priority" for="rule-priority" help="Lower wins. Default 100.">
         <NumberInput id="rule-priority" bind:value={priority} mono />
       </FormField>
-      <FormField label="Model filter" for="rule-model">
-        <TextInput id="rule-model" bind:value={modelFilter} placeholder="claude-* (optional)" mono />
-      </FormField>
+      {#if actionKind !== 'ask'}
+        <FormField label="Model filter" for="rule-model">
+          <TextInput id="rule-model" bind:value={modelFilter} placeholder="claude-* (optional)" mono />
+        </FormField>
+      {/if}
       <FormField label="Enabled">
         <label class="flex items-center gap-2 py-1.5 cursor-pointer">
           <input type="checkbox" bind:checked={enabled} class="w-4 h-4" />
@@ -656,11 +666,13 @@
       </FormField>
     </div>
 
-    <FormField label="App filter" for="rule-app">
-      {#snippet hint()}<span class="text-[10px] normal-case opacity-60">(optional — restricts to specific clients)</span>{/snippet}
-      <TextInput id="rule-app" bind:value={appFilter} placeholder="cursor-* | opencode | claude*" mono />
-      {#snippet help()}Pipe-separated glob over the request <code>app_id</code>. Empty = any app.{/snippet}
-    </FormField>
+    {#if actionKind !== 'ask'}
+      <FormField label="App filter" for="rule-app">
+        {#snippet hint()}<span class="text-[10px] normal-case opacity-60">(optional — restricts to specific clients)</span>{/snippet}
+        <TextInput id="rule-app" bind:value={appFilter} placeholder="cursor-* | opencode | claude*" mono />
+        {#snippet help()}Pipe-separated glob over the request <code>app_id</code>. Empty = any app.{/snippet}
+      </FormField>
+    {/if}
 
     <!-- Upstream pivots. Each confines the rule to one protocol's traffic: a rule
          with an MCP server filter never fires on an agent call, and vice versa. -->
@@ -714,9 +726,9 @@
               <TextInput value={cond.target} oninput={(e) => setTarget(i, (e.currentTarget as HTMLInputElement).value)}
                 placeholder="target (e.g. tool_id, arg.command)"
                 mono
-                class="w-48 text-xs" />
+                class="min-w-0 text-xs" />
               <SelectInput value={cond.op} onchange={(e) => setOp(i, (e.currentTarget as HTMLSelectElement).value as ConditionOp)}
-                fluid={false} class="text-xs">
+                fluid={false} class="text-xs shrink-0">
                 {#each opsForTarget(cond.target) as op (op)}
                   <option value={op}>{op}</option>
                 {/each}

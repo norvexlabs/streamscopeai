@@ -19,13 +19,14 @@ pub mod response;
 pub mod response_blocks;
 pub mod response_pipeline;
 pub mod sanitize;
+pub mod tool_descriptions;
 pub mod translate;
 
 use crate::api::ApiRequest;
-use crate::audit::badge::BadgeBuilder;
+use crate::audit::badge::{AuditBadge, BadgeBuilder};
 use crate::auth::UserContext;
 use crate::error::AppError;
-use crate::guardrail::GuardrailSettings;
+use crate::guardrail::{Checkpoint, GuardrailSettings};
 use crate::scripting::{ScriptEngine, TransformProgram};
 
 pub use request::{
@@ -57,12 +58,30 @@ impl RequestPhaseOutcome {
     }
 }
 
+/// A request phase that ended with nothing to forward.
+#[derive(Debug)]
+pub struct RequestPhaseFailure {
+    pub error: AppError,
+    /// What the guardrail had found by then, for the failed request's row: a
+    /// finding it does not carry is not reported again.
+    pub badges: Vec<AuditBadge>,
+    /// What it still reads, for the same row.
+    pub beside: Option<inbound_scan::InboundScan>,
+}
+
+impl From<AppError> for Box<RequestPhaseFailure> {
+    fn from(error: AppError) -> Self {
+        Box::new(RequestPhaseFailure { error, badges: Vec::new(), beside: None })
+    }
+}
+
 /// Run the full request phase on `request` in place: the transform chain
 /// (gateway-owned field strip → tool policy → script chain →
 /// stream-options injection → tool-name sanitization → the history's tool
 /// references pointed at the final declarations, see
 /// [`request::transform_request`]) followed by the
-/// inbound-prompt guardrail ([`scan_inbound_request`]). This is the one entry
+/// inbound-prompt guardrail ([`scan_inbound_request`]) and, beside it, the check
+/// of what the tools say of themselves ([`tool_descriptions`]). This is the one entry
 /// point shared by the forwarding proxy path and the out-of-band `/v1/analyze`
 /// RPC, so both apply identical policy in identical order.
 #[allow(clippy::too_many_arguments)]
@@ -87,7 +106,7 @@ pub async fn run_request_phase(
     conversation: Option<uuid::Uuid>,
     loop_guard: &crate::config::loop_guard::LoopGuardSettings,
     observing: inbound_scan::Observing,
-) -> Result<RequestPhaseOutcome, AppError> {
+) -> Result<RequestPhaseOutcome, Box<RequestPhaseFailure>> {
     // The loop guard reads the history as the client sent it, before any
     // transform edits it.
     let tool_loop = loop_guard::evaluate(request, loop_guard);
@@ -116,7 +135,7 @@ pub async fn run_request_phase(
     // message or added or removed an item (a tool policy's notice as a new
     // system message), they no longer name what is forwarded, so they are
     // taken from the request as it now stands.
-    let screen_keys = guardrail.screens_inbound().then(|| {
+    let screen_keys = guardrail.request_checks().any().then(|| {
         let items = crate::api::domain_request::DomainRequest::conversation_len(request);
         match request_content {
             Some(content) if !transform.flags.messages_modified && content.link_hashes.len() == items => {
@@ -126,7 +145,29 @@ pub async fn run_request_phase(
         }
     });
     let reader = crate::guardrail::Reader { tenant: user.tenant_id, user: user.user_id };
-    let guardrail = request::scan_inbound_request(request, guardrail, reader, conversation, screen_keys.as_deref(), observing).await?;
+    // The tools as they are forwarded: policy, scripts and substitutions are done.
+    let of_tools = guardrail.injection(Checkpoint::ToolDescriptions);
+    let tools = match of_tools {
+        Some(_) => tool_descriptions::collect(request)?,
+        None => Vec::new(),
+    };
+    let (inbound, mut tools) = tokio::join!(
+        request::scan_inbound_request(request, guardrail, reader, conversation, screen_keys.as_deref(), observing),
+        tool_descriptions::screen(of_tools, tools, reader, conversation, observing),
+    );
+    let mut guardrail = match inbound {
+        Ok(inbound) => inbound,
+        Err(error) => return Err(Box::new(RequestPhaseFailure { error, badges: tools.badges, beside: tools.beside })),
+    };
+    let strips = std::mem::take(&mut tools.strips);
+    guardrail.join(tools);
+    if !strips.is_empty() {
+        if let Err(error) = tool_descriptions::withhold(request, &strips) {
+            return Err(Box::new(RequestPhaseFailure { error, badges: guardrail.badges, beside: guardrail.beside }));
+        }
+        transform.flags.tools_modified = true;
+        transform.badges.add_modified();
+    }
 
     // Its note is written last, after the guardrail screened the client's
     // content: the gateway's own text is never screened as the user's. Where

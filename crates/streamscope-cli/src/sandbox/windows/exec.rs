@@ -44,6 +44,8 @@ pub async fn exec(argv: Vec<String>, cwd: PathBuf, agent: Option<&'static AgentP
             );
             (None, Vec::new())
         } else {
+            // A home folder granted by an older ssai is no project any more.
+            crate::places::check(&cwd)?;
             // Each project holding the folder trusted, as the run of
             // whichever one a client there is confined to trusts it.
             let mut given = Vec::new();

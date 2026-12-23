@@ -121,39 +121,39 @@
     return true;
   }
 
-  function setOffered(id: string, on: boolean) {
-    if (!content) return;
+  function setOffered(id: string, on: boolean): Promise<boolean> {
+    if (!content) return Promise.resolve(false);
     const ids = content.clients.filter((c) => (c.id === id ? on : c.offered)).map((c) => c.id);
-    void update({ clients: ids }, on ? 'Client enabled' : 'Client disabled');
+    return update({ clients: ids }, on ? 'Client enabled' : 'Client disabled');
   }
 
   /** Hide or show one page; the others stay as they are. */
-  function setHidden(page: PortalPage, hide: boolean) {
-    if (!content) return;
+  function setHidden(page: PortalPage, hide: boolean): Promise<boolean> {
+    if (!content) return Promise.resolve(false);
     const pages = content.hidden_pages.filter((p) => p !== page);
     if (hide) pages.push(page);
-    void update({ hidden_pages: pages }, hide ? 'Hidden in the portal' : 'Shown in the portal');
+    return update({ hidden_pages: pages }, hide ? 'Hidden in the portal' : 'Shown in the portal');
   }
 
   /** Show or hide the experts' alerts on this profile's workspaces' sessions. */
-  function setAlertsShown(shown: boolean) {
-    if (!content) return;
-    void update({ alerts_shown: shown }, shown ? 'Alerts shown in the portal' : 'Alerts hidden in the portal');
+  function setAlertsShown(shown: boolean): Promise<boolean> {
+    if (!content) return Promise.resolve(false);
+    return update({ alerts_shown: shown }, shown ? 'Alerts shown in the portal' : 'Alerts hidden in the portal');
   }
 
   /** Let this profile's members download their sessions, or not. */
-  function setSessionExport(allowed: boolean) {
-    if (!content) return;
-    void update(
+  function setSessionExport(allowed: boolean): Promise<boolean> {
+    if (!content) return Promise.resolve(false);
+    return update(
       { allow_session_export: allowed },
       allowed ? 'Session export allowed in the portal' : 'Session export not allowed in the portal',
     );
   }
 
   /** Let this profile's members' `ssai` update itself unasked, or not. */
-  function setCliAutoUpdate(on: boolean) {
-    if (!content) return;
-    void update(
+  function setCliAutoUpdate(on: boolean): Promise<boolean> {
+    if (!content) return Promise.resolve(false);
+    return update(
       { cli_auto_update: on },
       on ? 'The CLI updates itself' : 'The CLI asks before it updates',
     );
@@ -234,7 +234,7 @@
               description={c.id}
               value={c.offered}
               disabled={saving}
-              onValueChange={(v: boolean) => setOffered(c.id, v)}
+              save={(v) => setOffered(c.id, v)}
             >
               {#snippet labelSuffix()}
                 {#if c.is_new}
@@ -263,7 +263,7 @@
               description={why ? `${p.description} ${why}` : p.description}
               value={why !== null || content.hidden_pages.includes(p.page)}
               disabled={saving || why !== null}
-              onValueChange={(v: boolean) => setHidden(p.page, v)}
+              save={(v) => setHidden(p.page, v)}
             />
           </div>
         {/each}
@@ -278,7 +278,7 @@
           description="A session's expert alert and its note, the alert badge on its requests, a sub-agent's alert on its parent, and the alert filter."
           value={content.alerts_shown}
           disabled={saving}
-          onValueChange={(v: boolean) => setAlertsShown(v)}
+          save={(v) => setAlertsShown(v)}
         />
       </div>
       <div class="px-5 border-t border-(--border)" data-testid="client-access-allow-session-export">
@@ -287,7 +287,7 @@
           description="Members may download their sessions as JSON, at any redaction level. Like the pages, decided by every workspace a member belongs to: allowed only where all of them allow it."
           value={content.allow_session_export}
           disabled={saving}
-          onValueChange={(v: boolean) => setSessionExport(v)}
+          save={(v) => setSessionExport(v)}
         />
       </div>
       <div class="px-5 border-t border-(--border)" data-testid="client-access-cli-auto-update">
@@ -296,7 +296,7 @@
           description="Members' ssai installs each newer version the gateway ships on its next provision, its daily sync, or after a run on a day nothing else checked, without asking, and when the gateway no longer supports it, updates and runs the command again. Like the pages, decided by every workspace a member belongs to: on only where all of them turn it on."
           value={content.cli_auto_update}
           disabled={saving}
-          onValueChange={(v: boolean) => setCliAutoUpdate(v)}
+          save={(v) => setCliAutoUpdate(v)}
         />
       </div>
     </div>
@@ -347,21 +347,21 @@
         description="A developer's own profiles, in network.json on their machine, beside the workspace's and the presets: each inherits one of them (a block always wins) or stands alone. Off, the file is not read. A convenience on a developer's machine, not a control over its owner."
         value={content.settings.local_profiles}
         disabled={saving}
-        onValueChange={(v: boolean) => update({ settings: { local_profiles: v } }, 'Sandbox setting saved')}
+        save={(v) => update({ settings: { local_profiles: v } }, 'Sandbox setting saved')}
       />
       <ToggleSetting
         label="Refuse `ssai run --sandbox off`"
         description="`ssai run` starts a tool only in a sandbox in the workspaces on this profile; always on while the mode above is Enforce. On Windows a developer first runs `ssai sandbox setup` once. A guard against mistakes on a developer's machine, not against its owner."
         value={content.settings.require_sandbox}
         disabled={saving || content.settings.requirement === 'enforce'}
-        onValueChange={(v: boolean) => update({ settings: { require_sandbox: v } }, 'Sandbox setting saved')}
+        save={(v) => update({ settings: { require_sandbox: v } }, 'Sandbox setting saved')}
       />
       <ToggleSetting
         label="Allow the container sandbox"
         description="Let developers run `ssai run --sandbox docker`: the agent in a rootless Podman container on Linux, with no network but the guard. Off, only the native sandbox runs."
         value={content.settings.docker_tier}
         disabled={saving}
-        onValueChange={(v: boolean) => update({ settings: { docker_tier: v } }, 'Sandbox setting saved')}
+        save={(v) => update({ settings: { docker_tier: v } }, 'Sandbox setting saved')}
       />
     </div>
     {#if content.settings.docker_tier}

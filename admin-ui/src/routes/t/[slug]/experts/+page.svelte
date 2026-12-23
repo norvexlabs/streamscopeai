@@ -1,4 +1,8 @@
 <script lang="ts">
+  import Callout from '#lib/components/Callout.svelte';
+  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
+  import Switch from '#lib/components/forms/Switch.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
   import type { AgentModelOption, AgentExpert, PromptSnippet } from '#lib/api-types.js';
@@ -8,7 +12,7 @@
   import Modal from '#lib/components/Modal.svelte';
   import ExpertCard from '#lib/components/experts/ExpertCard.svelte';
   import JudgeModelSelect from '#lib/components/experts/JudgeModelSelect.svelte';
-  import { EXPERT_INPUT_TYPES, EXPERT_OUTPUT_TYPES, inputTypeInfo, outputTypeInfo } from '#lib/colormaps/experts.js';
+  import { EXPERT_INPUT_TYPES, EXPERT_OUTPUT_TYPES, inputTypeInfo, outputTypeInfo, expertTitle } from '#lib/colormaps/experts.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import ProfilesManager from '#lib/components/policy/ProfilesManager.svelte';
 
@@ -35,6 +39,7 @@
   let expertColor = $state('');
   let expertMergeEnabled = $state(true);
   let savingExpert = $state(false);
+  let confirmDelete = $state<AgentExpert | null>(null);
 
   // Prompt snippets tab
   let snippets = $state<PromptSnippet[]>([]);
@@ -201,13 +206,12 @@ For each proposed program you MUST explain:
     }
   }
 
-  async function removeExpert(id: string, isBuiltin: boolean) {
-    const msg = isBuiltin
-      ? 'Delete this built-in expert? It stays deleted — restarts and upgrades do not bring it back.'
-      : 'Delete this expert?';
-    if (!confirm(msg)) return;
+  async function removeExpert() {
+    const e = confirmDelete;
+    confirmDelete = null;
+    if (!e) return;
     try {
-      const { error: err } = await adminApi.DELETE('/api/v1/admin/experts/{id}', { params: { path: { id } } });
+      const { error: err } = await adminApi.DELETE('/api/v1/admin/experts/{id}', { params: { path: { id: e.id } } });
       if (err) { error = extractError(err, 'Unknown error'); return; }
       await loadData();
     } catch (e: unknown) {
@@ -215,11 +219,11 @@ For each proposed program you MUST explain:
     }
   }
 
-  async function toggleExpert(e: AgentExpert) {
+  async function toggleExpert(e: AgentExpert, next: boolean) {
     try {
       const { error: err } = await adminApi.PATCH('/api/v1/admin/experts/{id}', {
         params: { path: { id: e.id } },
-        body: { enabled: !e.enabled },
+        body: { enabled: next },
       });
       if (err) { error = extractError(err, 'Unknown error'); return; }
       await loadData();
@@ -271,7 +275,7 @@ For each proposed program you MUST explain:
   </div>
 
   {#if error}
-    <div class="p-3 rounded-lg bg-(--error-bg) text-(--error) text-sm mb-6">{error}</div>
+    <div class="mb-6"><Callout severity="error" title={error} /></div>
   {/if}
 
   <!-- Tabs -->
@@ -281,18 +285,18 @@ For each proposed program you MUST explain:
   {#if activeTab === 'experts'}
 
   <div class="card">
-    <div class="flex items-center justify-between px-6 py-4 border-b border-(--border)">
+    <div class="flex items-center justify-between gap-4 px-6 py-4 border-b border-(--border)">
       <div>
         <h3 class="text-sm font-semibold text-(--text-primary)">Expert definitions</h3>
         <p class="text-xs text-(--text-secondary) mt-0.5">Each expert is one angle the analysis agent reviews conversations from: what it reads, what it looks for, and what it may propose. Switching one off stops it in every profile; the Profiles tab chooses which run on which workspaces.</p>
       </div>
-      <button onclick={openCreateExpert} class="px-4 py-2 bg-(--accent) text-(--accent-fg) rounded-lg hover:bg-(--accent-hover) text-sm font-medium">
+      <button onclick={openCreateExpert} class="btn-primary shrink-0">
         Create Expert
       </button>
     </div>
 
     {#if loading && experts.length === 0}
-      <div class="px-6 py-8 text-center text-(--text-secondary) text-sm">Loading…</div>
+      <div class="p-4"><Skeleton variant="card" /></div>
     {:else if experts.length === 0}
       <div class="px-6 py-12 text-center">
         <p class="text-sm text-(--text-secondary)">No experts configured</p>
@@ -303,21 +307,17 @@ For each proposed program you MUST explain:
         {#each experts as e (e.id)}
           <ExpertCard expert={e}>
             {#snippet control()}
-              <button
-                onclick={() => toggleExpert(e)}
-                role="switch"
-                aria-checked={e.enabled}
-                aria-label="Enable {e.axis}"
+              <Switch
+                checked={e.enabled}
+                label="Enable {e.axis}"
                 title={e.enabled ? 'On: runs in every profile that includes it' : 'Off: runs nowhere'}
-                class="w-10 h-5 rounded-full transition-colors {e.enabled ? 'bg-(--success)' : 'bg-(--toggle-off)'} relative"
-              >
-                <span class="absolute top-0.5 {e.enabled ? 'right-0.5' : 'left-0.5'} w-4 h-4 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all"></span>
-              </button>
+                save={(next) => toggleExpert(e, next)}
+              />
             {/snippet}
             {#snippet actions()}
               <button onclick={() => openEditExpert(e)} class="text-(--accent) hover:underline">Edit</button>
               <button onclick={() => openMemory(e)} class="text-(--tag-violet-text) hover:underline">Memory</button>
-              <button onclick={() => removeExpert(e.id, !!e.is_builtin)} class="ml-auto text-(--error) hover:underline">Delete</button>
+              <button onclick={() => (confirmDelete = e)} class="ml-auto text-(--error) hover:underline">Delete</button>
             {/snippet}
           </ExpertCard>
         {/each}
@@ -337,7 +337,7 @@ For each proposed program you MUST explain:
     </div>
 
     {#if snippetsLoading && snippets.length === 0}
-      <div class="px-6 py-8 text-center text-(--text-secondary) text-sm">Loading snippets…</div>
+      <div class="px-6 py-4"><Skeleton variant="row" /></div>
     {:else if snippets.length === 0}
       <div class="px-6 py-12 text-center">
         <p class="text-sm text-(--text-secondary)">No prompt snippets found</p>
@@ -376,6 +376,7 @@ For each proposed program you MUST explain:
                 if (isExpanded) { next.delete(snippet.key); } else { next.add(snippet.key); }
                 expandedSnippets = next;
               }}
+              aria-expanded={isExpanded}
               class="text-(--accent) hover:underline text-xs"
             >{isExpanded ? 'Collapse' : 'Expand'}</button>
           </div>
@@ -415,7 +416,7 @@ For each proposed program you MUST explain:
                   await loadSnippets();
                 }}
                 disabled={savingSnippet === snippet.key}
-                class="px-4 py-1.5 text-sm bg-(--accent) text-(--accent-fg) rounded-lg hover:bg-(--accent-hover) disabled:opacity-50"
+                class="btn-primary py-1.5"
               >
                 {savingSnippet === snippet.key ? 'Saving…' : 'Save'}
               </button>
@@ -476,6 +477,18 @@ For each proposed program you MUST explain:
   {/if}
 </div>
 
+<ConfirmDialog
+  open={confirmDelete !== null}
+  title="Delete expert"
+  message={confirmDelete
+    ? `Delete “${expertTitle(confirmDelete.axis)}”? Its prompt and its memory go with it.${confirmDelete.is_builtin ? ' It is built in and stays deleted: restarts and upgrades do not bring it back.' : ''}`
+    : ''}
+  confirmLabel="Delete"
+  destructive
+  onconfirm={removeExpert}
+  oncancel={() => (confirmDelete = null)}
+/>
+
 <!-- Memory Modal -->
 <Modal open={showMemoryModal} title="Expert Memory: {memoryExpertAxis}" onclose={() => showMemoryModal = false}>
   <p class="text-xs text-(--text-secondary) mb-4">
@@ -483,7 +496,7 @@ For each proposed program you MUST explain:
   </p>
 
   {#if memoryLoading}
-    <div class="text-sm text-(--text-secondary) py-8 text-center">Loading memory…</div>
+    <Skeleton variant="row" />
   {:else}
     <textarea
       bind:value={memoryText}
@@ -498,7 +511,7 @@ For each proposed program you MUST explain:
     <button
       onclick={saveMemory}
       disabled={savingMemory || memoryLoading}
-      class="px-4 py-2 text-sm bg-(--accent) text-(--accent-fg) rounded-lg hover:bg-(--accent-hover) disabled:opacity-50"
+      class="btn-primary"
     >
       {savingMemory ? 'Saving…' : 'Save'}
     </button>
@@ -666,7 +679,7 @@ For each proposed program you MUST explain:
       <button
         onclick={saveExpert}
         disabled={savingExpert || !expertAxis || !expertPrompt}
-        class="px-4 py-2 text-sm bg-(--accent) text-(--accent-fg) rounded-lg hover:bg-(--accent-hover) disabled:opacity-50"
+        class="btn-primary"
       >
         {savingExpert ? 'Saving…' : (editingExpertId ? 'Update' : 'Create')}
       </button>

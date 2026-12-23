@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
@@ -443,9 +444,7 @@
 
 {#if open}
   <Modal {open} title={editing ? 'Edit Upstream Server' : 'New Upstream Server'} {onclose} onCloseRequest={dirty.confirmDiscard}>
-    {#if formError}
-      <div class="bg-(--error-bg) border border-(--error-border) text-(--error-text) p-2 rounded-sm mb-3 text-sm">{formError}</div>
-    {/if}
+    <FormError message={formError} class="mb-3" />
     <div class="space-y-3">
       <label class="block">
         <span class="text-sm font-medium text-(--text-primary)">Name</span>
@@ -677,7 +676,7 @@
     </div>
     <div class="flex justify-end gap-2 mt-4">
       <button type="button" class="px-3 py-1 rounded-lg border border-(--border) text-sm text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors" onclick={async () => { if (await dirty.confirmDiscard()) onclose(); }}>Cancel</button>
-      <button type="button" class="px-3 py-1 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) rounded-lg text-sm font-medium" onclick={save}>Save</button>
+      <button type="button" class="btn-primary px-3 py-1" onclick={save}>Save</button>
     </div>
   </Modal>
 {/if}

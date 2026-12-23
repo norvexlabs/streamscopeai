@@ -180,7 +180,7 @@
   <div class="flex flex-col sm:flex-row gap-2 sm:items-start max-w-2xl">
     <div class="flex-1">
       {#key pickerGen}
-        <EntityPicker {search} bind:value={picked} placeholder={addPlaceholder} emptyText="Nothing left to grant" disabled={busy} />
+        <EntityPicker label={addPlaceholder.replace(/(\.\.\.|…)$/, '')} {search} bind:value={picked} placeholder={addPlaceholder} emptyText="Nothing left to grant" disabled={busy} />
       {/key}
     </div>
     <button

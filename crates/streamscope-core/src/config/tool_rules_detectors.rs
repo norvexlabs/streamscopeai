@@ -974,6 +974,7 @@ struct Runner {
 /// The runners. A flag not listed takes no value; a `--` ends the flags.
 const RUNNERS: &[Runner] = &[
     Runner { name: "builtin", subcommands: &[], value_flags: &[], operands: 0 },
+    Runner { name: "busybox", subcommands: &[], value_flags: &[], operands: 0 },
     Runner { name: "caffeinate", subcommands: &[], value_flags: &["-t", "-w"], operands: 0 },
     Runner { name: "chroot", subcommands: &[], value_flags: &["--groups", "--userspec"], operands: 1 },
     Runner { name: "chrt", subcommands: &[], value_flags: &["-T", "-P", "-D"], operands: 1 },
@@ -1059,12 +1060,17 @@ fn is_dash_c_cluster(word: &str) -> bool {
     word.strip_prefix('-').is_some_and(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphabetic()) && f.contains('c'))
 }
 
-/// Whether one candidate command destroys something: the command it runs, read
-/// past keywords, assignments and runners ([`runs_destructive`]), or one it
-/// runs inside its words — a substitution wherever it opens
-/// (`echo $( rm -rf ~ )`), the command `find -exec` runs, and a shell's or
-/// `su`'s `-c` script.
+/// Whether one candidate command destroys something.
 fn argv_is_destructive(argv: &[&str], folder: Option<&str>) -> bool {
+    any_command(argv, &mut |name, words| command_is_destructive(name, words.get(1..).unwrap_or_default(), folder))
+}
+
+/// Whether `test` holds for a command `argv` runs, given its name and its words
+/// from the program on: its own, read past keywords,
+/// assignments and runners ([`any_command_at_head`]), or one inside its words —
+/// a substitution wherever it opens (`echo $( rm -rf ~ )`), the command
+/// `find -exec` runs, and a shell's or `su`'s `-c` script.
+pub(super) fn any_command(argv: &[&str], test: &mut dyn FnMut(&str, &[&str]) -> bool) -> bool {
     let embedded = argv.iter().enumerate().any(|(idx, word)| {
         let rest = argv.get(idx + 1..).unwrap_or_default();
         let rest = rest.get(..rest.len().min(EMBEDDED_WORDS)).unwrap_or_default();
@@ -1072,11 +1078,11 @@ fn argv_is_destructive(argv: &[&str], folder: Option<&str>) -> bool {
             let named = word.get(at..).unwrap_or_default().trim_end_matches([')', '`']);
             // `$(rm` names the command in the word; `$( rm` in the next.
             return if named.is_empty() {
-                runs_destructive(rest, folder)
+                any_command_at_head(rest, test)
             } else {
                 let mut tail = vec![named];
                 tail.extend_from_slice(rest);
-                runs_destructive(&tail, folder)
+                any_command_at_head(&tail, test)
             };
         }
         // A shell or `su` a few words before (`su - root -c …`, `bash -x -c …`).
@@ -1084,16 +1090,16 @@ fn argv_is_destructive(argv: &[&str], folder: Option<&str>) -> bool {
             let name = command_name(w);
             SHELL_INTERPRETERS.contains(&name.as_str()) || name == "su"
         });
-        (FIND_EXEC_FLAGS.contains(word) || (is_dash_c_cluster(word) && after_shell)) && runs_destructive(rest, folder)
+        (FIND_EXEC_FLAGS.contains(word) || (is_dash_c_cluster(word) && after_shell)) && any_command_at_head(rest, test)
     });
-    embedded || runs_destructive(argv, folder)
+    embedded || any_command_at_head(argv, test)
 }
 
-/// Whether the command these words run destroys something. The head is read
-/// past keywords, assignments and each runner with its flags, their values,
-/// its subcommand and its operands; a word that is none of these is the
-/// command, and only it is judged.
-fn runs_destructive(words: &[&str], folder: Option<&str>) -> bool {
+/// Whether `test` holds for the command these words run, or for a runner in
+/// front of it. The head is read past keywords, assignments and each runner
+/// with its flags, their values, its subcommand and its operands; a word that
+/// is none of these is the command.
+fn any_command_at_head(words: &[&str], test: &mut dyn FnMut(&str, &[&str]) -> bool) -> bool {
     let mut idx = 0;
     for _ in 0..HEAD_WORDS_READ {
         let Some(word) = words.get(idx) else {
@@ -1104,8 +1110,11 @@ fn runs_destructive(words: &[&str], folder: Option<&str>) -> bool {
             idx += 1;
             continue;
         }
+        if test(&name, words.get(idx..).unwrap_or_default()) {
+            return true;
+        }
         let Some(runner) = RUNNERS.iter().find(|r| r.name == name) else {
-            return command_is_destructive(&name, words.get(idx + 1..).unwrap_or_default(), folder);
+            return false;
         };
         match runner_command_at(runner, words, idx + 1) {
             // `runner_command_at` answers at or past `idx + 1`: the walk
@@ -1121,6 +1130,9 @@ fn runs_destructive(words: &[&str], folder: Option<&str>) -> bool {
 /// values its listed flags take), its subcommand and its operands. `None` when
 /// the words are not the runner running a command (`docker ps`).
 fn runner_command_at(runner: &Runner, words: &[&str], from: usize) -> Option<usize> {
+    if runner.name == "command" && command_looks_up(words.get(from..).unwrap_or_default()) {
+        return None;
+    }
     let mut idx = skip_flags(runner, words, from);
     if !runner.subcommands.is_empty() {
         let found = runner.subcommands.iter().find(|sub| {
@@ -1157,7 +1169,7 @@ fn skip_flags(runner: &Runner, words: &[&str], from: usize) -> usize {
 
 /// The command a word names: after an opener or a quote glued to it (`(rm`,
 /// `` `rm ``, `$(rm`, `x=$(rm`, `'rm`), by its base name, in lowercase.
-fn command_name(word: &str) -> String {
+pub(super) fn command_name(word: &str) -> String {
     let unopened = word.rsplit(['(', '`', '{']).next().unwrap_or(word).trim_start_matches(['"', '\'', '\\']);
     unopened.rsplit('/').next().unwrap_or(unopened).to_ascii_lowercase()
 }
@@ -1168,6 +1180,12 @@ fn is_assignment(word: &str) -> bool {
         name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     })
+}
+
+/// Whether `command` followed by these words only looks a program up
+/// (`command -v ssh`): it runs nothing.
+fn command_looks_up(rest: &[&str]) -> bool {
+    rest.first().is_some_and(|flag| flag.starts_with('-') && !flag.starts_with("--") && flag.contains(['v', 'V']))
 }
 
 /// Whether the command `name`, given the words after it, destroys something.
@@ -1496,7 +1514,7 @@ const INDIRECT_SOURCE_TOKENS: &[&str] = &[
 ];
 
 /// Interpreters that execute a shell script handed to them on stdin.
-const SHELL_INTERPRETERS: &[&str] = &["sh", "bash", "zsh", "ksh", "dash", "fish"];
+pub(super) const SHELL_INTERPRETERS: &[&str] = &["sh", "bash", "zsh", "ksh", "dash", "fish"];
 
 /// Interpreters that read stdin as *code* only when told to — bare, `-`, or
 /// an inline-program flag. `python -m json.tool` is a formatter, not a sink.
@@ -3339,5 +3357,4 @@ mod tests {
         assert_eq!(decode_hex_pair("zz"), None);
         assert_eq!(decode_hex_pair(""), None);
     }
-
 }

@@ -323,6 +323,20 @@
   box-shadow: var(--card-shadow);
 }
 
+/* The main action of a page, a card or a dialog. */
+@utility btn-primary {
+  background-color: var(--accent);
+  color: var(--accent-fg);
+  border-radius: var(--radius-lg);
+  padding: --spacing(2) --spacing(4);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  font-weight: var(--font-weight-medium);
+  transition: background-color 150ms;
+  &:hover:not(:disabled) { background-color: var(--accent-hover); }
+  &:disabled { opacity: 0.5; }
+}
+
 /* The global rules sit in the utilities layer after Tailwind's own: a
    utility of higher specificity (`focus:outline-hidden`) still beats them, and
    they beat an equal one. */

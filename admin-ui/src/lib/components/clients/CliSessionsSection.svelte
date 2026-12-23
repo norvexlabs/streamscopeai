@@ -8,6 +8,7 @@
    * absent from the MCP tokens view, which renders a virtual server and an
    * audience a CLI login does not have.
    */
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
@@ -121,11 +122,7 @@
     </div>
   </div>
 
-  {#if error}
-    <div class="bg-(--error-bg) border border-(--error-border) rounded-lg p-3 text-sm text-(--error-text)">
-      {error}
-    </div>
-  {/if}
+  <FormError message={error} />
 
   <div class="card overflow-hidden">
     {#if loading && rows.length === 0}

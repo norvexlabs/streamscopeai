@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { leaveGuard } from '#lib/leaveGuard.svelte.js';
   import { setTabParam } from '#lib/tabs.js';
   import type { Snippet } from 'svelte';
 
@@ -15,7 +16,9 @@
     badge?: Snippet<[string]>;
   } = $props();
 
-  function switchTab(tab: string) {
+  // A tab is not a navigation, so the page's leave guard is asked here.
+  async function switchTab(tab: string) {
+    if (tab !== active && !(await leaveGuard.ask())) return;
     onchange(tab);
     setTabParam(tab);
   }

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import Modal from '#lib/components/Modal.svelte';
   import Page from '#lib/components/page/Page.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
@@ -7,6 +8,7 @@
   import { adminApi } from '#lib/api-client.js';
   import { goto } from '$app/navigation';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
+  import { formatDate } from '#lib/formatters.js';
   import { thref } from '#lib/tenant.js';
   import type { PageProps } from './$types';
 
@@ -100,8 +102,7 @@
 <Page title="Tenants">
   {#snippet actions()}
     <button onclick={() => showCreate = true}
-      class="px-4 py-2 rounded-lg bg-(--accent) text-(--accent-fg) text-sm font-medium
-             hover:bg-(--accent-hover) transition-colors">
+      class="btn-primary">
       + Create Tenant
     </button>
   {/snippet}
@@ -143,7 +144,7 @@
                 </span>
               </td>
               <td class="px-4 py-3 text-sm text-(--text-secondary)">
-                {new Date(tenant.created_at).toLocaleDateString()}
+                {formatDate(tenant.created_at)}
               </td>
             </tr>
           {/each}
@@ -170,9 +171,7 @@
 {#if showCreate}
   <Modal open={showCreate} title="Create Tenant" onclose={() => showCreate = false}>
     <div class="space-y-4">
-      {#if error}
-        <div class="p-3 rounded-lg bg-(--error-bg) border border-(--error)/20 text-sm text-(--error)">{error}</div>
-      {/if}
+      <FormError message={error} />
       <div>
         <label for="tenant-name" class="block text-sm font-medium text-(--text-secondary) mb-1.5">Name</label>
         <input id="tenant-name" type="text" bind:value={newName} oninput={autoSlug}
@@ -200,9 +199,7 @@
           class="px-4 py-2 rounded-lg border border-(--border) text-(--text-secondary) text-sm
                  hover:bg-(--bg-elevated) transition-colors">Cancel</button>
         <button onclick={createTenant} disabled={creating || !newName || !newSlug || !newAdminEmail.trim()}
-          class="px-4 py-2 rounded-lg bg-(--accent) text-(--accent-fg) text-sm font-medium
-                 hover:bg-(--accent-hover) transition-colors
-                 disabled:opacity-50 disabled:cursor-not-allowed">
+          class="btn-primary">
           {creating ? 'Creating…' : 'Create'}
         </button>
       </div>

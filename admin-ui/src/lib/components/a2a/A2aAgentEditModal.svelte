@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
@@ -116,11 +117,7 @@
 </script>
 
 <Modal {open} title={editing ? 'Edit A2A Agent' : 'Register A2A Agent'} {onclose} onCloseRequest={dirty.confirmDiscard}>
-  {#if formError}
-    <div class="bg-(--error-bg) border border-(--error-border) text-(--error-text) p-2 rounded-sm mb-3 text-sm">
-      {formError}
-    </div>
-  {/if}
+  <FormError message={formError} class="mb-3" />
   <div class="space-y-4">
     <FormField label="Name">
       <TextInput bind:value={form.name} placeholder="Recipe Agent" />

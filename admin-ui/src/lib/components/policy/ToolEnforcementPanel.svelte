@@ -9,7 +9,7 @@
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import { KeyedContent } from '#lib/keyedContent.svelte.js';
   import { profileLists } from '#lib/scope.svelte.js';
-  import { observedRuleCounts, type ToolEnforcementChoice } from '#lib/toolEnforcement.js';
+  import { observedRuleCounts, type ObservedRuleCounts, type ToolEnforcementChoice } from '#lib/toolEnforcement.js';
   import type { components } from '#lib/generated/api-types.js';
 
   type Profile = components['schemas']['Profile'];
@@ -30,7 +30,7 @@
   // `counts` is null when the rules could not be read: never taken for zero.
   type Shown = {
     profile: Profile;
-    counts: { block: number; rewrite: number } | null;
+    counts: ObservedRuleCounts | null;
     /** null when the Default could not be read: never assumed. */
     defaultMode: 'enforce' | 'observe' | null;
   };
@@ -88,7 +88,7 @@
     // the rules were counted and none would act.
     // Following a Default whose mode could not be read may start enforcing.
     const resulting = next === 'follow' ? (shown.value?.defaultMode ?? 'enforce') : next;
-    const noneWouldAct = counts !== null && counts.block === 0 && counts.rewrite === 0;
+    const noneWouldAct = counts !== null && counts.block === 0 && counts.ask === 0 && counts.rewrite === 0;
     if (effective === 'observe' && resulting === 'enforce' && !noneWouldAct) {
       confirmEnforce = next;
       return;
@@ -112,27 +112,27 @@
       selected = choice;
       return;
     }
-    toast.success(next === 'observe' ? 'Observing — nothing is blocked or rewritten' : 'Mode saved');
+    toast.success(next === 'observe' ? 'Observing — nothing is blocked, asked or rewritten' : 'Mode saved');
     // The workspace pickers mark an observing profile.
     void profileLists.load('tools');
     await load();
   }
 
   const caughtHref = $derived(
-    thref(slug, auditHref({ badges: 'tool_block_not_applied,modified_not_applied', days: '7' }) /* drilldown-ok: a pointer to the week's not-applied rows, no figure */),
+    thref(slug, auditHref({ badges: 'tool_block_not_applied,modified_not_applied,tool_asked', days: '7' }) /* drilldown-ok: a pointer to the week's not-applied rows, no figure */),
   );
   const where = $derived(
     'in every workspace that uses this profile' + (profile?.is_default ? ' or a Layered profile following it.' : '.'),
   );
   const confirmMessage = $derived(
     counts
-      ? `${counts.block} rule${counts.block === 1 ? '' : 's'} will start blocking calls and ${counts.rewrite} will start rewriting them, ${where}`
-      : `This profile's block and rewrite rules will start acting (they could not be counted), ${where}`,
+      ? `${counts.block} rule${counts.block === 1 ? '' : 's'} will start blocking calls, ${counts.ask} will start asking the user and ${counts.rewrite} will start rewriting calls, ${where}`
+      : `This profile's block, ask and rewrite rules will start acting (they could not be counted), ${where}`,
   );
   // What following the Default means now.
   const followLabel = $derived(
     shown.value?.defaultMode
-      ? `Follow the Default (${shown.value.defaultMode === 'enforce' ? 'Enforce' : 'Observe'} now)`
+      ? `Default (${shown.value.defaultMode === 'enforce' ? 'Enforce' : 'Observe'})`
       : 'Follow the Default',
   );
 </script>
@@ -142,7 +142,7 @@
     <label class="block max-w-md">
       <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">Mode</span>
       <span class="block text-xs text-(--text-secondary) mt-0.5">
-        Observe records what block and rewrite rules would do, without applying them. Switch to Enforce once you trust what they catch.
+        Observe records what block, ask and rewrite rules would do, without applying them. Switch to Enforce once you trust what they catch.
       </span>
       <SelectInput
         bind:value={selected}
@@ -153,14 +153,14 @@
         {#if canFollow}
           <option value="follow">{followLabel}</option>
         {/if}
-        <option value="enforce">Enforce — block and rewrite</option>
+        <option value="enforce">Enforce — block, ask and rewrite</option>
         <option value="observe">Observe — record only, change nothing</option>
       </SelectInput>
     </label>
     {#if effective === 'observe'}
       <p class="text-xs mt-3 px-3 py-2 rounded-lg bg-(--warning-bg) text-(--warning) border border-(--warning-border)">
-        {#if counts}Observing — {counts.block} rule{counts.block === 1 ? '' : 's'} would block and {counts.rewrite} would rewrite.{:else}Observing.{/if}
-        Nothing is blocked or rewritten; each match is recorded as "Would block" or "Not applied".
+        {#if counts}Observing — {counts.block} rule{counts.block === 1 ? '' : 's'} would block, {counts.ask} would ask and {counts.rewrite} would rewrite.{:else}Observing.{/if}
+        Nothing is blocked, asked or rewritten; each match is recorded as not applied.
         <a href={caughtHref} class="underline ml-1">See every request recorded as not applied in the organisation in the last 7 days — this policy's and other checks' →</a>
       </p>
     {/if}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
@@ -294,7 +295,7 @@
               </td>
               <td class="px-3 py-2 text-right font-mono whitespace-nowrap" data-qos-wait>
                 {#if c.sheddable}
-                  <span class="text-(--text-tertiary)" title="Refused right away: never waits">—</span>
+                  <span class="text-(--text-tertiary)" title="Refused right away: never waits">--</span>
                 {:else if wait == null}
                   <span class="text-(--text-tertiary)">{c.queue_ttl_ms == null ? 'deployment default' : formatDuration(c.queue_ttl_ms)}</span>
                 {:else if wait.source === 'default'}
@@ -395,9 +396,7 @@
       />
     </div>
 
-    {#if formError}
-      <Callout severity="error" title="Could not save">{formError}</Callout>
-    {/if}
+    <FormError message={formError} />
   </div>
   {#snippet footer()}
     <button onclick={() => (showForm = false)} class="px-4 py-2 text-sm text-(--text-secondary)">Cancel</button>

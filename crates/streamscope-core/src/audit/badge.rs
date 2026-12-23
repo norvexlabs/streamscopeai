@@ -30,6 +30,33 @@ pub enum BlockKind {
     Thinking,
 }
 
+/// How a tool rule that asks ended, on one MCP call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AskOutcome {
+    /// The question went to the client; the call has not run. The answer comes
+    /// with the client's next request, which has its own row.
+    Pending,
+    /// The person allowed this call, and it was sent.
+    Approved,
+    /// The person refused it. It did not run.
+    Refused,
+    /// The question was closed without an answer. The call did not run.
+    Cancelled,
+    /// Nobody could be asked: the client has no way to show a question. The call
+    /// did not run.
+    CannotAsk,
+    /// The workspace's tool policy observes: nobody was asked, and it was sent.
+    NotApplied,
+}
+
+impl AskOutcome {
+    /// The call ended here, without running.
+    pub fn stopped(self) -> bool {
+        matches!(self, Self::Refused | Self::Cancelled | Self::CannotAsk)
+    }
+}
+
 /// Severity of an agent-emitted session alert.
 ///
 /// `Info` is the default emission floor — a neutral annotation that doesn't
@@ -67,7 +94,7 @@ pub enum GuardrailAction {
     /// untouched.
     Flag,
     /// Enforce mode — flagged content was stripped to a visible placeholder
-    /// before the model saw it.
+    /// before the model saw it, or a tool call was refused for its arguments.
     Block,
 }
 
@@ -209,6 +236,10 @@ pub enum AuditBadge {
     /// (`search`, then `call`), not on its server's own address. Badged on the
     /// `mcp_audit` row of the tool that ran.
     McpToolSearch,
+
+    /// A tool rule asks the person before this tool runs, and how it ended.
+    /// Badged on the `mcp_audit` row, by its writer.
+    ToolAsked { outcome: AskOutcome },
 
     /// LLM call was synthesized by the gateway in response to an MCP
     /// `sampling/createMessage` interception (not initiated by an
@@ -383,20 +414,25 @@ pub enum AuditBadge {
     /// distinct finding categories; `max_confidence` is the highest positive
     /// score across the flagged items. Aggregated on the orchestrating
     /// `llm_audit` row (substitution path) or stamped on the `mcp_audit` row
-    /// (an MCP answer, `/mcp/web` included).
+    /// (an MCP answer, `/mcp/web` included). A call's arguments raise one of
+    /// their own beside the answer's: an `action` covers every category in it.
     Guardrail {
         categories: Vec<crate::guardrail::GuardrailCategory>,
         max_confidence: f32,
         action: GuardrailAction,
     },
 
-    /// A model request carried a text the guardrail had flagged when a tool
-    /// call brought it to this user: that call's row holds the finding, and
-    /// this one says it came by again. Not a finding of its own — the counts,
+    /// The request carried a text whose finding another row of this user
+    /// already holds: it came by again. Not a finding of its own — the counts,
     /// the filters and the alarms leave it out.
     GuardrailRepeat {
         categories: Vec<crate::guardrail::GuardrailCategory>,
         max_confidence: f32,
+        /// The text is a tool's description, withheld here as it was the first
+        /// time. Else it is a tool's result, only flagged, on the row of the
+        /// call that brought it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        described: bool,
     },
 
     /// The guardrail detector errored (timeout / transport / parse) and the
@@ -604,6 +640,7 @@ badge_codes! {
     McpLegacySse => "mcp_legacy_sse",
     McpSamplingIntercepted => "mcp_sampling_intercepted",
     McpToolSearch => "mcp_tool_search",
+    ToolAsked => "tool_asked",
     LlmSyntheticSampling => "llm_synthetic_sampling",
     CacheHit => "cache_hit",
     CacheObserveHit => "cache_observe_hit",
@@ -688,6 +725,7 @@ impl AuditBadge {
             Self::McpLegacySse => AuditBadgeCode::McpLegacySse,
             Self::McpSamplingIntercepted => AuditBadgeCode::McpSamplingIntercepted,
             Self::McpToolSearch => AuditBadgeCode::McpToolSearch,
+            Self::ToolAsked { .. } => AuditBadgeCode::ToolAsked,
             Self::LlmSyntheticSampling => AuditBadgeCode::LlmSyntheticSampling,
             Self::CacheHit { .. } => AuditBadgeCode::CacheHit,
             Self::CacheObserveHit { .. } => AuditBadgeCode::CacheObserveHit,
@@ -810,6 +848,9 @@ pub struct BadgeBuilder {
     guardrail_error: Option<String>,
     guardrail_error_withheld: bool,
     guardrail_repeat: Option<(Vec<crate::guardrail::GuardrailCategory>, f32)>,
+    /// The same, of tools' descriptions: a badge of its own, as one was withheld
+    /// and the other only flagged.
+    guardrail_repeat_described: Option<(Vec<crate::guardrail::GuardrailCategory>, f32)>,
     /// How the response cache served this row — a hit, or an observe-mode
     /// would-be hit. At most one per row (a served hit never also observes).
     cache_serve: Option<AuditBadge>,
@@ -969,6 +1010,7 @@ impl BadgeBuilder {
             // wiring lands in a follow-up PR; for now they're accepted but
             // not yet emitted by any caller.
             b @ (AuditBadge::WebBlocked
+            | AuditBadge::ToolAsked { .. }
             | AuditBadge::WebUrlFiltered { .. }
             | AuditBadge::WebAllResultsFiltered
             | AuditBadge::WebRateLimited
@@ -977,7 +1019,7 @@ impl BadgeBuilder {
             | AuditBadge::WebSchemeRefused) => {
                 tracing::debug!(
                     code = b.code(),
-                    "web badge handed to LLM/MCP BadgeBuilder; ignoring (use WebAuditRecord.badges)"
+                    "a badge its record's writer sets was handed to the BadgeBuilder; ignoring"
                 );
             }
             // Set on the record by the edge outbox when it cannot ship the
@@ -1052,8 +1094,8 @@ impl BadgeBuilder {
                 self.add_guardrail_error(reason);
                 self.guardrail_error_withheld |= withheld;
             }
-            AuditBadge::GuardrailRepeat { categories, max_confidence } => {
-                self.add_guardrail_repeat(categories, max_confidence);
+            AuditBadge::GuardrailRepeat { categories, max_confidence, described } => {
+                self.add_guardrail_repeat(categories, max_confidence, described);
             }
             b @ (AuditBadge::CacheHit { .. } | AuditBadge::CacheObserveHit { .. }) => {
                 self.cache_serve = Some(b);
@@ -1290,10 +1332,16 @@ impl BadgeBuilder {
         });
     }
 
-    /// Record findings a tool call already reported: categories union, the
-    /// highest confidence.
-    pub fn add_guardrail_repeat(&mut self, categories: Vec<crate::guardrail::GuardrailCategory>, max_confidence: f32) {
-        let (held, max) = self.guardrail_repeat.get_or_insert_with(Default::default);
+    /// Record findings another row already holds: categories union, the highest
+    /// confidence, those of tools' descriptions (`described`) apart.
+    pub fn add_guardrail_repeat(
+        &mut self,
+        categories: Vec<crate::guardrail::GuardrailCategory>,
+        max_confidence: f32,
+        described: bool,
+    ) {
+        let repeat = if described { &mut self.guardrail_repeat_described } else { &mut self.guardrail_repeat };
+        let (held, max) = repeat.get_or_insert_with(Default::default);
         for c in categories {
             if !held.contains(&c) {
                 held.push(c);
@@ -1469,7 +1517,10 @@ impl BadgeBuilder {
             );
         }
         if let Some((categories, max_confidence)) = other.guardrail_repeat {
-            self.add_guardrail_repeat(categories, max_confidence);
+            self.add_guardrail_repeat(categories, max_confidence, false);
+        }
+        if let Some((categories, max_confidence)) = other.guardrail_repeat_described {
+            self.add_guardrail_repeat(categories, max_confidence, true);
         }
         self.guardrail_error_withheld |= other.guardrail_error_withheld;
         if let Some(reason) = other.guardrail_error
@@ -1543,6 +1594,7 @@ impl BadgeBuilder {
             && !self.web_search_substitution_withheld
             && self.guardrail_action.is_none()
             && self.guardrail_repeat.is_none()
+            && self.guardrail_repeat_described.is_none()
             && self.guardrail_error.is_none()
             && self.cache_serve.is_none()
             && self.cache_store_skipped.is_none()
@@ -1738,7 +1790,10 @@ impl BadgeBuilder {
             out.push(AuditBadge::GuardrailError { reason, withheld: self.guardrail_error_withheld });
         }
         if let Some((categories, max_confidence)) = self.guardrail_repeat {
-            out.push(AuditBadge::GuardrailRepeat { categories, max_confidence });
+            out.push(AuditBadge::GuardrailRepeat { categories, max_confidence, described: false });
+        }
+        if let Some((categories, max_confidence)) = self.guardrail_repeat_described {
+            out.push(AuditBadge::GuardrailRepeat { categories, max_confidence, described: true });
         }
         if let Some(b) = self.cache_serve {
             out.push(b);
@@ -2081,6 +2136,7 @@ mod tests {
             AuditBadge::McpLegacySse => {}
             AuditBadge::McpSamplingIntercepted => {}
             AuditBadge::McpToolSearch => {}
+            AuditBadge::ToolAsked { .. } => {}
             AuditBadge::Queued { .. } => {}
             AuditBadge::Spilled => {}
             AuditBadge::OverLimitAdmitted { .. } => {}
@@ -2176,6 +2232,7 @@ mod tests {
             AuditBadge::McpLegacySse,
             AuditBadge::McpSamplingIntercepted,
             AuditBadge::McpToolSearch,
+            AuditBadge::ToolAsked { outcome: AskOutcome::Pending },
             AuditBadge::LlmSyntheticSampling,
             AuditBadge::WebBlocked,
             AuditBadge::WebUrlFiltered { count: 1 },
@@ -2218,6 +2275,7 @@ mod tests {
             AuditBadge::GuardrailRepeat {
                 categories: vec![crate::guardrail::GuardrailCategory::PromptInjection],
                 max_confidence: 0.95,
+                described: false,
             },
             AuditBadge::CacheHit {
                 avoided_cost: 0.0012,
@@ -2276,6 +2334,8 @@ mod tests {
             "web_content_stripped",
             "web_ssrf_refused",
             "web_scheme_refused",
+            // Set by the MCP handler, beside the outcome its row records.
+            "tool_asked",
             "record_stripped",
             "content_unavailable",
             // Stamped by admin-api's ingest, from the record's provenance.
@@ -2502,6 +2562,22 @@ mod tests {
     }
 
     #[test]
+    fn a_description_that_comes_back_is_a_badge_apart() {
+        use crate::guardrail::GuardrailCategory::PromptInjection;
+        let repeat = |max_confidence, described| AuditBadge::GuardrailRepeat { categories: vec![PromptInjection], max_confidence, described };
+        let mut b = BadgeBuilder::new();
+        for badge in [repeat(0.91, true), repeat(0.92, false), repeat(0.97, true)] {
+            b.add(badge);
+        }
+        assert_eq!(b.finish(), [repeat(0.92, false), repeat(0.97, true)]);
+        // A row written before the field has none: a tool's result.
+        let stored = serde_json::to_value(repeat(0.5, false)).unwrap();
+        assert!(stored.get("described").is_none());
+        assert_eq!(serde_json::from_value::<AuditBadge>(stored).unwrap(), repeat(0.5, false));
+        assert_eq!(serde_json::to_value(repeat(0.5, true)).unwrap()["described"], true);
+    }
+
+    #[test]
     fn an_alert_level_reads_back_what_it_spells() {
         for level in [AlertLevel::Info, AlertLevel::Minor, AlertLevel::Major] {
             assert_eq!(serde_json::to_value(level).unwrap(), serde_json::json!(level.as_str()));
@@ -2590,6 +2666,7 @@ mod tests {
             guardrail_error: Some("detector down".into()),
             guardrail_error_withheld: true,
             guardrail_repeat: Some((vec![crate::guardrail::GuardrailCategory::PromptInjection], 0.9)),
+            guardrail_repeat_described: Some((vec![crate::guardrail::GuardrailCategory::PromptInjection], 0.8)),
             cache_serve: Some(AuditBadge::CacheHit {
                 age_seconds: 12,
                 avoided_cost: 0.5,

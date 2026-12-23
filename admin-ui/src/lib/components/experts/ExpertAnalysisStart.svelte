@@ -4,6 +4,7 @@
    * date. The cursor is kept per expert and profile, so it moves for every
    * workspace using the profile: the section names them.
    */
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import { analyzesAgain, leavesBehind, localDay, localInstant, parseTimeOfDay } from '#lib/analysisStart.js';
@@ -141,9 +142,7 @@
       {#if unsaved}
         <p class="text-xs text-(--warning) mt-1.5">Save or discard your expert changes first: a restart moves the saved experts.</p>
       {/if}
-      {#if loadError}
-        <p class="text-xs text-(--error-text) mt-1.5">{loadError}</p>
-      {/if}
+      <FormError message={loadError} class="mt-1.5" />
       {#if timeIncomplete}
         <p class="text-xs text-(--warning) mt-1.5">Enter a 24-hour time (HH:MM), or clear it.</p>
       {:else if day && time && !from}

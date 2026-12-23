@@ -105,7 +105,7 @@ fn endpoint_stands_sql() -> String {
 ///
 /// Out of rotation is ONE fact — a current stand with `out_of_rotation` from
 /// [`endpoint_stands_sql`] — which this adds the detail to for the endpoint
-/// table, and which [`server_health_columns_sql`] counts for the server list,
+/// table, and which [`SERVER_HEALTH_COLUMNS`] counts for the server list,
 /// the server dashboard and the attention queue: change it there, never here,
 /// or the views disagree about whether a server is down.
 pub(crate) fn endpoints_out_of_rotation_sql() -> String {
@@ -120,7 +120,22 @@ pub(crate) fn endpoints_out_of_rotation_sql() -> String {
     )
 }
 
-/// Per-server health counts for a query over `upstream_servers s`: the
+/// What the gateways say of every server, for the `WITH` of a query that reads
+/// [`SERVER_HEALTH_COLUMNS`].
+///
+/// INVARIANT: read once a statement (`MATERIALIZED`), never once a server. A
+/// plan made while the tables were small reads them whole, and one made for
+/// each server multiplies that by the number of servers.
+pub(crate) fn server_health_sources_sql() -> String {
+    format!(
+        "health_stands AS MATERIALIZED ({}), health_silent AS MATERIALIZED ({})",
+        endpoint_stands_sql(),
+        engines_silent_sql(),
+    )
+}
+
+/// Per-server health counts for a query over `upstream_servers s` that opens
+/// with `WITH` [`server_health_sources_sql`]: the
 /// server's enabled endpoints (`endpoints_enabled`), how many of them some
 /// connected gateway has out of rotation (`endpoints_down`), and how many are
 /// out on EVERY connected gateway that routes to them (`endpoints_out`). Read
@@ -134,22 +149,17 @@ pub(crate) fn endpoints_out_of_rotation_sql() -> String {
 /// server nobody's traffic can reach would stay "degraded" behind every idle
 /// gateway; one that serves through it states so on every beat, so it keeps
 /// the server up. An endpoint no gateway has a stand on is not out.
-pub(crate) fn server_health_columns_sql() -> String {
-    let stands = endpoint_stands_sql();
-    format!(
-        "(SELECT COUNT(*) FROM upstream_server_endpoints e WHERE e.server_id = s.id AND e.enabled) \
-           AS endpoints_enabled, \
-         (SELECT COUNT(DISTINCT r.endpoint_id) FROM ({stands}) r \
-            WHERE r.server_id = s.id AND r.out_of_rotation) AS endpoints_down, \
-         (SELECT COUNT(*) FROM (SELECT r.endpoint_id FROM ({stands}) r WHERE r.server_id = s.id \
-            GROUP BY r.endpoint_id \
-            HAVING bool_and(r.out_of_rotation)) o) \
-           AS endpoints_out, \
-         (SELECT COUNT(DISTINCT q.endpoint_id) FROM ({silent}) q WHERE q.server_id = s.id) \
-           AS engines_silent",
-        silent = engines_silent_sql(),
-    )
-}
+pub(crate) const SERVER_HEALTH_COLUMNS: &str =
+    "(SELECT COUNT(*) FROM upstream_server_endpoints e WHERE e.server_id = s.id AND e.enabled) \
+       AS endpoints_enabled, \
+     (SELECT COUNT(DISTINCT r.endpoint_id) FROM health_stands r \
+        WHERE r.server_id = s.id AND r.out_of_rotation) AS endpoints_down, \
+     (SELECT COUNT(*) FROM (SELECT r.endpoint_id FROM health_stands r WHERE r.server_id = s.id \
+        GROUP BY r.endpoint_id \
+        HAVING bool_and(r.out_of_rotation)) o) \
+       AS endpoints_out, \
+     (SELECT COUNT(DISTINCT q.endpoint_id) FROM health_silent q WHERE q.server_id = s.id) \
+       AS engines_silent";
 
 /// The latest beat of every connected gateway: `upstream_load_samples l`
 /// inner-joined to its `edge_instances i`, every condition in the join, so a
@@ -217,7 +227,7 @@ pub enum ServerHealth {
 }
 
 impl ServerHealth {
-    /// A server's health from its counts ([`server_health_columns_sql`]):
+    /// A server's health from its counts ([`SERVER_HEALTH_COLUMNS`]):
     /// its enabled endpoints, those out of rotation on some gateway, those
     /// out on every gateway that routes to them, and those whose engine a
     /// gateway reads but does not hear. A server with no enabled endpoint has
@@ -1994,6 +2004,17 @@ pub async fn get_membership(
 #[cfg(test)]
 mod tests {
     use super::suggested_max_in_flight;
+
+    /// A table named in the columns is read once a server, not once a query.
+    #[test]
+    fn the_health_columns_read_the_gateways_reports_only_through_the_sources() {
+        let sources = super::server_health_sources_sql();
+        assert_eq!(sources.matches("AS MATERIALIZED (").count(), 2);
+        for table in ["upstream_load_samples", "upstream_endpoint_stands", "edge_instances"] {
+            assert!(sources.contains(table), "{table}");
+            assert!(!super::SERVER_HEALTH_COLUMNS.contains(table), "{table}");
+        }
+    }
 
     use super::{refuse_unless_replicable, ServerFacts};
     use streamscope_core::config::upstream_transport::UpstreamTransport;

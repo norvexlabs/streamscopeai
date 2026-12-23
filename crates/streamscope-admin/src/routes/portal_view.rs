@@ -148,6 +148,7 @@ pub(crate) fn badges_without_content(badges: &mut [AuditBadge]) {
             | AuditBadge::McpLegacySse
             | AuditBadge::McpSamplingIntercepted
             | AuditBadge::McpToolSearch
+            | AuditBadge::ToolAsked { .. }
             | AuditBadge::LlmSyntheticSampling
             | AuditBadge::WebBlocked
             | AuditBadge::WebUrlFiltered { .. }

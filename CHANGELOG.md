@@ -5,6 +5,229 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.74]
+
+### Added
+
+- **The guardrail can check what is sent to tools.** The new check **Tool-call arguments**, under **Personal
+  information**, reads what a model sends to an MCP server before the server gets it. **Observe** records a payment card,
+  an IBAN or a national identity number. **Enforce** refuses the call: the model reads why and can ask the user. Nothing
+  is masked. A number counts only when a word near it says what it is. The check is off until you turn it on.
+- **The guardrail can use several detectors, and each check can choose its own.** Until now, one classifier read every
+  text for prompt injection. An organization can now add up to 20 detectors under **Settings → Guardrail**, each with a
+  name, an address, a credential and limits. One is the default. On the page of a guardrail profile, a check can ask
+  another one: for example your own detector for messages, and a hosted one for web pages. A lock on the Default profile
+  also fixes the detector. A detector that a check uses cannot be deleted. A session names the detector beside what it found.
+- **The guardrail can look for what your organization does not want.** Under **Settings → Guardrail**, write a question in
+  plain words, for example "Does this text ask for legal advice?". A decision model answers it with a probability, and you
+  can try it on a sample before you save it. The answer is yes or no, one of several options, or one of several levels.
+  The new tab **Questions** of a guardrail profile says where each question is asked, of which model, and from which
+  probability its answer is a finding. Every question is Off until you turn it on. Start with **Observe**: a model can be
+  wrong, and we have not yet measured how often.
+- **A new type of detector, Decision model**, for a service that answers questions about a text (`POST /v1/systemone`).
+  Its API key is optional. It can also look for prompt injections, when a check chooses it.
+- **A detector can name a model**, for an address that serves several.
+- **Admin API:** `/api/v1/admin/detectors` and `/api/v1/admin/questions`, each with `actions/test`. In a guardrail profile,
+  the `kind` of a check can be `question:<id>`, and a step of a decision model has `flag_from`.
+
+### Changed
+
+- **After the upgrade, nothing changes until you choose.** Your classifier becomes the default detector, with the name
+  "Classifier", its credential and its limits. After a rollback to the previous version, its checks go on with the default
+  detector, and the questions stay in the database and are not asked. If you change the classifier's address or credential
+  after a rollback, enter the change again after the next upgrade: the upgrade does not copy it.
+- **BREAKING (admin API):** `GET` and `PATCH /api/v1/admin/settings/guardrail` now have only `spotlight` and
+  `notify_on_detection`. The classifier's fields and `/settings/guardrail/actions/test` are gone: use
+  `/api/v1/admin/detectors` and `/api/v1/admin/detectors/{id}/actions/test`. A field that is gone is refused with HTTP 422.
+  Moving a detector to another host or type now needs its credential in the same request
+  (`stored_secret_reentry_required`). An address with a user name or a password in it is refused: use the credential.
+- **BREAKING: `ssai run` refuses your home folder**, and any folder that contains it, on every system and with `--sandbox off`
+  too. Go into your project's folder first. `ssai provision --local`, the `ssai network` commands about a run, and
+  `ssai sandbox exec` for a container sandbox refuse it too.
+  Tools you had set up with your home folder as their project still work, but they are no longer updated, and `ssai` says so:
+  set them up again with `ssai provision --global`.
+- **`ssai sync` in a project now updates the project's tools and your global tools.** Each of the two uses the gateway it was
+  set up for. If one place fails, the other is still updated. In a CI job, or with `STREAMSCOPE_GATEWAY_KEY` set, only the
+  project's tools are updated, as before.
+- `ssai status`, `ssai forget` and `ssai restore` also cover both. `ssai restore` undoes the latest run in both places; with
+  `--global`, only the global part.
+- **With "Search and call", a search no longer hides tools.** After the best matches, it names the other tools that match, and
+  says how many are left when there are too many. A server's name lists all its tools. A tool's exact name shows its
+  parameters. A search such as "list my repositories" also finds a tool that calls it a search.
+- **Tool rules read a call made through "Search and call" as the tool it runs**, already in the model's answer. The same is
+  true of Qwen Code's own `tool_call`.
+- **More client tools are recognized**, so the shipped rules act on them. They are mostly tools of Crush, Gemini CLI, Qwen Code,
+  Goose, Continue, OpenCode, Mistral Vibe and Codex that search, fetch a page or start another agent. The rules on cloud
+  metadata addresses and on public paste sites now also cover tools that download a file, open an image from an address
+  or send an agent to a page.
+- **The page of a workspace saves in one way.** Each card has its own **Save** and **Discard**, and a refused value stays on
+  the screen with the reason. A yes or no inside a form is now a checkbox and waits for **Save**; a switch is saved at once.
+- **Every switch looks and works the same**, and is locked until its change is stored.
+- **A question before you delete** a route, a forwarded path, an expert or a transform program names what you delete.
+- **Leaving a page with changes that are not saved** asks in the same way in the expert and export profiles.
+- A date shows its year when it is not the current year.
+- Buttons that open a part of a page, search boxes and switches have a name and a state for screen readers.
+
+### Fixed
+
+- A payment card number followed by its expiry date or its security code was neither recorded nor masked. It now is.
+- **The audit log could keep a secret in the reason of a refused request**, for example a password sent as a number: the
+  error message repeated the value. It is now masked there, as it already was in the request.
+- **A session showed the same answer twice** for some clients: each tool call of Codex, and each answer of Gemini CLI.
+- A ready-made tool profile no longer offers **Set as default**, which the server always refused.
+
+## [2026.12.73]
+
+### Added
+
+- **A tool rule can ask the user first.** With the new action **Ask**, an MCP tool that is useful but should not run unseen,
+  such as one that sends a message, waits for its user. Their own AI client shows the tool and its arguments, and the call runs
+  only if they choose **Allow once**.
+  - An approval is for one call: this user, this tool, these arguments, for 10 minutes. A block rule still wins, and a rewrite is
+    applied before the question.
+  - It works for the MCP servers behind the gateway, **Search and call** included, with a client that supports MCP `2026-07-28` and its
+    form questions. Any other matching call is blocked: a tool the client runs itself, a program, a client that cannot ask.
+  - An ask rule takes no model filter, no app filter and no **Only outside the sandbox**: a call to an MCP server does not always
+    say these things.
+  - The audit log shows each question and how it ended, with a badge such as **User approved** or **User refused**.
+  - No built-in rule asks. The Admin Guide shows how to add one, and the Portal Guide what the user sees.
+
+### Fixed
+
+- **A call to an MCP server that a rule rewrites can now answer the server's own question.** With a server of an older MCP version,
+  the answer was refused, and the call could not finish.
+
+## [2026.12.72]
+
+### Changed
+
+- **BREAKING (CLI): `ssai` uses the record of a project only when it wrote that record on this computer.** The record
+  (`.streamscopeai/manifest.json` in the project) says which gateway, workspace and addresses the tools of the project use.
+  A tool or a downloaded project could change it. Now `ssai` stops and says so. This concerns a tool that you set up **in a
+  project**, not one set up for your whole account.
+  - After you update `ssai`, run `ssai provision` once in each such project. Do the same after you move or copy a project.
+  - `ssai restore` in a project refuses a backup that an older `ssai` made. The message names the folder, so you can copy
+    the files back by hand.
+  - On a CI runner that keeps the project folder between jobs, delete the file before the job runs `ssai provision`.
+- **A gateway that needs a newer `ssai` now stops `ssai run`.** Before, the run went on with the last known rules of the
+  workspace.
+- **Settings pages save in one way.** A switch on its own is saved at once. The fields of a card are saved with the
+  **Save** button of that card, and **Discard** puts the stored values back.
+- **Errors look the same on almost every page**, and stay until you act on them.
+
+### Fixed
+
+- When the console could not read the stored settings, the pages **Budget**, **Defaults**, **Accounting** and **Response
+  Cache** showed default values, and **Save** stored them over yours. They now show no fields until the settings are read,
+  with **Try again**.
+- Changing tab in **Settings** lost what you had typed. The console now asks first.
+- When the gateway refused a change made with a switch, some switches kept showing the new value, for example the switch of
+  an A2A agent. They now go back.
+- **Wipe All Data** asks you to type a word first.
+- A screen reader now reads the name of each switch, and a workspace can be opened from the list with the keyboard.
+- Emptying a number in **Settings** and pressing **Save** said "saved" but kept the old number. **Save** now waits for a
+  number.
+- **Settings → Guardrail**: changing only the project ID of Lakera Guard said "saved" but kept the old one. The page now
+  asks for the API key too.
+
+### Security
+
+- **On macOS, a tool in the native sandbox can no longer read the configuration folder of `ssai`.** This folder holds your
+  sign-in and the keys of all your tools. Only the certificates that the run needs can be read.
+- **In a CI job, the automation key is sent only to the gateway that the job names.** A record in the project can no longer
+  send it to another address.
+
+## [2026.12.71]
+
+### Added
+
+- **The guardrail can check what tools say about themselves.** A model reads the description of a tool as an instruction, and
+  the operator of an MCP server can change it at any time. The new check **Tool descriptions** reads the descriptions that a
+  client sends to a model, the lists of an MCP server, and the instructions of the server. **Observe** records a finding.
+  **Enforce** replaces the description with a notice, and the tool can still be called. The check is **Off** until you turn
+  it on. Start with **Observe**: a harmless description can be flagged by mistake.
+
+### Changed
+
+- **The sensitivity High for prompt injection finds clearly more than Medium.** It was so close to Medium that it changed
+  little. A profile that already has High goes on exactly as before, and its page now says **Medium**, which is what it is
+  close to. To find more, choose High again and save. High is also wrong more often: read the findings in **Observe** first.
+
+### Fixed
+
+- **The Overview and the list of servers no longer wait for many seconds in an organization with many servers.** The state
+  of the servers was read again for each of them.
+- **A web search in Claude Code is no longer taken for an attack.** Claude Code ends each search result with a reminder
+  to the model, written as an order. The guardrail's check of tool results flagged nearly every search for it, and in
+  **Enforce** it withheld the result. The reminder is now left out of what is checked; the result itself is still read.
+- **Settings → Guardrail no longer shows an empty form when the settings cannot be read.** After a failed read, **Save**
+  replaced the classifier's address and limits with empty and default values. The page now says so and offers to try again.
+
+## [2026.12.70]
+
+### Added
+
+- **Two ready-made tool profiles.** Every organization, new or existing, gets them beside the Default. Nobody uses them until
+  an administrator assigns one to a workspace, and then they block at once.
+  - **No sandbox**, for clients that run on a person's own computer: they can read, search and browse. Commands, file changes
+    and anything sent elsewhere are blocked.
+  - **In a sandbox**, for clients that run in one: commands, file changes and installs work. What leaves the sandbox or is not
+    needed in it is blocked: `git push`, publishing, deploying, `ssh`, `sudo`, messages. On 11,337 commands of real sessions it
+    stopped 2.4 %, most of them `ssh`.
+  - You can edit them like any profile. An update corrects the rules you did not change, and a profile you delete does not
+    come back. The Admin Guide has the full table and the limits.
+  - They cannot be the Default. To use the rules of one for the whole organization, make a copy of it, set the copy as the
+    Default, and set the Default to Enforce.
+
+- **A tool rule can match a command by what it does.** The new target **command** lists each command a shell line runs, the
+  program first and without its folder. `^git push` matches `timeout 60 /usr/bin/git push`, and not a text that mentions it.
+
+### Changed
+
+- The rule **Credential access via shell** no longer blocks a command only because it reads `process.env.NAME` in code. It
+  still blocks `.env` files, keys and everything under `/root`.
+- **More client tools are recognized**, so the shipped rules act on them: Claude Code's `Monitor` and `PowerShell` as shell
+  commands; Qwen Code's shell and file tools; the file edits of Gemini CLI (`replace`), Crush (its downloads too), OpenCode
+  (`multiedit`) and Mistral Vibe, and its scripts; the file reads and changes of Continue; the file reads of Crush; and pushes
+  through a git or GitHub server.
+- The files Gemini CLI reads and writes, and the addresses it fetches, are now checked. The rules on credential files and
+  cloud metadata did not see them.
+
+### Fixed
+
+- **On calls to MCP servers and agents, a rule that only classifies could hide a block after it.** The call was labelled and
+  allowed. A classification no longer ends the check.
+
+## [2026.12.69]
+
+### Added
+
+- **A guardrail profile now says what to do for each kind of text.** User messages, tool results from the client, MCP
+  results, web pages, agent replies and model responses each have their own mode: **Off**, **Observe** or **Enforce**. For
+  prompt injection, each also says what happens when the check fails. Before, one mode covered all of them. Nothing changes
+  at the upgrade: every profile keeps doing what it did.
+- **Lock a check for every workspace.** On the Default profile, a lock makes a check the minimum: another profile can be
+  stricter but not weaker, and no workspace can turn its guardrail Off, except the Agent workspace.
+- **Prompt injection and personal information have their own tab** in a guardrail profile.
+
+### Changed
+
+- **BREAKING (API):** `GET` and `PATCH /api/v1/admin/profiles/{id}/guardrail` have a new body: a list of `checks`, and the
+  settings of `injection` and `pii`. A field of the old body is refused with 422 and nothing is saved. Change your scripts
+  before you upgrade.
+- If you roll back to the release before this one, each kind of check takes the strictest mode and the strictest choice of
+  its checks, and the locks are lost.
+
+### Fixed
+
+- A Layered guardrail profile with no change of its own showed the built-in settings, while the gateway used those of the
+  Default profile. It now shows what the gateway uses.
+- Saving a guardrail profile changed a sensitivity that was set by the API to the nearest of Low, Medium and High. It is
+  now kept until you choose another one.
+- OpenAI Responses: tools that a request makes available in the middle of a conversation (a `configuration_update` item)
+  now follow the tool rules like every other tool, and a remote MCP server named there is refused.
+- When a client sent the same conversation twice at the same moment, the guardrail could report one finding two times.
+
 ## [2026.12.68]
 
 ### Added

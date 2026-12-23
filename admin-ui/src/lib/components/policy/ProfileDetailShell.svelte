@@ -4,10 +4,12 @@
   import { toast } from '#lib/toast.svelte.js';
   import { page } from '$app/state';
   import { thref } from '#lib/tenant.js';
+  import Callout from '#lib/components/Callout.svelte';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import { untrack, type Snippet } from 'svelte';
   import type { components } from '#lib/generated/api-types.js';
-  import type { ProfileListKind } from '#lib/scope.svelte.js';
+  import { profileLists, type ProfileListKind } from '#lib/scope.svelte.js';
   import { PROFILE_KINDS } from '#lib/profileKinds.js';
   import { KeyedContent } from '#lib/keyedContent.svelte.js';
 
@@ -115,6 +117,8 @@
       return;
     }
     toast.success('Reset to seed');
+    // The workspace pickers read what a reset changes: a mode, a lock.
+    void profileLists.load(kind);
     await load();
     bodyNonce += 1;
   }
@@ -125,9 +129,9 @@
 </div>
 
 {#if loading}
-  <div class="text-sm text-(--text-secondary)">Loading…</div>
+  <Skeleton variant="card" />
 {:else if loadError}
-  <div class="px-3 py-2 rounded-lg bg-(--error-bg) border border-(--error-border) text-sm text-(--error-text)">{loadError}</div>
+  <Callout severity="error" title={loadError} />
 {:else if profile}
   <div class="mb-6 flex items-center justify-between gap-3">
     <div class="flex items-center gap-3">
@@ -175,7 +179,7 @@
   message={info.standaloneOnly
     ? 'Offer every client again, and put the sandbox back to a new profile\'s: only the Internet list attached, allowed (nothing, so the gateway only, if that list was deleted), no preset, and its other settings at their defaults?'
     : isDefault
-    ? 'Restore this Default profile to the built-in defaults? Your changes to it will be lost.'
+    ? `Restore this Default profile to the built-in defaults? Your changes to it will be lost.${kind === 'guardrail' ? ' Its locks are removed too.' : ''}`
     : 'Restore this profile to a fresh copy of the built-in defaults? Its current content will be replaced.'}
   confirmLabel="Reset"
   destructive

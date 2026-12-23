@@ -250,7 +250,7 @@ fn normalize_shell_at(input: &str, depth: usize) -> String {
 /// non-attack inputs that mention `$IFS` literally; the benefit is no
 /// silent bypass when an attacker tries to hide the expansion behind a
 /// quote level the parser couldn't track without a full shell grammar.
-fn expand_ifs_evasions(input: &str) -> String {
+pub(super) fn expand_ifs_evasions(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut iter = input.char_indices().peekable();

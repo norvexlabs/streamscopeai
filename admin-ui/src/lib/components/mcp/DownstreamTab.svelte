@@ -1,4 +1,7 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import Switch from '#lib/components/forms/Switch.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import type { components } from '#lib/generated/api-types.js';
   import Icon from '#lib/components/Icon.svelte';
 
@@ -16,11 +19,11 @@
     onOpenNew: () => void;
     onOpenEdit: (row: VirtualServerRow) => void;
     onDelete: (row: VirtualServerRow) => void;
-    onToggleEnabled: (row: VirtualServerRow, enabled: boolean) => void;
+    onToggleEnabled: (row: VirtualServerRow, enabled: boolean) => Promise<void>;
     onAttachUpstream: (virtualServerId?: string) => void;
     onEditRoute: (row: VirtualRouteRow) => void;
     onDetachRoute: (row: VirtualRouteRow) => void;
-    onToggleRouteEnabled: (row: VirtualRouteRow, enabled: boolean) => void;
+    onToggleRouteEnabled: (row: VirtualRouteRow, enabled: boolean) => Promise<void>;
     onMoveRoute: (row: VirtualRouteRow, direction: -1 | 1) => void;
   }
 
@@ -86,18 +89,14 @@
     </div>
     <button
       type="button"
-      class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) rounded-lg text-sm font-medium ml-4 shrink-0"
+      class="btn-primary ml-4 shrink-0"
       onclick={onOpenNew}>+ New Endpoint</button>
   </div>
 
-  {#if virtualServersError}
-    <div class="m-4 bg-(--error-bg) border border-(--error-border) rounded-lg p-3 text-sm text-(--error-text)">
-      {virtualServersError}
-    </div>
-  {/if}
+  <FormError message={virtualServersError} class="m-4" />
 
   {#if virtualServersLoading}
-    <div class="px-6 py-8 text-sm text-(--text-secondary)">Loading…</div>
+    <div class="px-6 py-4"><Skeleton /></div>
   {:else if virtualServers.length === 0}
     <div class="px-6 py-12 text-center">
       <h4 class="text-base font-medium text-(--text-primary) mb-2">No endpoints yet</h4>
@@ -107,7 +106,7 @@
       </p>
       <button
         type="button"
-        class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) rounded-lg text-sm font-medium"
+        class="btn-primary"
         onclick={onOpenNew}>+ New Endpoint</button>
     </div>
   {:else}
@@ -123,6 +122,7 @@
                 type="button"
                 class="text-(--text-secondary) hover:text-(--text-primary)"
                 aria-label="Toggle expand"
+                aria-expanded={isExpanded}
                 onclick={() => toggleExpand(v.id)}>
                 <span class="inline-flex transition-transform {isExpanded ? 'rotate-90' : ''}"><Icon name="chevronRight" size="sm" tone="neutral" /></span>
               </button>
@@ -160,14 +160,13 @@
             </div>
             <div class="flex items-center gap-3 shrink-0 ml-4">
               <!-- Inline enabled toggle -->
-              <button
-                type="button"
-                class="w-7 h-3.5 rounded-full relative transition-colors {v.enabled ? 'bg-(--success)' : 'bg-(--toggle-off)'}"
-                aria-label="Toggle enabled"
+              <Switch
+                size="sm"
+                checked={v.enabled}
+                label="Enable /mcp/{v.slug}"
                 title="{v.enabled ? 'Disable' : 'Enable'} endpoint"
-                onclick={() => onToggleEnabled(v, !v.enabled)}>
-                <span class="absolute top-0.5 w-2.5 h-2.5 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all {v.enabled ? 'left-3.5' : 'left-0.5'}"></span>
-              </button>
+                save={(next) => onToggleEnabled(v, next)}
+              />
               <button type="button" class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium" onclick={() => onOpenEdit(v)}>Edit</button>
               <button type="button" class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm font-medium" onclick={() => onDelete(v)}>Delete</button>
             </div>
@@ -230,13 +229,14 @@
                         </td>
                         <td class="px-2 py-2 text-right">
                           <div class="flex items-center justify-end gap-1">
-                            <button
-                              type="button"
-                              class="w-6 h-3 rounded-full relative transition-colors {r.enabled ? 'bg-(--success)' : 'bg-(--toggle-off)'} mr-1"
-                              aria-label="Toggle route enabled"
-                              onclick={() => onToggleRouteEnabled(r, !r.enabled)}>
-                              <span class="absolute top-0.5 w-2 h-2 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all {r.enabled ? 'left-3' : 'left-0.5'}"></span>
-                            </button>
+                            <span class="mr-1 inline-flex">
+                              <Switch
+                                size="sm"
+                                checked={r.enabled}
+                                label="Enable {upstreamName(r.upstream_server_id)} on /mcp/{v.slug}"
+                                save={(next) => onToggleRouteEnabled(r, next)}
+                              />
+                            </span>
                             <button
                               type="button"
                               onclick={() => onMoveRoute(r, -1)}

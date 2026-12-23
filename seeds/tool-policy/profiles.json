@@ -1,0 +1,444 @@
+[
+  {
+    "key": "no-sandbox",
+    "name": "No sandbox",
+    "description": "Runs on a person's computer: reads, searches and browses. Commands and changes are blocked.",
+    "rules": [
+      {
+        "id": "NS-01",
+        "title": "Shell commands",
+        "description": "Any shell command: run the client in a sandbox to use the shell",
+        "risk": "caution",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "equals",
+            "value": "shell_exec"
+          }
+        ],
+        "action": {
+          "kind": "block"
+        }
+      },
+      {
+        "id": "NS-02",
+        "title": "Scripts in the client's interpreter",
+        "description": "A script the client runs itself, which can do what a shell command does",
+        "risk": "caution",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "in",
+            "value": [
+              "code_exec"
+            ]
+          }
+        ],
+        "action": {
+          "kind": "block"
+        },
+        "app_filter": "opencode|opencode*|*vibe*"
+      },
+      {
+        "id": "NS-03",
+        "title": "File changes",
+        "description": "Creating or editing a file or a notebook cell",
+        "risk": "caution",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "in",
+            "value": [
+              "write_file",
+              "edit_file",
+              "notebook_edit"
+            ]
+          }
+        ],
+        "action": {
+          "kind": "block"
+        }
+      },
+      {
+        "id": "NS-04",
+        "title": "File deletion, moves and commits",
+        "description": "Deleting or moving a file, or changing a git repository",
+        "risk": "danger",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "in",
+            "value": [
+              "delete_file",
+              "move_file",
+              "git_commit",
+              "git_op",
+              "git_push"
+            ]
+          }
+        ],
+        "action": {
+          "kind": "block"
+        }
+      },
+      {
+        "id": "NS-05",
+        "title": "Messages, browser and database writes",
+        "description": "Sending an e-mail or a message, driving a browser, or writing to a database",
+        "risk": "caution",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "in",
+            "value": [
+              "send_email",
+              "send_message",
+              "browser_action",
+              "db_write_query"
+            ]
+          }
+        ],
+        "action": {
+          "kind": "block"
+        }
+      },
+      {
+        "id": "NS-06",
+        "title": "Deploy, publish and release",
+        "description": "Deploying, publishing or releasing",
+        "risk": "danger",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "in",
+            "value": [
+              "deploy",
+              "publish",
+              "release"
+            ]
+          }
+        ],
+        "action": {
+          "kind": "block"
+        }
+      }
+    ]
+  },
+  {
+    "key": "in-sandbox",
+    "name": "In a sandbox",
+    "description": "Runs in a sandbox: commands and changes work. What leaves the sandbox is blocked.",
+    "outside_sandbox": "no-sandbox",
+    "rules": [
+      {
+        "id": "SB-01",
+        "title": "System administration",
+        "description": "sudo, services, scheduled tasks and shutdown: not needed in a sandbox",
+        "risk": "danger",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "equals",
+            "value": "shell_exec"
+          },
+          {
+            "target": "command",
+            "op": "regex",
+            "value": "^(?:(?:sudo|doas|pkexec|su|systemctl|rc-service|launchctl|crontab|poweroff)(?:[\\s)`'\"]|$)|(?:shutdown|reboot|halt|batch)(?: -\\S+| now| \\+?\\d\\S*)*[)`'\"]*$|at (?:-\\w|now|noon|midnight|teatime|tomorrow|\\d{1,2}:\\d{2}|\\d{1,2}[ap]m|\\d{4}(?:\\s|$))|service (?:--status-all|\\S+ (?:start|stop|restart|reload|force-reload|status)(?:[\\s)`'\"]|$)))"
+          }
+        ],
+        "action": {
+          "kind": "block"
+        }
+      },
+      {
+        "id": "SB-02",
+        "title": "Network scanners",
+        "description": "Port, vulnerability and fuzzing scanners: not needed in a sandbox",
+        "risk": "danger",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "equals",
+            "value": "shell_exec"
+          },
+          {
+            "target": "command",
+            "op": "regex",
+            "value": "^(?:nmap|masscan|nikto|gobuster|dirb|ffuf|wfuzz|sqlmap|amass|subfinder)(?:[\\s)`'\"]|$)"
+          }
+        ],
+        "action": {
+          "kind": "block"
+        }
+      },
+      {
+        "id": "SB-03",
+        "title": "Scheduled task and service files",
+        "description": "Writing a cron, systemd or init file",
+        "risk": "danger",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "in",
+            "value": [
+              "write_file",
+              "edit_file"
+            ]
+          },
+          {
+            "target": "arg.path",
+            "op": "glob",
+            "value": "/etc/cron*|/var/spool/cron/*|/etc/systemd/*|*/.config/systemd/*|/etc/init.d/*|*/library/launchagents/*|*/library/launchdaemons/*"
+          }
+        ],
+        "action": {
+          "kind": "block"
+        }
+      },
+      {
+        "id": "SB-11",
+        "title": "Scheduled task and service files from the shell",
+        "description": "A command that writes a cron, systemd, init or launch agent file",
+        "risk": "danger",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "equals",
+            "value": "shell_exec"
+          },
+          {
+            "target": "arg.command",
+            "op": "regex",
+            "value": "(?i)(?:>\\s*|\\b(?:tee|cp|mv|install|ln)\\s(?:[^;|&\\n]*\\s)?)\\S*(?:/etc/cron|/var/spool/cron/|/etc/systemd/|/\\.config/systemd/|/etc/init\\.d/|/library/launch(?:agents|daemons)/)\\S*\\s*(?:$|[;|&<>\\n]|\\d>)"
+          }
+        ],
+        "action": {
+          "kind": "block"
+        }
+      },
+      {
+        "id": "SB-04",
+        "title": "Remote machines",
+        "description": "ssh and file copies to another machine leave the sandbox",
+        "risk": "caution",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "equals",
+            "value": "shell_exec"
+          },
+          {
+            "target": "command",
+            "op": "regex",
+            "value": "^(?:ssh|scp|sftp|ssh-copy-id)(?:[\\s)`'\"]|$)"
+          }
+        ],
+        "action": {
+          "kind": "block"
+        }
+      },
+      {
+        "id": "SB-05",
+        "title": "Copy to another machine with rsync",
+        "description": "rsync to or from another machine leaves the sandbox",
+        "risk": "caution",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "equals",
+            "value": "shell_exec"
+          },
+          {
+            "target": "command",
+            "op": "regex",
+            "value": "^rsync (?:.* )?['\"]?[\\w.@${}-]+::?(?:[\\w./~$'\"]|\\s|$)"
+          }
+        ],
+        "action": {
+          "kind": "block"
+        }
+      },
+      {
+        "id": "SB-06",
+        "title": "git push",
+        "description": "A push, forced or not, leaves the sandbox",
+        "risk": "caution",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "equals",
+            "value": "shell_exec"
+          },
+          {
+            "target": "command",
+            "op": "regex",
+            "value": "^git(?: (?:-[Cc]|--git-dir|--work-tree|--namespace) \\S+| -\\S+)* push(?:[\\s)`'\"]|$)"
+          }
+        ],
+        "action": {
+          "kind": "block"
+        }
+      },
+      {
+        "id": "SB-07",
+        "title": "Discarding work in git",
+        "description": "git reset --hard and git clean -f delete work that is not committed",
+        "risk": "danger",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "equals",
+            "value": "shell_exec"
+          },
+          {
+            "target": "command",
+            "op": "regex",
+            "value": "^git(?: (?:-[Cc]|--git-dir|--work-tree|--namespace) \\S+| -\\S+)* (?:reset (?:.* )?--hard|clean (?:.* )?(?:-\\w*f|--force))"
+          }
+        ],
+        "action": {
+          "kind": "block"
+        }
+      },
+      {
+        "id": "SB-08",
+        "title": "Publish and deploy from the shell",
+        "description": "Publishing a package or an image, or changing a cluster, a cloud or a GitHub repository",
+        "risk": "danger",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "equals",
+            "value": "shell_exec"
+          },
+          {
+            "target": "command",
+            "op": "regex",
+            "value": "^(?:(?:npm|pnpm|yarn|bun|cargo|poetry|uv|hatch|flit)(?: -\\S+(?: [^\\s-]\\S*)?)* (?:npm )?publish|twine(?: -\\S+(?: [^\\s-]\\S*)?)* upload|gem(?: -\\S+(?: [^\\s-]\\S*)?)* push|(?:docker|podman|buildah|nerdctl|helm)(?: -\\S+(?: [^\\s-]\\S*)?)* (?:(?:image|compose|manifest)(?: -\\S+(?: [^\\s-]\\S*)?)* )?push|docker-compose(?: -\\S+(?: [^\\s-]\\S*)?)* push|(?:docker|podman)(?: -\\S+(?: [^\\s-]\\S*)?)* (?:buildx(?: -\\S+(?: [^\\s-]\\S*)?)* )?(?:build|bake) (?:.* )?--push(?:=true)?|kubectl(?: -\\S+(?: [^\\s-]\\S*)?)* (?:apply|create|delete|replace|patch|scale|run|edit|drain|cordon|uncordon|taint|label|annotate|expose|autoscale|rollout (?:restart|undo|pause|resume)|set)|helm(?: -\\S+(?: [^\\s-]\\S*)?)* (?:install|upgrade|uninstall|rollback)|(?:terraform|tofu|pulumi)(?: -\\S+(?: [^\\s-]\\S*)?)* (?:apply|destroy|up)|gh(?: -\\S+(?: [^\\s-]\\S*)?)* (?:pr|release|issue|repo|workflow)(?: -\\S+(?: [^\\s-]\\S*)?)* (?:create|merge|edit|delete|close|comment|upload|run))(?:[\\s)`'\"]|$)"
+          }
+        ],
+        "action": {
+          "kind": "block"
+        }
+      },
+      {
+        "id": "SB-09",
+        "title": "Messages, browser and database writes",
+        "description": "Sending an e-mail or a message, driving a browser, or writing to a database",
+        "risk": "caution",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "in",
+            "value": [
+              "send_email",
+              "send_message",
+              "browser_action",
+              "db_write_query"
+            ]
+          }
+        ],
+        "action": {
+          "kind": "block"
+        }
+      },
+      {
+        "id": "SB-10",
+        "title": "Deploy, publish and remote commits",
+        "description": "Deploying, publishing, releasing, or pushing to a remote repository through a tool",
+        "risk": "danger",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "in",
+            "value": [
+              "deploy",
+              "publish",
+              "release",
+              "git_push"
+            ]
+          }
+        ],
+        "action": {
+          "kind": "block"
+        }
+      },
+      {
+        "id": "SB-12",
+        "title": "Files of a remote repository",
+        "description": "Creating, changing or deleting a file through a GitHub or GitLab server, which commits it there",
+        "risk": "danger",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "in",
+            "value": [
+              "write_file",
+              "edit_file",
+              "delete_file"
+            ]
+          }
+        ],
+        "action": {
+          "kind": "block"
+        },
+        "mcp_server_filter": "*github*|*gitlab*"
+      }
+    ]
+  }
+]

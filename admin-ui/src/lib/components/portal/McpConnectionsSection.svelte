@@ -11,6 +11,7 @@
    * page completes as the signed-in user; the settings button opens
    * a form generated from the declared inputs. Disconnect deletes both.
    */
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { portalApi } from '#lib/portal-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import { formatTimeAgo } from '#lib/formatters.js';
@@ -135,16 +136,11 @@
       {m.portal_comp_connected_to_prefix()} <code class="font-mono">{connectedFlash}</code>.
     </div>
   {/if}
-  {#if connectErrorFlash}
-    <div class="mb-3 px-3 py-2 rounded-lg bg-(--error)/10 border border-(--error) text-xs text-(--error)">
-      {m.portal_comp_oauth_failed({ error: connectErrorFlash })}
-    </div>
-  {/if}
-  {#if pageError}
-    <div class="mb-3 px-3 py-2 rounded-lg bg-(--error)/10 text-(--error) text-sm">
-      {pageError}
-    </div>
-  {/if}
+  <FormError
+    message={connectErrorFlash ? m.portal_comp_oauth_failed({ error: connectErrorFlash }) : null}
+    class="mb-3"
+  />
+  <FormError message={pageError} class="mb-3" />
 
   {#if loading}
     <div class="text-sm text-(--text-secondary)">{m.portal_comp_loading()}</div>

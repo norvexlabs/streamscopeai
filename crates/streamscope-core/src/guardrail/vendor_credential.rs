@@ -1,10 +1,10 @@
 //! A commercial detector's credential: sealed by the console, opened once per
 //! configuration by every process that calls the detector.
 //!
-//! The stored row (`system_settings.guardrail_credential`) is `{"sealed": "<AES-256-GCM>"}`.
+//! The stored value (`detectors.encrypted_credential`) is AES-256-GCM ciphertext.
 //! The sealed plaintext names the protocol and the endpoint host it was entered
 //! for beside the secret, and [`VendorCredential::open`] yields the secret only
-//! while the backend still names that protocol and host. Invariant: a key is
+//! while the detector still names that protocol and host. Invariant: a key is
 //! only ever sent to the endpoint it was entered for — changing the classifier
 //! URL or protocol leaves the credential unusable until it is entered again,
 //! whatever order the writes land in.
@@ -14,9 +14,10 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::settings::{ClassifierProtocol, GuardrailBackendSettings};
+use super::settings::ClassifierProtocol;
 
-/// The `system_settings` key holding the sealed credential.
+/// The `system_settings` key where the default detector's sealed credential is
+/// kept for the previous release, as `{"sealed": …}`.
 pub const GUARDRAIL_CREDENTIAL_KEY: &str = "guardrail_credential";
 
 /// Longest API key accepted.
@@ -29,7 +30,7 @@ const MAX_SERVICE_ACCOUNT_BYTES: usize = 16 * 1024;
 #[derive(Clone, PartialEq, Eq)]
 pub enum VendorSecret {
     /// A key sent as a header: Lakera (with the project whose policy screens),
-    /// Azure, Bedrock.
+    /// Azure, Bedrock, a decision model.
     ApiKey { key: String, project_id: Option<String> },
     /// A Google service-account key file, exchanged for an access token
     /// ([`crate::proxy::google_sa`]).
@@ -116,10 +117,9 @@ impl std::fmt::Debug for VendorCredential {
 }
 
 impl VendorCredential {
-    /// Open the stored row `stored` (the `guardrail_credential` value) with
-    /// `key`, for the detector `backend` configures.
-    pub fn open(stored: Option<&Value>, key: Option<&[u8; 32]>, backend: &GuardrailBackendSettings) -> Self {
-        Self(Arc::new(open_inner(stored, key, backend)))
+    /// Open `sealed` with `key`, for a detector that speaks `protocol` at `url`.
+    pub fn open(sealed: Option<&str>, key: Option<&[u8; 32]>, protocol: ClassifierProtocol, url: &str) -> Self {
+        Self(Arc::new(open_inner(sealed, key, protocol, url)))
     }
 
     /// The secret, or why there is none.
@@ -133,8 +133,8 @@ impl VendorCredential {
     }
 }
 
-fn open_inner(stored: Option<&Value>, key: Option<&[u8; 32]>, backend: &GuardrailBackendSettings) -> Result<Opened, CredentialMiss> {
-    let sealed = stored.and_then(|v| v.get("sealed")).and_then(Value::as_str).ok_or(CredentialMiss::Absent)?;
+fn open_inner(sealed: Option<&str>, key: Option<&[u8; 32]>, for_protocol: ClassifierProtocol, url: &str) -> Result<Opened, CredentialMiss> {
+    let sealed = sealed.ok_or(CredentialMiss::Absent)?;
     let key = key.ok_or(CredentialMiss::NoEncryptionKey)?;
     let plain = crate::crypto::decrypt(sealed, key).map_err(|_| {
         tracing::warn!("the guardrail classifier credential did not decrypt");
@@ -144,12 +144,10 @@ fn open_inner(stored: Option<&Value>, key: Option<&[u8; 32]>, backend: &Guardrai
     let field = |k: &str| v.get(k).and_then(Value::as_str);
     let protocol = field("protocol").ok_or(CredentialMiss::Undecryptable)?;
     let host = field("host").ok_or(CredentialMiss::Undecryptable)?;
-    if Some(protocol) != protocol_token(backend.protocol)
-        || backend.classifier_url.as_deref().and_then(endpoint_host).as_deref() != Some(host)
-    {
+    if Some(protocol) != protocol_token(for_protocol) || endpoint_host(url).as_deref() != Some(host) {
         return Err(CredentialMiss::OtherEndpoint);
     }
-    let secret = match backend.protocol {
+    let secret = match for_protocol {
         ClassifierProtocol::GoogleModelArmor => {
             let document = field("service_account_json").ok_or(CredentialMiss::Undecryptable)?.to_string();
             let client_email = crate::proxy::google_sa::parse_credential(&document)
@@ -174,6 +172,7 @@ fn protocol_token(p: ClassifierProtocol) -> Option<&'static str> {
         ClassifierProtocol::AzurePromptShields => Some("azure_prompt_shields"),
         ClassifierProtocol::GoogleModelArmor => Some("google_model_armor"),
         ClassifierProtocol::AwsBedrockGuardrails => Some("aws_bedrock_guardrails"),
+        ClassifierProtocol::Decision => Some("decision"),
     }
 }
 
@@ -216,7 +215,10 @@ pub fn parse_input(protocol: ClassifierProtocol, input: &Value) -> Result<Vendor
             })?;
             Ok(VendorSecret::ServiceAccount { document: file, client_email: sa.client_email })
         }
-        ClassifierProtocol::LakeraGuard | ClassifierProtocol::AzurePromptShields | ClassifierProtocol::AwsBedrockGuardrails => {
+        ClassifierProtocol::LakeraGuard
+        | ClassifierProtocol::AzurePromptShields
+        | ClassifierProtocol::AwsBedrockGuardrails
+        | ClassifierProtocol::Decision => {
             let key = text(obj, "api_key")?.ok_or("credential.api_key is required")?;
             if key.len() > MAX_KEY_BYTES || !key.bytes().all(|b| b.is_ascii_graphic()) {
                 return Err("credential.api_key must be printable ASCII without spaces");
@@ -236,8 +238,8 @@ pub fn parse_input(protocol: ClassifierProtocol, input: &Value) -> Result<Vendor
     }
 }
 
-/// Seal `secret` for `protocol` at `url` with `key`: the stored row's value.
-pub fn seal(protocol: ClassifierProtocol, url: &str, secret: &VendorSecret, key: &[u8; 32]) -> Result<Value, String> {
+/// Seal `secret` for `protocol` at `url` with `key`: the stored value.
+pub fn seal(protocol: ClassifierProtocol, url: &str, secret: &VendorSecret, key: &[u8; 32]) -> Result<String, String> {
     let protocol = protocol_token(protocol).ok_or("this classifier protocol takes no credential")?;
     let host = endpoint_host(url).ok_or("the classifier URL has no host")?;
     let mut plain = json!({ "protocol": protocol, "host": host });
@@ -253,8 +255,7 @@ pub fn seal(protocol: ClassifierProtocol, url: &str, secret: &VendorSecret, key:
             o.insert("service_account_json".into(), json!(document));
         }
     }
-    let sealed = crate::crypto::encrypt(&plain.to_string(), key)?;
-    Ok(json!({ "sealed": sealed }))
+    crate::crypto::encrypt(&plain.to_string(), key)
 }
 
 #[cfg(test)]
@@ -262,10 +263,6 @@ mod tests {
     use super::*;
 
     const K: [u8; 32] = [7; 32];
-
-    fn backend(protocol: ClassifierProtocol, url: &str) -> GuardrailBackendSettings {
-        GuardrailBackendSettings { protocol, classifier_url: Some(url.to_string()), ..Default::default() }
-    }
 
     fn api_key(k: &str) -> VendorSecret {
         VendorSecret::ApiKey { key: k.to_string(), project_id: None }
@@ -276,28 +273,28 @@ mod tests {
         let url = "https://api.lakera.ai/v2/guard";
         let row = seal(ClassifierProtocol::LakeraGuard, url, &api_key("sk-lakera"), &K).unwrap();
         // Positive control: the same protocol and host (another path) open it.
-        let same = VendorCredential::open(Some(&row), Some(&K), &backend(ClassifierProtocol::LakeraGuard, "https://API.lakera.ai/v2/guard"));
+        let same = VendorCredential::open(Some(&row), Some(&K), ClassifierProtocol::LakeraGuard, "https://API.lakera.ai/v2/guard");
         assert_eq!(same.get().unwrap().secret, api_key("sk-lakera"));
         // Repointed host: absent, never sent there.
-        let moved = VendorCredential::open(Some(&row), Some(&K), &backend(ClassifierProtocol::LakeraGuard, "https://attacker.example/v2/guard"));
+        let moved = VendorCredential::open(Some(&row), Some(&K), ClassifierProtocol::LakeraGuard, "https://attacker.example/v2/guard");
         assert_eq!(moved.get().unwrap_err(), CredentialMiss::OtherEndpoint);
         // Same host, another protocol (a PATCH of `protocol` alone).
-        let other = VendorCredential::open(Some(&row), Some(&K), &backend(ClassifierProtocol::GuardrailCheck, url));
+        let other = VendorCredential::open(Some(&row), Some(&K), ClassifierProtocol::GuardrailCheck, url);
         assert_eq!(other.get().unwrap_err(), CredentialMiss::OtherEndpoint);
-        let other_vendor = VendorCredential::open(Some(&row), Some(&K), &backend(ClassifierProtocol::AwsBedrockGuardrails, url));
+        let other_vendor = VendorCredential::open(Some(&row), Some(&K), ClassifierProtocol::AwsBedrockGuardrails, url);
         assert_eq!(other_vendor.get().unwrap_err(), CredentialMiss::OtherEndpoint);
         // Another port on the same host is another endpoint.
-        let port = VendorCredential::open(Some(&row), Some(&K), &backend(ClassifierProtocol::LakeraGuard, "https://api.lakera.ai:8443/v2/guard"));
+        let port = VendorCredential::open(Some(&row), Some(&K), ClassifierProtocol::LakeraGuard, "https://api.lakera.ai:8443/v2/guard");
         assert_eq!(port.get().unwrap_err(), CredentialMiss::OtherEndpoint);
     }
 
     #[test]
     fn a_credential_that_does_not_open_says_why() {
-        let b = backend(ClassifierProtocol::AzurePromptShields, "https://x.cognitiveservices.azure.com");
-        let row = seal(b.protocol, b.classifier_url.as_deref().unwrap(), &api_key("k"), &K).unwrap();
-        assert_eq!(VendorCredential::open(None, Some(&K), &b).get().unwrap_err(), CredentialMiss::Absent);
-        assert_eq!(VendorCredential::open(Some(&row), None, &b).get().unwrap_err(), CredentialMiss::NoEncryptionKey);
-        assert_eq!(VendorCredential::open(Some(&row), Some(&[8; 32]), &b).get().unwrap_err(), CredentialMiss::Undecryptable);
+        let (protocol, url) = (ClassifierProtocol::AzurePromptShields, "https://x.cognitiveservices.azure.com");
+        let row = seal(protocol, url, &api_key("k"), &K).unwrap();
+        assert_eq!(VendorCredential::open(None, Some(&K), protocol, url).get().unwrap_err(), CredentialMiss::Absent);
+        assert_eq!(VendorCredential::open(Some(&row), None, protocol, url).get().unwrap_err(), CredentialMiss::NoEncryptionKey);
+        assert_eq!(VendorCredential::open(Some(&row), Some(&[8; 32]), protocol, url).get().unwrap_err(), CredentialMiss::Undecryptable);
         assert_eq!(VendorCredential::default().get().unwrap_err(), CredentialMiss::Absent);
     }
 

@@ -5,6 +5,9 @@
    * row names the workspaces the server is granted to; a grant is made when
    * the server is created, or on a workspace's page.
    */
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import Switch from '#lib/components/forms/Switch.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode, fetchAllPages } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
@@ -62,7 +65,7 @@
       reportError(`Failed to ${enabled ? 'enable' : 'disable'} local server`, error);
       return;
     }
-    void load();
+    await load();
   }
 
   async function confirmDelete() {
@@ -99,18 +102,14 @@
     <button
       type="button"
       data-testid="local-server-new"
-      class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) rounded-lg text-sm font-medium ml-4 shrink-0"
+      class="btn-primary ml-4 shrink-0"
       onclick={openNew}>+ New local server</button>
   </div>
 
-  {#if loadError}
-    <div class="m-4 bg-(--error-bg) border border-(--error-border) rounded-lg p-3 text-sm text-(--error-text)">
-      {loadError}
-    </div>
-  {/if}
+  <FormError message={loadError} class="m-4" />
 
   {#if loading}
-    <div class="px-6 py-8 text-sm text-(--text-secondary)">Loading…</div>
+    <div class="px-6 py-4"><Skeleton /></div>
   {:else if servers.length === 0 && !loadError}
     <div class="px-6 py-12 text-center">
       <h4 class="text-base font-medium text-(--text-primary) mb-2">No local servers</h4>
@@ -120,7 +119,7 @@
       </p>
       <button
         type="button"
-        class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) rounded-lg text-sm font-medium"
+        class="btn-primary"
         onclick={openNew}>+ New local server</button>
     </div>
   {:else}
@@ -160,15 +159,14 @@
               </p>
             </div>
             <div class="flex items-center gap-3 shrink-0">
-              <button
-                type="button"
-                class="w-7 h-3.5 rounded-full relative transition-colors {s.enabled ? 'bg-(--success)' : 'bg-(--toggle-off)'}"
-                aria-label="Toggle enabled"
+              <Switch
+                size="sm"
+                checked={s.enabled}
+                label="Enable {s.name}"
                 title="{s.enabled ? 'Disable' : 'Enable'} local server"
                 data-testid="local-server-toggle"
-                onclick={() => toggleEnabled(s, !s.enabled)}>
-                <span class="absolute top-0.5 w-2.5 h-2.5 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all {s.enabled ? 'left-3.5' : 'left-0.5'}"></span>
-              </button>
+                save={(next) => toggleEnabled(s, next)}
+              />
               <button
                 type="button"
                 class="text-xs font-medium text-(--accent) hover:text-(--accent-hover)"

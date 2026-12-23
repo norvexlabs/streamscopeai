@@ -4,7 +4,8 @@ import {
 	BADGE_REGISTRY,
 	badgeFilterGroups,
 	dedupeBadgesByCode,
-	guardrailsOfBadges,
+	guardrailsOfCall,
+	isToolDescription,
 	needsAttention,
 	offeredBadgeFilter,
 	parseBadgeFilter,
@@ -184,6 +185,22 @@ describe('offeredBadgeFilter', () => {
 	});
 });
 
+describe('a tool description', () => {
+	it('is told from a message by the anchor of its step', () => {
+		expect(isToolDescription({ tool_use_id: 'tool:4' })).toBe(true);
+		for (const other of ['0', '', 'toolu_01']) expect(isToolDescription({ tool_use_id: other }), other).toBe(false);
+	});
+
+	it('that comes back is said to be withheld, another text only counted before', () => {
+		const said = (described?: boolean) =>
+			BADGE_REGISTRY.guardrail_repeat.tooltip({ code: 'guardrail_repeat', categories: ['prompt_injection'], max_confidence: 0.9, described });
+		expect(said(true)).toContain('withheld again');
+		expect(said()).toContain('on an earlier call');
+		expect(said()).not.toContain('withheld');
+		expect(said(false)).toBe(said());
+	});
+});
+
 describe('guardrail_error tooltip', () => {
 	const tooltip = (reason: string) =>
 		BADGE_REGISTRY.guardrail_error.tooltip({ code: 'guardrail_error', reason } as AuditBadge);
@@ -200,6 +217,14 @@ describe('guardrail_error tooltip', () => {
 		expect(tooltip('transport')).toContain('detector errored (transport)');
 	});
 
+	it('says_of_a_personal_information_check_that_no_fail_mode_decided', () => {
+		expect(tooltip('pii_incomplete')).toContain('too long or too deep');
+		expect(tooltip('pii_unfinished')).toContain('did not finish');
+		for (const reason of ['pii_incomplete', 'pii_unfinished']) {
+			expect(tooltip(reason)).not.toMatch(/Injection|fail-mode/);
+		}
+	});
+
 	it('sends an unreadable classifier setting to where it is saved again', () => {
 		expect(tooltip('settings')).toContain('Save them again under Settings → Guardrail');
 		expect(tooltip('settings')).not.toContain('detector errored');
@@ -209,6 +234,29 @@ describe('guardrail_error tooltip', () => {
 		expect(tooltip('credential')).toContain('no usable credential');
 		expect(tooltip('credential_refused')).toContain('credential was rejected');
 		expect(tooltip('credential')).not.toContain('detector errored');
+	});
+});
+
+describe('the two guardrail badges of an MCP call', () => {
+	const badge = (category: string, action: string) =>
+		({ code: 'guardrail', categories: [category], max_confidence: 1, action }) as AuditBadge;
+	const pii = badge('pii', 'flag');
+	const injection = badge('prompt_injection', 'block');
+
+	it('keeps_the_answers_whose_only_place_is_the_chip', () => {
+		expect(dedupeBadgesByCode([pii, injection])).toEqual([injection]);
+		expect(dedupeBadgesByCode([injection, pii])).toEqual([injection]);
+		expect(dedupeBadgesByCode([pii])).toEqual([pii]);
+		const error = (reason: string) => ({ code: 'guardrail_error', reason }) as AuditBadge;
+		expect(dedupeBadgesByCode([error('pii_incomplete'), error('timeout')])).toEqual([error('timeout')]);
+	});
+
+	it('never_calls_personal_information_an_injection', () => {
+		const { tooltip } = BADGE_REGISTRY.guardrail;
+		expect(tooltip(pii)).toContain('only recorded');
+		expect(tooltip(badge('pii', 'block'))).toContain('refused');
+		expect(tooltip(pii)).not.toContain('Injection');
+		expect(tooltip(injection)).toContain('Injection guardrail blocked');
 	});
 });
 
@@ -226,7 +274,7 @@ describe('sentBadgeFilter', () => {
 	});
 });
 
-describe("the guardrail findings of a row's badges", () => {
+describe("the guardrail findings of an MCP call", () => {
 	it('are one per finding or detector error, with what was done', () => {
 		const badges: AuditBadge[] = [
 			{ code: 'modified' },
@@ -235,11 +283,59 @@ describe("the guardrail findings of a row's badges", () => {
 			{ code: 'guardrail_error', reason: 'timeout', withheld: true },
 			{ code: 'guardrail_error', reason: 'timeout' },
 		];
-		expect(guardrailsOfBadges(badges, 't').map((g) => g.outcome)).toEqual(['blocked', 'flagged', 'blocked', 'error']);
-		expect(guardrailsOfBadges(badges, 't')[0]).toMatchObject({ target: 't', category: 'prompt_injection', confidence: 0.9 });
+		expect(guardrailsOfCall(null, badges, 't').map((g) => g.outcome)).toEqual(['blocked', 'flagged', 'blocked', 'error']);
+		expect(guardrailsOfCall(null, badges, 't')[0]).toMatchObject({ target: 't', category: 'prompt_injection', confidence: 0.9 });
+	});
+	it('are its steps first, each told once', () => {
+		const step = {
+			name: 'guardrail:classifier', phase: 'request' as const, target: 'post', tool_use_id: 'tool:3',
+			category: 'prompt_injection' as const, confidence: 0.99, outcome: 'flagged' as const,
+		};
+		const badges: AuditBadge[] = [
+			{ code: 'guardrail', action: 'flag', categories: ['prompt_injection'], max_confidence: 0.99 },
+			{ code: 'guardrail_error', reason: 'timeout' },
+		];
+		const all = guardrailsOfCall([step], badges, '');
+		expect(all).toHaveLength(2);
+		expect(all[0]).toEqual(step);
+		expect(all[1]).toMatchObject({ error: 'timeout', outcome: 'error' });
+
+		const both: AuditBadge[] = [
+			{ code: 'guardrail', action: 'flag', categories: ['prompt_injection', 'jailbreak'], max_confidence: 0.99 },
+		];
+		const other = { ...step, category: 'jailbreak' as const };
+		expect(guardrailsOfCall([step, other], both, '')).toEqual([step, other]);
+		expect(guardrailsOfCall([step], both, '')).toHaveLength(2);
+	});
+	it('are the steps of its arguments first, each told once', () => {
+		const step = { name: 'guardrail:pii', phase: 'request' as const, target: 't', tool_use_id: '' };
+		const refused = { ...step, category: 'pii' as const, entities: ['card'], outcome: 'blocked' as const };
+		const unread = { ...step, error: 'pii_incomplete', outcome: 'error' as const };
+		const badges: AuditBadge[] = [
+			{ code: 'guardrail', action: 'block', categories: ['pii'], max_confidence: 1 },
+			{ code: 'guardrail_error', reason: 'pii_incomplete' },
+			{ code: 'guardrail', action: 'flag', categories: ['prompt_injection'], max_confidence: 0.9 },
+			{ code: 'guardrail_error', reason: 'timeout' },
+		];
+		const all = guardrailsOfCall([refused, unread], badges, 't');
+		expect(all.slice(0, 2)).toEqual([refused, unread]);
+		expect(all.slice(2)).toMatchObject([
+			{ phase: 'response', category: 'prompt_injection', outcome: 'flagged' },
+			{ phase: 'response', error: 'timeout', outcome: 'error' },
+		]);
+	});
+	it('never call a refused number an injection, also where the steps are withheld', () => {
+		const badges: AuditBadge[] = [
+			{ code: 'guardrail', action: 'block', categories: ['pii'], max_confidence: 1 },
+			{ code: 'guardrail_error', reason: 'pii_incomplete' },
+		];
+		expect(guardrailsOfCall(null, badges, 't')).toMatchObject([
+			{ name: 'guardrail:pii', phase: 'request', outcome: 'blocked' },
+			{ name: 'guardrail:pii', phase: 'request', outcome: 'error' },
+		]);
 	});
 	it('are none for other badges, or none at all', () => {
-		expect(guardrailsOfBadges([{ code: 'modified' }], 't')).toEqual([]);
-		expect(guardrailsOfBadges(null, 't')).toEqual([]);
+		expect(guardrailsOfCall(null, [{ code: 'modified' }], 't')).toEqual([]);
+		expect(guardrailsOfCall(null, null, 't')).toEqual([]);
 	});
 });

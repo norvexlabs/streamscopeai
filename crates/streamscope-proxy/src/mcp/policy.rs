@@ -47,7 +47,9 @@ pub enum PolicyDecision {
     /// A `Block` rule matched. The handler returns JSON-RPC
     /// [`MCP_BLOCKED_BY_POLICY`](super::jsonrpc::MCP_BLOCKED_BY_POLICY) with
     /// `message`, and stamps the audit row with the rule id from `result`.
-    Block { result: RiskResult, message: String },
+    /// `rewritten` is the call as a `Replace` rule had already left it: what is
+    /// recorded, since that rule takes something out of it.
+    Block { result: RiskResult, message: String, rewritten: Option<Value> },
     /// A `Replace` rule matched. The dispatcher rewrites `params` to the
     /// supplied `mutated_params` before calling the upstream. The audit
     /// row stamps the rule id from `result`.
@@ -55,9 +57,35 @@ pub enum PolicyDecision {
         result: RiskResult,
         mutated_params: Value,
     },
+    /// An `Ask` rule matched and no block did: the call runs once the person
+    /// approves it (`super::ask`). `mutated_params` is the call a `Replace` rule
+    /// also rewrote, which is then the one they are shown.
+    Ask {
+        result: RiskResult,
+        mutated_params: Option<Value>,
+    },
 }
 
 impl PolicyDecision {
+    /// The call goes on, as a rewrite left it when there was one.
+    pub fn running(result: RiskResult, mutated_params: Option<Value>) -> Self {
+        match mutated_params {
+            Some(mutated_params) => Self::Replace { result, mutated_params },
+            None => Self::Allow(Some(result)),
+        }
+    }
+
+    /// The matched rule and the rewritten params of a call no rule blocks, one a
+    /// person is still to be asked about included; `None` for a blocked one.
+    pub fn goes_on(&self) -> Option<(Option<&RiskResult>, Option<&Value>)> {
+        match self {
+            Self::Allow(result) => Some((result.as_ref(), None)),
+            Self::Block { .. } => None,
+            Self::Replace { result, mutated_params } => Some((Some(result), Some(mutated_params))),
+            Self::Ask { result, mutated_params } => Some((Some(result), mutated_params.as_ref())),
+        }
+    }
+
     /// The decision as the workspace's tool policy carries it out: observing,
     /// a block or a rewrite becomes an allow whose result is marked not
     /// applied, so the request reaches the upstream as the client sent it and
@@ -76,6 +104,12 @@ impl PolicyDecision {
                 not_applied: true,
                 action: "replace".to_string(),
                 would_rewrite: Some(mutated_params),
+                ..result
+            })),
+            Self::Ask { result, mutated_params } => Self::Allow(Some(RiskResult {
+                not_applied: true,
+                asked: Some(streamscope_core::audit::AskOutcome::NotApplied),
+                would_rewrite: mutated_params,
                 ..result
             })),
             allow => allow,
@@ -204,7 +238,7 @@ fn evaluate_completion_complete(
                 &format!("{summary} (a rewrite rule; a completion cannot be rewritten)"),
             );
             result.action = "block".to_string();
-            PolicyDecision::Block { message, result }
+            PolicyDecision::Block { message, result, rewritten: None }
         }
         other => other,
     }
@@ -399,16 +433,54 @@ fn finish_tool_decision(
     if matches!(own, PolicyDecision::Block { .. }) {
         return own;
     }
-    match tool_rules::patch_block(scoped, resolver) {
-        Some(rule) => PolicyDecision::Block {
-            message: format_block_message(rule, "tool"),
-            result: rule_to_result(rule, tool_id, profile_id),
+    let blocked_by = |rule: &Rule, rewritten: Option<Value>| PolicyDecision::Block {
+        rewritten,
+        message: format_block_message(rule, "tool"),
+        result: rule_to_result(rule, tool_id.clone(), profile_id.clone()),
+    };
+    let decided = match tool_rules::patch_block(scoped, resolver) {
+        Some(rule) if rule.action.kind() == tool_rules::ActionKind::Ask => {
+            asked_about(own, rule_to_result(rule, tool_id.clone(), profile_id.clone()))
+        }
+        Some(rule) => {
+            return blocked_by(rule, match own {
+                PolicyDecision::Replace { mutated_params, .. } => Some(mutated_params),
+                PolicyDecision::Ask { mutated_params, .. } => mutated_params,
+                _ => None,
+            });
+        }
+        None => own,
+    };
+    // Nobody is asked to approve a call another rule blocks, whatever ended the
+    // walk before that rule was read.
+    let block = || scoped.iter().find(|r| r.action.kind() == tool_rules::ActionKind::Block && tool_rules::evaluate(r, resolver));
+    match decided {
+        PolicyDecision::Ask { result, mutated_params } => match block() {
+            Some(rule) => blocked_by(rule, mutated_params),
+            None => PolicyDecision::Ask { result, mutated_params },
         },
-        _ => own,
+        decided => decided,
     }
 }
 
-/// The call's own decision: the first of `scoped` that fires.
+/// `own` once the rule behind `asks` asks about the call too. A block, and a
+/// question already asked, stay as they are.
+fn asked_about(own: PolicyDecision, asks: RiskResult) -> PolicyDecision {
+    match own {
+        PolicyDecision::Allow(_) => PolicyDecision::Ask { result: asks, mutated_params: None },
+        PolicyDecision::Replace { result, mutated_params } => PolicyDecision::Ask {
+            result: RiskResult { rewritten_by: result.id, ..asks },
+            mutated_params: Some(mutated_params),
+        },
+        decided => decided,
+    }
+}
+
+/// The call's own decision: the first block or rewrite of `scoped` that fires.
+/// A classification only labels the call, so it never hides a block after it
+/// (the walk of a model's answer does the same); the first one is the label.
+/// Neither does a rule that asks: the first one asks, about the call as a rewrite
+/// left it, and a rewrite never hides one either.
 fn own_tool_decision(
     scoped: &[&Rule],
     resolver: &ToolCallResolver<'_>,
@@ -417,41 +489,59 @@ fn own_tool_decision(
     params: &Value,
     arguments: Option<&Value>,
 ) -> PolicyDecision {
-    for rule in scoped {
+    let mut classified = None;
+    let mut asks = None;
+    for (at, rule) in scoped.iter().enumerate() {
         if !tool_rules::evaluate(rule, resolver) {
             continue;
         }
         return match &rule.action {
+            tool_rules::RuleAction::Ask => {
+                asks.get_or_insert_with(|| rule_to_result(rule, tool_id.clone(), profile_id.clone()));
+                continue;
+            }
             tool_rules::RuleAction::Block => PolicyDecision::Block {
+                rewritten: None,
                 message: format_block_message(rule, "tool"),
                 result: rule_to_result(rule, tool_id, profile_id),
             },
             tool_rules::RuleAction::Replace { .. } => match mutate_tool_call_args(params, arguments, &rule.action) {
-                ArgsMutation::Mutated(mutated_params) => PolicyDecision::Replace {
-                    mutated_params,
-                    result: rule_to_result(rule, tool_id, profile_id),
-                },
+                ArgsMutation::Mutated(mutated_params) => {
+                    let asks = asks.or_else(|| {
+                        scoped[at + 1..]
+                            .iter()
+                            .find(|r| r.action.kind() == tool_rules::ActionKind::Ask && tool_rules::evaluate(r, resolver))
+                            .map(|r| rule_to_result(r, tool_id.clone(), profile_id.clone()))
+                    });
+                    let rewritten = PolicyDecision::Replace {
+                        mutated_params,
+                        result: rule_to_result(rule, tool_id, profile_id),
+                    };
+                    match asks {
+                        Some(asks) => asked_about(rewritten, asks),
+                        None => rewritten,
+                    }
+                }
                 ArgsMutation::RewriteFailed(reason) => PolicyDecision::Block {
+                    rewritten: None,
                     message: format!("policy replace failed ({reason}); blocking to avoid silent data loss"),
                     result: rule_to_result(rule, tool_id, profile_id),
                 },
             },
-            tool_rules::RuleAction::Classify => PolicyDecision::Allow(Some(rule_to_result(
-                rule,
-                tool_id.clone(),
-                profile_id.clone(),
-            ))),
+            tool_rules::RuleAction::Classify => {
+                classified.get_or_insert_with(|| rule_to_result(rule, tool_id.clone(), profile_id.clone()));
+                continue;
+            }
             // Tool-definition rewrite actions don't apply at the MCP
             // tools/call evaluation phase.
             tool_rules::RuleAction::Substitute { .. }
             | tool_rules::RuleAction::InterceptOnly { .. } => continue,
         };
     }
-    PolicyDecision::Allow(if tool_id.is_some() {
-        Some(synthetic_unknown(tool_id, profile_id))
-    } else {
-        None
-    })
+    if let Some(asks) = asks {
+        return PolicyDecision::Ask { result: asks, mutated_params: None };
+    }
+    PolicyDecision::Allow(classified.or_else(|| tool_id.is_some().then(|| synthetic_unknown(tool_id, profile_id))))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -465,14 +555,17 @@ fn finish_uri_decision(
     uri: &str,
     virt_prefix: Option<&str>,
 ) -> PolicyDecision {
+    let mut classified = None;
     for rule in scoped {
         if !tool_rules::evaluate(rule, resolver) {
             continue;
         }
         return match &rule.action {
-            tool_rules::RuleAction::Block => PolicyDecision::Block {
+            // `validate` accepts a question about a tool call alone.
+            tool_rules::RuleAction::Block | tool_rules::RuleAction::Ask => PolicyDecision::Block {
+                rewritten: None,
                 message: format_block_message(rule, "resource"),
-                result: rule_to_result(rule, resource_id, profile_id),
+                result: RiskResult { action: "block".to_string(), ..rule_to_result(rule, resource_id, profile_id) },
             },
             tool_rules::RuleAction::Replace { .. } => {
                 // For resource_reads, Replace rewrites the URI itself by
@@ -488,20 +581,15 @@ fn finish_uri_decision(
                     result: rule_to_result(rule, resource_id, profile_id),
                 }
             }
-            tool_rules::RuleAction::Classify => PolicyDecision::Allow(Some(rule_to_result(
-                rule,
-                resource_id.clone(),
-                profile_id.clone(),
-            ))),
+            tool_rules::RuleAction::Classify => {
+                classified.get_or_insert_with(|| rule_to_result(rule, resource_id.clone(), profile_id.clone()));
+                continue;
+            }
             tool_rules::RuleAction::Substitute { .. }
             | tool_rules::RuleAction::InterceptOnly { .. } => continue,
         };
     }
-    PolicyDecision::Allow(if resource_id.is_some() {
-        Some(synthetic_unknown(resource_id, profile_id))
-    } else {
-        None
-    })
+    PolicyDecision::Allow(classified.or_else(|| resource_id.is_some().then(|| synthetic_unknown(resource_id, profile_id))))
 }
 
 fn finish_prompt_decision(
@@ -512,14 +600,17 @@ fn finish_prompt_decision(
     params: &Value,
     arguments: Option<&Value>,
 ) -> PolicyDecision {
+    let mut classified = None;
     for rule in scoped {
         if !tool_rules::evaluate(rule, resolver) {
             continue;
         }
         return match &rule.action {
-            tool_rules::RuleAction::Block => PolicyDecision::Block {
+            // `validate` accepts a question about a tool call alone.
+            tool_rules::RuleAction::Block | tool_rules::RuleAction::Ask => PolicyDecision::Block {
+                rewritten: None,
                 message: format_block_message(rule, "prompt"),
-                result: rule_to_result(rule, prompt_id, profile_id),
+                result: RiskResult { action: "block".to_string(), ..rule_to_result(rule, prompt_id, profile_id) },
             },
             tool_rules::RuleAction::Replace { .. } => match mutate_prompt_args(params, arguments, &rule.action) {
                 ArgsMutation::Mutated(mutated_params) => PolicyDecision::Replace {
@@ -527,24 +618,20 @@ fn finish_prompt_decision(
                     result: rule_to_result(rule, prompt_id, profile_id),
                 },
                 ArgsMutation::RewriteFailed(reason) => PolicyDecision::Block {
+                    rewritten: None,
                     message: format!("policy replace failed ({reason}); blocking to avoid silent data loss"),
                     result: rule_to_result(rule, prompt_id, profile_id),
                 },
             },
-            tool_rules::RuleAction::Classify => PolicyDecision::Allow(Some(rule_to_result(
-                rule,
-                prompt_id.clone(),
-                profile_id.clone(),
-            ))),
+            tool_rules::RuleAction::Classify => {
+                classified.get_or_insert_with(|| rule_to_result(rule, prompt_id.clone(), profile_id.clone()));
+                continue;
+            }
             tool_rules::RuleAction::Substitute { .. }
             | tool_rules::RuleAction::InterceptOnly { .. } => continue,
         };
     }
-    PolicyDecision::Allow(if prompt_id.is_some() {
-        Some(synthetic_unknown(prompt_id, profile_id))
-    } else {
-        None
-    })
+    PolicyDecision::Allow(classified.or_else(|| prompt_id.is_some().then(|| synthetic_unknown(prompt_id, profile_id))))
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────
@@ -561,6 +648,8 @@ fn rule_to_result(rule: &Rule, tool_id: Option<String>, profile_id: Option<Strin
         tool_id,
         not_applied: false,
         would_rewrite: None,
+        asked: None,
+        rewritten_by: None,
     }
 }
 
@@ -576,6 +665,8 @@ fn synthetic_unknown(tool_id: Option<String>, profile_id: Option<String>) -> Ris
         tool_id,
         not_applied: false,
         would_rewrite: None,
+        asked: None,
+        rewritten_by: None,
     }
 }
 
@@ -597,6 +688,7 @@ fn action_str(a: &tool_rules::RuleAction) -> String {
     match a {
         tool_rules::RuleAction::Classify => "classify".to_string(),
         tool_rules::RuleAction::Block => "block".to_string(),
+        tool_rules::RuleAction::Ask => "ask".to_string(),
         tool_rules::RuleAction::Replace { .. } => "replace".to_string(),
         tool_rules::RuleAction::Substitute { .. } => "substitute".to_string(),
         tool_rules::RuleAction::InterceptOnly { .. } => "intercept_only".to_string(),
@@ -967,7 +1059,7 @@ mod tests {
                 json!({"ref": {"type": "ref/prompt", "name": "gh__guide"}, "argument": {"name": "topic", "value": "x"}}),
             );
             match evaluate_request(&ctx, &complete, &routes) {
-                PolicyDecision::Block { result, message } => {
+                PolicyDecision::Block { result, message, .. } => {
                     assert_eq!(result.action, "block");
                     assert!(message.starts_with("completion blocked by policy (ASI-PR-3)"), "{message}");
                 }
@@ -1091,6 +1183,109 @@ mod tests {
             PolicyDecision::Allow(_) => {}
             other => panic!("expected Allow, got {other:?}"),
         }
+    }
+
+    /// A classification listed before a block labels the call, never hides it.
+    #[test]
+    fn a_classification_never_hides_a_later_block() {
+        let mut classify = rule_block_tool_id("ASI-CL-1", "read_file");
+        classify.action = RuleAction::Classify;
+        let block = rule_block_tool_id("ASI-BL-1", "read_file");
+        let profiles = FieldProfileSet::new(vec![fp("read_file", "read_file", Some("fs"))]);
+        let req = make_request("tools/call", json!({"name": "read_file"}));
+        let ctx = PolicyContext { field_profiles: Some(&profiles), rules: &[classify, block], mcp_server: "fs", app_id: None };
+        match evaluate_request(&ctx, &req, &[]) {
+            PolicyDecision::Block { result, .. } => assert_eq!(result.id.as_deref(), Some("ASI-BL-1")),
+            other => panic!("expected a block, got {other:?}"),
+        }
+    }
+
+    fn rule_doing(id: &str, action: RuleAction) -> Rule {
+        Rule { action, ..rule_block_tool_id(id, "send") }
+    }
+
+    fn rewrite() -> RuleAction {
+        RuleAction::Replace { regex: Some("secret".into()), with: Some("hidden".into()), drop: false }
+    }
+
+    fn decide_send(rules: &[Rule]) -> PolicyDecision {
+        let profiles = FieldProfileSet::new(vec![fp("send", "send", Some("mail"))]);
+        let req = make_request("tools/call", json!({"name": "send", "arguments": {"command": "secret"}}));
+        let ctx = PolicyContext { field_profiles: Some(&profiles), rules, mcp_server: "mail", app_id: None };
+        evaluate_request(&ctx, &req, &[])
+    }
+
+    /// A question never opens what a block closes, whichever is read first, and a
+    /// classification hides no question.
+    #[test]
+    fn a_block_wins_over_a_question_in_either_order() {
+        let ask = || rule_doing("ASK", RuleAction::Ask);
+        let block = || rule_doing("BLOCK", RuleAction::Block);
+        let replace = || rule_doing("REWRITE", rewrite());
+        for (rules, recorded) in [
+            (vec![ask(), block()], None),
+            (vec![block(), ask()], None),
+            // A rewrite between them, or before both, hides the block from neither,
+            // and what it takes out stays out of what is recorded.
+            (vec![ask(), replace(), block()], Some("hidden")),
+            (vec![replace(), ask(), block()], Some("hidden")),
+            (vec![replace(), block(), ask()], Some("hidden")),
+        ] {
+            match decide_send(&rules) {
+                PolicyDecision::Block { result, rewritten, .. } => {
+                    assert_eq!(result.id.as_deref(), Some("BLOCK"));
+                    let rewritten = rewritten.as_ref().and_then(|p| p["arguments"]["command"].as_str());
+                    assert_eq!(rewritten, recorded);
+                }
+                other => panic!("expected a block, got {other:?}"),
+            }
+        }
+        match decide_send(&[rule_doing("LABEL", RuleAction::Classify), ask(), rule_doing("LATER", RuleAction::Ask)]) {
+            PolicyDecision::Ask { result, mutated_params: None } => {
+                assert_eq!((result.id.as_deref(), result.action.as_str()), (Some("ASK"), "ask"));
+                assert_eq!((result.asked, result.rewritten_by), (None, None));
+            }
+            other => panic!("expected a question, got {other:?}"),
+        }
+    }
+
+    /// The person approves the call that is sent: a rewrite is applied before the
+    /// question, and hides none, whichever rule is read first.
+    #[test]
+    fn a_question_is_about_the_rewritten_call_in_either_order() {
+        let ask = || rule_doing("ASK", RuleAction::Ask);
+        let replace = || rule_doing("REWRITE", rewrite());
+        for rules in [vec![ask(), replace()], vec![replace(), ask()]] {
+            match decide_send(&rules) {
+                PolicyDecision::Ask { result, mutated_params: Some(sent) } => {
+                    assert_eq!(result.id.as_deref(), Some("ASK"));
+                    assert_eq!(result.rewritten_by.as_deref(), Some("REWRITE"));
+                    assert_eq!(sent["arguments"]["command"], "hidden");
+                }
+                other => panic!("expected a question about the rewritten call, got {other:?}"),
+            }
+        }
+        // Without the question, the rewrite alone.
+        assert_matches!(decide_send(&[replace()]), PolicyDecision::Replace { .. });
+        // A question that does not match this call changes nothing.
+        let elsewhere = Rule { action: RuleAction::Ask, ..rule_block_tool_id("ASK", "other") };
+        assert_matches!(decide_send(&[replace(), elsewhere]), PolicyDecision::Replace { .. });
+    }
+
+    #[test]
+    fn observing_a_question_lets_the_call_through_as_sent_and_says_so() {
+        use streamscope_core::audit::AskOutcome;
+        use streamscope_core::config::tool_enforcement::ToolEnforcement;
+        let rules = [rule_doing("ASK", RuleAction::Ask), rule_doing("REWRITE", rewrite())];
+        match decide_send(&rules).under(ToolEnforcement::Observe) {
+            PolicyDecision::Allow(Some(result)) => {
+                assert!(result.not_applied);
+                assert_eq!((result.action.as_str(), result.asked), ("ask", Some(AskOutcome::NotApplied)));
+                assert_eq!(result.would_rewrite.expect("the rewrite")["arguments"]["command"], "hidden");
+            }
+            other => panic!("expected an observed allow, got {other:?}"),
+        }
+        assert_matches!(decide_send(&rules).under(ToolEnforcement::Enforce), PolicyDecision::Ask { .. });
     }
 
     #[test]

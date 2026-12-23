@@ -1,4 +1,6 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { page } from '$app/state';
@@ -145,7 +147,7 @@
         <span class="font-mono">{response.total_breakdown.revoked + response.total_breakdown.expired}</span> revoked-or-expired
       </p>
     {:else}
-      <p>Loading…</p>
+      <div class="w-64"><Skeleton variant="text" count={1} /></div>
     {/if}
   </div>
 
@@ -155,6 +157,7 @@
       <input
         bind:value={filters.values.q}
         placeholder="Filter by jti or scope…"
+        aria-label="Filter by jti or scope"
         class="flex-1 min-w-50 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary)"
       />
       <SelectInput bind:value={filters.values.client_id} fluid={false}>
@@ -187,16 +190,12 @@
   </div>
 
   <!-- Error -->
-  {#if error}
-    <div class="bg-(--error-bg) border border-(--error-border) rounded-lg p-3 text-sm text-(--error-text)">
-      {error}
-    </div>
-  {/if}
+  <FormError message={error} />
 
   <!-- Table -->
   <div class="card overflow-hidden">
     {#if loading && !response}
-      <div class="px-5 py-12 text-center text-sm text-(--text-secondary)">Loading tokens…</div>
+      <div class="px-5 py-4"><Skeleton count={6} /></div>
     {:else if response && response.items.length === 0}
       <div class="px-5 py-12 text-center text-sm text-(--text-secondary)">No tokens match these filters</div>
     {:else if response}
@@ -221,7 +220,7 @@
               <td class="px-5 py-2.5 text-(--text-primary)">{token.client_name ?? token.client_id}</td>
               <td class="px-5 py-2.5 font-mono text-xs">{token.virtual_server_slug ?? audienceForVs(token.virtual_server_id)}</td>
               <td class="px-5 py-2.5 text-xs">{token.user_email}</td>
-              <td class="px-5 py-2.5 font-mono text-xs text-(--text-secondary)">{token.scope || '—'}</td>
+              <td class="px-5 py-2.5 font-mono text-xs text-(--text-secondary)">{token.scope || '--'}</td>
               <td class="px-5 py-2.5 text-xs text-(--text-secondary)">{formatTimeAgo(token.issued_at)}</td>
               <td class="px-5 py-2.5">
                 <span

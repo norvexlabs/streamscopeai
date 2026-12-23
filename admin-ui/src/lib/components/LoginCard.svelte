@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { fromAction } from 'svelte/attachments';
   import { enhance } from '$app/forms';
   import { page } from '$app/state';
@@ -100,11 +101,7 @@
     {:else if tenant?.auth_mode === 'oidc'}
       <div class="card p-6">
         <h2 class="text-lg font-semibold text-(--text-primary) mb-6">{tenant.name}</h2>
-        {#if failureLabel}
-          <div class="mb-4 p-3 rounded-lg bg-(--error-bg) border border-(--error)/20 text-sm text-(--error)">
-            {failureLabel}
-          </div>
-        {/if}
+        <FormError message={failureLabel} class="mb-4" />
         <a href={oidcHref} data-sveltekit-reload
           class="block w-full py-2.5 rounded-lg bg-(--accent) text-(--accent-fg) text-sm font-medium text-center
                  hover:bg-(--accent-hover) transition-colors">
@@ -122,9 +119,7 @@
         </h2>
 
         {#if form?.error}
-          <div class="mb-4 p-3 rounded-lg bg-(--error-bg) border border-(--error)/20 text-sm text-(--error)">
-            {form.error}
-          </div>
+          <FormError message={form.error} class="mb-4" />
         {/if}
 
         <form method="POST" {@attach fromAction(enhance, () => () => {

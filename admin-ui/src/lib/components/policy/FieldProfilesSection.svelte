@@ -1,9 +1,11 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import type { components } from '#lib/generated/api-types.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
   import FieldProfileEditModal from '#lib/components/FieldProfileEditModal.svelte';
   import Modal from '#lib/components/Modal.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
@@ -161,20 +163,16 @@
   form. Built-in profiles ship for major coding agents and the most-used MCP servers; add custom entries for in-house tools.
 </p>
 
-{#if profilesError}
-  <div class="p-3 rounded-lg bg-(--error-bg) text-(--error) text-sm">{profilesError}</div>
-{/if}
-{#if profilesSuccess}
-  <div class="p-3 rounded-lg bg-(--success-bg) text-(--tag-teal-text) text-sm">{profilesSuccess}</div>
-{/if}
+<FormError message={profilesError} />
+<FormError severity="success" message={profilesSuccess} />
 
 <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
   <div class="flex flex-wrap items-center gap-2">
     <div class="w-64">
-      <TextInput type="search" bind:value={profileFilterQ} placeholder="Search id / pattern / field…" />
+      <TextInput type="search" bind:value={profileFilterQ} placeholder="Search id / pattern / field…" aria-label="Search field profiles" />
     </div>
     <div>
-      <SelectInput bind:value={profileFilterNorm} fluid={false}>
+      <SelectInput bind:value={profileFilterNorm} fluid={false} aria-label="Normaliser">
         <option value="">All normalisers</option>
         <option value="shell">shell</option>
         <option value="url">url</option>
@@ -195,6 +193,7 @@
   </div>
   <div class="flex items-center gap-2">
     <button onclick={() => { showDiscoveryPanel = !showDiscoveryPanel; if (showDiscoveryPanel && discoveredFields.length === 0) void loadDiscoveredFields(); }}
+      aria-expanded={showDiscoveryPanel}
       class="px-3 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors">
       {showDiscoveryPanel ? 'Hide' : 'Discover from traffic'}
     </button>
@@ -203,7 +202,7 @@
       Reset built-ins
     </button>
     <button onclick={() => openCreateProfile()}
-      class="px-3 py-2 text-sm bg-(--accent) text-(--accent-fg) rounded-lg hover:bg-(--accent-hover) transition-colors">
+      class="btn-primary px-3">
       + New profile
     </button>
   </div>
@@ -254,10 +253,7 @@
 {/if}
 
 {#if profilesLoading && fieldProfiles.length === 0}
-  <div class="flex items-center gap-3 py-12 justify-center text-(--text-secondary)">
-    <div class="w-5 h-5 border-2 border-(--accent) border-t-transparent rounded-full animate-spin"></div>
-    Loading field profiles…
-  </div>
+  <Skeleton variant="row" />
 {:else if filteredProfiles.length === 0}
   <div class="text-center py-12 text-(--text-secondary)">No profiles match the current filters.</div>
 {:else}
@@ -267,7 +263,7 @@
         <div class="flex items-start gap-3">
           <div class="flex-1 min-w-0">
             <div class="flex items-center gap-2 flex-wrap">
-              <span class="text-xs font-mono px-1.5 py-0.5 rounded-sm bg-(--tag-teal-bg) text-(--tag-teal-text)">{p.tool_id ?? '—'}</span>
+              <span class="text-xs font-mono px-1.5 py-0.5 rounded-sm bg-(--tag-teal-bg) text-(--tag-teal-text)">{p.tool_id ?? '--'}</span>
               <span class="font-mono text-sm text-(--text-primary)">{p.tool_pattern}</span>
               <span class="text-(--text-secondary)">·</span>
               <span class="font-mono text-xs text-(--text-secondary)">arg.{p.field}</span>
@@ -323,9 +319,7 @@
   <div class="py-2 space-y-3 text-sm">
     <p>Delete profile <strong>{deletingProfile?.tool_pattern}.{deletingProfile?.field}</strong>?</p>
     {#if deletingProfile?.is_builtin}
-      <div class="p-3 rounded-lg bg-(--warning-bg) text-(--warning) text-xs">
-        Built-in profile — deleting it marks it as removed so startup sync won't resurrect it. Restore via "Reset built-ins".
-      </div>
+      <FormError severity="warning" message={'Built-in profile — deleting it marks it as removed so startup sync won\'t resurrect it. Restore via "Reset built-ins".'} />
     {/if}
     <p class="text-xs text-(--text-secondary)">Rules referencing <code>arg.{deletingProfile?.field}</code> on matching tools will fall back to raw (un-normalised) matching.</p>
   </div>
@@ -353,7 +347,7 @@
       <button type="button" onclick={() => profileResetModalOpen = false}
         class="px-4 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors">Cancel</button>
       <button type="button" disabled={profileResetRunning} onclick={runProfileReset}
-        class="px-4 py-2 bg-(--accent) text-(--accent-fg) text-sm rounded-lg hover:bg-(--accent-hover) transition-colors disabled:opacity-60">
+        class="btn-primary">
         {profileResetRunning ? 'Restoring…' : 'Restore'}
       </button>
     </div>

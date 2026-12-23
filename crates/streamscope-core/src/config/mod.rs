@@ -14,8 +14,10 @@ pub mod loop_guard;
 pub mod qos;
 pub mod mcp;
 pub mod model_map;
+pub mod shell_commands;
 pub mod tool_enforcement;
 pub mod tool_names;
+pub mod tool_profile_seed;
 pub mod tool_rules;
 pub mod tool_rules_detectors;
 pub mod tool_rules_normalize;
@@ -395,16 +397,18 @@ pub struct TenantConfig {
     /// converted at a guess.
     pub pricing: crate::pricing::PricingSettings,
     /// Resolved guardrail settings pre-bucketed by **guardrail** profile id,
-    /// built once at snapshot load (tenant-wide [`GuardrailBackendSettings`]
-    /// folded with each profile's [`GuardrailPolicy`] via
-    /// [`crate::guardrail::GuardrailSettings::resolve`]). Resolved per request
+    /// built once at snapshot load: the tenant's classifier with each profile's
+    /// values, the Default's locks applied
+    /// ([`crate::guardrail::GuardrailSettings::resolve`]). Resolved per request
     /// via [`Self::effective_guardrail`].
     pub guardrail_by_profile: HashMap<uuid::Uuid, crate::guardrail::GuardrailSettings>,
     /// Fallback resolved guardrail for a workspace that resolves to no guardrail
     /// profile (degenerate / SYSTEM — seeding always creates a default guardrail
-    /// profile, so this is a safety net). Backend folded with the default
-    /// profile's policy (or [`crate::guardrail::GuardrailPolicy::default`]).
+    /// profile, so this is a safety net): the Default profile's.
     pub guardrail_default: crate::guardrail::GuardrailSettings,
+    /// The guardrail of a workspace whose profile is `Off`: the checks the
+    /// Default profile locks, and nothing else.
+    pub guardrail_off: crate::guardrail::GuardrailSettings,
     /// **Resolved** public URL of the proxy gateway for this tenant — the
     /// admin-api collapses the SYSTEM-default-with-tenant-override layering
     /// into a single value at snapshot time. Used by MCP spec-OAuth to
@@ -428,6 +432,9 @@ pub struct TenantConfig {
     /// Used as the workspace binding for contexts minted without an API key
     /// (spec-OAuth JWTs). `None` until the snapshot carries it.
     pub default_workspace_id: Option<uuid::Uuid>,
+    /// The tenant's Agent workspace: no guardrail check runs in it while its
+    /// profile is `Off`, a locked one included.
+    pub agent_workspace_id: Option<uuid::Uuid>,
     /// Every live `sk-`/`vk-` key of the tenant, by the raw SHA-256 of the key
     /// ([`crate::auth::virtual_key::key_digest`]).
     ///
@@ -499,10 +506,12 @@ impl Default for TenantConfig {
             cache: crate::proxy::response_cache::CacheSettings::default(),
             guardrail_by_profile: HashMap::new(),
             guardrail_default: crate::guardrail::GuardrailSettings::default(),
+            guardrail_off: crate::guardrail::GuardrailSettings::disabled(),
             proxy_public_url: None,
             admin_public_url: None,
             api_public_url: None,
             default_workspace_id: None,
+            agent_workspace_id: None,
             keys: HashMap::new(),
             apps: None,
             credentials: crate::config::credentials::ServerCredentials::default(),
@@ -667,19 +676,19 @@ impl TenantConfig {
     /// [`Self::guardrail_by_profile`] map. Falls back to
     /// [`Self::guardrail_default`] when no guardrail profile resolves or its
     /// bucket is absent — a safety net (seeding always creates a default guardrail
-    /// profile). Borrows; the backend↔policy fold happens once at snapshot load.
+    /// profile). An `Off` workspace runs the locked checks
+    /// ([`Self::guardrail_off`]) — but the Agent workspace none, whatever is
+    /// locked: its traffic quotes what the checks look for. Borrows; every value
+    /// is settled once, at snapshot load.
     pub fn effective_guardrail(
         &self,
         workspace_id: uuid::Uuid,
     ) -> &crate::guardrail::GuardrailSettings {
-        /// A fully-inert guardrail (`enabled:false`, PII off) borrowed for the
-        /// explicit-`Off` case — distinct from `guardrail_default`, which folds
-        /// the tenant's default *policy* (PII may be on). `'static` coerces to
-        /// the `&self` return lifetime.
         static GUARDRAIL_OFF: std::sync::LazyLock<crate::guardrail::GuardrailSettings> =
             std::sync::LazyLock::new(crate::guardrail::GuardrailSettings::disabled);
         match self.effective_profile(workspace_id, ProfileKind::Guardrail) {
-            EffectiveProfile::Off => &GUARDRAIL_OFF,
+            EffectiveProfile::Off if self.agent_workspace_id == Some(workspace_id) => &GUARDRAIL_OFF,
+            EffectiveProfile::Off => &self.guardrail_off,
             EffectiveProfile::Use(pid) => self
                 .guardrail_by_profile
                 .get(&pid)
@@ -1355,9 +1364,30 @@ mod profile_kind_tests {
         assert!(cfg.effective_tool_rules(ws, Default::default()).is_empty());
         // Off → a fully-inert guardrail, never the (possibly PII-on) default.
         let g = cfg.effective_guardrail(ws);
-        assert!(!g.enabled);
-        assert!(!g.is_active());
-        assert!(!g.pii.enabled);
+        assert_eq!(g, &crate::guardrail::GuardrailSettings::disabled());
+        assert!(!g.request_checks().any());
+        assert!(cfg.guardrail_default.request_checks().any(), "which the default is not");
+    }
+
+    /// An `Off` workspace runs what the Default locks; the Agent workspace,
+    /// `Off` too, runs nothing.
+    #[test]
+    fn an_off_workspace_runs_the_locked_checks_but_the_agents_none() {
+        use crate::guardrail::{settings::fixture, CheckKind, CheckMode, Checkpoint, GuardrailFailMode, GuardrailSettings};
+        let (ws, agent) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let locked = fixture::only(
+            &fixture::at("http://c.test"),
+            &[(CheckKind::Injection, Checkpoint::UserMessages, CheckMode::Enforce, GuardrailFailMode::Closed)],
+        );
+        let mut cfg = TenantConfig { guardrail_off: locked.clone(), agent_workspace_id: Some(agent), ..Default::default() };
+        for id in [ws, agent] {
+            cfg.workspace_profiles.insert((id, ProfileKind::Guardrail), WorkspaceProfile::Off);
+        }
+        assert_eq!(cfg.effective_guardrail(ws), &locked);
+        assert_eq!(cfg.effective_guardrail(agent), &GuardrailSettings::disabled());
+        // With no agent workspace known, no workspace is taken for it.
+        cfg.agent_workspace_id = None;
+        assert_eq!(cfg.effective_guardrail(agent), &locked);
     }
 
     #[test]

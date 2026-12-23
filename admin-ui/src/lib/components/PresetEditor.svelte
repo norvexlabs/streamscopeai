@@ -4,6 +4,7 @@
   // same table the proxy applies); each row's result and the sample request
   // come from the gateway's preview action. Nothing here decides what a
   // parameter becomes — the badges show the preview's answer.
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { onMount } from 'svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
@@ -14,7 +15,6 @@
   import TextArea from '#lib/components/forms/TextArea.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import TagBadge, { type TagColor } from '#lib/components/TagBadge.svelte';
-  import Icon from '#lib/components/Icon.svelte';
 
   type PresetResponse = components['schemas']['PresetResponse'];
   type PresetParameters = components['schemas']['PresetParameters'];
@@ -180,7 +180,7 @@
   const fieldLabel = (path: string) => path.split('.').slice(-1)[0];
   const shown = (o: Record<string, unknown> | undefined) => {
     const entries = Object.entries(o ?? {});
-    return entries.length ? entries.map(([, v]) => (typeof v === 'string' ? v : JSON.stringify(v))).join(' · ') : '—';
+    return entries.length ? entries.map(([, v]) => (typeof v === 'string' ? v : JSON.stringify(v))).join(' · ') : '--';
   };
   const developerNote = $derived(
     preview?.reasoning_control === 'client'
@@ -191,7 +191,7 @@
 
 <div class="border border-(--border) rounded-lg p-4 space-y-4" data-testid="preset-editor">
   {#if loadError}
-    <p class="text-sm text-(--error)">{loadError}</p>
+    <FormError message={loadError} />
   {:else if !parameters}
     <p class="text-sm text-(--text-secondary)">Loading parameters…</p>
   {:else}
@@ -294,7 +294,7 @@
                   {/if}
                 </td>
                 <td class="px-3 py-2.5">
-                  {#if result}<TagBadge color={OUTCOME[result].color}>{OUTCOME[result].label}</TagBadge>{:else}<span class="text-xs text-(--text-tertiary)">—</span>{/if}
+                  {#if result}<TagBadge color={OUTCOME[result].color}>{OUTCOME[result].label}</TagBadge>{:else}<span class="text-xs text-(--text-tertiary)">--</span>{/if}
                 </td>
               </tr>
             {/each}
@@ -345,12 +345,7 @@
       </div>
     </details>
 
-    {#if error}
-      <div class="flex items-start gap-2 px-3 py-2 bg-(--error)/10 border border-(--error) rounded-lg">
-        <span class="shrink-0 mt-0.5"><Icon name="errorCircle" size="sm" tone="error" /></span>
-        <p class="text-sm text-(--error)">{error}</p>
-      </div>
-    {/if}
+    <FormError message={error} />
     <div class="flex justify-end gap-2">
       <button type="button" onclick={oncancel} class="px-3 py-1.5 border border-(--border) rounded-lg text-sm text-(--text-secondary) hover:text-(--text-primary) transition-colors">Cancel</button>
       <button type="button" onclick={save} disabled={saving} data-testid="preset-save" class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium disabled:opacity-50 transition-colors">

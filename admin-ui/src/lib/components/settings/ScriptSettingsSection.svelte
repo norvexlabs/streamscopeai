@@ -1,6 +1,7 @@
 <script lang="ts">
   import { adminApi } from '#lib/api-client.js';
   import { extractSettings, extractError, extractErrorCode, updateSettings } from '#lib/api-helpers.js';
+  import StoredForm from '#lib/components/forms/StoredForm.svelte';
   import { toast } from '#lib/toast.svelte.js';
   import { onMount } from 'svelte';
 
@@ -8,14 +9,14 @@
 
   let failMode = $state<FailMode>('open');
   let settingsLoading = $state(true);
+  let loadError = $state('');
   let savingFailMode = $state(false);
 
   async function loadSettings() {
     settingsLoading = true;
     const { data, error: err } = await adminApi.GET('/api/v1/admin/settings');
-    if (err) {
-      toast.error('Failed to load settings', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
-    } else if (data) {
+    loadError = err ? extractError(err) : '';
+    if (data) {
       const s = extractSettings(data);
       failMode = s.script_fail_mode === 'closed' ? 'closed' : 'open';
     }
@@ -49,9 +50,7 @@
       </p>
     </div>
 
-    {#if settingsLoading}
-      <span class="text-xs text-(--text-secondary)">Loading…</span>
-    {:else}
+    <StoredForm loading={settingsLoading} error={loadError} onretry={loadSettings}>
       <div class="space-y-2" role="radiogroup" aria-label="Script fail mode">
         <button
           type="button"
@@ -111,6 +110,6 @@
           </div>
         </button>
       </div>
-    {/if}
+    </StoredForm>
   </div>
 </div>

@@ -7,7 +7,9 @@
   import AgentSettingsSection from '#lib/components/settings/AgentSettingsSection.svelte';
   import CacheSettingsSection from '#lib/components/settings/CacheSettingsSection.svelte';
   import QosSettingsSection from '#lib/components/settings/QosSettingsSection.svelte';
-  import GuardrailSettingsSection from '#lib/components/settings/GuardrailSettingsSection.svelte';
+  import DetectorsSection from '#lib/components/guardrail/DetectorsSection.svelte';
+  import QuestionsSection from '#lib/components/guardrail/QuestionsSection.svelte';
+  import GuardrailTenantSettings from '#lib/components/guardrail/GuardrailTenantSettings.svelte';
   import AdvancedSettingsSection from '#lib/components/settings/AdvancedSettingsSection.svelte';
   import EgressSettingsSection from '#lib/components/settings/EgressSettingsSection.svelte';
   import DefaultsSettingsSection from '#lib/components/settings/DefaultsSettingsSection.svelte';
@@ -112,7 +114,11 @@
     {:else if active === 'agents'}
       <AgentSettingsSection />
     {:else if active === 'guardrail'}
-      <GuardrailSettingsSection />
+      <div class="space-y-8 max-w-4xl">
+        <section><DetectorsSection /></section>
+        <section><QuestionsSection /></section>
+        <GuardrailTenantSettings />
+      </div>
     {:else if active === 'cache'}
       <CacheSettingsSection />
     {:else if active === 'priority'}

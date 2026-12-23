@@ -21,7 +21,9 @@
           ? m.event_guardrail_error()
           : guardrail.category === 'jailbreak'
             ? m.event_jailbreak()
-            : m.event_injection(),
+            : guardrail.category === 'policy'
+              ? m.event_policy()
+              : m.event_injection(),
   );
 </script>
 

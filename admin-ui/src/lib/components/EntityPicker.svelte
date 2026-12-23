@@ -23,6 +23,7 @@
     search,
     value = $bindable(null),
     placeholder = 'Search…',
+    label,
     disabled = false,
     emptyText = 'No matches',
     onselect,
@@ -32,6 +33,8 @@
     /** Currently-selected item (bindable). */
     value?: PickerItem | null;
     placeholder?: string;
+    /** Its name for a screen reader. */
+    label: string;
     disabled?: boolean;
     emptyText?: string;
     onselect?: (item: PickerItem | null) => void;
@@ -135,6 +138,7 @@
       aria-controls="entity-picker-list"
       autocomplete="off"
       {placeholder}
+      aria-label={label}
       {disabled}
       oninput={onInput}
       onfocus={onFocus}

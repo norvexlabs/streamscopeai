@@ -74,3 +74,17 @@ pub async fn read_body_capped_admitted<E>(
     }
     Ok(buf.freeze())
 }
+
+/// Reduce a reqwest error to a short, body-free description safe to
+/// surface.
+pub(crate) fn sanitize_reqwest(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        "timeout".to_string()
+    } else if e.is_connect() {
+        "connection failed".to_string()
+    } else if e.is_decode() {
+        "decode error".to_string()
+    } else {
+        "request failed".to_string()
+    }
+}

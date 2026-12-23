@@ -4,7 +4,8 @@
 //! description counts each distinct word once, from its first
 //! [`DESCRIPTION_CHARS`]: text stuffed with keywords cannot outrank a name.
 //! A request that only reads never gets a tool that deletes ahead of one that
-//! does not, and prefers a tool that reads to one that writes.
+//! does not, and prefers a tool that reads to one that writes. The verb that asks
+//! to see something counts little beside the thing to see ([`LOOKING`]).
 
 use std::collections::HashMap;
 
@@ -17,6 +18,8 @@ const B: f64 = 0.75;
 const WRITES_FOR_A_READ: f64 = 0.5;
 /// What a word found through [`SYNONYMS`] counts, against the word itself.
 const SYNONYM: f64 = 0.6;
+/// What a word of [`LOOKING`] counts beside a word that says what is looked for.
+const LOOKS: f64 = 0.2;
 
 const WEIGHTS: [f64; 5] = [3.0, 2.0, 1.5, 1.0, 1.0];
 
@@ -76,6 +79,14 @@ const ACTING: &[&str] = &[
 const READING: &[&str] = &[
     "get", "read", "list", "show", "find", "search", "view", "fetch", "look", "lookup", "check", "what", "which", "who",
     "when", "where", "how", "query", "count", "lire", "lister", "afficher", "chercher", "trouver", "voir", "quel", "quelle",
+];
+
+/// Verbs that all ask to be shown something, and `all`. Which of them a request
+/// uses says little: what one server lists, the next one searches (`list my
+/// repositories`, `search_repositories`).
+const LOOKING: &[&str] = &[
+    "get", "list", "all", "show", "find", "search", "view", "fetch", "read", "lookup", "lire", "lister", "afficher",
+    "chercher", "trouver", "voir",
 ];
 
 const STOP: &[&str] = &[
@@ -148,6 +159,8 @@ fn fields(tool: &ToolText<'_>) -> [Vec<String>; 5] {
 fn scores(terms: &[&str], tools: &[[Vec<String>; 5]], only_reads: bool) -> Vec<f64> {
     // In a request that reads, `open` and `new` describe what is read.
     let synonyms = |term: &str| synonyms(term).filter(move |_| !(only_reads && matches!(term, "open" | "new"))).collect::<Vec<_>>();
+    let says_what = terms.iter().any(|t| !LOOKING.contains(t));
+    let weight = |term: &str| if says_what && LOOKING.contains(&term) { LOOKS } else { 1.0 };
     let count = tools.len() as f64;
     let average: Vec<f64> =
         (0..5).map(|f| tools.iter().map(|t| t[f].len()).sum::<usize>() as f64 / count.max(1.0)).collect();
@@ -176,7 +189,7 @@ fn scores(terms: &[&str], tools: &[[Vec<String>; 5]], only_reads: bool) -> Vec<f
                         rarity * found
                     };
                     let through = synonyms(term).into_iter().map(one).fold(0.0, f64::max) * SYNONYM;
-                    one(term).max(through)
+                    weight(term) * one(term).max(through)
                 })
                 .sum()
         })
@@ -257,7 +270,7 @@ fn singular(word: &str) -> String {
 }
 
 /// Lower case, without the accents of Western European languages.
-fn fold(text: &str) -> String {
+pub(super) fn fold(text: &str) -> String {
     text.chars()
         .flat_map(char::to_lowercase)
         .map(|c| match c {
@@ -373,7 +386,7 @@ mod tests {
 
     #[test]
     fn a_listed_word_is_one_a_text_can_hold() {
-        let lists = SYNONYMS.iter().copied().chain([DESTRUCTIVE, WRITING, ACTING, READING]);
+        let lists = SYNONYMS.iter().copied().chain([DESTRUCTIVE, WRITING, ACTING, READING, LOOKING]);
         for word in lists.flatten() {
             assert_eq!(words(word, 9), [*word]);
         }
@@ -385,6 +398,17 @@ mod tests {
         for query in ["create a hubspot contact", "create a HubSpot contact"] {
             assert_eq!(rank(query, &tools, 1), [1], "{query}");
         }
+    }
+
+    #[test]
+    fn the_thing_looked_for_counts_more_than_the_verb() {
+        let tools = [tool("S", "list_tags", "List the tags of a repository"), tool("S", "search_repositories", "Find repositories")];
+        for query in ["list my repositories", "get all repositories", "lister les repos"] {
+            assert_eq!(rank(query, &tools, 5), [1, 0], "{query}");
+        }
+        // Alone, the verb is all there is to go by.
+        assert_eq!(rank("list", &tools, 5), [0]);
+        assert_eq!(rank("list all", &tools, 5), [0]);
     }
 
     #[test]

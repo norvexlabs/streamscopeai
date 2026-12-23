@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Callout from '#lib/components/Callout.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode, extractInheritedDefaults } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
@@ -7,13 +8,13 @@
   import { drillTargetHref } from '#lib/deeplinks.js';
   import { consoleScope, workspaceIdsQuery } from '#lib/scope.svelte.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
-  import { formatCount, formatDuration } from '#lib/formatters.js';
+  import { formatCount, formatDateTime, formatDuration } from '#lib/formatters.js';
   import type { A2aAgentRow } from '#lib/api-types.js';
   import type { components } from '#lib/generated/api-types.js';
   import Page from '#lib/components/page/Page.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
-  import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
+  import Switch from '#lib/components/forms/Switch.svelte';
   import Modal from '#lib/components/Modal.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
@@ -121,16 +122,19 @@
     return caps?.streaming === true;
   }
 
-  async function toggleEnabled(row: A2aAgentRow, enabled: boolean) {
+  async function toggleEnabled(row: A2aAgentRow, enabled: boolean): Promise<boolean> {
     const { error } = await adminApi.PATCH('/api/v1/admin/a2a/agents/{id}', {
       params: { path: { id: row.id } },
       body: { enabled },
     });
     if (error) {
       reportError(`Failed to ${enabled ? 'enable' : 'disable'} agent`, error);
-      return;
+      return false;
     }
+    // Shown at once: the read below can take a while, or fail.
+    agents = agents.map((a) => (a.id === row.id ? { ...a, enabled } : a));
     void loadAgents();
+    return true;
   }
 
   /** A refresh whose card gives an address on another host: the gateway's words,
@@ -200,9 +204,7 @@
 {#if loading}
   <div class="text-sm text-(--text-secondary) py-8 text-center">Loading…</div>
 {:else if loadError}
-  <div class="bg-(--error-bg) border border-(--error-border) text-(--error-text) p-3 rounded-lg text-sm">
-    {loadError}
-  </div>
+  <Callout severity="error" title={loadError} />
 {:else if agents.length === 0}
   <EmptyState
     title="No A2A agents"
@@ -240,7 +242,7 @@
             <p class="text-xs text-(--text-secondary) mt-1 font-mono truncate">{row.agent_url}</p>
           </div>
           <div class="flex items-center gap-2 shrink-0">
-            <ToggleSetting label="" value={row.enabled} onValueChange={(v) => toggleEnabled(row, v)} />
+            <Switch label="Enable {row.name}" checked={row.enabled} save={(v) => toggleEnabled(row, v)} />
             <button
               onclick={() => refreshCard(row)}
               disabled={refreshingId === row.id}
@@ -299,7 +301,7 @@
             {#if t.p95_latency_ms != null}
               <span>P95 {formatDuration(t.p95_latency_ms)}</span>
             {/if}
-            <span>last used {new Date(t.last_used).toLocaleString()}</span>
+            <span>last used {formatDateTime(t.last_used)}</span>
           {:else}
             <span>No calls in the last 7 days</span>
           {/if}
@@ -339,7 +341,7 @@
         <div class="flex items-center gap-3 text-xs text-(--text-secondary) flex-wrap">
           {#if row.card_fetched_at}
             <span>
-              Card fetched {new Date(row.card_fetched_at).toLocaleString()} from
+              Card fetched {formatDateTime(row.card_fetched_at)} from
               <span class="font-mono">{row.card_url}</span>
             </span>
           {/if}

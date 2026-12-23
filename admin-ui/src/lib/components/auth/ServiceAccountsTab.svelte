@@ -254,7 +254,7 @@
                 >{sa.active_keys}</a>
               </td>
               <td class="px-4 py-3 text-right text-(--text-secondary)">
-                {sa.last_used_at ? formatTimeAgo(sa.last_used_at) : '—'}
+                {sa.last_used_at ? formatTimeAgo(sa.last_used_at) : '--'}
               </td>
               <td class="px-4 py-3 text-right whitespace-nowrap">
                 {#if sa.is_builtin}

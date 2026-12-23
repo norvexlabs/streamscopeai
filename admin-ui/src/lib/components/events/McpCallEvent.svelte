@@ -155,6 +155,7 @@
       type="button"
       class="w-full flex items-center gap-2 px-4 py-2 text-left {canExpand ? 'hover:bg-(--bg-elevated) cursor-pointer transition-colors' : 'cursor-default'}"
       onclick={() => { if (canExpand) expanded = !expanded; }}
+      aria-expanded={canExpand ? expanded : undefined}
       disabled={!canExpand}
     >
       {#if canExpand}
@@ -297,7 +298,7 @@
 
   {#each event.guardrails ?? [] as g, i (i)}
     <div class="border-t border-(--border)">
-      <GuardrailBanner guardrail={g} />
+      <GuardrailBanner guardrail={g} onToolCall />
     </div>
   {/each}
 </div>

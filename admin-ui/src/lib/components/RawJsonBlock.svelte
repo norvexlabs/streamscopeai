@@ -27,7 +27,7 @@
   {/if}
   <pre class="json">{displayText}</pre>
   {#if isLong}
-    <button type="button" class="toggle" onclick={() => (expanded = !expanded)}>
+    <button type="button" class="toggle" aria-expanded={expanded} onclick={() => (expanded = !expanded)}>
       {expanded ? 'Collapse' : `Expand (${byteLen} bytes)`}
     </button>
   {/if}

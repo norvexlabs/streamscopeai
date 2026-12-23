@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode, updateSettings, fetchAllPages } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
@@ -207,9 +208,7 @@
       <p class="text-xs text-(--text-secondary) mt-0.5">An app is named by the client's X-App-Id header, then its Referer, then its User-Agent; a system prompt pattern is tried only when none of those matched. Saved patterns name new traffic; past traffic keeps its app.</p>
     </div>
     <div class="flex items-center gap-2">
-      {#if appSaveError}
-        <span class="text-xs text-(--error)">{appSaveError}</span>
-      {/if}
+      <FormError message={appSaveError} />
       {#if appRegistrySaved}
         <span class="text-xs text-(--success)">Saved</span>
       {/if}

@@ -4,11 +4,13 @@
    * it. A Layered profile also sends what the Default sends; those rules are
    * shown first and are changed on the Default.
    */
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import { untrack } from 'svelte';
   import { page } from '$app/state';
-  import { beforeNavigate } from '$app/navigation';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
+  import { guardUnsaved } from '#lib/draft.svelte.js';
   import { toast } from '#lib/toast.svelte.js';
   import { thref } from '#lib/tenant.js';
   import { KeyedContent } from '#lib/keyedContent.svelte.js';
@@ -75,8 +77,16 @@
     untrack(() => void load(id, withDefault));
   });
 
-  beforeNavigate((nav) => {
-    if (dirty && !saving && !confirm('Leave this profile without saving your changes?')) nav.cancel();
+  function discard() {
+    if (content) rules = structuredClone($state.snapshot(content.saved));
+  }
+
+  // Leaving with unsaved changes asks first, but not while a save runs.
+  guardUnsaved({
+    get dirty() {
+      return dirty && !saving;
+    },
+    discard,
   });
 
   const destination = (id: string) => content?.destinations.find((d) => d.id === id);
@@ -112,9 +122,9 @@
 {/snippet}
 
 {#if loadError}
-  <div class="px-3 py-2 rounded-lg bg-(--error-bg) border border-(--error-border) text-sm text-(--error-text)">{loadError}</div>
+  <FormError message={loadError} />
 {:else if !content}
-  <div class="text-sm text-(--text-secondary)">Loading…</div>
+  <Skeleton variant="card" />
 {:else if content.destinations.length === 0}
   <p class="text-sm text-(--text-secondary)" data-testid="export-no-destination">
     There is no product to send to yet. <a href={thref(slug, '/export?tab=destinations')} class="text-(--accent) hover:underline">Add one first</a>.
@@ -145,7 +155,7 @@
         type="button"
         onclick={() => (rules = [...rules, newRule(content.destinations[0]?.id ?? '')])}
         disabled={saving}
-        class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors disabled:opacity-50"
+        class="btn-primary px-3 py-1.5 text-xs"
       >+ Add rule</button>
     </div>
 
@@ -220,9 +230,8 @@
               </SelectInput>
             </FormField>
             {#if rule.content_level === 'full'}
-              <p class="px-3 py-2 rounded-lg bg-(--warning-bg) border border-(--warning-border) text-xs text-(--warning)" role="note">
-                Full sends every prompt and answer as written, to {destination(rule.destination_id)?.name}. Choose it only where that product may hold your users' data.
-              </p>
+              <FormError severity="warning"
+                message={`Full sends every prompt and answer as written, to ${destination(rule.destination_id)?.name ?? ''}. Choose it only where that product may hold your users' data.`} />
             {/if}
             {#if detects(t.type)}
               <ToggleSetting label="Send at once" description="Off: the session is sent once it has been quiet for 5 minutes." disabled={saving}
@@ -239,8 +248,8 @@
     <div class="sticky bottom-4 mt-6 flex items-center justify-between gap-4 px-4 py-3 rounded-xl border border-(--accent) bg-(--bg-secondary) shadow-(--shadow-pop)">
       <span class="text-sm text-(--text-primary)">Unsaved changes</span>
       <div class="flex gap-2">
-        <button type="button" onclick={() => (rules = structuredClone($state.snapshot(content.saved)))} disabled={saving} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) disabled:opacity-50">Discard</button>
-        <button type="button" onclick={save} disabled={saving || problems.some((p) => p !== null)} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">{saving ? 'Saving…' : 'Save'}</button>
+        <button type="button" onclick={discard} disabled={saving} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) disabled:opacity-50">Discard</button>
+        <button type="button" onclick={save} disabled={saving || problems.some((p) => p !== null)} class="btn-primary py-1.5">{saving ? 'Saving…' : 'Save'}</button>
       </div>
     </div>
   {/if}

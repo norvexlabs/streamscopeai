@@ -19,7 +19,8 @@
 //! however they end, so a lock that can be taken names a run none of whose
 //! holders is left. The lock sits in the
 //! parent, outside the run's own grant (unless the project root is an ancestor
-//! of the cache, e.g. a project at `$HOME`, whose grant already covers it).
+//! of the cache, e.g. one `XDG_CACHE_HOME` names inside the project, whose
+//! grant already covers it).
 
 use std::path::{Path, PathBuf};
 
@@ -147,7 +148,7 @@ impl ScratchDir {
     /// exclusively): beside the run's dir, so outside every run's write grant —
     /// a confined client can read it but cannot add a CA to it, nor can any
     /// other run — unless a run's project root contains the scratch root (a
-    /// run from `$HOME`), whose grant covers everything below it. Removed with
+    /// cache folder set inside the project), whose grant covers everything below it. Removed with
     /// the run, and pruned with it.
     pub fn write_ca_bundle(&self, pem: &[u8]) -> Result<PathBuf> {
         let path = self.ca_bundle_path();

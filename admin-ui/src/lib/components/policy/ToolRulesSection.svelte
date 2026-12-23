@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { toast } from '#lib/toast.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
   import { adminApi } from '#lib/api-client.js';
@@ -9,6 +10,7 @@
   import { goto } from '$app/navigation';
   import { thref } from '#lib/tenant.js';
   import RuleEditModal from '#lib/components/RuleEditModal.svelte';
+  import TagBadge from '#lib/components/TagBadge.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import Modal from '#lib/components/Modal.svelte';
   import FrameworkChip from '#lib/components/FrameworkChip.svelte';
@@ -31,7 +33,7 @@
      *  render read-only. The Default and Standalone profiles own all their rules. */
     layered?: boolean;
     activate?: boolean;
-    /** The profile observes: its block and rewrite rules are recorded, not
+    /** The profile observes: its block, ask and rewrite rules are recorded, not
      *  applied, and their chips say so. */
     observing?: boolean;
   }
@@ -334,7 +336,7 @@
         <Icon name="plus" size="sm" color="var(--accent-fg)" />
         Add Rule
       </button>
-      <input type="search" bind:value={filterQ} placeholder="Search id, title, conditions…"
+      <input type="search" bind:value={filterQ} aria-label="Search the rules" placeholder="Search id, title, conditions…"
         class="flex-1 min-w-50 max-w-md px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-sm focus:outline-hidden focus:border-(--accent)" />
       <SelectInput bind:value={filterRiskLevel} fluid={false}>
         <option value="">All risks</option>
@@ -346,6 +348,7 @@
       <SelectInput bind:value={filterAction} fluid={false}>
         <option value="">All actions</option>
         <option value="classify">Classify only</option>
+        <option value="ask">Ask</option>
         <option value="block">Block</option>
         <option value="replace">Replace</option>
         <option value="substitute">Substitute</option>
@@ -380,9 +383,7 @@
     </p>
   </div>
 
-  {#if rulesError}
-    <div class="p-3 rounded-lg bg-(--error-bg) text-(--error) text-sm mb-3">{rulesError}</div>
-  {/if}
+  <FormError message={rulesError} class="mb-3" />
   {#if rulesSuccess}
     <div class="p-3 rounded-lg bg-(--success-bg) text-(--success) text-sm mb-3">{rulesSuccess}</div>
   {/if}
@@ -423,6 +424,9 @@
                   <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--error) border border-(--error)/30" title="Observing: recorded as Would block, not applied">block · observed</span>
                 {:else if rule.action?.kind === 'block'}
                   <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--error) bg-(--error-bg) border border-(--error)/30">block</span>
+                {:else if rule.action?.kind === 'ask'}
+                  <TagBadge color="amber" class="uppercase"
+                    title={observing ? 'Observing: recorded as Would ask user, nobody is asked' : 'The user approves the call in their own client before it runs'}>{observing ? 'ask · observed' : 'ask'}</TagBadge>
                 {:else if rule.action?.kind === 'replace' && observing}
                   <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--tag-violet-text) border border-(--tag-violet-mark)/30" title="Observing: recorded as Not applied, the call keeps its arguments">replace · observed</span>
                 {:else if rule.action?.kind === 'replace'}

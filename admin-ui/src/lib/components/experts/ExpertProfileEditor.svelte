@@ -6,10 +6,12 @@
    * profile also runs every expert the Default includes; those cards show as
    * inherited and cannot be removed here.
    */
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import { page } from '$app/state';
-  import { beforeNavigate } from '$app/navigation';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
+  import { guardUnsaved } from '#lib/draft.svelte.js';
   import { toast } from '#lib/toast.svelte.js';
   import { thref } from '#lib/tenant.js';
   import { expertTitle } from '#lib/colormaps/experts.js';
@@ -143,9 +145,13 @@
     load();
   });
 
-  // Leaving with unsaved changes asks first, as the bar says they are unsaved.
-  beforeNavigate((nav) => {
-    if (dirty && !saving && !confirm('Leave this profile without saving your changes?')) nav.cancel();
+  // Leaving with unsaved changes asks first, as the bar says they are unsaved:
+  // never while a save runs, nor over content that is not on screen.
+  guardUnsaved({
+    get dirty() {
+      return dirty && !saving && !loading && !loadError;
+    },
+    discard,
   });
 
   function setMember(id: string, on: boolean) {
@@ -212,9 +218,9 @@
 </script>
 
 {#if loading}
-  <div class="text-sm text-(--text-secondary)">Loading…</div>
+  <Skeleton variant="card" />
 {:else if loadError}
-  <div class="px-3 py-2 rounded-lg bg-(--error-bg) border border-(--error-border) text-sm text-(--error-text)">{loadError}</div>
+  <FormError message={loadError} />
 {:else}
   <section class="card p-5 mb-6">
     <div class="grid gap-4 md:grid-cols-[1fr_minmax(16rem,24rem)] md:items-start">
@@ -275,9 +281,9 @@
     </div>
 
     {#if expertsError}
-      <div class="px-3 py-2 rounded-lg bg-(--error-bg) border border-(--error-border) text-sm text-(--error-text)">{expertsError}</div>
+      <FormError message={expertsError} />
     {:else if expertsProp === null}
-      <div class="text-sm text-(--text-secondary)">Loading experts…</div>
+      <Skeleton variant="card" />
     {:else if experts.length === 0}
       <p class="text-sm text-(--text-secondary)">
         No experts are defined yet. <a href={thref(slug, '/experts?tab=experts')} class="text-(--accent) hover:underline">Create one</a>.
@@ -301,7 +307,7 @@
       <span class="text-sm text-(--text-primary)">Unsaved changes</span>
       <div class="flex gap-2">
         <button type="button" onclick={discard} disabled={saving} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) disabled:opacity-50">Discard</button>
-        <button type="button" onclick={save} disabled={saving} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">{saving ? 'Saving…' : 'Save'}</button>
+        <button type="button" onclick={save} disabled={saving} class="btn-primary py-1.5">{saving ? 'Saving…' : 'Save'}</button>
       </div>
     </div>
   {/if}

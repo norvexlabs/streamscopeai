@@ -469,7 +469,7 @@ fn either(types: Vec<String>) -> String {
 }
 
 /// A JSON string is a Python string too, and holds no line break.
-fn quoted(s: &str) -> String {
+pub(super) fn quoted(s: &str) -> String {
     Value::String(s.to_string()).to_string()
 }
 

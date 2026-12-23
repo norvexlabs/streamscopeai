@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
@@ -363,11 +364,7 @@
         bind:selected={selectedWorkspaces}
         note="Workspace members can use the endpoint once granted. Skip to grant later." />
 
-      {#if error}
-        <div class="rounded-lg border border-(--error-border) bg-(--error-bg) px-3 py-2 text-(--error-text)">
-          {error}
-        </div>
-      {/if}
+      <FormError message={error} />
     </div>
   {/if}
 
@@ -382,7 +379,7 @@
     </button>
     <button
       type="button"
-      class="rounded-lg bg-(--accent) px-3 py-2 text-sm font-medium text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50"
+      class="btn-primary px-3"
       onclick={adopt}
       data-testid="adopt-submit"
       disabled={submitting}

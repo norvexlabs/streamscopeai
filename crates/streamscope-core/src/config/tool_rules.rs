@@ -32,6 +32,9 @@
 //!
 //! Targets per scope (everything else rejected by `validate()`):
 //!
+//! `command` (each command a `shell` field runs, one line per command, its
+//! program without a folder: [`crate::config::shell_commands::commands_run`]) is allowed where `argv` is.
+//!
 //! | scope               | tool_id | any_arg | arg.<f> | argv | content | resource_id | uri | prompt_id | data |
 //! |---------------------|---------|---------|---------|------|---------|-------------|-----|-----------|------|
 //! | tool_definitions    |    ✓    |         |         |      |         |             |     |           |      |
@@ -148,6 +151,11 @@ pub enum RuleAction {
     Classify,
     /// Drop the matched item (definition removed from request, tool_call/result suppressed elsewhere).
     Block,
+    /// Run the matched tool call only once the person using the client has
+    /// approved it. The MCP gateway asks, so it holds for a tool the gateway
+    /// serves; any other tool call it matches is blocked. Valid only on
+    /// `Response × ToolCalls`.
+    Ask,
     /// Rewrite the scoped content. With `regex`: per-match capture-aware rewrite (`with` may use $1..).
     /// Without `regex`: wholesale replace with `with`. With `drop: true`: rewrite to "" (drop wins
     /// over `regex`/`with` when combined). `with` defaults to "[redacted]".
@@ -240,9 +248,62 @@ impl WebInterceptKind {
 pub enum ActionKind {
     Classify,
     Block,
+    Ask,
     Replace,
     Substitute,
     InterceptOnly,
+}
+
+impl ActionKind {
+    /// Whether the action can stop the call: it only ever adds a restriction.
+    pub fn restricts(self) -> bool {
+        matches!(self, Self::Block | Self::Ask)
+    }
+}
+
+/// A stored action. A kind this release does not know was written by a newer one
+/// and restricts the call in a way this one cannot apply: it blocks, never
+/// allows. For what is already stored only: a rule being written with an unknown
+/// kind is refused.
+pub fn stored_action(value: Value) -> Result<RuleAction, serde_json::Error> {
+    match value.get("kind") {
+        Some(kind) if kind.is_string() && serde_json::from_value::<ActionKind>(kind.clone()).is_err() => {
+            tracing::warn!(%kind, "a tool rule has an action of a newer release; it blocks");
+            Ok(RuleAction::Block)
+        }
+        _ => serde_json::from_value(value),
+    }
+}
+
+/// A stored rule, its action read by [`stored_action`].
+pub fn stored_rule(mut value: Value) -> Result<Rule, serde_json::Error> {
+    if let Some(action) = value.get_mut("action") {
+        *action = serde_json::to_value(stored_action(action.take())?)?;
+    }
+    serde_json::from_value(value)
+}
+
+/// Whether a call in a model's answer leaves `rule`, one that asks, to the MCP
+/// gateway: the client makes the call there, and it is that call the rule is read
+/// against and the person is asked about. Blocked in the answer, it would never be
+/// made. The answer decides nothing about it: what a rewrite, a script or the client
+/// changes before the call is made is what the gateway judges.
+pub fn left_to_the_gateway(rule: &Rule, call: &crate::config::tool_names::ToolName<'_>) -> bool {
+    rule.action.kind() == ActionKind::Ask && call.names_its_server
+}
+
+/// `rules` for a call the gateway runs itself, where nobody can be asked: a rule
+/// that asks blocks, and is read before every other so that no rewrite hides it.
+pub fn with_ask_as_block(rules: &[Rule]) -> std::borrow::Cow<'_, [Rule]> {
+    if !rules.iter().any(|r| r.action.kind() == ActionKind::Ask) {
+        return std::borrow::Cow::Borrowed(rules);
+    }
+    rules
+        .iter()
+        .cloned()
+        .map(|r| if r.action.kind() == ActionKind::Ask { Rule { action: RuleAction::Block, priority: i32::MIN, ..r } } else { r })
+        .collect::<Vec<_>>()
+        .into()
 }
 
 impl RuleAction {
@@ -250,6 +311,7 @@ impl RuleAction {
         match self {
             Self::Classify => ActionKind::Classify,
             Self::Block => ActionKind::Block,
+            Self::Ask => ActionKind::Ask,
             Self::Replace { .. } => ActionKind::Replace,
             Self::Substitute { .. } => ActionKind::Substitute,
             Self::InterceptOnly { .. } => ActionKind::InterceptOnly,
@@ -350,13 +412,13 @@ fn default_true() -> bool {
 /// frozen — admin UI consumes this struct directly via `transform_diff` /
 /// `ConversationEvent::ToolCall.blocked` payloads. Adding fields here is fine;
 /// removing or renaming is a breaking change for the UI.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RiskResult {
     pub id: Option<String>,
     pub risk: String,
     pub title: Option<String>,
     pub description: Option<String>,
-    /// Flat string for the UI: `"classify"` | `"block"` | `"replace"` | `"allow"`.
+    /// Flat string for the UI: `"classify"` | `"block"` | `"ask"` | `"replace"` | `"allow"`.
     /// `"allow"` only appears in the synthetic unknown fallback.
     pub action: String,
     /// Operator-visible "what matched" hint. Synthesized from the first
@@ -375,6 +437,11 @@ pub struct RiskResult {
     /// call's params (MCP), or each rewritten part and string (A2A). `None`
     /// for anything applied.
     pub would_rewrite: Option<serde_json::Value>,
+    /// An `ask` rule on an MCP call: how it ended.
+    pub asked: Option<crate::audit::AskOutcome>,
+    /// An `ask` rule on an MCP call: the `replace` rule that rewrote the call the
+    /// person was shown.
+    pub rewritten_by: Option<String>,
 }
 
 // ─── Public API ─────────────────────────────────────────────────────
@@ -720,7 +787,7 @@ impl ToolCallResolver<'_> {
         let args = self.arguments?;
         let set = self.field_profiles?;
         let patch = set
-            .lookup_all_fields(self.name, self.app_id, self.mcp_server)
+            .lookup_all_fields_in(Some(args), self.name, self.app_id, self.mcp_server, None)
             .into_iter()
             .filter(|(_, m)| m.normalizer == Normalizer::Shell)
             .find_map(|(field, m)| shell_patch_body(args.get(m.wire_field.unwrap_or(field.as_str()))?))?;
@@ -742,15 +809,15 @@ impl ToolCallResolver<'_> {
     }
 }
 
-/// The first of `rules` that BLOCKS the call a shell call also is when it only
-/// applies a patch (Codex's `apply_patch` run through its `shell` function) —
+/// The first of `rules` that BLOCKS the call, or else the first that asks about
+/// it, that a shell call also is when it only applies a patch (Codex's `apply_patch` run through its `shell` function) —
 /// so a path rule on the patch tool reads the files the patch touches. Only a
-/// block is taken from this reading: the shell call is decided as itself, and
-/// this can add a block to that decision, never allow, classify or rewrite in
-/// its place. A wrong reading can therefore only over-block. `None` for any
-/// other call, or when no block rule matches the patch.
+/// restriction is taken from this reading: the shell call is decided as itself,
+/// and this can add a block or a question to that decision, never allow, classify
+/// or rewrite in its place. A wrong reading can therefore only over-restrict.
+/// `None` for any other call, or when no such rule matches the patch.
 pub fn patch_block<'r>(rules: &[&'r Rule], call: &ToolCallResolver<'_>) -> Option<&'r Rule> {
-    if !rules.iter().any(|rule| rule.action.kind() == ActionKind::Block) {
+    if !rules.iter().any(|rule| rule.action.kind().restricts()) {
         return None;
     }
     let reading = call.patch_reading()?;
@@ -762,10 +829,8 @@ pub fn patch_block<'r>(rules: &[&'r Rule], call: &ToolCallResolver<'_>) -> Optio
         mcp_server: None,
         tool_id: reading.tool_id.as_deref(),
     };
-    rules
-        .iter()
-        .copied()
-        .find(|rule| rule.action.kind() == ActionKind::Block && evaluate(rule, &resolver))
+    let first = |kind| rules.iter().copied().find(|rule| rule.action.kind() == kind && evaluate(rule, &resolver));
+    first(ActionKind::Block).or_else(|| first(ActionKind::Ask))
 }
 
 impl<'a> TargetResolver for ToolCallResolver<'a> {
@@ -790,6 +855,13 @@ impl<'a> TargetResolver for ToolCallResolver<'a> {
                     canonical,
                 )
             }
+            "command" => resolve_commands(
+                self.arguments,
+                self.field_profiles,
+                self.name,
+                self.app_id,
+                self.mcp_server,
+            ),
             other => parse_argv_target(other).and_then(|index| {
                 resolve_argv(
                     self.arguments,
@@ -842,6 +914,13 @@ impl<'a> TargetResolver for ToolResultResolver<'a> {
                     canonical,
                 )
             }
+            "command" => resolve_commands(
+                self.arguments,
+                self.field_profiles,
+                self.name,
+                self.app_id,
+                self.mcp_server,
+            ),
             other => parse_argv_target(other).and_then(|index| {
                 resolve_argv(
                     self.arguments,
@@ -980,7 +1059,9 @@ impl TargetResolver for AgentCallResolver<'_> {
 
 /// Look up `(tool_name, app_id, mcp_server, canonical_field)` in the profile
 /// registry. When matched, fetch from `arguments[wire_field]` (or
-/// `arguments[canonical_field]` when wire_field is unset) and normalise.
+/// `arguments[canonical_field]` when wire_field is unset) and normalise. An
+/// entry whose argument the call does not have gives way to the next: an MCP
+/// server's `read_file` has that server's `path`, not the client's `file_path`.
 /// When no profile matches, fall back to `arguments[canonical_field]` raw.
 fn resolve_canonical_arg(
     arguments: Option<&Value>,
@@ -992,7 +1073,10 @@ fn resolve_canonical_arg(
 ) -> Option<Vec<String>> {
     let args = arguments?;
     let (wire_field, normalizer) = profiles
-        .and_then(|set| set.lookup(tool_name, app_id, mcp_server, canonical_field))
+        .and_then(|set| {
+            set.lookup_in(Some(args), tool_name, app_id, mcp_server, None, canonical_field)
+                .or_else(|| set.lookup(tool_name, app_id, mcp_server, canonical_field))
+        })
         .map(|m| (m.wire_field.unwrap_or(canonical_field), Some(m.normalizer)))
         .unwrap_or((canonical_field, None));
     let raw = args.get(wire_field).map(|v| value_to_match_string(v, normalizer, wire_field, tool_name))?;
@@ -1021,7 +1105,7 @@ fn resolve_any_canonical_arg(
 ) -> Option<Vec<String>> {
     let args = arguments?;
     let set = profiles?;
-    let matches = set.lookup_all_fields(tool_name, app_id, mcp_server);
+    let matches = set.lookup_all_fields_in(Some(args), tool_name, app_id, mcp_server, None);
     if matches.is_empty() {
         return None;
     }
@@ -1078,23 +1162,19 @@ fn resolve_argv(
     mcp_server: Option<&str>,
     index: Option<usize>,
 ) -> Option<Vec<String>> {
-    let args = arguments?;
-    let set = profiles?;
     let mut forms: Vec<String> = Vec::new();
-    for (field, m) in &set.lookup_all_fields(tool_name, app_id, mcp_server) {
-        if m.normalizer != crate::config::tool_rules_normalize::Normalizer::Shell {
-            continue;
-        }
-        let wire = m.wire_field.unwrap_or(field.as_str());
-        let Some(raw) = args.get(wire).map(|v| value_to_match_string(v, Some(m.normalizer), wire, tool_name)) else {
-            continue;
-        };
-        for normalized in crate::config::tool_rules_normalize::apply_forms(m.normalizer, &raw) {
-            for argv in crate::config::tool_rules_normalize::shell_argv(&normalized) {
-                match index {
-                    Some(i) => forms.extend(argv.get(i).map(|t| (*t).to_string())),
-                    None => forms.extend(argv.iter().map(|t| (*t).to_string())),
-                }
+    let normalizer = crate::config::tool_rules_normalize::Normalizer::Shell;
+    for normalized in shell_values(arguments?, profiles?, tool_name, app_id, mcp_server)
+        .into_iter()
+        .flat_map(|(wire, value)| {
+            let raw = value_to_match_string(value, Some(normalizer), &wire, tool_name);
+            crate::config::tool_rules_normalize::apply_forms(normalizer, &raw)
+        })
+    {
+        for argv in crate::config::tool_rules_normalize::shell_argv(&normalized) {
+            match index {
+                Some(i) => forms.extend(argv.get(i).map(|t| (*t).to_string())),
+                None => forms.extend(argv.iter().map(|t| (*t).to_string())),
             }
         }
     }
@@ -1104,6 +1184,55 @@ fn resolve_argv(
     forms.sort();
     forms.dedup();
     Some(forms)
+}
+
+/// `target: "command"` resolver: each command the tool's shell fields run
+/// ([`crate::config::shell_commands::commands_run`]). A list that is one command
+/// is read with each element as one word, so a text in it is no command.
+fn resolve_commands(
+    arguments: Option<&Value>,
+    profiles: Option<&FieldProfileSet>,
+    tool_name: &str,
+    app_id: Option<&str>,
+    mcp_server: Option<&str>,
+) -> Option<Vec<String>> {
+    let normalizer = crate::config::tool_rules_normalize::Normalizer::Shell;
+    let lines: Vec<String> = shell_values(arguments?, profiles?, tool_name, app_id, mcp_server)
+        .into_iter()
+        .flat_map(|(wire, value)| {
+            let line = match value {
+                Value::Array(words) if !holds_command_lines(&wire, tool_name) && words.iter().any(Value::is_string) => {
+                    crate::config::shell_commands::quoted_line(words.iter().filter_map(Value::as_str))
+                }
+                _ => value_to_match_string(value, Some(normalizer), &wire, tool_name),
+            };
+            crate::config::shell_commands::commands_run(&line)
+        })
+        .collect();
+    (!lines.is_empty()).then_some(lines)
+}
+
+/// The arguments registered as shell commands, each with its wire field.
+fn shell_values<'v>(
+    args: &'v Value,
+    set: &FieldProfileSet,
+    tool_name: &str,
+    app_id: Option<&str>,
+    mcp_server: Option<&str>,
+) -> Vec<(String, &'v Value)> {
+    set.lookup_all_fields_in(Some(args), tool_name, app_id, mcp_server, None)
+        .iter()
+        .filter(|(_, m)| m.normalizer == crate::config::tool_rules_normalize::Normalizer::Shell)
+        .filter_map(|(field, m)| {
+            let wire = m.wire_field.unwrap_or(field.as_str());
+            Some((wire.to_string(), args.get(wire)?))
+        })
+        .collect()
+}
+
+/// Whether a shell field's list holds command lines, not the words of one command.
+fn holds_command_lines(field: &str, tool_name: &str) -> bool {
+    field == SHELL_COMMAND_LINES_FIELD && tool_name == SHELL_CALL_ITEM
 }
 
 /// The text a rule reads an argument's value as. A string is itself. A list
@@ -1139,8 +1268,7 @@ fn value_to_match_string(
         Value::String(s) => s.clone(),
         Value::Array(lines)
             if normalizer == Some(crate::config::tool_rules_normalize::Normalizer::Shell)
-                && field == SHELL_COMMAND_LINES_FIELD
-                && tool_name == SHELL_CALL_ITEM
+                && holds_command_lines(field, tool_name)
                 && lines.iter().any(Value::is_string) =>
         {
             lines.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")
@@ -1184,7 +1312,9 @@ fn escape_hiding_syntax(word: &str) -> String {
 /// Resolves the `tool_id` once via `field_profiles`, on the name and MCP
 /// server [`crate::config::tool_names::resolve_tool_name`] reads from the wire
 /// name (`mcp_names`: the tenant's virtual servers), so the result includes
-/// both `tool_id` and the resolving `profile_id` for downstream display.
+/// both `tool_id` and the resolving `profile_id` for downstream display. A call
+/// that runs another tool is classified as that tool's
+/// ([`crate::config::tool_names::resolve_tool_call`]).
 pub fn classify_tool_call(
     rules: &[Rule],
     model: Option<&str>,
@@ -1194,8 +1324,11 @@ pub fn classify_tool_call(
     tool_name: &str,
     arguments: Option<&Value>,
 ) -> RiskResult {
-    let crate::config::tool_names::ToolName { local: effective_name, mcp_server, .. } =
-        crate::config::tool_names::resolve_tool_name(tool_name, app_id, mcp_names, field_profiles);
+    let opened = crate::config::tool_names::opened_arguments(tool_name, arguments, app_id);
+    let call =
+        crate::config::tool_names::resolve_tool_call(tool_name, opened.as_deref(), app_id, mcp_names, field_profiles);
+    let crate::config::tool_names::ToolName { local: effective_name, mcp_server, .. } = call.tool;
+    let arguments = call.arguments.as_deref();
     let lookup_id = field_profiles.and_then(|set| {
         set.resolve_tool_id_with_profile(effective_name, app_id, mcp_server)
     });
@@ -1228,6 +1361,7 @@ pub fn classify_tool_call(
     let own = scoped.iter().find(|rule| evaluate(rule, &resolver));
     if own.is_none_or(|rule| rule.action.kind() != ActionKind::Block)
         && let Some(block) = patch_block(&scoped, &resolver)
+        && (block.action.kind() == ActionKind::Block || own.is_none_or(|rule| !rule.action.kind().restricts()))
     {
         return rule_to_result(block, tool_id, profile_id);
     }
@@ -1245,6 +1379,8 @@ pub fn classify_tool_call(
         tool_id,
         not_applied: false,
         would_rewrite: None,
+        asked: None,
+        rewritten_by: None,
     }
 }
 
@@ -1260,6 +1396,8 @@ fn rule_to_result(rule: &Rule, tool_id: Option<String>, profile_id: Option<Strin
         tool_id,
         not_applied: false,
         would_rewrite: None,
+        asked: None,
+        rewritten_by: None,
     }
 }
 
@@ -1267,6 +1405,7 @@ fn action_str(a: &RuleAction) -> String {
     match a {
         RuleAction::Classify => "classify".to_string(),
         RuleAction::Block => "block".to_string(),
+        RuleAction::Ask => "ask".to_string(),
         RuleAction::Replace { .. } => "replace".to_string(),
         RuleAction::Substitute { .. } => "substitute".to_string(),
         RuleAction::InterceptOnly { .. } => "intercept_only".to_string(),
@@ -1497,6 +1636,10 @@ pub enum ValidationError {
     /// classify or replace can end the evaluation, so ahead of a block it
     /// would let through from outside what the block refuses inside.
     OutsideSandboxOnlyNeedsBlock { action: ActionKind },
+    /// A model or app filter on a rule that asks. The MCP gateway asks, and an MCP
+    /// call states no model and not always its client: the rule would be passed over
+    /// there.
+    AskTakesNoFilter { filter: &'static str },
 }
 
 const VALID_RISK_LEVELS: &[&str] = &["safe", "caution", "danger", "unknown"];
@@ -1513,7 +1656,7 @@ pub fn scope_allows_action(phase: Phase, scope: Scope, action: ActionKind) -> bo
             ToolDefinitions,
             Block | Classify | Substitute | InterceptOnly
         ) | (Request, ToolResults, Replace | Classify)
-            | (Response, ToolCalls, Block | Replace | Classify)
+            | (Response, ToolCalls, Block | Ask | Replace | Classify)
             | (Request, ResourceReads, Block | Replace | Classify)
             | (Response, ResourceReads, Replace | Classify)
             | (Request, PromptInvocations, Block | Replace | Classify)
@@ -1549,12 +1692,14 @@ pub fn scope_allows_target(scope: Scope, target: &str) -> bool {
                 || target == "content"
                 || arg_target_names_a_field(target)
                 || parse_argv_target(target).is_some()
+                || target == "command"
         }
         Scope::ToolCalls => {
             target == "tool_id"
                 || target == "any_arg"
                 || arg_target_names_a_field(target)
                 || parse_argv_target(target).is_some()
+                || target == "command"
         }
         Scope::ResourceReads => {
             target == "resource_id"
@@ -1582,6 +1727,13 @@ pub fn validate(rule: &Rule) -> Result<(), ValidationError> {
     }
     if rule.outside_sandbox_only && rule.action.kind() != ActionKind::Block {
         return Err(ValidationError::OutsideSandboxOnlyNeedsBlock { action: rule.action.kind() });
+    }
+    if rule.action.kind() == ActionKind::Ask {
+        for (filter, value) in [("model_filter", &rule.model_filter), ("app_filter", &rule.app_filter)] {
+            if value.is_some() {
+                return Err(ValidationError::AskTakesNoFilter { filter });
+            }
+        }
     }
     if let Some(filter) = &rule.model_filter
         && filter.trim().is_empty()
@@ -1958,6 +2110,20 @@ impl FieldProfileSet {
         server_type: Option<&str>,
         canonical_field: &str,
     ) -> Option<FieldMatch<'_>> {
+        self.lookup_in(None, tool_name, app_id, mcp_server, server_type, canonical_field)
+    }
+
+    /// [`lookup_with_server_type`] among the entries whose argument `args` has,
+    /// when given.
+    fn lookup_in(
+        &self,
+        args: Option<&Value>,
+        tool_name: &str,
+        app_id: Option<&str>,
+        mcp_server: Option<&str>,
+        server_type: Option<&str>,
+        canonical_field: &str,
+    ) -> Option<FieldMatch<'_>> {
         let tool_lower = tool_name.to_ascii_lowercase();
         for tier in [
             Specificity::ServerType,
@@ -1975,12 +2141,13 @@ impl FieldProfileSet {
                 .and_then(|idxs| {
                     idxs.iter()
                         .copied()
-                        .find(|&i| self.profiles[i].field == canonical_field)
+                        .find(|&i| self.profiles[i].field == canonical_field && reads_one_of(&self.profiles[i], args))
                 });
             let glob_idx = self.glob_indices.iter().copied().find(|&i| {
                 let p = &self.profiles[i];
                 profile_specificity(p) == tier
                     && p.field == canonical_field
+                    && reads_one_of(p, args)
                     && profile_matches(p, tool_name, app_id, mcp_server, server_type)
             });
             let best = match (literal_idx, glob_idx) {
@@ -2158,6 +2325,19 @@ impl FieldProfileSet {
         mcp_server: Option<&str>,
         server_type: Option<&str>,
     ) -> Vec<(String, FieldMatch<'_>)> {
+        self.lookup_all_fields_in(None, tool_name, app_id, mcp_server, server_type)
+    }
+
+    /// [`lookup_all_fields`] among the entries whose argument `args` has, when
+    /// given.
+    fn lookup_all_fields_in(
+        &self,
+        args: Option<&Value>,
+        tool_name: &str,
+        app_id: Option<&str>,
+        mcp_server: Option<&str>,
+        server_type: Option<&str>,
+    ) -> Vec<(String, FieldMatch<'_>)> {
         let tool_lower = tool_name.to_ascii_lowercase();
         let mut by_field: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
@@ -2184,6 +2364,7 @@ impl FieldProfileSet {
                     candidates.push(i);
                 }
             }
+            candidates.retain(|&i| reads_one_of(&self.profiles[i], args));
             // Lower index == higher priority. Sort then `or_insert` keeps the
             // best candidate per field at this tier and shadows lower tiers.
             candidates.sort_unstable();
@@ -2251,6 +2432,11 @@ fn pattern_alternates(pat: &str) -> Vec<&str> {
 /// Detect a single alternate that is purely literal (no `*` wildcard).
 fn alternate_is_literal(alt: &str) -> bool {
     !alt.contains('*')
+}
+
+/// Whether the argument `p` reads is one of `args`; with no `args`, always.
+fn reads_one_of(p: &FieldProfile, args: Option<&Value>) -> bool {
+    args.is_none_or(|args| args.get(p.wire_field.as_deref().unwrap_or(&p.field)).is_some())
 }
 
 fn profile_specificity(p: &FieldProfile) -> Specificity {
@@ -3888,6 +4074,7 @@ mod tests {
         let all = vec![
             ActionKind::Classify,
             ActionKind::Block,
+            ActionKind::Ask,
             ActionKind::Replace,
             ActionKind::Substitute,
             ActionKind::InterceptOnly,
@@ -3896,6 +4083,7 @@ mod tests {
             match a {
                 ActionKind::Classify
                 | ActionKind::Block
+                | ActionKind::Ask
                 | ActionKind::Replace
                 | ActionKind::Substitute
                 | ActionKind::InterceptOnly => (),
@@ -3906,7 +4094,7 @@ mod tests {
 
     /// Every (phase, scope, action) triple, against the matrix in the module
     /// docs. A pair absent from the table permits NOTHING — which is why the
-    /// walk covers all 60 cells rather than only the ones listed.
+    /// walk covers every cell rather than only the ones listed.
     #[test]
     fn the_phase_scope_action_matrix_is_the_documented_one() {
         use ActionKind::*;
@@ -3917,7 +4105,7 @@ mod tests {
                 &[Classify, Block, Substitute, InterceptOnly],
             ),
             (Phase::Request, Scope::ToolResults, &[Classify, Replace]),
-            (Phase::Response, Scope::ToolCalls, &[Classify, Block, Replace]),
+            (Phase::Response, Scope::ToolCalls, &[Classify, Block, Ask, Replace]),
             (Phase::Request, Scope::ResourceReads, &[Classify, Block, Replace]),
             (Phase::Response, Scope::ResourceReads, &[Classify, Replace]),
             (
@@ -3964,6 +4152,7 @@ mod tests {
             "arg.path",
             "argv",
             "argv[0]",
+            "command",
             // Refused in EVERY scope, and named here so it stays that way: `args` is a
             // retired spelling of `any_arg`, and a rule carrying it must not validate.
             "args",
@@ -3977,11 +4166,11 @@ mod tests {
             (Scope::ToolDefinitions, &["tool_id"]),
             (
                 Scope::ToolResults,
-                &["tool_id", "any_arg", "content", "arg.path", "argv", "argv[0]"],
+                &["tool_id", "any_arg", "content", "arg.path", "argv", "argv[0]", "command"],
             ),
             (
                 Scope::ToolCalls,
-                &["tool_id", "any_arg", "arg.path", "argv", "argv[0]"],
+                &["tool_id", "any_arg", "arg.path", "argv", "argv[0]", "command"],
             ),
             (
                 Scope::ResourceReads,
@@ -4243,6 +4432,7 @@ mod tests {
         let web = serde_json::json!({"type": "web_executor", "kind": "search"});
         for (scope, phase, action) in [
             ("tool_calls", "response", serde_json::json!({"kind": "classify"})),
+            ("tool_calls", "response", serde_json::json!({"kind": "ask"})),
             ("tool_calls", "response", serde_json::json!({"kind": "replace", "with": "x"})),
             ("tool_definitions", "request", serde_json::json!({"kind": "substitute", "with": tool, "intercept": web})),
             ("tool_definitions", "request", serde_json::json!({"kind": "intercept_only", "handler": web})),
@@ -4257,6 +4447,59 @@ mod tests {
             );
         }
         assert!(validate(&rule("tool_calls", "response", serde_json::json!({"kind": "block"}), true)).is_ok());
+    }
+
+    /// What an MCP call does not state cannot decide whether its user is asked.
+    #[test]
+    fn a_rule_that_asks_takes_no_model_and_no_app_filter() {
+        let rule = |kind: &str, field: &str| -> Rule {
+            serde_json::from_value(serde_json::json!({
+                "id": "T-1", "risk": "caution", "phase": "response", "scope": "tool_calls", "match": [],
+                "action": {"kind": kind}, field: "claude-*",
+            }))
+            .expect("rule")
+        };
+        for field in ["model_filter", "app_filter"] {
+            assert!(matches!(validate(&rule("ask", field)), Err(ValidationError::AskTakesNoFilter { filter }) if filter == field));
+            assert!(validate(&rule("block", field)).is_ok());
+        }
+        assert!(validate(&rule("ask", "mcp_server_filter")).is_ok());
+    }
+
+    /// An action of a newer release restricts the call; dropping the rule, as a
+    /// malformed row is, would allow it.
+    #[test]
+    fn a_stored_action_of_a_newer_release_blocks_and_a_malformed_one_is_an_error() {
+        use serde_json::json;
+        assert_eq!(stored_action(json!({"kind": "of_a_newer_release"})).unwrap().kind(), ActionKind::Block);
+        assert_eq!(stored_action(json!({"kind": "ask"})).unwrap().kind(), ActionKind::Ask);
+        assert_eq!(stored_action(json!({"kind": "classify"})).unwrap().kind(), ActionKind::Classify);
+        assert!(stored_action(json!({"kind": "substitute"})).is_err());
+        assert!(stored_action(json!({})).is_err());
+
+        let rule = |kind: &str| json!({
+            "id": "R", "risk": "danger", "phase": "response", "scope": "tool_calls", "action": {"kind": kind},
+        });
+        assert_eq!(stored_rule(rule("of_a_newer_release")).unwrap().action.kind(), ActionKind::Block);
+        assert_eq!(stored_rule(rule("ask")).unwrap().action.kind(), ActionKind::Ask);
+        // What a client writes is refused, not read as a block.
+        assert!(serde_json::from_value::<Rule>(rule("of_a_newer_release")).is_err());
+        assert!(stored_rule(json!({"id": "R"})).is_err());
+    }
+
+    /// Only a tool call can be asked about: nothing else has a client waiting
+    /// that can put a question to its user.
+    #[test]
+    fn ask_is_accepted_on_a_tool_call_alone() {
+        for phase in [Phase::Request, Phase::Response] {
+            for scope in [
+                Scope::ToolDefinitions, Scope::ToolCalls, Scope::ToolResults, Scope::ResourceReads,
+                Scope::PromptInvocations, Scope::AgentCalls,
+            ] {
+                let expected = (phase, scope) == (Phase::Response, Scope::ToolCalls);
+                assert_eq!(scope_allows_action(phase, scope, ActionKind::Ask), expected, "{phase:?} {scope:?}");
+            }
+        }
     }
 
     /// One rule, on every operator: **an empty pattern matches nothing.**
@@ -4419,6 +4662,7 @@ mod tests {
         let cases: Vec<(RuleAction, &str)> = vec![
             (RuleAction::Classify, "classify"),
             (RuleAction::Block, "block"),
+            (RuleAction::Ask, "ask"),
             (
                 RuleAction::Replace {
                     regex: None,

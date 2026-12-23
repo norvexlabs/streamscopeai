@@ -107,7 +107,7 @@
           </button>
         {:else}
           <span class="text-sm text-(--text-secondary) truncate max-w-50 block" title={row.user_display}>
-            {row.user_display || '—'}
+            {row.user_display || '--'}
           </span>
         {/if}
       {:else if !row.user_id || row.user_id === NIL_UUID}

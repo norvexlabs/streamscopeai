@@ -110,7 +110,6 @@
       setTimeout(() => authSaved = false, 2000);
     } catch (e: unknown) {
       authError = e instanceof Error ? e.message : 'Failed to save';
-      setTimeout(() => authError = '', 5000);
     } finally {
       authSaving = false;
     }
@@ -215,9 +214,11 @@
               </button>
             </div>
             {#if testResult}
-              <div class="mt-2 p-2 rounded-lg text-xs {testResult.success ? 'bg-(--success)/10 text-(--success)' : 'bg-(--error-bg) text-(--error)'}">
-                {testResult.message}
-              </div>
+              {#if testResult.success}
+                <p role="status" class="mt-2 text-xs text-(--success)">{testResult.message}</p>
+              {:else}
+                <FormError message={testResult.message} class="mt-2" />
+              {/if}
             {/if}
           </div>
           <div>

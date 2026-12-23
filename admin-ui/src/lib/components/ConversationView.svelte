@@ -15,7 +15,7 @@
   import { eventMetadata, eventRaw, eventTurn, assertNever } from '#lib/api-types.js';
   import type { LinkedSession } from '#lib/api-types.js';
   import type { components } from '#lib/generated/api-types.js';
-  import { formatDuration, formatTokens, formatSpend, finishReasonColor, formatFinishReason } from '#lib/formatters.js';
+  import { formatBytes, formatDuration, formatTokens, formatSpend, finishReasonColor, formatFinishReason } from '#lib/formatters.js';
   import { errorCategoryColor, formatErrorCategory } from '#lib/failures.js';
   import { summarizeTransforms, formatTelemetryDropped, type InjectionBlock } from '#lib/diff-utils.js';
   import { guardrailsTone } from '#lib/badges.js';
@@ -296,6 +296,7 @@
             <div class="rounded-lg border border-dashed border-(--warning) bg-(--warning)/5 overflow-hidden">
               <button
                 onclick={() => toggleBlock(`compact-${idx}`)}
+                aria-expanded={!!expandedBlocks[`compact-${idx}`]}
                 class="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-(--warning)/8 transition-colors"
               >
                 <span class="inline-block text-[10px] transition-transform {expandedBlocks[`compact-${idx}`] ? 'rotate-90' : ''} text-(--warning)">&#9654;</span>
@@ -425,6 +426,7 @@
                 {#if txSummary.hasData}
                   <button
                     onclick={() => toggleBlock(`diff-${turnNum}`)}
+                    aria-expanded={!!expandedBlocks[`diff-${turnNum}`]}
                     class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[9px] font-medium transition-colors {expandedBlocks[`diff-${turnNum}`] ? 'bg-(--success) text-(--success-fg)' : 'bg-(--success-bg) text-(--success-text) hover:bg-(--bg-elevated)'}"
                     title={m.conv_transform_summary()}
                   >
@@ -467,6 +469,7 @@
                       toggleBlock(wsKey);
                       if (meta.request_id) onLoadWeb?.(meta.request_id);
                     }}
+                    aria-expanded={expanded}
                     class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[9px] font-medium transition-colors {expanded ? 'bg-(--warning) text-(--warning-fg)' : 'bg-(--warning-bg) text-(--warning) hover:bg-(--warning-bg)'}"
                     title={m.conv_web_searches_dispatched()}
                   >
@@ -486,6 +489,7 @@
               <div class="flex justify-center mt-0.5">
                 <button
                   onclick={() => { showJsonTurns = { ...showJsonTurns, [turnNum]: !showJsonTurns[turnNum] }; }}
+                  aria-expanded={!!showJsonTurns[turnNum]}
                   class="px-1.5 py-0.5 rounded-sm text-[9px] font-medium transition-colors {showJsonTurns[turnNum] ? 'bg-(--accent) text-(--accent-fg)' : 'bg-(--bg-secondary) text-(--text-secondary) hover:text-(--text-primary)'}"
                   title={m.conv_toggle_raw_json()}
                 >
@@ -658,6 +662,7 @@
           <div class="rounded-xl border border-dashed {isModified ? 'bg-(--success-bg) border-(--success-border)' : 'bg-(--tag-violet-bg) border-(--tag-violet-mark)/30'} overflow-hidden">
             <button
               onclick={() => toggleBlock(`sys-${idx}`)}
+              aria-expanded={!!expandedBlocks[`sys-${idx}`]}
               class="w-full flex items-center gap-2 px-4 py-2.5 text-left hover:bg-(--tag-violet-bg) transition-colors"
             >
               <span class="inline-block text-[10px] transition-transform {expandedBlocks[`sys-${idx}`] ? 'rotate-90' : ''}" style="color: {isModified ? 'var(--tag-teal-text)' : 'var(--tag-violet-text)'}">&#9654;</span>
@@ -769,6 +774,7 @@
                     <div class="mb-2 rounded-lg bg-(--bg-primary) border border-(--border) overflow-hidden">
                       <button
                         onclick={() => toggleBlock(`think-${idx}`)}
+                        aria-expanded={!!expandedBlocks[`think-${idx}`]}
                         class="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-(--bg-elevated) transition-colors"
                       >
                         <span class="inline-block text-[10px] transition-transform {expandedBlocks[`think-${idx}`] ? 'rotate-90' : ''}" style="color: var(--tag-violet-text)">&#9654;</span>
@@ -802,6 +808,7 @@
               <div class="rounded-xl border border-dashed border-(--tag-violet-mark)/30 bg-(--tag-violet-bg) overflow-hidden {!event.is_new ? 'opacity-40' : ''}">
                 <button
                   onclick={() => toggleBlock(`sysmsg-${idx}`)}
+                  aria-expanded={!!expandedBlocks[`sysmsg-${idx}`]}
                   class="w-full flex items-center gap-2 px-4 py-2.5 text-left hover:bg-(--bg-elevated) transition-colors"
                 >
                   <span class="inline-block text-[10px] transition-transform {expandedBlocks[`sysmsg-${idx}`] ? 'rotate-90' : ''}" style="color: var(--tag-violet-text)">&#9654;</span>
@@ -943,7 +950,7 @@
                     <span class="text-(--text-primary)">{event.title}</span>
                   {/if}
                   {#if event.size_bytes}
-                    <span>{event.size_bytes > 1024 ? `${(event.size_bytes / 1024).toFixed(1)}KB` : `${event.size_bytes}B`}</span>
+                    <span>{formatBytes(event.size_bytes)}</span>
                   {/if}
                   {#if !event.is_new}
                     <span class="px-1.5 py-0.5 rounded-sm bg-(--bg-secondary) font-medium">{m.conv_prior()}</span>

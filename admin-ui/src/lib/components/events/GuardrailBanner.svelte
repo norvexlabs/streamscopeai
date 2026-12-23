@@ -5,15 +5,19 @@
     severityBucket,
     guardrailIcon,
     guardrailTone,
+    isToolDescription,
     GUARDRAIL_CATEGORY_LABELS,
     type GuardrailInfo,
   } from '#lib/badges.js';
 
   interface Props {
     guardrail: GuardrailInfo;
+    /** The finding is on a call to an MCP server: in the request phase, it is
+     *  about the call's arguments. */
+    onToolCall?: boolean;
   }
 
-  let { guardrail }: Props = $props();
+  let { guardrail, onToolCall = false }: Props = $props();
 
   // Localize the Low/Med/High confidence bucket (severityBucket returns the raw
   // English bucket). Called per-render from markup, so the active locale applies.
@@ -36,8 +40,14 @@
   // reply, not fetched web content, and the entity types replace the
   // category/confidence detail.
   let pii = $derived(guardrail.name === 'guardrail:pii');
+  let described = $derived(isToolDescription(guardrail));
+  let inArguments = $derived(onToolCall && inbound && !described);
   let subject = $derived(
-    inbound
+    described
+      ? m.event_subject_tool_description()
+      : inArguments
+      ? m.event_subject_tool_arguments()
+      : inbound
       ? m.event_subject_this_message()
       : pii
         ? m.event_subject_the_response()
@@ -45,18 +55,29 @@
   );
   let entityList = $derived((guardrail.entities ?? []).join(', '));
   let headline = $derived.by(() => {
+    if (guardrail.outcome === 'error') return m.event_guardrail_could_not_scan({ subject });
     if (pii) {
+      // Arguments are never masked: the call is refused.
+      if (guardrail.outcome === 'blocked' && inArguments) return m.event_pii_tool_call_refused();
       if (guardrail.outcome === 'blocked')
         return inbound
           ? m.event_pii_redacted_before_model()
           : m.event_pii_redacted_before_delivery();
       return m.event_pii_detected_in({ subject });
     }
-    if (guardrail.outcome === 'error') return m.event_guardrail_could_not_scan({ subject });
     if (guardrail.outcome === 'blocked' && guardrail.error)
-      return m.event_content_withheld_injection();
+      return guardrail.question ? m.event_content_withheld_unread() : m.event_content_withheld_injection();
+    if (guardrail.category === 'policy') {
+      if (guardrail.outcome !== 'blocked') return m.event_policy_detected_in({ subject });
+      if (described) return m.event_policy_blocked_description();
+      return inbound ? m.event_policy_blocked_message() : m.event_policy_blocked_content();
+    }
     const jailbreak = guardrail.category === 'jailbreak';
     if (guardrail.outcome === 'blocked') {
+      if (described)
+        return jailbreak
+          ? m.event_jailbreak_blocked_description()
+          : m.event_injection_blocked_description();
       if (jailbreak)
         return inbound
           ? m.event_jailbreak_blocked_message()
@@ -90,6 +111,12 @@
       {#if guardrail.repeat}
         <span class="opacity-80">({m.event_already_reported_on_call()})</span>
       {/if}
+    {/if}
+    {#if guardrail.question}
+      <span class="opacity-80">— {guardrail.question}</span>
+    {/if}
+    {#if guardrail.detector}
+      <span class="opacity-80">({guardrail.detector})</span>
     {/if}
     {#if guardrail.target}
       <div class="text-[10px] opacity-70 mt-0.5 break-all font-mono">{guardrail.target}</div>

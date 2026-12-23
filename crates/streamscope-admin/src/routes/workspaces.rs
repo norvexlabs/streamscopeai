@@ -1008,6 +1008,23 @@ fn client_access_assignment_allowed(
     }
 }
 
+/// Whether a choice switches off a guardrail that is on, which is refused while
+/// the Default profile locks a check. Not a workspace already Off, or every
+/// unrelated save that sends its choices again would fail: the gateway runs the
+/// locked checks there anyway. Not the Agent workspace, which stays Off whatever
+/// is locked.
+fn turns_guardrail_off(
+    kind: streamscope_core::config::ProfileKind,
+    role: WorkspaceRole,
+    choice: &ProfileAssignmentChoice,
+    already_off: bool,
+) -> bool {
+    kind == streamscope_core::config::ProfileKind::Guardrail
+        && matches!(choice, ProfileAssignmentChoice::Off)
+        && role != WorkspaceRole::Agent
+        && !already_off
+}
+
 #[utoipa::path(
     patch,
     path = "/api/v1/admin/workspaces/{id}",
@@ -1167,6 +1184,14 @@ pub async fn update_workspace(
             };
             let sel = stored_choice(sel, names_default);
             client_access_assignment_allowed(kind, ws.role, sel)?;
+            let already_off = before.iter().any(|a| a.kind == kind.as_str() && a.profile_id.is_none());
+            if turns_guardrail_off(kind, ws.role, sel, already_off)
+                && super::guardrail::GuardrailProfiles::load(&mut tx, tenant_id).await?.locked()
+            {
+                return Err(super::profiles::choice_unsupported(
+                    "the Default guardrail profile locks a check, so this workspace cannot turn its guardrail off",
+                ));
+            }
             match sel {
                 ProfileAssignmentChoice::Profile { id: pid } => {
                     // Target must exist in this tenant AND match the kind —
@@ -3144,6 +3169,24 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod guardrail_off_tests {
+    use super::{turns_guardrail_off as turns_off, ProfileAssignmentChoice as Choice, WorkspaceRole};
+    use streamscope_core::config::ProfileKind;
+
+    #[test]
+    fn only_a_guardrail_that_is_on_outside_the_agent_workspace_is_turned_off() {
+        for role in [WorkspaceRole::Standard, WorkspaceRole::Default, WorkspaceRole::Inline] {
+            assert!(turns_off(ProfileKind::Guardrail, role, &Choice::Off, false), "{role:?}");
+            assert!(!turns_off(ProfileKind::Guardrail, role, &Choice::Off, true), "{role:?}: already Off");
+            assert!(!turns_off(ProfileKind::Guardrail, role, &Choice::Inherit, false), "{role:?}: inherit");
+            assert!(!turns_off(ProfileKind::Guardrail, role, &Choice::Profile { id: uuid::Uuid::nil() }, false), "{role:?}: a profile");
+            assert!(!turns_off(ProfileKind::Tools, role, &Choice::Off, false), "{role:?}: another kind");
+        }
+        assert!(!turns_off(ProfileKind::Guardrail, WorkspaceRole::Agent, &Choice::Off, false));
     }
 }
 

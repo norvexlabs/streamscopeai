@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Callout from '#lib/components/Callout.svelte';
   import type { TransformProgram, TransformSuggestion } from '#lib/api-types.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode, fetchAllPages } from '#lib/api-helpers.js';
@@ -139,7 +140,7 @@
   </div>
 
   {#if error}
-    <div class="p-3 rounded-lg bg-(--error-bg) text-(--error) text-sm">{error}</div>
+    <Callout severity="error" title={error} />
   {/if}
 
   <!-- Tabs -->

@@ -1004,6 +1004,77 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/detectors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_detectors"];
+        put?: never;
+        post: operations["create_detector"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/detectors/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_detector"];
+        put?: never;
+        post?: never;
+        delete: operations["delete_detector"];
+        options?: never;
+        head?: never;
+        patch: operations["update_detector"];
+        trace?: never;
+    };
+    "/api/v1/admin/detectors/{id}/actions/set-default": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["set_default_detector"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/detectors/{id}/actions/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Test a detector the way the guardrail asks it: the same SSRF-guarded client
+         *     and the same request, scoring a benign and an injection sample with the
+         *     Default profile's threshold, then timing 8 KB of text (not sent to a hosted
+         *     detector). It changes no setting, and as a POST it is audited like any other
+         *     action.
+         */
+        post: operations["test_detector"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/downstream-providers": {
         parameters: {
             query?: never;
@@ -3113,6 +3184,60 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/questions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_questions"];
+        put?: never;
+        post: operations["create_question"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/questions/actions/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask a decision model a question about a few texts, the way a guardrail check
+         *     asks it: the same SSRF-guarded client, the same request, each text cut the
+         *     same way. The question need not be saved. It changes no setting, and as a
+         *     POST it is audited like any other action, the texts left out.
+         */
+        post: operations["test_question"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/questions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_question"];
+        put?: never;
+        post?: never;
+        delete: operations["delete_question"];
+        options?: never;
+        head?: never;
+        patch: operations["update_question"];
+        trace?: never;
+    };
     "/api/v1/admin/resource-ids": {
         parameters: {
             query?: never;
@@ -3800,29 +3925,6 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["update_guardrail_settings"];
-        trace?: never;
-    };
-    "/api/v1/admin/settings/guardrail/actions/test": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Test the tenant's classifier the way the guardrail calls it: the same
-         *     SSRF-guarded client and the same request, scoring a benign and an injection
-         *     sample with the default profile's threshold, then timing 8 KB of text (not
-         *     sent to a hosted classifier). It changes no setting, and as a POST it is
-         *     audited like any other action.
-         */
-        post: operations["test_guardrail_classifier"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
         trace?: never;
     };
     "/api/v1/admin/settings/pricing": {
@@ -6778,7 +6880,7 @@ export interface components {
             workspaces_ungranted?: number | null;
         };
         /** @enum {string} */
-        ActionKind: "classify" | "block" | "replace" | "substitute" | "intercept_only";
+        ActionKind: "classify" | "block" | "ask" | "replace" | "substitute" | "intercept_only";
         /**
          * @description Envelope for side-effect / action endpoints (`POST /.../actions/{verb}`,
          *     `POST /admin/maintenance/{verb}`).
@@ -7243,6 +7345,31 @@ export interface components {
             id: string;
             name: string;
         };
+        /**
+         * @description How a question is answered, and which answers count as a finding. The
+         *     probability used is the sum over those that count.
+         */
+        Answers: {
+            /** @enum {string} */
+            type: "noul";
+        } | {
+            /** @description The names of the options that count: at least one, and not all. */
+            counts: string[];
+            /** @description 2 to 26, in the order the model reads them. */
+            options: components["schemas"]["ChoiceOption"][];
+            /** @enum {string} */
+            type: "choice";
+        } | {
+            /**
+             * @description The levels that count, by their place from 0: at least one, and not
+             *     all. They need not be the highest.
+             */
+            counts: number[];
+            /** @description 2 to 10; the first is level 0. */
+            levels: string[];
+            /** @enum {string} */
+            type: "score";
+        };
         /** @description Error details within an API error response. */
         ApiErrorBody: {
             code?: components["schemas"]["ApiErrorCode"] | null;
@@ -7258,7 +7385,7 @@ export interface components {
          *     never on the message.
          * @enum {string}
          */
-        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "sign_in_too_old" | "run_key_parent_refused" | "run_key_sandbox_refused" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "export_destination_not_found" | "export_destination_name_taken" | "export_rule_invalid" | "export_not_offered" | "export_send_failed" | "export_request_has_no_session" | "export_delivery_not_found" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_sandbox_required" | "idp_connection_changed" | "stored_secret_reentry_required" | "a2a_agent_changed" | "oidc_app_not_found" | "admin_address_refused" | "mcp_search_not_supported";
+        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "sign_in_too_old" | "run_key_parent_refused" | "run_key_sandbox_refused" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "export_destination_not_found" | "export_destination_name_taken" | "export_rule_invalid" | "export_not_offered" | "export_send_failed" | "export_request_has_no_session" | "export_delivery_not_found" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_sandbox_required" | "idp_connection_changed" | "stored_secret_reentry_required" | "a2a_agent_changed" | "oidc_app_not_found" | "admin_address_refused" | "mcp_search_not_supported" | "guardrail_check_locked" | "detector_not_found" | "detector_name_taken" | "detector_in_use" | "question_not_found" | "question_name_taken" | "question_in_use";
         /** @description Structured error response body matching the proxy's `ErrorResponse` format. */
         ApiErrorResponse: {
             error: components["schemas"]["ApiErrorBody"];
@@ -7644,6 +7771,11 @@ export interface components {
             profile_id?: string | null;
         };
         /**
+         * @description How a tool rule that asks ended, on one MCP call.
+         * @enum {string}
+         */
+        AskOutcome: "pending" | "approved" | "refused" | "cancelled" | "cannot_ask" | "not_applied";
+        /**
          * @description A workspace's **explicit** profile choice for one `kind`. Present only when
          *     the workspace has a row for that kind (an absent kind inherits the tenant
          *     default). `profile_id`/`name` are `None` when the kind is explicitly **off**
@@ -7931,6 +8063,10 @@ export interface components {
             code: "mcp_tool_search";
         } | {
             /** @enum {string} */
+            code: "tool_asked";
+            outcome: components["schemas"]["AskOutcome"];
+        } | {
+            /** @enum {string} */
             code: "llm_synthetic_sampling";
         } | {
             /** @enum {string} */
@@ -8028,6 +8164,12 @@ export interface components {
             categories: components["schemas"]["GuardrailCategory"][];
             /** @enum {string} */
             code: "guardrail_repeat";
+            /**
+             * @description The text is a tool's description, withheld here as it was the first
+             *     time. Else it is a tool's result, only flagged, on the row of the
+             *     call that brought it.
+             */
+            described?: boolean;
             /** Format: float */
             max_confidence: number;
         } | {
@@ -8119,7 +8261,7 @@ export interface components {
          *     (locked by `a_badge_code_spells_the_stored_tag_of_every_variant`).
          * @enum {string}
          */
-        AuditBadgeCode: "modified" | "modified_not_applied" | "compressed" | "json_healed" | "refusal" | "tool_blocked" | "tool_blocked_overflow" | "tool_block_not_applied" | "block_overflow" | "script_error" | "protocol_translated" | "capability_rerouted" | "catchall" | "sanitized_tool_names" | "response_sanitized_tool_names" | "agent_alert" | "session_alert" | "mcp_rpc_error" | "mcp_legacy_sse" | "mcp_sampling_intercepted" | "mcp_tool_search" | "llm_synthetic_sampling" | "cache_hit" | "cache_observe_hit" | "cache_store_skipped" | "cache_semantic_skipped" | "queued" | "spilled" | "over_limit_admitted" | "unpriced" | "cost_estimated" | "unattested" | "tool_loop" | "upstream_adapted" | "web_blocked" | "web_url_filtered" | "web_all_results_filtered" | "web_rate_limited" | "web_content_stripped" | "record_stripped" | "content_unavailable" | "web_ssrf_refused" | "web_scheme_refused" | "web_substituted_server" | "web_substituted_client" | "web_substitution_max_iter" | "web_substitution_tool_error" | "web_substitution_truncated_stream" | "web_substitution_mixed_pending" | "web_substitution_forward_failed" | "web_substitution_serialize_failed" | "web_substitution_non_streaming" | "web_substitution_history_cap" | "web_substitution_cancelled" | "web_substitution_mixed_pending_spliced" | "web_substitution_mixed_pending_splice_failed" | "web_replay_folded" | "web_substitution_withheld" | "guardrail" | "guardrail_error" | "guardrail_repeat";
+        AuditBadgeCode: "modified" | "modified_not_applied" | "compressed" | "json_healed" | "refusal" | "tool_blocked" | "tool_blocked_overflow" | "tool_block_not_applied" | "block_overflow" | "script_error" | "protocol_translated" | "capability_rerouted" | "catchall" | "sanitized_tool_names" | "response_sanitized_tool_names" | "agent_alert" | "session_alert" | "mcp_rpc_error" | "mcp_legacy_sse" | "mcp_sampling_intercepted" | "mcp_tool_search" | "tool_asked" | "llm_synthetic_sampling" | "cache_hit" | "cache_observe_hit" | "cache_store_skipped" | "cache_semantic_skipped" | "queued" | "spilled" | "over_limit_admitted" | "unpriced" | "cost_estimated" | "unattested" | "tool_loop" | "upstream_adapted" | "web_blocked" | "web_url_filtered" | "web_all_results_filtered" | "web_rate_limited" | "web_content_stripped" | "record_stripped" | "content_unavailable" | "web_ssrf_refused" | "web_scheme_refused" | "web_substituted_server" | "web_substituted_client" | "web_substitution_max_iter" | "web_substitution_tool_error" | "web_substitution_truncated_stream" | "web_substitution_mixed_pending" | "web_substitution_forward_failed" | "web_substitution_serialize_failed" | "web_substitution_non_streaming" | "web_substitution_history_cap" | "web_substitution_cancelled" | "web_substitution_mixed_pending_spliced" | "web_substitution_mixed_pending_splice_failed" | "web_replay_folded" | "web_substitution_withheld" | "guardrail" | "guardrail_error" | "guardrail_repeat";
         /**
          * @description The audit list's response-cache filter (LLM rows).
          * @enum {string}
@@ -9772,12 +9914,40 @@ export interface components {
             media_type: string;
             size_bytes: number;
         };
+        /** @description The value of one check. */
+        Check: {
+            mode: components["schemas"]["CheckMode"];
+            /**
+             * @description What an enforcing check does with a text its detector did not read. The
+             *     personal-information detector is in process and cannot fail as a unit,
+             *     so its checks are always `open`.
+             */
+            on_error: components["schemas"]["GuardrailFailMode"];
+        };
         CheckAppTokenRequest: {
             /**
              * @description An access token the app received. It is judged and forgotten: never stored,
              *     logged or audited.
              */
             token: string;
+        };
+        /** @description What is looked for in a text: `injection` (instructions that try to take control of the model), `pii` (personal information), or `question:<id>`, one of the organisation's own questions */
+        CheckKind: string;
+        /**
+         * @description What a check does. The order is strictness.
+         * @enum {string}
+         */
+        CheckMode: "off" | "observe" | "enforce";
+        /**
+         * @description Where a text comes from. The names are stored: append only.
+         * @enum {string}
+         */
+        Checkpoint: "user_messages" | "client_tool_results" | "mcp_results" | "web_pages" | "agent_content" | "model_responses" | "tool_descriptions" | "tool_arguments";
+        /** @description One answer a model can choose. */
+        ChoiceOption: {
+            /** @description What the option means, for the model. */
+            description?: string | null;
+            name: string;
         };
         /**
          * @description One CIMD client observed holding tokens in this tenant.
@@ -9918,19 +10088,21 @@ export interface components {
              *     classifier, or when it was not read within the timeout.
              */
             long_text_ms?: number | null;
-            /** @description The model the classifier says it answers with (`guardrail_check` only). */
+            /**
+             * @description The model the classifier says it answers with (`guardrail_check` and
+             *     `decision`).
+             */
             model?: string | null;
             sample_scores?: components["schemas"]["SampleScores"] | null;
             /** @description Conditions that weaken screening without failing it. */
             warnings: string[];
         };
         /**
-         * @description Wire protocol the configured classifier endpoint speaks. Lets one
-         *     `classifier_url` target the classifier extension **or** another service
-         *     without per-vendor code.
+         * @description Wire protocol a detector speaks. Lets one URL name the classifier extension
+         *     **or** another service without per-vendor code.
          * @enum {string}
          */
-        ClassifierProtocol: "guardrail_check" | "openai_moderations" | "lakera_guard" | "azure_prompt_shields" | "google_model_armor" | "aws_bedrock_guardrails";
+        ClassifierProtocol: "guardrail_check" | "openai_moderations" | "lakera_guard" | "azure_prompt_shields" | "google_model_armor" | "aws_bedrock_guardrails" | "decision";
         /**
          * @description Payload returned by `POST /authorize/preview`.
          *
@@ -10901,6 +11073,40 @@ export interface components {
             handle?: string | null;
             name: string;
         };
+        /**
+         * @description Body for `POST /api/v1/admin/detectors`. The tenant's first detector becomes
+         *     its default, a decision model excepted.
+         */
+        CreateDetectorRequest: {
+            /**
+             * @description A hosted detector's credential, write-only (Lakera `{api_key,
+             *     project_id?}`, Azure and Bedrock `{api_key}`, Model Armor
+             *     `{service_account_json}`), or a decision model's key when it asks for one
+             *     (`{api_key}`).
+             */
+            credential?: unknown;
+            /**
+             * Format: int32
+             * @description Default 6.
+             */
+            max_windows?: number | null;
+            /**
+             * Format: int32
+             * @description Default 32.
+             */
+            max_windows_content?: number | null;
+            /** @description Not for a hosted detector. */
+            model?: string | null;
+            name: string;
+            /** @description Default `guardrail_check`. */
+            protocol?: components["schemas"]["ClassifierProtocol"];
+            /**
+             * Format: int32
+             * @description Default 2000.
+             */
+            timeout_ms?: number | null;
+            url: string;
+        };
         CreateEdgeNodeRequest: {
             endpoint?: string | null;
             name: string;
@@ -11390,6 +11596,12 @@ export interface components {
             rank: number;
             sheddable?: boolean;
         };
+        /** @description Body for `POST /api/v1/admin/questions`. */
+        CreateQuestionRequest: {
+            answer: components["schemas"]["Answers"];
+            instructions: string;
+            name: string;
+        };
         CreateRoutePolicy: {
             audit_body?: boolean | null;
             description?: string | null;
@@ -11846,6 +12058,69 @@ export interface components {
          * @enum {string}
          */
         DestinationMode: "allow" | "block";
+        /**
+         * @description Whether a hosted detector's credential is stored, and whether it can be used
+         *     for the address the detector has.
+         * @enum {string}
+         */
+        DetectorCredentialState: "absent" | "set" | "other_endpoint" | "unreadable";
+        /** @description A detector of the tenant. */
+        DetectorResponse: {
+            /**
+             * @description The project the stored credential names, when it names one (not a
+             *     secret: shown so a new key can be entered with it).
+             */
+            credential_project_id?: string | null;
+            /** @description The hosted detector's credential, never its value. */
+            credential_state: components["schemas"]["DetectorCredentialState"];
+            /** Format: uuid */
+            id: string;
+            /** @description The detector of every guardrail check that picks none. */
+            is_guardrail_default: boolean;
+            /**
+             * Format: int64
+             * @description How many parts of a user message are read, for a detector that reads a
+             *     text in parts.
+             */
+            max_windows: number;
+            /**
+             * Format: int64
+             * @description The same for a page, a tool result or an agent's content.
+             */
+            max_windows_content: number;
+            /** @description The model it is asked for by name; `null` lets the address decide. */
+            model: string | null;
+            name: string;
+            protocol: components["schemas"]["ClassifierProtocol"] | null;
+            /**
+             * Format: int64
+             * @description The longest a scan waits for it, in milliseconds.
+             */
+            timeout_ms: number;
+            /**
+             * @description This version cannot ask it: every check that does fails, and its
+             *     on-error decides, until the detector is saved again.
+             */
+            unreadable: boolean;
+            url: string;
+            /**
+             * @description What asks it by name. The checks that ask it as the default are not
+             *     here.
+             */
+            used_by: components["schemas"]["DetectorUse"][];
+        };
+        /** @description One use of a detector. */
+        DetectorUse: {
+            /** @description Where the text the check reads comes from. */
+            check: string;
+            /** Format: uuid */
+            profile_id: string;
+            profile_name: string;
+            /** @description The question it is asked there; `null` for prompt injection. */
+            question: string | null;
+            /** @enum {string} */
+            type: "guardrail_check";
+        };
         DeviceAuthorizationRequest: {
             /** @description Must be [`CLI_CLIENT_ID`]. */
             client_id: string;
@@ -13945,118 +14220,127 @@ export interface components {
          */
         GuardrailAction: "flag" | "block";
         /**
-         * @description Response for `GET /api/v1/admin/settings/guardrail`: the tenant-wide
-         *     classifier backend.
+         * @description Category of a guardrail finding. Append-only — never rename a variant.
+         * @enum {string}
          */
-        GuardrailBackendResponse: components["schemas"]["GuardrailBackendSettings"] & {
+        GuardrailCategory: "prompt_injection" | "jailbreak" | "pii" | "policy";
+        /** @description The change of one check. */
+        GuardrailCheckPatch: {
+            check: components["schemas"]["Checkpoint"];
+            kind: components["schemas"]["CheckKind"];
             /**
-             * @description The Lakera project the stored credential names, when it names one (not
-             *     a secret: shown so a new key can be entered with it).
+             * @description On the Default profile only: hold every other profile, and a workspace
+             *     turned Off, to at least this check. The check must be on.
              */
-            credential_project_id?: string | null;
-            /** @description The hosted classifier's credential, never its value. */
-            credential_state: components["schemas"]["GuardrailCredentialState"];
+            locked?: boolean | null;
+            mode?: components["schemas"]["CheckMode"] | null;
+            on_error?: components["schemas"]["GuardrailFailMode"] | null;
             /**
-             * @description The stored settings cannot be read: the ones here are the defaults, and
-             *     every check fails until they are saved again.
+             * @description The detectors the check asks. This version takes one: one step, `1`, with
+             *     one detector. `null` or an empty list: no pick of its own. Not for `pii`.
+             *     A question that is on needs one, a decision model.
              */
-            settings_unreadable: boolean;
+            steps?: components["schemas"]["GuardrailCheckStep"][] | null;
+        };
+        /** @description One detector a check asks. */
+        GuardrailCheckStep: {
+            /**
+             * Format: float
+             * @description A score under this is clean. Not taken by this version: `null`.
+             */
+            clean_below?: number | null;
+            /** Format: uuid */
+            detector_id: string;
+            /**
+             * Format: float
+             * @description A score from this on is a finding, in place of the profile's
+             *     sensitivity: from 0 to 1. Required for a detector of the type
+             *     `decision`, and taken for no other.
+             */
+            flag_from?: number | null;
+            /**
+             * Format: int32
+             * @description When it is asked. This version runs one step, `1`, with one detector.
+             */
+            step?: number;
         };
         /**
-         * @description Tenant-wide guardrail **backend** config — the classifier deployment shared
-         *     by every guardrail profile in the tenant. Backed by `system_settings.guardrail`.
-         *     Never per-workspace: one classifier endpoint, one alert producer. Combined
-         *     with a per-profile [`GuardrailPolicy`] via [`GuardrailSettings::resolve`].
+         * @description One check of a profile. `null` is "no value of its own": a Layered profile
+         *     follows the Default, any other takes the built-in value.
          */
-        GuardrailBackendSettings: {
-            /** @description Classifier endpoint base URL. `None` (default) = inert. */
-            classifier_url?: string | null;
+        GuardrailCheckView: {
+            /** @description Where the text comes from. */
+            check: components["schemas"]["Checkpoint"];
+            /** @description What the gateway runs, the lock included. */
+            effective: components["schemas"]["Check"];
             /**
-             * Format: int32
-             * @description Maximum bounded sliding windows a single long **prose** input (inbound
-             *     prompt / model response) is split into. `0`→`1`. Both window caps are
-             *     for the moderations and hosted protocols; a `guardrail_check` detector
-             *     is sent whole texts.
+             * @description Who is asked: the Default's choice while it locks the check. Empty: the
+             *     organisation's default detector; for a question nobody, so every text is
+             *     one its detector did not read.
              */
-            max_windows?: number;
+            effective_steps: components["schemas"]["GuardrailCheckStep"][];
+            floor: components["schemas"]["Check"] | null;
+            /** @description What `null` comes to here, locks aside. */
+            inherited: components["schemas"]["Check"];
             /**
-             * Format: int32
-             * @description Same cap for gateway-fetched **third-party content** (web results, peer
-             *     agent replies) — the P0 surface, so it gets more coverage. `0`→`1`.
+             * @description What `null` comes to here, locks aside; empty: the organisation's
+             *     default detector, and for a question nobody.
              */
-            max_windows_content?: number;
+            inherited_steps: components["schemas"]["GuardrailCheckStep"][];
+            /**
+             * @description What is looked for: `injection`, `pii`, or `question:<id>`, a question of
+             *     the organisation (`/api/v1/admin/questions`).
+             */
+            kind: components["schemas"]["CheckKind"];
+            /** @description The Default profile locks this check: no profile goes below its values. */
+            locked: boolean;
+            mode: components["schemas"]["CheckMode"] | null;
+            on_error: components["schemas"]["GuardrailFailMode"] | null;
+            /**
+             * @description The detectors this profile picks for the check; `null` when it picks
+             *     none. Always `null` for `pii`, which has its own.
+             */
+            steps: components["schemas"]["GuardrailCheckStep"][] | null;
+        };
+        /**
+         * @description How a detector failure (timeout / transport / parse error) is handled. The
+         *     order is strictness.
+         * @enum {string}
+         */
+        GuardrailFailMode: "open" | "closed";
+        /**
+         * @description What the tenant's guardrail does whichever profile a workspace has and
+         *     whichever detector reads: two switches of `system_settings.guardrail`. The
+         *     other keys of that row hold the default detector for the previous release;
+         *     nothing here reads them.
+         */
+        GuardrailFlags: {
             /**
              * @description Emit a daily notification when verdicts are flagged in observe mode.
              *     Tenant-wide (the alert producer is leader-elected and tenant-scoped), not
              *     per-profile.
              */
             notify_on_detection?: boolean;
-            /** @description Which wire shape `classifier_url` speaks. */
-            protocol?: components["schemas"]["ClassifierProtocol"];
             /** @description Wrap each fetched tool-result in spotlight datamarking delimiters. */
             spotlight?: boolean;
-            /**
-             * Format: int64
-             * @description Per-request detector budget in milliseconds.
-             */
-            timeout_ms?: number;
         };
         /**
-         * @description Category of a guardrail finding. Append-only — never rename a variant.
-         * @enum {string}
+         * @description Response for `GET /api/v1/admin/profiles/{id}/guardrail`: what the profile
+         *     does at each check, and what each check is read with.
          */
-        GuardrailCategory: "prompt_injection" | "jailbreak" | "pii";
-        /** @description Response for `POST /api/v1/admin/settings/guardrail/actions/test`. */
-        GuardrailClassifierTestResponse: components["schemas"]["ClassifierProbe"];
-        /**
-         * @description Whether a hosted classifier's credential is stored, and whether it can be
-         *     used for the endpoint the backend names.
-         * @enum {string}
-         */
-        GuardrailCredentialState: "absent" | "set" | "other_endpoint" | "unreadable";
-        /**
-         * @description How a detector failure (timeout / transport / parse error) is handled.
-         * @enum {string}
-         */
-        GuardrailFailMode: "open" | "closed";
-        /**
-         * @description Posture applied to a flagged verdict.
-         * @enum {string}
-         */
-        GuardrailMode: "observe" | "enforce";
-        /**
-         * @description Per-profile guardrail **policy** — the posture a workspace's selected profile
-         *     applies. Backed by `system_settings.guardrail_profiles` keyed by profile id;
-         *     an absent entry resolves to [`GuardrailPolicy::default()`]. Combined with the
-         *     tenant [`GuardrailBackendSettings`] via [`GuardrailSettings::resolve`].
-         */
-        GuardrailPolicy: {
+        GuardrailPolicyResponse: {
             /**
-             * @description Master toggle. Default **on** (still inert without a resolved backend
-             *     `classifier_url`, mirroring [`GuardrailSettings::is_active`]).
+             * @description Every check the gateway runs, in display order: its own, then each
+             *     question of the organisation at each place it can be asked.
              */
-            enabled?: boolean;
-            /** @description Detector-error handling. */
-            fail_mode?: components["schemas"]["GuardrailFailMode"];
-            /** @description Observe (default) vs enforce. */
-            mode?: components["schemas"]["GuardrailMode"];
-            /** @description In-process PII detection / redaction (no backend — fully per-profile). */
-            pii?: components["schemas"]["PiiSettings"];
-            /** @description Also screen the inbound prompt (P1/P2). Opt-in. */
-            scan_inbound?: boolean;
-            /** @description Also screen what MCP servers answer. Opt-in. */
-            scan_mcp_results?: boolean;
+            checks: components["schemas"]["GuardrailCheckView"][];
+            injection: components["schemas"]["InjectionSettingsView"];
+            pii: components["schemas"]["PiiSettingsView"];
             /**
-             * Format: float
-             * @description Confidence at or above which a verdict counts as flagged.
+             * @description Those of `pii_entity_types` that the `tool_arguments` check looks for. It
+             *     finds a type that is here and among the profile's own `entities`.
              */
-            threshold?: number;
-        };
-        /**
-         * @description Response for `GET /api/v1/admin/profiles/{id}/guardrail`. The profile's
-         *     policy plus the closed PII entity-type set the editor offers.
-         */
-        GuardrailPolicyResponse: components["schemas"]["GuardrailPolicy"] & {
+            pii_argument_entity_types: string[];
             /**
              * @description The closed set of PII entity types the in-process detector recognizes —
              *     the options the UI offers in the PII entity allowlist. Server-owned.
@@ -14087,6 +14371,12 @@ export interface components {
              */
             confidence?: number | null;
             /**
+             * @description Which of the tenant's detectors read it, by the name it had then. `None`
+             *     on what the gateway finds itself (`guardrail:pii`), and on a check that
+             *     had no detector to ask.
+             */
+            detector?: string | null;
+            /**
              * @description Distinct PII entity types found on this step (e.g. `["US_SSN",
              *     "EMAIL_ADDRESS"]`). Set only on PII findings (`name == "guardrail:pii"`);
              *     `None` on injection-classifier steps.
@@ -14109,6 +14399,11 @@ export interface components {
             /** @description Pipeline phase the scan ran in (the web fold-back is `response`). */
             phase: components["schemas"]["Phase"];
             /**
+             * @description Which of the organisation's own questions it was read for, by the name it
+             *     had then. `None` on every other check.
+             */
+            question?: string | null;
+            /**
              * @description The finding is already reported, on the tool call that brought the text
              *     to this user; it is shown here and not counted again.
              */
@@ -14116,7 +14411,7 @@ export interface components {
             /**
              * @description What was scanned — the fetched URL or the search query, truncated; on a
              *     response PII step, the answer it is in when not the first
-             *     (`choices[1]`, `candidates[1]`).
+             *     (`choices[1]`, `candidates[1]`); on a tool call's arguments, the tool.
              */
             target: string;
             /**
@@ -14127,7 +14422,9 @@ export interface components {
              *     string) of the flagged user message, folded tool-result, or assistant
              *     turn holding a built-in tool's output (`call_id` names which), resolved
              *     against the rendered message count in `build_events` (reverse so it
-             *     survives the session view's dedup filter).
+             *     survives the session view's dedup filter). A finding about what a tool of
+             *     the request says of itself has `tool:` and the tool's place here, and the
+             *     tool's name in `target`. Empty on an MCP call's own row.
              */
             tool_use_id: string;
         };
@@ -14218,6 +14515,26 @@ export interface components {
             scope: string;
             /** @description Transform or policy name (e.g. "secure_coding_guardrails", "tool_policy"). */
             transform: string;
+        };
+        InjectionSettingsPatch: {
+            /** Format: float */
+            threshold?: number | null;
+        };
+        /** @description The sensitivity of the prompt-injection checks. */
+        InjectionSettingsView: {
+            /**
+             * Format: float
+             * @description What the gateway uses. While the Default locks an injection check it is
+             *     never above the Default's.
+             */
+            effective_threshold: number;
+            /** Format: float */
+            inherited_threshold: number;
+            /**
+             * Format: float
+             * @description This profile's own threshold (0 to 1; a lower one finds more).
+             */
+            threshold: number | null;
         };
         /** @description `server.json` `Input`. */
         Input: {
@@ -15341,8 +15658,9 @@ export interface components {
          *     audit writer stamps it into `transform_diff.policy_classification`.
          */
         McpPolicyClassification: {
-            /** @description `"allow"` | `"classify"` | `"block"` | `"replace"`. */
+            /** @description `"allow"` | `"classify"` | `"block"` | `"ask"` | `"replace"`. */
             action: string;
+            asked?: components["schemas"]["AskOutcome"] | null;
             description?: string | null;
             /**
              * @description The `block` or `replace` was recorded, not applied: the workspace's
@@ -15350,6 +15668,8 @@ export interface components {
              */
             not_applied?: boolean;
             profile_id?: string | null;
+            /** @description The rule that rewrote the call the person was asked about. */
+            rewritten_by?: string | null;
             risk: string;
             /**
              * @description Id of the rule that fired. `None` when no rule fired but the action is
@@ -15512,6 +15832,12 @@ export interface components {
          *     in lockstep; the keys are append-only.
          */
         McpTransformDiff: {
+            /**
+             * @description What the guardrail found in the call's arguments, and which tools, prompts or
+             *     resources of a listing answer it found, by their names. What it found in any
+             *     other answer is a badge alone.
+             */
+            guardrail_steps?: components["schemas"]["GuardrailStepDiff"][];
             mcp_elicitation_complete?: components["schemas"]["McpElicitationComplete"] | null;
             mcp_list_changed?: components["schemas"]["McpListChanged"] | null;
             mcp_server_initiated?: components["schemas"]["McpServerInitiated"] | null;
@@ -17157,6 +17483,68 @@ export interface components {
          * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
          *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
          */
+        OffsetPage_DetectorResponse: {
+            has_more: boolean;
+            items: {
+                /**
+                 * @description The project the stored credential names, when it names one (not a
+                 *     secret: shown so a new key can be entered with it).
+                 */
+                credential_project_id?: string | null;
+                /** @description The hosted detector's credential, never its value. */
+                credential_state: components["schemas"]["DetectorCredentialState"];
+                /** Format: uuid */
+                id: string;
+                /** @description The detector of every guardrail check that picks none. */
+                is_guardrail_default: boolean;
+                /**
+                 * Format: int64
+                 * @description How many parts of a user message are read, for a detector that reads a
+                 *     text in parts.
+                 */
+                max_windows: number;
+                /**
+                 * Format: int64
+                 * @description The same for a page, a tool result or an agent's content.
+                 */
+                max_windows_content: number;
+                /** @description The model it is asked for by name; `null` lets the address decide. */
+                model: string | null;
+                name: string;
+                protocol: components["schemas"]["ClassifierProtocol"] | null;
+                /**
+                 * Format: int64
+                 * @description The longest a scan waits for it, in milliseconds.
+                 */
+                timeout_ms: number;
+                /**
+                 * @description This version cannot ask it: every check that does fails, and its
+                 *     on-error decides, until the detector is saved again.
+                 */
+                unreadable: boolean;
+                url: string;
+                /**
+                 * @description What asks it by name. The checks that ask it as the default are not
+                 *     here.
+                 */
+                used_by: components["schemas"]["DetectorUse"][];
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
         OffsetPage_EmbeddingAliasOption: {
             has_more: boolean;
             items: {
@@ -18062,6 +18450,11 @@ export interface components {
                 model?: string | null;
                 name: string;
                 /**
+                 * @description Shipped with the product (tool policy only). It cannot be set as the
+                 *     Default; a copy of it can.
+                 */
+                ready_made: boolean;
+                /**
                  * @description Inheritance mode: `false` = Layered (inherits the Default + own diff);
                  *     `true` = Standalone (owns its full content). The Default profile is
                  *     standalone (it is the base).
@@ -18071,6 +18464,11 @@ export interface components {
                 /** Format: date-time */
                 updated_at: string;
             } & {
+                /**
+                 * @description The Default guardrail profile locks a check, so no workspace can be turned
+                 *     Off for the guardrail. `false` on every other profile.
+                 */
+                guardrail_locked: boolean;
                 /**
                  * Format: int64
                  * @description Number of profile-specific content items (tool rules) for this profile.
@@ -18112,6 +18510,34 @@ export interface components {
                  */
                 workspace_count: number;
             })[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
+        OffsetPage_QuestionResponse: {
+            has_more: boolean;
+            items: {
+                answer: components["schemas"]["Answers"] | null;
+                /** Format: uuid */
+                id: string;
+                /** @description What the model is asked, in plain words. */
+                instructions: string;
+                name: string;
+                /** @description What asks it now. A check that is off is not here. */
+                used_by: components["schemas"]["QuestionUse"][];
+            }[];
             /** Format: int64 */
             limit: number;
             /** Format: int64 */
@@ -19554,81 +19980,37 @@ export interface components {
         };
         /** @enum {string} */
         Phase: "request" | "response";
-        /**
-         * @description Per-tenant configuration for the in-process PII detector. Lives under
-         *     `system_settings.guardrail.pii`; synced through the same config-sync path as
-         *     the rest of [`GuardrailSettings`]. Defaults to **observe** on the inbound
-         *     request — like the injection classifier, detection is on out of the box, but
-         *     observe mode only badges/audits and never mutates content (enforce and
-         *     response scanning are the opt-ins).
-         *
-         *     Unlike the injection classifier, the PII detector is purely in-process, so it
-         *     has no transport / endpoint / timeout and cannot "fail" as a unit — a
-         *     recognizer-script error fails safe per-candidate (the candidate is dropped).
-         */
-        PiiSettings: {
-            /** @description Master toggle. Default **on** (observe) — like the injection classifier. */
-            enabled?: boolean;
-            /**
-             * @description Entity types to detect. Defaults to all of [`PII_ENTITY_TYPES`]. An entity
-             *     not in this list is never flagged.
-             */
-            entities?: string[];
-            /**
-             * @description Reserved for parity with the injection guardrail's fail-mode. The
-             *     in-process detector cannot fail as a unit (script errors fail safe
-             *     per-candidate), so this is currently unused; kept so the wire shape and
-             *     admin surface match the classifier's.
-             */
-            fail_mode?: components["schemas"]["GuardrailFailMode"];
-            /**
-             * @description Observe (default) vs enforce. See [`GuardrailMode`]. Enforce masks each
-             *     finding in place (`[REDACTED:US_SSN]`).
-             */
-            mode?: components["schemas"]["GuardrailMode"];
-            /**
-             * @description Replacement for a masked finding in enforce mode. `{entity}` is
-             *     substituted with the entity type.
-             */
-            redaction_placeholder?: string;
-            /**
-             * @description Scan the **inbound** request — the user's own latest message (P5: DLP
-             *     egress, stopping PII from leaving for the upstream model). Default **on**.
-             */
-            scan_request?: boolean;
-            /**
-             * @description Scan the **model response** (P3: leakage — PII the model emitted). Opt-in
-             *     (the default-on observe covers the inbound request surface only).
-             */
-            scan_response?: boolean;
+        /** @description How personal information is found and masked. */
+        PiiRules: {
+            /** @description The types looked for. A type not listed is never found. */
+            entities: string[];
+            /** @description Written in place of a masked value; `{entity}` becomes its type. */
+            redaction_placeholder: string;
             /**
              * Format: float
-             * @description Score at or above which a finding surfaces. Native-validated entities
-             *     (card/SSN/IBAN) score high; pattern-only entities lean on a context
-             *     boost to clear this.
+             * @description Score at or above which a finding counts.
              */
-            threshold?: number;
+            threshold: number;
         };
-        /** @description Partial update for the PII detector sub-block. All fields optional. */
-        PiiSettingsUpdate: {
-            /** @default null */
-            enabled: boolean | null;
-            /** @default null */
-            entities: string[] | null;
-            /** @default null */
-            fail_mode: components["schemas"]["GuardrailFailMode"] | null;
-            /** @default null */
-            mode: components["schemas"]["GuardrailMode"] | null;
-            /** @default null */
-            redaction_placeholder: string | null;
-            /** @default null */
-            scan_request: boolean | null;
-            /** @default null */
-            scan_response: boolean | null;
+        PiiSettingsPatch: {
+            entities?: string[] | null;
+            /** @description Must contain `{entity}`. */
+            redaction_placeholder?: string | null;
+            /** Format: float */
+            threshold?: number | null;
+        };
+        /** @description How personal information is found and masked. */
+        PiiSettingsView: {
             /**
-             * Format: float
-             * @default null
+             * @description What the gateway uses. While the Default locks a PII check, the Default's
+             *     types are in it and its threshold is never above the Default's.
              */
+            effective: components["schemas"]["PiiRules"];
+            /** @description This profile's own list of types. */
+            entities: string[] | null;
+            inherited: components["schemas"]["PiiRules"];
+            redaction_placeholder: string | null;
+            /** Format: float */
             threshold: number | null;
         };
         /**
@@ -20533,7 +20915,7 @@ export interface components {
         /**
          * @description List/detail shape: the profile row plus the count of content items assigned
          *     to it (tool rules for `kind='tools'`; `0` for kinds whose content isn't a
-         *     rule list, e.g. guardrail, which is a single policy blob).
+         *     rule list, e.g. guardrail, whose checks are a fixed set).
          */
         Profile: {
             /** Format: date-time */
@@ -20553,6 +20935,11 @@ export interface components {
             model?: string | null;
             name: string;
             /**
+             * @description Shipped with the product (tool policy only). It cannot be set as the
+             *     Default; a copy of it can.
+             */
+            ready_made: boolean;
+            /**
              * @description Inheritance mode: `false` = Layered (inherits the Default + own diff);
              *     `true` = Standalone (owns its full content). The Default profile is
              *     standalone (it is the base).
@@ -20562,6 +20949,11 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         } & {
+            /**
+             * @description The Default guardrail profile locks a check, so no workspace can be turned
+             *     Off for the guardrail. `false` on every other profile.
+             */
+            guardrail_locked: boolean;
             /**
              * Format: int64
              * @description Number of profile-specific content items (tool rules) for this profile.
@@ -20646,6 +21038,11 @@ export interface components {
              */
             model?: string | null;
             name: string;
+            /**
+             * @description Shipped with the product (tool policy only). It cannot be set as the
+             *     Default; a copy of it can.
+             */
+            ready_made: boolean;
             /**
              * @description Inheritance mode: `false` = Layered (inherits the Default + own diff);
              *     `true` = Standalone (owns its full content). The Default profile is
@@ -21080,6 +21477,43 @@ export interface components {
              */
             gateway_replicas: number;
             max_wait?: components["schemas"]["DeploymentMs"] | null;
+        };
+        /** @description A question to try, saved or not. */
+        QuestionDraft: {
+            answer: components["schemas"]["Answers"];
+            instructions: string;
+        };
+        /** @description A question of the organisation. */
+        QuestionResponse: {
+            answer: components["schemas"]["Answers"] | null;
+            /** Format: uuid */
+            id: string;
+            /** @description What the model is asked, in plain words. */
+            instructions: string;
+            name: string;
+            /** @description What asks it now. A check that is off is not here. */
+            used_by: components["schemas"]["QuestionUse"][];
+        };
+        /** @description What a decision model answers about one text. */
+        QuestionTrial: {
+            /** @description Why it was not, sanitized. */
+            error?: string | null;
+            /**
+             * Format: float
+             * @description The probability of the answers that count; `null` when the text was not
+             *     read whole.
+             */
+            probability: number | null;
+        };
+        /** @description One use of a question. */
+        QuestionUse: {
+            /** @description Where the text it is asked about comes from. */
+            check: string;
+            /** Format: uuid */
+            profile_id: string;
+            profile_name: string;
+            /** @enum {string} */
+            type: "guardrail_check";
         };
         /**
          * @description One existing key the caller can reuse instead of minting a fresh one. The
@@ -21728,6 +22162,9 @@ export interface components {
         } | {
             /** @enum {string} */
             kind: "block";
+        } | {
+            /** @enum {string} */
+            kind: "ask";
         } | {
             drop?: boolean;
             /** @enum {string} */
@@ -23476,6 +23913,24 @@ export interface components {
             /** @description What the program returned for the test context — whatever value the script produced; `null` when it returned nothing. */
             result?: Record<string, never> | null;
             success: boolean;
+        };
+        /** @description Body for `POST /api/v1/admin/questions/actions/test`. */
+        TestQuestionRequest: {
+            /**
+             * Format: uuid
+             * @description A detector of the type `decision`.
+             */
+            detector_id: string;
+            question: components["schemas"]["QuestionDraft"];
+            /** @description 1 to 10. They are sent to the detector and stored nowhere. */
+            texts: string[];
+        };
+        /** @description What a test of a question found. */
+        TestQuestionResponse: {
+            /** @description One for each text, in order. */
+            results: components["schemas"]["QuestionTrial"][];
+            /** @description Conditions that make the numbers less reliable without failing the test. */
+            warnings: string[];
         };
         /**
          * @description Body of POST /tool-rules/actions/test. Carries a draft rule (the create
@@ -26260,6 +26715,26 @@ export interface components {
             handle?: string | null;
             name?: string | null;
         };
+        /** @description Body for `PATCH /api/v1/admin/detectors/{id}`. An absent field is unchanged. */
+        UpdateDetectorRequest: {
+            /**
+             * @description Write-only: an object replaces the stored one, `""` removes it, absent or
+             *     `null` keeps it. A new type, or an address on another host, needs it
+             *     again.
+             */
+            credential?: unknown;
+            /** Format: int32 */
+            max_windows?: number | null;
+            /** Format: int32 */
+            max_windows_content?: number | null;
+            /** @description `null` lets the address decide. */
+            model?: string | null;
+            name?: string | null;
+            protocol?: components["schemas"]["ClassifierProtocol"] | null;
+            /** Format: int32 */
+            timeout_ms?: number | null;
+            url?: string | null;
+        };
         UpdateEdgeNodeRequest: {
             /** @description The node's endpoint; an empty string clears it. */
             endpoint?: string | null;
@@ -26342,61 +26817,25 @@ export interface components {
             tool_pattern?: string | null;
             wire_field?: string | null;
         };
-        /** @description Body for `PATCH /api/v1/admin/settings/guardrail`. All fields optional. */
-        UpdateGuardrailBackendRequest: {
-            /** @default null */
-            classifier_url: string | null;
-            /**
-             * @description A hosted classifier's credential, write-only: an object sets it for the
-             *     protocol and endpoint host the update leaves configured (Lakera
-             *     `{api_key, project_id?}`, Azure and Bedrock `{api_key}`, Model Armor
-             *     `{service_account_json}`), and must come with `classifier_url` and
-             *     `protocol`; `""` clears it; absent or `null` keeps it.
-             *     Changing the endpoint host or protocol leaves a stored credential
-             *     unused until it is set again.
-             */
-            credential?: unknown;
-            /**
-             * Format: int32
-             * @default null
-             */
-            max_windows: number | null;
-            /**
-             * Format: int32
-             * @default null
-             */
-            max_windows_content: number | null;
-            /** @default null */
-            notify_on_detection: boolean | null;
-            /** @default null */
-            protocol: components["schemas"]["ClassifierProtocol"] | null;
-            /** @default null */
-            spotlight: boolean | null;
-            /**
-             * Format: int64
-             * @default null
-             */
-            timeout_ms: number | null;
+        /**
+         * @description Body for `PATCH /api/v1/admin/settings/guardrail`. An absent field is
+         *     unchanged; an unknown one is refused, so a detector's setting sent here is
+         *     never silently ignored.
+         */
+        UpdateGuardrailFlagsRequest: {
+            notify_on_detection?: boolean | null;
+            spotlight?: boolean | null;
         };
-        /** @description Body for `PATCH /api/v1/admin/profiles/{id}/guardrail`. All fields optional. */
+        /**
+         * @description Body for `PATCH /api/v1/admin/profiles/{id}/guardrail`. A field absent is
+         *     unchanged, `null` removes the profile's own value. An unknown field is
+         *     refused, so a setting that does not exist is never silently ignored.
+         */
         UpdateGuardrailPolicyRequest: {
-            /** @default null */
-            enabled: boolean | null;
-            /** @default null */
-            fail_mode: components["schemas"]["GuardrailFailMode"] | null;
-            /** @default null */
-            mode: components["schemas"]["GuardrailMode"] | null;
-            /** @default null */
-            pii: components["schemas"]["PiiSettingsUpdate"] | null;
-            /** @default null */
-            scan_inbound: boolean | null;
-            /** @default null */
-            scan_mcp_results: boolean | null;
-            /**
-             * Format: float
-             * @default null
-             */
-            threshold: number | null;
+            /** @description The checks to change, each named once; the others are unchanged. */
+            checks?: components["schemas"]["GuardrailCheckPatch"][];
+            injection?: components["schemas"]["InjectionSettingsPatch"] | null;
+            pii?: components["schemas"]["PiiSettingsPatch"] | null;
         };
         UpdateKeyRequest: {
             budget?: components["schemas"]["KeyBudget"] | null;
@@ -26663,6 +27102,12 @@ export interface components {
             /** Format: int32 */
             rank?: number | null;
             sheddable?: boolean | null;
+        };
+        /** @description Body for `PATCH /api/v1/admin/questions/{id}`. An absent field is unchanged. */
+        UpdateQuestionRequest: {
+            answer?: components["schemas"]["Answers"] | null;
+            instructions?: string | null;
+            name?: string | null;
         };
         UpdateRoutePolicy: {
             audit_body?: boolean | null;
@@ -32041,6 +32486,372 @@ export interface operations {
             };
             /** @description Another list holds the seed's name or handle */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_detectors: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The organisation's detectors, the default first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_DetectorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_detector: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateDetectorRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. The first detector becomes the default, a decision model excepted */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DetectorResponse"];
+                };
+            };
+            /** @description A value is not valid, or the organisation has 20 detectors */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The name is taken (`detector_name_taken`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The body does not parse */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_detector: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Detector id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The detector */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DetectorResponse"];
+                };
+            };
+            /** @description Not found (`detector_not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_detector: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Detector id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted. After the last one, no prompt-injection check runs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Not found (`detector_not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Something uses it, or it is the default while there are others (`detector_in_use`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_detector: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Detector id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateDetectorRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. With no default detector, one that is no decision model any more becomes it */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DetectorResponse"];
+                };
+            };
+            /** @description A value is not valid; or a new type, or an address on another host, without the credential entered again (`stored_secret_reentry_required`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found (`detector_not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The name is taken (`detector_name_taken`), or something uses it and its type would become, or stop being, a decision model (`detector_in_use`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The body does not parse */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    set_default_detector: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Detector id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every guardrail check that picks no detector now asks this one */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description It is a decision model, which is asked only where a profile picks it */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found (`detector_not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    test_detector: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Detector id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What the test found */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClassifierProbe"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found (`detector_not_found`) */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -39587,6 +40398,15 @@ export interface operations {
                     "application/json": components["schemas"]["ActionResponse"];
                 };
             };
+            /** @description A Layered profile; or a guardrail profile that follows the Default would be left with a question and no detector (`setting_invalid`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
             /** @description Not found */
             404: {
                 headers: {
@@ -39680,6 +40500,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description A ready-made profile; or a guardrail profile that follows the Default would be left with a question and no detector (`setting_invalid`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
             /** @description Not found */
@@ -40121,7 +40950,7 @@ export interface operations {
                     "application/json": components["schemas"]["GuardrailPolicyResponse"];
                 };
             };
-            /** @description Invalid body */
+            /** @description A value the policy does not take (`validation_failed`, `setting_invalid`), or one below the Default's lock (`guardrail_check_locked`); nothing is written */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -40132,6 +40961,15 @@ export interface operations {
             };
             /** @description Profile not found / not a guardrail profile */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The body does not parse — an unknown field, check or mode among them (`validation_failed`); nothing is written */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -40539,6 +41377,341 @@ export interface operations {
             };
             /** @description Not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_questions: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The organisation's questions, by name */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_QuestionResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_question: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateQuestionRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. Nothing asks it until a guardrail profile does */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QuestionResponse"];
+                };
+            };
+            /** @description A value is not valid, or the organisation has 20 questions */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The name is taken (`question_name_taken`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The body does not parse */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    test_question: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestQuestionRequest"];
+            };
+        };
+        responses: {
+            /** @description What the model answered about each text */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestQuestionResponse"];
+                };
+            };
+            /** @description The question is not valid, the detector is no decision model, or there are too many texts */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No such detector (`detector_not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The body does not parse */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_question: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Question id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The question */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QuestionResponse"];
+                };
+            };
+            /** @description Not found (`question_not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_question: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Question id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted, with what the checks that are off stored for it */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Not found (`question_not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description A check that is on asks it (`question_in_use`); the message names every use */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_question: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Question id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateQuestionRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated: every check that asks it asks the new wording */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QuestionResponse"];
+                };
+            };
+            /** @description A value is not valid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found (`question_not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The name is taken (`question_name_taken`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The body does not parse */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -43144,13 +44317,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Current guardrail backend settings */
+            /** @description The tenant-wide guardrail switches */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["GuardrailBackendResponse"];
+                    "application/json": components["schemas"]["GuardrailFlags"];
                 };
             };
             /** @description Unauthorized */
@@ -43182,26 +44355,17 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["UpdateGuardrailBackendRequest"];
+                "application/json": components["schemas"]["UpdateGuardrailFlagsRequest"];
             };
         };
         responses: {
-            /** @description Updated backend settings */
+            /** @description Updated switches */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["GuardrailBackendResponse"];
-                };
-            };
-            /** @description Invalid body */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
+                    "application/json": components["schemas"]["GuardrailFlags"];
                 };
             };
             /** @description Unauthorized */
@@ -43213,46 +44377,8 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    test_guardrail_classifier: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description What the classifier test found */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["GuardrailClassifierTestResponse"];
-                };
-            };
-            /** @description No classifier endpoint set */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
+            /** @description The body does not parse, an unknown field among the reasons */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

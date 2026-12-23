@@ -292,6 +292,7 @@
           bind:value={filters.values.search}
           onkeydown={handleFilterKeydown}
           placeholder="Search content (3+ characters)..."
+          aria-label="Search"
         />
       </FilterField>
       <UserEmailFilter bind:value={filters.values.user_email} onfilter={applyFilters} />

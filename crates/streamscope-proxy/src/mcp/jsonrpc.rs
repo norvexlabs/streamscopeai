@@ -289,7 +289,8 @@ pub const MCP_UPSTREAM_SSRF_REFUSED: i32 = -32505;
 /// A tool-risk rule with `action: block` matched the inbound MCP request
 /// (`tools/call`, `resources/read`, or `prompts/get`). The per-rule message
 /// describes which rule fired; the rule id rides on the audit row's
-/// `transform_diff` so reviewers can backtrack.
+/// `transform_diff` so reviewers can backtrack. Also recorded when the guardrail
+/// refused a `tools/call` for what its arguments hold.
 pub const MCP_BLOCKED_BY_POLICY: i32 = -32506;
 /// The proxy's long-lived `GET /sse` channel to a legacy-SSE upstream
 /// terminated while a request was in flight, OR the upstream never emitted

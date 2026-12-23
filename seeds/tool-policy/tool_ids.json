@@ -13,6 +13,7 @@
 
   {"id": "web_fetch",      "category": "web",          "description": "Fetch a single URL and return its content"},
   {"id": "web_search",     "category": "web",          "description": "Search the web via a search engine"},
+  {"id": "code_search",    "category": "web",          "description": "Search public source code on the internet"},
   {"id": "browser_action", "category": "web",          "description": "Drive a browser (navigate, click, screenshot)"},
 
   {"id": "db_query",       "category": "database",     "description": "Execute a read-only SQL / NoSQL query"},
@@ -22,6 +23,7 @@
   {"id": "git_diff",       "category": "vcs",          "description": "Show changes between commits / working tree"},
   {"id": "git_log",        "category": "vcs",          "description": "Show commit history"},
   {"id": "git_commit",     "category": "vcs",          "description": "Create a new commit"},
+  {"id": "git_push",       "category": "vcs",          "description": "Push commits, or commit a file, to a remote repository"},
   {"id": "git_op",         "category": "vcs",          "description": "Generic git operation not covered by a more specific id"},
 
   {"id": "send_email",     "category": "comms",        "description": "Send an email"},
@@ -35,6 +37,8 @@
   {"id": "task_create",    "category": "agent",        "description": "Create or update a task in the agent's task list"},
   {"id": "skill_invoke",   "category": "agent",        "description": "Invoke a named skill / slash command"},
   {"id": "ask_user",       "category": "agent",        "description": "Ask the user a structured question"},
+  {"id": "tool_search",    "category": "agent",        "description": "Look for a tool to use (a client's tool search, or the search of a workspace's one MCP connection)"},
+  {"id": "tool_program",   "category": "agent",        "description": "Run a program on the gateway that can only call the workspace's MCP tools, each call checked on its own"},
 
   {"id": "agent_analysis_submit", "category": "internal", "description": "Streamscope agent's submit_analysis tool"},
   {"id": "lsp_query",      "category": "internal",     "description": "Language Server Protocol query (hover, definition, references, diagnostics)"},

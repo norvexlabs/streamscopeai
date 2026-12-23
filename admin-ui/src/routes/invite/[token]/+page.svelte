@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { fromAction } from 'svelte/attachments';
   import { enhance } from '$app/forms';
   import '../../../app.css';
@@ -36,9 +37,7 @@
         </p>
 
         {#if form?.error}
-          <div class="mb-4 p-3 rounded-lg bg-(--error-bg) border border-(--error)/20 text-sm text-(--error)">
-            {form.error}
-          </div>
+          <FormError message={form.error} class="mb-4" />
         {/if}
 
         <form method="POST" {@attach fromAction(enhance, () => () => {

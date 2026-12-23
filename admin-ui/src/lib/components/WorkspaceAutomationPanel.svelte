@@ -218,7 +218,7 @@
             </span>
             <span class="flex items-center gap-3 shrink-0">
               <span class="text-xs text-(--text-secondary)">{a.active_keys} key{a.active_keys === 1 ? '' : 's'}</span>
-              <button onclick={() => toggle(a.id)} class="text-xs text-(--accent) hover:underline">
+              <button onclick={() => toggle(a.id)} aria-expanded={selectedId === a.id} class="text-xs text-(--accent) hover:underline">
                 {selectedId === a.id ? 'Hide keys' : 'Manage keys'}
               </button>
               <button onclick={() => (confirmRevokeAccount = a)} class="text-xs text-(--text-secondary) hover:text-(--error) transition-colors">Revoke</button>
@@ -274,7 +274,7 @@
     <FormField label="Name *" help="A non-human identity (e.g. “CI bot”). It manages this workspace and owns the ak- keys you mint.">
       <TextInput bind:value={newName} placeholder="ci-bot" />
     </FormField>
-    {#if createError}<FormError message={createError} />{/if}
+    <FormError message={createError} />
     <div class="flex items-center justify-end gap-2">
       <button onclick={() => (showCreate = false)} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) transition-colors">Cancel</button>
       <button onclick={createAccount} disabled={creating || !newName.trim()} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) transition-opacity disabled:opacity-50">
@@ -291,7 +291,7 @@
       <TextInput bind:value={keyName} placeholder="ci-deploy" />
     </FormField>
     <ExpiryPicker bind:value={keyExpiry} />
-    {#if mintError}<FormError message={mintError} />{/if}
+    <FormError message={mintError} />
     <div class="flex items-center justify-end gap-2">
       <button onclick={() => (showMint = false)} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) transition-colors">Cancel</button>
       <button onclick={mintKey} disabled={minting || !keyName.trim()} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) transition-opacity disabled:opacity-50">

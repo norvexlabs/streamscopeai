@@ -3,7 +3,7 @@
 //! A client resends its whole conversation on every request, so the inbound
 //! hop screens only what it has not screened before: a conversation item is
 //! recorded here once every check read it to a settled verdict, under the
-//! tenant, the settings that decide an inbound verdict ([`fingerprint`]), the
+//! tenant, the settings that decide an inbound verdict ([`Deciding`]), the
 //! client protocol and the item's exact text (`RequestContent::screen_keys`).
 //! A verdict of no finding is a fact about its text, held for every
 //! conversation of the tenant; one with a finding — an edit, an observe flag —
@@ -35,7 +35,8 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use super::GuardrailSettings;
+use super::checks::{Checkpoint, PiiRules};
+use super::{ClassifierProtocol, GuardrailSettings, InjectionCheck};
 use crate::audit::badge::AuditBadge;
 
 /// How many bytes of memory the record holds, every entry weighed by
@@ -93,48 +94,106 @@ static SCREENED: LazyLock<moka::sync::Cache<String, Arc<Screened>>> = LazyLock::
         .build()
 });
 
-/// The settings that decide an inbound verdict, as one key part: a check
-/// turned on or off, its mode, its detector, threshold or entities — any of
-/// them changed screens everything again. Settings that decide nothing about
-/// an inbound verdict (a detection notice, response scanning, the detector's
-/// timeout, the web surface's spotlighting and window cap) are not part of it.
-/// The model the endpoint last answered with is: another model behind the same
-/// URL reads everything again.
-pub fn fingerprint(settings: &GuardrailSettings) -> String {
-    digest(&("read", deciding(settings), model(settings)))
+/// What decides an inbound verdict, and nothing else: which texts of a request
+/// are read, what is done with each finding, and by what. Any of it changed
+/// screens everything again; a notice, the detector's timeout, or a check of
+/// any other text (an MCP answer, a page, a tool's description, a response) is not in it, and changes
+/// nothing about what was read.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Deciding {
+    user: Vec<Treated>,
+    tools: Vec<Treated>,
+    pii: Option<Masking>,
 }
 
-/// The same settings without the model: what a [`Claim`] is held under. The
-/// first answer anyone gets names the model, or changes it, and an item being
-/// read meanwhile stays claimed.
-pub fn claims(settings: &GuardrailSettings) -> String {
-    digest(&("claim", deciding(settings)))
+/// What a check does with what it finds, and with what was not read, and who
+/// reads for it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct Treated {
+    enforces: bool,
+    withholds_unread: bool,
+    by: ReadBy,
 }
 
-fn deciding(settings: &GuardrailSettings) -> GuardrailSettings {
-    let mut inbound = settings.clone();
-    inbound.notify_on_detection = false;
-    inbound.timeout_ms = 0;
-    inbound.pii.scan_response = false;
-    // The other surfaces' own knobs.
-    inbound.scan_mcp_results = false;
-    inbound.spotlight = false;
-    inbound.max_windows_content = 0;
-    inbound
+/// A detector, by what its verdict on a text depends on. Its name and its
+/// timeout are not in it, so neither is its revision.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct ReadBy {
+    detector: uuid::Uuid,
+    protocol: ClassifierProtocol,
+    url: String,
+    /// The model asked for.
+    model: Option<String>,
+    threshold: f32,
+    /// What a decision model is asked, by its digest.
+    question: Option<[u8; 32]>,
+    max_windows: u32,
+    unreadable: bool,
+    /// Whose account it is read with; `None` with no credential.
+    credential: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct Masking {
+    enforces: bool,
+    rules: PiiRules,
+}
+
+impl Deciding {
+    pub fn of(settings: &GuardrailSettings) -> Self {
+        let checks = settings.request_checks();
+        let treated = |check: &InjectionCheck| {
+            let cfg = check.classifier();
+            Treated {
+                enforces: check.enforces(),
+                withholds_unread: check.withholds_unread(),
+                by: ReadBy {
+                    detector: cfg.detector,
+                    credential: cfg.credential.get().ok().map(|c| c.fingerprint),
+                    protocol: cfg.protocol,
+                    url: cfg.url,
+                    model: cfg.model,
+                    threshold: cfg.threshold,
+                    question: check.asked().map(|asked| *asked.question.digest()),
+                    max_windows: cfg.max_windows,
+                    unreadable: cfg.unreadable,
+                },
+            }
+        };
+        Self {
+            user: checks.reads(Checkpoint::UserMessages).iter().map(treated).collect(),
+            tools: checks.reads(Checkpoint::ClientToolResults).iter().map(treated).collect(),
+            pii: checks.pii().map(|pii| Masking { enforces: pii.enforces(), rules: pii.rules().clone() }),
+        }
+    }
+
+    /// The key part a verdict is recorded under. The model each detector last
+    /// answered with is in it: another model behind the same URL reads
+    /// everything again.
+    pub fn fingerprint(&self) -> String {
+        digest(&("read", self, self.models().collect::<Vec<_>>()))
+    }
+
+    /// The same without the model: what a [`Claim`] is held under. The first
+    /// answer anyone gets names the model, or changes it, and an item being
+    /// read meanwhile stays claimed.
+    pub fn claims(&self) -> String {
+        digest(&("claim", self))
+    }
+
+    /// Whether every detector has named its model in this process.
+    pub fn model_known(&self) -> bool {
+        self.models().all(|model| model.is_some())
+    }
+
+    fn models(&self) -> impl Iterator<Item = Option<String>> + '_ {
+        self.user.iter().chain(&self.tools).map(|t| super::check::model_of(&t.by.url, t.by.model.as_deref()))
+    }
 }
 
 fn digest(parts: &impl serde::Serialize) -> String {
     let json = serde_json::to_vec(parts).unwrap_or_default();
     hex::encode(&Sha256::digest(&json)[..16])
-}
-
-fn model(settings: &GuardrailSettings) -> Option<String> {
-    settings.classifier_url.as_deref().and_then(super::check::model_of)
-}
-
-/// Whether the settings' classifier has named its model in this process.
-pub fn model_known(settings: &GuardrailSettings) -> bool {
-    model(settings).is_some()
 }
 
 /// One entry's key: the conversation's for a verdict held for it alone, none
@@ -220,7 +279,7 @@ pub struct Claim {
 }
 
 /// Claims an item for the request about to read it, under its settings'
-/// [`claims`]; `so_far` is what the request already did to it, for the next one
+/// [`Deciding::claims`]; `so_far` is what the request already did to it, for the next one
 /// to do again. `None` when another request has it. A verdict is recorded
 /// before its claim goes, so a request that claims an item looks for one again.
 pub fn claim(
@@ -233,7 +292,8 @@ pub fn claim(
 ) -> Option<Claim> {
     let key = held_entry(tenant, claims, protocol, item_key, Some(conversation));
     let held = Arc::new(so_far);
-    SCREENED.entry_by_ref(&key).or_insert(held.clone()).is_fresh().then(|| Claim {
+    // `or_insert` looks, then inserts: of two requests at once, both would have it.
+    SCREENED.entry_by_ref(&key).or_insert_with(|| held.clone()).is_fresh().then(|| Claim {
         tenant,
         protocol,
         item_key: item_key.to_string(),
@@ -274,6 +334,30 @@ impl Drop for Claim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guardrail::checks::{CheckKind, CheckMode};
+    use crate::guardrail::settings::fixture;
+    use crate::guardrail::detector::{Detector, Detectors};
+    use crate::guardrail::{GuardrailFailMode, GuardrailFlags, VendorCredential};
+
+    /// Asked together, over and over: a look and an insert that are two steps
+    /// let two in only now and then.
+    #[test]
+    fn one_request_of_many_at_once_has_the_claim() {
+        const AT_ONCE: usize = 8;
+        let (tenant, conversation) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        for round in 0..500 {
+            let start = std::sync::Barrier::new(AT_ONCE);
+            let ask = || {
+                start.wait();
+                claim(tenant, "c", "anthropic", &format!("at once {round}"), conversation, Screened::default())
+            };
+            let had: Vec<Claim> = std::thread::scope(|scope| {
+                let asked: Vec<_> = (0..AT_ONCE).map(|_| scope.spawn(ask)).collect();
+                asked.into_iter().filter_map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(had.len(), 1, "round {round}");
+        }
+    }
 
     #[test]
     fn a_claim_is_screened_to_others_and_gone_with_its_request() {
@@ -327,16 +411,125 @@ mod tests {
     #[test]
     fn another_model_behind_the_same_url_is_another_check() {
         let url = "http://fingerprint-model.test:8000";
-        let settings = GuardrailSettings { classifier_url: Some(format!("{url}/")), ..Default::default() };
+        let deciding = Deciding::of(&fixture::only(&fixture::at(&format!("{url}/")), &[(
+            CheckKind::Injection,
+            Checkpoint::UserMessages,
+            CheckMode::Observe,
+            GuardrailFailMode::Open,
+        )]));
         let serve = |model: &str| {
-            crate::guardrail::check::answered_with(url, model.to_string());
-            (fingerprint(&settings), claims(&settings))
+            crate::guardrail::check::answered_with(url, None, model.to_string());
+            (deciding.fingerprint(), deciding.claims())
         };
         let (small, claims) = serve("small@1");
         assert_eq!(small, serve("small@1").0, "the same model keeps what was read");
         assert_ne!(small, serve("small@2").0, "a new revision reads again");
         assert_ne!(small, serve("base@1").0);
         assert_eq!(claims, serve("base@1").1, "what is being read stays claimed");
+    }
+
+    #[test]
+    fn only_what_decides_changes_the_fingerprint() {
+        use CheckKind::{Injection, Pii};
+        use CheckMode::{Enforce, Observe, Off};
+        use GuardrailFailMode::{Closed, Open};
+        let base = [
+            (Injection, Checkpoint::UserMessages, Enforce, Open),
+            (Injection, Checkpoint::ClientToolResults, Observe, Open),
+            (Pii, Checkpoint::UserMessages, Observe, Open),
+        ];
+        let detector = fixture::at("http://deciding.test:8000");
+        let keys = |settings: &GuardrailSettings| {
+            let deciding = Deciding::of(settings);
+            (deciding.fingerprint(), deciding.claims())
+        };
+        let same = keys(&fixture::only(&detector, &base));
+        let with = |change: &dyn Fn(&mut Vec<fixture::On>)| {
+            let mut on = base.to_vec();
+            change(&mut on);
+            keys(&fixture::only(&detector, &on))
+        };
+
+        // Nothing of a request is read differently.
+        for other in [
+            with(&|on| on.push((Injection, Checkpoint::McpResults, Enforce, Closed))),
+            with(&|on| on.push((Injection, Checkpoint::WebPages, Enforce, Closed))),
+            with(&|on| on.push((Injection, Checkpoint::AgentContent, Observe, Open))),
+            with(&|on| on.push((Injection, Checkpoint::ToolDescriptions, Enforce, Closed))),
+            with(&|on| on.push((Pii, Checkpoint::ModelResponses, Enforce, Open))),
+            with(&|on| on.push((Pii, Checkpoint::AgentContent, Enforce, Open))),
+            // It only records.
+            with(&|on| on[1].3 = Closed),
+        ] {
+            assert_eq!(other, same);
+        }
+        let detector_with = |change: &dyn Fn(&mut Detector)| {
+            let mut detector = detector.clone();
+            change(&mut detector);
+            keys(&fixture::only(&detector, &base))
+        };
+        let flags = GuardrailFlags { spotlight: false, notify_on_detection: true };
+        for other in [
+            detector_with(&|d| d.timeout_ms = 77),
+            detector_with(&|d| d.name = "renamed".into()),
+            detector_with(&|d| d.revision = 2),
+            detector_with(&|d| d.max_windows_content = 3),
+            keys(&GuardrailSettings::resolve(&flags, &fixture::policy(&base), &Detectors::one(detector.clone()))),
+        ] {
+            assert_eq!(other, same);
+        }
+
+        // Each of these reads something, or does something with it, otherwise.
+        let policy = |change: &dyn Fn(&mut crate::guardrail::checks::ProfilePolicy)| {
+            let mut policy = fixture::policy(&base);
+            change(&mut policy);
+            keys(&GuardrailSettings::resolve(&GuardrailFlags::default(), &policy, &Detectors::one(detector.clone())))
+        };
+        let credential = VendorCredential::for_test(crate::guardrail::VendorSecret::ApiKey { key: "k".into(), project_id: None });
+        let mut seen = vec![same];
+        for (what, other) in [
+            ("user off", with(&|on| on[0].2 = Off)),
+            ("user observed", with(&|on| on[0].2 = Observe)),
+            ("user withholds what is not read", with(&|on| on[0].3 = Closed)),
+            ("tools off", with(&|on| on[1].2 = Off)),
+            ("tools enforced", with(&|on| on[1].2 = Enforce)),
+            ("pii off", with(&|on| on[2].2 = Off)),
+            ("pii enforced", with(&|on| on[2].2 = Enforce)),
+            ("threshold", policy(&|p| p.threshold = 0.11)),
+            ("pii threshold", policy(&|p| p.pii.threshold = 0.11)),
+            ("pii entities", policy(&|p| p.pii.entities.truncate(1))),
+            ("pii placeholder", policy(&|p| p.pii.redaction_placeholder = "x".into())),
+            ("another detector", detector_with(&|d| d.id = uuid::Uuid::from_u128(9))),
+            ("url", detector_with(&|d| d.url = "http://other-deciding.test".into())),
+            ("protocol", detector_with(&|d| d.protocol = ClassifierProtocol::OpenaiModerations)),
+            ("model asked for", detector_with(&|d| d.model = Some("small".into()))),
+            ("windows", detector_with(&|d| d.max_windows = 1)),
+            ("unreadable", detector_with(&|d| d.unreadable = true)),
+            ("credential", detector_with(&|d| d.credential = credential.clone())),
+        ] {
+            assert!(!seen.iter().any(|(read, claimed)| *read == other.0 || *claimed == other.1), "{what}");
+            seen.push(other);
+        }
+    }
+
+    #[test]
+    fn a_question_asked_of_a_request_decides_what_was_read() {
+        use CheckMode::{Enforce, Observe};
+        let model = fixture::decision_at("http://deciding-questions.test");
+        let on = |n: u128, at, mode| (CheckKind::Question(uuid::Uuid::from_u128(n)), at, mode, GuardrailFailMode::Open);
+        let keys = |on: &[fixture::On]| Deciding::of(&fixture::decided(&model, on)).fingerprint();
+        let one = keys(&[on(1, Checkpoint::UserMessages, Observe)]);
+        assert_eq!(one, keys(&[on(1, Checkpoint::UserMessages, Observe), on(1, Checkpoint::McpResults, Enforce)]));
+        for other in [
+            vec![],
+            vec![on(1, Checkpoint::UserMessages, Enforce)],
+            vec![on(1, Checkpoint::ClientToolResults, Observe)],
+            // Another question has another wording.
+            vec![on(2, Checkpoint::UserMessages, Observe)],
+            vec![on(1, Checkpoint::UserMessages, Observe), on(2, Checkpoint::UserMessages, Observe)],
+        ] {
+            assert_ne!(keys(&other), one, "{other:?}");
+        }
     }
 
     #[test]

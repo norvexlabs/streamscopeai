@@ -144,8 +144,14 @@ pub fn build_events(turn: &TurnRow<'_>) -> Result<BuildEventsResult, AppError> {
     // the second banner.
     let mut inbound_guardrail: std::collections::HashMap<usize, Vec<&streamscope_core::proxy::content::GuardrailStepDiff>> =
         std::collections::HashMap::new();
+    // Findings about what the request's tools say of themselves: of no message.
+    let mut of_tools = Vec::new();
     if let Some(steps) = turn.transform_diff.and_then(|d| d.inbound_guardrail_steps.as_ref()) {
         for s in steps {
+            if s.tool_use_id.starts_with(streamscope_core::pipeline::tool_descriptions::STEP_PREFIX) {
+                of_tools.push(s.clone());
+                continue;
+            }
             let Some(reverse) = s.tool_use_id.parse::<usize>().ok() else {
                 continue;
             };
@@ -156,6 +162,23 @@ pub fn build_events(turn: &TurnRow<'_>) -> Result<BuildEventsResult, AppError> {
             };
             inbound_guardrail.entry(forward).or_default().push(s);
         }
+    }
+    // Beside the change of the turn's tools, before the conversation: a stub of
+    // the client's side, where the console shows a finding, each step naming its
+    // tool (`target`).
+    if !of_tools.is_empty() {
+        events.push(ConversationEvent::Message {
+            role: "user".to_string(),
+            content: String::new(),
+            thinking: None,
+            turn: turn.turn_number,
+            is_new: turn.dedup_filtered,
+            is_from_history: false,
+            metadata: None,
+            raw: None,
+            guardrails: of_tools,
+            citations: Vec::new(),
+        });
     }
     // History messages — no metadata attachment.
     let history_raws = turn.messages_json.as_array();
@@ -1832,6 +1855,38 @@ pub(crate) mod tests {
         );
     }
 
+    /// A finding about a tool's description is of no message: it is shown with
+    /// the turn's tools, before the conversation, whatever the view holds of it.
+    /// A message's own finding, beside it, stays on its message.
+    #[test]
+    fn a_finding_about_a_tools_description_is_shown_with_the_turns_tools() {
+        let step = |id: &str, target: &str| {
+            json!({"tool_use_id": id, "name": "guardrail:classifier", "phase": "request", "target": target,
+                "category": "prompt_injection", "confidence": 0.97, "outcome": "blocked"})
+        };
+        let steps = json!([step("tool:4", "get_weather"), step("0", ""), step("tool:9", "get_weather")]);
+        for messages in [json!([{"role": "user", "content": "hello"}]), json!([])] {
+            let of_messages = messages.as_array().unwrap().len();
+            let mut turn = turn_for_messages(messages);
+            turn.tools_available_hash = Some("a");
+            turn.tools_effective_hash = Some("b");
+            turn.transform_diff = Some(diff_of(json!({"inbound_guardrail_steps": steps})));
+            let events = build_events(&turn).unwrap().events;
+            let found: Vec<(&str, Vec<(&str, &str)>)> = events
+                .iter()
+                .filter_map(|e| match e {
+                    ConversationEvent::Message { content, guardrails, .. } => {
+                        Some((content.as_str(), guardrails.iter().map(|g| (g.tool_use_id.as_str(), g.target.as_str())).collect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_matches!(&events[0], ConversationEvent::ToolsChanged { .. });
+            assert_eq!(found[0], ("", vec![("tool:4", "get_weather"), ("tool:9", "get_weather")]));
+            assert_eq!(found[1..], [("hello", vec![("0", "")])][..of_messages]);
+        }
+    }
+
     #[test]
     fn build_events_attaches_inbound_guardrail_to_flagged_message() {
         // The inbound-prompt guardrail flagged the user's message (domain index
@@ -1868,6 +1923,8 @@ pub(crate) mod tests {
             intercepted_tool_calls: None,
             inbound_guardrail_steps: Some(vec![GuardrailStepDiff {
                 call_id: None,
+                detector: None,
+                question: None,
                 tool_use_id: "0".to_string(),
                 name: "guardrail:classifier".to_string(),
                 phase: Phase::Request,
@@ -1946,6 +2003,8 @@ pub(crate) mod tests {
             // "0": the assistant turn holding every output, the last message.
             inbound_guardrail_steps: Some(vec![GuardrailStepDiff {
                 call_id: Some("s1".to_string()),
+                detector: None,
+                question: None,
                 tool_use_id: "0".to_string(),
                 name: "guardrail:classifier".to_string(),
                 phase: Phase::Request,
@@ -2003,6 +2062,8 @@ pub(crate) mod tests {
         ]));
         let step = |name: &str, category, confidence| GuardrailStepDiff {
             call_id: None,
+            detector: None,
+            question: None,
             tool_use_id: "0".to_string(),
             name: name.to_string(),
             phase: Phase::Request,
@@ -2090,6 +2151,8 @@ pub(crate) mod tests {
             tool_arg_modifications: None,
             guardrail_steps: Some(vec![GuardrailStepDiff {
                 call_id: None,
+                detector: None,
+                question: None,
                 tool_use_id: "call_web_1".to_string(),
                 name: "guardrail:classifier".to_string(),
                 phase: Phase::Response,

@@ -20,7 +20,7 @@ export type HostVersion = components['schemas']['HostVersion'];
 
 /** A release as the operator reads it; the revision only when it is not the first. */
 export function release(v: HostVersion | null | undefined): string {
-	if (!v) return '—';
+	if (!v) return '--';
 	return v.revision > 1 ? `${v.version} (revision ${v.revision})` : v.version;
 }
 

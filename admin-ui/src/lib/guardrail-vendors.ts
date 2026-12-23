@@ -12,6 +12,8 @@ export interface VendorInfo {
   urlHelp: string;
   /** `api_key` (with Lakera's optional project) or a service-account file. */
   credential: 'api_key' | 'service_account';
+  /** The API key may name a project of the vendor. */
+  project?: true;
 }
 
 export const VENDORS: Partial<Record<ClassifierProtocol, VendorInfo>> = {
@@ -20,6 +22,7 @@ export const VENDORS: Partial<Record<ClassifierProtocol, VendorInfo>> = {
     urlPlaceholder: 'https://api.lakera.ai/v2/guard',
     urlHelp: 'The guard URL, ending in /v2/guard (regional hosts such as eu.api.lakera.ai work too).',
     credential: 'api_key',
+    project: true,
   },
   azure_prompt_shields: {
     label: 'Azure AI Content Safety — Prompt Shields',
@@ -46,6 +49,12 @@ export function isVendor(p: ClassifierProtocol): boolean {
   return VENDORS[p] !== undefined;
 }
 
+/** Whether a credential can be stored for it: a decision model's server may ask
+ *  for a key, or not. */
+export function takesCredential(p: ClassifierProtocol): boolean {
+  return isVendor(p) || p === 'decision';
+}
+
 export interface CredentialForm {
   apiKey: string;
   projectId: string;
@@ -64,16 +73,16 @@ export function credentialBody(
 ): Record<string, string> | '' | undefined {
   // A stored credential can be cleared whatever the protocol now is.
   if (clear) return '';
+  if (!takesCredential(p)) return undefined;
   const vendor = VENDORS[p];
-  if (!vendor) return undefined;
-  if (vendor.credential === 'service_account') {
+  if (vendor?.credential === 'service_account') {
     const file = form.serviceAccount.trim();
     return file === '' ? undefined : { service_account_json: file };
   }
   const key = form.apiKey.trim();
   if (key === '') return undefined;
   const project = form.projectId.trim();
-  return p === 'lakera_guard' && project !== '' ? { api_key: key, project_id: project } : { api_key: key };
+  return vendor?.project && project !== '' ? { api_key: key, project_id: project } : { api_key: key };
 }
 
 /** The host (and port) a URL names, lowercased; `null` for no URL. */

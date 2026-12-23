@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::routes::audit::McpTransformDiff;
 
 pub mod build;
+pub(crate) mod echo;
 pub mod export;
 pub mod otlp;
 pub mod pii_mask;

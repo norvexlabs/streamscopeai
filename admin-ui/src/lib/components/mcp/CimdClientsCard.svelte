@@ -7,6 +7,9 @@
    * the issued tokens instead — the only trace such a client leaves — which is
    * why it lists activity rather than configuration.
    */
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import { formatDateTime } from '#lib/formatters.js';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import type { components } from '#lib/generated/api-types.js';
   import Copyable from '#lib/components/Copyable.svelte';
 
@@ -33,15 +36,10 @@
     </p>
   </div>
 
-  {#if error}
-    <div
-      class="m-4 bg-(--error-bg) border border-(--error-border) rounded-lg p-3 text-sm text-(--error-text)">
-      {error}
-    </div>
-  {/if}
+  <FormError message={error} class="m-4" />
 
   {#if loading}
-    <div class="px-6 py-8 text-sm text-(--text-secondary)">Loading…</div>
+    <div class="px-6 py-4"><Skeleton /></div>
   {:else if clients.length === 0}
     <div class="px-6 py-8 text-sm text-(--text-secondary)">
       No metadata-document clients have been granted tokens in this tenant.
@@ -82,7 +80,7 @@
               <span class="text-(--text-tertiary) text-xs"> / {c.tokens_issued}</span>
             </td>
             <td class="px-5 py-2.5 text-xs text-(--text-secondary)"
-              >{new Date(c.last_issued).toLocaleString()}</td>
+              >{formatDateTime(c.last_issued)}</td>
             <td class="px-5 py-2.5 text-right whitespace-nowrap">
               <button
                 type="button"

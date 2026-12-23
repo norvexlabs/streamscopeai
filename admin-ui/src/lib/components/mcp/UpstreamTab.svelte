@@ -9,6 +9,8 @@
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import FormError from '#lib/components/forms/FormError.svelte';
+  import Switch from '#lib/components/forms/Switch.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import UpstreamTestResult from '#lib/components/mcp/UpstreamTestResult.svelte';
   import type { UpstreamTestResult as TestResult } from '#lib/mcp/upstreamTest.js';
 
@@ -29,7 +31,7 @@
     onOpenNew: () => void;
     onOpenEdit: (row: UpstreamRow) => void;
     onDelete: (row: UpstreamRow) => void;
-    onToggleEnabled: (row: UpstreamRow, enabled: boolean) => void;
+    onToggleEnabled: (row: UpstreamRow, enabled: boolean) => Promise<void>;
   }
 
   let {
@@ -119,18 +121,14 @@
     </div>
     <button
       type="button"
-      class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) rounded-lg text-sm font-medium ml-4 shrink-0"
+      class="btn-primary ml-4 shrink-0"
       onclick={onOpenNew}>+ New Upstream</button>
   </div>
 
-  {#if upstreamsError}
-    <div class="m-4 bg-(--error-bg) border border-(--error-border) rounded-lg p-3 text-sm text-(--error-text)">
-      {upstreamsError}
-    </div>
-  {/if}
+  <FormError message={upstreamsError} class="m-4" />
 
   {#if upstreamsLoading}
-    <div class="px-6 py-8 text-sm text-(--text-secondary)">Loading…</div>
+    <div class="px-6 py-4"><Skeleton /></div>
   {:else if upstreams.length === 0}
     <div class="px-6 py-12 text-center">
       <h4 class="text-base font-medium text-(--text-primary) mb-2">No upstreams configured</h4>
@@ -139,7 +137,7 @@
       </p>
       <button
         type="button"
-        class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) rounded-lg text-sm font-medium"
+        class="btn-primary"
         onclick={onOpenNew}>+ New Upstream</button>
     </div>
   {:else}
@@ -157,6 +155,7 @@
                 type="button"
                 class="text-(--text-secondary) hover:text-(--text-primary)"
                 aria-label="Toggle expand"
+                aria-expanded={isExpanded}
                 onclick={() => toggleExpand(u.id)}>
                 <span class="inline-flex transition-transform {isExpanded ? 'rotate-90' : ''}"><Icon name="chevronRight" size="sm" tone="neutral" /></span>
               </button>
@@ -218,14 +217,13 @@
                   onclick={() => void runTest(u)}
                 >{testing[u.id] ? 'Testing…' : 'Test'}</button>
               {/if}
-              <button
-                type="button"
-                class="w-7 h-3.5 rounded-full relative transition-colors {u.enabled ? 'bg-(--success)' : 'bg-(--toggle-off)'}"
-                aria-label="Toggle enabled"
+              <Switch
+                size="sm"
+                checked={u.enabled}
+                label="Enable {u.name}"
                 title="{u.enabled ? 'Disable' : 'Enable'} upstream"
-                onclick={() => onToggleEnabled(u, !u.enabled)}>
-                <span class="absolute top-0.5 w-2.5 h-2.5 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all {u.enabled ? 'left-3.5' : 'left-0.5'}"></span>
-              </button>
+                save={(next) => onToggleEnabled(u, next)}
+              />
               <button
                 type="button"
                 class="text-xs font-medium {isBuiltIn ? 'text-(--text-secondary) opacity-50 cursor-not-allowed' : 'text-(--accent) hover:text-(--accent-hover)'}"
@@ -290,7 +288,7 @@
                     Each user connects individually via the portal with their own account; the
                     Client ID/Secret is the single OAuth-App credential the gateway registers once
                     with the provider. Issuer:
-                    <code class="font-mono">{u.oauth_issuer_url ?? '—'}</code>
+                    <code class="font-mono">{u.oauth_issuer_url ?? '--'}</code>
                   </p>
                   {#if oauthBad}
                     <div class="mt-2 flex items-center gap-2 text-xs text-(--warning-text)">
@@ -313,7 +311,7 @@
                     {#each inputRoster(u.remote, u.inputs, u.secret_input_ids) as r (r.id)}
                       <li class="flex items-center gap-2 flex-wrap" data-testid="upstream-input" data-input-id={r.id} data-state={r.state}>
                         <code class="font-mono text-(--text-primary)">{r.id}</code>
-                        <span class="text-(--text-secondary)" title={r.filler ? FILLER_HELP[r.filler] : ''}>{r.filler ? FILLER_NAME[r.filler] : '—'}</span>
+                        <span class="text-(--text-secondary)" title={r.filler ? FILLER_HELP[r.filler] : ''}>{r.filler ? FILLER_NAME[r.filler] : '--'}</span>
                         {#if r.state === 'set'}
                           {#if r.value !== null}
                             <code class="font-mono text-(--text-secondary)">· {r.value}</code>

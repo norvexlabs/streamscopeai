@@ -47,7 +47,7 @@ shown comes from real runs, with those names put in.
   [SSH](#ssh-from-a-sandboxed-run), [servers the agent starts](#servers-the-agent-starts),
   [a key for each run](#a-key-for-each-run), [which sandbox a run uses](#which-sandbox-a-run-uses), [network profiles](#network-profiles-in-depth),
   [private certificate](#a-gateway-with-a-private-certificate), [OpenCode's web UI](#opencodes-web-ui-in-the-sandbox),
-  [per-client notes](#per-client-notes),
+  [a tool that asks you first](#a-tool-that-asks-you-first), [per-client notes](#per-client-notes),
   [the container sandbox](#the-container-sandbox-linux)
 
 ## How Streamscope works
@@ -179,12 +179,13 @@ each request, its model, its tokens and its cost. Click it to read the conversat
 $ ssai status
 https://ai.example.com (organization acme)
   logged in as dana@example.com — access token valid 59m
-  gateway sk- key: opencode (3049f4f2-084b-4fc3-aafc-84ee084df1df)
-  gateway sk- key: claude-code (55d5457c-260f-442d-ac13-5d7f35e464fc)
-  claude-code [gateway] (provisioned 2026-12-16 06:59 UTC)
-    ~/.claude/settings.json — ok
-  opencode [gateway] (provisioned 2026-12-16 06:59 UTC)
-    ~/.config/opencode/opencode.json — ok
+  global:
+    gateway sk- key: opencode (3049f4f2-084b-4fc3-aafc-84ee084df1df)
+    gateway sk- key: claude-code (55d5457c-260f-442d-ac13-5d7f35e464fc)
+    claude-code [gateway] (provisioned 2026-12-16 06:59 UTC)
+      ~/.claude/settings.json — ok
+    opencode [gateway] (provisioned 2026-12-16 06:59 UTC)
+      ~/.config/opencode/opencode.json — ok
 ```
 
 That is all most people need. The next sections explain each step in more detail.
@@ -321,8 +322,8 @@ default) or for one project only (**project**, with `--local` or `--dir <path>`)
 | Applies to | the tool, wherever you start it | this project only |
 | Tools | every tool found | only tools that have a project configuration. A global-only tool (Codex, Continue, Crush, Goose, Qwen Code, Mistral Vibe, Open Code Review, FreeHand, Pi) is skipped, unless you name it: it is then written globally |
 | Your key and git | if your home folder is a git repository, the files are added to its `.git/info/exclude` | the files are added to the project's `.gitignore` |
-| `sync`, `status`, `forget`, `restore` | run them outside a provisioned project | run them inside the project (`restore --global` reaches the global runs) |
-| `ssai run` | keeps the tool in the folder you start it in | keeps the tool in the project, from any folder in it |
+| `sync`, `status`, `forget`, `restore` | work on these tools from any folder | work on these tools when you are inside the project |
+| `ssai run` | keeps the tool in the folder you start it in. Your home folder is refused | keeps the tool in the project, from any folder in it |
 | Claude Code's MCP servers | printed as `claude mcp add-json` commands to run once; no local MCP server | written into `./.mcp.json`, local MCP servers included |
 
 - Choose a project provisioning for a project with its own setup. On Windows, also choose it for
@@ -332,6 +333,11 @@ default) or for one project only (**project**, with `--local` or `--dir <path>`)
   tool provisioned globally runs from any folder.
 - Inside a project that has a `./.streamscopeai/` folder, `provision` uses the project by itself.
   `ssai provision --global` forces the home folder.
+- Inside a project, `sync`, `status`, `forget` and `restore` work on the project's tools **and** on your
+  global tools. You do not need to run them twice.
+- Your home folder cannot be a project: `provision --local` is refused there. If an older `ssai` left a
+  `.streamscopeai` folder in your home folder, the tools set up there still work, but `ssai` no
+  longer updates them, and tells you so. Set them up again with `ssai provision --global`.
 
 ### Picking a variant
 
@@ -490,6 +496,20 @@ The sandbox is **fail-closed**: if the computer cannot apply it, `run` refuses t
 never starts a tool without limits by accident. `--sandbox off` turns the sandbox off on purpose. A
 tool your administrator disabled is refused. When your administrator requires the sandbox,
 `--sandbox off` and `--sandbox learn` are refused too.
+
+**Start your tools in a project folder.** The tool can read and change every file of the folder it
+works in. So `ssai run` refuses your home folder, and any folder that contains it, such as `/home` or
+`/`. This is the same on every system, and with `--sandbox off` too. No option changes it.
+
+| What you ran | Why it is refused | What to do |
+|---|---|---|
+| `ssai run claude` in your home folder | the tool could read and change all your files | `cd` into your project's folder, then run it again |
+| `ssai run claude` in `/` or `/home` | that folder contains your home folder | the same |
+| `ssai provision --local` in your home folder | every folder in it would then belong to that project | run it in your project's folder, or use `ssai provision --global` |
+
+The `ssai network` commands about a run are refused there for the same reason, and so is `ssai sandbox
+exec` for a container sandbox. On Windows, `ssai sandbox exec` still works there: it starts in the sandbox
+account's own folder.
 
 **When your administrator asks for the sandbox**, always start your tools with `ssai run`. Each run
 then gets its own short-lived key, and you have nothing to do for it. A tool you start directly may
@@ -668,6 +688,14 @@ later, outside the sandbox, when you use git yourself.
   ```
 
   Check them before you run git or `ssai` outside the sandbox, or use `--sandbox docker`.
+- `ssai` keeps its own record in the project (`.streamscopeai/manifest.json`): which gateway, workspace
+  and addresses its tools use. It checks this record before it uses it:
+
+  | What `ssai` finds | What it does | What to do |
+  |---|---|---|
+  | The record it wrote | uses it | nothing |
+  | A record that something else changed | stops, and says so | Look at what ran in the project. Then run `ssai provision` again for your tools there |
+  | A record that it did not write on this computer: an older `ssai` wrote it, or you moved or copied the project | stops, and says so | Run `ssai provision` again for your tools there. If the project has no tools of its own, delete the file |
 
 What is held and what is not: [Git holds in depth](#git-holds-in-depth).
 
@@ -830,19 +858,31 @@ What the jail shows: [The FreeBSD sandbox in depth](#the-freebsd-sandbox-in-dept
 `ssai sync` brings your tools up to date with those changes.
 
 - **`ssai status`** — every gateway you are logged in to or have provisioned tools from (one you are
-  no longer logged in to is marked, with its files), what is provisioned, and whether someone edited
+  no longer logged in to is marked, with its files), what is provisioned in this project and globally, and whether someone edited
   a managed file since. For OpenCode it also reports a setting in your home configuration that would
   take it off the gateway.
-- **`ssai sync`** — updates every provisioned configuration. It does nothing when nothing changed on
+- **`ssai sync`** — updates the tools of the project you are in, then your global tools. Outside a
+  project, it updates your global tools only: run it once inside each project you provisioned. It does nothing when nothing changed on
   the gateway. Otherwise it rewrites the gateway's entries (templates, models, MCP servers), and
   makes a new key to replace a revoked one.
+  - The project and your global tools can belong to different gateways: each is updated from its own. When one
+    of the two holds tools of several gateways, run `ssai sync --host <gateway>` once for each gateway.
+  - With `STREAMSCOPE_AK` or `STREAMSCOPE_GATEWAY_KEY` set, only the project's tools are updated in a
+    project that has tools ([section 12](#12-ci-and-pipelines)).
+  - Global tools set up with `STREAMSCOPE_GATEWAY_KEY` need that key: a sync in a project leaves them as they
+    are and says so. Run `ssai sync` outside the project with the key set.
+  - If another `ssai` command changes the same setup while a sync runs, the sync leaves that setup alone and
+    asks you to run it again.
+  - If the update fails in one place (the project or the global tools), the other one is still updated.
+    The command names the one that failed, and ends with exit code 3.
   - `sync --watch` repeats it at an interval (every 5 minutes by default). A cron job or a systemd
     timer that runs `ssai sync --yes` works too.
   - `sync --client opencode` (you can repeat it) or `sync --skip claude-code` limits one run to some
     tools. It does not change what is managed. A tool the run leaves out gets its replacement key at
     its own next sync.
 - **`ssai forget <tool>`** — stops managing a tool. Its configuration stays exactly as it is, for you
-  to manage. Its key keeps working until you revoke it on the **API keys** page.
+  to manage. Inside a project, the project's tool is forgotten first. If the same tool is also
+  provisioned globally, `forget` tells you: run it again to forget that one. Its key keeps working until you revoke it on the **API keys** page.
 - **`ssai update`** — updates the CLI from the gateway, with the checksum checked. `provision` says
   when a newer version is available, and `sync` says it once a day. So does `run`, after your tool
   exits, when nothing else checked that day.
@@ -881,8 +921,10 @@ ssai restore                      # undo the latest one (files it created are re
 ssai restore --run <timestamp>    # undo a specific one
 ```
 
-The current state is saved first, so you can undo a restore too. Inside a project, `restore` works
-on the project's runs. `restore --global` reaches the runs in your home folder. More:
+The current state is saved first, so you can undo a restore too. Inside a project, `restore`
+lists the runs that changed the project's files and the runs that changed your global tools. One run
+can change both: it is then undone in both. `restore --global` undoes only what a run changed in your
+home folder. More:
 [Restore in depth](#restore-in-depth).
 
 **A lost device.** Two things on that computer still work: the CLI's session, which can make keys in
@@ -917,9 +959,9 @@ to find a problem). When you are logged in to several gateways, `--host <origin>
 |---|---|---|
 | `ssai login [<portal URL>]` | connects this computer to your account through the portal ([section 3](#3-log-in-from-the-terminal)) | `--device` (a code to approve from another device), `--no-browser` (print the address instead of opening it), `--device-name` (the name the approval page and the device list show; the host name by default) |
 | `ssai provision` | writes your tools' configurations ([section 4](#4-provision-your-tools)) | `--local` / `--dir <path>` / `--global` (where), `--client <tool>` (which; you can repeat it), `--workspace` (which workspace's key; asked when you have several), `--provider` (which provider, for every tool or `<tool>=<provider>`), `--mode <tool>=byok` or `--byok` for all tools (your own provider key through a `vk-` key; `--mode <tool>=gateway` to go back for one tool), `--template <tool>=<variant>`, `--mcp` / `--all-mcp` / `--mcp-disabled` / `--no-mcp` / `--local-mcp` / `--local-mcp-disabled` / `--no-local-mcp`, `--key-name`, `--key-ttl`, `--dry-run` (show, write nothing), `--print` (the configurations to the terminal), `--yes`, `--verbose` (each tool's full setup notes) |
-| `ssai sync` | updates every provisioned configuration ([section 6](#6-keep-your-setup-current)) | `--watch` with `--interval` (5 minutes by default), `--client` / `--skip`, `--key-ttl` for a replacement key, `--yes` |
-| `ssai status` | what you are logged in to, what is provisioned, what was edited since | |
-| `ssai run <tool>` | starts a provisioned tool in the sandbox ([section 5](#5-run-an-agent-in-the-sandbox)) | `--sandbox auto\|native\|docker\|learn\|off`, `--network <profile>`, `--trust-network`, `--ca-file`, `-e KEY=VALUE`, `--verbose` (each destination the network guard allows or blocks, as it happens), `--private-root` (Windows); the tool's own options after `--` |
+| `ssai sync` | updates the tools of this project and your global tools ([section 6](#6-keep-your-setup-current)) | `--watch` with `--interval` (5 minutes by default), `--client` / `--skip`, `--host` (one gateway only), `--key-ttl` for a replacement key, `--yes` |
+| `ssai status` | what you are logged in to, what is provisioned here and globally, what was edited since | |
+| `ssai run <tool>` | starts a provisioned tool in the sandbox, from a project folder ([section 5](#5-run-an-agent-in-the-sandbox)) | `--sandbox auto\|native\|docker\|learn\|off`, `--network <profile>`, `--trust-network`, `--ca-file`, `-e KEY=VALUE`, `--verbose` (each destination the network guard allows or blocks, as it happens), `--private-root` (Windows); the tool's own options after `--` |
 | `ssai network list\|lists\|show\|check\|trust` | the sandbox's network profiles: which ones a run may use, the administrator's destination lists to reuse in your own, what one allows, the decision on one destination, approving the project's choice ([Network sandboxing](#network-sandboxing)) | `--host`; `show [<name>]`, `show --project`; `check <host[:port]> [--network <name>]`; `trust [<name>] [--digest <digest>]` |
 | `ssai sandbox setup` · `revoke` · `uninstall` | the Windows sandbox account ([The Windows sandbox](#the-windows-sandbox)); on FreeBSD, the service that builds each run's jail, as root ([The FreeBSD sandbox](#the-freebsd-sandbox)) | `setup --check`, `revoke [<folder>]`, `revoke --all` |
 | `ssai sandbox doctor` | checks what the sandbox needs on this computer and in a project, and repairs it ([When the agent cannot open a file](#when-the-agent-cannot-open-a-file)) | `[<folder>]`, `--all`, `--fix`, `--yes`, `--verbose` |
@@ -1366,9 +1408,20 @@ In this mode:
   `--key-ttl 8h`, 24 hours at most). The key stops working when it expires, and is removed with the audit data at the
   end of the retention period;
 - `STREAMSCOPE_GATEWAY_KEY=sk-…` makes no key: the key you give is written into the configurations
-  as it is (for a pipeline that manages one long-lived key itself).
+  as it is (for a pipeline that manages one long-lived key itself). Inside a project it is the key of
+  the project's tools.
+
+In a job, or with `STREAMSCOPE_GATEWAY_KEY` set, `ssai sync` inside a project that has tools updates that
+project's tools only. Your global tools keep their keys and their settings, and the command says so. To
+update them with the same key, run `ssai sync` outside the project. A local MCP server that your
+administrator took back is still removed from every tool.
 
 `--key-ttl` also works in a terminal, for a personal key that should expire.
+
+**A runner that keeps its project folder between jobs.** A later command without `STREAMSCOPE_AK` can stop
+because `ssai` did not write the project's record on this computer
+([what `ssai` checks](#what-the-agent-cannot-change-in-git)). Delete `.streamscopeai/manifest.json` in the
+project, then let the job run `ssai provision` again.
 
 ## 13. Troubleshooting
 
@@ -1377,9 +1430,12 @@ In this mode:
 | *You are not a member of any workspace yet* | ask an administrator to add you to a workspace (or your SSO groups do it) |
 | a request to a model is refused | your key's workspace may not have that model's provider: ask your administrator |
 | an MCP server answers with the **Sign-ins** page's address | connect your account there ([section 8](#8-connect-your-accounts-to-mcp-servers)) |
+| a tool answers *This tool call was not made: its arguments hold a payment card, bank account or national identity number* | your organization does not send these numbers to tools, and the server got nothing. Ask your agent to do the task without the number. If the tool needs it, ask your administrator |
 | Home's **To do** names a computer with an older `ssai` | run `ssai update` on it (a computer the gateway no longer supports is not newly listed: its refused calls record nothing) |
 | *this ssai (v…) is older than the oldest this gateway supports* (exit code 4 in scripts) | run `ssai update` (with `--host <portal URL>` when you are signed in to several gateways); in a terminal, `ssai` offers it |
 | `ssai run` refuses to start the tool | the computer cannot apply the sandbox, and `run` never starts a tool without it; `--sandbox off` and `--sandbox learn` are refused when your administrator requires the sandbox ([section 5](#5-run-an-agent-in-the-sandbox)) |
+| *… is your home folder, so it cannot be a project* | `cd` into your project's folder and run the command again ([section 5](#5-run-an-agent-in-the-sandbox)) |
+| *not everything was synced* (exit code 3) | `ssai sync` updated one place and failed in the other: read the error line above it, then run `ssai sync` again |
 | *this workspace only accepts requests from a sandboxed run* (403) | start the tool with `ssai run`; if you did, run `ssai sync` once and start it again ([A key for each run](#a-key-for-each-run)) |
 | a tool in a long `ssai run` starts to answer 401 | the key of the run ended: stop the tool and run `ssai run` again ([A key for each run](#a-key-for-each-run)) |
 | *this run has no key of its own* | `ssai` could not get the run's key and started the tool with your normal one; the message says why |
@@ -3419,6 +3475,43 @@ all the calls. It then reads only the result. This is faster, and it leaves more
 | `Calls made: …. They are not undone.` | The program failed after some calls | Your agent sees which calls were made and can do the rest without a program. Ask it to check what was done before it repeats a change |
 | `RuntimeError` with a tool's message | A tool refused the call, or a rule of your organisation blocked it | Read the message. It names the reason |
 
+### A tool that asks you first
+
+**The idea.** Your administrator can decide that some MCP tools need your approval, for example a tool that
+sends a message. Your AI client then shows you the call before it runs. Read it: it says which tool, on which
+server, and with what.
+
+**Example.** You ask your agent to tell a customer that a ticket is closed. Your client shows:
+
+```text
+Confirm: send_message on support (to: "a@example.com", message: "Your ticket 482 is closed.")
+
+Decision
+  Do not run
+  Allow once
+```
+
+- **Allow once** runs this call, one time. If the agent changes a word, you are asked again.
+- **Do not run**, or closing the question, stops the call. The agent is told that you did not approve it.
+- **Refuse what you do not understand**, for example `[+4000 invisible characters]`: the call holds text that you
+  cannot see. A few such characters are normal in emoji.
+- **You have 10 minutes** to answer. After that, you are asked again.
+- **Your client may ask too.** Some clients first show their own approval, then this question.
+
+| What you see | Why | What to do |
+|---|---|---|
+| `it needs the user's approval, and this client cannot ask for it` | Your AI client does not support this kind of question | Update it. For Codex, see below. Or use another client for this tool |
+| `it needs the user's approval, which a program cannot ask for` | Your agent called the tool from a `run_code` program | Ask your agent to call the tool directly |
+| `The user did not approve this call, so it did not run` | You chose **Do not run** | Nothing. Ask your agent again if you change your mind |
+
+**Codex** can ask only with a setting that its makers still call "under development". Add it to
+`~/.codex/config.toml`, then start Codex again:
+
+```toml
+[features]
+mcp_2026_07_28 = true
+```
+
 ### Local MCP servers in depth
 
 **The idea.** A local MCP server runs on your own computer, started by your tool with a command your
@@ -3645,13 +3738,22 @@ Or a specific one with:    ssai restore --run <timestamp>
 - Each tool whose file a restore puts back is managed as it was when that run started, with the key
   it had then; a tool that run first provisioned is no longer managed. `status` and `sync` see the
   restored state; tools whose files the restore does not touch stay as they are.
-- Inside a project, `restore` says when home-directory runs exist too.
+- Inside a project, the list has two parts: **this project** and **global**. A run with the same
+  timestamp in both changed both, and `restore` undoes both. With `--global`, only the global part is
+  undone.
+- Without `--run`, `restore` undoes the latest run of the two parts. It shows the files first, and asks.
 - **An unreadable record.** When `ssai` cannot read its record of what it wrote (one an earlier
-  version of `ssai` kept), every command stops and leaves the record as it is, except `provision`:
-  run `ssai provision` again for your tools (not a `--dry-run` or `--print` run). Once it saves, it
+  version of `ssai` kept), every command stops and leaves the record as it is, except `provision`.
+  In a project, `sync` and `status` still do their work for your global tools, then end with the error.
+  To repair it, run `ssai provision` again for your tools (not a `--dry-run` or `--print` run). Once it saves, it
   moves the old record aside (the warning names where) and starts a fresh one. Entries the old record
   owned that this run does not write again stay in the tools' files, unmanaged — remove them by hand
   — as does every file of a tool you do not provision again; the keys the old record held keep
   working until you revoke them on the **API keys** page.
+  The same is true in a project when the record is not one `ssai` wrote on this computer
+  ([what `ssai` checks](#what-the-agent-cannot-change-in-git)).
+- **A backup that changed.** In a project, `restore` uses only a backup that is as this `ssai` made it. It
+  refuses one that something changed, that an older `ssai` made, or whose run stopped before its end. The
+  message names the folder: look at the files there, and copy back by hand what you want.
 - Disabling a user's account cuts every device they signed in on at once; revoking one device in
   **Clients → CLI Sessions** cuts that one only. Either takes effect on the device's next request.

@@ -184,3 +184,60 @@ fn requests_find_their_tool() {
     let (recall, rank) = (f64::from(shown) / count, reciprocal / count);
     assert!(recall >= 0.95 && rank >= 0.80, "shown {recall:.3}, mean reciprocal rank {rank:.3}\n{}", missed.join("\n"));
 }
+
+/// The read-only tools of GitHub's own MCP server. Its list of repositories is a
+/// search, which a person asks for in other words.
+pub(super) const GITHUB: &[(&str, &str)] = &[
+    ("get_commit", "Get details for a commit from a GitHub repository"),
+    ("get_file_contents", "Get the contents of a file or directory from a GitHub repository"),
+    ("get_label", "Get a specific label from a repository"),
+    ("get_latest_release", "Get the latest release in a GitHub repository"),
+    ("get_me", "Get details of the authenticated GitHub user"),
+    ("get_release_by_tag", "Get a specific release by its tag name in a GitHub repository"),
+    ("get_tag", "Get details about a specific git tag in a GitHub repository"),
+    ("get_team_members", "Get member usernames of a specific team in an organization"),
+    ("get_teams", "Get details of the teams the user is a member of"),
+    ("issue_read", "Get information about a specific issue in a GitHub repository"),
+    ("list_branches", "List branches in a GitHub repository"),
+    ("list_commits", "Get list of commits of a branch in a GitHub repository"),
+    ("list_issue_fields", "List issue fields for a repository or organization"),
+    ("list_issue_types", "List supported issue types for a repository or its owner organization"),
+    ("list_issues", "List issues in a GitHub repository"),
+    ("list_pull_requests", "List pull requests in a GitHub repository"),
+    ("list_releases", "List releases in a GitHub repository"),
+    ("list_repository_collaborators", "List collaborators of a GitHub repository"),
+    ("list_tags", "List git tags in a GitHub repository"),
+    ("pull_request_read", "Get information on a specific pull request in GitHub repository"),
+    ("run_secret_scanning", "Scan files, content, or recent changes for secrets such as API keys, passwords, tokens, and credentials"),
+    ("search_code", "Fast and precise code search across ALL GitHub repositories using GitHub's native search engine"),
+    ("search_commits", "Search for commits across GitHub repositories using GitHub's commit search syntax"),
+    ("search_issues", "Search issues using natural-language semantic matching"),
+    ("search_pull_requests", "Search for pull requests in GitHub repositories using issues search syntax already scoped to is:pr"),
+    ("search_repositories", "Find GitHub repositories by name, description, readme, topics, or other metadata"),
+    ("search_users", "Find GitHub users by username, real name, or other profile information"),
+    ("ui_get", "Fetch UI data for MCP Apps (labels, assignees, milestones, issue types, branches, issue fields, reviewers)"),
+];
+
+#[test]
+fn a_list_is_found_where_the_server_has_a_search() {
+    let tools: Vec<ToolText<'_>> = GITHUB
+        .iter()
+        .map(|(name, description)| ToolText { server: "github GitHub", name, description, ..Default::default() })
+        .chain(TOOLS.iter().filter(|t| t.0 != "GitHub").map(|(server, name, description)| ToolText {
+            server,
+            name,
+            description,
+            ..Default::default()
+        }))
+        .collect();
+    for (request, most) in [
+        ("search repositories", 1),
+        ("find a github repo", 1),
+        ("list my repositories", 3),
+        ("github list all repo", 8),
+        ("github list me all repo", 8),
+    ] {
+        let place = rank(request, &tools, tools.len()).iter().position(|i| tools[*i].name == "search_repositories");
+        assert!(place.is_some_and(|p| p < most), "{request}: {place:?}");
+    }
+}

@@ -114,12 +114,14 @@ pub fn evaluate(
         data: &data,
     };
 
+    let mut classified = None;
     for rule in scoped {
         if !tool_rules::evaluate(rule, &resolver) {
             continue;
         }
         return match &rule.action {
-            tool_rules::RuleAction::Block => PolicyDecision::Block {
+            // `validate` accepts a question about a tool call alone.
+            tool_rules::RuleAction::Block | tool_rules::RuleAction::Ask => PolicyDecision::Block {
                 message: format_block_message(rule),
                 result: rule_to_result(rule),
             },
@@ -131,7 +133,11 @@ pub fn evaluate(
                     result: rule_to_result(rule),
                 }
             }
-            tool_rules::RuleAction::Classify => PolicyDecision::Allow(Some(rule_to_result(rule))),
+            // A classification only labels the call: it never hides a block after it.
+            tool_rules::RuleAction::Classify => {
+                classified.get_or_insert_with(|| rule_to_result(rule));
+                continue;
+            }
             // Tool-definition rewrite actions have no meaning here — an agent
             // exposes no tool definitions on the A2A wire. `validate()` rejects
             // them on this scope; skip rather than trust that.
@@ -139,7 +145,7 @@ pub fn evaluate(
             | tool_rules::RuleAction::InterceptOnly { .. } => continue,
         };
     }
-    PolicyDecision::Allow(None)
+    PolicyDecision::Allow(classified)
 }
 
 /// Which of the two match spaces a rule addresses, read from its own conditions.
@@ -247,13 +253,15 @@ fn rule_to_result(rule: &Rule) -> RiskResult {
         tool_id: None,
         not_applied: false,
         would_rewrite: None,
+        asked: None,
+        rewritten_by: None,
     }
 }
 
 fn action_str(a: &tool_rules::RuleAction) -> String {
     match a {
         tool_rules::RuleAction::Classify => "classify",
-        tool_rules::RuleAction::Block => "block",
+        tool_rules::RuleAction::Block | tool_rules::RuleAction::Ask => "block",
         tool_rules::RuleAction::Replace { .. } => "replace",
         tool_rules::RuleAction::Substitute { .. } => "substitute",
         tool_rules::RuleAction::InterceptOnly { .. } => "intercept_only",

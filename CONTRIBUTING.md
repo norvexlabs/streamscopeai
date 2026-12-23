@@ -195,6 +195,8 @@ maintainers write the changelog entry and set the version when they release.
   typed API clients only, no raw `fetch`.
 - TypeScript strict, no `any`; a `let` holding `$state` is typed on the rune (`$state<T>(…)`), never
   annotated (`let x: T = $state(…)`). Icons come from the icon registry; colours from the design tokens.
+- Shared components, never a hand-made copy: errors, switches, dialogs, loading and empty states each have one.
+  A form shows no field until its stored values are read, and has its own Save; only a lone switch saves at once.
 - Portal text is translated (`admin-ui/messages/en.json` and `fr.json`, identical key sets).
 - Logic in `src/lib` that decides a path, an ordering, a currency or a state comes with a unit test
   beside it.

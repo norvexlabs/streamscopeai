@@ -35,8 +35,12 @@ pub const BODY_TABLES: &[&str] = &[
     "cache_presets",
     "client_access_sandbox",
     "destination_lists",
+    "detector_questions",
+    "detectors",
     "downstream_providers",
     "downstream_routes",
+    "guardrail_check_detectors",
+    "guardrail_checks",
     "guardrail_policies",
     "mcp_upstream_servers",
     "mcp_user_credentials",
@@ -491,6 +495,15 @@ pub async fn build_tenant_body(
     .fetch_optional(&mut *conn)
     .await?;
 
+    // The tenant's Agent workspace: its guardrail set to Off stays off whatever
+    // the Default profile locks.
+    let agent_workspace_id: Option<uuid::Uuid> = sqlx::query_scalar::<_, uuid::Uuid>(
+        "SELECT id FROM workspaces WHERE tenant_id = $1 AND role = 'agent'",
+    )
+    .bind(tenant_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+
     // The tenant's Inline AI workspace (at most one): a key minted there is
     // baked with `inline_ai = true`, which is the ONLY credential the proxy
     // accepts on `POST /v1/analyze` — and, carrying no provider grants, it can
@@ -549,25 +562,59 @@ pub async fn build_tenant_body(
     // stays dirty for retry, the proxy keeps its last-good config): an omitted key
     // would make the proxy silently fall back to the built-in default rule set,
     // swapping the tenant's real enforcement for defaults with no visible signal.
-    let tool_rules = crate::routes::tool_rules::load_rules(conn, tenant_id)
+    let mut tool_rules = crate::routes::tool_rules::load_rules(conn, tenant_id)
         .await
         .map_err(|_| {
             tracing::error!(%tenant_id, "load tool rules for config snapshot failed");
             sqlx::Error::Protocol("failed to load tool rules for config snapshot".into())
         })?;
+    // Only a profile some workspace resolves to is evaluated: the rules of the
+    // others stay here.
+    let used: std::collections::HashSet<uuid::Uuid> = workspace_profiles
+        .iter()
+        .filter_map(|(_, kind, pid)| pid.filter(|_| *kind == ProfileKind::Tools))
+        .chain(default_profiles.iter().filter(|(kind, _)| *kind == ProfileKind::Tools).map(|(_, pid)| *pid))
+        .collect();
+    tool_rules.retain(|rule| rule.profile_id.is_none_or(|pid| used.contains(&pid)));
     settings.insert(
         "tool_rules".to_string(),
         serde_json::json!({ "rules": tool_rules }),
     );
 
-    // `guardrail_profiles` is no longer a `system_settings` row — it's the
-    // `guardrail_policies` table (one row per profile). Inject it under the same
-    // key + shape the proxy already reads (`{ "<profile_id>": <GuardrailPolicy> }`),
-    // so the wire format is unchanged. A read failure ABORTS the snapshot build
-    // (the tenant stays dirty for retry) rather than shipping an empty map that
-    // would silently revert every profile to the default guardrail posture. An
-    // empty result omits the key (the proxy treats absent as "all default", the
-    // same as a tenant that has authored no policies).
+    // What each guardrail profile owns, check by check: the gateway settles the
+    // values and the locks. A read failure ABORTS the snapshot build (the tenant
+    // stays dirty for retry) rather than shipping an empty list that would
+    // silently put every profile back on the built-in values.
+    let guardrail_profiles = crate::routes::guardrail::GuardrailProfiles::load(conn, tenant_id)
+        .await
+        .map_err(|_| {
+            tracing::error!(%tenant_id, "load guardrail profiles for config snapshot failed");
+            sqlx::Error::Protocol("failed to load guardrail profiles for config snapshot".into())
+        })?
+        .into_own();
+
+    // Who reads for those checks: the detectors they pick, and the default. A
+    // read failure aborts the build here too: a check would lose its detector.
+    let detectors = crate::routes::detectors::load_used(conn, tenant_id)
+        .await
+        .map_err(|_| {
+            tracing::error!(%tenant_id, "load detectors for config snapshot failed");
+            sqlx::Error::Protocol("failed to load detectors for config snapshot".into())
+        })?;
+
+    // What those checks ask. A read failure aborts the build here too: a check
+    // would lose its question.
+    let questions = crate::routes::questions::load_used(conn, tenant_id)
+        .await
+        .map_err(|_| {
+            tracing::error!(%tenant_id, "load questions for config snapshot failed");
+            sqlx::Error::Protocol("failed to load questions for config snapshot".into())
+        })?;
+
+    // The same policies as an edge of the previous release reads them, under the
+    // settings key it knows (`{ "<profile_id>": <GuardrailPolicy> }`), so it goes
+    // on enforcing until it is upgraded. A read failure aborts the build here
+    // too; no policy omits the key, which that edge reads as "all default".
     let guardrail_policies = crate::routes::guardrail::load_all_policies(conn, tenant_id)
         .await
         .map_err(|_| {
@@ -910,6 +957,10 @@ pub async fn build_tenant_body(
         admin_public_url,
         api_public_url,
         default_workspace_id,
+        agent_workspace_id,
+        guardrail_profiles,
+        detectors,
+        questions,
         workspace_profiles,
         default_profiles,
         profile_modes,

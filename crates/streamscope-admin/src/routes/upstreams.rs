@@ -21,7 +21,7 @@ use streamscope_core::pricing::{Currency, Rate, Rates, Unit};
 use streamscope_core::proxy::adaptive_concurrency::ItlTarget;
 use streamscope_core::proxy::routing::ModelCapabilities as Caps;
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery, TotalPage};
-use super::upstream_endpoints::{server_health_columns_sql, ServerHealth};
+use super::upstream_endpoints::{server_health_sources_sql, ServerHealth, SERVER_HEALTH_COLUMNS};
 use super::model_sync::AutoSyncStatus;
 use super::key_lifecycle::DryRunQuery;
 
@@ -274,8 +274,9 @@ pub(crate) fn engine_metrics_by_default(provider: &str) -> bool {
 }
 
 /// The endpoint summary a server listing shows: how many endpoints, how many
-/// are enabled and out of rotation ([`server_health_columns_sql`]), and whether
-/// the dispatch gate applies.
+/// are enabled and out of rotation ([`SERVER_HEALTH_COLUMNS`]), and whether
+/// the dispatch gate applies. The query opens with `WITH`
+/// [`server_health_sources_sql`].
 fn endpoint_summary_columns() -> String {
     format!(
         "(SELECT COUNT(*) FROM upstream_server_endpoints e WHERE e.server_id = s.id) AS endpoint_count, \
@@ -283,7 +284,7 @@ fn endpoint_summary_columns() -> String {
          (s.max_in_flight IS NOT NULL OR s.waiting_threshold IS NOT NULL OR s.adaptive_concurrency OR EXISTS ( \
            SELECT 1 FROM upstream_server_endpoints e WHERE e.server_id = s.id AND e.enabled \
              AND (e.max_in_flight IS NOT NULL OR e.waiting_threshold IS NOT NULL))) AS gated",
-        server_health_columns_sql()
+        SERVER_HEALTH_COLUMNS
     )
 }
 
@@ -362,7 +363,8 @@ async fn with_endpoint_summary(
     #[allow(clippy::type_complexity)]
     let (upstream_url, endpoint_count, endpoints_enabled, endpoints_down, endpoints_out, engines_silent, gated): (Option<String>, i64, i64, i64, i64, i64, bool) =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {url} AS upstream_url, {} FROM upstream_servers s WHERE s.id = $1",
+            "WITH {} SELECT {url} AS upstream_url, {} FROM upstream_servers s WHERE s.id = $1",
+            server_health_sources_sql(),
             endpoint_summary_columns(),
             url = server_url_sql!("s"),
         )))
@@ -1196,9 +1198,9 @@ pub async fn list_servers(
             tracing::error!("count servers: {e}");
             ApiError::internal("failed to list servers")
         })?;
-    let summary = endpoint_summary_columns();
+    let (health, summary) = (server_health_sources_sql(), endpoint_summary_columns());
     let rows = sqlx::query_as::<_, ServerRow>(sqlx::AssertSqlSafe(format!(
-        r#"SELECT s.id, s.name, s.provider, s.encrypted_key, {url} AS upstream_url, s.upstream_api_format, s.chat_endpoint_path, s.transport,
+        r#"WITH {health} SELECT s.id, s.name, s.provider, s.encrypted_key, {url} AS upstream_url, s.upstream_api_format, s.chat_endpoint_path, s.transport,
                   s.enabled, s.is_builtin, s.created_at,
                   COUNT(m.id)::bigint as model_count,
                   s.auto_sync_enabled, s.last_auto_sync_at, s.last_auto_sync_status,
@@ -1240,9 +1242,9 @@ pub async fn get_server(
     mut db: TenantConn,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ServerDetailResponse>, ApiError> {
-    let summary = endpoint_summary_columns();
+    let (health, summary) = (server_health_sources_sql(), endpoint_summary_columns());
     let server = sqlx::query_as::<_, ServerRow>(sqlx::AssertSqlSafe(format!(
-        r#"SELECT s.id, s.name, s.provider, s.encrypted_key, {url} AS upstream_url, s.upstream_api_format, s.chat_endpoint_path, s.transport,
+        r#"WITH {health} SELECT s.id, s.name, s.provider, s.encrypted_key, {url} AS upstream_url, s.upstream_api_format, s.chat_endpoint_path, s.transport,
                   s.enabled, s.is_builtin, s.created_at,
                   COUNT(m.id)::bigint as model_count,
                   s.auto_sync_enabled, s.last_auto_sync_at, s.last_auto_sync_status,
@@ -2161,9 +2163,9 @@ pub async fn patch_server(
     // Re-read so the response carries what was just written rather than the row
     // as it was a moment before. A failure here is only a stale response body —
     // the write landed — so the earlier one is returned instead of an error.
-    let summary = endpoint_summary_columns();
+    let (health, summary) = (server_health_sources_sql(), endpoint_summary_columns());
     let refreshed = sqlx::query_as::<_, ServerRow>(sqlx::AssertSqlSafe(format!(
-        r#"SELECT s.id, s.name, s.provider, s.encrypted_key, {url} AS upstream_url, s.upstream_api_format, s.chat_endpoint_path, s.transport,
+        r#"WITH {health} SELECT s.id, s.name, s.provider, s.encrypted_key, {url} AS upstream_url, s.upstream_api_format, s.chat_endpoint_path, s.transport,
                   s.enabled, s.is_builtin, s.created_at,
                   COUNT(m.id)::bigint as model_count,
                   s.auto_sync_enabled, s.last_auto_sync_at, s.last_auto_sync_status,

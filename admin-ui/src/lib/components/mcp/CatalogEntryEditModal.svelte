@@ -12,6 +12,7 @@
    * view. A document with packages may leave the endpoint empty, and is then
    * saved without `remotes`.
    */
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
@@ -279,9 +280,7 @@
     onCloseRequest={dirty.confirmDiscard}
     maxWidth="max-w-3xl"
   >
-    {#if formError}
-      <div class="bg-(--error-bg) border border-(--error-border) text-(--error-text) p-2 rounded-sm mb-3 text-sm" data-testid="catalog-form-error">{formError}</div>
-    {/if}
+    <FormError message={formError} class="mb-3" data-testid="catalog-form-error" />
     {#if editing?.is_builtin}
       <div class="bg-(--bg-primary) border border-(--border) text-(--text-secondary) p-2 rounded-sm mb-3 text-sm">
         Editing a built-in entry converts it to your own — it will no longer be overwritten when the
@@ -461,7 +460,7 @@
       <button
         type="button"
         data-testid="catalog-save"
-        class="rounded-lg bg-(--accent) px-3 py-2 text-sm font-medium text-(--accent-fg) hover:bg-(--accent-hover)"
+        class="btn-primary px-3"
         onclick={save}
       >
         {editing ? 'Save changes' : 'Create entry'}

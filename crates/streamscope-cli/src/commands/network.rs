@@ -542,6 +542,11 @@ fn project_here_or_default(host_key: &str) -> Project {
 }
 
 pub async fn run(command: NetworkCommand) -> Result<()> {
+    // What a run here applies, or may be given: none starts in a folder that
+    // cannot be a project. `lists` reads the workspace's alone.
+    if !matches!(command, NetworkCommand::Lists { .. }) {
+        crate::places::check(&super::run::sandbox_root(None)?)?;
+    }
     match command {
         NetworkCommand::List { host } => {
             let (host_key, access, _) = super::run::access_for_host(host.as_deref()).await?;

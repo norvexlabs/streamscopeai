@@ -1,4 +1,4 @@
-//! The `guardrail_check` protocol: `POST {classifier_url}/v1/guardrails/check`,
+//! The `guardrail_check` protocol: `POST {url}/v1/guardrails/check`,
 //! one request per scan, whole texts in the order they are to be read.
 //!
 //! The detector owns its model's limits — it cuts, counts and batches — and
@@ -39,6 +39,9 @@ const MAX_MODEL_BYTES: usize = 256;
 struct Check<'a> {
     event: &'static str,
     phase: &'static str,
+    /// Which of the models behind the address reads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
     timeout_ms: u64,
     items: Vec<Item<'a>>,
 }
@@ -85,18 +88,20 @@ struct Finding {
     score: f32,
 }
 
-/// The model each classifier URL last answered with, for every tenant: another
-/// model behind the same URL reads everything again (`screened::fingerprint`).
-static MODELS: LazyLock<moka::sync::Cache<String, String>> = LazyLock::new(|| moka::sync::Cache::new(1024));
+/// The model each classifier URL last answered with, by the model asked for,
+/// for every tenant: another model behind the same URL reads everything again
+/// (`Deciding::fingerprint`). Two models asked for at one URL are two entries:
+/// in one, each answer would look like a change of the other's model.
+static MODELS: LazyLock<moka::sync::Cache<(String, Option<String>), String>> = LazyLock::new(|| moka::sync::Cache::new(1024));
 
-/// The model `url` last answered with.
-pub(super) fn model_of(url: &str) -> Option<String> {
-    MODELS.get(url.trim().trim_end_matches('/'))
+/// The model `url` last answered with, asked for `sent`.
+pub(super) fn model_of(url: &str, sent: Option<&str>) -> Option<String> {
+    MODELS.get(&(url.trim().trim_end_matches('/').to_string(), sent.map(str::to_string)))
 }
 
-pub(super) fn answered_with(url: &str, model: String) {
+pub(super) fn answered_with(url: &str, sent: Option<&str>, model: String) {
     let model = if model.len() > MAX_MODEL_BYTES { hex::encode(Sha256::digest(model.as_bytes())) } else { model };
-    MODELS.insert(url.to_string(), model);
+    MODELS.insert((url.to_string(), sent.map(str::to_string)), model);
 }
 
 /// Scan `texts` in order. An empty text and one longer than a detector accepts
@@ -166,11 +171,12 @@ fn requests(texts: &[&str]) -> Vec<Vec<usize>> {
     out
 }
 
-/// What this hop is, in the names the protocol gives: a prompt, a model's
-/// answer, or what a tool (a peer agent included) returned.
+/// What this hop is, in the names the protocol gives: a prompt (the tools it
+/// offers included), a model's answer, or what a tool (a peer agent included)
+/// returned.
 fn event(surface: GuardrailSurface) -> (&'static str, &'static str) {
     let event = match surface {
-        GuardrailSurface::Inbound | GuardrailSurface::Response => "llm/completion",
+        GuardrailSurface::Inbound | GuardrailSurface::Response | GuardrailSurface::ToolDescription => "llm/completion",
         GuardrailSurface::WebFetch | GuardrailSurface::A2aAgent | GuardrailSurface::McpResult => "tools/call",
     };
     let phase = match surface.phase() {
@@ -189,7 +195,8 @@ async fn send(client: &reqwest::Client, cfg: &ClassifierConfig, items: Vec<Item<
     }
     let sent = items.len();
     let (event, phase) = event(surface);
-    let body = Check { event, phase, timeout_ms: (left_ms.saturating_mul(DETECTOR_TIME_PERCENT) / 100).max(1), items };
+    let timeout_ms = (left_ms.saturating_mul(DETECTOR_TIME_PERCENT) / 100).max(1);
+    let body = Check { event, phase, model: cfg.model.as_deref(), timeout_ms, items };
     let call = async {
         let transport = |e: &reqwest::Error| GuardrailError::Transport(sanitize_reqwest(e));
         let resp = client.post(format!("{}/v1/guardrails/check", cfg.url)).json(&body).send().await.map_err(|e| transport(&e))?;
@@ -216,7 +223,7 @@ async fn send(client: &reqwest::Client, cfg: &ClassifierConfig, items: Vec<Item<
     if answer.items.len() != sent {
         return Err(GuardrailError::Parse(format!("classifier answered {} items for {sent} texts", answer.items.len())));
     }
-    answered_with(&cfg.url, answer.model);
+    answered_with(&cfg.url, cfg.model.as_deref(), answer.model);
     Ok(answer.items)
 }
 
@@ -236,10 +243,11 @@ fn read(answer: ItemAnswer, cfg: &ClassifierConfig) -> (ScanResult, Option<Guard
 
 /// A finding against the caller's threshold. A category this gateway does not
 /// know counts as a prompt injection: a detector's new category is never
-/// dropped.
+/// dropped. So does `policy`, which is for a question the organisation asks and
+/// no detector is asked one.
 fn verdict(f: &Finding, threshold: f32) -> Verdict {
     let flagged = f.score >= threshold;
-    let known = GuardrailCategory::ALL.iter().copied().find(|c| c.badge_str() == f.category);
+    let known = GuardrailCategory::ALL.iter().copied().find(|c| *c != GuardrailCategory::Policy && c.badge_str() == f.category);
     if known.is_none() && flagged {
         let name = crate::proxy::truncate_with_marker(&f.category, 100);
         tracing::warn!(category = ?name, "the classifier found a category this gateway does not know: counted as prompt_injection");
@@ -288,6 +296,10 @@ mod tests {
 
     fn cfg(url: String, timeout_ms: u64) -> ClassifierConfig {
         ClassifierConfig {
+            detector: uuid::Uuid::nil(),
+            revision: 1,
+            detector_name: String::new(),
+            model: None,
             url,
             protocol: ClassifierProtocol::GuardrailCheck,
             threshold: 0.9,
@@ -347,7 +359,26 @@ mod tests {
         assert_eq!((&seen[0]["event"], &seen[0]["phase"]), (&json!("llm/completion"), &json!("request")));
         let given = seen[0]["timeout_ms"].as_u64().unwrap();
         assert!((20_000..=27_000).contains(&given), "less than the scan's own 30 s: {given}");
-        assert_eq!(model_of(&format!("{}/", cfg.url)).as_deref(), Some("m@1"));
+        assert_eq!(model_of(&format!("{}/", cfg.url), None).as_deref(), Some("m@1"));
+    }
+
+    #[tokio::test]
+    async fn a_model_is_asked_for_by_name_and_kept_apart() {
+        let named = |body: &Value| {
+            let mut answer = canary(body);
+            answer.1["model"] = json!(format!("{}@1", body["model"].as_str().unwrap_or("any")));
+            answer
+        };
+        let (any, seen) = detector(Duration::ZERO, named).await;
+        let small = ClassifierConfig { model: Some("small".into()), ..any.clone() };
+        run(&any, &["x"]).await;
+        run(&small, &["x"]).await;
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].get("model").is_none(), "an address that decides is sent no name");
+        assert_eq!(seen[1]["model"], "small");
+        // Neither answer looks like a change of the other's model.
+        assert_eq!(model_of(&any.url, None).as_deref(), Some("any@1"));
+        assert_eq!(model_of(&any.url, Some("small")).as_deref(), Some("small@1"));
     }
 
     #[tokio::test]
@@ -362,6 +393,7 @@ mod tests {
     #[test]
     fn each_surface_has_its_event() {
         assert_eq!(event(GuardrailSurface::Inbound), ("llm/completion", "request"));
+        assert_eq!(event(GuardrailSurface::ToolDescription), ("llm/completion", "request"));
         assert_eq!(event(GuardrailSurface::Response), ("llm/completion", "response"));
         assert_eq!(event(GuardrailSurface::WebFetch), ("tools/call", "response"));
         assert_eq!(event(GuardrailSurface::A2aAgent), ("tools/call", "response"));
@@ -385,7 +417,7 @@ mod tests {
             let Some(GuardrailError::Parse(why)) = &round.failure else { panic!("{answer}: {:?}", round.failure) };
             assert!(!why.contains("secret-word"), "an answer is never quoted: {why}");
             assert!(round.results.iter().all(|r| !r.fully_scanned) && round.cut_short.iter().all(Option::is_some), "{answer}");
-            assert_eq!(model_of(&cfg.url), None, "no model is learned from it");
+            assert_eq!(model_of(&cfg.url, None), None, "no model is learned from it");
         }
     }
 
@@ -460,11 +492,13 @@ mod tests {
 
     #[tokio::test]
     async fn the_strongest_finding_is_the_verdict_and_an_unknown_category_an_injection() {
-        let findings = json!([{ "category": "jailbreak", "score": 0.5 }, { "category": "a_new_attack", "score": 0.96 }]);
-        let (cfg, _) = detector(Duration::ZERO, only(json!({ "status": "checked", "findings": findings }))).await;
-        let v = run(&cfg, &["a"]).await.results[0].verdict.clone();
-        assert!(v.flagged && (v.confidence - 0.96).abs() < 1e-6);
-        assert_eq!(v.category, GuardrailCategory::PromptInjection);
+        for unknown in ["a_new_attack", "policy"] {
+            let findings = json!([{ "category": "jailbreak", "score": 0.5 }, { "category": unknown, "score": 0.96 }]);
+            let (cfg, _) = detector(Duration::ZERO, only(json!({ "status": "checked", "findings": findings }))).await;
+            let v = run(&cfg, &["a"]).await.results[0].verdict.clone();
+            assert!(v.flagged && (v.confidence - 0.96).abs() < 1e-6);
+            assert_eq!(v.category, GuardrailCategory::PromptInjection, "{unknown}");
+        }
     }
 
     #[test]
@@ -479,12 +513,14 @@ mod tests {
         let over = "x".repeat(MAX_TEXT_BYTES + 1);
         let escaped = "\u{1}".repeat(MAX_TEXT_BYTES);
         assert_eq!(requests(&[&over, &escaped, "y"]), vec![vec![2]]);
-        // Every body fits, whatever the text escapes to.
+        // Every body fits, whatever the text escapes to, with the longest name
+        // the console takes for a model: 200 characters of four bytes.
+        let model = "\u{1F600}".repeat(200);
         let quotes = "\"".repeat(MAX_TEXT_BYTES / 2);
         let texts = vec![quotes.as_str(); 9];
         for part in requests(&texts) {
             let items = part.iter().map(|&i| Item { text: texts[i] }).collect();
-            let body = Check { event: "llm/completion", phase: "response", timeout_ms: u64::MAX, items };
+            let body = Check { event: "llm/completion", phase: "response", model: Some(&model), timeout_ms: u64::MAX, items };
             assert!(serde_json::to_vec(&body).unwrap().len() <= MAX_BODY_BYTES);
         }
     }
@@ -539,9 +575,9 @@ mod tests {
     #[test]
     fn a_long_model_name_is_kept_as_its_digest() {
         let url = "http://long-model.test:8000";
-        answered_with(url, "m".repeat(MAX_MODEL_BYTES));
-        assert_eq!(model_of(url).unwrap().len(), MAX_MODEL_BYTES);
-        answered_with(url, "m".repeat(MAX_MODEL_BYTES + 1));
-        assert_eq!(model_of(url).unwrap().len(), 64);
+        answered_with(url, None, "m".repeat(MAX_MODEL_BYTES));
+        assert_eq!(model_of(url, None).unwrap().len(), MAX_MODEL_BYTES);
+        answered_with(url, None, "m".repeat(MAX_MODEL_BYTES + 1));
+        assert_eq!(model_of(url, None).unwrap().len(), 64);
     }
 }

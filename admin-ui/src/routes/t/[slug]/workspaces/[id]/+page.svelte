@@ -2,9 +2,11 @@
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode, fetchAllPages, keysRevoked } from '#lib/api-helpers.js';
   import { goto } from '$app/navigation';
+  import { page } from '$app/state';
   import { thref } from '#lib/tenant.js';
   import { profileLists } from '#lib/scope.svelte.js';
   import { kindTakesOff } from '#lib/profileUsage.js';
+  import { offRefusal } from '#lib/guardrailPolicy.js';
   import { formatAmount } from '#lib/formatters.js';
   import { accountingCurrency } from '#lib/currency.svelte.js';
   import WorkspaceProfilePicker from '#lib/components/workspaces/WorkspaceProfilePicker.svelte';
@@ -32,6 +34,9 @@
   import EmptyState from '#lib/components/EmptyState.svelte';
   import EntityPicker, { type PickerItem } from '#lib/components/EntityPicker.svelte';
   import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
+  import SaveRow from '#lib/components/forms/SaveRow.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
+  import { discardAll, useDraft } from '#lib/draft.svelte.js';
   import BudgetModeToggle from '#lib/components/BudgetModeToggle.svelte';
   import GrantList, { type GrantEntry } from '#lib/components/GrantList.svelte';
   import { isOffPassthrough } from '#lib/endpoints.js';
@@ -44,9 +49,10 @@
   import MemberExceptionModal from '#lib/components/limits/MemberExceptionModal.svelte';
   import LoopGuardFields from '#lib/components/limits/LoopGuardFields.svelte';
   import { LOOP_GUARD_DEFAULT, LOOP_GUARD_HELP, describeLoopGuard, loopGuardProblem, type LoopGuardSettings } from '#lib/loop-guard.js';
-  import { compareToDefault, decodeLimit, effectiveCap, encodeLimit, isValidLimit, type LimitState } from '#lib/limits.js';
+  import { compareToDefault, decodeLimit, effectiveCap, encodeLimit, isValidLimit, type LimitEncoding, type LimitState } from '#lib/limits.js';
   import { formatTokens } from '#lib/formatters.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
+  import { untrack } from 'svelte';
   import type { PageProps } from './$types';
 
   let { params }: PageProps = $props();
@@ -232,42 +238,52 @@
     if (id) loadAll();
   });
 
+  /** Stores a part of the workspace, says how it went, and answers whether this
+   *  page may show it as stored: not once another workspace is open. */
+  async function patchWorkspace(body: components['schemas']['UpdateWorkspaceRequest'], done: string): Promise<boolean> {
+    const forId = id;
+    const { error } = await adminApi.PATCH('/api/v1/admin/workspaces/{id}', { params: { path: { id: forId } }, body });
+    if (error) {
+      toast.error('Failed to save', { body: extractError(error) });
+      return false;
+    }
+    toast.success(done);
+    if (forId !== id) return false;
+    await loadDetail();
+    return forId === id;
+  }
+
   // ---------- Overview (name + description + delete) ----------
-  let editName = $state('');
-  let editDescription = $state('');
+  const overview = useDraft({ name: '', description: '' });
+  let savingOverview = $state(false);
   // Whether members of this workspace see each other's usage, sessions and
   // audit in the portal. Saved on flip rather than with the name/description,
   // because it changes who can see what and should not ride a text edit.
   let sharesWithMembers = $state(false);
-  let savingVisibility = $state(false);
   let countsTowardTenantBudget = $state(true);
-  let savingTenantBudgetFlag = $state(false);
   let runsCode = $state(false);
-  let savingRunsCode = $state(false);
-  let savingName = $state(false);
 
-  // Seed edit fields once per workspace, NOT on every `detail` reassign — a
+  // Seed the forms once per workspace, NOT on every `detail` reassign — a
   // sibling-tab mutation reloads `detail` and would otherwise clobber unsaved
   // edits. After a save the form already holds the saved values.
   let seededId = $state('');
   $effect(() => {
-    if (detail && seededId !== detail.id) {
-      seededId = detail.id;
-      editName = detail.name;
-      editDescription = detail.description ?? '';
-      editClaimName = detail.oidc_claim_name ?? '';
-      editClaimPattern = detail.oidc_claim_pattern ?? '';
-      sharesWithMembers = detail.member_visibility === 'members';
-      countsTowardTenantBudget = detail.counts_toward_tenant_budget;
-      runsCode = detail.mcp_run_code;
-      editQosClassId = detail.qos_class_id ?? '';
-      editFairnessWeight = detail.fairness_weight;
-      overLimit = detail.use_spare_capacity ? 'spare' : 'refuse';
-    }
+    const d = detail;
+    if (!d || seededId === d.id) return;
+    untrack(() => {
+      seededId = d.id;
+      overview.seed({ name: d.name, description: d.description ?? '' });
+      oidc.seed({ claim: d.oidc_claim_name ?? '', pattern: d.oidc_claim_pattern ?? '' });
+      sharesWithMembers = d.member_visibility === 'members';
+      countsTowardTenantBudget = d.counts_toward_tenant_budget;
+      runsCode = d.mcp_run_code;
+      qos.seed({ classId: d.qos_class_id ?? '', weight: d.fairness_weight });
+      overLimit.seed({ choice: d.use_spare_capacity ? 'spare' : 'refuse' });
+    });
   });
 
   // ── When an LLM rate limit is reached ──
-  let overLimit = $state<'refuse' | 'spare'>('refuse');
+  const overLimit = useDraft<{ choice: 'refuse' | 'spare' }>({ choice: 'refuse' });
   let savingOverLimit = $state(false);
   const OVER_LIMIT_CHOICES = [
     { value: 'refuse', label: 'Refuse the request', description: 'The client is told which limit it reached, and when the minute ends.' },
@@ -276,19 +292,14 @@
 
   async function saveOverLimit() {
     savingOverLimit = true;
-    const { error } = await adminApi.PATCH('/api/v1/admin/workspaces/{id}', {
-      params: { path: { id } },
-      body: { use_spare_capacity: overLimit === 'spare' },
-    });
-    if (error) toast.error('Failed to save', { body: extractError(error) });
-    else { toast.success('Saved'); await loadDetail(); }
+    const sent = overLimit.snapshot();
+    if (await patchWorkspace({ use_spare_capacity: sent.choice === 'spare' }, 'Rate limit choice saved')) overLimit.saved(sent);
     savingOverLimit = false;
   }
 
   // ── Priority under load ──
   let qosClasses = $state<components['schemas']['QosClass'][]>([]);
-  let editQosClassId = $state('');
-  let editFairnessWeight = $state(1);
+  const qos = useDraft({ classId: '', weight: 1 });
   let savingQos = $state(false);
 
   async function loadQosClasses() {
@@ -299,77 +310,58 @@
 
   async function saveQos() {
     savingQos = true;
-    const { error } = await adminApi.PATCH('/api/v1/admin/workspaces/{id}', {
-      params: { path: { id } },
-      body: {
-        qos_class_id: editQosClassId === '' ? null : editQosClassId,
-        fairness_weight: editFairnessWeight,
-      },
-    });
-    if (error) toast.error('Failed to save', { body: extractError(error) });
-    else { toast.success('Priority saved'); await loadDetail(); }
+    const sent = qos.snapshot();
+    const body = { qos_class_id: sent.classId === '' ? null : sent.classId, fairness_weight: sent.weight };
+    if (await patchWorkspace(body, 'Priority saved')) qos.saved(sent);
     savingQos = false;
   }
 
   let limitsSeededId = $state('');
   $effect(() => {
     if (limits && detail && limitsFor === detail.id && limitsSeededId !== detail.id) {
-      limitsSeededId = detail.id;
-      seedLimitFields(limits);
+      const [l, forId] = [limits, detail.id];
+      untrack(() => {
+        limitsSeededId = forId;
+        seedLimitFields(l);
+      });
     }
   });
 
   async function saveOverview() {
-    savingName = true;
-    const { error } = await adminApi.PATCH('/api/v1/admin/workspaces/{id}', {
-      params: { path: { id } },
-      body: { name: editName.trim(), description: editDescription.trim() || null },
-    });
-    if (error) toast.error('Failed to save', { body: extractError(error) });
-    else { toast.success('Workspace updated'); await loadDetail(); }
-    savingName = false;
+    savingOverview = true;
+    const sent = overview.snapshot();
+    const stored = { name: sent.name.trim(), description: sent.description.trim() };
+    if (await patchWorkspace({ name: stored.name, description: stored.description || null }, 'Workspace updated')) overview.saved(sent, stored);
+    savingOverview = false;
   }
 
-  async function saveMemberVisibility(next: boolean) {
-    savingVisibility = true;
-    const { error } = await adminApi.PATCH('/api/v1/admin/workspaces/{id}', {
-      params: { path: { id } },
-      body: { member_visibility: next ? 'members' : 'private' },
-    });
-    if (error) {
-      toast.error('Failed to save', { body: extractError(error) });
-      sharesWithMembers = !next;
-    } else {
-      toast.success(next ? 'Members can now see this workspace\u2019s activity' : 'Activity is private to each member again');
-      await loadDetail();
-    }
-    savingVisibility = false;
-  }
+  const saveMemberVisibility = (next: boolean) =>
+    patchWorkspace(
+      { member_visibility: next ? 'members' : 'private' },
+      next ? 'Members can now see this workspace\u2019s activity' : 'Activity is private to each member again',
+    );
 
-  async function saveTenantBudgetFlag(next: boolean) {
-    savingTenantBudgetFlag = true;
-    const { error } = await adminApi.PATCH('/api/v1/admin/workspaces/{id}', {
-      params: { path: { id } },
-      body: { counts_toward_tenant_budget: next },
-    });
-    if (error) {
-      toast.error('Failed to save', { body: extractError(error) });
-      countsTowardTenantBudget = !next;
-    } else {
-      toast.success(next
-        ? 'This workspace now counts against the organisation budget'
-        : 'This workspace no longer counts against the organisation budget');
-      await loadDetail();
-    }
-    savingTenantBudgetFlag = false;
-  }
+  const saveTenantBudgetFlag = (next: boolean) =>
+    patchWorkspace(
+      { counts_toward_tenant_budget: next },
+      next ? 'This workspace now counts against the organisation budget' : 'This workspace no longer counts against the organisation budget',
+    );
 
   let confirmDelete = $state(false);
   async function deleteWorkspace() {
     confirmDelete = false;
+    const from = page.url.pathname;
     const { error } = await adminApi.DELETE('/api/v1/admin/workspaces/{id}', { params: { path: { id } } });
-    if (error) toast.error('Failed to delete', { body: extractError(error) });
-    else { toast.success('Workspace deleted'); await goto(thref(slug, '/workspaces')); }
+    if (error) {
+      toast.error('Failed to delete', { body: extractError(error) });
+      return;
+    }
+    toast.success('Workspace deleted');
+    // Another page may be open by now: its edits are not this workspace's.
+    if (page.url.pathname !== from) return;
+    // Its unsaved edits went with it: leaving asks nothing.
+    discardAll();
+    await goto(thref(slug, '/workspaces'));
   }
 
   // ---------- Members ----------
@@ -453,23 +445,16 @@
     { want: 'Special characters', pattern: 'R&D \\(Paris\\)', joins: 'R&D (Paris)', not: 'R&D Paris' },
     { want: 'Anyone with the claim', pattern: '.*', joins: 'any value', not: 'no claim' },
   ];
-  let editClaimName = $state('');
-  let editClaimPattern = $state('');
+  const oidc = useDraft({ claim: '', pattern: '' });
   let savingOidc = $state(false);
   async function saveOidc() {
     savingOidc = true;
-    const { error } = await adminApi.PATCH('/api/v1/admin/workspaces/{id}', {
-      params: { path: { id } },
-      // A blank pattern turns the rule off: both fields are cleared together.
-      body: editClaimPattern.trim()
-        ? { oidc_claim_name: editClaimName.trim() || null, oidc_claim_pattern: editClaimPattern.trim() }
-        : { oidc_claim_name: null, oidc_claim_pattern: null },
-    });
-    if (error) toast.error('Failed to save', { body: extractError(error) });
-    else {
-      toast.success(editClaimPattern.trim() ? 'OIDC mapping saved' : 'OIDC auto-membership turned off');
-      await loadDetail();
-    }
+    const sent = oidc.snapshot();
+    const pattern = sent.pattern.trim();
+    // A blank pattern turns the rule off: both fields are cleared together.
+    const stored = pattern ? { claim: sent.claim.trim(), pattern } : { claim: '', pattern: '' };
+    const body = { oidc_claim_name: stored.claim || null, oidc_claim_pattern: stored.pattern || null };
+    if (await patchWorkspace(body, pattern ? 'OIDC mapping saved' : 'OIDC auto-membership turned off')) oidc.saved(sent, stored);
     savingOidc = false;
   }
 
@@ -571,21 +556,11 @@
   // Code runs on the connection the "Search and call" servers share: without
   // one of them the switch acts on nothing, and can only be turned off.
   const hasSearchedMcp = $derived(mcpServers.some((s) => s.mode === 'search'));
-  async function saveRunsCode(next: boolean) {
-    savingRunsCode = true;
-    const { error } = await adminApi.PATCH('/api/v1/admin/workspaces/{id}', {
-      params: { path: { id } },
-      body: { mcp_run_code: next },
-    });
-    if (error) {
-      toast.error('Failed to save', { body: extractError(error) });
-      runsCode = !next;
-    } else {
-      toast.success(next ? 'Models can now run code with these tools' : 'Models no longer run code with these tools');
-      await loadDetail();
-    }
-    savingRunsCode = false;
-  }
+  const saveRunsCode = (next: boolean) =>
+    patchWorkspace(
+      { mcp_run_code: next },
+      next ? 'Models can now run code with these tools' : 'Models no longer run code with these tools',
+    );
   const addLocalMcp = (serverId: string) =>
     grantChange(adminApi.POST('/api/v1/admin/workspaces/{id}/mcp-local-servers', { params: { path: { id } }, body: { local_server_id: serverId } }));
   const removeLocalMcp = (serverId: string) =>
@@ -609,44 +584,56 @@
   // ---------- Limits ----------
   // Every field is tri-state (Inherit · Unlimited · a value); `#lib/limits.js`
   // owns how each column encodes that, so nothing here reads null or 0.
-  let poolRpm = $state<LimitState>({ kind: 'unlimited' });
-  let poolRpmMcp = $state<LimitState>({ kind: 'unlimited' });
-  let poolRpmA2a = $state<LimitState>({ kind: 'unlimited' });
-  let poolTpm = $state<LimitState>({ kind: 'unlimited' });
-  let poolDaily = $state<LimitState>({ kind: 'inherit' });
-  let poolMonthly = $state<LimitState>({ kind: 'inherit' });
-  let poolMode = $state<'enforce' | 'alert_only'>('enforce');
-  let defRpm = $state<LimitState>({ kind: 'unlimited' });
-  let defRpmMcp = $state<LimitState>({ kind: 'unlimited' });
-  let defRpmA2a = $state<LimitState>({ kind: 'unlimited' });
-  let defTpm = $state<LimitState>({ kind: 'unlimited' });
-  let defDaily = $state<LimitState>({ kind: 'unlimited' });
-  let defMonthly = $state<LimitState>({ kind: 'unlimited' });
-  let defMode = $state<'enforce' | 'alert_only'>('enforce');
+  interface LimitFields {
+    rpm: LimitState;
+    rpmMcp: LimitState;
+    rpmA2a: LimitState;
+    tpm: LimitState;
+    daily: LimitState;
+    monthly: LimitState;
+    mode: 'enforce' | 'alert_only';
+  }
+  type StoredLimits = LimitsOverview['pool'] | LimitsOverview['member_defaults'];
+  const UNLIMITED: LimitState = { kind: 'unlimited' };
+  const NO_LIMITS: LimitFields = { rpm: UNLIMITED, rpmMcp: UNLIMITED, rpmA2a: UNLIMITED, tpm: UNLIMITED, daily: UNLIMITED, monthly: UNLIMITED, mode: 'enforce' };
+  const pool = useDraft<LimitFields>(NO_LIMITS);
+  const memberDefault = useDraft<LimitFields>(NO_LIMITS);
   let savingPool = $state(false);
   let savingDefaults = $state(false);
   // The agent loop guard: inherit the organisation default, or an own value.
-  let loopGuardInherit = $state(true);
-  let loopGuard = $state<LoopGuardSettings>({ ...LOOP_GUARD_DEFAULT });
+  const guard = useDraft<{ inherit: boolean; own: LoopGuardSettings }>({ inherit: true, own: { ...LOOP_GUARD_DEFAULT } });
   let savingLoopGuard = $state(false);
 
+  const WRONG_VALUE = 'Correct the value marked above.';
+  const limitsProblem = (f: LimitFields) => ([f.rpm, f.rpmMcp, f.rpmA2a, f.tpm, f.daily, f.monthly].every(isValidLimit) ? null : WRONG_VALUE);
+  const guardProblem = $derived(!guard.value.inherit && loopGuardProblem(guard.value.own) ? WRONG_VALUE : null);
+
+  function limitFields(l: StoredLimits, rate: LimitEncoding, budget: LimitEncoding): LimitFields {
+    return {
+      rpm: decodeLimit(l.requests_per_minute, rate),
+      rpmMcp: decodeLimit(l.requests_per_minute_mcp, rate),
+      rpmA2a: decodeLimit(l.requests_per_minute_a2a, rate),
+      tpm: decodeLimit(l.tokens_per_minute, rate),
+      daily: decodeLimit(l.daily_budget, budget),
+      monthly: decodeLimit(l.monthly_budget, budget),
+      mode: l.budget_mode === 'alert_only' ? 'alert_only' : 'enforce',
+    };
+  }
+
+  const limitBody = (f: LimitFields, rate: LimitEncoding, budget: LimitEncoding) => ({
+    requests_per_minute: encodeLimit(f.rpm, rate),
+    requests_per_minute_mcp: encodeLimit(f.rpmMcp, rate),
+    requests_per_minute_a2a: encodeLimit(f.rpmA2a, rate),
+    tokens_per_minute: encodeLimit(f.tpm, rate),
+    daily_budget: encodeLimit(f.daily, budget),
+    monthly_budget: encodeLimit(f.monthly, budget),
+    budget_mode: f.mode,
+  });
+
   function seedLimitFields(l: LimitsOverview) {
-    poolRpm = decodeLimit(l.pool.requests_per_minute, 'pool_rate');
-    poolRpmMcp = decodeLimit(l.pool.requests_per_minute_mcp, 'pool_rate');
-    poolRpmA2a = decodeLimit(l.pool.requests_per_minute_a2a, 'pool_rate');
-    poolTpm = decodeLimit(l.pool.tokens_per_minute, 'pool_rate');
-    poolDaily = decodeLimit(l.pool.daily_budget, 'pool_budget');
-    poolMonthly = decodeLimit(l.pool.monthly_budget, 'pool_budget');
-    poolMode = l.pool.budget_mode === 'alert_only' ? 'alert_only' : 'enforce';
-    defRpm = decodeLimit(l.member_defaults.requests_per_minute, 'member_default');
-    defRpmMcp = decodeLimit(l.member_defaults.requests_per_minute_mcp, 'member_default');
-    defRpmA2a = decodeLimit(l.member_defaults.requests_per_minute_a2a, 'member_default');
-    defTpm = decodeLimit(l.member_defaults.tokens_per_minute, 'member_default');
-    defDaily = decodeLimit(l.member_defaults.daily_budget, 'member_default');
-    defMonthly = decodeLimit(l.member_defaults.monthly_budget, 'member_default');
-    defMode = l.member_defaults.budget_mode === 'alert_only' ? 'alert_only' : 'enforce';
-    loopGuardInherit = l.loop_guard == null;
-    loopGuard = { ...(l.loop_guard ?? l.tenant_default_loop_guard) };
+    pool.seed(limitFields(l.pool, 'pool_rate', 'pool_budget'));
+    memberDefault.seed(limitFields(l.member_defaults, 'member_default', 'member_default'));
+    guard.seed({ inherit: l.loop_guard == null, own: { ...(l.loop_guard ?? l.tenant_default_loop_guard) } });
   }
 
   const money = (n: number) => formatAmount(n);
@@ -666,23 +653,18 @@
   });
 
   async function savePool() {
-    if (![poolRpm, poolRpmMcp, poolRpmA2a, poolTpm, poolDaily, poolMonthly].every(isValidLimit)) return;
+    if (limitsProblem(pool.value)) return;
+    const forId = id;
     savingPool = true;
+    const sent = pool.snapshot();
     const { error } = await adminApi.PUT('/api/v1/admin/workspaces/{id}/rate-limits', {
-      params: { path: { id } },
-      body: {
-        requests_per_minute: encodeLimit(poolRpm, 'pool_rate'),
-        requests_per_minute_mcp: encodeLimit(poolRpmMcp, 'pool_rate'),
-        requests_per_minute_a2a: encodeLimit(poolRpmA2a, 'pool_rate'),
-        tokens_per_minute: encodeLimit(poolTpm, 'pool_rate'),
-        daily_budget: encodeLimit(poolDaily, 'pool_budget'),
-        monthly_budget: encodeLimit(poolMonthly, 'pool_budget'),
-        budget_mode: poolMode,
-      },
+      params: { path: { id: forId } },
+      body: limitBody(sent, 'pool_rate', 'pool_budget'),
     });
     if (error) toast.error('Failed to save the workspace pool', { body: extractError(error) });
     else {
       toast.success('Workspace pool saved');
+      if (forId === id) pool.saved(sent);
       await Promise.all([loadDetail(), loadLimits()]);
       refreshTestStack();
     }
@@ -690,23 +672,18 @@
   }
 
   async function saveMemberDefaults() {
-    if (![defRpm, defRpmMcp, defRpmA2a, defTpm, defDaily, defMonthly].every(isValidLimit)) return;
+    if (limitsProblem(memberDefault.value)) return;
+    const forId = id;
     savingDefaults = true;
+    const sent = memberDefault.snapshot();
     const { error } = await adminApi.PUT('/api/v1/admin/workspaces/{id}/member-defaults', {
-      params: { path: { id } },
-      body: {
-        requests_per_minute: encodeLimit(defRpm, 'member_default'),
-        requests_per_minute_mcp: encodeLimit(defRpmMcp, 'member_default'),
-        requests_per_minute_a2a: encodeLimit(defRpmA2a, 'member_default'),
-        tokens_per_minute: encodeLimit(defTpm, 'member_default'),
-        daily_budget: encodeLimit(defDaily, 'member_default'),
-        monthly_budget: encodeLimit(defMonthly, 'member_default'),
-        budget_mode: defMode,
-      },
+      params: { path: { id: forId } },
+      body: limitBody(sent, 'member_default', 'member_default'),
     });
     if (error) toast.error('Failed to save the member default', { body: extractError(error) });
     else {
       toast.success('Member default saved');
+      if (forId === id) memberDefault.saved(sent);
       await loadLimits();
       refreshTestStack();
     }
@@ -714,11 +691,13 @@
   }
 
   async function saveLoopGuard() {
-    if (!loopGuardInherit && loopGuardProblem(loopGuard)) return;
+    if (guardProblem) return;
+    const forId = id;
     savingLoopGuard = true;
+    const sent = guard.snapshot();
     const { data, error } = await adminApi.PATCH('/api/v1/admin/workspaces/{id}/loop-guard', {
-      params: { path: { id } },
-      body: { loop_guard: loopGuardInherit ? null : loopGuard },
+      params: { path: { id: forId } },
+      body: { loop_guard: sent.inherit ? null : sent.own },
     });
     if (error) {
       const code = extractErrorCode(error);
@@ -728,9 +707,8 @@
       );
     } else {
       toast.success('Agent loop guard saved');
-      if (data) {
-        loopGuardInherit = data.loop_guard == null;
-        loopGuard = { ...(data.loop_guard ?? data.tenant_default) };
+      if (forId === id) {
+        guard.saved(sent, data ? { inherit: data.loop_guard == null, own: { ...(data.loop_guard ?? data.tenant_default) } } : sent);
       }
       await loadLimits();
     }
@@ -832,9 +810,9 @@
 </div>
 
 {#if loading}
-  <div class="text-sm text-(--text-secondary)">Loading…</div>
+  <Skeleton variant="card" count={1} />
 {:else if loadError}
-  <div class="px-3 py-2 rounded-lg bg-(--error-bg) border border-(--error-border) text-sm text-(--error-text)">{loadError}</div>
+  <Callout severity="error" title="Could not read the workspace">{loadError}</Callout>
 {:else if detail}
   <TabbedPage
     title={detail.name}
@@ -855,33 +833,32 @@
     {#snippet children(active: WsTab)}
       {#if active === 'overview'}
         <div class="max-w-xl space-y-4">
-          <FormField label="Name">
-            <TextInput bind:value={editName} />
-          </FormField>
-          <FormField label="Description">
-            <TextInput bind:value={editDescription} placeholder="Optional" />
-          </FormField>
-          <ToggleSetting
-            label="Share activity between members"
-            description="Members see each other's usage, sessions and audit for this workspace in the portal. Off by default — each member sees only their own."
-            warningWhenOn="Every member can read every other member's prompts and responses in this workspace."
-            bind:value={sharesWithMembers}
-            saving={savingVisibility}
-            onValueChange={saveMemberVisibility}
-          />
-          <div class="flex items-center justify-between pt-2">
-            <button
-              onclick={saveOverview}
-              disabled={savingName || !editName.trim()}
-              class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50"
-            >{savingName ? 'Saving…' : 'Save'}</button>
-            {#if !isDefault && !isAgent && !isInlineAi}
+          <section class="card p-4 space-y-4" data-testid="overview-form">
+            <FormField label="Name" for="ws-name">
+              <TextInput id="ws-name" bind:value={overview.value.name} />
+            </FormField>
+            <FormField label="Description" for="ws-description">
+              <TextInput id="ws-description" bind:value={overview.value.description} placeholder="Optional" />
+            </FormField>
+            <SaveRow draft={overview} saving={savingOverview} onsave={saveOverview} problem={overview.value.name.trim() ? null : 'Enter a name.'} />
+          </section>
+          <section class="card p-4">
+            <ToggleSetting
+              label="Share activity between members"
+              description="Members see each other's usage, sessions and audit for this workspace in the portal. Off by default — each member sees only their own."
+              warningWhenOn="Every member can read every other member's prompts and responses in this workspace."
+              bind:value={sharesWithMembers}
+              save={saveMemberVisibility}
+            />
+          </section>
+          {#if !isDefault && !isAgent && !isInlineAi}
+            <div class="flex justify-end">
               <button
                 onclick={() => (confirmDelete = true)}
                 class="px-4 py-1.5 text-sm rounded-lg text-(--error) hover:bg-(--error-bg) border border-(--error)/20"
               >Delete workspace</button>
-            {/if}
-          </div>
+            </div>
+          {/if}
         </div>
       {:else if active === 'members'}
         <div class="space-y-6">
@@ -889,7 +866,7 @@
           <div class="flex flex-col sm:flex-row gap-2 sm:items-end max-w-2xl">
             <div class="flex-1">
               <FormField label="Add member">
-                <EntityPicker search={searchUsers} bind:value={pickedUser} placeholder="Search users by email or name…" emptyText="No matching users" />
+                <EntityPicker label="Add member" search={searchUsers} bind:value={pickedUser} placeholder="Search users by email or name…" emptyText="No matching users" />
               </FormField>
             </div>
             <div class="w-40">
@@ -900,7 +877,7 @@
                 </SelectInput>
               </FormField>
             </div>
-            <button onclick={addMember} disabled={!pickedUser} class="px-4 py-2 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">Add</button>
+            <button onclick={addMember} disabled={!pickedUser} class="btn-primary">Add</button>
           </div>
 
           {#if members.length === 0}
@@ -958,7 +935,7 @@
                           {#if testStack}
                             <EffectiveLimitStack stack={testStack} />
                           {:else}
-                            <p class="text-sm text-(--text-secondary)">Loading…</p>
+                            <Skeleton variant="row" />
                           {/if}
                         </td>
                       </tr>
@@ -970,16 +947,16 @@
           {/if}
 
           <!-- OIDC auto-membership: about who joins, so it lives with Members. -->
-          <div class="space-y-4 pt-4 border-t border-(--border) max-w-xl">
+          <section class="card p-4 space-y-4 max-w-xl" data-testid="oidc-membership">
             <div>
               <h3 class="text-sm font-semibold text-(--text-primary)">OIDC auto-membership</h3>
               <p class="text-xs text-(--text-secondary)">Auto-add users to this workspace when their IdP claim matches the pattern at login.</p>
             </div>
-            <FormField label="OIDC claim name" help="The ID-token claim to match — one value or a list: groups on most providers, group on AD FS unless a claim rule renames it; under proxy (header) sign-in always groups. Required with a pattern. Name a claim your directory sets, never one users can edit.">
-              <TextInput bind:value={editClaimName} placeholder="groups" mono />
+            <FormField label="OIDC claim name" for="ws-oidc-claim" help="The ID-token claim to match — one value or a list: groups on most providers, group on AD FS unless a claim rule renames it; under proxy (header) sign-in always groups. Required with a pattern. Name a claim your directory sets, never one users can edit.">
+              <TextInput id="ws-oidc-claim" bind:value={oidc.value.claim} placeholder="groups" mono />
             </FormField>
-            <FormField label="OIDC claim pattern" help="A POSIX regular expression that must match a whole value, case-sensitively. A user joins at their next sign-in when any one of their values matches. Checked when you save.">
-              <TextInput bind:value={editClaimPattern} placeholder="eng-.*" mono />
+            <FormField label="OIDC claim pattern" for="ws-oidc-pattern" help="A POSIX regular expression that must match a whole value, case-sensitively. A user joins at their next sign-in when any one of their values matches. Checked when you save.">
+              <TextInput id="ws-oidc-pattern" bind:value={oidc.value.pattern} placeholder="eng-.*" mono />
             </FormField>
             <div data-testid="oidc-pattern-examples">
               <table class="w-full text-[11px]">
@@ -1004,8 +981,8 @@
               </table>
               <p class="text-[10px] text-(--text-secondary) mt-1">Put a backslash before <code class="font-mono">. ( ) [ ] {'{'} {'}'} + * ? | ^ $ \</code> to match it literally. Leave the pattern blank to turn the rule off. A pattern cannot exclude a group: any other group the user has would still match.</p>
             </div>
-            <button onclick={saveOidc} disabled={savingOidc} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">{savingOidc ? 'Saving…' : 'Save OIDC mapping'}</button>
-          </div>
+            <SaveRow draft={oidc} saving={savingOidc} onsave={saveOidc} />
+          </section>
         </div>
       {:else if active === 'access'}
         <div class="space-y-8">
@@ -1047,9 +1024,8 @@
               label="Let models run code with these tools"
               description="For the servers set to Search and call. The model writes one small program that calls many tools, and gets only the program's result. This helps with loops, large answers and calculations. A person who approves a program approves every call it makes; the tool rules still check each call."
               bind:value={runsCode}
-              saving={savingRunsCode}
               disabled={!hasSearchedMcp && !runsCode}
-              onValueChange={saveRunsCode}
+              save={saveRunsCode}
             />
             <p class="text-xs text-(--text-secondary)" data-testid="mcp-run-code-memory">
               Memory: programs share at most 20% of each gateway's memory, so other requests keep theirs. Give each gateway 1 GB for up to 250
@@ -1108,6 +1084,7 @@
             workspaceId={id}
             current={assignmentState('guardrail')}
             profiles={profileLists.guardrail}
+            offRefused={offRefusal(profileLists.guardrail, detail?.role)}
             manageHref={(pid) => `/guardrail/profiles/${pid}`}
             onchanged={loadDetail}
           />
@@ -1175,16 +1152,16 @@
               <span class="text-xs text-(--text-secondary)">shared by all members</span>
             </div>
             <div class="grid grid-cols-1 md:grid-cols-2 gap-x-4 gap-y-3">
-              <LimitField label="LLM requests / minute" bind:limit={poolRpm} encoding="pool_rate" />
-              <LimitField label="MCP requests / minute" bind:limit={poolRpmMcp} encoding="pool_rate" />
-              <LimitField label="A2A requests / minute" bind:limit={poolRpmA2a} encoding="pool_rate" />
-              <LimitField label="Tokens / minute" bind:limit={poolTpm} encoding="pool_rate" />
-              <LimitField label="Daily budget ({accountingCurrency()})" bind:limit={poolDaily} encoding="pool_budget" step={0.01} inheritedLabel={`tenant default: ${tenantDefaultLabel(l.tenant_default_daily_budget)}`} />
-              <LimitField label="Monthly budget ({accountingCurrency()})" bind:limit={poolMonthly} encoding="pool_budget" step={0.01} inheritedLabel={`tenant default: ${tenantDefaultLabel(l.tenant_default_monthly_budget)}`} />
+              <LimitField label="LLM requests / minute" bind:limit={pool.value.rpm} encoding="pool_rate" />
+              <LimitField label="MCP requests / minute" bind:limit={pool.value.rpmMcp} encoding="pool_rate" />
+              <LimitField label="A2A requests / minute" bind:limit={pool.value.rpmA2a} encoding="pool_rate" />
+              <LimitField label="Tokens / minute" bind:limit={pool.value.tpm} encoding="pool_rate" />
+              <LimitField label="Daily budget ({accountingCurrency()})" bind:limit={pool.value.daily} encoding="pool_budget" step={0.01} inheritedLabel={`tenant default: ${tenantDefaultLabel(l.tenant_default_daily_budget)}`} />
+              <LimitField label="Monthly budget ({accountingCurrency()})" bind:limit={pool.value.monthly} encoding="pool_budget" step={0.01} inheritedLabel={`tenant default: ${tenantDefaultLabel(l.tenant_default_monthly_budget)}`} />
             </div>
             <FormField label="Budget mode">
-              <BudgetModeToggle bind:mode={poolMode} />
-              <p class="text-[10px] text-(--text-secondary) mt-1">{poolMode === 'alert_only' ? 'Over the budget, a notification fires but nothing is refused.' : 'Over the budget, requests are refused.'}</p>
+              <BudgetModeToggle bind:mode={pool.value.mode} />
+              <p class="text-[10px] text-(--text-secondary) mt-1">{pool.value.mode === 'alert_only' ? 'Over the budget, a notification fires but nothing is refused.' : 'Over the budget, requests are refused.'}</p>
             </FormField>
             {#if detail?.usage && (poolCaps.daily != null || poolCaps.monthly != null)}
               <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1192,7 +1169,7 @@
                 <LimitMeter label="Monthly spend" used={detail.usage.monthly_spent} cap={poolCaps.monthly} fmt={money} />
               </div>
             {/if}
-            <button onclick={savePool} disabled={savingPool || ![poolRpm, poolRpmMcp, poolRpmA2a, poolTpm, poolDaily, poolMonthly].every(isValidLimit)} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">{savingPool ? 'Saving…' : 'Save pool'}</button>
+            <SaveRow draft={pool} saving={savingPool} onsave={savePool} problem={limitsProblem(pool.value)} />
           </section>
 
           <!-- Each member: default -->
@@ -1207,18 +1184,18 @@
               </Callout>
             {:else}
               <div class="grid grid-cols-1 md:grid-cols-2 gap-x-4 gap-y-3">
-                <LimitField label="LLM requests / minute" bind:limit={defRpm} encoding="member_default" />
-                <LimitField label="MCP requests / minute" bind:limit={defRpmMcp} encoding="member_default" />
-                <LimitField label="A2A requests / minute" bind:limit={defRpmA2a} encoding="member_default" />
-                <LimitField label="Tokens / minute" bind:limit={defTpm} encoding="member_default" />
-                <LimitField label="Daily budget ({accountingCurrency()})" bind:limit={defDaily} encoding="member_default" step={0.01} />
-                <LimitField label="Monthly budget ({accountingCurrency()})" bind:limit={defMonthly} encoding="member_default" step={0.01} />
+                <LimitField label="LLM requests / minute" bind:limit={memberDefault.value.rpm} encoding="member_default" />
+                <LimitField label="MCP requests / minute" bind:limit={memberDefault.value.rpmMcp} encoding="member_default" />
+                <LimitField label="A2A requests / minute" bind:limit={memberDefault.value.rpmA2a} encoding="member_default" />
+                <LimitField label="Tokens / minute" bind:limit={memberDefault.value.tpm} encoding="member_default" />
+                <LimitField label="Daily budget ({accountingCurrency()})" bind:limit={memberDefault.value.daily} encoding="member_default" step={0.01} />
+                <LimitField label="Monthly budget ({accountingCurrency()})" bind:limit={memberDefault.value.monthly} encoding="member_default" step={0.01} />
               </div>
               <FormField label="Budget mode">
-                <BudgetModeToggle bind:mode={defMode} />
+                <BudgetModeToggle bind:mode={memberDefault.value.mode} />
               </FormField>
               <p class="text-xs text-(--text-secondary)">{l.member_count} member{l.member_count === 1 ? '' : 's'} · {l.exception_count} with an exception. A value above the pool changes nothing — the pool still applies.</p>
-              <button onclick={saveMemberDefaults} disabled={savingDefaults || ![defRpm, defRpmMcp, defRpmA2a, defTpm, defDaily, defMonthly].every(isValidLimit)} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">{savingDefaults ? 'Saving…' : 'Save member default'}</button>
+              <SaveRow draft={memberDefault} saving={savingDefaults} onsave={saveMemberDefaults} problem={limitsProblem(memberDefault.value)} />
             {/if}
           </section>
 
@@ -1228,8 +1205,8 @@
               <h3 class="text-sm font-semibold text-(--text-primary)">When an LLM rate limit is reached</h3>
               <span class="text-xs text-(--text-secondary)">pool and members</span>
             </div>
-            <ScopePicker label="A request over the limit" options={OVER_LIMIT_CHOICES} bind:value={overLimit} />
-            {#if overLimit === 'spare'}
+            <ScopePicker label="A request over the limit" options={OVER_LIMIT_CHOICES} bind:value={overLimit.value.choice} />
+            {#if overLimit.value.choice === 'spare'}
               {#if l.spare_capacity_model_count > 0}
                 <p class="text-xs text-(--text-secondary)" data-testid="over-limit-reach">
                   Applies to {l.spare_capacity_model_count} of the {l.model_count} chat model{l.model_count === 1 ? '' : 's'} this workspace can use. Requests for the others are still refused over the limit.
@@ -1242,7 +1219,7 @@
               {/if}
             {/if}
             <p class="text-xs text-(--text-secondary)">Budgets always refuse. MCP, A2A, media and <code>/v1/analyze</code> requests over their limit are always refused.</p>
-            <button onclick={saveOverLimit} disabled={savingOverLimit} data-testid="ws-over-limit-save" class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">{savingOverLimit ? 'Saving…' : 'Save'}</button>
+            <SaveRow draft={overLimit} saving={savingOverLimit} onsave={saveOverLimit} />
           </section>
 
           <!-- Agent loop guard: inherit the organisation default, or own -->
@@ -1259,12 +1236,12 @@
             {:else}
               <ToggleSetting
                 label={`Inherit organisation default (${describeLoopGuard(l.tenant_default_loop_guard)})`}
-                bind:value={loopGuardInherit}
+                bind:value={guard.value.inherit}
               />
-              {#if !loopGuardInherit}
-                <LoopGuardFields bind:value={loopGuard} idPrefix="ws-loop-guard" />
+              {#if !guard.value.inherit}
+                <LoopGuardFields bind:value={guard.value.own} idPrefix="ws-loop-guard" />
               {/if}
-              <button onclick={saveLoopGuard} disabled={savingLoopGuard || (!loopGuardInherit && loopGuardProblem(loopGuard) !== null)} data-testid="ws-loop-guard-save" class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">{savingLoopGuard ? 'Saving…' : 'Save loop guard'}</button>
+              <SaveRow draft={guard} saving={savingLoopGuard} onsave={saveLoopGuard} problem={guardProblem} />
             {/if}
           </section>
 
@@ -1272,7 +1249,7 @@
           <section class="card p-4 space-y-3" data-testid="limits-exceptions">
             <div class="flex items-center justify-between">
               <h3 class="text-sm font-semibold text-(--text-primary)">Member exceptions</h3>
-              <button onclick={() => openException(null)} disabled={!overridesComplete} class="px-3 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">+ Add exception</button>
+              <button onclick={() => openException(null)} disabled={!overridesComplete} class="btn-primary px-3 py-1.5">+ Add exception</button>
             </div>
             <p class="text-xs text-(--text-secondary)">
               An exception replaces the member default for one member — higher or lower. The pool and the
@@ -1350,7 +1327,7 @@
               has nothing free. It changes nothing while an upstream has capacity to spare.
             </p>
             <FormField label="Class this workspace's keys run as" for="ws-qos-class">
-              <SelectInput id="ws-qos-class" bind:value={editQosClassId}>
+              <SelectInput id="ws-qos-class" bind:value={qos.value.classId}>
                 <option value="">Inherit the tenant default</option>
                 {#each qosClasses as c (c.id)}
                   <option value={c.id}>{c.name}</option>
@@ -1362,15 +1339,9 @@
               for="ws-qos-weight"
               help="Against the other workspaces waiting on the same model. 1 is an equal share; 4 means this workspace is served roughly four times as much while both are backlogged."
             >
-              <NumberInput id="ws-qos-weight" bind:value={editFairnessWeight} min={1} max={100} />
+              <NumberInput id="ws-qos-weight" bind:value={qos.value.weight} min={1} max={100} />
             </FormField>
-            <button
-              onclick={saveQos}
-              disabled={savingQos}
-              class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) text-sm font-medium rounded-lg transition-colors disabled:opacity-50"
-            >
-              {savingQos ? 'Saving…' : 'Save priority'}
-            </button>
+            <SaveRow draft={qos} saving={savingQos} onsave={saveQos} />
           </section>
 
           <!-- Organisation budget -->
@@ -1380,8 +1351,7 @@
               label="Count this workspace's spend against the organisation budget"
               description="On by default. Turn it off for traffic the organisation does not pay for — inline AI, where each call is funded on the end user's own provider account, or any workspace you bill elsewhere."
               bind:value={countsTowardTenantBudget}
-              saving={savingTenantBudgetFlag}
-              onValueChange={saveTenantBudgetFlag}
+              save={saveTenantBudgetFlag}
             />
             <p class="text-xs text-(--text-secondary)">
               Off removes the workspace from the organisation ceiling entirely: its requests neither

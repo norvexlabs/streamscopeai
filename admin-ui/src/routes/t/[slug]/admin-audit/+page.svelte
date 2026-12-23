@@ -454,7 +454,7 @@
             <div class="flex-1 min-w-0">
               {#if plane === 'security'}
                 <span class="text-sm text-(--text-primary) truncate block" title={row.actor_identity ?? ''}>
-                  {row.actor_identity ?? '—'}
+                  {row.actor_identity ?? '--'}
                 </span>
               {:else if row.actor_kind === 'system'}
                 <span class="text-sm text-(--text-secondary)">Automatic</span>
@@ -464,7 +464,7 @@
                 </span>
               {:else}
                 <span class="text-sm text-(--text-secondary) font-mono" title={row.actor_id ?? ''}>
-                  {row.actor_id?.substring(0, 8) ?? '—'}
+                  {row.actor_id?.substring(0, 8) ?? '--'}
                 </span>
               {/if}
             </div>
@@ -491,7 +491,7 @@
               </div>
               <div>
                 <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Route template</span>
-                <div class="font-mono text-xs text-(--text-secondary)">{row.route_template ?? '—'}</div>
+                <div class="font-mono text-xs text-(--text-secondary)">{row.route_template ?? '--'}</div>
               </div>
               {#if plane !== 'security'}
                 <div>
@@ -504,11 +504,11 @@
               {#if plane === 'security'}
                 <div>
                   <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Attempted identity</span>
-                  <div class="text-xs text-(--text-primary) break-all">{row.actor_identity ?? '—'}</div>
+                  <div class="text-xs text-(--text-primary) break-all">{row.actor_identity ?? '--'}</div>
                 </div>
                 <div>
                   <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Tenant slug (attempted)</span>
-                  <div class="font-mono text-xs text-(--text-secondary)">{row.tenant_slug ?? '—'}</div>
+                  <div class="font-mono text-xs text-(--text-secondary)">{row.tenant_slug ?? '--'}</div>
                 </div>
               {/if}
               {#if plane === 'portal' && row.workspace_id}
@@ -525,7 +525,7 @@
               {/if}
               <div>
                 <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Actor IP</span>
-                <div class="font-mono text-xs text-(--text-secondary)">{row.actor_ip ?? '—'}</div>
+                <div class="font-mono text-xs text-(--text-secondary)">{row.actor_ip ?? '--'}</div>
               </div>
               <div>
                 <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Request ID</span>

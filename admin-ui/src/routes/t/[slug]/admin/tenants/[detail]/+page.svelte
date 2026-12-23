@@ -1,11 +1,14 @@
 <script lang="ts">
+  import Callout from '#lib/components/Callout.svelte';
   import Tabs from '#lib/components/Tabs.svelte';
   import Modal from '#lib/components/Modal.svelte';
   import Icon from '#lib/components/Icon.svelte';
+  import FormError from '#lib/components/forms/FormError.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
   import type { components } from '#lib/generated/api-types.js';
+  import { formatDateTime } from '#lib/formatters.js';
   import { thref } from '#lib/tenant.js';
   import type { PageProps } from './$types';
 
@@ -158,10 +161,10 @@
   </div>
 
   {#if error}
-    <div class="p-3 rounded-lg bg-(--error-bg) border border-(--error)/20 text-sm text-(--error)">{error}</div>
+    <Callout severity="error" title={error} />
   {/if}
   {#if success}
-    <div class="p-3 rounded-lg bg-(--success-bg) border border-(--success-border) text-sm text-(--success)">{success}</div>
+    <Callout severity="success" title={success} />
   {/if}
 
   <Tabs {tabs} active={activeTab} onchange={(t) => activeTab = t} />
@@ -183,7 +186,7 @@
         </div>
         <div>
           <p class="text-xs text-(--text-secondary) mb-1">Created</p>
-          <p class="text-sm text-(--text-primary)">{new Date(tenant.created_at).toLocaleString()}</p>
+          <p class="text-sm text-(--text-primary)">{formatDateTime(tenant.created_at)}</p>
         </div>
       </div>
 
@@ -207,8 +210,7 @@
     <div class="space-y-4">
       <div class="flex justify-end">
         <button onclick={() => { showInvite = true; createdInvite = null; }}
-          class="px-4 py-2 rounded-lg bg-(--accent) text-(--accent-fg) text-sm font-medium
-                 hover:bg-(--accent-hover) transition-colors">
+          class="btn-primary">
           + Create Invite
         </button>
       </div>
@@ -228,14 +230,14 @@
             {#each invites as invite}
               <tr class="border-b border-(--border) last:border-0">
                 <td class="px-4 py-3 text-sm text-(--text-primary)">{invite.role}</td>
-                <td class="px-4 py-3 text-sm text-(--text-secondary)">{invite.email || '—'}</td>
+                <td class="px-4 py-3 text-sm text-(--text-secondary)">{invite.email || '--'}</td>
                 <td class="px-4 py-3">
                   <span class="px-2 py-0.5 rounded-sm text-xs font-medium {invite.used ? 'bg-(--bg-elevated) text-(--text-secondary)' : 'bg-(--tag-blue-bg) text-(--tag-blue-text)'}">
                     {invite.used ? 'Used' : 'Active'}
                   </span>
                 </td>
                 <td class="px-4 py-3 text-sm text-(--text-secondary)">
-                  {new Date(invite.expires_at).toLocaleString()}
+                  {formatDateTime(invite.expires_at)}
                 </td>
                 <td class="px-4 py-3 text-right">
                   {#if !invite.used}
@@ -259,15 +261,13 @@
       <Modal open={showInvite} title={createdInvite ? 'Invite Created' : 'Create Invite'} onclose={dismissInvite}>
         {#if createdInvite}
           <div class="space-y-4">
-            <div class="px-4 py-3 rounded-lg bg-(--warning-bg) text-sm text-(--warning)">
-              Save this link now — you won't see it again.
-            </div>
+            <FormError severity="warning" message="Save this link now — you won't see it again." />
             <div class="p-3 bg-(--bg-primary) rounded-lg font-mono text-sm text-(--text-primary) break-all">
               {createdInvite.invite_url}
             </div>
-            <p class="text-xs text-(--text-secondary)">Expires: {new Date(createdInvite.expires_at).toLocaleString()}</p>
+            <p class="text-xs text-(--text-secondary)">Expires: {formatDateTime(createdInvite.expires_at)}</p>
             <div class="flex gap-2">
-              <button onclick={copyInviteLink} class="flex-1 py-2 rounded-lg bg-(--accent) text-(--accent-fg) text-sm font-medium">
+              <button onclick={copyInviteLink} class="btn-primary flex-1">
                 {inviteCopied ? 'Copied!' : 'Copy Link'}
               </button>
               <button onclick={dismissInvite} class="px-4 py-2 rounded-lg border border-(--border) text-(--text-secondary) text-sm">Done</button>
@@ -307,9 +307,7 @@
                   <span class="text-sm font-medium text-(--text-secondary)">Emergency</span>
                 </label>
                 {#if inviteEmergency}
-                  <div class="mt-2 p-3 rounded-lg bg-(--warning-bg) text-xs text-(--warning)">
-                    This will temporarily reset tenant auth to password mode. OIDC configuration is preserved. The invited admin can switch back to OIDC after login.
-                  </div>
+                  <FormError severity="warning" class="mt-2" message="This will temporarily reset tenant auth to password mode. OIDC configuration is preserved. The invited admin can switch back to OIDC after login." />
                 {/if}
               </div>
             {/if}
@@ -318,8 +316,7 @@
                 class="px-4 py-2 rounded-lg border border-(--border) text-(--text-secondary) text-sm
                        hover:bg-(--bg-elevated) transition-colors">Cancel</button>
               <button onclick={createInvite}
-                class="px-4 py-2 rounded-lg bg-(--accent) text-(--accent-fg) text-sm font-medium
-                       hover:bg-(--accent-hover) transition-colors">Create</button>
+                class="btn-primary">Create</button>
             </div>
           </div>
         {/if}
@@ -347,7 +344,7 @@
                 </span>
               </td>
               <td class="px-4 py-3 text-sm text-(--text-secondary)">
-                {admin.last_login ? new Date(admin.last_login).toLocaleString() : 'Never'}
+                {admin.last_login ? formatDateTime(admin.last_login) : 'Never'}
               </td>
             </tr>
           {/each}
@@ -365,10 +362,7 @@
 {#if showDestroy}
   <Modal open={showDestroy} title="Destroy Tenant" onclose={() => { showDestroy = false; destroyConfirmSlug = ''; }}>
     <div class="space-y-4">
-      <div class="p-3 rounded-lg bg-(--error-bg) border border-(--error)/20">
-        <p class="text-sm text-(--error) font-medium">This action is irreversible.</p>
-        <p class="text-sm text-(--error) mt-1">All tenant data will be permanently deleted: users, keys, sessions, audit records, transforms, experts, and configuration.</p>
-      </div>
+      <FormError message={'This action is irreversible.\nAll tenant data will be permanently deleted: users, keys, sessions, audit records, transforms, experts, and configuration.'} />
       <div>
         <label for="destroy-confirm-slug" class="block text-sm font-medium text-(--text-secondary) mb-1.5">
           Type <code class="text-(--accent) font-mono">{slug}</code> to confirm

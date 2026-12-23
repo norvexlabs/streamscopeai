@@ -19,19 +19,20 @@
 
 use std::collections::HashMap;
 
+
 use crate::audit::badge::{AuditBadge, GuardrailAction};
-use crate::guardrail::settings::PiiSettings;
-use crate::guardrail::{GuardrailCategory, GuardrailInput, GuardrailSurface};
+use crate::guardrail::checks::PiiRules;
+use crate::guardrail::{GuardrailCategory, GuardrailInput, GuardrailSurface, PiiCheck};
 use crate::proxy::content::{GuardrailStepDiff, GuardrailStepOutcome};
 
 use super::pii_recognizers::{engine, Processor};
 
 /// Bytes of surrounding text scanned on each side of a candidate for context
 /// words (boosts pattern-only/native scores; gates a `ContextRequired` one).
-const CONTEXT_WINDOW_BYTES: usize = 48;
+pub(super) const CONTEXT_WINDOW_BYTES: usize = 48;
 
 /// Score added when a recognizer's context word appears near a candidate.
-const CONTEXT_BOOST: f32 = 0.4;
+pub(super) const CONTEXT_BOOST: f32 = 0.4;
 
 /// One detected PII span. Offsets are **char** indices into the scanned text
 /// (not bytes) so the audit trail and UI render correctly over multibyte input.
@@ -45,12 +46,17 @@ pub struct PiiFinding {
 
 /// Detect PII spans in `text`. Returns char-offset findings, overlap-resolved
 /// (higher score wins, then longer span), sorted by position. Empty when the
-/// detector is disabled, the entity allowlist excludes everything, or nothing
-/// clears the threshold.
-pub fn detect_pii(text: &str, settings: &PiiSettings) -> Vec<PiiFinding> {
-    if !settings.enabled {
-        return Vec::new();
-    }
+/// entity allowlist excludes everything, or nothing clears the threshold.
+pub fn detect_pii(text: &str, rules: &PiiRules) -> Vec<PiiFinding> {
+    resolve_overlaps(matches(text, rules), text)
+}
+
+/// The entity whose digits are looked for among others ([`card_in`]).
+pub(super) const CARD: &str = "CREDIT_CARD";
+
+/// Every match of `text` that clears the threshold, those that overlap
+/// included: `(byte_start, byte_end, entity, score)`, in no order.
+pub(super) fn matches(text: &str, rules: &PiiRules) -> Vec<(usize, usize, &'static str, f32)> {
     let eng = engine();
     if text.is_empty() || eng.set.is_empty() {
         return Vec::new();
@@ -60,24 +66,35 @@ pub fn detect_pii(text: &str, settings: &PiiSettings) -> Vec<PiiFinding> {
         return Vec::new();
     }
 
-    // (byte_start, byte_end, entity, score)
-    let mut raw: Vec<(usize, usize, &'static str, f32)> = Vec::new();
+    let mut raw = Vec::new();
 
     for set_idx in matched {
         let (ri, pi) = eng.set_map[set_idx];
         let rec = &eng.recognizers[ri];
-        if !settings.entities.iter().any(|e| e == &rec.entity_type) {
+        if !rules.entities.iter().any(|e| e == &rec.entity_type) {
             continue;
         }
         let entity: &'static str = rec.entity_type.as_str();
         let pat = &rec.patterns[pi];
-        for m in pat.regex.find_iter(text) {
-            let candidate = &text[m.start()..m.end()];
-            let context = surrounding(text, m.start(), m.end());
+        let mut from = 0;
+        while let Some(m) = pat.regex.find_at(text, from).filter(|m| !m.is_empty()) {
+            let number = match &rec.processor {
+                Processor::Native(validate) if validate(m.as_str()) => Some(m.range()),
+                Processor::Native(validate) if entity == CARD => {
+                    card_in(m.as_str(), *validate).map(|at| m.start() + at.start..m.start() + at.end)
+                }
+                Processor::Native(_) => None,
+                Processor::None | Processor::ContextRequired { .. } => Some(m.range()),
+            };
+            let Some(std::ops::Range { start, end }) = number else {
+                from = m.end();
+                continue;
+            };
+            from = end;
+            let context = surrounding(text, start, end);
             let context_lc = context.to_lowercase();
             let (accept, base) = match &rec.processor {
-                Processor::None => (true, pat.score),
-                Processor::Native(validate) => (validate(candidate), pat.score),
+                Processor::None | Processor::Native(_) => (true, pat.score),
                 Processor::ContextRequired { any, score } => {
                     (any.iter().any(|w| context_lc.contains(w.as_str())), *score)
                 }
@@ -93,14 +110,43 @@ pub fn detect_pii(text: &str, settings: &PiiSettings) -> Vec<PiiFinding> {
             {
                 score = (score + CONTEXT_BOOST).min(1.0);
             }
-            if score < settings.threshold {
+            if score < rules.threshold {
                 continue;
             }
-            raw.push((m.start(), m.end(), entity, score));
+            raw.push((start, end, entity, score));
         }
     }
 
-    resolve_overlaps(raw, text)
+    raw
+}
+
+/// How the digits of a card are grouped when they are written apart.
+const CARD_GROUPS: &[&[usize]] = &[&[4, 4, 4, 4, 3], &[4, 4, 4, 4], &[4, 6, 5], &[4, 6, 4]];
+
+/// The card inside `candidate`, a run of digits that is not one as a whole: the
+/// pattern takes the digits beside a card (its expiry date, its security code) for
+/// the card's own.
+///
+/// Only digits written as a card is count: in one piece, or in [`CARD_GROUPS`]. One
+/// run in ten passes the checksum, so any shorter part of a row of numbers would
+/// often be taken for a card, and would cut through the number that is there.
+fn card_in(candidate: &str, validate: fn(&str) -> bool) -> Option<std::ops::Range<usize>> {
+    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut at = 0;
+    for group in candidate.split([' ', '-']) {
+        groups.push(at..at + group.len());
+        at += group.len() + 1;
+    }
+    (0..groups.len()).find_map(|first| {
+        let one = (13..=19).contains(&groups[first].len()).then_some(1);
+        let apart = CARD_GROUPS.iter().filter(|sizes| {
+            groups.get(first..first + sizes.len()).is_some_and(|g| g.iter().map(|r| r.len()).eq(sizes.iter().copied()))
+        });
+        one.into_iter().chain(apart.map(|sizes| sizes.len())).find_map(|count| {
+            let card = groups[first].start..groups[first + count - 1].end;
+            validate(&candidate[card.clone()]).then_some(card)
+        })
+    })
 }
 
 /// Drop findings whose char span overlaps any of `byte_spans` (byte ranges
@@ -134,10 +180,10 @@ fn drop_findings_in_spans(
 /// scan the full text.
 fn detect_inbound_aware(
     inp: &GuardrailInput,
-    settings: &PiiSettings,
+    rules: &PiiRules,
     surface: GuardrailSurface,
 ) -> Vec<PiiFinding> {
-    let findings = detect_pii(&inp.classifiable, settings);
+    let findings = detect_pii(&inp.classifiable, rules);
     if surface != GuardrailSurface::Inbound {
         return findings;
     }
@@ -249,6 +295,8 @@ fn pii_step(
 ) -> GuardrailStepDiff {
     GuardrailStepDiff {
         call_id: None,
+        detector: None,
+        question: None,
         tool_use_id: inp.id.clone(),
         name: "guardrail:pii".to_string(),
         phase: surface.phase(),
@@ -262,79 +310,33 @@ fn pii_step(
     }
 }
 
-/// Result of a PII scan in **observe** mode — content untouched, only findings.
-pub struct PiiObserveOutcome {
-    pub steps: Vec<GuardrailStepDiff>,
-    pub badges: Vec<AuditBadge>,
-}
-
-/// Result of a PII scan in **enforce** mode. `redactions` maps each input `id`
-/// to its masked content (in-place `[REDACTED:…]`, not a whole-block
-/// placeholder).
-pub struct PiiEnforceOutcome {
+/// Result of a PII scan.
+pub struct PiiOutcome {
+    /// Each masked input's `id` and its content with every finding masked in
+    /// place (`[REDACTED:…]`, not a whole-block placeholder). Empty when the
+    /// check observes.
     pub redactions: HashMap<String, String>,
     pub steps: Vec<GuardrailStepDiff>,
     pub badges: Vec<AuditBadge>,
 }
 
-/// Run the PII detector over `inputs` in **observe** mode. Returns `None` when
-/// disabled, nothing to scan, or every input is clean (absence is the all-clear).
-pub fn run_pii_observe(
-    settings: &PiiSettings,
-    inputs: &[GuardrailInput],
-    surface: GuardrailSurface,
-) -> Option<PiiObserveOutcome> {
-    if !settings.enabled || inputs.is_empty() {
-        return None;
-    }
-    let mut steps = Vec::new();
-    let mut entities: Vec<String> = Vec::new();
-    let mut overall = 0.0f32;
-    for inp in inputs {
-        let findings = detect_inbound_aware(inp, settings, surface);
-        if findings.is_empty() {
-            continue;
-        }
-        let conf = max_score(&findings);
-        overall = overall.max(conf);
-        let ents = distinct_entities(&findings);
-        for e in &ents {
-            if !entities.contains(e) {
-                entities.push(e.clone());
-            }
-        }
-        steps.push(pii_step(inp, surface, ents, conf, GuardrailStepOutcome::Flagged));
-    }
-    if steps.is_empty() {
-        return None;
-    }
-    Some(PiiObserveOutcome {
-        badges: vec![AuditBadge::Guardrail {
-            categories: vec![GuardrailCategory::Pii],
-            max_confidence: overall,
-            action: GuardrailAction::Flag,
-        }],
-        steps,
-    })
-}
-
-/// Run the PII detector over `inputs` in **enforce** mode — each input with
-/// findings is redacted in place. Returns `None` when disabled, nothing to scan,
-/// or every input is clean.
-pub fn run_pii_enforce(
-    settings: &PiiSettings,
-    inputs: &[GuardrailInput],
-    surface: GuardrailSurface,
-) -> Option<PiiEnforceOutcome> {
-    if !settings.enabled || inputs.is_empty() {
-        return None;
-    }
+/// Run a PII `check` over `inputs`: an enforcing one also gives each input with
+/// findings its masked content, an observing one only says what was found.
+/// `None` when there is nothing to scan, or every input is clean (absence is the
+/// all-clear).
+pub fn run_pii(check: &PiiCheck, inputs: &[GuardrailInput], surface: GuardrailSurface) -> Option<PiiOutcome> {
+    let rules = check.rules();
+    let (outcome, action) = if check.enforces() {
+        (GuardrailStepOutcome::Blocked, GuardrailAction::Block)
+    } else {
+        (GuardrailStepOutcome::Flagged, GuardrailAction::Flag)
+    };
     let mut redactions = HashMap::new();
     let mut steps = Vec::new();
     let mut entities: Vec<String> = Vec::new();
     let mut overall = 0.0f32;
     for inp in inputs {
-        let findings = detect_inbound_aware(inp, settings, surface);
+        let findings = detect_inbound_aware(inp, rules, surface);
         if findings.is_empty() {
             continue;
         }
@@ -346,20 +348,21 @@ pub fn run_pii_enforce(
                 entities.push(e.clone());
             }
         }
-        let redacted = redact(&inp.classifiable, &findings, &settings.redaction_placeholder);
-        redactions.insert(inp.id.clone(), redacted);
-        steps.push(pii_step(inp, surface, ents, conf, GuardrailStepOutcome::Blocked));
+        if check.enforces() {
+            redactions.insert(inp.id.clone(), redact(&inp.classifiable, &findings, &rules.redaction_placeholder));
+        }
+        steps.push(pii_step(inp, surface, ents, conf, outcome.clone()));
     }
     if steps.is_empty() {
         return None;
     }
-    Some(PiiEnforceOutcome {
+    Some(PiiOutcome {
         redactions,
         steps,
         badges: vec![AuditBadge::Guardrail {
             categories: vec![GuardrailCategory::Pii],
             max_confidence: overall,
-            action: GuardrailAction::Block,
+            action,
         }],
     })
 }
@@ -367,18 +370,23 @@ pub fn run_pii_enforce(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guardrail::settings::PiiSettings;
 
-    fn settings() -> PiiSettings {
-        PiiSettings {
-            enabled: true,
-            ..PiiSettings::default()
-        }
+    fn rules() -> PiiRules {
+        PiiRules::default()
+    }
+
+    /// The outcome of the check that records, then of the one that masks.
+    fn observed(inputs: &[GuardrailInput], surface: GuardrailSurface) -> Option<PiiOutcome> {
+        run_pii(&PiiCheck::new(rules(), false), inputs, surface)
+    }
+
+    fn enforced(inputs: &[GuardrailInput], surface: GuardrailSurface) -> Option<PiiOutcome> {
+        run_pii(&PiiCheck::new(rules(), true), inputs, surface)
     }
 
     #[test]
     fn detects_email_without_context() {
-        let f = detect_pii("reach me at jane.doe@example.com please", &settings());
+        let f = detect_pii("reach me at jane.doe@example.com please", &rules());
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].entity_type, "EMAIL_ADDRESS");
     }
@@ -386,35 +394,77 @@ mod tests {
     #[test]
     fn credit_card_luhn_gate() {
         // Valid Luhn → flagged.
-        let ok = detect_pii("card 4111 1111 1111 1111 on file", &settings());
+        let ok = detect_pii("card 4111 1111 1111 1111 on file", &rules());
         assert!(ok.iter().any(|f| f.entity_type == "CREDIT_CARD"));
         // One digit off → Luhn fails → no CREDIT_CARD finding.
-        let bad = detect_pii("card 4111 1111 1111 1112 on file", &settings());
+        let bad = detect_pii("card 4111 1111 1111 1112 on file", &rules());
         assert!(!bad.iter().any(|f| f.entity_type == "CREDIT_CARD"));
+    }
+
+    /// The expiry date or the security code after a card is not part of its number:
+    /// the card is found, and masked alone.
+    #[test]
+    fn a_card_is_found_before_other_digits() {
+        let masked = |text: &str| redact(text, &detect_pii(text, &rules()), "[{entity}]");
+        for (text, want) in [
+            ("card 4111 1111 1111 1111 12/27", "card [CREDIT_CARD] 12/27"),
+            ("card 4111-1111-1111-1111 12-27", "card [CREDIT_CARD] 12-27"),
+            ("4111111111111111 123", "[CREDIT_CARD] 123"),
+            ("378282246310005 0512", "[CREDIT_CARD] 0512"),
+            // The shortest card there is.
+            ("4222222222222 1", "[CREDIT_CARD] 1"),
+            // What follows is searched: from the end of the card, and past the
+            // digits that are neither card's.
+            ("378282246310005 4111 1111 1111 1111", "[CREDIT_CARD] [CREDIT_CARD]"),
+            ("4111 1111 1111 1111 27 5500 0000 0000 0004", "[CREDIT_CARD] 27 [CREDIT_CARD]"),
+            // This code and the next card's first digits pass the checksum together.
+            ("4111 1111 1111 1111 996 5500 0000 0000 0004", "[CREDIT_CARD] 996 [CREDIT_CARD]"),
+            // A few digits before it do not hide it either.
+            ("12 4111 1111 1111 1111", "12 [CREDIT_CARD]"),
+            ("3782 822463 10005 0512", "[CREDIT_CARD] 0512"),
+            // Numbers a part of which passes the checksum: each is still what it is.
+            ("555-867-5309 100-45-6789", "555-867-5309 [US_SSN]"),
+            ("account holder 2 63 02 45 067 006 16", "account holder [FR_NIR]"),
+        ] {
+            assert_eq!(masked(text), want);
+        }
+        for clean in [
+            // A wrong checksum, with and without the code.
+            "card 4111 1111 1111 1112 12/27",
+            "card 4111 1111 1111 1112",
+            // Twelve digits that pass are not a card.
+            "card 4242 4242 4242 11",
+            // A part passes the checksum and is not written as a card is.
+            "card 2026-12-04 2026-12-05",
+            // No separator says where the card would end.
+            "card 411111111111111112",
+        ] {
+            assert_eq!(masked(clean), clean);
+        }
     }
 
     #[test]
     fn ssn_structural_negative_not_flagged() {
         // 000 area is structurally invalid → no US_SSN finding.
-        let f = detect_pii("ssn 000-12-3456", &settings());
+        let f = detect_pii("ssn 000-12-3456", &rules());
         assert!(!f.iter().any(|f| f.entity_type == "US_SSN"));
-        let ok = detect_pii("ssn 123-45-6789", &settings());
+        let ok = detect_pii("ssn 123-45-6789", &rules());
         assert!(ok.iter().any(|f| f.entity_type == "US_SSN"));
     }
 
     #[test]
     fn a_context_required_recognizer_needs_its_word() {
         // Bare digit run with no banking context → rejected.
-        let bare = detect_pii("order number 12345678901", &settings());
+        let bare = detect_pii("order number 12345678901", &rules());
         assert!(!bare.iter().any(|f| f.entity_type == "US_BANK_NUMBER"));
         // Same digits with banking context → accepted.
-        let ctx = detect_pii("my bank account number is 12345678901", &settings());
+        let ctx = detect_pii("my bank account number is 12345678901", &rules());
         assert!(ctx.iter().any(|f| f.entity_type == "US_BANK_NUMBER"));
     }
 
     #[test]
     fn entity_allowlist_drops_excluded() {
-        let mut s = settings();
+        let mut s = rules();
         s.entities = vec!["US_SSN".to_string()];
         let f = detect_pii("email a@b.com ssn 123-45-6789", &s);
         assert!(f.iter().all(|f| f.entity_type == "US_SSN"));
@@ -422,7 +472,7 @@ mod tests {
 
     #[test]
     fn redaction_masks_in_place() {
-        let s = settings();
+        let s = rules();
         let text = "ssn 123-45-6789 here";
         let findings = detect_pii(text, &s);
         let masked = redact(text, &findings, "[REDACTED:{entity}]");
@@ -435,7 +485,7 @@ mod tests {
         // Leading multibyte text shifts byte offsets away from char offsets — the
         // finding must carry char offsets and redaction must stay UTF-8-valid.
         let text = "héllo wörld ssn 123-45-6789 café";
-        let findings = detect_pii(text, &settings());
+        let findings = detect_pii(text, &rules());
         let ssn = findings
             .iter()
             .find(|f| f.entity_type == "US_SSN")
@@ -488,14 +538,34 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        /// A card is masked to its last digit and no further, whatever short group
+        /// of digits comes after it, unless the two read as one longer card.
+        #[test]
+        fn a_card_ends_where_its_number_does(
+            card in proptest::sample::select(vec!["4111 1111 1111 1111", "5500-0000-0000-0004", "378282246310005", "4222222222222"]),
+            separator in proptest::sample::select(vec![" ", "-"]),
+            after in "[0-9]{1,4}",
+        ) {
+            let text = format!("{card}{separator}{after}");
+            let ends: Vec<usize> =
+                detect_pii(&text, &rules()).iter().filter(|f| f.entity_type == "CREDIT_CARD").map(|f| f.end).collect();
+            let Processor::Native(luhn) = engine().recognizers.iter().find(|r| r.entity_type == "CREDIT_CARD").unwrap().processor
+            else { panic!("a card has a checksum") };
+            let digits = text.chars().filter(char::is_ascii_digit).count();
+            let whole = digits <= 19 && luhn(&text);
+            proptest::prop_assert_eq!(ends, [if whole { text.len() } else { card.len() }]);
+        }
+    }
+
     /// A contact dump: the work grows with the text, not with its square. At
     /// the square, this many findings would take minutes.
     #[test]
     fn a_text_full_of_findings_is_read_in_proportion() {
         let text = "someone@example.com, ".repeat(60_000);
-        let settings = PiiSettings::default();
+        let rules = rules();
         let started = std::time::Instant::now();
-        let found = detect_pii(&text, &settings);
+        let found = detect_pii(&text, &rules);
         assert_eq!(found.len(), 60_000);
         assert!(!redact(&text, &found, "[{entity}]").contains('@'));
         assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
@@ -505,7 +575,7 @@ mod tests {
     fn overlap_resolution_prefers_stronger() {
         // A valid card (Luhn, 0.85) overlaps the bank-number digit run; the
         // stronger CREDIT_CARD wins and the overlapping bank match is dropped.
-        let s = settings();
+        let s = rules();
         let f = detect_pii("bank account 4111111111111111", &s);
         let cards = f.iter().filter(|f| f.entity_type == "CREDIT_CARD").count();
         assert_eq!(cards, 1);
@@ -526,12 +596,13 @@ mod tests {
             classifiable: "ssn 123-45-6789".to_string(),
             target: String::new(),
         }];
-        let out = run_pii_observe(&settings(), &inputs, GuardrailSurface::Inbound)
+        let out = observed(&inputs, GuardrailSurface::Inbound)
             .expect("findings present");
         assert_eq!(out.steps.len(), 1);
         assert_eq!(out.steps[0].name, "guardrail:pii");
         assert_eq!(out.steps[0].entities.as_deref(), Some(&["US_SSN".to_string()][..]));
         assert_eq!(out.badges.len(), 1);
+        assert!(out.redactions.is_empty(), "nothing is masked");
     }
 
     #[test]
@@ -541,7 +612,7 @@ mod tests {
             classifiable: "ssn 123-45-6789".to_string(),
             target: String::new(),
         }];
-        let out = run_pii_enforce(&settings(), &inputs, GuardrailSurface::Inbound)
+        let out = enforced(&inputs, GuardrailSurface::Inbound)
             .expect("findings present");
         assert_eq!(out.redactions.get("2").map(|s| s.as_str()), Some("ssn [REDACTED:US_SSN]"));
         assert_eq!(out.steps.len(), 1);
@@ -559,11 +630,11 @@ mod tests {
                     .to_string(),
             target: String::new(),
         }];
-        assert!(run_pii_observe(&settings(), &inputs, GuardrailSurface::Inbound).is_none());
-        assert!(run_pii_enforce(&settings(), &inputs, GuardrailSurface::Inbound).is_none());
+        assert!(observed(&inputs, GuardrailSurface::Inbound).is_none());
+        assert!(enforced(&inputs, GuardrailSurface::Inbound).is_none());
         // The same text on a non-inbound surface scans fully (no reminder there
         // to protect) — the email is flagged.
-        let out = run_pii_observe(&settings(), &inputs, GuardrailSurface::Response)
+        let out = observed(&inputs, GuardrailSurface::Response)
             .expect("response scans the full text");
         assert_eq!(out.steps[0].entities.as_deref(), Some(&["EMAIL_ADDRESS".to_string()][..]));
     }
@@ -579,7 +650,7 @@ mod tests {
                     .to_string(),
             target: String::new(),
         }];
-        let out = run_pii_enforce(&settings(), &inputs, GuardrailSurface::Inbound)
+        let out = enforced(&inputs, GuardrailSurface::Inbound)
             .expect("prose ssn detected");
         let red = out.redactions.get("0").expect("redaction present");
         assert!(red.contains("[REDACTED:US_SSN]"));
@@ -597,17 +668,8 @@ mod tests {
             classifiable: "Why does `<system-reminder>` show up? My ssn is 123-45-6789".to_string(),
             target: String::new(),
         }];
-        let out = run_pii_enforce(&settings(), &inputs, GuardrailSurface::Inbound)
+        let out = enforced(&inputs, GuardrailSurface::Inbound)
             .expect("the ssn after the mention is the user's");
         assert!(out.redactions.get("0").is_some_and(|r| r.contains("[REDACTED:US_SSN]")));
-    }
-
-    #[test]
-    fn disabled_is_noop() {
-        let s = PiiSettings {
-            enabled: false,
-            ..PiiSettings::default()
-        };
-        assert!(detect_pii("ssn 123-45-6789", &s).is_empty());
     }
 }

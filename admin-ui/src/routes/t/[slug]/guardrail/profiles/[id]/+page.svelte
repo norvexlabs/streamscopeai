@@ -1,6 +1,6 @@
 <script lang="ts">
   import ProfileDetailShell from '#lib/components/policy/ProfileDetailShell.svelte';
-  import GuardrailPolicyEditor from '#lib/components/settings/GuardrailPolicyEditor.svelte';
+  import GuardrailPolicyEditor from '#lib/components/guardrail/GuardrailPolicyEditor.svelte';
 </script>
 
 <ProfileDetailShell kind="guardrail">

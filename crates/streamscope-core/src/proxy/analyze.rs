@@ -253,7 +253,8 @@ pub fn derive_verdict(
     // The BadgeBuilder aggregates all guardrail findings into at most one
     // Guardrail badge per row; its action already carries the strongest
     // outcome (Block over Flag).
-    let guardrail = badges.iter().find_map(|b| match b {
+    // Beside it may stand what was found in the tools' descriptions.
+    let guardrail = badges.iter().filter_map(|b| match b {
         AuditBadge::Guardrail {
             categories,
             max_confidence,
@@ -261,12 +262,18 @@ pub fn derive_verdict(
         } => Some((categories, *max_confidence, *action)),
         _ => None,
     });
-    // One a tool call reported before is still in what this request carries.
-    let guardrail = guardrail.or_else(|| {
-        badges.iter().find_map(|b| match b {
-            AuditBadge::GuardrailRepeat { categories, max_confidence } => Some((categories, *max_confidence, GuardrailAction::Flag)),
-            _ => None,
-        })
+    // One another row reported before is still in what this request carries: a
+    // tool's description as withheld as the first time, a tool's result flagged.
+    let repeats = badges.iter().filter_map(|b| match b {
+        AuditBadge::GuardrailRepeat { categories, max_confidence, described } => {
+            let action = if *described { GuardrailAction::Block } else { GuardrailAction::Flag };
+            Some((categories, *max_confidence, action))
+        }
+        _ => None,
+    });
+    // The strongest action; of two alike, this request's own finding.
+    let guardrail = guardrail.chain(repeats).reduce(|held, next| {
+        if next.2 == GuardrailAction::Block && held.2 != GuardrailAction::Block { next } else { held }
     });
 
     match guardrail {
@@ -654,7 +661,8 @@ async fn analyze_request(
     .await;
     let mut phase = match phase {
         Ok(p) => p,
-        Err(e) => {
+        Err(failed) => {
+            let e = failed.error;
             // Terminal request-phase error — one error row, the proxied path's
             // canonical `error_record` (not a content row: the pipeline failed
             // before there was anything to audit).
@@ -685,6 +693,7 @@ async fn analyze_request(
             record.provider = "inline-ai".to_string();
             record.api_version = envelope.protocol;
             record.pipeline_path = Some("analyze".to_string());
+            crate::pipeline::inbound_scan::add_badges(&mut record, failed.badges);
             send_audit(&state.audit_tx, record, &request_id.to_string()).await;
             return Err(e);
         }
@@ -705,6 +714,10 @@ async fn analyze_request(
     let mut badges = phase.merged_badges();
     let transform_result = phase.transform;
     let inbound_guardrail_steps = phase.guardrail.steps;
+    // This request's row is always written, below.
+    if let Some(told) = phase.guardrail.beside.take().and_then(|scan| scan.take()) {
+        told.written();
+    }
     let mut program_outcomes = transform_result.program_outcomes;
     let flags = transform_result.flags;
 
@@ -720,7 +733,11 @@ async fn analyze_request(
     }
     // A caller forwarding the original cannot forward a guardrail-enforce strip,
     // so the finding escalates to `block` — forwarding the original would bypass it.
-    let outcome = derive_verdict(&badges.clone().finish(), &inbound_guardrail_steps, modified, !applied);
+    // A tool's description found before is in this request all the same, though
+    // the badges no longer say so in observe.
+    let mut said = badges.clone().finish();
+    said.extend(phase.guardrail.described);
+    let outcome = derive_verdict(&said, &inbound_guardrail_steps, modified, !applied);
     // A call policy removes is still offered to the model when the caller
     // forwards the original; a refused request offers nothing.
     let tool_blocks_stand = applied || outcome.verdict == AnalyzeVerdict::Block;
@@ -979,20 +996,19 @@ async fn analyze_response(
     // the row). The row's own `finalize_audit` runs the identical PII leakage
     // scan; here it only shapes the returned verdict — never enforced, the bytes
     // already reached the client.
-    let pii = &ctx.config.effective_guardrail(ctx.user.workspace_id).pii;
+    let pii = ctx
+        .config
+        .effective_guardrail(ctx.user.workspace_id)
+        .pii(crate::guardrail::Checkpoint::ModelResponses);
     // A refused answer's body is no answer, and the row reads none of it.
-    let inputs = if pii.enabled && pii.scan_response && (200..300).contains(&upstream_status) {
-        read_answer(envelope.protocol, &envelope.body).response_pii_inputs()
-    } else {
-        Vec::new()
-    };
-    let (findings, badges) = if !inputs.is_empty() {
-        crate::guardrail::run_pii_observe(pii, &inputs, crate::guardrail::GuardrailSurface::Response)
-            .map(|o| (o.steps, o.badges))
-            .unwrap_or_default()
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (findings, badges) = pii
+        .filter(|_| (200..300).contains(&upstream_status))
+        .and_then(|pii| {
+            let inputs = read_answer(envelope.protocol, &envelope.body).response_pii_inputs();
+            crate::guardrail::run_pii(&pii.observed(), &inputs, crate::guardrail::GuardrailSurface::Response)
+        })
+        .map(|found| (found.steps, found.badges))
+        .unwrap_or_default();
     // Observe-only by construction: nothing was modified and nothing can
     // hard-block, so the verdict resolves to allow or flag.
     let outcome = derive_verdict(&badges, &findings, false, false);
@@ -1144,6 +1160,8 @@ mod tests {
     fn step(category: Option<GuardrailCategory>, confidence: Option<f32>) -> GuardrailStepDiff {
         GuardrailStepDiff {
             call_id: None,
+            detector: None,
+            question: None,
             tool_use_id: "0".to_string(),
             name: "guardrail:classifier".to_string(),
             phase: crate::audit::Phase::Request,
@@ -1226,6 +1244,21 @@ mod tests {
         ];
         let out = derive_verdict(&badges, &steps, false, false);
         assert_eq!(out.category.as_deref(), Some("pii"));
+    }
+
+    #[test]
+    fn a_withheld_description_blocks_on_every_request() {
+        let injection = || vec![crate::guardrail::GuardrailCategory::PromptInjection];
+        let repeat = |described| AuditBadge::GuardrailRepeat { categories: injection(), max_confidence: 0.95, described };
+        let flagged = AuditBadge::Guardrail { categories: injection(), max_confidence: 0.91, action: GuardrailAction::Flag };
+        let verdict = |badges: &[AuditBadge]| derive_verdict(badges, &[], false, true);
+        // The first request has the finding, the next ones only its repeat.
+        assert_eq!(verdict(&[repeat(true)]).verdict, AnalyzeVerdict::Block);
+        assert_eq!(verdict(&[flagged.clone(), repeat(false), repeat(true)]).verdict, AnalyzeVerdict::Block);
+        // A tool's result was only flagged, and its call has the finding.
+        assert_eq!(verdict(&[repeat(false)]).verdict, AnalyzeVerdict::Flag);
+        let own = verdict(&[flagged, repeat(false)]);
+        assert_eq!((own.verdict, own.confidence), (AnalyzeVerdict::Flag, Some(0.91)));
     }
 
     #[test]
@@ -1340,17 +1373,14 @@ mod tests {
     /// resolve allow or flag.
     #[test]
     fn response_direction_pii_finding_is_flag_never_block() {
-        let pii = crate::guardrail::PiiSettings {
-            scan_response: true,
-            ..Default::default()
-        };
+        let pii = crate::guardrail::PiiCheck::new(Default::default(), true);
         let inputs = [crate::guardrail::GuardrailInput {
             id: "response".to_string(),
             classifiable: "the SSN is 178-05-1120 thanks".to_string(),
             target: String::new(),
         }];
-        let out = crate::guardrail::run_pii_observe(
-            &pii,
+        let out = crate::guardrail::run_pii(
+            &pii.observed(),
             &inputs,
             crate::guardrail::GuardrailSurface::Response,
         )

@@ -276,10 +276,13 @@ export function formatUtcDay(dateStr: string): string {
   });
 }
 
-/** Format a datetime to a locale string: Feb 27, 2:34 PM (en); 27 févr., 14:34 (fr) */
-export function formatDateTime(dateStr: string | null | undefined): string {
+/** Format a datetime to a locale string: Feb 27, 2:34 PM (en); 27 févr., 14:34 (fr).
+ *  A date of another year states it: Feb 27, 2024, 2:34 PM. */
+export function formatDateTime(dateStr: string | null | undefined, now: Date = new Date()): string {
   if (!dateStr) return '--';
-  return new Date(dateStr).toLocaleString(localeTag(), {
+  const d = new Date(dateStr);
+  return d.toLocaleString(localeTag(), {
+    ...(d.getFullYear() !== now.getFullYear() ? { year: 'numeric' } : {}),
     month: 'short',
     day: 'numeric',
     hour: 'numeric',

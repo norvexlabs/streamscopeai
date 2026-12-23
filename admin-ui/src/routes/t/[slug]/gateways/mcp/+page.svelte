@@ -159,7 +159,7 @@
       reportError(`Failed to ${enabled ? 'enable' : 'disable'} upstream`, error);
       return;
     }
-    void loadUpstreams();
+    await loadUpstreams();
   }
 
   async function toggleVsEnabled(row: VirtualServerRow, enabled: boolean) {
@@ -171,7 +171,7 @@
       reportError(`Failed to ${enabled ? 'enable' : 'disable'} endpoint`, error);
       return;
     }
-    void loadVirtualServers();
+    await loadVirtualServers();
   }
 
   async function toggleRouteEnabled(row: VirtualRouteRow, enabled: boolean) {
@@ -183,7 +183,7 @@
       reportError(`Failed to ${enabled ? 'enable' : 'disable'} route`, error);
       return;
     }
-    void loadRoutes();
+    await loadRoutes();
   }
 
   function openNewUpstream() {

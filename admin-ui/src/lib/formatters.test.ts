@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { formatAge, formatAmount, formatTimeAgo, formatCost, formatKeyLabel, formatPrice, formatShare, formatSpend, formatTimeSpan, formatCount,
+import { formatAge, formatAmount, formatDateTime, formatTimeAgo, formatCost, formatKeyLabel, formatPrice, formatShare, formatSpend, formatTimeSpan, formatCount,
   formatRate, formatTokens, parseAlertLines } from '#lib/formatters.js';
 import { setAccountingCurrency } from '#lib/currency.svelte.js';
 
@@ -307,4 +307,13 @@ describe('formatRate', () => {
     expect([0, 0.0123, 23.535, 999.4, 1234.5, 25_400].map(formatRate)).toEqual(['0', '0.012', '23.5', '999', '1,235', '25.4K']);
     expect(formatRate(null)).toBe('--');
   });
+});
+
+describe('formatDateTime', () => {
+	const now = new Date(2026, 5, 1);
+	it('states the year of a date of another year only', () => {
+		expect(formatDateTime(new Date(2026, 0, 2, 9, 5).toISOString(), now)).not.toContain('2026');
+		expect(formatDateTime(new Date(2025, 11, 31, 9, 5).toISOString(), now)).toContain('2025');
+		expect(formatDateTime(null, now)).toBe('--');
+	});
 });

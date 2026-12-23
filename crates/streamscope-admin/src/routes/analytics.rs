@@ -754,8 +754,8 @@ pub(crate) async fn load_field_profiles(executor: &mut Scoped) -> FieldProfileSe
 /// The tenant's virtual servers indexed for reading a tool name's MCP server
 /// (`resolve_tool_name`), from the same rows and with the same enabled filter
 /// as the proxy's snapshot (`McpConfig::from_rows_with_credentials`): an
-/// enabled route of an enabled virtual server onto an enabled upstream. RLS
-/// confines the read to the executor's tenant. Empty on a read error — names
+/// enabled route of an enabled virtual server onto an enabled upstream, and the
+/// enabled merged connections. RLS confines the read to the executor's tenant. Empty on a read error — names
 /// then resolve as the client wrote them.
 pub(crate) async fn load_mcp_tool_names(executor: &mut Scoped) -> McpToolNames {
     let rows = sqlx::query_as::<_, (String, String, String, uuid::Uuid)>(
@@ -769,6 +769,15 @@ pub(crate) async fn load_mcp_tool_names(executor: &mut Scoped) -> McpToolNames {
     )
     .fetch_all(&mut *executor)
     .await;
+    let merged = sqlx::query_scalar::<_, String>(
+        "SELECT slug FROM mcp_virtual_servers WHERE enabled AND workspace_id IS NOT NULL",
+    )
+    .fetch_all(&mut *executor)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!("failed to query the merged MCP connections: {e}");
+        Vec::new()
+    });
     match rows {
         Ok(rows) => McpToolNames::new(
             rows.into_iter()
@@ -779,7 +788,8 @@ pub(crate) async fn load_mcp_tool_names(executor: &mut Scoped) -> McpToolNames {
                     route_id,
                 })
                 .collect(),
-        ),
+        )
+        .with_merged(merged),
         Err(e) => {
             tracing::warn!("failed to query MCP virtual routes: {e}");
             McpToolNames::default()

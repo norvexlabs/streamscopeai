@@ -6,7 +6,7 @@
   // the model list to a key that works for chat. Every other code is not.
   // Shared by the create wizard and the server's settings so the two cannot
   // describe the same refusal differently.
-  import Icon from '#lib/components/Icon.svelte';
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { isOverridableUpstreamError } from '#lib/api-helpers.js';
 
   let {
@@ -28,11 +28,8 @@
   const overridable = $derived(isOverridableUpstreamError(code));
 </script>
 
-<div class="flex flex-col gap-2 px-3.5 py-3 bg-(--error-bg) border border-(--error-border) rounded-lg">
-  <div class="flex items-start gap-2">
-    <span class="shrink-0 mt-0.5"><Icon name="errorCircle" size="sm" tone="error" /></span>
-    <p class="text-sm text-(--error-text)">{message}</p>
-  </div>
+<div class="flex flex-col gap-2">
+  <FormError {message} />
   {#if overridable}
     <button
       onclick={onretry}

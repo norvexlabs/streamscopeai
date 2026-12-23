@@ -413,7 +413,10 @@ const REDACT_KEYS: &[&str] = &[
 /// is still audited, and nothing here knows which inputs the server declares
 /// secret — so the whole map is redacted (`secret_inputs` already is, by name).
 /// The upstream row it answers with is not a request body and keeps them.
-const REQUEST_ONLY_REDACT_KEYS: &[&str] = &["code", "state", "inputs"];
+///
+/// `texts` is what an administrator tries a question on: it may be a real
+/// message, and a test stores none.
+const REQUEST_ONLY_REDACT_KEYS: &[&str] = &["code", "state", "inputs", "texts"];
 
 /// True when a *path parameter name* holds a secret. Broader than
 /// [`is_redact_key`] by exactly [`REQUEST_ONLY_REDACT_KEYS`]: `code` is scoped
@@ -544,9 +547,14 @@ pub(crate) fn parse_error_body(bytes: &Bytes) -> Option<Value> {
     let mut value = match serde_json::from_slice::<Value>(bytes) {
         Ok(v) => v,
         Err(_) => {
+            // Masked before it is cut: half a login is not seen as one.
             let text = String::from_utf8_lossy(bytes);
-            let end = text.floor_char_boundary(2048);
-            return Some(serde_json::json!({ "raw": &text[..end] }));
+            let mut value = serde_json::json!({ "raw": QUOTED_VALUE.replace_all(&text, "${1}[REDACTED]${2}") });
+            redact_in_place(&mut value);
+            if let Some(Value::String(text)) = value.get_mut("raw") {
+                text.truncate(text.floor_char_boundary(2048));
+            }
+            return Some(value);
         }
     };
     redact_in_place(&mut value);
@@ -556,20 +564,110 @@ pub(crate) fn parse_error_body(bytes: &Bytes) -> Option<Value> {
     Some(value)
 }
 
+/// The value a deserialiser's refusal quotes (`password: invalid type: integer
+/// `123`, expected a string`). Its field is not looked at: `request_body` has the
+/// value, masked by its key. To the last `expected`: the value may hold the word.
+static QUOTED_VALUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"(?s)((?:invalid (?:type|value): [a-z ]*|unknown variant ))["`].*["`](, (?:expected|there are no) )"#)
+        .expect("a valid pattern")
+});
+
+/// The user and password of a URL, wherever it stands in a text; and of the URL a
+/// text begins with, one with a space in it too. By its text, not parsed: a refused
+/// body is audited too, and an address is often refused because it is no URL (a
+/// wrong port). Not seen: a password that holds a `/`, `?` or `#` as it is, which
+/// ends the host's part of a URL.
+static URL_LOGIN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(^\s*[A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@|([A-Za-z][A-Za-z0-9+.-]*://)[^/?#\s]*@").expect("a valid pattern")
+});
+
+/// `text` with those masked; `None` when it has none.
+fn without_logins(text: &str) -> Option<String> {
+    if !(text.contains("://") && text.contains('@')) {
+        return None;
+    }
+    match URL_LOGIN.replace_all(text, "${1}${2}REDACTED@") {
+        std::borrow::Cow::Owned(masked) => Some(masked),
+        std::borrow::Cow::Borrowed(_) => None,
+    }
+}
+
+/// What stands before the host in an address typed without its scheme, or with
+/// other than two slashes after it. A refused body holds those as well. A word
+/// before a colon is a scheme only with a slash after it, or by its name: a key
+/// typed as the user is a word too.
+static ADDRESS_LOGIN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^(\s*(?:[A-Za-z][A-Za-z0-9+.-]*:[/\\]+|(?i:https?):|[/\\]+)?)[^/?#]*@").expect("a valid pattern")
+});
+
+/// `address` with the user and password before its own host masked; `None` when
+/// it has none there.
+pub(crate) fn address_without_login(address: &str) -> Option<String> {
+    match ADDRESS_LOGIN.replace(address, "${1}REDACTED@") {
+        std::borrow::Cow::Owned(masked) => Some(masked),
+        std::borrow::Cow::Borrowed(_) => None,
+    }
+}
+
+/// All that stands before the last `@` of an address, after its scheme.
+static BEFORE_LAST_AT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?s)^(\s*(?:[A-Za-z][A-Za-z0-9+.-]*:[/\\]+|(?i:https?):|[/\\]+)?).*@").expect("a valid pattern")
+});
+
+/// The value of a field that holds an address, as it is audited; `None` when
+/// nothing is masked.
+///
+/// INVARIANT: all that [`without_logins`] masks, and more: an address can carry
+/// another in its query, and a field can be given two. A password with a `/`,
+/// `?` or `#` in it mostly leaves no URL with a host: where in such a text the
+/// password ends is not known, so all of it before the last `@` is masked. Not
+/// seen: one that still leaves a URL (`https://a:1/2@b` is port 1 of `a`).
+fn address_field_without_logins(value: &str) -> Option<String> {
+    let masked = address_without_login(value);
+    let masked = without_logins(masked.as_deref().unwrap_or(value)).or(masked);
+    if url::Url::parse(value.trim()).is_ok_and(|url| url.has_host()) {
+        return masked;
+    }
+    match BEFORE_LAST_AT.replace(masked.as_deref().unwrap_or(value), "${1}REDACTED@") {
+        std::borrow::Cow::Owned(all) => Some(all),
+        std::borrow::Cow::Borrowed(_) => masked,
+    }
+}
+
+/// Whether what is under `key` is one address.
+fn is_address_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    let names = ["url", "urls", "uri", "uris", "endpoint", "endpoints", "issuer", "origin", "origins"];
+    names.iter().any(|name| key.strip_suffix(name).is_some_and(|rest| rest.is_empty() || rest.ends_with('_')))
+}
+
+/// Masks every secret-shaped key's value, and the user and password in a URL
+/// under any key.
 pub(crate) fn redact_in_place(v: &mut Value) {
+    redact(v, false);
+}
+
+/// `address`: `v` is under a key that holds addresses.
+fn redact(v: &mut Value, address: bool) {
     match v {
+        Value::String(text) => {
+            let masked = if address { address_field_without_logins(text) } else { without_logins(text) };
+            if let Some(masked) = masked {
+                *text = masked;
+            }
+        }
         Value::Object(map) => {
             for (k, val) in map.iter_mut() {
                 if is_redact_key(k) {
                     *val = Value::String("[REDACTED]".into());
                 } else {
-                    redact_in_place(val);
+                    redact(val, address || is_address_key(k));
                 }
             }
         }
         Value::Array(arr) => {
             for item in arr.iter_mut() {
-                redact_in_place(item);
+                redact(item, address);
             }
         }
         _ => {}
@@ -894,6 +992,8 @@ fn diff_target_table(base: &str) -> Option<(&'static str, &'static str)> {
         "/profiles" => row("profiles"),
         "/destination-lists" => row("destination_lists"),
         "/export/destinations" => row("export_destinations"),
+        "/detectors" => row("detectors"),
+        "/questions" => row("detector_questions"),
         "/qos-classes" => row("qos_classes"),
         "/catalog" => row("model_catalog"),
         // Keyed by `profile_key`, which is what the `{id}` path segment
@@ -1657,6 +1757,66 @@ mod tests {
     }
 
     #[test]
+    fn a_urls_user_and_password_are_masked_under_any_key() {
+        let mut v = json!({
+            "url": "http://someone:pw-1@classifier.internal:8000/v1",
+            "urls": [" https://token-1@a.test ", "https://:pw-1@a.test/"],
+            "refused": ["http://someone:my pw-1@a.test:8000", "http://someone:pw-1@a.test:80000", "ftp://someone:pw-1@a.test", "https://someone:p@w-1@a.test"],
+            "args": ["--index-url=https://bot:pw-1@a.test/simple", "copy postgres://app:pw-1@db/main to https://b:pw-1@c.test"],
+            "plain": "https://a.test/@team?to=a@b.test",
+            "email": "dana@example.com",
+            "text": "see https://a.test ask @dana",
+        });
+        redact_in_place(&mut v);
+        assert_eq!(v, json!({
+            "url": "http://REDACTED@classifier.internal:8000/v1",
+            "urls": [" https://REDACTED@a.test ", "https://REDACTED@a.test/"],
+            "refused": ["http://REDACTED@a.test:8000", "http://REDACTED@a.test:80000", "ftp://REDACTED@a.test", "https://REDACTED@a.test"],
+            "args": ["--index-url=https://REDACTED@a.test/simple", "copy postgres://REDACTED@db/main to https://REDACTED@c.test"],
+            "plain": "https://a.test/@team?to=a@b.test",
+            "email": "dana@example.com",
+            "text": "see https://a.test ask @dana",
+        }));
+    }
+
+    /// An address is refused for how it is typed, and its request is audited.
+    #[test]
+    fn a_password_in_a_mistyped_address_is_masked() {
+        for (typed, kept) in [
+            ("someone:pw-1@classifier.internal:8000", "REDACTED@classifier.internal:8000"),
+            ("some one:pw-1@classifier.internal", "REDACTED@classifier.internal"),
+            ("http:someone:pw-1@a.test/v1", "http:REDACTED@a.test/v1"),
+            ("http:/someone:pw-1@a.test", "http:/REDACTED@a.test"),
+            ("http:///someone:pw-1@a.test", "http:///REDACTED@a.test"),
+            (r"http:\\someone:pw-1@a.test", r"http:\\REDACTED@a.test"),
+            ("//someone:pw-1@a.test", "//REDACTED@a.test"),
+            ("sk-pw-1:@a.test", "REDACTED@a.test"),
+            (r"https://CORP\dana:pw-1@a.test", "https://REDACTED@a.test"),
+            ("https://a.test/?to=https://bot:pw-1@b.test/", "https://a.test/?to=https://REDACTED@b.test/"),
+            ("https://a:pw-1@a.test\nhttps://b:pw-1@b.test", "https://REDACTED@a.test\nhttps://REDACTED@b.test"),
+            (" http://someone:p@w-1@a.test", " http://REDACTED@a.test"),
+            ("http://a.test/@team?to=a@b.test", "http://a.test/@team?to=a@b.test"),
+            ("https://someone:Ab/pw-1@a.test/v1", "https://REDACTED@a.test/v1"),
+            ("https://someone:Ab?pw-1@a.test", "https://REDACTED@a.test"),
+            ("https://someone:Ab#p@w-1@a.test", "https://REDACTED@a.test"),
+            ("someone:Ab/pw-1@a.test:8000", "REDACTED@a.test:8000"),
+            ("a.test:8000/v1", "a.test:8000/v1"),
+        ] {
+            for key in ["url", "classifier_url", "Redirect_URI", "endpoint", "token_endpoint", "issuer", "origin"] {
+                let mut v = json!({ key: typed, "changed": { key: { "old": typed, "new": [typed] } } });
+                redact_in_place(&mut v);
+                assert_eq!(v, json!({ key: kept, "changed": { key: { "old": kept, "new": [kept] } } }));
+            }
+        }
+        // Under another key a text with an `@` is only a text.
+        for key in ["text", "curl", "email", "endpoint_note"] {
+            let mut v = json!({ key: "Note: ask dana@example.com" });
+            redact_in_place(&mut v);
+            assert_eq!(v[key], "Note: ask dana@example.com");
+        }
+    }
+
+    #[test]
     fn redact_inside_arrays() {
         let mut v = json!({"items": [{"token": "abc"}, {"token": "def"}]});
         redact_in_place(&mut v);
@@ -1694,6 +1854,14 @@ mod tests {
         // Positive control: a neighbouring field is kept.
         let v = parse_and_redact(&Bytes::from(r#"{"inputs": {"a": "b"}, "name": "jicon"}"#)).expect("JSON");
         assert_eq!(v["name"], "jicon");
+    }
+
+    #[test]
+    fn the_texts_a_question_is_tried_on_are_not_recorded() {
+        let body = r#"{"question": {"instructions": "Is it rude?"}, "detector_id": "d", "texts": ["a real message"]}"#;
+        let v = parse_and_redact(&Bytes::from(body)).expect("JSON");
+        assert_eq!(v["texts"], "[REDACTED]");
+        assert_eq!(v["question"]["instructions"], "Is it rude?");
     }
 
     #[test]
@@ -1907,6 +2075,45 @@ mod tests {
         let out = parse_error_body(&body).expect("parses");
         assert_eq!(out["error"]["code"], "bad_request");
         assert_eq!(out["error"]["client_secret"], "[REDACTED]");
+    }
+
+    /// The deserialiser's own words, for each kind of value it quotes.
+    #[test]
+    fn a_refused_body_keeps_no_value_it_quotes() {
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Kind { One }
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Login { password: Option<String>, inputs: Option<std::collections::BTreeMap<String, String>>, kind: Option<Kind>, port: Option<u16> }
+        for body in [
+            r#"{"password": 90210777}"#,
+            r#"{"password": 90210777.5}"#,
+            r#"{"inputs": "sk-90210777"}"#,
+            r#"{"inputs": "a\"\n, expected 90210777"}"#,
+            r#"{"kind": "90210777"}"#,
+            r#"{"port": 90210777}"#,
+        ] {
+            let said = serde_json::from_str::<Login>(body).expect_err(body).to_string();
+            assert!(said.contains("90210777"), "the value is quoted: {said}");
+            let kept = parse_error_body(&Bytes::from(format!("Failed to deserialize the JSON body: {said}"))).expect("parses");
+            let kept = kept["raw"].as_str().expect("text");
+            assert!(!kept.contains("90210777") && kept.contains("[REDACTED], expected "), "{kept}");
+        }
+    }
+
+    /// Masked before the text is cut.
+    #[test]
+    fn a_plain_text_error_keeps_no_login() {
+        let refused = |before: &str| {
+            let text = format!("{before}no route to https://bot:pw-1@c.test");
+            parse_error_body(&Bytes::from(text)).expect("parses")["raw"].as_str().expect("text").to_owned()
+        };
+        assert_eq!(refused(""), "no route to https://REDACTED@c.test");
+        // The cut falls inside the login.
+        let cut = refused(&"x".repeat(2048 - "no route to https://bot:pw".len()));
+        assert!(cut.len() <= 2048 && !cut.contains("bot"), "{}", &cut[2000..]);
+        assert_eq!(refused(&"é".repeat(2000)).len(), 2048);
     }
 
     /// The token endpoints are form-encoded, so this is the shape the busiest

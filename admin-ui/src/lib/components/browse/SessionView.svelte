@@ -6,6 +6,7 @@
   // re-checks sharing and membership, and sends a member a session's expert
   // findings only where its workspace's profile shows them — otherwise the
   // alert chips and banner below render nothing.
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { onMount, untrack } from 'svelte';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
@@ -439,7 +440,7 @@
     </div>
   {:else if error}
     <div class="py-16 text-center">
-      <p class="text-(--error)">{error}</p>
+      <FormError message={error} />
       <a href={sessionsList} class="text-sm text-(--accent) hover:underline mt-2 inline-block">{m.browse_session_back()}</a>
     </div>
   {:else if !conversation || !conversation.events || conversation.events.length === 0}

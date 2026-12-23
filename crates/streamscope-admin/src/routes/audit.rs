@@ -5,6 +5,7 @@
 //! views with conversation turns, tool calls, and transform diffs. All
 //! queries tenant-scoped via RLS.
 
+use streamscope_core::audit::AskOutcome;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -614,6 +615,12 @@ pub struct McpTransformDiff {
     /// linked by shared `gateway_audit.session_id`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sampling_intercept: Option<McpSamplingInterceptOutcome>,
+    /// What the guardrail found in the call's arguments, and which tools, prompts or
+    /// resources of a listing answer it found, by their names. What it found in any
+    /// other answer is a badge alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<streamscope_core::proxy::content::GuardrailStepDiff>)]
+    pub guardrail_steps: Vec<streamscope_core::proxy::content::GuardrailStepDiff>,
 }
 
 /// Mirrors `streamscope_core::audit::mcp::SamplingInterceptOutcome` for wire
@@ -651,8 +658,14 @@ pub struct McpPolicyClassification {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// `"allow"` | `"classify"` | `"block"` | `"replace"`.
+    /// `"allow"` | `"classify"` | `"block"` | `"ask"` | `"replace"`.
     pub action: String,
+    /// How a rule that asks ended on this call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<AskOutcome>,
+    /// The rule that rewrote the call the person was asked about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewritten_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -670,6 +683,14 @@ pub struct McpPolicyClassification {
     /// and `would_rewrite` was left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub would_rewrite_omitted_bytes: Option<u64>,
+}
+
+impl McpPolicyClassification {
+    /// The policy, or the person it asked, stopped the call — or a block would
+    /// have, observing.
+    fn stopped(&self) -> bool {
+        self.action == "block" || self.asked.is_some_and(AskOutcome::stopped)
+    }
 }
 
 /// One place an observed agent-call rewrite would have changed: a message's
@@ -2597,98 +2618,6 @@ pub(crate) fn extract_thinking(text: &str) -> (Option<String>, String) {
     (thinking, remaining)
 }
 
-/// Stable signature of an assistant turn's captured response — concatenated
-/// `response_content` (post `extract_thinking`, whitespace-normalised) plus
-/// the sorted list of `tool_use` ids from `response_tool_calls`. The session
-/// view stamps each turn's signature so the next turn's request-history echo
-/// of the same response can be recognised and skipped instead of rendered
-/// twice. Returns `None` for empty captures (no text, no tool_use ids).
-pub(crate) fn captured_response_signature(
-    response_content: Option<&str>,
-    response_tool_calls: Option<&serde_json::Value>,
-) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    let text = response_content
-        .map(|s| {
-            let (_, c) = extract_thinking(s);
-            c.split_whitespace().collect::<Vec<_>>().join(" ")
-        })
-        .unwrap_or_default();
-    let mut ids: Vec<String> = response_tool_calls
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|tc| tc.get("id").and_then(|i| i.as_str()).map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    if text.is_empty() && ids.is_empty() {
-        return None;
-    }
-    ids.sort();
-    let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
-    hasher.update(b"\0");
-    for id in &ids {
-        hasher.update(id.as_bytes());
-        hasher.update(b"\0");
-    }
-    Some(hex::encode(hasher.finalize()))
-}
-
-/// Matching signature for an assistant message present in a turn's request
-/// history (`messages_json[i]`). Handles all four inbound shapes by extracting
-/// text from `content` (string or array of `text`/`output_text` blocks) and
-/// tool_use ids from either embedded `tool_use` blocks (Anthropic) or sibling
-/// `tool_calls[]` entries (OpenAI Chat Completions). Returns `None` when the
-/// message has no distinctive content.
-pub(crate) fn history_assistant_signature(msg: &serde_json::Value) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    let mut text_parts: Vec<String> = Vec::new();
-    let mut ids: Vec<String> = Vec::new();
-
-    match msg.get("content") {
-        Some(serde_json::Value::String(s)) => text_parts.push(s.clone()),
-        Some(serde_json::Value::Array(arr)) => {
-            for block in arr {
-                let typ = block.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                if typ == "text" || typ == "output_text" {
-                    if let Some(t) = block.get("text").and_then(|t| t.as_str()) {
-                        text_parts.push(t.to_string());
-                    }
-                } else if typ == "tool_use"
-                    && let Some(id) = block.get("id").and_then(|i| i.as_str())
-                {
-                    ids.push(id.to_string());
-                }
-            }
-        }
-        _ => {}
-    }
-    if let Some(arr) = msg.get("tool_calls").and_then(|v| v.as_array()) {
-        for tc in arr {
-            if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
-                ids.push(id.to_string());
-            }
-        }
-    }
-    let combined = text_parts.join("\n");
-    let (_, clean) = extract_thinking(&combined);
-    let normalized = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() && ids.is_empty() {
-        return None;
-    }
-    ids.sort();
-    let mut hasher = Sha256::new();
-    hasher.update(normalized.as_bytes());
-    hasher.update(b"\0");
-    for id in &ids {
-        hasher.update(id.as_bytes());
-        hasher.update(b"\0");
-    }
-    Some(hex::encode(hasher.finalize()))
-}
-
 /// Extract `<summary>...</summary>` block from model output (compaction marker).
 fn extract_summary(text: &str) -> Option<String> {
     let start = text.find("<summary>")?;
@@ -3131,11 +3060,10 @@ pub async fn get_session_conversation_impl(
     // one per baseline.
     let mut shown_prompts: HashSet<String> = HashSet::new();
     let mut seen_hashes: HashSet<String> = HashSet::new();
-    // Signatures of captured assistant responses from prior turns. A history
-    // assistant message whose signature matches one of these is treated as
-    // an echo of a prior captured response and skipped; one whose signature
-    // does NOT match is client-fabricated and surfaces with `is_from_history`.
-    let mut seen_assistant_signatures: HashSet<String> = HashSet::new();
+    // The answers prior turns recorded. A history message that repeats one is
+    // skipped; an assistant's that does not is the client's own making and
+    // surfaces with `is_from_history`.
+    let mut captured_answers = crate::conversation::echo::CapturedAnswers::default();
     let mut prev_answered: Option<chrono::DateTime<chrono::Utc>> = None;
     let mut prev_message_count: usize = 0;
 
@@ -3173,8 +3101,8 @@ pub async fn get_session_conversation_impl(
         if event_type != "media" && is_baseline && turn_idx > 0 {
             // Client-fabricated history is judged against this context's
             // captured answers only; an echo already shown is dropped by its
-            // hash before the signature is read.
-            seen_assistant_signatures.clear();
+            // hash before it is compared.
+            captured_answers.clear();
             let current_msg_count = usize::try_from(row.message_count).unwrap_or(0);
 
             // Try to extract summary from previous turn's response
@@ -3222,6 +3150,11 @@ pub async fn get_session_conversation_impl(
         });
 
         let meta = turn_metadata(row, transform_diff.clone());
+        let protocol = if event_type == "media" {
+            None
+        } else {
+            crate::conversation::stored_protocol(&row.api_version, row.request_id)
+        };
 
         if event_type == "media" {
             // Standalone media API call — emit a MediaApiCall event carrying the
@@ -3240,37 +3173,35 @@ pub async fn get_session_conversation_impl(
             // Chat turn — emit events via canonical domain normalization.
             //
             // Dedup filter: keep a message only when its hash was first seen in
-            // this turn — on every turn, a baseline's included. For non-assistant roles the
-            // hash check alone is sufficient. For assistant history, we additionally
-            // check the content signature against `seen_assistant_signatures` —
-            // when the signature matches a prior captured response, the message is
-            // a client echo of the proxy's own response and we suppress it to avoid
-            // double-rendering. When it does NOT match, the assistant content is
-            // client-fabricated (not produced by any captured upstream call) and we
-            // keep it; `build_events` will tag the emitted Message
-            // event with `is_from_history: true` so the UI can flag it.
-            let new_messages: Vec<&serde_json::Value> = hashes
+            // this turn — on every turn, a baseline's included — and it does
+            // not repeat an answer the view already shows (`echo`). An
+            // assistant's message that repeats none was made up by the client:
+            // it stays, and `build_events` tags it `is_from_history: true` so
+            // the UI can flag it.
+            let unseen: Vec<&serde_json::Value> = hashes
                 .iter()
-                .filter_map(|h| {
-                    let msg = msg_map.get(h)?;
-                    let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
-                    let unseen = !seen_hashes.contains(h);
-                    if !unseen {
-                        return None;
-                    }
-                    if role == "assistant" {
-                        match history_assistant_signature(msg) {
-                            Some(sig) if seen_assistant_signatures.contains(&sig) => None,
-                            _ => Some(msg),
-                        }
-                    } else {
-                        Some(msg)
-                    }
-                })
+                .filter(|h| !seen_hashes.contains(*h))
+                .filter_map(|h| msg_map.get(h))
                 .collect();
+            let echoes = match protocol {
+                Some(p) => captured_answers.echoes(p, &unseen),
+                None => vec![false; unseen.len()],
+            };
+            let left_out = echoes.contains(&true);
             let messages_arr = serde_json::Value::Array(
-                new_messages.into_iter().cloned().collect(),
+                unseen.iter().zip(echoes).filter(|(_, echo)| !echo).map(|(msg, _)| (*msg).clone()).collect(),
             );
+            // The turn's findings, placed among the messages it shows.
+            let placed_diff = match (protocol, &transform_diff) {
+                (Some(p), Some(diff)) if left_out && diff.0.inbound_guardrail_steps.is_some() => {
+                    let mut diff = diff.0.clone();
+                    let sent = serde_json::Value::Array(unseen.iter().map(|msg| (*msg).clone()).collect());
+                    let steps = diff.inbound_guardrail_steps.as_deref_mut().unwrap_or_default();
+                    crate::conversation::echo::reanchor(p, &sent, &messages_arr, steps);
+                    Some(diff)
+                }
+                _ => None,
+            };
 
             let row_tools_available_hash = &row.tools_available_hash;
             let row_tools_effective_hash = &row.tools_effective_hash;
@@ -3300,8 +3231,7 @@ pub async fn get_session_conversation_impl(
             // marker below, like any turn that fails to build — one such turn
             // must not fail the whole session view.
             let protocol: Result<streamscope_core::api::sse::ApiVersion, String> =
-                crate::conversation::stored_protocol(&row.api_version, row.request_id)
-                    .ok_or_else(|| format!("unsupported protocol {:?}", row.api_version));
+                protocol.ok_or_else(|| format!("unsupported protocol {:?}", row.api_version));
 
             let model_ref: String = row
                 .model_used
@@ -3335,7 +3265,7 @@ pub async fn get_session_conversation_impl(
                 // so every surviving history entry is genuinely first-seen in
                 // this turn.
                 dedup_filtered: true,
-                transform_diff: transform_diff.as_ref().map(|j| &j.0),
+                transform_diff: placed_diff.as_ref().or(transform_diff.as_ref().map(|j| &j.0)),
             };
             // Build canonical events for this turn — one corrupt turn must not
             // blow up the whole session view. On error, emit a marker message
@@ -3462,8 +3392,8 @@ pub async fn get_session_conversation_impl(
         }
 
         // Update state for next iteration — cumulative seen hashes plus the
-        // captured assistant signature so subsequent turns can recognise their
-        // own history echoes. A turn that read only its added slice has its
+        // recorded answer so subsequent turns can recognise their own history
+        // echoes. A turn that read only its added slice has its
         // prefix from its parent, inserted when the parent was walked; every
         // turn that read its whole history — a baseline included — went
         // through the `seen_hashes` filter above, so only what it really
@@ -3471,11 +3401,8 @@ pub async fn get_session_conversation_impl(
         for h in hashes {
             seen_hashes.insert(h.clone());
         }
-        if let Some(sig) = captured_response_signature(
-            response_content.as_deref(),
-            row.response_tool_calls.as_ref(),
-        ) {
-            seen_assistant_signatures.insert(sig);
+        if let Some(protocol) = protocol {
+            captured_answers.record(protocol, response_content.as_deref(), row.response_tool_calls.as_ref());
         }
         prev_message_count = usize::try_from(row.message_count).unwrap_or(0);
         prev_answered = Some(timestamp);
@@ -3874,6 +3801,9 @@ fn web_event(
     }
 }
 
+/// The name of a personal-information step.
+const PII_STEP: &str = "guardrail:pii";
+
 /// Normalize an MCP, web or agent call's guardrail badges into `GuardrailStepDiff`s
 /// so its card renders the same shields as a model request's finding. A row can
 /// carry more than one guardrail badge (e.g. a detection plus a detector error),
@@ -3883,12 +3813,16 @@ fn badge_guardrail(
     query: &Option<String>,
 ) -> Vec<streamscope_core::proxy::content::GuardrailStepDiff> {
     use streamscope_core::audit::badge::{AuditBadge, GuardrailAction};
+    use streamscope_core::guardrail::GuardrailCategory::Pii;
     use streamscope_core::proxy::content::{GuardrailStepDiff, GuardrailStepOutcome};
+    let name = |pii: bool| if pii { PII_STEP } else { "guardrail:classifier" }.to_string();
     badges.iter().filter_map(|b| match b {
         AuditBadge::Guardrail { categories, max_confidence, action } => Some(GuardrailStepDiff {
             call_id: None,
+            detector: None,
+            question: None,
             tool_use_id: String::new(),
-            name: "guardrail:classifier".to_string(),
+            name: name(matches!(&categories[..], [Pii])),
             phase: streamscope_core::audit::Phase::Response,
             target: query.clone().unwrap_or_default(),
             category: Some(categories.first().copied().unwrap_or(
@@ -3905,8 +3839,10 @@ fn badge_guardrail(
         }),
         AuditBadge::GuardrailError { reason, withheld } => Some(GuardrailStepDiff {
             call_id: None,
+            detector: None,
+            question: None,
             tool_use_id: String::new(),
-            name: "guardrail:classifier".to_string(),
+            name: name(reason.starts_with("pii_")),
             phase: streamscope_core::audit::Phase::Response,
             target: query.clone().unwrap_or_default(),
             // No verdict on a detector-error step — category/confidence are None.
@@ -4406,14 +4342,42 @@ mod program_call_tests {
     }
 }
 
+/// An MCP call's findings: the row's own steps, then those its badges alone
+/// tell. A step says more than the badge of the same finding, which is left out.
+fn mcp_call_guardrails(
+    steps: &[streamscope_core::proxy::content::GuardrailStepDiff],
+    badges: &[streamscope_core::audit::AuditBadge],
+    tool_id: &Option<String>,
+) -> Vec<streamscope_core::proxy::content::GuardrailStepDiff> {
+    use streamscope_core::audit::AuditBadge;
+    let told = |badge: &AuditBadge| match badge {
+        AuditBadge::Guardrail { categories, .. } => {
+            !categories.is_empty() && categories.iter().all(|c| steps.iter().any(|s| s.category.as_ref() == Some(c)))
+        }
+        AuditBadge::GuardrailError { reason, .. } => steps.iter().any(|s| s.error.as_ref() == Some(reason)),
+        _ => false,
+    };
+    let rest: Vec<AuditBadge> = badges.iter().filter(|b| !told(b)).cloned().collect();
+    let mut rest = badge_guardrail(&rest, tool_id);
+    // Personal information is looked for in a call's arguments alone.
+    rest.iter_mut().filter(|s| s.name == PII_STEP).for_each(|s| s.phase = streamscope_core::audit::Phase::Request);
+    steps.iter().cloned().chain(rest).collect()
+}
+
 fn mcp_call_event(row: McpCallRowForSession, turn: i32) -> ConversationEvent {
-    let guardrails = badge_guardrail(&row.badges.0, &row.tool_id);
-    let policy = row.transform_diff.as_ref().and_then(|d| d.0.policy_classification.as_ref()).filter(|p| p.action == "block");
+    let steps = row.transform_diff.as_ref().map(|d| d.0.guardrail_steps.as_slice()).unwrap_or_default();
+    let guardrails = mcp_call_guardrails(steps, &row.badges.0, &row.tool_id);
+    let policy = row.transform_diff.as_ref().and_then(|d| d.0.policy_classification.as_ref()).filter(|p| p.stopped());
     let blocked = policy.map(|p| {
         Box::new(crate::conversation::ToolCallBlock {
             rule_id: p.rule_id.clone(),
             rule_title: p.title.clone(),
-            reason: p.description.clone().or_else(|| p.title.clone()).unwrap_or_else(|| "blocked by tool policy".to_string()),
+            reason: match p.asked {
+                Some(AskOutcome::Refused) => "The user did not approve this call.".to_string(),
+                Some(AskOutcome::Cancelled) => "The user closed the approval question without an answer.".to_string(),
+                Some(AskOutcome::CannotAsk) => "The rule asks for the user's approval, and this client cannot ask.".to_string(),
+                _ => p.description.clone().or_else(|| p.title.clone()).unwrap_or_else(|| "blocked by tool policy".to_string()),
+            },
             phase: "request".to_string(),
             not_applied: p.not_applied,
             record: None,
@@ -4442,6 +4406,7 @@ fn mcp_call_event(row: McpCallRowForSession, turn: i32) -> ConversationEvent {
                 || d.mcp_list_changed.is_some()
                 || d.mcp_elicitation_complete.is_some()
                 || d.transport.is_some()
+                || !d.guardrail_steps.is_empty()
         }),
         params: row.params.map(|j| j.0).filter(|v| !v.is_null()),
         result: row.result.map(|j| j.0).filter(|v| !v.is_null()),
@@ -4790,6 +4755,91 @@ mod tests {
 
     use super::*;
 
+    /// A finding with a step is told by it, once; one without by its badge.
+    #[test]
+    fn a_calls_findings_are_its_steps_and_the_badges_no_step_tells() {
+        use streamscope_core::audit::badge::{AuditBadge, GuardrailAction};
+        use streamscope_core::guardrail::GuardrailCategory::{Jailbreak, Pii, PromptInjection};
+        let badge = |category, action| AuditBadge::Guardrail { categories: vec![category], max_confidence: 1.0, action };
+        let error = |reason: &str| AuditBadge::GuardrailError { reason: reason.into(), withheld: false };
+        let step = |rest: serde_json::Value| {
+            let mut step = serde_json::json!({ "tool_use_id": "", "name": "guardrail:pii", "phase": "request", "target": "pay" });
+            step.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+            step
+        };
+        let event = |steps: serde_json::Value, badges: Vec<AuditBadge>| {
+            let row = McpCallRowForSession {
+                request_id: Uuid::nil(),
+                timestamp: chrono::DateTime::UNIX_EPOCH,
+                client_session_id: None,
+                method: "tools/call".into(),
+                tool_id: Some("pay".into()),
+                tool_use_id: None,
+                arguments_hash: None,
+                prompt_id: None,
+                resource_uri: None,
+                program_request_id: None,
+                error_code: None,
+                error_message: None,
+                status_code: Some(200),
+                latency_total_ms: None,
+                transform_diff: Some(sqlx::types::Json(serde_json::from_value(steps).unwrap())),
+                virtual_server_slug: None,
+                upstream_server_name: None,
+                params: None,
+                result: None,
+                badges: sqlx::types::Json(badges),
+            };
+            let ConversationEvent::McpCall { guardrails, transform_diff, .. } = mcp_call_event(row, 1) else { panic!("an MCP call") };
+            let told: Vec<_> = guardrails
+                .into_iter()
+                .map(|g| (g.name, g.category, g.outcome == streamscope_core::proxy::content::GuardrailStepOutcome::Blocked, g.entities, g.error))
+                .collect();
+            (told, transform_diff.is_some())
+        };
+
+        let found = step(serde_json::json!({ "category": "pii", "confidence": 1.0, "outcome": "flagged", "entities": ["US_SSN"] }));
+        let unread = step(serde_json::json!({ "outcome": "error", "error": "pii_incomplete" }));
+        let (told, kept) = event(
+            serde_json::json!({ "guardrail_steps": [found, unread] }),
+            vec![
+                badge(Pii, GuardrailAction::Flag), error("pii_incomplete"),
+                badge(PromptInjection, GuardrailAction::Block), error("timeout"),
+            ],
+        );
+        assert!(kept, "a diff that holds steps alone is not an empty one");
+        // Name, category, whether it blocked, types, error.
+        type Told = (String, Option<streamscope_core::guardrail::GuardrailCategory>, bool, Option<Vec<String>>, Option<String>);
+        let expected: Vec<Told> = vec![
+            ("guardrail:pii".into(), Some(Pii), false, Some(vec!["US_SSN".to_string()]), None),
+            ("guardrail:pii".into(), None, false, None, Some("pii_incomplete".to_string())),
+            ("guardrail:classifier".into(), Some(PromptInjection), true, None, None),
+            ("guardrail:classifier".into(), None, false, None, Some("timeout".to_string())),
+        ];
+        assert_eq!(told, expected);
+
+        // One badge may tell of several steps; it is left out only when each has its own.
+        let step_of = |category: &str| -> streamscope_core::proxy::content::GuardrailStepDiff {
+            serde_json::from_value(step(serde_json::json!({ "category": category, "outcome": "flagged" }))).unwrap()
+        };
+        let both = [AuditBadge::Guardrail {
+            categories: vec![PromptInjection, Jailbreak],
+            max_confidence: 0.9,
+            action: GuardrailAction::Flag,
+        }];
+        assert_eq!(mcp_call_guardrails(&[step_of("prompt_injection"), step_of("jailbreak")], &both, &None).len(), 2);
+        assert_eq!(mcp_call_guardrails(&[step_of("prompt_injection")], &both, &None).len(), 2, "the other is told by the badge");
+
+        // With no step (withheld from this reader), a badge tells all there is.
+        let (told, kept) = event(serde_json::json!({}), vec![badge(PromptInjection, GuardrailAction::Flag)]);
+        assert!(!kept && told.len() == 1, "{told:?}");
+        let alone = mcp_call_guardrails(&[], &[badge(Pii, GuardrailAction::Block), badge(PromptInjection, GuardrailAction::Block)], &None);
+        assert_eq!(alone.iter().map(|g| (g.name.as_str(), g.phase)).collect::<Vec<_>>(), [
+            ("guardrail:pii", streamscope_core::audit::Phase::Request),
+            ("guardrail:classifier", streamscope_core::audit::Phase::Response),
+        ]);
+    }
+
     /// A stored blob is served so that nothing in it runs on the console's
     /// origin, whatever type it was recorded under: a type the views render
     /// inline stays inline, any other (an SVG or HTML file a client sent, a
@@ -5006,83 +5056,6 @@ mod tests {
         let (thinking, text) = extract_thinking("internal reasoning</thinking>\n\nThe answer is 42");
         assert_eq!(thinking, Some("internal reasoning".to_string()));
         assert_eq!(text, "The answer is 42");
-    }
-
-    /// `captured_response_signature` and `history_assistant_signature` must
-    /// yield the same hash for equivalent content — the captured/storage side
-    /// (response_content + response_tool_calls) and the client-history side
-    /// (an assistant message in the next turn's messages_json). This is the
-    /// load-bearing invariant for the session view's "is this a real echo of
-    /// our captured response, or is it client-fabricated?" dedup.
-    #[test]
-    fn signatures_match_across_storage_and_history_for_prose() {
-        let captured = captured_response_signature(Some("hello world"), None);
-        let history = history_assistant_signature(&serde_json::json!({
-            "role": "assistant",
-            "content": "hello world",
-        }));
-        assert!(captured.is_some());
-        assert_eq!(captured, history);
-    }
-
-    #[test]
-    fn signatures_match_across_anthropic_history_shape() {
-        let captured = captured_response_signature(
-            Some(""),
-            Some(&serde_json::json!([
-                {"type": "tool_use", "id": "toolu_98cfb47befcd", "name": "web_search", "input": {}}
-            ])),
-        );
-        let history = history_assistant_signature(&serde_json::json!({
-            "role": "assistant",
-            "content": [
-                {"type": "tool_use", "id": "toolu_98cfb47befcd", "name": "web_search", "input": {}}
-            ],
-        }));
-        assert!(captured.is_some());
-        assert_eq!(captured, history);
-    }
-
-    #[test]
-    fn signatures_match_across_openai_history_shape() {
-        let captured = captured_response_signature(
-            Some(""),
-            Some(&serde_json::json!([
-                {"id": "call_abc", "type": "function", "function": {"name": "f", "arguments": "{}"}}
-            ])),
-        );
-        let history = history_assistant_signature(&serde_json::json!({
-            "role": "assistant",
-            "content": null,
-            "tool_calls": [
-                {"id": "call_abc", "type": "function", "function": {"name": "f", "arguments": "{}"}}
-            ],
-        }));
-        assert!(captured.is_some());
-        assert_eq!(captured, history);
-    }
-
-    #[test]
-    fn signatures_differ_when_content_differs() {
-        let captured = captured_response_signature(Some("answer A"), None);
-        let history = history_assistant_signature(&serde_json::json!({
-            "role": "assistant",
-            "content": "Classic hydration issue with dates.",
-        }));
-        // Different prose ⇒ different sigs ⇒ history survives dedup with
-        // `is_from_history: true`.
-        assert!(captured.is_some());
-        assert!(history.is_some());
-        assert_ne!(captured, history);
-    }
-
-    #[test]
-    fn empty_assistant_yields_no_signature() {
-        assert!(captured_response_signature(Some(""), None).is_none());
-        assert!(history_assistant_signature(&serde_json::json!({
-            "role": "assistant",
-            "content": ""
-        })).is_none());
     }
 
     /// Regression: `DomainRequestMeta.extra` is `HashMap<String, Value>`, whose

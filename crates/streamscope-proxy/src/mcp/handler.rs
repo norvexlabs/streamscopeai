@@ -33,6 +33,8 @@
 //! when a routed upstream takes the client's own `Authorization` header, which
 //! on `/mcp/<slug>` carries the gateway credential.
 
+use streamscope_core::audit::AskOutcome;
+use streamscope_core::mcp::tokens::{ApprovalStage, StateApproval};
 use streamscope_core::audit::ErrorCategory;
 use std::debug_assert_matches;
 use std::sync::Arc;
@@ -49,6 +51,7 @@ use streamscope_core::error::{AppError, AuthError};
 use streamscope_core::mcp::sse_events::McpSseEventRecord;
 use streamscope_core::mcp::tokens::DecodedSession;
 use streamscope_core::proxy::AppState;
+use streamscope_core::proxy::content::GuardrailStepDiff;
 use streamscope_core::proxy::outcome::{self, McpMethod, OutcomeCell, Reason, Surface};
 use uuid::Uuid;
 
@@ -67,10 +70,12 @@ use super::jsonrpc::{
 /// the other.
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+use super::arguments::{ArgumentsRead, Call};
 use super::event_bus::{PerUserEventBus, UserEvent};
 use super::modern::{self, ModernError, ProtocolEra, RequestMeta};
 use super::oauth::{self, OauthState, RotationSink};
-use super::screen::{Event, Guard, Screening, StreamScreen};
+use super::screen::{Event, Found, Guard, Screening, StreamScreen};
+use super::screen_lists::{ListGuard, Screened, Source, never_kept};
 use super::session::{Declared, Leg, McpSessionMap};
 use super::upstream::{self, UpstreamError, UpstreamReply};
 use streamscope_core::mcp::header_inputs::UpstreamAuth;
@@ -130,6 +135,8 @@ pub struct McpAppState {
     /// request leg speaks could not be chosen freely, because notification
     /// sourcing was a side effect of the *legacy* request path.
     pub listeners: Arc<super::upstream_listen::UpstreamListenerMap>,
+    /// The approvals this process has acted on.
+    used_approvals: super::ask::UsedApprovals,
     /// Cancellation token signalled at proxy shutdown. The long-lived
     /// `GET /mcp/<slug>` SSE handler races this against its broadcast
     /// receiver and the keepalive interval; on cancellation it sends a
@@ -246,6 +253,7 @@ impl McpAppState {
             event_bus,
             legacy_sse_map,
             listeners,
+            used_approvals: Default::default(),
             shutdown_token,
         })
     }
@@ -382,6 +390,10 @@ pub struct AuthCtx {
     /// same bytes. The client retries with what it sent, not with what the
     /// gateway forwarded.
     pub client_params_digest: String,
+    /// The person's approval of this call, when a rule asked for one: what a
+    /// `requestState` minted for a question of the upstream carries, so the retry
+    /// is not asked about again.
+    pub approval: Option<StateApproval>,
     /// The gateway's `serverInfo` for this mount, stamped into an
     /// `InputRequiredResult` relayed from an upstream.
     pub server_info: serde_json::Value,
@@ -644,6 +656,10 @@ struct Identity {
     /// The `run_code` request whose program made this call; every audit row of
     /// it says so. `None` for a request a client sent.
     program: Option<Uuid>,
+    /// What the guardrail found in the arguments of this tool call, set before
+    /// it is dispatched. Read through [`Self::row_badges`] and
+    /// [`Self::row_diff`] by every writer of the call's own row.
+    arguments: Option<ArgumentsRead>,
 }
 
 /// Resolve the VS addressed by `slug` and assert the key's workspace permits
@@ -751,7 +767,30 @@ impl Identity {
             via_merged: false,
             tool_use_id: None,
             program: None,
+            arguments: None,
         }
+    }
+
+    /// The badges of this request's own row, apart from those of what the server
+    /// answered.
+    fn row_badges(
+        &self,
+        policy: Option<&streamscope_core::config::tool_rules::RiskResult>,
+        error_code: Option<i32>,
+    ) -> Vec<streamscope_core::audit::AuditBadge> {
+        let mut badges = build_mcp_audit_badges(policy, error_code, self.via_merged);
+        badges.extend(self.arguments.iter().flat_map(ArgumentsRead::badges));
+        badges
+    }
+
+    /// The `transform_diff` of this request's own row: the rule that fired, and
+    /// what the guardrail found in the call's arguments.
+    fn row_diff(&self, policy: Option<&streamscope_core::config::tool_rules::RiskResult>) -> serde_json::Value {
+        let mut diff = policy_transform_diff(policy);
+        if let Some(arguments) = &self.arguments {
+            diff["guardrail_steps"] = serde_json::json!(arguments.steps());
+        }
+        diff
     }
 
     /// The session an audit row of this request is grouped under: the
@@ -1769,6 +1808,8 @@ struct Caller {
     /// Whose program it is, for the row of a call refused before it is known again.
     identity: Identity,
     virtual_server_id: Uuid,
+    /// The profile's check refuses a call for what its arguments hold.
+    guarded: bool,
 }
 
 /// One call of a program: the `call` its client would have sent, through the
@@ -1790,6 +1831,7 @@ fn program_call(
     arguments: serde_json::Map<String, serde_json::Value>,
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, String>> + Send>> {
     let stats = state.app.proxy_stats.clone();
+    let guarded = program.guarded;
     let answer = async move {
         let request_id = streamscope_core::ids::mint_request_id();
         let started = Instant::now();
@@ -1821,7 +1863,11 @@ fn program_call(
         .await
     };
     // Counted as the request it is, and never as the program's own outcome.
-    Box::pin(async move { super::run_code::read_reply(outcome::observed(Surface::Mcp, stats, false, answer).await).await })
+    Box::pin(async move {
+        // Before anything can refuse or stop it: only the guardrail's gate says yes.
+        super::left_row::Stop::current().hide_arguments(guarded);
+        super::run_code::read_reply(outcome::observed(Surface::Mcp, stats, false, answer).await).await
+    })
 }
 
 /// The answer to a program's call whose credential no longer passes, and its
@@ -1847,6 +1893,8 @@ async fn refused_program_call(
     let mut identity = program.identity;
     identity.program = Some(program.request_id);
     identity.tool_use_id = program.tool_use_id;
+    // What was found in the program is on the program's row.
+    identity.arguments = None;
     emit_audit(
         state,
         &identity,
@@ -2360,6 +2408,7 @@ async fn handle_authenticated_request(
         client_params_digest: streamscope_core::mcp::tokens::digest_request_params(
             request.params.as_ref(),
         ),
+        approval: None,
         server_info: gateway_server_info(&virtual_server),
         client_inputs: client_inputs.clone(),
         inputs_memo: Default::default(),
@@ -2457,6 +2506,7 @@ async fn handle_authenticated_request(
     // the shape § MRTR defines, because the gateway relays those answers to
     // an upstream and is the server this client is talking to.
     let mut mrtr_upstream: Option<(Uuid, Option<String>)> = None;
+    let mut retried: Option<StateApproval> = None;
     if modern_meta.is_some()
         && let Err(e) = verify_request_state(
             request.params.as_ref(),
@@ -2464,7 +2514,7 @@ async fn handle_authenticated_request(
             virtual_server.id,
             &request.method,
         )
-        .map(|target| mrtr_upstream = target)
+        .map(|retry| (mrtr_upstream, retried) = (retry.upstream, retry.approval))
         .and_then(|()| modern::validate_input_responses(request.params.as_ref()))
     {
         // Audited like the scope gate above and the era gate before it. The
@@ -2507,10 +2557,10 @@ async fn handle_authenticated_request(
         match request.method.as_str() {
             modern::METHOD_DISCOVER => {
                 return handle_modern_discover(
-                    &state,
-                    &identity,
+                    state,
+                    identity,
                     request_id,
-                    &slug,
+                    slug,
                     &virtual_server,
                     &routes,
                     &upstreams,
@@ -2573,6 +2623,138 @@ async fn handle_authenticated_request(
     let policy_decision =
         policy_decision.under(tenant_cfg.effective_tool_enforcement(identity.user.workspace_id));
 
+    // The params the client sent, which its retry has too, whatever a rule makes
+    // of them.
+    let client_params_digest = streamscope_core::mcp::tokens::digest_request_params(request.params.as_ref());
+    // The guardrail reads the arguments of a tool call.
+    //
+    // INVARIANT: this is the only way to the upstream for a `tools/call`, and
+    // what is read here is what is sent: below this line the arguments are only
+    // replaced by the rewrite that was read. After the policy, so a rule that
+    // blocks is all that is reported, and one that rewrites the number away lets
+    // the call go. Before a person is asked: nobody approves a call that is then
+    // refused, and the call they answer about was read when it was first made.
+    if scope == McpScope::ToolCall
+        && let Some((classification, written)) = policy_decision.goes_on()
+    {
+        let guardrail = tenant_cfg.effective_guardrail(identity.user.workspace_id);
+        // Verified above, or the call was refused there.
+        let is_retry = modern_meta.is_some()
+            && request.params.as_ref().and_then(|p| p.get("requestState")).is_some_and(serde_json::Value::is_string);
+        let call = Call { body_bytes: request_bytes, rewritten: written.is_some(), is_retry };
+        let sent = written.or(request.params.as_ref());
+        let stop = super::left_row::Stop::current();
+        stop.hide_arguments(ArgumentsRead::refuses(guardrail));
+        identity.arguments = ArgumentsRead::of(guardrail, sent, call).await;
+        if let Some(refusal) = identity.arguments.as_ref().and_then(ArgumentsRead::refusal) {
+            let sent = sent.cloned();
+            let resp = blocked_tool_call_response(
+                request.id.clone().unwrap_or(RpcId::Null),
+                streamscope_core::guardrail::ARGUMENTS_NOTICE,
+                &era,
+                &gateway_server_info(&virtual_server),
+            );
+            emit_audit_with_policy(
+                &state,
+                &identity,
+                request_id,
+                &slug,
+                Some(virtual_server.id),
+                None,
+                request.method.clone(),
+                resolved_tool_id(&request),
+                None,
+                None,
+                Some(AnsweredCode::gateway(MCP_BLOCKED_BY_POLICY)),
+                Some(refusal),
+                started,
+                Instant::now(),
+                request_bytes,
+                0,
+                user_agent.clone(),
+                mcp_session_id.clone(),
+                StatusCode::OK,
+                classification.cloned(),
+                policy_app_id.clone(),
+                policy_detection_method.clone(),
+                sent,
+                None,
+                None, // limit_bucket
+            )
+            .await;
+            return resp;
+        }
+        if ArgumentsRead::may_be_told(identity.arguments.as_ref(), call) {
+            stop.hide_arguments(false);
+        }
+    }
+
+    // A rule that asks: the person's answer decides it, or the answer is the
+    // question.
+    let mut approval = None;
+    let policy_decision = match policy_decision {
+        super::policy::PolicyDecision::Ask { mut result, mutated_params } => {
+            let sent = mutated_params.as_ref().or(request.params.as_ref());
+            match asked_tool(sent, &routes) {
+                // No tool here has that name: the dispatch says so, and sends nothing.
+                None => super::policy::PolicyDecision::running(result, mutated_params),
+                Some((upstream_id, tool)) => {
+                    let call = super::ask::call_digest(sent, upstream_id, tool);
+                    let verdict = match super::ask::judge(retried.as_ref(), request.params.as_ref(), &call, &state.mcp.used_approvals) {
+                        super::ask::Verdict::Ask if !super::ask::can_ask(modern_meta.as_ref()) => {
+                            super::ask::Verdict::Stop(AskOutcome::CannotAsk)
+                        }
+                        verdict => verdict,
+                    };
+                    match verdict {
+                        super::ask::Verdict::Run(approved) => {
+                            result.asked = Some(AskOutcome::Approved);
+                            approval = Some(approved);
+                            super::policy::PolicyDecision::running(result, mutated_params)
+                        }
+                        super::ask::Verdict::Stop(outcome) => {
+                            result.asked = Some(outcome);
+                            let message = super::ask::stopped_message(&result, outcome, identity.program.is_some());
+                            super::policy::PolicyDecision::Block { result, message, rewritten: mutated_params }
+                        }
+                        super::ask::Verdict::Ask => {
+                            result.asked = Some(AskOutcome::Pending);
+                            let asking = StateApproval::asking(result.id.as_deref().unwrap_or_default(), call);
+                            let questions = super::ask::question(
+                                tool,
+                                policy_mcp_server.as_deref().unwrap_or(&slug),
+                                sent.and_then(|p| p.get("arguments")),
+                            );
+                            // Recorded as the person is shown it.
+                            let request = JsonRpcRequest { params: mutated_params.or(request.params), ..request };
+                            return answer_with_question(
+                                &state, &identity, request_id, &slug, &virtual_server, request, result,
+                                questions, asking, &client_params_digest, &era,
+                                policy_app_id, policy_detection_method,
+                                started, request_bytes, user_agent, mcp_session_id,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+        block @ super::policy::PolicyDecision::Block { .. } => block,
+        other => match super::ask::refused_anyway(retried.as_ref(), request.params.as_ref()) {
+            Some((result, message)) => {
+                let rewritten = match other {
+                    super::policy::PolicyDecision::Replace { mutated_params, .. } => Some(mutated_params),
+                    _ => None,
+                };
+                super::policy::PolicyDecision::Block { result, message, rewritten }
+            }
+            None => other,
+        },
+    };
+    // The answer to our own question is ours: no upstream is given it. A merged
+    // connection carries no question of an upstream, so no answer to one.
+    let ours = is_merged || retried.is_some_and(|r| r.stage == ApprovalStage::Asking);
+
     // Branch on the policy decision. `Block` answers immediately: a blocked
     // `tools/call` as a tool execution error (a result with `isError` naming
     // the rule, so the model can adapt — MCP § Tools, Error Handling), every
@@ -2580,8 +2762,9 @@ async fn handle_authenticated_request(
     // row records -32506 either way. `Replace` rebuilds the request with
     // mutated params before dispatch. `Allow` proceeds with the original
     // request; any classification result is captured for the audit row.
-    let (request, policy_classification) = match policy_decision {
-        super::policy::PolicyDecision::Block { result, message } => {
+    let (mut request, policy_classification) = match policy_decision {
+        super::policy::PolicyDecision::Block { result, message, rewritten } => {
+            let request = JsonRpcRequest { params: rewritten.or(request.params), ..request };
             let rpc_id = request.id.clone().unwrap_or(RpcId::Null);
             let resp = if scope == McpScope::ToolCall {
                 blocked_tool_call_response(rpc_id, &message, &era, &gateway_server_info(&virtual_server))
@@ -2653,7 +2836,20 @@ async fn handle_authenticated_request(
             (mutated_request, Some(result))
         }
         super::policy::PolicyDecision::Allow(result) => (request, result),
+        // Settled above; a call nobody approved is never sent.
+        super::policy::PolicyDecision::Ask { .. } => {
+            return error_response(
+                StatusCode::OK,
+                request.id.clone().unwrap_or(RpcId::Null),
+                INTERNAL_ERROR,
+                "the call was not approved",
+            );
+        }
     };
+    if ours && let Some(params) = request.params.as_mut().and_then(serde_json::Value::as_object_mut) {
+        params.remove("requestState");
+        params.remove("inputResponses");
+    }
 
     let dispatch_started = Instant::now();
     let auth_ctx = AuthCtx {
@@ -2691,9 +2887,8 @@ async fn handle_authenticated_request(
             identity.user.mcp_account(),
         ),
         mrtr_upstream: mrtr_upstream.clone(),
-        client_params_digest: streamscope_core::mcp::tokens::digest_request_params(
-            request.params.as_ref(),
-        ),
+        client_params_digest,
+        approval,
         server_info: gateway_server_info(&virtual_server),
         client_inputs,
         inputs_memo: Default::default(),
@@ -2724,10 +2919,11 @@ async fn handle_authenticated_request(
             request_bytes: Some(request_bytes),
             protocol_version: identity.declared_protocol_version.clone(),
             // What the normal row records of the call: its parameters, the
-            // policy's decision on it, and the badges that decision raises.
+            // policy's decision on it and what the guardrail found in its
+            // arguments, with the badges these raise.
             params: cap_audit_payload(request.params.clone()),
-            badges: build_mcp_audit_badges(policy_classification.as_ref(), None, identity.via_merged),
-            transform_diff: policy_transform_diff(policy_classification.as_ref()),
+            badges: identity.row_badges(policy_classification.as_ref(), None),
+            transform_diff: identity.row_diff(policy_classification.as_ref()),
             ..super::left_row::abandoned(request_id, request.method.clone())
         },
         audit_tx: state.mcp.mcp_audit_tx.clone(),
@@ -2767,10 +2963,12 @@ async fn handle_authenticated_request(
         .await;
     }
 
+    let mut screening = Screening::nothing();
     let dispatch_result = if on_connection {
         let servers = merged_servers.as_deref().unwrap_or_default();
         let programs = virtual_server.merged.as_ref().is_some_and(|m| m.run_code) && super::run_code::offered();
         let (resp, error) = if programs && super::tool_search::is_call_of(&request, super::run_code::RUN_CODE) {
+            let guarded = ArgumentsRead::refuses(tenant_cfg.effective_guardrail(identity.user.workspace_id));
             let call = |name, arguments| {
                 let headers = req_headers_for_attribution.clone();
                 let program = Caller {
@@ -2778,13 +2976,16 @@ async fn handle_authenticated_request(
                     tool_use_id: identity.tool_use_id.clone(),
                     identity: identity.clone(),
                     virtual_server_id: virtual_server.id,
+                    guarded,
                 };
                 program_call(state.clone(), addressed_slug.clone(), headers, program, user_agent.clone(), name, arguments)
             };
             super::tool_search::run_program(&state.mcp.capability_cache, &auth_ctx, servers, &request, call, &state.mcp.shutdown_token)
                 .await
         } else {
-            super::tool_search::answer(&state.mcp.capability_cache, &auth_ctx, servers, &request, programs).await
+            let answer = super::tool_search::answer(&state.mcp.capability_cache, &auth_ctx, servers, &request, programs).await;
+            screening = answer.screening;
+            (answer.response, answer.error)
         };
         Ok((resp, None, None, error))
     } else {
@@ -2838,14 +3039,26 @@ async fn handle_authenticated_request(
     };
 
     let mut resp_value = resp_value;
-    // A resource is text a model reads, as a tool's result is. (The search of
-    // a merged connection answers with the gateway's own list.)
+    // A resource is text a model reads, as a tool's result is. (A merged
+    // connection screens the tools its search shows; the rest of what it answers
+    // is the gateway's own.)
     let mut answered = None;
-    let mut screening = Screening::Done(Vec::new());
     // So is the result of a tool that ran as a task, asked for afterwards.
     let read_as = if request.method == "tasks/result" { McpScope::ToolCall } else { scope };
     if !on_connection && let Some(guard) = Guard::of(&auth_ctx.guardrail, guardrail_reader(&identity), read_as, false) {
         (screening, answered) = screen_one_shot(&guard, &mut resp_value).await;
+    }
+    let mut unread = false;
+    if !on_connection
+        && let Some(guard) = ListGuard::of(&auth_ctx.guardrail, guardrail_reader(&identity), &request.method)
+        && let Some(result) = resp_value.result.as_mut()
+    {
+        let source =
+            Source { description: virtual_server.description.as_deref(), routes: &routes, upstreams: &upstreams };
+        let read = guard.screen(result, &source).await;
+        screening = screening.and(read.screening);
+        answered = answered.or(read.original);
+        unread = read.unread;
     }
     let status = finalize_modern_response(
         &mut resp_value,
@@ -2854,6 +3067,9 @@ async fn handle_authenticated_request(
         &upstreams,
         &era,
     );
+    if unread {
+        never_kept(resp_value.result.as_mut());
+    }
     let body_bytes = match serde_json::to_vec(&resp_value) {
         Ok(b) => b,
         Err(e) => {
@@ -2947,9 +3163,9 @@ async fn handle_authenticated_request(
     let tracker = state.app.audit_task_tracker.clone();
     let method = request.method.clone();
     let ended = Instant::now();
-    write_screened_row(&tracker, state.app.late_rows.clone(), screening, &method.clone(), rpc_err_code, move |badges| async move {
+    write_screened_row(&tracker, state.app.late_rows.clone(), screening, &method.clone(), rpc_err_code, move |said| async move {
         emit_screened_audit(
-            badges,
+            said,
             ended,
             &state,
             &identity,
@@ -3436,7 +3652,7 @@ async fn handle_method_streaming(
                 super::virtual_servers::is_internal(&upstream),
             );
             let mut answered = None;
-            let mut screening = Screening::Done(Vec::new());
+            let mut screening = Screening::nothing();
             if let Some(guard) = &guard {
                 (screening, answered) = screen_one_shot(guard, &mut resp_value).await;
             }
@@ -3467,9 +3683,9 @@ async fn handle_method_streaming(
             let (tid, pid, rid) = make_audit_ids(&name);
             let sent = Instant::now();
             let outcome = err_tuple.as_ref().map(|(c, _)| *c);
-            write_screened_row(&state.app.audit_task_tracker.clone(), state.app.late_rows.clone(), screening, &method.clone(), outcome, move |badges| async move {
+            write_screened_row(&state.app.audit_task_tracker.clone(), state.app.late_rows.clone(), screening, &method.clone(), outcome, move |said| async move {
                 emit_screened_audit(
-                    badges, sent,
+                    said, sent,
                     &state, &identity, request_id, &slug,
                     Some(virtual_server_id), Some(upstream.id), method,
                     tid, pid, rid,
@@ -3526,9 +3742,8 @@ async fn handle_method_streaming(
                 user_id: identity.user.mcp_account(),
                 virtual_server_id,
                 method: method.clone(),
-                params_digest: streamscope_core::mcp::tokens::digest_request_params(
-                    request.params.as_ref(),
-                ),
+                params_digest: auth.client_params_digest.clone(),
+                approval: auth.approval.clone(),
                 rpc_id: request.id.clone().unwrap_or(RpcId::Null),
                 server_info: server_info.clone(),
                 seen: std::collections::BTreeMap::new(),
@@ -3642,6 +3857,8 @@ struct ModernStreamCtx {
     /// so it cannot be replayed onto a different one.
     method: String,
     params_digest: String,
+    /// [`AuthCtx::approval`].
+    approval: Option<StateApproval>,
     /// The downstream JSON-RPC id an `InputRequiredResult` must answer.
     rpc_id: RpcId,
     server_info: serde_json::Value,
@@ -4032,6 +4249,7 @@ async fn mrtr_bridge(
             // answered by re-issuing the call, so there is no upstream blob
             // to quote back and no upstream to name.
             None,
+            mrtr.approval.as_ref(),
         ) {
             Ok(s) => s,
             Err(e) => {
@@ -4099,8 +4317,8 @@ fn refuse_question(ev: &streamscope_core::api::sse::SseEvent, id: &RpcId, modern
 ///
 /// Absent state is fine — that is simply a first attempt.
 ///
-/// Returns the upstream this retry is aimed at, when the state wraps one: a
-/// modern upstream's question carries the upstream's own opaque blob, and the
+/// Returns the approval the state carries, for a call a rule asks about, and the
+/// upstream this retry is aimed at, when the state wraps one: a modern upstream's question carries the upstream's own opaque blob, and the
 /// re-issue has to quote *that* back rather than the wrapper. `None` covers
 /// both a first attempt and the gateway's own legacy-upstream bridge, which
 /// re-issues instead of quoting.
@@ -4109,12 +4327,12 @@ fn verify_request_state(
     identity: &Identity,
     virtual_server_id: Uuid,
     method: &str,
-) -> Result<Option<(Uuid, Option<String>)>, ModernError> {
+) -> Result<VerifiedRetry, ModernError> {
     let Some(raw) = params
         .and_then(|p| p.get("requestState"))
         .and_then(|v| v.as_str())
     else {
-        return Ok(None);
+        return Ok(VerifiedRetry::default());
     };
     let decoded = streamscope_core::mcp::tokens::decode_request_state(
         raw,
@@ -4143,7 +4361,7 @@ fn verify_request_state(
             "requestState does not belong to this request",
         ));
     }
-    Ok(match (decoded.upstream_id, decoded.upstream_state) {
+    let upstream = match (decoded.upstream_id, decoded.upstream_state) {
         // The upstream that asked, plus its own blob when it minted one.
         // § MRTR makes the server's `requestState` optional, so an id with no
         // state is a conforming retry rather than half a wrapper — the retry
@@ -4154,7 +4372,114 @@ fn verify_request_state(
         // neither. Treat it as no upstream rather than quoting a blob at an
         // unnamed server.
         (None, _) => None,
-    })
+    };
+    Ok(VerifiedRetry { upstream, approval: decoded.approval })
+}
+
+/// What a verified `requestState` says of the retry; nothing, for a first attempt.
+#[derive(Default)]
+struct VerifiedRetry {
+    /// [`AuthCtx::mrtr_upstream`].
+    upstream: Option<(Uuid, Option<String>)>,
+    approval: Option<StateApproval>,
+}
+
+/// The upstream and the tool a `tools/call` would reach, `None` for a name this
+/// virtual server does not have.
+fn asked_tool<'p>(
+    params: Option<&'p serde_json::Value>,
+    routes: &[streamscope_core::config::mcp::McpVirtualRoute],
+) -> Option<(Uuid, &'p str)> {
+    let name = params?.get("name")?.as_str()?;
+    let (route, tool) = virtualize::route_for_name(routes, name)?;
+    route.tools_filter.as_ref().is_none_or(|f| f.permits(tool)).then_some((route.upstream_server_id, tool))
+}
+
+/// Answer a `tools/call` a rule asks about with the question for the person, and
+/// record that it was asked. Nothing is sent to the upstream.
+#[allow(clippy::too_many_arguments)]
+async fn answer_with_question(
+    state: &McpRouterState,
+    identity: &Identity,
+    request_id: Uuid,
+    slug: &str,
+    virtual_server: &streamscope_core::config::mcp::McpVirtualServer,
+    request: JsonRpcRequest,
+    rule: streamscope_core::config::tool_rules::RiskResult,
+    questions: serde_json::Map<String, serde_json::Value>,
+    asking: StateApproval,
+    client_params_digest: &str,
+    era: &ProtocolEra,
+    app_id: Option<String>,
+    detection_method: Option<String>,
+    started: Instant,
+    request_bytes: i32,
+    user_agent: Option<String>,
+    mcp_session_id: Option<String>,
+) -> Response<Body> {
+    let rpc_id = request.id.clone().unwrap_or(RpcId::Null);
+    let minted = streamscope_core::mcp::tokens::encode_request_state(
+        identity.tenant_id,
+        identity.user.mcp_account(),
+        virtual_server.id,
+        &request.method,
+        client_params_digest,
+        None,
+        Some(&asking),
+    );
+    let (resp, result, failed) = match minted {
+        Ok(minted) => {
+            let result = modern::input_required_result(&questions, &minted, &gateway_server_info(virtual_server));
+            let body = serde_json::json!({ "jsonrpc": "2.0", "id": rpc_id, "result": result });
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap_or_else(|_| Response::new(Body::empty()));
+            (resp, Some(result), None)
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "MCP: could not mint the state of an approval question");
+            let message = "could not prepare the approval question";
+            let resp = era_error_response(StatusCode::OK, rpc_id, INTERNAL_ERROR, message, era);
+            (resp, None, Some(message.to_string()))
+        }
+    };
+    emit_audit_with_policy(
+        state,
+        identity,
+        request_id,
+        slug,
+        Some(virtual_server.id),
+        None,
+        request.method.clone(),
+        resolved_tool_id(&request),
+        None,
+        None,
+        failed.is_some().then(|| AnsweredCode::gateway(INTERNAL_ERROR)),
+        failed,
+        started,
+        Instant::now(),
+        request_bytes,
+        0,
+        user_agent,
+        mcp_session_id,
+        resp.status(),
+        Some(rule),
+        app_id,
+        detection_method,
+        request.params,
+        // The state is the client's to send back, and nothing to read.
+        result.map(|mut r| {
+            if let Some(r) = r.as_object_mut() {
+                r.remove("requestState");
+            }
+            r
+        }),
+        None, // limit_bucket
+    )
+    .await;
+    resp
 }
 
 /// Drive an upstream SSE stream (`tools/call` or `prompts/get`) into the
@@ -4887,24 +5212,15 @@ fn stream_method_response(
         // multiplex counts on `transform_diff` so operators can see what
         // happened inside the stream without hunting through individual
         // child rows.
-        let mut diff = serde_json::Map::new();
-        if let Some(rc) = &policy_classification
-            && (rc.id.is_some() || rc.action != "allow")
-        {
-            diff.insert("policy_classification".into(), policy_classification_json(rc));
-        }
-        diff.insert(
-            "mcp_stream".into(),
-            serde_json::json!({
-                "sampling_requests": sampling_count,
-                "elicitation_requests": elicitation_count,
-                "log_notifications": log_count,
-                "list_changed_notifications": list_changed_count,
-                "elicitation_complete_notifications": elicitation_complete_count,
-                "stream_bytes": total_bytes,
-            }),
-        );
-        let transform_diff = serde_json::Value::Object(diff);
+        let mut transform_diff = identity.row_diff(policy_classification.as_ref());
+        transform_diff["mcp_stream"] = serde_json::json!({
+            "sampling_requests": sampling_count,
+            "elicitation_requests": elicitation_count,
+            "log_notifications": log_count,
+            "list_changed_notifications": list_changed_count,
+            "elicitation_complete_notifications": elicitation_complete_count,
+            "stream_bytes": total_bytes,
+        });
         let total_ms = started.elapsed().as_millis() as u64;
         let upstream_ms = dispatch_started.elapsed().as_millis() as u64;
         let session_id_hashed = identity.audit_session_id(inbound_session_id.as_deref());
@@ -4982,7 +5298,7 @@ fn stream_method_response(
             request_bytes: Some(request_bytes),
             response_bytes: Some(response_bytes_out),
             protocol_version: pump_protocol_version,
-            badges: build_mcp_audit_badges(policy_classification.as_ref(), rpc_err_code, identity.via_merged),
+            badges: identity.row_badges(policy_classification.as_ref(), rpc_err_code),
             transform_diff,
         };
         // The row records a client that left as an upstream error; the
@@ -4996,7 +5312,9 @@ fn stream_method_response(
                 drop(tx);
                 drop(request_end);
             }
-            record.badges.extend(screen.badges_by(&state_for_task.app.late_rows.due).await);
+            let said = screen.said_by(&state_for_task.app.late_rows.due).await;
+            record.badges.extend(said.badges);
+            add_guardrail_steps(&mut record.transform_diff, &identity, said.steps);
         }
         if let Err(e) = state_for_task.mcp.mcp_audit_tx.deliver(record).await {
             tracing::error!("mcp audit channel send failed (stream): {e}");
@@ -6952,10 +7270,10 @@ fn stamp_session_id(
     }
 }
 
-/// A `tools/call` a tool-call rule blocked, answered as a tool execution error
-/// whose text is the rule's message — the same words a JSON-RPC refusal
-/// carries — stamped for a modern client like every other `tools/call`
-/// result.
+/// A `tools/call` a tool-call rule blocked, or the guardrail refused, answered
+/// as a tool execution error whose text is the rule's message (the same words a
+/// JSON-RPC refusal carries) or the guardrail's notice — stamped for a modern
+/// client like every other `tools/call` result.
 fn blocked_tool_call_response(
     id: RpcId,
     message: &str,
@@ -7254,10 +7572,10 @@ async fn merge_modern_upstream_capabilities(
 /// a legacy one.
 #[allow(clippy::too_many_arguments)]
 async fn handle_modern_discover(
-    state: &McpRouterState,
-    identity: &Identity,
+    state: McpRouterState,
+    identity: Identity,
     request_id: Uuid,
-    slug: &str,
+    slug: String,
     virtual_server: &McpVirtualServer,
     routes: &[streamscope_core::config::mcp::McpVirtualRoute],
     upstreams: &[streamscope_core::config::mcp::McpUpstreamServer],
@@ -7280,10 +7598,10 @@ async fn handle_modern_discover(
             let (code, message) = answer_upstream_error(&e, auth.sign_ins_url.as_deref());
             let resp = error_response(StatusCode::OK, rpc_id, code.code, message.clone());
             emit_audit(
-                state,
-                identity,
+                &state,
+                &identity,
                 request_id,
-                slug,
+                &slug,
                 Some(virtual_server.id),
                 None,
                 request.method.clone(),
@@ -7328,11 +7646,24 @@ async fn handle_modern_discover(
         }
     }
 
+    // The row keeps what the servers said, the client gets what the guardrail
+    // let through.
+    let source = Source { description: virtual_server.description.as_deref(), routes, upstreams };
+    let Screened { screening, original, unread } =
+        match ListGuard::of(&auth.guardrail, guardrail_reader(&identity), &request.method) {
+            Some(guard) => guard.screen(&mut result, &source).await,
+            None => Screened::nothing(),
+        };
+
+    // What was only found is still in the answer; the row shows what it was
+    // found in, as an `initialize` row does.
+    let original = original.or_else(|| screening.has_read().then(|| result.clone()));
+
     // A partial capability view MUST NOT be cached: the client would go on
     // believing a whole upstream's tools do not exist for as long as the hint
     // lasts. Zero means "re-fetch every time", which is exactly right while a
-    // route is down.
-    let hint = if view.complete {
+    // route is down, or while the detector did not read what a server says.
+    let hint = if view.complete && !unread {
         modern::CacheHint::fresh_for(
             crate::settings::proxy_settings().mcp_capability_cache_ttl_secs * 1_000,
         )
@@ -7350,28 +7681,40 @@ async fn handle_modern_discover(
         .unwrap_or_else(|_| b"{}".to_vec());
     let response_bytes = body.len() as i32;
 
-    emit_audit(
-        state,
-        identity,
-        request_id,
-        slug,
-        Some(virtual_server.id),
-        None,
-        request.method.clone(),
-        None,
-        None,
-        None,
-        None,
-        None,
-        started,
-        Instant::now(),
-        request_bytes,
-        response_bytes,
-        user_agent,
-        None,
-        StatusCode::OK,
-        None,
-    )
+    let (method, virtual_server_id, ended) = (request.method.clone(), virtual_server.id, Instant::now());
+    let (tracker, late_rows) = (state.app.audit_task_tracker.clone(), state.app.late_rows.clone());
+    write_screened_row(&tracker, late_rows, screening, &request.method, None, move |said| async move {
+        emit_screened_audit(
+            said,
+            ended,
+            &state,
+            &identity,
+            request_id,
+            &slug,
+            Some(virtual_server_id),
+            None, // upstream_server_id
+            method,
+            None, // tool_id
+            None, // prompt_id
+            None, // resource_uri
+            None, // error
+            None, // error_message
+            started,
+            ended,
+            request_bytes,
+            response_bytes,
+            user_agent,
+            None, // mcp_session_id
+            StatusCode::OK,
+            None, // policy_classification
+            None, // app_id
+            None, // detection_method
+            None, // params
+            original,
+            None, // limit_bucket
+        )
+        .await;
+    })
     .await;
 
     Response::builder()
@@ -8530,9 +8873,11 @@ struct ModernUpstreamRelay {
     method: String,
     /// Digest of the params the CLIENT sent — the bytes it will retry with.
     params_digest: String,
+    /// [`AuthCtx::approval`].
+    approval: Option<StateApproval>,
     server_info: serde_json::Value,
-    /// The call came through a merged connection, whose retry could not carry
-    /// the answer: `call` hands on the tool's arguments and nothing else.
+    /// The call came through a merged connection, which hands an upstream no
+    /// answer to a question of its own.
     merged: bool,
 }
 
@@ -8551,6 +8896,7 @@ impl ModernUpstreamRelay {
             upstream_id: upstream.id,
             method: method.to_string(),
             params_digest: auth.client_params_digest.clone(),
+            approval: auth.approval.clone(),
             server_info: auth.server_info.clone(),
             merged: auth.merged,
         }
@@ -8652,6 +8998,7 @@ impl ModernUpstreamRelay {
             &self.method,
             &self.params_digest,
             Some((self.upstream_id, required.request_state.as_deref())),
+            self.approval.as_ref(),
         ) {
             Ok(s) => s,
             Err(e) => {
@@ -10267,6 +10614,12 @@ fn policy_classification_json(r: &streamscope_core::config::tool_rules::RiskResu
     if r.not_applied {
         classification["not_applied"] = serde_json::Value::Bool(true);
     }
+    if let Some(asked) = r.asked {
+        classification["asked"] = serde_json::json!(asked);
+    }
+    if let Some(rule) = &r.rewritten_by {
+        classification["rewritten_by"] = serde_json::json!(rule);
+    }
     put_would_rewrite(
         &mut classification,
         r.would_rewrite.as_ref(),
@@ -10321,17 +10674,19 @@ fn build_mcp_audit_badges(
                 streamscope_core::audit::Phase::Request,
                 rc.tool_id.clone().or_else(|| rc.id.clone()).unwrap_or_else(|| "<unresolved>".to_string()),
             );
-        } else if rc.action == "replace" {
+        } else if rc.action == "replace" || rc.would_rewrite.is_some() {
             bb.add(streamscope_core::audit::AuditBadge::ModifiedNotApplied);
         }
     } else if let Some(rc) = policy
-        && rc.action == "replace"
+        && (rc.action == "replace" || (rc.asked == Some(AskOutcome::Approved) && rc.rewritten_by.is_some()))
     {
         // The params went upstream rewritten.
         bb.add_modified();
     }
+    // A question nobody could be asked is the policy's own block; one the person
+    // refused is theirs.
     let web_blocked = if let Some(rc) = policy
-        && rc.action == "block"
+        && (rc.action == "block" || rc.asked == Some(AskOutcome::CannotAsk))
         && !rc.not_applied
     {
         // Prefer the canonical tool_id; fall back to the rule id so the
@@ -10350,6 +10705,9 @@ fn build_mcp_audit_badges(
         bb.add_mcp_rpc_error(code);
     }
     let mut badges = bb.finish();
+    if let Some(outcome) = policy.and_then(|rc| rc.asked) {
+        badges.push(streamscope_core::audit::AuditBadge::ToolAsked { outcome });
+    }
     // The shared LLM/MCP BadgeBuilder intentionally drops WebBlocked
     // into the executor-row bucket — append it to the mcp_audit vector by
     // hand so it lands next to the generic ToolBlocked chip on a blocked
@@ -10405,7 +10763,7 @@ async fn emit_audit_with_policy(
     limit_bucket: Option<streamscope_core::middleware::rate_limit::LimitBucket>,
 ) {
     emit_screened_audit(
-        Vec::new(),
+        Found::default(),
         Instant::now(),
         state,
         identity,
@@ -10442,7 +10800,7 @@ async fn emit_audit_with_policy(
 /// withheld.
 async fn screen_one_shot(guard: &Guard, resp: &mut JsonRpcResponse) -> (Screening, Option<serde_json::Value>) {
     let whole_page = resp.whole_page.take();
-    let (mut screening, mut answered) = (Screening::Done(Vec::new()), None);
+    let (mut screening, mut answered) = (Screening::nothing(), None);
     if let Some(result) = resp.result.as_mut() {
         (screening, answered) = guard.screen(result, whole_page).await;
     }
@@ -10464,8 +10822,8 @@ fn guardrail_reader(identity: &Identity) -> streamscope_core::guardrail::Reader 
     streamscope_core::guardrail::Reader { tenant: identity.tenant_id, user: identity.user_id }
 }
 
-/// Write an answer's row with `write`, given the guardrail's badges: now when
-/// they are settled, else on a task of its own once they are, so the answer
+/// Write an answer's row with `write`, given what the guardrail says: now when
+/// that is settled, else on a task of its own once it is, so the answer
 /// does not wait for a verdict that changes nothing in it.
 async fn write_screened_row<Row>(
     tracker: &tokio_util::task::TaskTracker,
@@ -10473,19 +10831,28 @@ async fn write_screened_row<Row>(
     screening: Screening,
     method: &str,
     outcome: Option<AnsweredCode>,
-    write: impl FnOnce(Vec<streamscope_core::audit::AuditBadge>) -> Row + Send + 'static,
+    write: impl FnOnce(Found) -> Row + Send + 'static,
 ) where
     Row: Future<Output = ()> + Send + 'static,
 {
     if !screening.is_underway() {
-        write(screening.badges().await).await;
+        write(screening.said().await).await;
         return;
     }
     // The request ends here, with its answer: only its row is still to come,
     // and it is this task's, which graceful shutdown waits for.
     super::left_row::written();
     observe_answer(OutcomeCell::current().as_ref(), method, answer_reason(outcome));
-    tracker.spawn(async move { write(screening.badges_by(&late_rows.due).await).await });
+    tracker.spawn(async move { write(screening.said_by(&late_rows.due).await).await });
+}
+
+/// Join to a row's diff what the guardrail found in the answer, after what it
+/// found in the call's arguments.
+fn add_guardrail_steps(diff: &mut serde_json::Value, identity: &Identity, steps: Vec<GuardrailStepDiff>) {
+    if !steps.is_empty() {
+        let own = identity.arguments.iter().flat_map(ArgumentsRead::steps);
+        diff["guardrail_steps"] = serde_json::json!(own.chain(steps).collect::<Vec<_>>());
+    }
 }
 
 /// [`emit_audit_with_policy`] for an answer the guardrail read: `screened`
@@ -10493,7 +10860,7 @@ async fn write_screened_row<Row>(
 /// may be written later.
 #[allow(clippy::too_many_arguments)]
 async fn emit_screened_audit(
-    screened: Vec<streamscope_core::audit::AuditBadge>,
+    screened: Found,
     ended: Instant,
     state: &McpRouterState,
     identity: &Identity,
@@ -10542,13 +10909,11 @@ async fn emit_screened_audit(
         .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.mcp_account(), sid))
         .or_else(|| identity.declared_protocol_version.clone());
 
-    // Build transform_diff from the classification (if any). A bare allow
-    // result with no rule id is dropped — there's nothing operator-visible
-    // to surface.
-    let transform_diff = policy_transform_diff(policy_classification.as_ref());
+    let mut transform_diff = identity.row_diff(policy_classification.as_ref());
+    add_guardrail_steps(&mut transform_diff, identity, screened.steps);
 
-    let mut badges = build_mcp_audit_badges(policy_classification.as_ref(), error_code, identity.via_merged);
-    badges.extend(screened);
+    let mut badges = identity.row_badges(policy_classification.as_ref(), error_code);
+    badges.extend(screened.badges);
 
     let record = McpAuditRecord {
         request_id,
@@ -10654,6 +11019,8 @@ mod tests {
             tool_id: Some("web_fetch".into()),
             not_applied,
             would_rewrite: None,
+            asked: None,
+            rewritten_by: None,
         };
         let observed = super::build_mcp_audit_badges(Some(&risk(true, "block")), None, false);
         assert!(observed.iter().any(|b| matches!(b, AuditBadge::ToolBlockNotApplied { names, .. } if names == &["web_fetch"])), "{observed:?}");
@@ -10666,6 +11033,39 @@ mod tests {
         let enforced = super::build_mcp_audit_badges(Some(&risk(false, "block")), None, false);
         assert!(enforced.iter().any(|b| matches!(b, AuditBadge::ToolBlocked { .. })), "{enforced:?}");
         assert!(enforced.contains(&AuditBadge::WebBlocked), "{enforced:?}");
+    }
+
+    /// Each end of a question is badged as what it was: a block only where the
+    /// policy itself stopped the call, a rewrite only where one was sent.
+    #[test]
+    fn a_question_is_badged_with_how_it_ended() {
+        use streamscope_core::audit::AuditBadge;
+        for (outcome, blocked, modified) in [
+            (AskOutcome::Pending, false, false),
+            (AskOutcome::Approved, false, true),
+            (AskOutcome::Refused, false, false),
+            (AskOutcome::Cancelled, false, false),
+            (AskOutcome::CannotAsk, true, false),
+        ] {
+            let risk = streamscope_core::config::tool_rules::RiskResult {
+                id: Some("R-1".into()),
+                risk: "caution".into(),
+                title: None,
+                description: None,
+                action: "ask".into(),
+                pattern: None,
+                profile_id: None,
+                tool_id: None,
+                not_applied: false,
+                would_rewrite: None,
+                asked: Some(outcome),
+                rewritten_by: Some("R-2".into()),
+            };
+            let badges = super::build_mcp_audit_badges(Some(&risk), None, false);
+            assert!(badges.contains(&AuditBadge::ToolAsked { outcome }), "{badges:?}");
+            assert_eq!(badges.iter().any(|b| matches!(b, AuditBadge::ToolBlocked { .. })), blocked, "{badges:?}");
+            assert_eq!(badges.contains(&AuditBadge::Modified), modified, "{badges:?}");
+        }
     }
 
     use super::*;
@@ -11190,6 +11590,29 @@ mod tests {
         assert_eq!(modern["result"]["_meta"][modern::META_SERVER_INFO], info);
     }
 
+    /// Arguments the guardrail refused are answered the same way: a result the
+    /// model reads, with the fixed notice and nothing of the arguments.
+    #[tokio::test]
+    async fn a_call_refused_for_its_arguments_is_an_is_error_result_in_both_eras() {
+        let notice = streamscope_core::guardrail::ARGUMENTS_NOTICE;
+        for (era, result_type) in [
+            (ProtocolEra::Legacy("2025-11-25".into()), serde_json::Value::Null),
+            (ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string()), serde_json::json!("complete")),
+        ] {
+            let said = error_body(blocked_tool_call_response(
+                RpcId::Number(3.into()),
+                notice,
+                &era,
+                &serde_json::json!({"name": "vs", "version": "1"}),
+            ))
+            .await;
+            assert!(said.get("error").is_none(), "{said}");
+            assert_eq!(said["result"]["isError"], true);
+            assert_eq!(said["result"]["content"], serde_json::json!([{"type": "text", "text": notice}]));
+            assert_eq!(said["result"]["resultType"], result_type);
+        }
+    }
+
     /// A one-shot reply's HTTP status is the one its client's era mandates for its error code.
     #[tokio::test]
     async fn a_one_shot_reply_travels_with_the_status_its_era_mandates_for_its_code() {
@@ -11271,6 +11694,7 @@ mod tests {
             upstream_id: Uuid::new_v4(),
             method: "tools/call".to_string(),
             params_digest: "digest".to_string(),
+            approval: None,
             server_info: info.clone(),
             merged: false,
         };
@@ -11329,6 +11753,7 @@ mod tests {
             upstream_id: Uuid::new_v4(),
             method: "tools/call".to_string(),
             params_digest: "digest".to_string(),
+            approval: None,
             server_info: json!({"name": "gw", "version": "1"}),
             merged: false,
         };

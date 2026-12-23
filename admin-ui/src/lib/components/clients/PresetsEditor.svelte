@@ -4,6 +4,7 @@
   // <name>`). Edited as drafts and saved whole; the server checks each name
   // and document. The parent re-mounts this component when the stored value
   // changes.
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { untrack } from 'svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import TextArea from '#lib/components/forms/TextArea.svelte';
@@ -65,9 +66,7 @@
       <TextArea mono rows={6} bind:value={d.text} {disabled} aria-label="Preset document" />
     </div>
   {/each}
-  {#if error}
-    <p class="text-xs text-(--error)">{error}</p>
-  {/if}
+  <FormError message={error} />
   <div class="flex justify-between gap-2">
     <button
       onclick={add}

@@ -286,6 +286,7 @@ fn withheld_message(reason: crate::guardrail::Withheld) -> &'static str {
     use crate::guardrail::Withheld;
     match reason {
         Withheld::Injection => "the gateway's guardrail blocked your message: it, or context your client added to it, reads as a prompt-injection attempt",
+        Withheld::Policy => "the gateway's guardrail blocked your message: your organization does not allow what it, or context your client added to it, says",
         Withheld::Unavailable => {
             "the gateway's guardrail could not check your request, so it was not sent: its classifier did not answer in time; try again shortly"
         }
@@ -798,6 +799,7 @@ mod tests {
         use crate::proxy::outcome::{Origin, Reason};
         for (reason, status, kind, category, detail, origin) in [
             (Withheld::Injection, 400, "guardrail_blocked", ErrorCategory::Policy, "guardrail: injection", Origin::Gateway),
+            (Withheld::Policy, 400, "guardrail_blocked", ErrorCategory::Policy, "guardrail: policy", Origin::Gateway),
             (Withheld::Incomplete, 400, "guardrail_blocked", ErrorCategory::Policy, "guardrail: incomplete_scan", Origin::Gateway),
             (Withheld::Unavailable, 503, "guardrail_unavailable", ErrorCategory::GuardrailUnavailable, "guardrail: classifier_unavailable", Origin::Upstream),
         ] {

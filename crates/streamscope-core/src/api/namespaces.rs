@@ -79,6 +79,11 @@ impl NamespacedTools {
         }
     }
 
+    /// The flat name of every member read of `namespace`, defined or only called.
+    pub(crate) fn of_group<'a>(&'a self, namespace: &'a str) -> impl Iterator<Item = &'a str> {
+        self.members.iter().filter(move |(_, (ns, _))| ns == namespace).map(|(flat, _)| flat.as_str())
+    }
+
     /// Name the member of a call item built from a flat name: `name` becomes
     /// the member's and `namespace` is set. A name of no namespace is left as
     /// it is.
@@ -252,6 +257,21 @@ pub fn regroup(body: &mut Map<String, Value>, map: &NamespacedTools) {
             }
         }
     }
+}
+
+/// Each namespace [`regroup`] puts back — one `tools` still holds a member of —
+/// with its own object: its name, and the members (`description`, …) it was
+/// declared with. What is changed there is what the upstream gets.
+pub(crate) fn standing_mut(req: &mut ResponsesRequest) -> Vec<(String, &mut Map<String, Value>)> {
+    let map = &mut req.namespaced;
+    let mut standing: std::collections::HashSet<String> = req
+        .tools
+        .iter()
+        .flatten()
+        .filter_map(|t| map.members.get(t.function_name()?).map(|(ns, _)| ns.clone()))
+        .collect();
+    // Of two under one name the first is put back.
+    map.declared.iter_mut().filter(|(ns, _)| standing.remove(ns)).map(|(ns, own)| (ns.clone(), own)).collect()
 }
 
 /// The parts of a Responses `tool_choice` that name a tool by a `name`

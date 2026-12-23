@@ -1,8 +1,8 @@
 //! Generic profiles — named policy bundles, one per domain (`kind`).
 //!
 //! A profile is identity + the one-default invariant; its CONTENT lives
-//! per-domain in `system_settings` (tool rules tagged by `profile_id`; guardrail
-//! policy in `guardrail_profiles` keyed by profile id). A workspace selects a
+//! per-domain, in tables keyed by `profile_id` (tool rules, guardrail checks, …).
+//! A workspace selects a
 //! profile per kind (`workspace_profile_assignments`); a request resolves the
 //! workspace's profile for the relevant kind, else the kind's tenant default.
 //!
@@ -57,13 +57,16 @@ pub struct ProfileRow {
     /// the Default's, else `observe`. `null` on other kinds.
     #[schema(value_type = Option<ToolEnforcement>)]
     pub effective_tool_enforcement: Option<String>,
+    /// Shipped with the product (tool policy only). It cannot be set as the
+    /// Default; a copy of it can.
+    pub ready_made: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// List/detail shape: the profile row plus the count of content items assigned
 /// to it (tool rules for `kind='tools'`; `0` for kinds whose content isn't a
-/// rule list, e.g. guardrail, which is a single policy blob).
+/// rule list, e.g. guardrail, whose checks are a fixed set).
 #[derive(Serialize, ToSchema)]
 pub struct Profile {
     #[serde(flatten)]
@@ -71,6 +74,22 @@ pub struct Profile {
     pub profile: ProfileRow,
     /// Number of profile-specific content items (tool rules) for this profile.
     pub rule_count: i64,
+    /// The Default guardrail profile locks a check, so no workspace can be turned
+    /// Off for the guardrail. `false` on every other profile.
+    pub guardrail_locked: bool,
+}
+
+/// [`Profile::guardrail_locked`] for the profiles a response carries: the locks
+/// are read only when the Default guardrail profile is one of them.
+async fn guardrail_locked(conn: &mut Scoped, tenant_id: Uuid, rows: &[ProfileRow]) -> Result<bool, ApiError> {
+    if !rows.iter().any(holds_guardrail_locks) {
+        return Ok(false);
+    }
+    Ok(super::guardrail::GuardrailProfiles::load(conn, tenant_id).await?.locked())
+}
+
+fn holds_guardrail_locks(profile: &ProfileRow) -> bool {
+    profile.is_default && profile.kind == ProfileKind::Guardrail.as_str()
 }
 
 /// The columns of a [`ProfileRow`], its resolved mode included — one list for
@@ -82,6 +101,8 @@ macro_rules! profile_columns {
              CASE WHEN NOT standalone THEN (SELECT d.tool_enforcement FROM profiles d \
                  WHERE d.tenant_id = profiles.tenant_id AND d.kind = 'tools' AND d.is_default) END, \
              'observe') END AS effective_tool_enforcement, \
+         EXISTS(SELECT 1 FROM seeded_profiles s \
+             WHERE s.tenant_id = profiles.tenant_id AND s.profile_id = profiles.id) AS ready_made, \
          created_at, updated_at"
     };
 }
@@ -273,7 +294,7 @@ pub(crate) async fn profile_mode(
 
 /// Count of a profile's **own** content items (its diff for a Layered profile, its
 /// full set for the Default / a Standalone) — tool rules / transform programs /
-/// member experts; `0` for guardrail (a single posture struct).
+/// member experts; `0` for guardrail (a fixed set of checks).
 async fn rule_count_for(
     conn: &mut Scoped,
     tenant_id: Uuid,
@@ -315,6 +336,10 @@ pub(crate) async fn apply_profile_seed(
 ) -> Result<i64, ApiError> {
     match kind {
         ProfileKind::Tools => {
+            // A ready-made profile has a seed of its own.
+            if let Some(own) = super::tool_rules::reset_seeded_profile(conn, tenant_id, profile_id).await? {
+                return Ok(own);
+            }
             super::tool_rules::seed_rules_onto_profile(conn, tenant_id, profile_id, as_default).await
         }
         ProfileKind::Transform => {
@@ -322,13 +347,7 @@ pub(crate) async fn apply_profile_seed(
                 .await
         }
         ProfileKind::Guardrail => {
-            super::guardrail::upsert_policy(
-                conn,
-                tenant_id,
-                profile_id,
-                &streamscope_core::guardrail::GuardrailPolicy::default(),
-            )
-            .await?;
+            super::guardrail::apply_seed(conn, tenant_id, profile_id).await?;
             Ok(0)
         }
         ProfileKind::Expert => {
@@ -344,7 +363,7 @@ pub(crate) async fn apply_profile_seed(
 
 /// Deep-copy a source profile's **own** content onto `dest_id` (the per-kind copy
 /// adapter for create-from-copy). Tool rules / transform programs are cloned with
-/// fresh ids/names; guardrail copies the policy row; expert copies membership;
+/// fresh ids/names; guardrail copies the values without the locks; expert copies membership;
 /// client access copies its clients, destinations and sandbox settings.
 /// Returns the count.
 async fn copy_profile_content(
@@ -438,8 +457,8 @@ fn absorb_failed(what: &'static str) -> impl Fn(sqlx::Error) -> ApiError {
 /// `rule_id`s / names and `is_builtin` flags — that keeps the "builtins live on
 /// the Default" invariant, so seed-sync continues to refresh builtins on (and
 /// land new builtins on) whatever profile is currently the Default. For
-/// guardrail/expert there is no rule-id-keyed builtin set, so it copies; client
-/// access absorbs nothing. The
+/// expert there is no rule-id-keyed builtin set, so it copies; guardrail moves
+/// the locks and copies the values they hold; client access absorbs nothing. The
 /// outgoing Default is left holding only what the new Default already overrode
 /// (typically nothing) and is demoted to a Standalone by the caller.
 async fn absorb_base_into(
@@ -544,21 +563,7 @@ async fn absorb_base_into(
             }
         }
         ProfileKind::Guardrail => {
-            // Only when the promoted profile carries no own policy — else its own
-            // posture wins and there is nothing to inherit.
-            let has_own: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM guardrail_policies WHERE profile_id = $1)",
-            )
-            .bind(dest_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| {
-                tracing::error!("check guardrail policy: {e}");
-                ApiError::internal("failed to set default profile")
-            })?;
-            if !has_own {
-                super::guardrail::copy_policy(tx, tenant_id, base_id, dest_id).await?;
-            }
+            super::guardrail::promote(tx, tenant_id, base_id, dest_id).await?;
         }
     }
     Ok(())
@@ -606,7 +611,7 @@ pub async fn list_profiles(
     // Per-profile **own** content counts (the diff for a Layered profile, the full
     // set for the Default / a Standalone). Tools → profile-tagged rule tally;
     // transform → profile-tagged program tally; expert → member count; guardrail
-    // carries no per-profile item count (a single posture struct).
+    // carries no per-profile item count (a fixed set of checks).
     let counts: std::collections::HashMap<Uuid, i64> = match kind {
         ProfileKind::Tools => {
             let rules = load_rules(db.conn(), tenant_id).await?;
@@ -662,11 +667,13 @@ pub async fn list_profiles(
         ProfileKind::Export => super::export::rule_counts(db.conn()).await?,
         ProfileKind::Guardrail => std::collections::HashMap::new(),
     };
+    let locked = guardrail_locked(db.conn(), tenant_id, &rows).await?;
     let items: Vec<Profile> = rows
         .into_iter()
         .map(|profile| {
             let rule_count = counts.get(&profile.id).copied().unwrap_or(0);
-            Profile { profile, rule_count }
+            let guardrail_locked = locked && holds_guardrail_locks(&profile);
+            Profile { profile, rule_count, guardrail_locked }
         })
         .collect();
 
@@ -779,7 +786,8 @@ pub async fn create_profile(
         ApiError::internal("failed to create profile")
     })?;
 
-    Ok((StatusCode::CREATED, Json(Profile { profile: row, rule_count })))
+    // A new profile is never the Default, which alone holds locks.
+    Ok((StatusCode::CREATED, Json(Profile { profile: row, rule_count, guardrail_locked: false })))
 }
 
 #[utoipa::path(
@@ -813,7 +821,8 @@ pub async fn get_profile(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Jso
         Some(k) => rule_count_for(db.conn(), tenant_id, k, id).await?,
         None => 0,
     };
-    Ok(Json(Profile { profile, rule_count }))
+    let guardrail_locked = guardrail_locked(db.conn(), tenant_id, std::slice::from_ref(&profile)).await?;
+    Ok(Json(Profile { profile, rule_count, guardrail_locked }))
 }
 
 #[utoipa::path(
@@ -958,8 +967,6 @@ pub async fn delete_profile(
     mut db: TenantConn,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
-
     let row: Option<(bool, String)> =
         sqlx::query_as("SELECT is_default, kind FROM profiles WHERE id = $1")
             .bind(id)
@@ -977,9 +984,9 @@ pub async fn delete_profile(
     }
     let kind = parse_kind(&kind_str)?;
 
-    // One transaction: drop the profile's per-kind content (the delete adapter)
-    // then the row. Dependent assignments cascade (ON DELETE CASCADE), so
-    // workspaces revert to the kind's default profile.
+    // One transaction: the profile's per-kind content goes with its row.
+    // Dependent assignments cascade (ON DELETE CASCADE), so workspaces revert
+    // to the kind's default profile.
     let mut tx = db.conn().begin().await.map_err(|e| {
         tracing::error!("delete profile (begin): {e}");
         ApiError::internal("failed to delete profile")
@@ -992,7 +999,10 @@ pub async fn delete_profile(
             // row is deleted below. The Default profile's rules are untouched.
         }
         ProfileKind::Guardrail => {
-            super::guardrail::remove_policy(&mut tx, tenant_id, id).await?;
+            // Its checks and its policy row are dropped by their `profile_id`
+            // FKs (ON DELETE CASCADE) when the row is deleted below. Deleting
+            // them first would take their row locks before the profile's, the
+            // other way round from `guardrail::lock_profiles`.
         }
         ProfileKind::Transform => {
             // This profile's programs are dropped by the `transform_programs.profile_id`
@@ -1056,6 +1066,7 @@ pub async fn delete_profile(
     params(("id" = Uuid, Path, description = "Profile id")),
     responses(
         (status = 200, description = "Default set", body = ActionResponse),
+        (status = 400, description = "A ready-made profile; or a guardrail profile that follows the Default would be left with a question and no detector (`setting_invalid`)", body = ApiErrorResponse),
         (status = 404, description = "Not found", body = ApiErrorResponse),
         (status = 409, description = "Another profile was set as default at the same time", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
@@ -1064,6 +1075,7 @@ pub async fn delete_profile(
 )]
 pub async fn set_default_profile(
     mut db: TenantConn,
+    axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
     let tenant_id = db.tenant_uuid();
@@ -1080,6 +1092,24 @@ pub async fn set_default_profile(
         return Err(ApiError::not_found("profile not found", ApiErrorCode::ProfileNotFound));
     };
     let kind = parse_kind(&kind_str)?;
+    // The Default's rules move to the profile that takes its place, and from it to
+    // the next: a ready-made profile would lose its own on the way.
+    let ready_made: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM seeded_profiles WHERE tenant_id = $1 AND profile_id = $2)",
+    )
+    .bind(tenant_id)
+    .bind(id)
+    .fetch_one(db.conn())
+    .await
+    .map_err(|e| {
+        tracing::error!("set default profile (ready-made): {e}");
+        ApiError::internal("failed to set default profile")
+    })?;
+    if ready_made {
+        return Err(choice_unsupported(
+            "a ready-made profile cannot be the Default: create a profile as a copy of it, set the copy as the Default, and set the Default to Enforce",
+        ));
+    }
 
     // Clear the current default for this (tenant, kind) then set the new one, in
     // one transaction — the one-default partial-unique index forbids two defaults
@@ -1093,9 +1123,17 @@ pub async fn set_default_profile(
     // complete, self-contained base. For tools/transform this MOVES the rows
     // (keeping the canonical `rule_id`s / `is_builtin` so seed-sync keeps
     // refreshing builtins on the Default — the "builtins live on the Default"
-    // invariant); for guardrail/expert it copies; client access absorbs nothing.
+    // invariant); for expert it copies; for guardrail the locks move with the
+    // values they hold; client access absorbs nothing.
     // Runs for any target (Layered or Standalone) so the builtin home always
     // follows the Default.
+    //
+    // The guardrail lock comes first: which profile is the Default is read under
+    // it, so no lock is set on the old one after its locks have moved.
+    let guardrail_before = match kind {
+        ProfileKind::Guardrail => Some(super::guardrail::lock_profiles(&mut tx, tenant_id).await?),
+        _ => None,
+    };
     let old_default = default_profile_id(&mut tx, tenant_id, kind).await?;
     // A tool policy's mode moves with the base, as its rules do: the new
     // Default runs in the old Default's mode, so no workspace following the
@@ -1186,10 +1224,22 @@ pub async fn set_default_profile(
     if kind == ProfileKind::ClientAccess {
         super::client_access_profiles::release_assignments(&mut tx, tenant_id, id).await?;
     }
+    // After the Default has changed: the Layered profiles follow the new one.
+    let guardrail_after = match kind {
+        ProfileKind::Guardrail => Some(super::guardrail::project_previous_release(&mut tx, tenant_id).await?),
+        _ => None,
+    };
+    if let (Some(before), Some(after)) = (&guardrail_before, &guardrail_after) {
+        super::guardrail::refuse_unasked(&mut tx, tenant_id, before, after).await?;
+    }
     tx.commit().await.map_err(|e| {
         tracing::error!("set default profile (commit): {e}");
         ApiError::internal("failed to set default profile")
     })?;
+
+    if let (Some(before), Some(after)) = (&guardrail_before, &guardrail_after) {
+        audit_sink.record(before.audit_view(id).as_ref(), after.audit_view(id).as_ref());
+    }
 
     // A tool profile takes the base's mode: say so when its workspaces change.
     let changed_to = base_mode
@@ -1216,6 +1266,7 @@ pub async fn set_default_profile(
     params(("id" = Uuid, Path, description = "Profile id")),
     responses(
         (status = 200, description = "Profile reset to seed", body = ActionResponse),
+        (status = 400, description = "A Layered profile; or a guardrail profile that follows the Default would be left with a question and no detector (`setting_invalid`)", body = ApiErrorResponse),
         (status = 404, description = "Not found", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -1223,6 +1274,7 @@ pub async fn set_default_profile(
 )]
 pub async fn reset_profile_to_seed(
     mut db: TenantConn,
+    axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
     let tenant_id = db.tenant_uuid();
@@ -1257,15 +1309,33 @@ pub async fn reset_profile_to_seed(
         tracing::error!("reset profile (begin): {e}");
         ApiError::internal("failed to reset profile")
     })?;
+    let guardrail_before = match kind {
+        ProfileKind::Guardrail => Some(super::guardrail::lock_profiles(&mut tx, tenant_id).await?),
+        _ => None,
+    };
     let count = apply_profile_seed(&mut tx, tenant_id, kind, id, is_default).await?;
+    let guardrail_after = match kind {
+        ProfileKind::Guardrail => Some(super::guardrail::GuardrailProfiles::load(&mut tx, tenant_id).await?),
+        _ => None,
+    };
+    if let (Some(before), Some(after)) = (&guardrail_before, &guardrail_after) {
+        super::guardrail::refuse_unasked(&mut tx, tenant_id, before, after).await?;
+    }
     tx.commit().await.map_err(|e| {
         tracing::error!("reset profile (commit): {e}");
         ApiError::internal("failed to reset profile")
     })?;
 
+    let mut message = "profile reset to seed";
+    if let (Some(before), Some(after)) = (&guardrail_before, &guardrail_after) {
+        audit_sink.record(before.audit_view(id).as_ref(), after.audit_view(id).as_ref());
+        if is_default && before.locked() {
+            message = "profile reset to seed; its locks are removed";
+        }
+    }
     Ok(Json(
         ActionResponse::ok()
-            .with_message("profile reset to seed")
+            .with_message(message)
             .with_impact(super::ActionImpact { items_restored: Some(count), ..Default::default() }),
     ))
 }

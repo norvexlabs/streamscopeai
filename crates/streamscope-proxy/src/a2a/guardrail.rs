@@ -3,18 +3,18 @@
 //! content.
 //!
 //! **Request** (`screen_request`) — the message the caller is about to send to a
-//! third party. Injection screening rides the tenant's `scan_inbound` flag and
-//! PII rides `pii.scan_request`, exactly as on the LLM inbound hop: the same
-//! toggles, the same fail-mode, the same placeholder wording. This is the DLP
+//! third party, screened by the checks of [`Checkpoint::UserMessages`], as what
+//! a user writes to a model is: the same modes, the same on-error, the same
+//! placeholder wording. This is the DLP
 //! surface — an agent about to hand a customer's data to an outside agent.
 //!
 //! **Reply** (`screen_reply`) — the remote agent's answer and the artifacts it
 //! produced. This is the surface A2A exists to defend: the caller will fold that
 //! reply straight into its own model's context, so a hostile (or itself-
 //! compromised) peer agent gets a prompt-injection channel into the caller's LLM.
-//! It is screened whenever the guardrail is active — like fetched web content,
-//! and for the same reason — on its own [`GuardrailSurface::A2aAgent`] surface so
-//! a finding names the agent it came from.
+//! It is screened by the checks of [`Checkpoint::AgentContent`], on its own
+//! [`GuardrailSurface::A2aAgent`] surface so a finding names the agent it came
+//! from.
 //!
 //! **Streaming enforces nothing.** The pump forwards each chunk the moment it
 //! arrives, so by the time a verdict on the reply exists those bytes are already
@@ -30,8 +30,8 @@ use streamscope_core::a2a::domain::{self, PartsSlot, TextSlot};
 use streamscope_core::a2a::model::A2aPart;
 use streamscope_core::audit::badge::AuditBadge;
 use streamscope_core::guardrail::{
-    run_enforce, run_observe, run_pii_enforce, run_pii_observe, GuardrailInput, GuardrailSettings, Reader,
-    GuardrailSurface,
+    run_checks, run_pii, Checkpoint, GuardrailInput, GuardrailSettings, GuardrailSurface, InjectionCheck, PiiCheck,
+    Reader,
 };
 use streamscope_core::proxy::content::GuardrailStepDiff;
 
@@ -155,20 +155,15 @@ pub async fn screen_request(
     texts: &mut [TextSlot],
     agent_slug: &str,
 ) -> GuardrailOutcome {
-    let injection_on = settings.is_active() && settings.scan_inbound;
-    let pii_on = settings.pii.enabled && settings.pii.scan_request;
     screen(
-        settings,
+        settings.reads(Checkpoint::UserMessages),
+        GuardrailSurface::Inbound,
+        settings.pii(Checkpoint::UserMessages),
+        GuardrailSurface::Inbound,
         reader,
         slots,
         texts,
         agent_slug,
-        injection_on,
-        GuardrailSurface::Inbound,
-        pii_on,
-        GuardrailSurface::Inbound,
-        settings.enforces(),
-        settings.pii.enforces(),
     )
     .await
 }
@@ -183,83 +178,53 @@ pub async fn screen_reply(
     agent_slug: &str,
     enforce_allowed: bool,
 ) -> GuardrailOutcome {
-    let injection_on = settings.is_active();
-    let pii_on = settings.pii.enabled && settings.pii.scan_response;
-    screen(
-        settings,
-        reader,
-        slots,
-        texts,
-        agent_slug,
-        injection_on,
-        GuardrailSurface::A2aAgent,
-        pii_on,
-        GuardrailSurface::Response,
-        enforce_allowed && settings.enforces(),
-        enforce_allowed && settings.pii.enforces(),
-    )
-    .await
+    let read_for = settings.reads(Checkpoint::AgentContent);
+    let pii = settings.pii(Checkpoint::AgentContent);
+    let (read_for, pii) = if enforce_allowed {
+        (read_for, pii)
+    } else {
+        (read_for.into_iter().map(|check| check.observed()).collect(), pii.map(|check| check.observed()))
+    };
+    screen(read_for, GuardrailSurface::A2aAgent, pii, GuardrailSurface::Response, reader, slots, texts, agent_slug).await
 }
 
-/// The shared body of both hops: one batched injection round-trip, then the
+/// The shared body of both hops: what detectors read it for, at once, then the
 /// in-process PII pass, folding both into a single outcome.
 #[allow(clippy::too_many_arguments)]
 async fn screen(
-    settings: &GuardrailSettings,
+    read_for: Vec<InjectionCheck>,
+    read_surface: GuardrailSurface,
+    pii: Option<PiiCheck>,
+    pii_surface: GuardrailSurface,
     reader: Reader,
     slots: &mut [PartsSlot],
     texts: &mut [TextSlot],
     agent_slug: &str,
-    injection_on: bool,
-    injection_surface: GuardrailSurface,
-    pii_on: bool,
-    pii_surface: GuardrailSurface,
-    injection_enforces: bool,
-    pii_enforces: bool,
 ) -> GuardrailOutcome {
     let mut out = GuardrailOutcome::default();
-    if !injection_on && !pii_on {
-        return out;
-    }
-
-    if injection_on {
-        // Prose only: the classifier reads natural language.
+    if !read_for.is_empty() {
+        // Prose only: a detector reads natural language.
         let prose = inputs(slots, texts, agent_slug, true);
-        if !prose.is_empty() {
-            if injection_enforces {
-                if let Some(eo) = run_enforce(settings, &prose, injection_surface, reader).await {
-                    out.modified |= apply_rewrites(slots, texts, &eo.strips);
-                    out.steps.extend(eo.steps);
-                    out.badges.extend(eo.badges);
-                }
-            } else if let Some(oo) = run_observe(settings, &prose, injection_surface, reader).await {
-                out.steps.extend(oo.steps);
-                out.badges.extend(oo.badges);
-            }
+        if let Some(found) = run_checks(&read_for, &prose, read_surface, reader).await {
+            out.modified |= apply_rewrites(slots, texts, &found.strips);
+            out.steps.extend(found.steps);
+            out.badges.extend(found.badges);
         }
     }
 
-    if pii_on {
+    if let Some(check) = pii {
         // Every string, metadata leaves included — a customer's details are just
         // as gone whether they left in the prose or in a metadata field. Re-read
         // after the injection pass: a withheld part now carries its placeholder,
         // and scanning that is both harmless and correct — it is what the peer
         // will see.
         let all = inputs(slots, texts, agent_slug, false);
-        if !all.is_empty() {
-            if pii_enforces {
-                if let Some(eo) = run_pii_enforce(&settings.pii, &all, pii_surface) {
-                    out.modified |= apply_rewrites(slots, texts, &eo.redactions);
-                    out.steps.extend(eo.steps);
-                    out.badges.extend(eo.badges);
-                }
-            } else if let Some(oo) = run_pii_observe(&settings.pii, &all, pii_surface) {
-                out.steps.extend(oo.steps);
-                out.badges.extend(oo.badges);
-            }
+        if let Some(found) = run_pii(&check, &all, pii_surface) {
+            out.modified |= apply_rewrites(slots, texts, &found.redactions);
+            out.steps.extend(found.steps);
+            out.badges.extend(found.badges);
         }
     }
-
     out
 }
 
@@ -319,7 +284,7 @@ pub fn capture_has_unreadable_event(events: &[serde_json::Value]) -> bool {
 /// before reporting an incomplete scan — a tenant that screens nothing should not
 /// be told its scan was incomplete.
 pub fn screens_reply(settings: &GuardrailSettings) -> bool {
-    settings.is_active() || (settings.pii.enabled && settings.pii.scan_response)
+    !settings.reads(Checkpoint::AgentContent).is_empty() || settings.pii(Checkpoint::AgentContent).is_some()
 }
 
 /// The finding that says "the scan did not see all of this".
@@ -340,6 +305,8 @@ pub fn incomplete_capture(agent_slug: &str) -> GuardrailOutcome {
         }],
         steps: vec![GuardrailStepDiff {
             call_id: None,
+            detector: None,
+            question: None,
             tool_use_id: String::new(),
             name: "guardrail:classifier".to_string(),
             phase: streamscope_core::audit::Phase::Response,
@@ -430,12 +397,47 @@ mod tests {
         let settings = GuardrailSettings::default();
         let mut s = slots("anything");
         let mut t = Vec::new();
-        // No classifier URL configured ⇒ `is_active()` is false; PII default-on
-        // scans the request but finds nothing in this prose.
+        // No detector ⇒ no injection check; the PII one, on by
+        // default, scans the request but finds nothing in this prose.
         let out = screen_request(&settings, Reader { tenant: uuid::Uuid::nil(), user: uuid::Uuid::nil() }, &mut s, &mut t, "agent-x").await;
         assert!(out.badges.is_empty());
         assert!(out.steps.is_empty());
         assert!(!out.modified);
+    }
+
+    /// A reply follows the checks of an agent's content, never a model's
+    /// response's, and one already sent is only recorded.
+    #[tokio::test]
+    async fn a_reply_follows_the_agents_own_check() {
+        use streamscope_core::guardrail::checks::{settle, GuardrailProfileOwn, Place, StoredCheck};
+        use streamscope_core::guardrail::{CheckKind, CheckMode};
+        let with = |at: Checkpoint| {
+            let own = GuardrailProfileOwn {
+                checks: vec![StoredCheck {
+                    check: at.as_str().to_string(),
+                    kind: CheckKind::Pii.as_str().to_string(),
+                    mode: Some(CheckMode::Enforce),
+                    on_error: None,
+                    locked: false,
+                    steps: vec![],
+                }],
+                ..Default::default()
+            };
+            GuardrailSettings::resolve(&Default::default(), &settle(Some(&own), None, Place::Standalone), &Default::default())
+        };
+        let reader = Reader { tenant: uuid::Uuid::nil(), user: uuid::Uuid::nil() };
+        for (at, enforce_allowed, found, masked) in [
+            (Checkpoint::AgentContent, true, true, true),
+            (Checkpoint::AgentContent, false, true, false),
+            (Checkpoint::ModelResponses, true, false, false),
+        ] {
+            let settings = with(at);
+            let mut s = slots("write to jane.doe@example.com");
+            let out = screen_reply(&settings, reader, &mut s, &mut Vec::new(), "agent-x", enforce_allowed).await;
+            assert_eq!((screens_reply(&settings), !out.steps.is_empty()), (found, found), "{at:?}");
+            assert_eq!(out.modified, masked, "{at:?} {enforce_allowed}");
+            assert_eq!(domain::slots_text(&s).contains("REDACTED"), masked, "{at:?} {enforce_allowed}");
+        }
     }
 
     #[test]

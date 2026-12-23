@@ -53,9 +53,10 @@ pub fn build_in(home: &Path, spec: &LaunchSpec, scratch: &Path) -> AllowList {
     // Profile grants are resolved and filtered against SECRET_DENY: Landlock is
     // allow-only, so a secret inside a granted tree cannot be taken back by any
     // deny — it has to be kept out of the grant. (The project root and `/tmp`
-    // are the user's own choice and are not filtered: a project at `$HOME`
-    // would otherwise be refused outright. The scratch dir is one the run
-    // created empty.)
+    // are the user's own choice and are not filtered: a project is never
+    // the home folder or one above it, which hold every secret folder
+    // (`crate::places::check`). The scratch dir is one the run created
+    // empty.)
     if let Some(agent) = profiles::agent_for(&spec.command) {
         rw.extend(granted_dirs(home, agent.state_dirs, &deny));
     }

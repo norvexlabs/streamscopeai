@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { askOutcomeLabel } from '#lib/askOutcome.js';
   import type { components } from '#lib/generated/api-types.js';
   import { formatDuration, formatBytes, formatDateTime } from '#lib/formatters.js';
   import { page } from '$app/state';
@@ -7,13 +8,14 @@
 
   let slug = $derived(page.params.slug ?? '');
   import Badge from '#lib/components/Badge.svelte';
-  import { dedupeBadgesByCode, guardrailsOfBadges } from '#lib/badges.js';
+  import { dedupeBadgesByCode, guardrailsOfCall } from '#lib/badges.js';
   import CopyButton from '#lib/components/CopyButton.svelte';
   import ExportRequestButton from '#lib/components/export/ExportRequestButton.svelte';
   import RunField from '#lib/components/audit/RunField.svelte';
   import DetailField from '#lib/components/audit/DetailField.svelte';
   import MetricChip from '#lib/components/audit/MetricChip.svelte';
   import StatusPill from '#lib/components/audit/StatusPill.svelte';
+  import GuardrailBanner from '#lib/components/events/GuardrailBanner.svelte';
   import McpCallEvent from '#lib/components/events/McpCallEvent.svelte';
   import { isSelfScoped, portalWorkspace, workspaceQuery } from '#lib/selfScoped.js';
   import { pageHidden } from '#lib/portalPages.svelte.js';
@@ -96,7 +98,7 @@
         );
         if (cancelled) return;
         programCalls = rows
-          .flatMap((r) => (r.kind === 'mcp' ? [{ ...eventOf(r), guardrails: guardrailsOfBadges(r.badges, r.tool_id ?? '') }] : []))
+          .flatMap((r) => (r.kind === 'mcp' ? [{ ...eventOf(r), guardrails: guardrailsOfCall(r.transform_diff?.guardrail_steps, r.badges, r.tool_id ?? '') }] : []))
           .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
       } catch {
         if (!cancelled) programCallsFailed = true;
@@ -123,6 +125,7 @@
     switch (action) {
       case 'block':
         return 'bg-(--error-bg) border-(--error)/30 text-(--error)';
+      case 'ask':
       case 'replace':
         return 'bg-(--warning-bg) border-(--warning-border) text-(--warning)';
       case 'classify':
@@ -277,7 +280,9 @@
           <span class="px-2 py-0.5 rounded-sm text-[10px] font-medium border {actionClasses(diff.policy_classification.not_applied ? 'replace' : diff.policy_classification.action)}">
             {diff.policy_classification.action}
           </span>
-          {#if diff.policy_classification.not_applied}
+          {#if diff.policy_classification.asked}
+            <span class="text-[11px] text-(--text-primary)">{askOutcomeLabel(diff.policy_classification.asked)}</span>
+          {:else if diff.policy_classification.not_applied}
             <span class="text-[9px] uppercase font-semibold text-(--warning)">{m.conv_not_applied()}</span>
           {/if}
           {#if diff.policy_classification.tool_id}
@@ -302,6 +307,9 @@
         {#if diff.policy_classification.description}
           <div class="text-xs text-(--text-secondary)">{diff.policy_classification.description}</div>
         {/if}
+        {#if diff.policy_classification.rewritten_by}
+          <div class="text-xs text-(--text-secondary)">{m.browse_detail_rewritten_by({ rule: diff.policy_classification.rewritten_by })}</div>
+        {/if}
         {#if diff.policy_classification.would_rewrite}
           <div class="text-[10px] font-semibold uppercase tracking-wider text-(--warning)">{m.browse_detail_would_rewrite()}</div>
           <pre class="text-[11px] font-mono text-(--text-secondary) whitespace-pre-wrap break-all max-h-48 overflow-y-auto">{JSON.stringify(diff.policy_classification.would_rewrite, null, 2)}</pre>
@@ -310,6 +318,12 @@
         {/if}
       </div>
     {/if}
+
+    {#each diff.guardrail_steps ?? [] as step, i (i)}
+      <div class="border-t border-(--border)">
+        <GuardrailBanner guardrail={step} onToolCall />
+      </div>
+    {/each}
 
     {#if diff.mcp_stream}
       <div class="flex flex-wrap items-center gap-3 text-[11px]">

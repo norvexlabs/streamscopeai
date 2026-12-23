@@ -402,7 +402,7 @@
             </span>
           </label>
           {#if pasteError}
-            <p class="text-xs text-(--error-text)" data-testid="local-server-paste-error">{pasteError}</p>
+            <FormError message={pasteError} data-testid="local-server-paste-error" />
           {:else if pasteNote}
             <p class="text-xs text-(--text-secondary)" data-testid="local-server-paste-note">{pasteNote}</p>
           {/if}
@@ -579,7 +579,7 @@
       <button
         type="button"
         data-testid="local-server-save"
-        class="rounded-lg bg-(--accent) px-3 py-2 text-sm font-medium text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50"
+        class="btn-primary px-3"
         disabled={saving}
         onclick={save}
       >

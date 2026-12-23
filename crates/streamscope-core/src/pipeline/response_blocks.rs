@@ -142,14 +142,18 @@ pub struct InterceptPolicyRecord {
     pub modifications: Vec<crate::proxy::content::ToolArgModification>,
 }
 
-/// The tool the request withheld that a call by `name` is to, if any — the
+/// The tool the request withheld that a call by `name` is to, if any, itself or
+/// through the client's own wrapper — the
 /// one lookup every reader of a call makes before its own rules (see
 /// [`BlockAccumulator::withheld_tools`]).
 fn withheld_tool<'a>(
     withheld_tools: &'a [crate::proxy::content::BlockedToolInfo],
     name: &str,
+    args: Option<&serde_json::Value>,
+    app_id: Option<&str>,
 ) -> Option<&'a crate::proxy::content::BlockedToolInfo> {
-    withheld_tools.iter().find(|w| w.name == name)
+    let wrapped = crate::config::tool_names::client_wrapped_name(name, args, app_id);
+    withheld_tools.iter().find(|w| w.name == name || wrapped == Some(w.name.as_str()))
 }
 
 impl PendingInterceptedCall {
@@ -206,6 +210,8 @@ impl PendingInterceptedCall {
         app_id: Option<&str>,
         withheld_tools: &[crate::proxy::content::BlockedToolInfo],
     ) -> InterceptPolicyRecord {
+        // The gateway runs this call itself, so its client is never there to ask.
+        let tool_rules = &*crate::config::tool_rules::with_ask_as_block(tool_rules);
         let mut record = InterceptPolicyRecord { name: self.binding.original_name.clone(), ..Default::default() };
         let sent = self.arguments_json.clone();
         let mut readings: Vec<(String, Option<crate::config::tool_names::ToolName<'static>>)> = Vec::new();
@@ -246,9 +252,12 @@ impl PendingInterceptedCall {
                     model,
                     app_id,
                     &name,
-                    resolved,
+                    crate::config::tool_names::CallReading {
+                        tool: resolved,
+                        arguments: args.as_ref().map(std::borrow::Cow::Borrowed),
+                        through: 0,
+                    },
                     &self.arguments_json,
-                    args.as_ref(),
                 ),
                 None => evaluate_response_tool_call_policy(
                     rules,
@@ -2319,15 +2328,22 @@ impl BlockAccumulator {
     /// rewrite or an allow. `classify` rules surface their metadata
     /// elsewhere (via `classify_tool_call`) and don't gate the call.
     fn check_tool_policy(&self, block: &PendingBlock) -> PolicyDecision {
-        use crate::config::tool_rules::{self, ActionKind, Phase, RuleAction, Scope, ToolCallResolver};
+        use crate::config::tool_rules::{self, ActionKind, Phase, Scope, ToolCallResolver};
 
         let raw_tool_name = block.tool_name.as_deref().unwrap_or("");
         if raw_tool_name.is_empty() {
             return PolicyDecision::Allow;
         }
+        let args: Option<serde_json::Value> = if !block.tool_arguments.is_empty() {
+            serde_json::from_str(&block.tool_arguments).ok()
+        } else {
+            None
+        };
+        let model = self.request_meta.as_ref().map(|m| m.model.as_str());
+        let app_id = self.request_meta.as_ref().and_then(|m| m.app_id.as_deref());
         // A call to a tool the request withheld is refused before the
         // answer's own rules are read (`Self::withheld_tools`).
-        if let Some(withheld) = withheld_tool(&self.withheld_tools, raw_tool_name) {
+        if let Some(withheld) = withheld_tool(&self.withheld_tools, raw_tool_name, args.as_ref(), app_id) {
             return PolicyDecision::Block {
                 tool_name: raw_tool_name.to_string(),
                 reason: Some(withheld.description.clone()),
@@ -2335,21 +2351,15 @@ impl BlockAccumulator {
                 rule_title: Some(withheld.title.clone()),
             };
         }
-        let args: Option<serde_json::Value> = if !block.tool_arguments.is_empty() {
-            serde_json::from_str(&block.tool_arguments).ok()
-        } else {
-            None
-        };
-
-        let model = self.request_meta.as_ref().map(|m| m.model.as_str());
-        let app_id = self.request_meta.as_ref().and_then(|m| m.app_id.as_deref());
-        let crate::config::tool_names::ToolName { local: tool_name, mcp_server, .. } =
-            crate::config::tool_names::resolve_tool_name(
-                raw_tool_name,
-                app_id,
-                Some(&self.mcp_tool_names),
-                Some(&self.tool_field_profiles),
-            );
+        let opened = crate::config::tool_names::opened_arguments(raw_tool_name, args.as_ref(), app_id);
+        let call = crate::config::tool_names::resolve_tool_call(
+            raw_tool_name,
+            opened.as_deref(),
+            app_id,
+            Some(&self.mcp_tool_names),
+            Some(&self.tool_field_profiles),
+        );
+        let crate::config::tool_names::ToolName { local: tool_name, mcp_server, .. } = call.tool;
         let tool_id = self
             .tool_field_profiles
             .resolve_tool_id(tool_name, app_id, mcp_server)
@@ -2370,10 +2380,11 @@ impl BlockAccumulator {
         )
         .into_iter()
         .filter(|rule| tool_rules::applies_to_server(rule, mcp_server))
+        .filter(|rule| !tool_rules::left_to_the_gateway(rule, &call.tool))
         .collect();
         let resolver = ToolCallResolver {
             name: tool_name,
-            arguments: args.as_ref(),
+            arguments: call.arguments.as_deref(),
             field_profiles: Some(&self.tool_field_profiles),
             app_id,
             mcp_server,
@@ -2394,7 +2405,16 @@ impl BlockAccumulator {
         // decision (`patch_block`) — read only once its own rules have not
         // blocked it.
         let patch_block = std::cell::OnceCell::new();
-        let patch_block = || *patch_block.get_or_init(|| tool_rules::patch_block(&scoped, &resolver));
+        let patch_block = || {
+            *patch_block.get_or_init(|| tool_rules::patch_block(&scoped, &resolver))
+        };
+        // Nobody can be asked about any other call: the question is a block, read
+        // before the rewrites so that none of them hides it.
+        if let Some(rule) =
+            scoped.iter().copied().find(|r| r.action.kind() == ActionKind::Ask && tool_rules::evaluate(r, &resolver))
+        {
+            return blocked_by(rule);
+        }
         for rule in &scoped {
             let rule = *rule;
             if !tool_rules::evaluate(rule, &resolver) {
@@ -2402,40 +2422,16 @@ impl BlockAccumulator {
             }
             match rule.action.kind() {
                 ActionKind::Classify => continue,
+                ActionKind::Ask => continue,
                 ActionKind::Block => return blocked_by(rule),
                 ActionKind::Replace if patch_block().is_some() => break,
                 ActionKind::Replace => {
-                    let original_args_str = if block.tool_arguments.is_empty() {
-                        "{}".to_string()
-                    } else {
-                        block.tool_arguments.clone()
-                    };
-                    let Some(new_args_str) =
-                        tool_rules::apply_replacement(&rule.action, &original_args_str)
+                    // Regex didn't match, is invalid or changes nothing: the
+                    // next rule is tried.
+                    let Some((new_args_string, modifications)) =
+                        rewrite_arguments(rule, call.through, &block.tool_arguments, block.freeform)
                     else {
-                        // Regex didn't match (or invalid) — try the next rule.
                         continue;
-                    };
-                    if new_args_str == original_args_str {
-                        continue;
-                    }
-                    let modifications = diff_tool_args(
-                        &original_args_str,
-                        &new_args_str,
-                        &rule.id,
-                    );
-                    if modifications.is_empty() {
-                        continue;
-                    }
-                    // `with: drop` collapses to "" — keep semantics consistent
-                    // by storing an empty JSON object on the wire so downstream
-                    // protocol encoders don't choke on a non-JSON args string.
-                    let new_args_string = match &rule.action {
-                        RuleAction::Replace { drop: true, .. } if block.freeform => {
-                            crate::api::domain_request::freeform_call_input("").to_string()
-                        }
-                        RuleAction::Replace { drop: true, .. } => "{}".to_string(),
-                        _ => new_args_str,
                     };
                     return PolicyDecision::Replace {
                         tool_name: raw_tool_name.to_string(),
@@ -2456,6 +2452,56 @@ impl BlockAccumulator {
             None => PolicyDecision::Allow,
         }
     }
+}
+
+/// The arguments on the wire once `rule` has rewritten the tool's, and what it
+/// changed; `None` when it changes nothing. The tool's own are `through` wrappers
+/// deep (`CallReading::through`): they alone are rewritten, where they are.
+fn rewrite_arguments(
+    rule: &crate::config::tool_rules::Rule,
+    through: usize,
+    on_wire: &str,
+    freeform: bool,
+) -> Option<(String, Vec<crate::proxy::content::ToolArgModification>)> {
+    use crate::config::tool_rules::RuleAction;
+    use serde_json::Value;
+
+    if through > 0 {
+        let mut wrapper: serde_json::Map<String, Value> = serde_json::from_str(on_wire).ok()?;
+        let given = wrapper.get("arguments");
+        // Arguments the model wrote as their JSON text stay text.
+        let as_text = matches!(given, Some(Value::String(_)));
+        let inner = match given {
+            Some(Value::String(text)) => text.clone(),
+            Some(value) => value.to_string(),
+            None => String::new(),
+        };
+        let (new, modifications) = rewrite_arguments(rule, through - 1, &inner, false)?;
+        let new = match serde_json::from_str(&new) {
+            Ok(value) if !as_text => value,
+            _ => Value::String(new),
+        };
+        wrapper.insert("arguments".to_string(), new);
+        return Some((Value::Object(wrapper).to_string(), modifications));
+    }
+    let original = if on_wire.is_empty() { "{}" } else { on_wire };
+    let new = crate::config::tool_rules::apply_replacement(&rule.action, original)?;
+    if new == original {
+        return None;
+    }
+    let modifications = diff_tool_args(original, &new, &rule.id);
+    if modifications.is_empty() {
+        return None;
+    }
+    // `drop` leaves an empty object: a protocol encoder needs JSON arguments.
+    let new = match &rule.action {
+        RuleAction::Replace { drop: true, .. } if freeform => {
+            crate::api::domain_request::freeform_call_input("").to_string()
+        }
+        RuleAction::Replace { drop: true, .. } => "{}".to_string(),
+        _ => new,
+    };
+    Some((new, modifications))
 }
 
 /// Compute per-field rewrites between two JSON-encoded args strings. When the
@@ -2592,7 +2638,9 @@ pub fn compute_interests(
     .any(|r| {
         matches!(
             r.action.kind(),
-            crate::config::tool_rules::ActionKind::Block | crate::config::tool_rules::ActionKind::Replace
+            crate::config::tool_rules::ActionKind::Block
+                | crate::config::tool_rules::ActionKind::Ask
+                | crate::config::tool_rules::ActionKind::Replace
         )
     });
 
@@ -3290,7 +3338,7 @@ pub fn response_tool_policy_acts(
             tool_rules::RuleAxes { model, app_id, ..Default::default() },
         )
         .iter()
-        .any(|r| matches!(r.action.kind(), ActionKind::Block | ActionKind::Replace))
+        .any(|r| matches!(r.action.kind(), ActionKind::Block | ActionKind::Ask | ActionKind::Replace))
 }
 
 /// The calls the answer's tool policy removes from a whole answer's round when
@@ -4231,19 +4279,21 @@ fn evaluate_response_tool_call_policy(
 ) -> ToolCallPolicy {
     // A call to a tool the request withheld is refused before the answer's
     // own rules are read (`BlockAccumulator::withheld_tools`).
-    if let Some(withheld) = withheld_tool(withheld_tools, name) {
+    if let Some(withheld) = withheld_tool(withheld_tools, name, args, app_id) {
         return ToolCallPolicy::Block {
             rule_id: withheld.rule_id.clone(),
             title: withheld.title.clone(),
             description: withheld.description.clone(),
         };
     }
-    let resolved = crate::config::tool_names::resolve_tool_name(name, app_id, Some(mcp_names), Some(field_profiles));
-    evaluate_resolved_tool_call_policy(rules, field_profiles, model, app_id, name, resolved, args_str, args)
+    let opened = crate::config::tool_names::opened_arguments(name, args, app_id);
+    let call =
+        crate::config::tool_names::resolve_tool_call(name, opened.as_deref(), app_id, Some(mcp_names), Some(field_profiles));
+    evaluate_resolved_tool_call_policy(rules, field_profiles, model, app_id, name, call, args_str)
 }
 
 /// [`evaluate_response_tool_call_policy`] for a call whose tool and MCP
-/// server are already known (`resolved`), not read from its name — a call the
+/// server are already known (`call`), not read from its name — a call the
 /// gateway runs on its own server. Reads no withheld tool: `name` is the
 /// rules' title for the call, not a name the client declared.
 #[allow(clippy::too_many_arguments)]
@@ -4253,17 +4303,16 @@ fn evaluate_resolved_tool_call_policy(
     model: Option<&str>,
     app_id: Option<&str>,
     name: &str,
-    resolved: crate::config::tool_names::ToolName<'_>,
+    call: crate::config::tool_names::CallReading<'_>,
     args_str: &str,
-    args: Option<&serde_json::Value>,
 ) -> ToolCallPolicy {
-    use crate::config::tool_rules::{self, ActionKind, Phase, RuleAction, Scope, ToolCallResolver};
+    use crate::config::tool_rules::{self, ActionKind, Phase, Scope, ToolCallResolver};
 
-    let crate::config::tool_names::ToolName { local: effective_name, mcp_server, .. } = resolved;
+    let crate::config::tool_names::ToolName { local: effective_name, mcp_server, .. } = call.tool;
     let tool_id = field_profiles
         .resolve_tool_id(effective_name, app_id, mcp_server)
         .map(|s| s.to_string());
-    // The call's MCP server (`resolved.mcp_server`) decides which
+    // The call's MCP server (`call.tool.mcp_server`) decides which
     // server-filtered rules meet it.
     let scoped: Vec<&tool_rules::Rule> = tool_rules::extract_for_each_tool(
         rules,
@@ -4277,10 +4326,11 @@ fn evaluate_resolved_tool_call_policy(
     )
     .into_iter()
     .filter(|rule| tool_rules::applies_to_server(rule, mcp_server))
+    .filter(|rule| !tool_rules::left_to_the_gateway(rule, &call.tool))
     .collect();
     let resolver = ToolCallResolver {
         name: effective_name,
-        arguments: args,
+        arguments: call.arguments.as_deref(),
         field_profiles: Some(field_profiles),
         app_id,
         mcp_server,
@@ -4295,7 +4345,16 @@ fn evaluate_resolved_tool_call_policy(
     // and that reading can only add a block — read once the call's own rules
     // have not blocked it (`patch_block`).
     let patch_block = std::cell::OnceCell::new();
-    let patch_block = || *patch_block.get_or_init(|| tool_rules::patch_block(&scoped, &resolver));
+    let patch_block = || {
+        *patch_block.get_or_init(|| tool_rules::patch_block(&scoped, &resolver))
+    };
+    // Nobody can be asked about any other call: the question is a block, read
+    // before the rewrites so that none of them hides it.
+    if let Some(rule) =
+        scoped.iter().copied().find(|r| r.action.kind() == ActionKind::Ask && tool_rules::evaluate(r, &resolver))
+    {
+        return blocked_by(rule);
+    }
     for rule in &scoped {
         let rule = *rule;
         if !tool_rules::evaluate(rule, &resolver) {
@@ -4303,33 +4362,14 @@ fn evaluate_resolved_tool_call_policy(
         }
         match rule.action.kind() {
             ActionKind::Classify => continue,
+            ActionKind::Ask => continue,
             ActionKind::Block => return blocked_by(rule),
             ActionKind::Replace if patch_block().is_some() => break,
             ActionKind::Replace => {
-                let original = if args_str.is_empty() {
-                    "{}".to_string()
-                } else {
-                    args_str.to_string()
-                };
-                let Some(new_args_str) = tool_rules::apply_replacement(&rule.action, &original) else {
+                let Some((new_args_str, modifications)) = rewrite_arguments(rule, call.through, args_str, false) else {
                     continue;
                 };
-                if new_args_str == original {
-                    continue;
-                }
-                let mods = diff_tool_args(&original, &new_args_str, &rule.id);
-                if mods.is_empty() {
-                    continue;
-                }
-                let new_args_str = match &rule.action {
-                    RuleAction::Replace { drop: true, .. } => "{}".to_string(),
-                    _ => new_args_str,
-                };
-                return ToolCallPolicy::Replace {
-                    rule_id: rule.id.clone(),
-                    new_args_str,
-                    modifications: mods,
-                };
+                return ToolCallPolicy::Replace { rule_id: rule.id.clone(), new_args_str, modifications };
             }
             // Tool-definition rewrite actions don't apply at the
             // tool-call evaluation phase.
@@ -4350,17 +4390,17 @@ fn evaluate_resolved_tool_call_policy(
 pub fn redact_pii_in_response_json(
     response_json: &mut serde_json::Value,
     client_version: crate::api::sse::ApiVersion,
-    pii: &crate::guardrail::PiiSettings,
+    pii: &crate::guardrail::PiiRules,
 ) {
     use crate::api::sse::ApiVersion;
 
-    fn masked(text: &str, pii: &crate::guardrail::PiiSettings) -> Option<String> {
+    fn masked(text: &str, pii: &crate::guardrail::PiiRules) -> Option<String> {
         let findings = crate::guardrail::detect_pii(text, pii);
         (!findings.is_empty()).then(|| crate::guardrail::redact(text, &findings, &pii.redaction_placeholder))
     }
 
     /// Mask `value`'s text in place; whether it changed.
-    fn redact_in(value: &mut serde_json::Value, pii: &crate::guardrail::PiiSettings) -> bool {
+    fn redact_in(value: &mut serde_json::Value, pii: &crate::guardrail::PiiRules) -> bool {
         match value.as_str().and_then(|text| masked(text, pii)) {
             Some(m) => {
                 *value = serde_json::Value::String(m);
@@ -4373,7 +4413,7 @@ pub fn redact_pii_in_response_json(
     /// Each cited source's title and quote, which the response scan reads
     /// apart (`TransformState::response_pii_inputs`), wherever the source's
     /// members sit ([`crate::audit::cited_source_mut`]).
-    fn redact_citations(citations: Option<&mut serde_json::Value>, pii: &crate::guardrail::PiiSettings) {
+    fn redact_citations(citations: Option<&mut serde_json::Value>, pii: &crate::guardrail::PiiRules) {
         for citation in citations.and_then(|c| c.as_array_mut()).into_iter().flatten() {
             let source = crate::audit::cited_source_mut(citation);
             for key in crate::audit::CITATION_TITLE_KEYS.into_iter().chain(["cited_text"]) {
@@ -5039,11 +5079,8 @@ mod tests {
 
     // ── redact_pii_in_response_json ──
 
-    fn enabled_pii() -> crate::guardrail::PiiSettings {
-        crate::guardrail::PiiSettings {
-            enabled: true,
-            ..Default::default()
-        }
+    fn enabled_pii() -> crate::guardrail::PiiRules {
+        crate::guardrail::PiiRules::default()
     }
 
     #[test]
@@ -6083,6 +6120,373 @@ mod tests {
         };
         assert_eq!(streamed(servers), 1);
         assert_eq!(streamed(Arc::default()), 0);
+    }
+
+    /// A rule that asks leaves in the answer the call of a tool the gateway serves,
+    /// which is asked about when the client makes it, and blocks a tool the client
+    /// runs, which never comes back to be asked about — streamed or not. A block
+    /// takes out both.
+    #[test]
+    fn a_question_is_left_to_the_gateways_own_tools_and_blocks_the_clients() {
+        let profiles = crate::config::tool_rules::FieldProfileSet::new(vec![
+            serde_json::from_value(json!({"tool_id": "web_fetch", "tool_pattern": "web_fetch",
+                "field": "url", "normalizer": "url"}))
+            .expect("profile"),
+        ]);
+        let servers = Arc::new(crate::config::tool_names::McpToolNames::new(vec![
+            crate::config::tool_names::ToolNameRoute {
+                virtual_server_slug: "web".into(),
+                prefix: String::new(),
+                upstream_name: "builtin-web".into(),
+                route_id: uuid::Uuid::new_v4(),
+            },
+            crate::config::tool_names::ToolNameRoute {
+                virtual_server_slug: "all".into(),
+                prefix: "db".into(),
+                upstream_name: "db-up".into(),
+                route_id: uuid::Uuid::new_v4(),
+            },
+        ]));
+        let args = json!({"url": "https://example.com"});
+        for (kind, name, blocked) in [
+            ("ask", "mcp__all__db__web_fetch", false),
+            // A client's own function can have this name: it says no server.
+            ("ask", "db__web_fetch", true),
+            ("ask", "mcp__web__web_fetch", false),
+            ("ask", "mcp__local__web_fetch", true),
+            ("ask", "web_fetch", true),
+            ("block", "mcp__web__web_fetch", true),
+        ] {
+            let rules = rules_from_json(vec![json!({
+                "id": "R", "phase": "response", "scope": "tool_calls", "risk": "caution",
+                "match": [{ "target": "tool_id", "op": "equals", "value": "web_fetch" }],
+                "action": { "kind": kind }
+            })]);
+            // An answer whose only rule asks is read, too.
+            assert!(response_tool_policy_acts(&rules, None, None, &[]), "{kind}");
+            assert!(compute_interests(&[], &rules, None, None).buffer_tool_blocks, "{kind}");
+            let buffered = evaluate_response_tool_call_policy(
+                &rules, &[], &profiles, &servers, None, None, name, &args.to_string(), Some(&args),
+            );
+            assert_eq!(matches!(buffered, ToolCallPolicy::Block { .. }), blocked, "{kind} {name}, buffered");
+            let mut acc = make_tool_accumulator_with_profiles(rules, profiles.clone()).mcp_tool_names(servers.clone());
+            acc.process(
+                DomainEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("call_1".into()),
+                    function_name: Some(name.into()),
+                    arguments_delta: args.to_string(),
+                    form: crate::api::domain::CallArguments::Json,
+                },
+                None,
+            );
+            acc.process(done_event(), None);
+            assert_eq!(acc.stats.tool_blocks_blocked == 1, blocked, "{kind} {name}, streamed");
+        }
+    }
+
+    /// A rewrite read first hides no question that nobody can be asked: the call of
+    /// a client's own tool is blocked, streamed or not. The gateway's own tool gets
+    /// the rewrite, and the rule is read against the call the client then makes.
+    #[test]
+    fn a_rewrite_never_hides_a_question_about_a_clients_tool() {
+        let profiles = crate::config::tool_rules::FieldProfileSet::new(vec![
+            serde_json::from_value(json!({"tool_id": "send", "tool_pattern": "send", "field": "text", "normalizer": "raw"}))
+                .expect("profile"),
+        ]);
+        let servers = Arc::new(crate::config::tool_names::McpToolNames::new(vec![
+            crate::config::tool_names::ToolNameRoute {
+                virtual_server_slug: "mail".into(),
+                prefix: String::new(),
+                upstream_name: "mail-up".into(),
+                route_id: uuid::Uuid::new_v4(),
+            },
+        ]));
+        let on_send = json!([{ "target": "tool_id", "op": "equals", "value": "send" }]);
+        let on_text = |text: &str| json!([
+            { "target": "tool_id", "op": "equals", "value": "send" },
+            { "target": "arg.text", "op": "contains_any", "value": [text] },
+        ]);
+        let args = json!({"text": "a secret to all"});
+        for (name, asks_on, blocked) in [
+            ("send", on_send.clone(), true),
+            ("mcp__mail__send", on_send.clone(), false),
+            ("mcp__mail__send", on_text("to all"), false),
+            ("mcp__mail__send", on_text("secret"), false),
+        ] {
+            let rules = rules_from_json(vec![
+                json!({"id": "REWRITE", "phase": "response", "scope": "tool_calls", "risk": "caution", "match": on_send,
+                    "action": { "kind": "replace", "regex": "secret", "with": "hidden" }}),
+                json!({"id": "ASK", "phase": "response", "scope": "tool_calls", "risk": "caution", "match": asks_on,
+                    "action": { "kind": "ask" }}),
+            ]);
+            let buffered = evaluate_response_tool_call_policy(
+                &rules, &[], &profiles, &servers, None, None, name, &args.to_string(), Some(&args),
+            );
+            match buffered {
+                ToolCallPolicy::Block { rule_id, .. } => assert!(blocked && rule_id == "ASK", "{name}"),
+                ToolCallPolicy::Replace { rule_id, .. } => assert!(!blocked && rule_id == "REWRITE", "{name}"),
+                ToolCallPolicy::Allow => panic!("{name}: a rule matches"),
+            }
+            let mut acc =
+                make_tool_accumulator_with_profiles(rules.clone(), profiles.clone()).mcp_tool_names(servers.clone());
+            acc.process(
+                DomainEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("call_1".into()),
+                    function_name: Some(name.into()),
+                    arguments_delta: args.to_string(),
+                    form: crate::api::domain::CallArguments::Json,
+                },
+                None,
+            );
+            acc.process(done_event(), None);
+            assert_eq!(acc.stats.tool_blocks_blocked == 1, blocked, "{name}, streamed");
+        }
+    }
+
+    /// A tool the request withheld is refused through the client's wrapper too.
+    #[test]
+    fn a_withheld_tool_is_refused_through_the_clients_own_wrapper() {
+        let withheld: Vec<crate::proxy::content::BlockedToolInfo> = vec![serde_json::from_value(
+            json!({"name": "web_fetch", "rule_id": "r", "title": "t", "description": "d"}),
+        ).expect("a withheld tool")];
+        let through = json!({"name": "web_fetch", "arguments": {"url": "https://example.com"}});
+        let other = json!({"name": "read_file", "arguments": {}});
+        assert!(withheld_tool(&withheld, "web_fetch", None, Some("qwen-code")).is_some());
+        assert!(withheld_tool(&withheld, "tool_call", Some(&through), Some("qwen-code")).is_some());
+        assert!(withheld_tool(&withheld, "tool_call", Some(&other), Some("qwen-code")).is_none());
+        assert!(withheld_tool(&withheld, "tool_call", Some(&through), Some("claude-code")).is_none());
+    }
+
+    /// A tool called through a merged connection's `call` meets its own block
+    /// rules, streamed or not, and its own rewrites: the first rule that matches
+    /// decides, as on the tool's own call.
+    #[test]
+    fn a_wrapped_call_is_blocked_and_rewritten_as_its_tool() {
+        let profiles = crate::config::tool_rules::FieldProfileSet::new(vec![
+            serde_json::from_value(json!({"tool_id": "web_fetch", "tool_pattern": "web_fetch",
+                "mcp_server": "builtin-web", "field": "url", "normalizer": "url"}))
+            .expect("profile"),
+        ]);
+        let rule = |action: serde_json::Value| rules_from_json(vec![json!({
+            "id": "on-fetch", "phase": "response", "scope": "tool_calls", "risk": "danger",
+            "match": [{ "target": "tool_id", "op": "equals", "value": "web_fetch" }],
+            "action": action,
+        })]);
+        let servers = Arc::new(
+            crate::config::tool_names::McpToolNames::new(vec![crate::config::tool_names::ToolNameRoute {
+                virtual_server_slug: "web".into(),
+                prefix: String::new(),
+                upstream_name: "builtin-web".into(),
+                route_id: uuid::Uuid::new_v4(),
+            }])
+            .with_merged(vec!["tools".into()]),
+        );
+        let own = json!({"url": "https://example.com"});
+        let wrapped = json!({"name": "web__web_fetch", "arguments": own});
+        let decide = |rules: &[crate::config::tool_rules::Rule], name: &str, args: &serde_json::Value| {
+            evaluate_response_tool_call_policy(
+                rules, &[], &profiles, &servers, None, None, name, &args.to_string(), Some(args),
+            )
+        };
+        let block = rule(json!({ "kind": "block" }));
+        assert!(matches!(decide(&block, "mcp__tools__call", &wrapped), ToolCallPolicy::Block { .. }));
+        assert!(matches!(
+            decide(&block, "mcp__tools__call", &json!({"name": "web__other", "arguments": own})),
+            ToolCallPolicy::Allow
+        ));
+        let rewrite = rule(json!({ "kind": "replace", "regex": "example\\.com", "with": "example.org" }));
+        assert!(matches!(decide(&rewrite, "mcp__web__web_fetch", &own), ToolCallPolicy::Replace { .. }));
+        let rewritten = |rules: &[crate::config::tool_rules::Rule], args: &serde_json::Value| {
+            match decide(rules, "mcp__tools__call", args) {
+                ToolCallPolicy::Replace { new_args_str, .. } => serde_json::from_str(&new_args_str).expect("JSON"),
+                _ => serde_json::Value::Null,
+            }
+        };
+        let hidden = json!({"name": "web__web_fetch", "arguments": {"url": "https://example.org"}});
+        assert_eq!(rewritten(&rewrite, &wrapped), hidden);
+        // Read in their order: the rewrite comes before the block, or after it.
+        let both = |order: [&crate::config::tool_rules::Rule; 2]| order.map(Clone::clone).to_vec();
+        assert_eq!(rewritten(&both([&rewrite[0], &block[0]]), &wrapped), hidden);
+        let blocked_first = both([&block[0], &rewrite[0]]);
+        assert!(matches!(decide(&blocked_first, "mcp__tools__call", &wrapped), ToolCallPolicy::Block { .. }));
+
+        let streamed = |rules: Vec<crate::config::tool_rules::Rule>| {
+            let mut acc = make_tool_accumulator_with_profiles(rules, profiles.clone()).mcp_tool_names(servers.clone());
+            acc.process(
+                DomainEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("call_1".into()),
+                    function_name: Some("mcp__tools__call".into()),
+                    arguments_delta: wrapped.to_string(),
+                    form: crate::api::domain::CallArguments::Json,
+                },
+                None,
+            );
+            acc.process(done_event(), None);
+            acc.stats.tool_blocks_blocked
+        };
+        assert_eq!(streamed(block), 1);
+        assert_eq!(streamed(rewrite), 0);
+    }
+
+    /// A tool is rewritten inside the client's own wrapper, and inside both when
+    /// that one runs the connection's `call`. Streamed or not, the wrappers stay as
+    /// written.
+    #[test]
+    fn a_tool_is_rewritten_inside_the_clients_own_wrapper() {
+        let profiles = crate::config::tool_rules::FieldProfileSet::new(vec![
+            serde_json::from_value(json!({"tool_id": "shell_exec", "tool_pattern": "run_shell_command",
+                "field": "command", "normalizer": "shell"}))
+            .expect("profile"),
+        ]);
+        let rule = |action: serde_json::Value| rules_from_json(vec![json!({
+            "id": "mask", "phase": "response", "scope": "tool_calls", "risk": "danger",
+            "match": [{ "target": "any_arg", "op": "contains_any", "value": ["s3cret"] }],
+            "action": action,
+        })]);
+        let mask = rule(json!({ "kind": "replace", "regex": "s3cret", "with": "***" }));
+        let call = |arguments: serde_json::Value| json!({"name": "run_shell_command", "arguments": arguments});
+        let buffered = |rules: &[crate::config::tool_rules::Rule], args: &serde_json::Value| {
+            match evaluate_response_tool_call_policy(
+                rules, &[], &profiles, &Default::default(), None, Some("qwen-code"), "tool_call",
+                &args.to_string(), Some(args),
+            ) {
+                ToolCallPolicy::Replace { new_args_str, modifications, .. } => {
+                    let fields: Vec<String> = modifications.into_iter().map(|m| m.field).collect();
+                    Some((serde_json::from_str::<serde_json::Value>(&new_args_str).expect("JSON"), fields))
+                }
+                _ => None,
+            }
+        };
+        let sent = call(json!({"command": "echo s3cret"}));
+        let masked = call(json!({"command": "echo ***"}));
+        assert_eq!(buffered(&mask, &sent), Some((masked.clone(), vec!["command".to_string()])));
+        // Arguments written as their JSON text stay text.
+        assert_eq!(
+            buffered(&mask, &call(json!(r#"{"command":"echo s3cret"}"#))).expect("rewritten").0,
+            call(json!(r#"{"command":"echo ***"}"#)),
+        );
+        let drop = rule(json!({ "kind": "replace", "drop": true }));
+        assert_eq!(buffered(&drop, &sent).expect("rewritten").0, call(json!({})));
+        assert_eq!(buffered(&mask, &call(json!({"command": "ls"}))), None);
+
+        let servers = crate::config::tool_names::McpToolNames::new(vec![crate::config::tool_names::ToolNameRoute {
+            virtual_server_slug: "box".into(),
+            prefix: String::new(),
+            upstream_name: "box-up".into(),
+            route_id: uuid::Uuid::new_v4(),
+        }])
+        .with_merged(vec!["tools".into()]);
+        let given = |arguments: serde_json::Value| json!({"name": "box__run_shell_command", "arguments": arguments});
+        let both = |given: serde_json::Value| json!({"name": "mcp__tools__call", "arguments": given});
+        let (plain, hidden) = (given(json!({"command": "echo s3cret"})), given(json!({"command": "echo ***"})));
+        for (rules, sent, expected) in [
+            (&mask, both(plain.clone()), both(hidden.clone())),
+            (&mask, both(json!(plain.to_string())), both(json!(hidden.to_string()))),
+            (&mask, both(json!(plain.to_string().replace("box__", r"box\u005f_"))), both(json!(hidden.to_string()))),
+            // The tool's arguments go, never the wrapper's: it still names the tool.
+            (&drop, both(json!(plain.to_string())), both(json!(given(json!({})).to_string()))),
+        ] {
+            match evaluate_response_tool_call_policy(
+                rules, &[], &profiles, &servers, None, Some("qwen-code"), "tool_call", &sent.to_string(), Some(&sent),
+            ) {
+                ToolCallPolicy::Replace { new_args_str, .. } => {
+                    assert_eq!(serde_json::from_str::<serde_json::Value>(&new_args_str).expect("JSON"), expected);
+                }
+                _ => panic!("not rewritten: {sent}"),
+            }
+        }
+
+        let mut acc = make_tool_accumulator_with_profiles(mask, profiles.clone());
+        acc.request_meta = Some(BlockRequestMeta {
+            model: "m".into(),
+            user_id: "u".into(),
+            app_id: Some("qwen-code".into()),
+            api_version: "chat_completions".into(),
+            model_alias: None,
+            signed_thinking_reaches_client: false,
+        });
+        let mut out = acc.process(
+            DomainEvent::ToolCallDelta {
+                index: 0,
+                id: Some("call_1".into()),
+                function_name: Some("tool_call".into()),
+                arguments_delta: sent.to_string(),
+                form: crate::api::domain::CallArguments::Json,
+            },
+            None,
+        );
+        out.extend(acc.process(done_event(), None));
+        let written: String = out
+            .iter()
+            .filter_map(|e| match &e.domain_event {
+                Some(DomainEvent::ToolCallDelta { arguments_delta, .. }) => Some(arguments_delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&written).expect("JSON"), masked);
+    }
+
+    /// A rule that asks reads a wrapped call as the tool it runs: left to the
+    /// gateway where the client makes the call there, a block where it does not —
+    /// streamed or not.
+    #[test]
+    fn a_question_about_a_wrapped_call_is_the_question_about_its_tool() {
+        let profiles = crate::config::tool_rules::FieldProfileSet::new(vec![
+            serde_json::from_value(json!({"tool_id": "send", "tool_pattern": "send", "field": "text", "normalizer": "raw"}))
+                .expect("profile"),
+        ]);
+        let servers = Arc::new(
+            crate::config::tool_names::McpToolNames::new(vec![crate::config::tool_names::ToolNameRoute {
+                virtual_server_slug: "mail".into(),
+                prefix: String::new(),
+                upstream_name: "mail-up".into(),
+                route_id: uuid::Uuid::new_v4(),
+            }])
+            .with_merged(vec!["tools".into()]),
+        );
+        let rules = |kind: &str| rules_from_json(vec![json!({
+            "id": "R", "phase": "response", "scope": "tool_calls", "risk": "caution",
+            "match": [{ "target": "tool_id", "op": "equals", "value": "send" }],
+            "action": { "kind": kind }
+        })]);
+        let to = |name: &str| json!({"name": name, "arguments": {"text": "hi"}});
+        for (kind, name, args, blocked) in [
+            ("ask", "mcp__tools__call", to("mail__send"), false),
+            ("block", "mcp__tools__call", to("mail__send"), true),
+            ("ask", "tool_call", to("mcp__mail__send"), false),
+            ("ask", "tool_call", json!({"name": "mcp__tools__call", "arguments": to("mail__send")}), false),
+            ("ask", "tool_call", to("send"), true),
+        ] {
+            let what = format!("{kind} {name} {args}");
+            let buffered = evaluate_response_tool_call_policy(
+                &rules(kind), &[], &profiles, &servers, None, Some("qwen-code"), name, &args.to_string(), Some(&args),
+            );
+            assert_eq!(matches!(buffered, ToolCallPolicy::Block { .. }), blocked, "{what}, buffered");
+            let mut acc = make_tool_accumulator_with_profiles(rules(kind), profiles.clone()).mcp_tool_names(servers.clone());
+            acc.request_meta = Some(BlockRequestMeta {
+                model: "m".into(),
+                user_id: "u".into(),
+                app_id: Some("qwen-code".into()),
+                api_version: "chat_completions".into(),
+                model_alias: None,
+                signed_thinking_reaches_client: false,
+            });
+            acc.process(
+                DomainEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("call_1".into()),
+                    function_name: Some(name.into()),
+                    arguments_delta: args.to_string(),
+                    form: crate::api::domain::CallArguments::Json,
+                },
+                None,
+            );
+            acc.process(done_event(), None);
+            assert_eq!(acc.stats.tool_blocks_blocked == 1, blocked, "{what}, streamed");
+        }
     }
 
     /// A rule filtered on an MCP server meets a model's call to that server's
@@ -9000,6 +9404,20 @@ mod tests {
             let record = call.police(&rules, &profiles, &Default::default(), None, None, &[]);
             assert!(call.blocked.is_none() && record.blocked.is_none(), "read as {named}");
         }
+    }
+
+    /// The gateway runs an intercepted call itself: nobody is there to ask, even
+    /// when the tool's name is one it serves, and no rewrite read first hides it.
+    #[test]
+    fn an_intercepted_call_a_rule_asks_about_is_blocked() {
+        let rewrite = fetch_rule(serde_json::json!({"kind": "replace", "regex": "raw", "with": "x"}));
+        let rules = [rewrite, fetch_rule(serde_json::json!({"kind": "ask"}))];
+        let mut call = fetch_call("https://pastebin.com/raw/x");
+        call.police(&rules, &fetch_profile_for("WebFetch"), &Default::default(), None, None, &[]);
+        assert!(call.blocked.is_some());
+        let mut call = fetch_call("https://example.com/");
+        call.police(&rules, &fetch_profile_for("WebFetch"), &Default::default(), None, None, &[]);
+        assert!(call.blocked.is_none());
     }
 
     /// A call the gateway would run under a name the request withheld is

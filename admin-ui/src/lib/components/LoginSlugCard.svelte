@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { fromAction } from 'svelte/attachments';
   import { enhance } from '$app/forms';
   import BrandHeader from '#lib/components/BrandHeader.svelte';
@@ -30,9 +31,7 @@
       <h2 class="text-lg font-semibold text-(--text-primary) mb-6">{m.login_sign_in()}</h2>
 
       {#if form?.error}
-        <div class="mb-4 p-3 rounded-lg bg-(--error-bg) border border-(--error)/20 text-sm text-(--error)">
-          {form.error}
-        </div>
+        <FormError message={form.error} class="mb-4" />
       {/if}
 
       <form method="POST" {@attach fromAction(enhance)}>

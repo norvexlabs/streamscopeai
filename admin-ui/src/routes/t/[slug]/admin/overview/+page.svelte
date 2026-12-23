@@ -261,7 +261,7 @@
     const counted = platformDisk.used_bytes + platformDisk.available_bytes;
     return counted > 0 ? (platformDisk.used_bytes * 100) / counted : undefined;
   });
-  const storageValue = $derived(storageUsedPct != null ? `${storageUsedPct.toFixed(0)}%` : '—');
+  const storageValue = $derived(storageUsedPct != null ? `${storageUsedPct.toFixed(0)}%` : '--');
   const storageSubtitle = $derived.by(() => {
     if (!platformDisk) return platformPressure ? 'Disk size unknown' : 'Host service not running';
     return `${formatBytes(platformDisk.used_bytes)} / ${formatBytes(platformDisk.total_bytes)}`;
@@ -312,7 +312,7 @@
       ? `${memoryPressure.pct.toFixed(0)}%`
       : memoryPressure
         ? formatBytes(memoryPressure.used)
-        : '—',
+        : '--',
   );
   const memorySubtitle = $derived.by(() => {
     if (!memoryPressure) return !edgesLoaded ? undefined : edges.length === 0 ? 'No edges connected' : 'No limit reported';

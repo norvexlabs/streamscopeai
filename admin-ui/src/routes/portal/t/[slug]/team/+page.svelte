@@ -491,6 +491,7 @@
           type="text"
           bind:value={search}
           placeholder={msg.portal_team_search_placeholder()}
+          aria-label={msg.portal_team_search_placeholder()}
           class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-sm text-(--text-primary) placeholder:text-(--text-secondary) focus:outline-hidden focus:border-(--accent) w-56"
         />
       {/if}
@@ -531,6 +532,7 @@
               <td class="px-6 py-3 text-right">
                 <button
                   onclick={() => toggleMember(m.user_id)}
+                  aria-expanded={selectedMemberId === m.user_id}
                   class="text-xs text-(--accent) hover:underline"
                 >{selectedMemberId === m.user_id ? msg.portal_team_hide_keys() : msg.portal_team_manage_keys()}</button>
               </td>

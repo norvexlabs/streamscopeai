@@ -38,6 +38,7 @@ pub mod auth;
 pub mod cgroup;
 pub mod config;
 pub mod crypto;
+pub mod decision;
 pub mod edge_wire;
 pub mod error;
 pub mod extension_http;

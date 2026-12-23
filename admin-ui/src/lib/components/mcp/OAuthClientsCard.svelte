@@ -1,4 +1,7 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import { formatDate } from '#lib/formatters.js';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import type { components } from '#lib/generated/api-types.js';
   import Copyable from '#lib/components/Copyable.svelte';
 
@@ -47,20 +50,16 @@
     </div>
     <button
       type="button"
-      class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) rounded-lg text-sm font-medium ml-4 shrink-0"
+      class="btn-primary ml-4 shrink-0"
       onclick={onOpenNew}>+ Register</button>
   </div>
 
   <!-- Error -->
-  {#if oauthClientsError}
-    <div class="m-4 bg-(--error-bg) border border-(--error-border) rounded-lg p-3 text-sm text-(--error-text)">
-      {oauthClientsError}
-    </div>
-  {/if}
+  <FormError message={oauthClientsError} class="m-4" />
 
   <!-- Body -->
   {#if oauthClientsLoading}
-    <div class="px-6 py-8 text-sm text-(--text-secondary)">Loading…</div>
+    <div class="px-6 py-4"><Skeleton /></div>
   {:else if oauthClients.length === 0}
     <!-- Empty state with discoverability copy -->
     <div class="px-6 py-12 text-center">
@@ -75,7 +74,7 @@
       </p>
       <button
         type="button"
-        class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) rounded-lg text-sm font-medium"
+        class="btn-primary"
         onclick={onOpenNew}>+ Register</button>
     </div>
   {:else}
@@ -114,7 +113,7 @@
                 </ul>
               {/if}
             </td>
-            <td class="px-5 py-2.5 text-xs text-(--text-secondary)">{new Date(c.created_at).toLocaleDateString()}</td>
+            <td class="px-5 py-2.5 text-xs text-(--text-secondary)">{formatDate(c.created_at)}</td>
             <td class="px-5 py-2.5 text-right whitespace-nowrap">
               <button type="button" class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium mr-3" onclick={() => onOpenEdit(c)}>Edit</button>
               <button type="button" class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm font-medium" onclick={() => onDelete(c)}>Delete</button>

@@ -1,5 +1,6 @@
 <script lang="ts">
   // One upstream server: its replica endpoints and which models each serves.
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode, isOverridableUpstreamError, orphanedRoutes } from '#lib/api-helpers.js';
   import { goto } from '$app/navigation';
@@ -40,6 +41,7 @@
   import Copyable from '#lib/components/Copyable.svelte';
   import HelpTooltip from '#lib/components/HelpTooltip.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import StatusChip from '#lib/components/StatusChip.svelte';
@@ -130,7 +132,6 @@
   let savingSettings = $state(false);
   let settingsError = $state('');
   let settingsErrorCode = $state<string | null>(null);
-  let savingAutoSync = $state(false);
   let autoSync = $state(false);
   let deleteOpen = $state(false);
   let deleting = $state(false);
@@ -249,19 +250,19 @@
     await load(id);
   }
 
-  async function saveAutoSync(next: boolean) {
-    savingAutoSync = true;
+  async function saveAutoSync(next: boolean): Promise<boolean> {
+    const saved = id;
     const { error } = await adminApi.PATCH('/api/v1/admin/servers/{id}', {
       params: { path: { id } },
       body: { auto_sync_enabled: next, force: true },
     });
-    savingAutoSync = false;
     if (error) {
-      autoSync = !next;
       toast.error('Failed to change auto-sync', { body: extractError(error) });
-      return;
+      return false;
     }
-    await load(id);
+    void load(id);
+    // The page may show another server by now: its switch is not this one's.
+    return id === saved;
   }
 
   async function deleteServer() {
@@ -655,7 +656,10 @@
 </script>
 
 {#if loading}
-  <div class="p-8 text-sm text-(--text-secondary)">Loading…</div>
+  <div class="p-8 space-y-6">
+    <Skeleton variant="card" count={1} rounded="rounded-xl" />
+    <Skeleton count={6} />
+  </div>
 {:else if loadError || !server}
   <div class="p-8">
     <EmptyState title="Server not available" body={loadError || 'This server does not exist.'} />
@@ -748,7 +752,7 @@
                    are the endpoints, and the primary is simply the first. -->
               <FormField label="Address">
                 <div class="flex items-baseline gap-2 flex-wrap px-2.5 py-1.5 rounded-lg border border-(--border) bg-(--bg-primary)/50">
-                  <span class="font-mono text-xs text-(--text-primary) break-all">{primaryUrl || '—'}</span>
+                  <span class="font-mono text-xs text-(--text-primary) break-all">{primaryUrl || '--'}</span>
                   <TagBadge color="blue">Primary</TagBadge>
                   <button
                     onclick={() => (tab.current = 'endpoints')}
@@ -822,7 +826,7 @@
               onclick={() => saveSettings()}
               disabled={savingSettings || !settingsDirty || !form.name.trim() || addressMissing}
               data-testid="save-server"
-              class="px-4 py-1.5 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) text-sm font-medium rounded-lg transition-colors disabled:opacity-50"
+              class="btn-primary py-1.5"
             >{savingSettings ? 'Saving…' : settingsDirty ? 'Save server' : 'Saved'}</button>
           </div>
 
@@ -845,8 +849,7 @@
                 label="Auto-sync models"
                 description="Periodically re-discover this server's models and keep a same-named mirror downstream in sync. Off makes it a manual server — no discovery, and you build the downstream yourself."
                 bind:value={autoSync}
-                saving={savingAutoSync}
-                onValueChange={saveAutoSync}
+                save={saveAutoSync}
               />
               {#if lastSync && !lastSync.ok}
                 <Callout severity="error" title="The last discovery run failed">
@@ -966,7 +969,7 @@
                           <span class="text-(--warning-text)">{e.last_discovery?.reason ?? 'no answer'}</span>
                         {/if}
                       {:else}
-                        —
+                        --
                       {/if}
                     </td>
                     <td class="px-4 py-2 text-right whitespace-nowrap">
@@ -1239,13 +1242,11 @@
             </div>
           {/if}
 
-          {#if schedError}
-            <Callout severity="error" title="Could not save">{schedError}</Callout>
-          {/if}
+          <FormError message={schedError} />
           <button
             onclick={saveScheduling}
             disabled={savingSched}
-            class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) text-sm font-medium rounded-lg transition-colors disabled:opacity-50"
+            class="btn-primary px-3 py-1.5"
             data-testid="save-scheduling"
           >
             {savingSched ? 'Saving…' : 'Save QoS settings'}
@@ -1291,11 +1292,11 @@
         </Callout>
       {/if}
     {/if}
-    {#if addError}<p class="text-xs text-(--error-text)">{addError}</p>{/if}
+    <FormError message={addError} />
   </div>
   {#snippet footer()}
     <button onclick={() => (addOpen = false)} class="px-4 py-2 text-sm text-(--text-secondary)">Cancel</button>
-    <button onclick={saveAdd} disabled={adding || !addUrl.trim()} class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium disabled:opacity-50">
+    <button onclick={saveAdd} disabled={adding || !addUrl.trim()} class="btn-primary">
       {adding ? 'Adding…' : addForce ? 'Save anyway' : 'Add endpoint'}
     </button>
   {/snippet}
@@ -1322,11 +1323,11 @@
         <NumberInput id="edit-endpoint-waiting" bind:value={editWaiting} min={0} placeholder={server?.waiting_threshold != null ? `${server.waiting_threshold} (server)` : 'server value'} />
       </FormField>
     </div>
-    {#if editError}<p class="text-xs text-(--error-text)">{editError}</p>{/if}
+    <FormError message={editError} />
   </div>
   {#snippet footer()}
     <button onclick={() => (editing = null)} class="px-4 py-2 text-sm text-(--text-secondary)">Cancel</button>
-    <button onclick={saveEdit} disabled={saving || !editUrl.trim()} class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium disabled:opacity-50">
+    <button onclick={saveEdit} disabled={saving || !editUrl.trim()} class="btn-primary">
       {saving ? 'Saving…' : editForce ? 'Save anyway' : 'Save'}
     </button>
   {/snippet}

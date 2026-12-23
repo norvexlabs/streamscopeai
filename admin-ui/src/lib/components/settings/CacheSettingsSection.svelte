@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
@@ -11,7 +12,10 @@
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
+  import SaveRow from '#lib/components/forms/SaveRow.svelte';
+  import StoredForm from '#lib/components/forms/StoredForm.svelte';
   import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
+  import { useDraft } from '#lib/draft.svelte.js';
   import { onMount } from 'svelte';
 
   type CachePreset = components['schemas']['CachePreset'];
@@ -19,11 +23,9 @@
   type AliasOption = components['schemas']['EmbeddingAliasOption'];
 
   // ── Tenant-wide backend settings ──
-  let enabled = $state(true);
-  let maxEntryKb = $state(256);
-  let embeddingAlias = $state('');
-  let embeddingTimeoutMs = $state(3000);
+  const draft = useDraft({ enabled: true, maxEntryKb: 256, embeddingAlias: '', embeddingTimeoutMs: 3000 });
   let loading = $state(true);
+  let loadError = $state('');
   let saving = $state(false);
 
   // ── Embedding alias picker + probe ──
@@ -89,17 +91,15 @@
   async function loadSettings() {
     loading = true;
     const { data, error: err } = await adminApi.GET('/api/v1/admin/settings/cache');
-    if (err) {
-      toast.error('Failed to load response-cache settings', {
-        body: extractError(err),
-        code: extractErrorCode(err) ?? undefined,
+    loadError = err ? extractError(err) : '';
+    if (data) {
+      draft.seed({
+        enabled: data.enabled ?? true,
+        maxEntryKb: data.max_entry_kb ?? 256,
+        embeddingAlias: data.embedding_alias ?? '',
+        embeddingTimeoutMs: data.embedding_timeout_ms ?? 3000,
       });
-    } else if (data) {
-      enabled = data.enabled ?? true;
-      maxEntryKb = data.max_entry_kb ?? 256;
-      embeddingAlias = data.embedding_alias ?? '';
-      savedEmbeddingAlias = embeddingAlias;
-      embeddingTimeoutMs = data.embedding_timeout_ms ?? 3000;
+      savedEmbeddingAlias = draft.value.embeddingAlias;
     }
     loading = false;
   }
@@ -107,7 +107,7 @@
   // A result describes the alias it was run against. Once the field moves on,
   // a lingering green banner would certify a value nobody checked.
   $effect(() => {
-    if (probeResult && embeddingAlias.trim() !== probeResult.alias) probeResult = null;
+    if (probeResult && draft.value.embeddingAlias.trim() !== probeResult.alias) probeResult = null;
   });
 
   async function loadAliasOptions() {
@@ -116,7 +116,7 @@
   }
 
   async function probeAlias() {
-    const alias = embeddingAlias.trim();
+    const alias = draft.value.embeddingAlias.trim();
     if (!alias) return;
     probing = true;
     probeResult = null;
@@ -151,14 +151,16 @@
 
   async function saveSettings() {
     saving = true;
+    const sent = draft.snapshot();
+    const stored = { ...sent, embeddingAlias: sent.embeddingAlias.trim() };
     const { error: err } = await adminApi.PATCH('/api/v1/admin/settings/cache', {
       body: {
-        enabled,
-        max_entry_kb: maxEntryKb,
+        enabled: stored.enabled,
+        max_entry_kb: stored.maxEntryKb,
         // Explicit null clears it; an omitted key would leave the old alias in
         // place, so an admin could never turn semantic matching back off.
-        embedding_alias: embeddingAlias.trim() || null,
-        embedding_timeout_ms: embeddingTimeoutMs,
+        embedding_alias: stored.embeddingAlias || null,
+        embedding_timeout_ms: stored.embeddingTimeoutMs,
       },
     });
     saving = false;
@@ -169,7 +171,8 @@
       });
       return;
     }
-    savedEmbeddingAlias = embeddingAlias.trim();
+    draft.saved(sent, stored);
+    savedEmbeddingAlias = stored.embeddingAlias;
     toast.success('Response-cache settings saved');
   }
 
@@ -369,22 +372,18 @@
   </div>
 
   <!-- Tenant-wide settings -->
-  {#if loading}
-    <div class="card p-5">
-      <div class="w-32 h-4 bg-(--bg-primary) rounded-sm animate-pulse"></div>
-    </div>
-  {:else}
+  <StoredForm {loading} error={loadError} onretry={loadSettings}>
     <div class="card p-5 space-y-4">
       <h3 class="text-sm font-semibold text-(--text-primary)">Tenant Settings</h3>
       <ToggleSetting
         label="Response Cache Enabled"
         description="Master switch. Turn it off to stop serving stored answers on every alias at once, without editing each preset."
-        bind:value={enabled}
+        bind:value={draft.value.enabled}
       />
       <NumberSetting
         label="Maximum Cached Response"
         description="Responses larger than this are served normally but never stored — a single huge answer would otherwise crowd out many small ones. The audit row records why it was skipped."
-        bind:value={maxEntryKb}
+        bind:value={draft.value.maxEntryKb}
         min={1}
         max={8192}
         unit="KB"
@@ -397,13 +396,13 @@
         <div class="flex items-center gap-2">
           <TextInput
             id="cache-embedding-alias"
-            bind:value={embeddingAlias}
+            bind:value={draft.value.embeddingAlias}
             suggestions={aliasOptions.map((o) => ({ value: o.alias, label: o.verified ? 'known embedding model' : undefined }))}
             placeholder="e.g. text-embedding-3-small"
           />
           <button
             onclick={probeAlias}
-            disabled={probing || !embeddingAlias.trim()}
+            disabled={probing || !draft.value.embeddingAlias.trim()}
             class="shrink-0 px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) text-(--text-primary) text-sm font-medium rounded-lg transition-colors disabled:opacity-50"
           >
             {probing ? 'Checking…' : 'Check'}
@@ -453,29 +452,22 @@
       <NumberSetting
         label="Embedding Time Limit"
         description="How long the gateway waits for the comparison model before giving up and answering from the provider instead. A cache must never be the slowest part of a request."
-        bind:value={embeddingTimeoutMs}
+        bind:value={draft.value.embeddingTimeoutMs}
         min={50}
         max={15000}
         step={50}
         unit="ms"
       />
-      <div class="flex items-center gap-3 pt-1">
-        <button
-          onclick={saveSettings}
-          disabled={saving}
-          class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) text-sm font-medium rounded-lg transition-colors disabled:opacity-50"
-        >
-          {saving ? 'Saving…' : 'Save Settings'}
-        </button>
+      <SaveRow {draft} {saving} onsave={saveSettings}>
         <button
           onclick={flushTenantCache}
           class="px-4 py-2 bg-(--bg-primary) border border-(--border) hover:border-(--accent) text-(--text-primary) text-sm font-medium rounded-lg transition-colors"
         >
           Flush All Cached Responses
         </button>
-      </div>
+      </SaveRow>
     </div>
-  {/if}
+  </StoredForm>
 </section>
 
 <Modal
@@ -557,12 +549,7 @@
         </Callout>
       {/if}
 
-      {#if presetError}
-        <div class="flex items-start gap-2 px-3.5 py-3 bg-(--error)/10 border border-(--error) rounded-lg">
-          <span class="shrink-0 mt-0.5"><Icon name="errorCircle" size="sm" tone="error" /></span>
-          <p class="text-sm text-(--error)">{presetError}</p>
-        </div>
-      {/if}
+      <FormError message={presetError} />
 
     <div class="flex justify-end gap-3">
       <button

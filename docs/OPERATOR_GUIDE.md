@@ -1169,7 +1169,8 @@ the failed boot and reason. The VM keeps the diagnostics and `updates` stops off
 release.
 
 **If the database changed**, `rollback` first checks whether the previous release can use it. Older
-releases can ignore unfamiliar changes unless the changelog identifies an incompatible migration.
+releases can ignore unfamiliar changes unless the changelog identifies an incompatible migration. When you upgrade
+again, a setting that an administrator changed after the rollback can have its earlier value: the changelog says which.
 
 If the check fails, the refusal names the reason and the database dump taken before the upgrade. To go
 back, you need the [pre-upgrade backup](#backup--restore). The automatic boot check uses the same
@@ -1685,8 +1686,8 @@ Once the service is running, connect it in the console.
 1. **Install the extension** and note the endpoint it prints.
 2. For a private endpoint, ask the platform super-admin to add its hostname, address or prefix to
    `extensions` under **Settings → Egress**. Public endpoints need no entry.
-3. Ask each organisation administrator to choose SearXNG under **MCP Gateway → Web** or the classifier
-   under **Settings → Guardrail**. There is no platform default. Grant workspace access to the
+3. Ask each organisation administrator to choose SearXNG under **MCP Gateway → Web**, or to add the
+   classifier as a detector under **Settings → Guardrail**. There is no platform default. Grant workspace access to the
    built-in web tool in the console.
 
 **Hosted web search.** An organisation can enter its own **Staan** API key in the console to use this
@@ -1708,8 +1709,8 @@ The extension reads long texts in parts that fit its model. You can keep your gu
 you switch models.
 
 Allow at least 2 vCPUs if you enforce the guardrail on long pages. On two CPU cores the classifier
-processes about one token per millisecond, so a long page can take longer than the organisation's
-detector timeout. See the [Admin Guide](ADMIN_GUIDE.md) for the timeout.
+processes about one token per millisecond, so a long page can take longer than the **Longest wait** that
+the organisation gives its detector. See the [Admin Guide](ADMIN_GUIDE.md#detectors).
 
 **Upgrade the classifier extension before Streamscope.** From Streamscope 2026.12.60, the gateway needs
 the classifier extension 2026.12.9 or later.
@@ -1717,16 +1718,16 @@ the classifier extension 2026.12.9 or later.
 | What you do | What happens |
 |---|---|
 | Upgrade the extension, then Streamscope | Checks continue. The new extension also serves the earlier Streamscope release |
-| Upgrade Streamscope first | Checks fail until you upgrade the extension. Text is sent unchecked, or withheld if the guardrail profile says so. **Test Classifier** says that the extension is too old |
+| Upgrade Streamscope first | Checks fail until you upgrade the extension. Text is sent unchecked, or withheld if the guardrail profile says so. **Test** on the detector says that the extension is too old |
 
 Your own text-classification server (Hugging Face Text Embeddings Inference, for example) no longer works
 as a classifier. Install the extension in its place.
 
-**Hosted detection.** Every screened text goes to the vendor. Under **Settings → Guardrail**, enter
-credentials for Lakera Guard, Azure AI Content Safety Prompt Shields, Google Cloud Model Armor or AWS
+**Hosted detection.** Every screened text goes to the vendor. Under **Settings → Guardrail**, add a
+detector for Lakera Guard, Azure AI Content Safety Prompt Shields, Google Cloud Model Armor or AWS
 Bedrock Guardrails. See the [Admin Guide](ADMIN_GUIDE.md) for each service. No extension is required.
 
-Allow outbound HTTPS to the vendor from the gateway and admin API (**Test Classifier**). Model Armor
+Allow outbound HTTPS to the vendor from the gateway and admin API (**Test**). Model Armor
 also needs `oauth2.googleapis.com` for access tokens. These public hosts need no egress entry. Check
 your outbound firewall rules.
 
@@ -2654,16 +2655,16 @@ engines have room or reduce load.
 ##### StreamscopeGuardrailScansUnread
 
 For 10 minutes, more than one guardrail check in ten was not completed. The prompt-injection
-classifier fails, or does not answer within the detector timeout. Messages it did not read go to the
+detector fails, or does not answer within its longest wait. Messages it did not read go to the
 model unchecked, or are withheld if the guardrail profile says so.
 
-1. Look at **Guardrail check p95 by outcome** on the Gateway dashboard. Checks that end at the detector
-   timeout (2 seconds by default) mean a slow classifier. Checks that end at once mean one that cannot
+1. Look at **Guardrail check p95 by outcome** on the Gateway dashboard. Checks that end at the longest
+   wait of the detector (2 seconds by default) mean a slow detector. Checks that end at once mean one that cannot
    be reached or refuses the call.
-2. In the console, open **Settings → Guardrail** and press **Test Classifier**. It shows the error, or
+2. In the console, open **Settings → Guardrail** and press **Test** on each detector. It shows the error, or
    how long 8 KB of text takes. "Too old: upgrade it" means that the classifier extension must be
    [upgraded](#extensions-web-search-and-the-prompt-injection-classifier).
-3. For a slow classifier, run it on a GPU or add replicas. A classifier on a CPU is for tests only.
+3. For a slow detector, run it on a GPU or add replicas. A detector on a CPU is for tests only.
 
 ##### StreamscopeEngineQuiet
 

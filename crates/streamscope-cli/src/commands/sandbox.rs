@@ -170,7 +170,7 @@ pub async fn run(command: SandboxCommand) -> Result<()> {
                 Some(dir) => dir,
                 None => std::env::current_dir()?,
             })?;
-            let root = start.ancestors().find(|d| d.join(".streamscopeai").is_dir()).unwrap_or(&start).to_path_buf();
+            let root = crate::places::project_at_or_above(&start).unwrap_or(start);
             if home || engine {
                 return tokio::task::spawn_blocking(move || crate::sandbox::podman_prune_volumes(Some(&root), home, engine)).await?;
             }
@@ -243,6 +243,10 @@ fn default(tier: Option<crate::state::DefaultSandbox>) -> Result<()> {
         None => println!("Your default sandbox: auto (none stored)"),
     }
     let root = super::run::sandbox_root(None)?;
+    if let Err(e) = crate::places::check(&root) {
+        println!("No tool runs in this folder: {e:#}.");
+        return Ok(());
+    }
     let picked = crate::sandbox::resolve_choice(
         None,
         stored,

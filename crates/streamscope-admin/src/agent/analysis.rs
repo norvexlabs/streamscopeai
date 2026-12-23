@@ -4672,7 +4672,7 @@ fn axis_payload_schema(
                         "type": "object",
                         "description": "Tagged by `kind`; extra fields per kind are in the tool-rules snippet",
                         "properties": {
-                            "kind": { "type": "string", "enum": ["classify", "block", "replace", "substitute", "intercept_only"] },
+                            "kind": { "type": "string", "enum": ["classify", "block", "ask", "replace", "substitute", "intercept_only"] },
                             "regex": { "type": ["string", "null"], "description": "replace: per-match regex" },
                             "with": { "description": "replace: replacement string; substitute: the new tool definition" },
                             "drop": { "type": "boolean", "description": "replace: rewrite to empty" },

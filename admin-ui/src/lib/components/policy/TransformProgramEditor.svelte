@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import type { TransformProgram } from '#lib/api-types.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
@@ -144,9 +145,7 @@
 
 <Modal {open} title="{editing ? 'Edit' : 'Create'} Transform Program" {onclose} maxWidth="max-w-3xl">
   <div class="space-y-4">
-    {#if saveError}
-      <div class="p-3 rounded-lg bg-(--error-bg) text-(--error) text-sm">{saveError}</div>
-    {/if}
+    <FormError message={saveError} />
     <div>
       <label class="block text-sm text-(--text-secondary) mb-1">Name
         <input bind:value={formName} class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm" placeholder="e.g. guardrail-injection" />
@@ -259,12 +258,8 @@
         <div class="flex items-center gap-2">
           {#if validating}
             <span class="text-xs text-(--text-secondary)">Validating…</span>
-          {:else if validationResult}
-            {#if validationResult.valid}
-              <span class="text-xs text-(--success)">Valid</span>
-            {:else}
-              <span class="text-xs text-(--error)">{validationResult.error}</span>
-            {/if}
+          {:else if validationResult?.valid}
+            <span class="text-xs text-(--success)">Valid</span>
           {/if}
         </div>
       </div>
@@ -275,6 +270,7 @@
         class="w-full h-64 px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm font-mono resize-y"
         spellcheck="false"
       ></textarea>
+      <FormError message={validationResult?.valid === false ? validationResult.error : null} class="mt-2" />
     </div>
 
     <div class="flex justify-end gap-3">
@@ -282,7 +278,7 @@
       <button
         onclick={save}
         disabled={saving || !formName || !formSource || formSpanNeedsTrigger}
-        class="px-4 py-2 text-sm bg-(--accent) text-(--accent-fg) rounded-lg hover:bg-(--accent-hover) disabled:opacity-50"
+        class="btn-primary"
       >
         {saving ? 'Saving…' : (editing ? 'Update' : 'Create')}
       </button>

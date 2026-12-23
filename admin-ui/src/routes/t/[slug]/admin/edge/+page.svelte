@@ -125,6 +125,7 @@
   {#snippet actions()}
     <button
       onclick={() => showAddNode = !showAddNode}
+      aria-expanded={showAddNode}
       class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-colors"
     >
       {showAddNode ? 'Cancel' : '+ Add Node'}

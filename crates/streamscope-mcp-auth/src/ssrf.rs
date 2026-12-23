@@ -424,7 +424,8 @@ impl GuardedResolverHandle {
     }
 }
 
-fn is_internal_ip(ip: IpAddr) -> bool {
+/// Whether `ip` is not on the public internet.
+pub fn is_internal_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();

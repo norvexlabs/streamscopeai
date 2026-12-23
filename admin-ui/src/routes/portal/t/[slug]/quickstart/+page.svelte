@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { untrack } from 'svelte';
   import { portalApi } from '#lib/portal-client.js';
   import { extractError, extractErrorCode, fetchAllPages } from '#lib/api-helpers.js';
@@ -986,9 +987,7 @@
         <a href={thref(slug, '/settings?tab=proxy')} class="underline text-(--warning) hover:text-(--warning)">{m.portal_qs_open_settings_proxy()}</a>
       </div>
     {:else}
-      <div role="alert" aria-live="polite" class="mb-4 rounded-sm border border-(--error-border) bg-(--error-bg) px-3 py-2 text-xs text-(--error-text)">
-        {renderError}
-      </div>
+      <FormError message={renderError} class="mb-4" />
     {/if}
   {/if}
 

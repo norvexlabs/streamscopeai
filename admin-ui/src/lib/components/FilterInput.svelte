@@ -4,10 +4,13 @@
   let {
     value = $bindable(''),
     placeholder = 'Filter...',
+    label = placeholder.replace(/(\.\.\.|…)$/, ''),
     matchInfo = ''
   }: {
     value: string;
     placeholder?: string;
+    /** Its name for a screen reader; the placeholder's words when absent. */
+    label?: string;
     matchInfo?: string;
   } = $props();
 
@@ -40,6 +43,7 @@
       bind:value
       type="text"
       {placeholder}
+      aria-label={label}
       onkeydown={handleKeydown}
       class="w-full pl-9 pr-8 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary) focus:outline-hidden focus:border-(--accent) transition-colors"
     />
@@ -48,6 +52,7 @@
         onclick={() => { value = ''; inputEl?.focus(); }}
         class="absolute right-2.5 top-1/2 -translate-y-1/2 text-(--text-secondary) hover:text-(--text-primary) transition-colors"
         title="Clear filter"
+        aria-label="Clear filter"
       >
         <Icon name="close" size="sm" tone="neutral" />
       </button>

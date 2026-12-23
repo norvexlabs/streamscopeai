@@ -1166,7 +1166,8 @@ mod tests {
     /// which shows the window is really cut there.
     #[test]
     fn every_short_field_is_inside_the_scan_window_of_a_long_page() {
-        let windows = crate::guardrail::GuardrailSettings::default().max_windows_content;
+        use crate::guardrail::settings::fixture;
+        let windows = fixture::at("http://c.test").config(0.9).max_windows_content;
         let r = untrusted_page(format!("{}BODY_TAIL", "lorem ipsum ".repeat(50_000)));
         let c = r.classifiable();
         let scanned = crate::guardrail::classifier::windows(&c, windows, crate::guardrail::WindowPlan::MODERATIONS).concat();

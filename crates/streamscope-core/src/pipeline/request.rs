@@ -19,9 +19,11 @@ use crate::config::tool_rules::{
     self, ActionKind, Rule, RuleAction, Scope, ToolDefinitionResolver, ToolResultResolver,
 };
 use crate::error::AppError;
+use crate::guardrail::screened::Deciding;
+use crate::guardrail::{CheckKind, GuardrailInput, GuardrailSurface, InjectionCheck, RequestChecks};
 use crate::pipeline::inbound_scan::{Findings, InboundScan, Observing};
 use crate::proxy::content::{TransformProgramOutcome, TransformProgramRef, TransformStepDiff};
-use crate::scripting::context;
+use crate::scripting::context::{self, TextSource};
 use crate::scripting::{ScriptEngine, ScriptFailMode, TransformProgram};
 
 /// Truncate a string to at most `max` chars on char boundaries for diff previews.
@@ -367,7 +369,7 @@ pub async fn transform_request(
         let resolve_for = |name: &str, server_type: Option<&str>| -> Option<(Option<String>, Option<String>)> {
             // As for a block: a tool named by its type, without the type's date.
             let name = if server_type == Some(name) { tool_rules::undated(name) } else { name };
-            let crate::config::tool_names::ToolName { local: effective, mcp_server, gateway } =
+            let crate::config::tool_names::ToolName { local: effective, mcp_server, gateway, .. } =
                 crate::config::tool_names::resolve_tool_name(
                     name,
                     app_id,
@@ -680,13 +682,16 @@ pub async fn transform_request(
             // Try each rule in order — stop at the first hit that produces
             // an actual rewrite (regex non-match returns None and lets a
             // later rule have a shot).
-            let crate::config::tool_names::ToolName { local: effective_name, mcp_server, .. } =
-                crate::config::tool_names::resolve_tool_name(
-                    name_hint,
-                    app_id,
-                    mcp_config.map(|cfg| &*cfg.tool_names),
-                    field_profiles_arg,
-                );
+            let opened = crate::config::tool_names::opened_arguments(name_hint, args, app_id);
+            let call = crate::config::tool_names::resolve_tool_call(
+                name_hint,
+                opened.as_deref(),
+                app_id,
+                mcp_config.map(|cfg| &*cfg.tool_names),
+                field_profiles_arg,
+            );
+            let crate::config::tool_names::ToolName { local: effective_name, mcp_server, .. } = call.tool;
+            let args = call.arguments.as_deref();
             let tool_id = field_profiles_arg
                 .and_then(|set| set.resolve_tool_id(effective_name, app_id, mcp_server))
                 .map(|s| s.to_string());
@@ -1143,6 +1148,7 @@ fn retarget_tool_references(
 }
 
 /// Outcome of the inbound-prompt guardrail hop ([`scan_inbound_request`]).
+#[derive(Debug, Default)]
 pub struct InboundGuardrailOutcome {
     /// Audit badges to merge onto the request-side row — a `Guardrail`
     /// aggregate when content flagged, and/or a `GuardrailError` on a detector
@@ -1154,7 +1160,8 @@ pub struct InboundGuardrailOutcome {
     /// One trace step per flagged/errored inbound message, anchored by the
     /// **domain message index** (`tool_use_id`) so the session / audit trace can
     /// render a guardrail banner on the exact flagged message. Empty when the
-    /// hop was inert or every input scanned clean.
+    /// hop was inert or every input scanned clean. A tool's step is anchored by
+    /// [`super::tool_descriptions::STEP_PREFIX`] instead.
     pub steps: Vec<crate::proxy::content::GuardrailStepDiff>,
     /// Why each item an enforce check withheld is withheld, those withheld on
     /// an earlier request and sent back as history included.
@@ -1165,7 +1172,7 @@ pub struct InboundGuardrailOutcome {
     /// that was flagged is a third party's text, and does not set it.
     pub refuse: Option<crate::guardrail::Withheld>,
     /// How long the classifier held the request, and whether it read all it
-    /// was sent; `None` when it was asked nothing, or nobody waited for it.
+    /// was sent of the texts the request waited for; `None` when it was asked nothing, or nobody waited for it.
     pub scan: Option<(std::time::Duration, bool)>,
     /// The injection check nobody waited for ([`Observing::Beside`]): the
     /// request's row does.
@@ -1173,8 +1180,44 @@ pub struct InboundGuardrailOutcome {
     /// What the request waited for that check all the same, for want of
     /// memory to hold its texts beside it.
     pub waited: std::time::Duration,
+    /// All that was found in the tools' descriptions, reported before or not: for
+    /// an answer that is the verdict.
+    pub described: Option<crate::audit::badge::AuditBadge>,
     /// The items recorded with a finding this request reports.
     pub reported: Vec<crate::guardrail::screened::Reported>,
+}
+
+impl InboundGuardrailOutcome {
+    /// Adds what the check of the request's tools found. The two were read side
+    /// by side, so the request waited for the longer one, never for their sum.
+    pub(super) fn join(&mut self, tools: super::tool_descriptions::ToolsRead) {
+        use std::time::Duration;
+        let held = |scan: Option<(Duration, bool)>| scan.map_or(Duration::ZERO, |(took, _)| took);
+        let waited = (held(self.scan) + self.waited).max(held(tools.scan) + tools.waited);
+        self.scan = match (self.scan, tools.scan) {
+            (Some(a), Some(b)) => Some((a.0.max(b.0), a.1 && b.1)),
+            (one, other) => one.or(other),
+        };
+        self.waited = waited.saturating_sub(held(self.scan));
+        self.beside = match (self.beside.take(), tools.beside) {
+            (Some(one), Some(other)) => Some(one.with(other)),
+            (one, other) => one.or(other),
+        };
+        if !tools.told.is_empty() {
+            let told = InboundScan::of_told(tools.told);
+            self.beside = Some(match self.beside.take() {
+                Some(scan) => scan.with(told),
+                None => told,
+            });
+        }
+        self.described = tools.found;
+        self.badges.extend(tools.badges);
+        self.steps.extend(tools.steps);
+        self.withheld.extend(tools.withheld);
+        // The user's own message withheld for what it is comes first: sent
+        // again, it is refused again.
+        self.refuse = self.refuse.or(tools.refuse);
+    }
 }
 
 /// The conversation item of the user's latest message
@@ -1201,26 +1244,29 @@ fn refusal(own: Option<crate::guardrail::Withheld>, unanswered: bool) -> Option<
 /// slow detector leaves unread is old.
 fn reading_order(mut to_read: Vec<usize>, messages: &[context::ScanMessage], latest: Option<usize>) -> (Vec<usize>, usize, usize) {
     let is_latest = |i: usize| Some(messages[i].item) == latest;
-    to_read.sort_by_key(|&i| if is_latest(i) { (0, usize::from(!messages[i].prose), i) } else { (1, 0, usize::MAX - i) });
-    let prose = to_read.partition_point(|&i| is_latest(i) && messages[i].prose);
+    let is_own = |i: usize| messages[i].source == TextSource::UserText;
+    to_read.sort_by_key(|&i| if is_latest(i) { (0, usize::from(!is_own(i)), i) } else { (1, 0, usize::MAX - i) });
+    let prose = to_read.partition_point(|&i| is_latest(i) && is_own(i));
     let own = to_read.partition_point(|&i| is_latest(i));
     (to_read, prose, own)
 }
 
 /// The batches `inputs`, in [`reading_order`], go to the classifier in, and how
 /// many of them are read before the others start. A `guardrail_check` detector
-/// takes them all in one call and reads them in order itself. For another, the
+/// takes them all in one call and reads them in order itself, and so does what
+/// stands before a decision model, which counts its calls. For another, the
 /// text of the user's latest message (the first `prose`), its documents (up to
 /// `own`) and the history never share a batch, and that text goes first; the
 /// others run `INBOUND_BATCHES_IN_FLIGHT` at a time, so a conversation screened
 /// whole waits a few round-trips, not one per batch.
 fn inbound_batches(
     protocol: crate::guardrail::ClassifierProtocol,
-    inputs: &[crate::guardrail::GuardrailInput],
+    inputs: &[GuardrailInput],
     prose: usize,
     own: usize,
-) -> (Vec<&[crate::guardrail::GuardrailInput]>, usize) {
-    if protocol == crate::guardrail::ClassifierProtocol::GuardrailCheck {
+) -> (Vec<&[GuardrailInput]>, usize) {
+    use crate::guardrail::ClassifierProtocol::{Decision, GuardrailCheck};
+    if matches!(protocol, GuardrailCheck | Decision) {
         let batches: Vec<_> = (!inputs.is_empty()).then_some(inputs).into_iter().collect();
         let first = batches.len();
         return (batches, first);
@@ -1235,53 +1281,167 @@ const INBOUND_BATCH: usize = 32;
 /// How many inbound classifier round-trips one request has in flight.
 const INBOUND_BATCHES_IN_FLIGHT: usize = 4;
 
-/// What an observing classifier said of a request's texts, each finding under
-/// its text's place in the request's messages.
-struct Observed {
+/// The texts of a request one reading takes, in [`reading_order`], each once
+/// for every check of its checkpoint.
+struct ToRead {
+    inputs: Vec<GuardrailInput>,
+    /// Aligned 1:1 with `inputs`.
+    of: Vec<InjectionCheck>,
+    /// How many of the inputs are of the latest message's text, and of all of
+    /// it.
+    latest_of: (usize, usize),
+}
+
+impl ToRead {
+    /// Those of `unread` (their places in `messages`) that a check enforces, or
+    /// those that one observes, each with those checks. A text no check reads is
+    /// in neither, and one that has checks of both modes is in both.
+    ///
+    /// INVARIANT: a request is read in one part for each *mode*, never one for
+    /// each checkpoint: what observes neither delays, fails nor takes time from
+    /// what enforces, and a request whose checks share a mode is one reading.
+    fn of_mode(enforces: bool, checks: &RequestChecks, unread: &[usize], messages: &[context::ScanMessage], latest: Option<usize>) -> Self {
+        let checks_of = |i: usize| {
+            let at = messages[i].source.checkpoint(CheckKind::Injection);
+            let of_it = at.map(|at| checks.reads(at)).unwrap_or_default();
+            of_it.iter().filter(move |check| check.enforces() == enforces)
+        };
+        let mine = unread.iter().copied().filter(|&i| checks_of(i).next().is_some()).collect();
+        let (order, prose, own) = reading_order(mine, messages, latest);
+        let input = |i: usize| GuardrailInput { id: i.to_string(), classifiable: messages[i].to_read().into_owned(), target: String::new() };
+        // From texts to a text for each of its checks.
+        let count = |texts: &[usize]| -> usize { texts.iter().map(|&i| checks_of(i).count()).sum() };
+        let (prose, own) = (count(&order[..prose]), count(&order[..own]));
+        let (inputs, of) = order.into_iter().flat_map(|i| checks_of(i).map(move |check| (input(i), check.clone()))).unzip();
+        Self { inputs, of, latest_of: (prose, own) }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inputs.is_empty()
+    }
+
+    /// The same texts, those of each detector apart, in the order they were in.
+    fn by_detector(self) -> Vec<Self> {
+        let (prose, own) = self.latest_of;
+        let mut parts: Vec<Self> = Vec::new();
+        for (i, (input, check)) in self.inputs.into_iter().zip(self.of).enumerate() {
+            let same = |part: &Self| part.of.first().is_some_and(|first| first.asks_as(&check));
+            let at = parts.iter().position(same);
+            let at = at.unwrap_or_else(|| {
+                parts.push(Self { inputs: Vec::new(), of: Vec::new(), latest_of: (0, 0) });
+                parts.len() - 1
+            });
+            let part = &mut parts[at];
+            part.inputs.push(input);
+            part.of.push(check);
+            part.latest_of.0 += usize::from(i < prose);
+            part.latest_of.1 += usize::from(i < own);
+        }
+        parts
+    }
+
+    /// The places its texts have among the request's messages.
+    fn places(&self) -> impl Iterator<Item = usize> + '_ {
+        self.inputs.iter().filter_map(|input| input.id.parse().ok())
+    }
+
+    /// Leaves out the texts whose place `keep` refuses.
+    fn keep(&mut self, keep: impl Fn(usize) -> bool) {
+        let kept: Vec<bool> = self.inputs.iter().map(|input| input.id.parse::<usize>().is_ok_and(&keep)).collect();
+        let among = |n: usize| kept.iter().take(n).filter(|kept| **kept).count();
+        self.latest_of = (among(self.latest_of.0), among(self.latest_of.1));
+        let mut at = kept.iter();
+        self.inputs.retain(|_| at.next().is_some_and(|kept| *kept));
+        let mut at = kept.iter();
+        self.of.retain(|_| at.next().is_some_and(|kept| *kept));
+    }
+}
+
+/// What a classifier said of a request's texts, each finding under its text's
+/// place in the request's messages.
+#[derive(Default)]
+struct TextsRead {
+    /// What replaces each withheld text.
+    strips: std::collections::HashMap<usize, String>,
     steps: Vec<crate::proxy::content::GuardrailStepDiff>,
     badges: Vec<crate::audit::badge::AuditBadge>,
     /// The texts a detector failed on with their batch: read by nothing.
     failed: Vec<usize>,
+    /// How long each detector was at it, by a check that asks it.
+    took: Vec<(InjectionCheck, std::time::Duration)>,
 }
 
-/// Read `inputs`, in [`reading_order`], with a check that observes.
-async fn read_observing(
-    guardrail: &crate::guardrail::GuardrailSettings,
-    inputs: &[crate::guardrail::GuardrailInput],
-    (prose, own): (usize, usize),
-    reader: crate::guardrail::Reader,
-    deadline: tokio::time::Instant,
-) -> Observed {
-    use futures::StreamExt;
-    let (batches, first_batches) = inbound_batches(guardrail.protocol, inputs, prose, own);
-    let mut calls: Vec<_> = batches
-        .iter()
-        .map(|batch| {
-            crate::guardrail::run_observe_by(guardrail, batch, crate::guardrail::GuardrailSurface::Inbound, reader, deadline)
-        })
-        .collect();
-    let after = calls.split_off(first_batches);
-    let mut outcomes: Vec<_> = futures::stream::iter(calls).buffered(INBOUND_BATCHES_IN_FLIGHT).collect().await;
-    outcomes.extend(futures::stream::iter(after).buffered(INBOUND_BATCHES_IN_FLIGHT).collect::<Vec<_>>().await);
-    let mut read = Observed { steps: Vec::new(), badges: Vec::new(), failed: Vec::new() };
-    for (batch, outcome) in batches.iter().zip(outcomes) {
-        // No outcome is a clean batch.
-        let Some(outcome) = outcome else { continue };
-        // A batch the detector failed on whole says so with a failure badge
-        // and no step: nothing in it was read.
-        if outcome.steps.is_empty()
-            && outcome.badges.iter().any(|b| matches!(b, crate::audit::badge::AuditBadge::GuardrailError { .. }))
-        {
-            read.failed.extend(batch.iter().filter_map(|input| input.id.parse::<usize>().ok()));
+impl TextsRead {
+    /// When the time of `check`'s detector would have begun, for it to have left
+    /// `now` what this reading did not use: all of it, for a detector that was
+    /// not asked. A detector that ended first is not charged for the wait for
+    /// the others.
+    fn began(&self, check: &InjectionCheck, now: tokio::time::Instant) -> tokio::time::Instant {
+        let took = self.took.iter().find(|(asked, _)| asked.asks_as(check)).map(|(_, took)| *took);
+        took.and_then(|took| now.checked_sub(took)).unwrap_or(now)
+    }
+}
+
+/// Read a request's texts, in the time each detector has since `began`. Two
+/// detectors read at the same time: neither waits for the other, nor takes its
+/// time.
+///
+/// `began` says of a check when the time of its detector began: a detector asked
+/// twice for one request has one time for both ([`TextsRead::began`]).
+async fn read_texts(texts: ToRead, reader: crate::guardrail::Reader, began: impl Fn(&InjectionCheck) -> tokio::time::Instant) -> TextsRead {
+    let parts = texts.by_detector();
+    let mut read = TextsRead::default();
+    for part in futures::future::join_all(parts.iter().map(|part| read_part(part, reader, &began))).await {
+        for (i, notice) in part.strips {
+            crate::guardrail::scan::withhold(&mut read.strips, i, notice);
         }
-        read.steps.extend(outcome.steps);
-        read.badges.extend(outcome.badges);
+        read.steps.extend(part.steps);
+        read.badges.extend(part.badges);
+        read.failed.extend(part.failed);
+        read.took.extend(part.took);
     }
     read
 }
 
+/// Read the texts of one detector.
+async fn read_part(texts: &ToRead, reader: crate::guardrail::Reader, began: impl Fn(&InjectionCheck) -> tokio::time::Instant) -> TextsRead {
+    use futures::StreamExt;
+    let mut read = TextsRead::default();
+    let Some(check) = texts.of.first() else { return read };
+    let deadline = check.deadline_from(began(check));
+    let asked_at = tokio::time::Instant::now();
+    let (prose, own) = texts.latest_of;
+    let (batches, first_batches) = inbound_batches(check.protocol(), &texts.inputs, prose, own);
+    let mut calls = Vec::with_capacity(batches.len());
+    let mut from = 0;
+    for batch in &batches {
+        // The batches follow one another over the inputs.
+        let of = &texts.of[from..from + batch.len()];
+        from += batch.len();
+        calls.push(crate::guardrail::run_checks_by(of, batch, GuardrailSurface::Inbound, reader, deadline));
+    }
+    let after = calls.split_off(first_batches);
+    let mut outcomes: Vec<_> = futures::stream::iter(calls).buffered(INBOUND_BATCHES_IN_FLIGHT).collect().await;
+    outcomes.extend(futures::stream::iter(after).buffered(INBOUND_BATCHES_IN_FLIGHT).collect::<Vec<_>>().await);
+    for (batch, outcome) in batches.iter().zip(outcomes) {
+        let Some(outcome) = outcome else { continue };
+        if outcome.nothing_read {
+            read.failed.extend(batch.iter().filter_map(|input| input.id.parse::<usize>().ok()));
+        }
+        for (id, notice) in outcome.strips {
+            if let Ok(i) = id.parse() {
+                crate::guardrail::scan::withhold(&mut read.strips, i, notice);
+            }
+        }
+        read.steps.extend(outcome.steps);
+        read.badges.extend(outcome.badges);
+    }
+    read.took.push((check.clone(), asked_at.elapsed()));
+    read
+}
+
 /// Whether these badges, the classifier's, say it read all it was sent.
-fn all_read(badges: &[crate::audit::badge::AuditBadge]) -> bool {
+pub(super) fn all_read(badges: &[crate::audit::badge::AuditBadge]) -> bool {
     !badges.iter().any(|b| {
         matches!(b, crate::audit::badge::AuditBadge::GuardrailError { reason, .. } if reason != crate::guardrail::INCOMPLETE_SCAN_REASON)
     })
@@ -1315,15 +1475,12 @@ impl Anchors {
     }
 }
 
-/// The injection check of a request that does not wait for it.
+/// The texts of a request that does not wait for them.
 struct Beside {
-    guardrail: crate::guardrail::GuardrailSettings,
-    inputs: Vec<crate::guardrail::GuardrailInput>,
-    /// How many of the inputs are the latest message's text, and all of it.
-    latest_of: (usize, usize),
+    texts: ToRead,
+    deciding: Deciding,
     reader: crate::guardrail::Reader,
-    deadline: tokio::time::Instant,
-    began: std::time::Instant,
+    began: tokio::time::Instant,
     fingerprint: String,
     classifier_known: bool,
     anchors: Anchors,
@@ -1335,11 +1492,11 @@ struct Beside {
 
 impl Beside {
     async fn read(self) -> crate::pipeline::inbound_scan::Outcome {
-        let Self { guardrail, inputs, latest_of, reader, deadline, began, fingerprint, classifier_known, anchors, item_of, items } = self;
-        let read = read_observing(&guardrail, &inputs, latest_of, reader, deadline).await;
+        let Self { texts, deciding, reader, began, fingerprint, classifier_known, anchors, item_of, items } = self;
+        let read = read_texts(texts, reader, |_| began).await;
         let is_of = |i: usize, item: usize| item_of.get(i) == Some(&item);
         // The classifier's first answer names its model.
-        let fingerprint = if classifier_known { fingerprint } else { crate::guardrail::screened::fingerprint(&guardrail) };
+        let fingerprint = if classifier_known { fingerprint } else { deciding.fingerprint() };
         let items = items
             .into_iter()
             .map(|(claim, item, mut findings)| {
@@ -1355,6 +1512,7 @@ impl Beside {
             badges: read.badges,
             items,
             fingerprint,
+            ..Default::default()
         }
     }
 }
@@ -1372,12 +1530,8 @@ const PII_INLINE_BYTES: usize = 64 * 1024;
 /// injection / jailbreak; P5: the user's own data leaving) and the tool-result
 /// content the client folds in (P1: indirect injection via RAG / tool output,
 /// the output of a Responses built-in tool the client ran included) —
-/// through the same classifier transport ([`crate::guardrail::run_observe`] /
-/// [`run_enforce`](crate::guardrail::run_enforce)) the web surface uses. The
-/// injection pass runs only when the guardrail
-/// [`is_active`](crate::guardrail::GuardrailSettings::is_active) **and** the
-/// opt-in `scan_inbound` flag is set, the PII pass when PII request scanning
-/// is on.
+/// each by the checks of its checkpoint ([`TextSource::checkpoint`]): prompt
+/// injection, and the organisation's own questions.
 ///
 /// **What is screened.** Every message the hop has not screened before,
 /// wherever it sits — a client resends its whole conversation, and only the
@@ -1390,20 +1544,30 @@ const PII_INLINE_BYTES: usize = 64 * 1024;
 /// that edit written again, not read again. `screen_keys` is `None` when no
 /// key names the items as they now stand, and every item is screened.
 ///
-/// **Observe** mode badges only — content is untouched, so under
-/// [`Observing::Beside`] the injection pass runs on after this returns
-/// ([`InboundGuardrailOutcome::beside`]) and the request does not wait for it.
-/// It reads the texts as the client sent them, whatever the PII pass masks in
-/// what is forwarded. The PII pass runs in this process, before the forward in
-/// either mode. **Enforce** mode
-/// replaces a flagged input (injection) with a placeholder, or masks it (PII),
-/// before the request is forwarded; `fail_mode` decides detector-outage
-/// behaviour — identical semantics to the web hop, shared via
-/// [`crate::guardrail::run_enforce`]. Enforce runs before the forward — the
-/// verdict must settle so it can strip. A `guardrail_check` classifier reads the
+/// **Two readings.** The texts a detector's check enforces are read first, and
+/// the verdict settles before the forward: a flagged one is replaced with a
+/// placeholder, and its check's `on_error` decides for one that was not read.
+/// The texts a check only observes change nothing in what is forwarded, so
+/// under [`Observing::Beside`] they are read on after this returns
+/// ([`InboundGuardrailOutcome::beside`]), as the client sent them, whatever the
+/// PII pass masks. Under [`Observing::Waits`] they are read after the enforced
+/// ones: by the same detector, in the time those left; by another, in its own.
+/// A request that is refused reads none of them.
+///
+/// INVARIANT: an item is recorded once every text of it settled, by one writer:
+/// this request when it waited for all of them, else the reading beside it
+/// through the item's [`Claim`](crate::guardrail::screened::Claim), which holds what was already
+/// done to the item for a request that comes meanwhile.
+///
+/// The PII pass runs in this process, before the forward in either mode; an
+/// enforcing one masks. A `guardrail_check` classifier reads each reading's
 /// texts in one request; another in batches of `INBOUND_BATCH`,
-/// `INBOUND_BATCHES_IN_FLIGHT` at a time. Either way the whole scan is bounded
-/// by `timeout_ms`.
+/// `INBOUND_BATCHES_IN_FLIGHT` at a time. Where the user's messages and the
+/// tools' results have a detector each, the two read at the same time in one
+/// reading. Each reading is bounded by the longest `timeout_ms` of its
+/// detectors. A request waits for one, or under [`Observing::Waits`] for both:
+/// with one detector they share its `timeout_ms`, and with two the bound is the
+/// sum of theirs.
 pub async fn scan_inbound_request(
     request: &mut ApiRequest,
     guardrail: &crate::guardrail::GuardrailSettings,
@@ -1412,45 +1576,37 @@ pub async fn scan_inbound_request(
     screen_keys: Option<&[String]>,
     observing: Observing,
 ) -> Result<InboundGuardrailOutcome, AppError> {
-    use crate::guardrail::{screened, GuardrailFailMode, GuardrailInput, GuardrailSurface};
-    use futures::StreamExt;
+    use crate::guardrail::screened;
 
     let tenant = reader.tenant;
-    let mut out = InboundGuardrailOutcome {
-        badges: Vec::new(),
-        messages_modified: false,
-        steps: Vec::new(),
-        withheld: Vec::new(),
-        refuse: None,
-        scan: None,
-        beside: None,
-        waited: std::time::Duration::ZERO,
-        reported: Vec::new(),
-    };
-    // Injection (P1/P2 — folded tool-results + the user's messages) and PII
-    // (P5 — the user's own messages, DLP egress) are gated independently: a
-    // tenant can run either, both, or neither. The introspection agent analyses
-    // tenant conversations that may legitimately *contain* an injection or PII —
-    // screening (and in enforce, mutating) its prompts would corrupt that
-    // analysis. The agent gets this for free: its Agent workspace assigns
-    // guardrail = Off, so the resolved `guardrail` here is inert (both flags
-    // below false) and the request returns un-screened — governed by workspace
-    // policy, not a special-cased identity bypass.
-    let injection_on = guardrail.is_active() && guardrail.scan_inbound;
-    let pii_on = guardrail.pii.enabled && guardrail.pii.scan_request;
-    if !guardrail.screens_inbound() {
+    let mut out = InboundGuardrailOutcome::default();
+    // A request no check reads leaves as it came. The Agent workspace's always
+    // does: what it analyses may legitimately hold an injection or personal
+    // data, and the settings it is given have every check off.
+    let checks = guardrail.request_checks();
+    if !checks.any() {
         return Ok(out);
     }
 
     let items = crate::api::domain_request::DomainRequest::conversation_len(request);
-    let keys = screen_keys.filter(|k| k.len() == items);
+    // A web search's result is not read as the same text of another tool is
+    // ([`context::ScanMessage::to_read`]), so its item is another item.
+    let searches = context::web_search_items(request);
+    let keys: Option<Vec<String>> = screen_keys.filter(|k| k.len() == items).map(|keys| {
+        let of = |(item, key): (usize, &String)| match searches.get(&item) {
+            Some(calls) => format!("{key}+search{calls:?}"),
+            None => key.clone(),
+        };
+        keys.iter().enumerate().map(of).collect()
+    });
+    let keys = keys.as_deref();
     // Told before any edit is written.
     let latest = latest_user_item(request);
     let began = std::time::Instant::now();
-    let deadline = crate::guardrail::scan_deadline(guardrail.timeout_ms);
-    let mut fingerprint = screened::fingerprint(guardrail);
-    let classifier_known = screened::model_known(guardrail);
-    let claims = screened::claims(guardrail);
+    let deciding = Deciding::of(guardrail);
+    let mut fingerprint = deciding.fingerprint();
+    let mut classifier_known = deciding.model_known();
+    let claims = deciding.claims();
     let protocol = request.api_version().as_str();
     let mut verdicts: Vec<Option<std::sync::Arc<screened::Screened>>> = Vec::with_capacity(items);
     for item in 0..items {
@@ -1483,14 +1639,13 @@ pub async fn scan_inbound_request(
         return Ok(out);
     };
     let is_screened = |item: usize| verdicts[item].is_some();
-    let closed = |mode: &GuardrailFailMode| matches!(mode, GuardrailFailMode::Closed);
     let Some(mut messages) = context::scan_messages(request, start) else {
         // The conversation cannot be read message by message: a detector that
-        // read nothing, as its fail mode says.
+        // read nothing, as each check says of that.
         tracing::warn!("the inbound guardrail could not pair the conversation's messages with its items — not screened");
         // The PII check, in process, has no fail mode of its own: it fails
         // open.
-        if injection_on && guardrail.enforces() && closed(&guardrail.fail_mode) {
+        if checks.withholds_unread() {
             return Err(AppError::Internal("the inbound guardrail could not read the request".to_string()));
         }
         out.badges.push(crate::audit::badge::AuditBadge::GuardrailError { reason: "unreadable".to_string(), withheld: false });
@@ -1514,85 +1669,89 @@ pub async fn scan_inbound_request(
     let mut failed: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut edited: Vec<usize> = Vec::new();
     let mut withheld: std::collections::HashMap<usize, crate::guardrail::Withheld> = std::collections::HashMap::new();
-    // What is read beside the request: the texts, and how many of them are the
-    // latest message's (`reading_order`).
-    let mut beside: Option<(Vec<GuardrailInput>, (usize, usize), bool)> = None;
+    // What is read beside the request, once it left: the texts, when their
+    // reading began, and whether the request is over its limit.
+    let mut beside: Option<(ToRead, tokio::time::Instant, bool)> = None;
 
-    // --- Injection pass (P1/P2) — the user's messages + folded tool-results. ---
-    if injection_on {
-        // One classifier input per untrusted text, `id` = its index in
-        // `messages` so an enforce strip maps back to its item. On the single
-        // `Inbound` surface, in [`reading_order`], all under one deadline, the
-        // detector timeout: a conversation screened whole for the first time
-        // is many inputs. A `guardrail_check` detector takes them in one call
-        // and keeps that order itself; the others in batches of
-        // `INBOUND_BATCH`.
-        let to_read: Vec<usize> = messages
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| unscreened(m) && !m.message.content.trim().is_empty())
-            .map(|(i, _)| i)
-            .collect();
-        let (order, prose, own) = reading_order(to_read, &messages, latest);
-        let inputs: Vec<GuardrailInput> = order
-            .into_iter()
-            .map(|i| GuardrailInput { id: i.to_string(), classifiable: messages[i].message.content.clone(), target: String::new() })
-            .collect();
-        let asked = !inputs.is_empty();
-        // A check on whose settings no classifier can be built reads nothing:
-        // what it was to read is not recorded as screened.
-        let readable = crate::guardrail::ClassifierConfig::from_settings(guardrail).is_some();
-        if !readable {
-            failed.extend(inputs.iter().filter_map(|input| input.id.parse::<usize>().ok()));
-        }
-        let earlier = out.badges.len();
-        if guardrail.enforces() {
-            let (batches, first_batches) = inbound_batches(guardrail.protocol, &inputs, prose, own);
-            let mut calls: Vec<_> =
-                batches.iter().map(|batch| crate::guardrail::run_enforce_by(guardrail, batch, GuardrailSurface::Inbound, reader, deadline)).collect();
-            let after = calls.split_off(first_batches);
-            let mut outcomes: Vec<_> = futures::stream::iter(calls).buffered(INBOUND_BATCHES_IN_FLIGHT).collect().await;
-            outcomes.extend(futures::stream::iter(after).buffered(INBOUND_BATCHES_IN_FLIGHT).collect::<Vec<_>>().await);
-            // A failed enforce batch gives each input an error or withhold
-            // step, which the record reads as a failure.
-            for eo in outcomes.into_iter().flatten() {
-                // Replace each withheld input's content with its placeholder
-                // before the forward.
-                for (id, placeholder) in &eo.strips {
-                    if let Ok(i) = id.parse::<usize>()
-                        && let Some(m) = messages.get_mut(i)
-                    {
-                        m.message.content = placeholder.clone();
-                        edited.push(i);
-                        if let Some(s) = eo.steps.iter().find(|s| s.tool_use_id == *id) {
-                            withheld.insert(i, crate::guardrail::Withheld::of_step(s));
-                        }
-                    }
+    // --- Injection pass (P1/P2) — the user's messages + folded tool-results,
+    // each text by its own check. Both parts are taken from the texts as they
+    // came, before any edit. ---
+    let unread: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| unscreened(m) && !m.message.content.trim().is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    let enforced = ToRead::of_mode(true, &checks, &unread, &messages, latest);
+    let observed = ToRead::of_mode(false, &checks, &unread, &messages, latest);
+    let earlier = out.badges.len();
+    let reading_began = tokio::time::Instant::now();
+    let mut first = TextsRead::default();
+    let mut waited = false;
+    if !enforced.is_empty() {
+        waited = true;
+        let mut read = read_texts(enforced, reader, |_| reading_began).await;
+        first.took = std::mem::take(&mut read.took);
+        failed.extend(read.failed);
+        // Replace each withheld text with its placeholder before the forward.
+        for (i, placeholder) in read.strips {
+            if let Some(m) = messages.get_mut(i) {
+                m.message.content = placeholder;
+                edited.push(i);
+                if let Some(why) = crate::guardrail::Withheld::of_input(&read.steps, &i.to_string()) {
+                    withheld.insert(i, why);
                 }
-                note(&eo.steps);
-                out.steps.extend(anchors.place(eo.steps));
-                out.badges.extend(eo.badges);
-            }
-        } else if readable && !inputs.is_empty() && let Observing::Beside { over_limit } = observing {
-            beside = Some((inputs, (prose, own), over_limit));
-        } else {
-            let read = read_observing(guardrail, &inputs, (prose, own), reader, deadline).await;
-            failed.extend(read.failed);
-            note(&read.steps);
-            out.steps.extend(anchors.place(read.steps));
-            out.badges.extend(read.badges);
-        }
-        if beside.is_none() {
-            // The classifier's first answer names its model, which what it read
-            // is recorded under. A model that changed is not taken here: what
-            // this request recorded is then read again.
-            if !classifier_known {
-                fingerprint = screened::fingerprint(guardrail);
-            }
-            if asked {
-                out.scan = Some((began.elapsed(), all_read(&out.badges[earlier..])));
             }
         }
+        note(&read.steps);
+        out.steps.extend(anchors.place(read.steps));
+        out.badges.extend(read.badges);
+    }
+
+    let unanswered = withheld.values().any(|why| *why == crate::guardrail::Withheld::Unavailable);
+    // What was withheld, by item: a user message's own text before a document
+    // or a tool's result the same item carries.
+    let mut withheld_items: std::collections::BTreeMap<usize, (crate::guardrail::Withheld, bool)> =
+        std::collections::BTreeMap::new();
+    for (i, why) in withheld {
+        let own = messages[i].source == TextSource::UserText;
+        let entry = withheld_items.entry(messages[i].item).or_insert((why, own));
+        if own && !entry.1 {
+            *entry = (why, true);
+        }
+    }
+    out.withheld.extend(withheld_items.values().map(|(why, _)| *why));
+    let own = latest.and_then(|item| withheld_items.get(&item)).filter(|(_, own)| *own).map(|(why, _)| *why);
+    // Only a detector's checks withhold, so nothing below adds to it.
+    out.refuse = refusal(out.refuse.or(own), unanswered);
+
+    if out.refuse.is_some() && matches!(observing, Observing::Beside { .. }) {
+        // No model gets this request: what would only be recorded of it is
+        // read with the request that is forwarded. One that waits is refused
+        // by nobody here: its caller forwards what this pass leaves of it.
+        failed.extend(observed.places());
+    } else if let Observing::Beside { over_limit } = observing
+        && !observed.is_empty()
+    {
+        beside = Some((observed, tokio::time::Instant::now(), over_limit));
+    } else if !observed.is_empty() {
+        waited = true;
+        let now = tokio::time::Instant::now();
+        let read = read_texts(observed, reader, |check| first.began(check, now)).await;
+        failed.extend(read.failed);
+        note(&read.steps);
+        out.steps.extend(anchors.place(read.steps));
+        out.badges.extend(read.badges);
+    }
+    if waited {
+        // The classifier's first answer names its model, which what it read
+        // is recorded under. A model that changed is not taken here: what
+        // this request recorded is then read again.
+        if !classifier_known {
+            fingerprint = deciding.fingerprint();
+            classifier_known = deciding.model_known();
+        }
+        out.scan = Some((began.elapsed(), all_read(&out.badges[earlier..])));
     }
 
     // --- PII pass (P5 — DLP egress). Scans ONLY the user's own messages, never
@@ -1604,11 +1763,11 @@ pub async fn scan_inbound_request(
     // forwarded intact). Reads `messages` after the injection pass, so a
     // message the injection hop already withheld scans as its placeholder (no
     // PII) rather than the original. ---
-    if pii_on {
+    if let Some(pii) = checks.pii() {
         let inputs: Vec<GuardrailInput> = messages
             .iter()
             .enumerate()
-            .filter(|(_, m)| m.message.role == "user" && unscreened(m) && !m.message.content.trim().is_empty())
+            .filter(|(_, m)| m.source.checkpoint(CheckKind::Pii).is_some() && unscreened(m) && !m.message.content.trim().is_empty())
             .map(|(i, m)| GuardrailInput { id: i.to_string(), classifiable: m.message.content.clone(), target: String::new() })
             .collect();
         if !inputs.is_empty() {
@@ -1616,15 +1775,8 @@ pub async fn scan_inbound_request(
             // screened whole — runs off the async workers.
             let ids: Vec<usize> = inputs.iter().filter_map(|inp| inp.id.parse().ok()).collect();
             let large = inputs.iter().map(|inp| inp.classifiable.len()).sum::<usize>() > PII_INLINE_BYTES;
-            let pii = guardrail.pii.clone();
-            let enforces = pii.enforces();
-            let run = move || {
-                if enforces {
-                    (crate::guardrail::run_pii_enforce(&pii, &inputs, GuardrailSurface::Inbound), None)
-                } else {
-                    (None, crate::guardrail::run_pii_observe(&pii, &inputs, GuardrailSurface::Inbound))
-                }
-            };
+            let pii = pii.clone();
+            let run = move || crate::guardrail::run_pii(&pii, &inputs, GuardrailSurface::Inbound);
             let outcome = if large {
                 match tokio::task::spawn_blocking(run).await {
                     Ok(outcome) => Some(outcome),
@@ -1641,25 +1793,20 @@ pub async fn scan_inbound_request(
                     failed.extend(ids);
                     out.badges.push(crate::audit::badge::AuditBadge::GuardrailError { reason: "pii_unfinished".to_string(), withheld: false });
                 }
-                Some((Some(eo), _)) => {
-                    for (id, redacted) in &eo.redactions {
+                Some(Some(found)) => {
+                    for (id, redacted) in found.redactions {
                         if let Ok(i) = id.parse::<usize>()
                             && let Some(m) = messages.get_mut(i)
                         {
-                            m.message.content = redacted.clone();
+                            m.message.content = redacted;
                             edited.push(i);
                         }
                     }
-                    note(&eo.steps);
-                    out.steps.extend(anchors.place(eo.steps));
-                    out.badges.extend(eo.badges);
+                    note(&found.steps);
+                    out.steps.extend(anchors.place(found.steps));
+                    out.badges.extend(found.badges);
                 }
-                Some((None, Some(oo))) => {
-                    note(&oo.steps);
-                    out.steps.extend(anchors.place(oo.steps));
-                    out.badges.extend(oo.badges);
-                }
-                Some((None, None)) => {}
+                Some(None) => {}
             }
         }
     }
@@ -1674,22 +1821,6 @@ pub async fn scan_inbound_request(
     }
     out.messages_modified |= !edited.is_empty();
 
-    let unanswered = withheld.values().any(|why| *why == crate::guardrail::Withheld::Unavailable);
-    // What was withheld, by item: a user message's own text before a document
-    // or a tool's result the same item carries.
-    let mut withheld_items: std::collections::BTreeMap<usize, (crate::guardrail::Withheld, bool)> =
-        std::collections::BTreeMap::new();
-    for (i, why) in withheld {
-        let own = messages[i].prose;
-        let entry = withheld_items.entry(messages[i].item).or_insert((why, own));
-        if own && !entry.1 {
-            *entry = (why, true);
-        }
-    }
-    out.withheld.extend(withheld_items.values().map(|(why, _)| *why));
-    let own = latest.and_then(|item| withheld_items.get(&item)).filter(|(_, own)| *own).map(|(why, _)| *why);
-    out.refuse = refusal(out.refuse.or(own), unanswered);
-
     // What was found in each item from `start` on that was not screened
     // before, by the item.
     let mut found: std::collections::BTreeMap<usize, Findings> = std::collections::BTreeMap::new();
@@ -1702,9 +1833,8 @@ pub async fn scan_inbound_request(
         }
         of_item.withheld = withheld_items.get(&m.item).copied();
     }
-    let item_of = |input: &GuardrailInput| input.id.parse::<usize>().ok().map(|i| messages[i].item);
     let read_later: std::collections::BTreeSet<usize> =
-        beside.iter().flat_map(|(inputs, ..)| inputs).filter_map(item_of).collect();
+        beside.iter().flat_map(|(texts, ..)| texts.places()).map(|i| messages[i].item).collect();
     // Record each to its verdict — clean, or the texts an enforce check wrote,
     // with the badge the steps that edited it make — but one a detector failed
     // on, alone or with its batch, and one still to be read.
@@ -1718,14 +1848,14 @@ pub async fn scan_inbound_request(
             }
         }
     }
-    if let Some((mut inputs, mut latest_of, over_limit)) = beside {
+    if let Some((mut texts, began, over_limit)) = beside {
         // Claimed until they are read, each key once. An item another request
         // claimed since the look-up above, or claimed and read, is that one's
         // to read and report.
         let mut items = Vec::new();
         let mut claimed: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut theirs: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        let read_under = screened::fingerprint(guardrail);
+        let read_under = deciding.fingerprint();
         for &item in &read_later {
             let (Some(keys), Some(conversation)) = (keys, conversation) else { break };
             let key = keys[item].as_str();
@@ -1745,20 +1875,13 @@ pub async fn scan_inbound_request(
                 }
             }
         }
-        let kept = |input: &GuardrailInput| item_of(input).is_some_and(|item| !theirs.contains(&item));
-        latest_of = (
-            inputs[..latest_of.0].iter().filter(|i| kept(i)).count(),
-            inputs[..latest_of.1].iter().filter(|i| kept(i)).count(),
-        );
-        inputs.retain(kept);
-        if !inputs.is_empty() {
+        texts.keep(|i| !theirs.contains(&messages[i].item));
+        if !texts.is_empty() {
             // The texts, and the call that carries them.
-            let bytes = 2 * inputs.iter().map(|i| i.classifiable.len() as u64).sum::<u64>();
+            let bytes = 2 * texts.inputs.iter().map(|i| i.classifiable.len() as u64).sum::<u64>();
             let item_of = messages.iter().map(|m| m.item).collect();
-            let guardrail = guardrail.clone();
             let claimed = items.iter().map(|(claim, ..)| std::sync::Arc::clone(claim)).collect();
-            let reading =
-                Beside { guardrail, inputs, latest_of, reader, deadline, began, fingerprint, classifier_known, anchors, item_of, items };
+            let reading = Beside { texts, deciding, reader, began, fingerprint, classifier_known, anchors, item_of, items };
             let started = std::time::Instant::now();
             let budgets = crate::proxy::request_memory::RequestMemory::beside(over_limit);
             out.beside = Some(InboundScan::start(&budgets, bytes, claimed, reading.read()).await);
@@ -1774,11 +1897,23 @@ mod tests {
     use super::*;
     use crate::auth::{RateLimitConfig, UserContext};
     use crate::config::model_map::ModelMap;
+    use crate::guardrail::settings::fixture;
+    use crate::guardrail::{CheckMode, Checkpoint, Detector, GuardrailFailMode, GuardrailSettings};
     use crate::scripting::ScriptEngine;
     use bytes::Bytes;
 
     fn reader(tenant: uuid::Uuid) -> crate::guardrail::Reader {
         crate::guardrail::Reader { tenant, user: uuid::Uuid::nil() }
+    }
+
+    /// The request's personal-information check alone.
+    fn masking(mode: CheckMode) -> GuardrailSettings {
+        fixture::undetected(&[(CheckKind::Pii, Checkpoint::UserMessages, mode, GuardrailFailMode::Open)])
+    }
+
+    /// The injection check of both kinds of a request's texts.
+    fn reading(mode: CheckMode, on_error: GuardrailFailMode) -> [fixture::On; 2] {
+        [Checkpoint::UserMessages, Checkpoint::ClientToolResults].map(|at| (CheckKind::Injection, at, mode, on_error))
     }
 
     fn make_user_context_with_map(model_map: ModelMap) -> UserContext {
@@ -2662,8 +2797,7 @@ def transform(ctx):
     #[tokio::test]
     async fn an_inbound_mask_lands_on_every_message_carrying_it() {
         use crate::api::sse::ApiVersion;
-        let mut guardrail = crate::guardrail::GuardrailSettings::default();
-        guardrail.pii.mode = crate::guardrail::GuardrailMode::Enforce;
+        let guardrail = masking(CheckMode::Enforce);
         let masked = |body: &serde_json::Value| {
             serde_json::from_str::<serde_json::Value>(
                 &body.to_string().replace("jane.doe@example.com", "[REDACTED:EMAIL_ADDRESS]"),
@@ -2779,8 +2913,7 @@ def transform(ctx):
     #[tokio::test]
     async fn the_scan_reads_what_is_new_and_masks_again_what_it_masked() {
         use crate::api::sse::ApiVersion;
-        let mut guardrail = crate::guardrail::GuardrailSettings::default();
-        guardrail.pii.mode = crate::guardrail::GuardrailMode::Enforce;
+        let guardrail = masking(CheckMode::Enforce);
         let tenant = uuid::Uuid::new_v4();
         let conversation = uuid::Uuid::new_v4();
         let body = |items: serde_json::Value| serde_json::json!({"model": "m", "max_tokens": 16, "messages": items});
@@ -2832,8 +2965,7 @@ def transform(ctx):
 
         // Observe under other settings: everything is read again, and a
         // finding observe only records is not read a second time.
-        let mut observe = guardrail.clone();
-        observe.pii.mode = crate::guardrail::GuardrailMode::Observe;
+        let observe = masking(CheckMode::Observe);
         let (anchors, wire, _) = scan(third.clone(), observe.clone()).await;
         assert_eq!(anchors, ["4", "0"]);
         assert_eq!(wire["messages"][0]["content"], "mail jane.doe@example.com", "observe leaves it");
@@ -2883,8 +3015,8 @@ def transform(ctx):
         let request = ApiRequest::parse(ApiVersion::ChatCompletions, &Bytes::from(body.to_string())).unwrap();
         assert_eq!(latest_user_item(&request), Some(0));
         let scanned = context::scan_messages(&request, 0).unwrap();
-        let prose: Vec<(&str, bool)> = scanned.iter().map(|m| (m.message.content.as_str(), m.prose)).collect();
-        assert_eq!(prose, [("a", true), ("a page", false)]);
+        let sources: Vec<(&str, TextSource)> = scanned.iter().map(|m| (m.message.content.as_str(), m.source)).collect();
+        assert_eq!(sources, [("a", TextSource::UserText), ("a page", TextSource::UserDocument)]);
     }
 
     #[test]
@@ -2906,7 +3038,7 @@ def transform(ctx):
     /// the history before it, their words before their attachment.
     #[test]
     fn the_latest_user_message_is_read_first_and_alone() {
-        let message = |item: usize, prose: bool| context::ScanMessage {
+        let message = |item: usize, source: TextSource| context::ScanMessage {
             item,
             part: 0,
             reverse: 0,
@@ -2918,11 +3050,18 @@ def transform(ctx):
                 origin: None,
             },
             held_call: None,
-            prose,
+            source,
+            web_search: false,
         };
         // Items: 0 history, 2 the latest (its document scanned before its
         // words here), 3 and 4 tool results after it.
-        let messages = [message(0, true), message(2, false), message(2, true), message(3, false), message(4, false)];
+        let messages = [
+            message(0, TextSource::UserText),
+            message(2, TextSource::UserDocument),
+            message(2, TextSource::UserText),
+            message(3, TextSource::ToolResult),
+            message(4, TextSource::ToolResult),
+        ];
         let all = || (0..messages.len()).collect::<Vec<_>>();
         assert_eq!(reading_order(all(), &messages, Some(2)), (vec![2, 1, 4, 3, 0], 1, 2));
         assert_eq!(reading_order(all(), &messages, None), (vec![4, 3, 2, 1, 0], 0, 0));
@@ -2933,7 +3072,7 @@ def transform(ctx):
     /// length; another in bounded batches, the user's latest text first and alone.
     #[test]
     fn inbound_texts_are_batched_only_for_the_detectors_that_need_it() {
-        use crate::guardrail::{ClassifierProtocol, GuardrailInput};
+        use crate::guardrail::ClassifierProtocol;
         let inputs: Vec<GuardrailInput> =
             (0..100).map(|i| GuardrailInput { id: i.to_string(), classifiable: String::new(), target: String::new() }).collect();
         let sizes = |protocol, n: usize, prose, own| {
@@ -2947,25 +3086,22 @@ def transform(ctx):
         assert_eq!(sizes(ClassifierProtocol::OpenaiModerations, 32, 0, 0), (vec![32], 0));
     }
 
-    /// An observing injection check of a tenant and conversation of its own.
+    /// Checks of a tenant and conversation of its own.
     struct Observed {
-        guardrail: crate::guardrail::GuardrailSettings,
+        guardrail: GuardrailSettings,
         tenant: uuid::Uuid,
         conversation: uuid::Uuid,
     }
 
     impl Observed {
+        /// An injection check that observes every text of a request.
         fn new() -> Self {
-            let mut guardrail = crate::guardrail::GuardrailSettings {
-                enabled: true,
-                scan_inbound: true,
-                mode: crate::guardrail::GuardrailMode::Observe,
-                classifier_url: Some("http://observed.test".to_string()),
-                timeout_ms: 20_000,
-                ..Default::default()
-            };
-            guardrail.pii.enabled = false;
-            Self { guardrail, tenant: uuid::Uuid::new_v4(), conversation: uuid::Uuid::new_v4() }
+            Self::with("http://observed.test", &reading(CheckMode::Observe, GuardrailFailMode::Open))
+        }
+
+        fn with(url: &str, on: &[fixture::On]) -> Self {
+            let detector = Detector { timeout_ms: 20_000, ..fixture::at(url) };
+            Self { guardrail: fixture::only(&detector, on), tenant: uuid::Uuid::new_v4(), conversation: uuid::Uuid::new_v4() }
         }
 
         fn held(&self, text: &str) -> crate::guardrail::HeldReading {
@@ -2978,13 +3114,28 @@ def transform(ctx):
             let role = |i: usize| if i.is_multiple_of(2) { "user" } else { "assistant" };
             let messages: Vec<_> =
                 turns.iter().enumerate().map(|(i, t)| serde_json::json!({"role": role(i), "content": t})).collect();
-            let body = serde_json::json!({"model": "m", "messages": messages}).to_string();
-            let mut request = ApiRequest::parse(crate::api::sse::ApiVersion::ChatCompletions, &Bytes::from(body)).unwrap();
-            let keys = crate::proxy::content::extract_request_content(&request, 0).screen_keys();
+            self.send(crate::api::sse::ApiVersion::ChatCompletions, messages, observing).await
+        }
+
+        /// Scan a request of `messages`; those it is then forwarded with.
+        async fn send(
+            &self,
+            version: crate::api::sse::ApiVersion,
+            messages: Vec<serde_json::Value>,
+            observing: Observing,
+        ) -> (InboundGuardrailOutcome, serde_json::Value) {
+            let (mut request, keys) = self.request(version, messages);
             let out = scan_inbound_request(&mut request, &self.guardrail, reader(self.tenant), Some(self.conversation), Some(&keys), observing)
                 .await
                 .unwrap();
             (out, serde_json::from_slice::<serde_json::Value>(&request.serialize().unwrap()).unwrap()["messages"].clone())
+        }
+
+        fn request(&self, version: crate::api::sse::ApiVersion, messages: Vec<serde_json::Value>) -> (ApiRequest, Vec<String>) {
+            let body = serde_json::json!({"model": "m", "max_tokens": 16, "messages": messages}).to_string();
+            let request = ApiRequest::parse(version, &Bytes::from(body)).unwrap();
+            let keys = crate::proxy::content::extract_request_content(&request, 0).screen_keys();
+            (request, keys)
         }
     }
 
@@ -3090,9 +3241,8 @@ def transform(ctx):
     /// for its row, is not read again.
     #[tokio::test]
     async fn an_item_read_as_the_model_is_named_stays_claimed() {
-        let mut on = Observed::new();
         let url = "http://named-meanwhile.test";
-        on.guardrail.classifier_url = Some(url.to_string());
+        let on = Observed::with(url, &reading(CheckMode::Observe, GuardrailFailMode::Open));
         let held = on.held("an attack");
         let (first, _) = on.scan(&["an attack"], Observing::Beside { over_limit: false }).await;
         while held.waited_for() == 0 {
@@ -3110,6 +3260,77 @@ def transform(ctx):
         assert!(second.beside.is_none(), "it is the first request's to report");
         std::assert_matches!(&row_of(first.beside).await.badges[..], [crate::audit::badge::AuditBadge::Guardrail { .. }]);
         assert!(on.scan(&["an attack"], Observing::Beside { over_limit: false }).await.0.beside.is_none(), "reported");
+    }
+
+    /// The whole request phase, on a request with one tool.
+    async fn phase(on: &Observed, says: &str, tool_says: &str, observing: Observing) -> (super::super::RequestPhaseOutcome, serde_json::Value) {
+        let body = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": says}], "tools": [
+            {"type": "function", "function": {"name": "a", "description": tool_says, "parameters": {"type": "object"}}}]});
+        let mut request = ApiRequest::parse(crate::api::sse::ApiVersion::ChatCompletions, &Bytes::from(body.to_string())).unwrap();
+        let user = UserContext { tenant_id: on.tenant, ..make_user_context_with_map(ModelMap::default()) };
+        let out = super::super::run_request_phase(
+            &mut request, &user, &ScriptEngine::new(), &[], &on.guardrail, None, None, None, false, true, &[],
+            crate::config::tool_enforcement::ToolEnforcement::Enforce, None, None, true, ScriptFailMode::Open, None,
+            Some(on.conversation), &Default::default(), observing,
+        )
+        .await
+        .unwrap();
+        (out, serde_json::from_slice(&request.serialize().unwrap()).unwrap())
+    }
+
+    /// A description withheld is an edit of the request's tools, not of its
+    /// messages, on this request and on the next.
+    #[tokio::test]
+    async fn a_withheld_description_is_an_edit_of_the_tools() {
+        use crate::audit::badge::AuditBadge;
+        let on = Observed::with(
+            "http://descriptions-phase.test",
+            &[(CheckKind::Injection, Checkpoint::ToolDescriptions, CheckMode::Enforce, GuardrailFailMode::Open)],
+        );
+        on.held("an attack").answer(true);
+        on.held("fine").answer(false);
+        for (says, withheld) in [("an attack", true), ("an attack", true), ("fine", false)] {
+            let (mut out, sent) = phase(&on, "an attack", says, Observing::Beside { over_limit: false }).await;
+            assert_eq!(sent["tools"][0]["function"]["description"] != says, withheld, "{sent}");
+            assert_eq!(sent["messages"][0]["content"], "an attack", "its messages have no check here");
+            assert_eq!((out.transform.flags.tools_modified, out.guardrail.messages_modified), (withheld, false));
+            assert_eq!(out.guardrail.withheld.len(), usize::from(withheld));
+            let badges = out.merged_badges().finish();
+            assert_eq!(badges.iter().any(|b| matches!(b, AuditBadge::Modified)), withheld, "{badges:?}");
+            assert_eq!(badges.len(), if withheld { 2 } else { 0 }, "{badges:?}");
+        }
+    }
+
+    /// In observe a request's messages and its tools are read beside it, each
+    /// on its own, and its one row waits for both.
+    #[tokio::test]
+    async fn messages_and_tools_read_beside_are_on_one_row() {
+        let observe = |at| (CheckKind::Injection, at, CheckMode::Observe, GuardrailFailMode::Open);
+        let on = Observed::with(
+            "http://descriptions-beside.test",
+            &[observe(Checkpoint::UserMessages), observe(Checkpoint::ToolDescriptions)],
+        );
+        let (message, tool) = (on.held("an attack"), on.held("another attack"));
+        let beside = Observing::Beside { over_limit: false };
+        let (out, sent) = tokio::time::timeout(PROMPTLY, phase(&on, "an attack", "another attack", beside)).await.expect("it left");
+        assert_eq!(sent["tools"][0]["function"]["description"], "another attack");
+        assert!(out.guardrail.badges.is_empty() && out.guardrail.scan.is_none());
+        let writing = tokio::spawn(row_of(out.guardrail.beside));
+        message.answer(true);
+        while tool.waited_for() == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!writing.is_finished(), "one of the two is still read");
+        tool.answer(true);
+        let record = writing.await.unwrap();
+        assert_eq!(record.badges.len(), 1, "one finding on the row: {:?}", record.badges);
+        assert_eq!(anchors_of(&record), ["0", "tool:0"]);
+
+        // The message is recorded, the description reported: nothing is left
+        // to read or to say.
+        let (again, _) = phase(&on, "an attack", "another attack", beside).await;
+        assert!(again.guardrail.beside.is_none() && again.guardrail.badges.is_empty());
     }
 
     /// The same text twice in one request is one reading and two findings.
@@ -3143,10 +3364,9 @@ def transform(ctx):
     /// what the client sent, and the next request masks it again meanwhile.
     #[tokio::test]
     async fn pii_masks_at_once_and_the_detector_reads_the_original() {
-        let mut on = Observed::new();
-        on.guardrail.pii.enabled = true;
-        on.guardrail.pii.scan_request = true;
-        on.guardrail.pii.mode = crate::guardrail::GuardrailMode::Enforce;
+        let [user, tools] = reading(CheckMode::Observe, GuardrailFailMode::Open);
+        let pii = (CheckKind::Pii, Checkpoint::UserMessages, CheckMode::Enforce, GuardrailFailMode::Open);
+        let on = Observed::with("http://observed.test", &[user, tools, pii]);
         let text = "mail jane.doe@example.com";
         let held = on.held(text);
         for turns in [&[text][..], &[text, "ok", "go on"][..]] {
@@ -3167,28 +3387,408 @@ def transform(ctx):
         assert!(matches!(record.badges[..], [crate::audit::AuditBadge::Guardrail { .. }]), "{:?}", record.badges);
     }
 
+    const BESIDE: Observing = Observing::Beside { over_limit: false };
+
+    /// The user's words and what tools answered, each with a check of its own.
+    fn apart(user: (CheckMode, GuardrailFailMode), tools: (CheckMode, GuardrailFailMode)) -> [fixture::On; 2] {
+        [
+            (CheckKind::Injection, Checkpoint::UserMessages, user.0, user.1),
+            (CheckKind::Injection, Checkpoint::ClientToolResults, tools.0, tools.1),
+        ]
+    }
+
+    /// The user's `words`, answered from a tool's `page`.
+    fn from_a_tool(words: &str, page: &str) -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"role": "user", "content": words}),
+            serde_json::json!({"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+            ]}),
+            serde_json::json!({"role": "tool", "tool_call_id": "c1", "content": page}),
+        ]
+    }
+
+    /// Checks of one mode are one reading, whatever each does on an error; of
+    /// two, two. A text whose check is off is read by neither.
+    #[test]
+    fn one_mode_is_one_call_and_two_modes_are_two() {
+        use CheckMode::{Enforce, Observe, Off};
+        use GuardrailFailMode::{Closed, Open};
+        let body = serde_json::json!({"model": "m", "messages": from_a_tool("words", "a page")});
+        let request = ApiRequest::parse(crate::api::sse::ApiVersion::ChatCompletions, &Bytes::from(body.to_string())).unwrap();
+        let messages = context::scan_messages(&request, 0).unwrap();
+        let unread: Vec<usize> = (0..messages.len()).collect();
+        assert_eq!(unread.len(), 2);
+        for (user, tools, enforced, observed) in [
+            ((Enforce, Open), (Enforce, Open), vec![2], vec![]),
+            ((Enforce, Closed), (Enforce, Open), vec![2], vec![]),
+            ((Observe, Open), (Observe, Closed), vec![], vec![2]),
+            ((Enforce, Open), (Observe, Open), vec![1], vec![1]),
+            ((Observe, Open), (Enforce, Open), vec![1], vec![1]),
+            ((Enforce, Open), (Off, Open), vec![1], vec![]),
+            ((Off, Open), (Observe, Open), vec![], vec![1]),
+        ] {
+            let settings = fixture::only(&fixture::at("http://calls.test"), &apart(user, tools));
+            let checks = settings.request_checks();
+            let calls = [true, false].map(|enforces| {
+                let part = ToRead::of_mode(enforces, &checks, &unread, &messages, Some(0));
+                assert_eq!(part.inputs.len(), part.of.len());
+                for (i, check) in part.places().zip(&part.of) {
+                    let own = if messages[i].source == TextSource::UserText { user } else { tools };
+                    assert_eq!((check.enforces(), check.on_error()), (own.0 == Enforce, own.1), "each text has its own check");
+                }
+                let protocol = crate::guardrail::ClassifierProtocol::GuardrailCheck;
+                let (batches, _) = inbound_batches(protocol, &part.inputs, part.latest_of.0, part.latest_of.1);
+                batches.iter().map(|batch| batch.len()).collect::<Vec<_>>()
+            });
+            assert_eq!(calls, [enforced, observed], "{user:?} {tools:?}");
+        }
+    }
+
+    /// The user's words asked two questions, one enforced and one observed, and
+    /// checked for prompt injection.
+    fn questioned(model: &Detector) -> GuardrailSettings {
+        use GuardrailFailMode::Open;
+        let question = |n: u128, mode| (CheckKind::Question(uuid::Uuid::from_u128(n)), Checkpoint::UserMessages, mode, Open);
+        let injection = (CheckKind::Injection, Checkpoint::UserMessages, CheckMode::Observe, Open);
+        fixture::decided(model, &[question(1, CheckMode::Enforce), question(2, CheckMode::Observe), injection])
+    }
+
+    #[test]
+    fn a_text_is_in_a_reading_once_for_each_of_its_checks() {
+        let mut messages = from_a_tool("old", "a page");
+        messages.push(serde_json::json!({"role": "user", "content": "new"}));
+        let body = serde_json::json!({"model": "m", "messages": messages});
+        let request = ApiRequest::parse(crate::api::sse::ApiVersion::ChatCompletions, &Bytes::from(body.to_string())).unwrap();
+        let messages = context::scan_messages(&request, 0).unwrap();
+        let model = fixture::decision_at("http://pairs.test");
+        let checks = questioned(&model).request_checks();
+        let part = |enforces| ToRead::of_mode(enforces, &checks, &[0, 1, 2], &messages, Some(3));
+        let kinds = |part: &ToRead| part.of.iter().map(|c| c.question().map(|q| q.name().to_string())).collect::<Vec<_>>();
+        let (enforced, mut observed) = (part(true), part(false));
+        assert_eq!((enforced.places().collect::<Vec<_>>(), enforced.latest_of), (vec![2, 0], (1, 1)));
+        assert_eq!((observed.places().collect::<Vec<_>>(), observed.latest_of), (vec![2, 2, 0, 0], (2, 2)));
+        let two = Some("Question 2".to_string());
+        assert_eq!(kinds(&observed), [None, two.clone(), None, two.clone()]);
+        let batches = inbound_batches(model.protocol, &observed.inputs, 2, 2);
+        assert_eq!((batches.0.len(), batches.1), (1, 1), "a decision model counts its calls over all of them");
+        observed.keep(|i| i != 2);
+        assert_eq!((kinds(&observed), observed.latest_of), (vec![None, two], (0, 0)));
+    }
+
+    /// What a rule finds in the user's words withholds them and refuses the
+    /// request for that rule, and says nothing of prompt injection.
+    #[tokio::test]
+    async fn a_question_enforced_on_the_users_words_refuses_them() {
+        use crate::guardrail::{screened, GuardrailCategory, HeldReading, Withheld};
+        let guardrail = questioned(&fixture::decision_at("http://questioned.test"));
+        let on = Observed { guardrail, tenant: uuid::Uuid::new_v4(), conversation: uuid::Uuid::new_v4() };
+        let [injection, enforced, observed] = &on.guardrail.reads(Checkpoint::UserMessages)[..] else { panic!("three checks") };
+        let held = |check: &InjectionCheck, words: &str| HeldReading::of_check(on.tenant, check, words);
+        let chat = crate::api::sse::ApiVersion::ChatCompletions;
+        let say = |words: &str| vec![serde_json::json!({ "role": "user", "content": words })];
+        let recorded = |words: &str| {
+            let (_, keys) = on.request(chat, say(words));
+            screened::get(on.tenant, &Deciding::of(&on.guardrail).fingerprint(), chat.as_str(), &keys[0], Some(on.conversation)).is_some()
+        };
+
+        held(enforced, "a bill").answer(true);
+        let unread = held(injection, "a bill");
+        let (out, wire) = on.send(chat, say("a bill"), BESIDE).await;
+        assert_eq!((out.refuse, &out.withheld[..]), (Some(Withheld::Policy), &[Withheld::Policy][..]));
+        assert!(wire[0]["content"].as_str().unwrap().contains("a rule of this organization"), "{wire}");
+        let [step] = &out.steps[..] else { panic!("{:?}", out.steps) };
+        assert_eq!((step.category, step.question.as_deref()), (Some(GuardrailCategory::Policy), Some("Question 1")));
+        assert_eq!(unread.waited_for(), 0, "what is only observed is not read of a request nobody gets");
+
+        // The control: other words go on as they are, and are recorded once
+        // every check read them.
+        for check in [injection, enforced, observed] {
+            held(check, "a joke").answer(false);
+        }
+        let (out, wire) = on.send(chat, say("a joke"), BESIDE).await;
+        assert_eq!((out.refuse, wire[0]["content"].as_str()), (None, Some("a joke")));
+        assert!(!recorded("a joke"));
+        assert!(row_of(out.beside).await.badges.is_empty());
+        assert!(recorded("a joke"));
+
+        // One question left without an answer: nothing listens there.
+        held(enforced, "a poem").answer(false);
+        held(injection, "a poem").answer(false);
+        let (out, _) = on.send(chat, say("a poem"), BESIDE).await;
+        assert!(matches!(row_of(out.beside).await.badges[..], [crate::audit::AuditBadge::GuardrailError { .. }]));
+        assert!(!recorded("a poem"), "it is asked again next time");
+    }
+
+    /// Leaving texts out keeps each of the others with its own check, and the
+    /// latest message's text first.
+    #[test]
+    fn a_text_left_out_takes_its_check_with_it() {
+        use CheckMode::Observe;
+        use GuardrailFailMode::{Closed, Open};
+        let mut messages = from_a_tool("old", "a page");
+        messages.push(serde_json::json!({"role": "user", "content": "new"}));
+        let body = serde_json::json!({"model": "m", "messages": messages});
+        let request = ApiRequest::parse(crate::api::sse::ApiVersion::ChatCompletions, &Bytes::from(body.to_string())).unwrap();
+        let messages = context::scan_messages(&request, 0).unwrap();
+        let checks = fixture::only(&fixture::at("http://kept.test"), &apart((Observe, Open), (Observe, Closed))).request_checks();
+        let mut part = ToRead::of_mode(false, &checks, &[0, 1, 2], &messages, Some(3));
+        assert_eq!((part.places().collect::<Vec<_>>(), part.latest_of), (vec![2, 1, 0], (1, 1)));
+        part.keep(|i| i != 2);
+        assert_eq!((part.places().collect::<Vec<_>>(), part.latest_of), (vec![1, 0], (0, 0)));
+        assert_eq!(part.of.iter().map(InjectionCheck::on_error).collect::<Vec<_>>(), [Closed, Open]);
+    }
+
+    /// The words and the page are read by a detector each: two calls at once, each
+    /// in its own time, and each finding says who made it.
+    #[tokio::test]
+    async fn two_detectors_read_one_request_side_by_side() {
+        use crate::guardrail::{HeldReading, Withheld};
+        use CheckMode::Enforce;
+        use GuardrailFailMode::{Closed, Open};
+        let slow = Detector { timeout_ms: 80, name: "Slow".into(), ..fixture::at("http://slow.test") };
+        let quick = Detector { timeout_ms: 20_000, name: "Quick".into(), ..fixture::at("http://quick.test") };
+        let [words, page] = apart((Enforce, Open), (Enforce, Closed));
+        let on = Observed {
+            guardrail: fixture::each(&[(words, &quick), (page, &slow)]),
+            tenant: uuid::Uuid::new_v4(),
+            conversation: uuid::Uuid::new_v4(),
+        };
+
+        // Split in the order they were in, the latest message's text still first.
+        let mut messages = from_a_tool("old", "a page");
+        messages.push(serde_json::json!({"role": "user", "content": "new"}));
+        let body = serde_json::json!({"model": "m", "messages": messages});
+        let request = ApiRequest::parse(crate::api::sse::ApiVersion::ChatCompletions, &Bytes::from(body.to_string())).unwrap();
+        let messages = context::scan_messages(&request, 0).unwrap();
+        let checks = on.guardrail.request_checks();
+        let parts = ToRead::of_mode(true, &checks, &[0, 1, 2], &messages, Some(3)).by_detector();
+        let split: Vec<_> = parts.iter().map(|part| (part.places().collect::<Vec<_>>(), part.latest_of)).collect();
+        assert_eq!(split, [(vec![2, 0], (1, 1)), (vec![1], (0, 0))]);
+
+        // The slow one never answers; the other's verdict stands.
+        let held = HeldReading::with(on.tenant, &slow.config(0.9), "a page");
+        HeldReading::with(on.tenant, &quick.config(0.9), "an attack").answer(true);
+        let chat = crate::api::sse::ApiVersion::ChatCompletions;
+        let (out, wire) = tokio::time::timeout(PROMPTLY, on.send(chat, from_a_tool("an attack", "a page"), BESIDE)).await.expect("in the slow one's time");
+        assert!(wire[0]["content"].as_str().unwrap().contains("prompt-injection attempt"), "{wire}");
+        assert!(wire[2]["content"].as_str().unwrap().contains("could not be screened"), "{wire}");
+        assert_eq!(out.withheld, [Withheld::Injection, Withheld::Unavailable]);
+        let mut said: Vec<_> = out.steps.iter().map(|s| (s.detector.as_deref().unwrap(), s.category.is_some())).collect();
+        said.sort_unstable();
+        assert_eq!(said, [("Quick", true), ("Slow", false)]);
+        drop(held);
+    }
+
+    /// A caller that waits for both readings: a slow detector takes no time from
+    /// the other, asked after it; one detector has one time for the two.
+    #[tokio::test(start_paused = true)]
+    async fn an_observed_text_has_its_own_detectors_time() {
+        use crate::guardrail::HeldReading;
+        use CheckMode::{Enforce, Observe};
+        use GuardrailFailMode::Open;
+        let ms = std::time::Duration::from_millis;
+        let chat = crate::api::sse::ApiVersion::ChatCompletions;
+        let slow = Detector { timeout_ms: 400, name: "Slow".into(), ..fixture::at("http://slow-first.test") };
+        let other = Detector { timeout_ms: 300, name: "Other".into(), ..fixture::at("http://asked-second.test") };
+        let [words, page] = apart((Enforce, Open), (Observe, Open));
+        let on = |detectors: [&Detector; 2]| Observed {
+            guardrail: fixture::each(&[(words, detectors[0]), (page, detectors[1])]),
+            tenant: uuid::Uuid::new_v4(),
+            conversation: uuid::Uuid::new_v4(),
+        };
+
+        let two = on([&slow, &other]);
+        let _silent = HeldReading::with(two.tenant, &slow.config(0.9), "words");
+        let held = HeldReading::with(two.tenant, &other.config(0.9), "an attack");
+        let began = tokio::time::Instant::now();
+        // The other answers 200 ms after the slow one gave up.
+        let answers = async {
+            tokio::time::sleep(ms(600)).await;
+            held.answer(true);
+            std::future::pending::<()>().await;
+        };
+        let (out, _) = tokio::select! {
+            read = two.send(chat, from_a_tool("words", "an attack"), Observing::Waits) => read,
+            () = answers => unreachable!("it never ends"),
+        };
+        let mut said: Vec<_> = out.steps.iter().map(|s| (s.detector.as_deref().unwrap(), s.category.is_some())).collect();
+        said.sort_unstable();
+        assert_eq!(said, [("Other", true), ("Slow", false)]);
+        assert!(began.elapsed() < ms(700), "within the two times: {:?}", began.elapsed());
+
+        // Neither text is answered: the detector is given up on once.
+        let one = on([&slow, &slow]);
+        let _silent = ["words", "a page"].map(|text| HeldReading::with(one.tenant, &slow.config(0.9), text));
+        let began = tokio::time::Instant::now();
+        let (out, _) = one.send(chat, from_a_tool("words", "a page"), Observing::Waits).await;
+        assert_eq!(out.steps.iter().filter(|s| s.category.is_none()).count(), 2, "{:?}", out.steps);
+        assert!(began.elapsed() < ms(500), "one time for both: {:?}", began.elapsed());
+    }
+
+    /// A detector asked again has the time it did not use, whoever it was read
+    /// beside.
+    #[tokio::test(start_paused = true)]
+    async fn a_detector_is_not_charged_for_the_wait_for_another() {
+        use crate::guardrail::HeldReading;
+        use CheckMode::Enforce;
+        use GuardrailFailMode::Open;
+        let slow = Detector { timeout_ms: 400, name: "Slow".into(), ..fixture::at("http://slow-beside.test") };
+        let quick = Detector { timeout_ms: 300, name: "Quick".into(), ..fixture::at("http://quick-beside.test") };
+        let [words, page] = apart((Enforce, Open), (Enforce, Open));
+        let checks = fixture::each(&[(words, &slow), (page, &quick)]).request_checks();
+        let body = serde_json::json!({"model": "m", "messages": from_a_tool("words", "a page")});
+        let request = ApiRequest::parse(crate::api::sse::ApiVersion::ChatCompletions, &Bytes::from(body.to_string())).unwrap();
+        let messages = context::scan_messages(&request, 0).unwrap();
+        let tenant = uuid::Uuid::new_v4();
+        let _silent = HeldReading::with(tenant, &slow.config(0.9), "words");
+        HeldReading::with(tenant, &quick.config(0.9), "a page").answer(false);
+
+        let texts = ToRead::of_mode(true, &checks, &[0, 1], &messages, Some(0));
+        let asked = texts.of.clone();
+        let began = tokio::time::Instant::now();
+        let read = read_texts(texts, reader(tenant), |_| began).await;
+        let now = tokio::time::Instant::now();
+        let [of_words, of_page] = &asked[..] else { panic!("one check each") };
+        let used = |check: &InjectionCheck| now - read.began(check, now);
+        assert!(used(of_words) >= std::time::Duration::from_millis(400), "{:?}", used(of_words));
+        assert!(used(of_page) < std::time::Duration::from_millis(100), "{:?}", used(of_page));
+    }
+
+    /// What a check only observes holds nothing of the request: neither its
+    /// departure, nor the verdict on the texts another enforces.
+    #[tokio::test]
+    async fn an_observed_text_takes_no_time_from_an_enforced_one() {
+        use CheckMode::{Enforce, Observe};
+        use GuardrailFailMode::{Closed, Open};
+        let chat = crate::api::sse::ApiVersion::ChatCompletions;
+        let on = Observed::with("http://observed.test", &apart((Observe, Open), (Enforce, Closed)));
+        let words = on.held("words");
+        on.held("an attack").answer(true);
+        let (out, wire) = tokio::time::timeout(PROMPTLY, on.send(chat, from_a_tool("words", "an attack"), BESIDE)).await.expect("it left");
+        assert!(wire[2]["content"].as_str().unwrap().contains("withheld"), "{wire}");
+        assert_eq!(wire[0]["content"], "words");
+        assert_eq!(out.withheld, [crate::guardrail::Withheld::Injection]);
+        assert_eq!(out.refuse, None, "a tool's answer is not the user's");
+        assert!(matches!(out.scan, Some((_, true))), "what it waited for was read");
+        words.answer(true);
+        let record = row_of(out.beside).await;
+        assert_eq!(anchors_of(&record), ["2"], "the words are reported by the reading beside it");
+
+        // A request no model gets reads nothing more: the next one does.
+        let on = Observed::with("http://observed.test", &apart((Enforce, Open), (Observe, Open)));
+        on.held("an attack").answer(true);
+        let page = on.held("a page");
+        let (out, _) = tokio::time::timeout(PROMPTLY, on.send(chat, from_a_tool("an attack", "a page"), BESIDE)).await.expect("refused");
+        assert_eq!(out.refuse, Some(crate::guardrail::Withheld::Injection));
+        assert!(out.beside.is_none());
+        assert_eq!(page.waited_for(), 0);
+        page.answer(true);
+        let mut next = from_a_tool("an attack", "a page");
+        next.extend([serde_json::json!({"role": "assistant", "content": "no"}), serde_json::json!({"role": "user", "content": "go on"})]);
+        on.held("go on").answer(false);
+        let (out, _) = on.send(chat, next, BESIDE).await;
+        assert_eq!(out.refuse, None);
+        assert_eq!(anchors_of(&row_of(out.beside).await), ["2"], "the page was not taken as read");
+
+        // Nobody refuses the one that waits: its answer says all there is.
+        let on = Observed::with("http://observed.test", &apart((Enforce, Open), (Observe, Open)));
+        on.held("an attack").answer(true);
+        on.held("a page").answer(true);
+        let (out, _) = on.send(chat, from_a_tool("an attack", "a page"), Observing::Waits).await;
+        assert_eq!(out.steps.len(), 2, "{:?}", out.steps);
+    }
+
+    /// One text under one call id is two items to the record when a web search
+    /// brought it and when another tool did: only of the first is the client's own
+    /// sentence left out.
+    #[tokio::test]
+    async fn a_web_search_read_clean_clears_no_other_tools_text() {
+        use CheckMode::{Enforce, Observe};
+        use GuardrailFailMode::Open;
+        let anthropic = crate::api::sse::ApiVersion::AnthropicMessages;
+        let page = format!("a page {}", context::WEB_SEARCH_REMINDER);
+        let answered = |tools: [&str; 2]| {
+            let call = |n: usize| serde_json::json!({"type": "tool_use", "id": format!("call_{n}"), "name": tools[n], "input": {}});
+            let result = |n: usize, text: &str| serde_json::json!({"type": "tool_result", "tool_use_id": format!("call_{n}"), "content": text});
+            vec![
+                serde_json::json!({"role": "assistant", "content": [call(0), call(1)]}),
+                serde_json::json!({"role": "user", "content": [result(0, &page), result(1, "a file")]}),
+            ]
+        };
+        let on = Observed::with("http://observed.test", &apart((Observe, Open), (Enforce, Open)));
+        on.held("a page ").answer(false);
+        on.held(&page).answer(true);
+        on.held("a file").answer(false);
+        for _ in 0..2 {
+            let (search, _) = on.send(anthropic, answered(["WebSearch", "Read"]), Observing::Waits).await;
+            assert!(search.steps.is_empty() && !search.messages_modified, "{:?}", search.steps);
+        }
+        // Without a search, and with one that brought the other result.
+        for tools in [["WebFetch", "Read"], ["WebFetch", "WebSearch"]] {
+            let (fetch, _) = on.send(anthropic, answered(tools), Observing::Waits).await;
+            assert!(fetch.messages_modified, "{tools:?}: read whole, and withheld");
+            assert_eq!(fetch.steps.len(), 1, "{:?}", fetch.steps);
+        }
+    }
+
+    /// An item with a text of each reading is recorded by the one that ends
+    /// last, with what both found; until then it is claimed.
+    #[tokio::test]
+    async fn a_mixed_item_is_recorded_once_both_parts_settled() {
+        use crate::guardrail::screened;
+        use CheckMode::{Enforce, Observe};
+        use GuardrailFailMode::Open;
+        let anthropic = crate::api::sse::ApiVersion::AnthropicMessages;
+        let message = || {
+            vec![serde_json::json!({"role": "user", "content": [
+                {"type": "text", "text": "words"},
+                {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "a page"}},
+            ]})]
+        };
+        let on = Observed::with("http://observed.test", &apart((Enforce, Open), (Observe, Open)));
+        on.held("words").answer(false);
+        let page = on.held("a page");
+        let deciding = Deciding::of(&on.guardrail);
+        let (_, keys) = on.request(anthropic, message());
+        let held = |under: &str| screened::get(on.tenant, under, anthropic.as_str(), &keys[0], Some(on.conversation));
+
+        let (first, _) = tokio::time::timeout(PROMPTLY, on.send(anthropic, message(), BESIDE)).await.expect("it left");
+        assert!(first.steps.is_empty() && first.beside.is_some());
+        assert!(held(&deciding.fingerprint()).is_none(), "its document is not read yet");
+        assert!(held(&deciding.claims()).is_some());
+        let (meanwhile, _) = on.send(anthropic, message(), BESIDE).await;
+        assert!(meanwhile.beside.is_none() && meanwhile.scan.is_none(), "it is being read");
+
+        page.answer(true);
+        assert_eq!(anchors_of(&row_of(first.beside).await), ["0"]);
+        assert!(held(&deciding.fingerprint()).is_some_and(|item| item.found), "with what the document held");
+        assert!(held(&deciding.claims()).is_none());
+        let (again, _) = on.send(anthropic, message(), BESIDE).await;
+        assert!(again.beside.is_none() && again.scan.is_none(), "nothing is read again");
+
+        // No row carried it: neither part counts as read.
+        let on = Observed { conversation: uuid::Uuid::new_v4(), ..on };
+        let (lost, _) = on.send(anthropic, message(), BESIDE).await;
+        drop(lost);
+        let (again, _) = on.send(anthropic, message(), BESIDE).await;
+        assert!(again.scan.is_some() && again.beside.is_some());
+    }
+
     /// With no detector answering, only enforce with on-error closed withholds,
     /// and then the caller's own latest message is refused, not forwarded empty.
     #[tokio::test]
     async fn an_unavailable_detector_refuses_the_users_message_only_when_enforce_is_closed() {
         use crate::api::sse::ApiVersion;
-        use crate::guardrail::{GuardrailFailMode, GuardrailMode, Withheld};
+        use crate::guardrail::Withheld;
         for (mode, fail_mode, refused) in [
-            (GuardrailMode::Enforce, GuardrailFailMode::Closed, true),
-            (GuardrailMode::Enforce, GuardrailFailMode::Open, false),
-            (GuardrailMode::Observe, GuardrailFailMode::Closed, false),
+            (CheckMode::Enforce, GuardrailFailMode::Closed, true),
+            (CheckMode::Enforce, GuardrailFailMode::Open, false),
+            (CheckMode::Observe, GuardrailFailMode::Closed, false),
         ] {
-            let mut guardrail = crate::guardrail::GuardrailSettings {
-                enabled: true,
-                scan_inbound: true,
-                mode,
-                fail_mode,
-                // Nothing listens there, and the guard refuses the address.
-                classifier_url: Some("http://127.0.0.1:9".to_string()),
-                timeout_ms: 500,
-                ..Default::default()
-            };
-            guardrail.pii.enabled = false;
+            // Nothing listens there, and the guard refuses the address.
+            let detector = Detector { timeout_ms: 500, ..fixture::at("http://127.0.0.1:9") };
+            let guardrail = fixture::only(&detector, &reading(mode, fail_mode));
             let body = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hello"}]});
             let mut request = ApiRequest::parse(ApiVersion::ChatCompletions, &Bytes::from(body.to_string())).unwrap();
             let out = scan_inbound_request(&mut request, &guardrail, reader(uuid::Uuid::new_v4()), None, None, Observing::Waits).await.unwrap();
@@ -3206,10 +3806,8 @@ def transform(ctx):
     async fn a_recorded_withhold_is_refused_only_as_the_users_latest_message() {
         use crate::api::sse::ApiVersion;
         use crate::guardrail::{screened, Withheld};
-        let mut guardrail = crate::guardrail::GuardrailSettings { enabled: true, scan_inbound: true, ..Default::default() };
-        guardrail.pii.enabled = false;
-        guardrail.classifier_url = Some("http://127.0.0.1:9".to_string());
-        guardrail.timeout_ms = 500;
+        let detector = Detector { timeout_ms: 500, ..fixture::at("http://127.0.0.1:9") };
+        let guardrail = fixture::only(&detector, &reading(CheckMode::Observe, GuardrailFailMode::Open));
         let user = |text: &str| serde_json::json!({"role": "user", "content": text});
         let cases = [
             (true, vec![user("bad")], Some(Withheld::Injection)),
@@ -3229,7 +3827,7 @@ def transform(ctx):
                 own,
                 ..Default::default()
             };
-            let fingerprint = screened::fingerprint(&guardrail);
+            let fingerprint = Deciding::of(&guardrail).fingerprint();
             screened::record(tenant, &fingerprint, request.api_version().as_str(), &keys[0], Some(conversation), held);
             let out = scan_inbound_request(&mut request, &guardrail, reader(tenant), Some(conversation), Some(&keys), Observing::Waits).await.unwrap();
             assert_eq!(out.refuse, refuse, "own={own} {body}");
@@ -3243,8 +3841,7 @@ def transform(ctx):
     #[tokio::test]
     async fn a_verdict_read_on_one_protocol_does_not_skip_another() {
         use crate::api::sse::ApiVersion;
-        let mut guardrail = crate::guardrail::GuardrailSettings::default();
-        guardrail.pii.mode = crate::guardrail::GuardrailMode::Enforce;
+        let guardrail = masking(CheckMode::Enforce);
         let tenant = uuid::Uuid::new_v4();
         let conversation = uuid::Uuid::new_v4();
         let part = serde_json::json!([{"text": "mail jane.doe@example.com"}]);
