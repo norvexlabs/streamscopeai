@@ -276,6 +276,9 @@ pub struct MergedConnection {
     /// The servers granted in `search` mode, whatever their own state: read
     /// them through [`McpConfig::merged_servers`].
     pub servers: Vec<Uuid>,
+    /// The connection also offers `run_code`: programs that call its tools.
+    #[serde(default)]
+    pub run_code: bool,
 }
 
 /// Per-virtual-server sampling intercept configuration. Present iff the
@@ -778,7 +781,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"id": id(), "tenant_id": id(), "name": "u", "upstream_url": "http://u"}))
                 .expect("an upstream with every default");
         let merged_id = id();
-        let connection = MergedConnection { workspace_id: id(), servers: granted };
+        let connection = MergedConnection { workspace_id: id(), servers: granted, run_code: false };
         let mut all = servers;
         all.push(server(merged_id, "team-tools", true, true, Some(connection.clone())));
         // A route written on the merged connection itself is ignored.

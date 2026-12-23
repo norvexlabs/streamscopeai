@@ -26,6 +26,7 @@ pub mod modern;
 pub mod multiplex;
 pub mod oauth;
 pub mod policy;
+pub mod run_code;
 pub mod sampling;
 mod screen;
 pub mod session;

@@ -8595,6 +8595,12 @@ export interface components {
              *     without an extra fetch.
              */
             params?: Record<string, never> | null;
+            /**
+             * Format: uuid
+             * @description The request that ran the program this call was made by (its row is the
+             *     `run_code` call). Null for a call a client made.
+             */
+            program_request_id?: string | null;
             prompt_id?: string | null;
             /**
              * @description MCP protocol version negotiated at `initialize` and pinned for the
@@ -10608,6 +10614,13 @@ export interface components {
              *     session-view bubble can render the actual call body inline.
              */
             params?: Record<string, never> | null;
+            /**
+             * Format: uuid
+             * @description The request that ran the program this call was made by. The program's
+             *     own call has it as `request_id`; where the timeline holds it, its calls
+             *     follow it directly.
+             */
+            program_request_id?: string | null;
             prompt_id?: string | null;
             /** Format: uuid */
             request_id: string;
@@ -14968,6 +14981,12 @@ export interface components {
              *     without an extra fetch.
              */
             params?: Record<string, never> | null;
+            /**
+             * Format: uuid
+             * @description The request that ran the program this call was made by (its row is the
+             *     `run_code` call). Null for a call a client made.
+             */
+            program_request_id?: string | null;
             prompt_id?: string | null;
             /**
              * @description MCP protocol version negotiated at `initialize` and pinned for the
@@ -16619,6 +16638,12 @@ export interface components {
                  *     without an extra fetch.
                  */
                 params?: Record<string, never> | null;
+                /**
+                 * Format: uuid
+                 * @description The request that ran the program this call was made by (its row is the
+                 *     `run_code` call). Null for a call a client made.
+                 */
+                program_request_id?: string | null;
                 prompt_id?: string | null;
                 /**
                  * @description MCP protocol version negotiated at `initialize` and pinned for the
@@ -18480,6 +18505,12 @@ export interface components {
                  *     without an extra fetch.
                  */
                 params?: Record<string, never> | null;
+                /**
+                 * Format: uuid
+                 * @description The request that ran the program this call was made by (its row is the
+                 *     `run_code` call). Null for a call a client made.
+                 */
+                program_request_id?: string | null;
                 prompt_id?: string | null;
                 /**
                  * @description MCP protocol version negotiated at `initialize` and pinned for the
@@ -20124,6 +20155,11 @@ export interface components {
              *     before requests through this server succeed.
              */
             requires_connection: boolean;
+            /**
+             * @description `true` when one of those workspaces also lets models run code with the
+             *     tools reached that way.
+             */
+            runs_code: boolean;
             /**
              * @description `true` when a workspace the list is for sets this server to "Search and
              *     call": its AI clients reach it through the workspace's shared connection.
@@ -23761,6 +23797,12 @@ export interface components {
              *     without an extra fetch.
              */
             params?: Record<string, never> | null;
+            /**
+             * Format: uuid
+             * @description The request that ran the program this call was made by (its row is the
+             *     `run_code` call). Null for a call a client made.
+             */
+            program_request_id?: string | null;
             prompt_id?: string | null;
             /**
              * @description MCP protocol version negotiated at `initialize` and pinned for the
@@ -25261,6 +25303,11 @@ export interface components {
                  *     before requests through this server succeed.
                  */
                 requires_connection: boolean;
+                /**
+                 * @description `true` when one of those workspaces also lets models run code with the
+                 *     tools reached that way.
+                 */
+                runs_code: boolean;
                 /**
                  * @description `true` when a workspace the list is for sets this server to "Search and
                  *     call": its AI clients reach it through the workspace's shared connection.
@@ -26823,6 +26870,12 @@ export interface components {
              */
             fairness_weight?: number | null;
             /**
+             * @description Whether the connection shared by the workspace's MCP servers in `search`
+             *     mode also offers `run_code`. Taken with no server in that mode, and then
+             *     without effect. Absent leaves it unchanged.
+             */
+            mcp_run_code?: boolean | null;
+            /**
              * @description `private` or `members` — how much of this workspace one member sees of
              *     another in the portal. Absent leaves it unchanged.
              */
@@ -27559,6 +27612,12 @@ export interface components {
             /** Format: uuid */
             id: string;
             /**
+             * @description Whether models may run code with the tools of the MCP servers this
+             *     workspace reaches in `search` mode: their shared connection then also
+             *     offers `run_code`. No effect while no server is in that mode.
+             */
+            mcp_run_code: boolean;
+            /**
              * @description `private` (default) — each member sees only their own usage, sessions and
              *     audit in the portal. `members` — any member sees the whole workspace's.
              */
@@ -27619,6 +27678,12 @@ export interface components {
             fairness_weight: number;
             /** Format: uuid */
             id: string;
+            /**
+             * @description Whether models may run code with the tools of the MCP servers this
+             *     workspace reaches in `search` mode: their shared connection then also
+             *     offers `run_code`. No effect while no server is in that mode.
+             */
+            mcp_run_code: boolean;
             /**
              * @description `private` (default) — each member sees only their own usage, sessions and
              *     audit in the portal. `members` — any member sees the whole workspace's.
@@ -29968,6 +30033,8 @@ export interface operations {
                  *     profile registry). Used by Top-Tools deep-links from the dashboards.
                  */
                 tool_id?: string;
+                /** @description MCP-side: the calls made by the program this request ran, exactly. */
+                program_request_id?: string;
                 /** @description MCP-side: filter to a single resource URI. Substring match. */
                 resource_uri?: string;
                 /** @description MCP-side: one resource URI, exactly — a dashboard's per-resource figure. */
@@ -49773,6 +49840,8 @@ export interface operations {
                 surface?: string;
                 operation?: string;
                 tool_id?: string;
+                /** @description MCP calls made by the program this request ran. */
+                program_request_id?: string;
                 resource_uri?: string;
                 /** @description One resource URI, exactly. */
                 resource?: string;

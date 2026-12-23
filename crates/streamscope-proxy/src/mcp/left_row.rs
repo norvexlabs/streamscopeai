@@ -9,25 +9,63 @@
 //! upstream, and the path that writes the request's row says so
 //! ([`written`]). A scope dropped with a sent call and no row writes the
 //! described one: `client_disconnect` (499) — or, dropped by a panic
-//! unwinding the handler, the gateway's internal error (500).
+//! unwinding the handler, the gateway's internal error (500), or, dropped by
+//! the gateway itself, why it stopped the call ([`Stop`]).
 //!
 //! Invariants to preserve:
 //! - one row: [`written`] is called where a row is written or handed to the
 //!   task that writes it, and a scope that ends normally writes nothing;
 //! - none for a call never sent: a call answered from the capability cache,
-//!   or by the gateway itself, never calls [`forwarded`];
+//!   or by the gateway itself, never calls [`forwarded`]; a tool of the built-in
+//!   web server does, as it reaches a site;
 //! - the upstream call is dropped with the handler, as before; only the row
 //!   is written on a task of its own;
 //! - outside a scope (a detached task) every call here does nothing.
 
 use streamscope_core::audit::ErrorCategory;
 use std::cell::{Cell, RefCell};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use streamscope_core::audit::{AuditSender, McpAuditRecord};
 
 tokio::task_local! {
     static MARK: Mark;
+    static STOP: Stop;
+}
+
+/// Why the gateway dropped a call whose client did not leave.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Why {
+    pub status: u16,
+    pub category: ErrorCategory,
+    pub detail: &'static str,
+}
+
+/// Where the one who may drop a call says why, before dropping it: the first
+/// reason given counts, and none means the client left.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Stop(Arc<OnceLock<Why>>);
+
+impl Stop {
+    pub(crate) fn because(&self, why: Why) {
+        let _ = self.0.set(why);
+    }
+
+    pub(crate) fn why(&self) -> Option<Why> {
+        self.0.get().copied()
+    }
+
+    /// Makes a call that this may stop.
+    pub(crate) async fn over<F: std::future::Future>(self, call: F) -> F::Output {
+        STOP.scope(self, call).await
+    }
+
+    /// The one over the call being made; one nobody sets for any other call. A
+    /// task the call spawns takes it along.
+    pub(crate) fn current() -> Self {
+        STOP.try_with(Self::clone).unwrap_or_default()
+    }
 }
 
 /// One MCP request's row, until it is written.
@@ -38,6 +76,7 @@ pub(crate) struct Mark {
     /// that left.
     finished: Cell<bool>,
     row: RefCell<Option<Described>>,
+    stop: Stop,
 }
 
 /// The row a request would leave if its client went, and where it goes.
@@ -53,7 +92,7 @@ pub(crate) struct Described {
 
 impl Mark {
     fn new() -> Self {
-        Self { sent: Cell::new(false), written: Cell::new(false), finished: Cell::new(false), row: RefCell::new(None) }
+        Self { sent: Cell::new(false), written: Cell::new(false), finished: Cell::new(false), row: RefCell::new(None), stop: Stop::current() }
     }
 }
 
@@ -87,6 +126,7 @@ pub(crate) fn abandoned(request_id: uuid::Uuid, method: String) -> McpAuditRecor
         prompt_id: None,
         resource_uri: None,
         tool_use_id: None,
+        program_request_id: None,
         params: None,
         result: None,
         error_code: None,
@@ -143,6 +183,10 @@ impl Drop for Mark {
             record.status_code = Some(500);
             record.error_category = Some(ErrorCategory::Internal);
             record.error_detail = Some("the gateway failed while the call was with the upstream".to_string());
+        } else if let Some(why) = self.stop.why() {
+            record.status_code = Some(why.status);
+            record.error_category = Some(why.category);
+            record.error_detail = Some(why.detail.to_string());
         } else {
             tracing::warn!(request_id = %record.request_id, method = %record.method, "client disconnected before the MCP answer");
         }
@@ -170,6 +214,35 @@ mod tests {
             tracker: tokio_util::task::TaskTracker::new(),
             started: Instant::now(),
         }
+    }
+
+    /// A call the gateway stops says why, and not that its client left; the
+    /// reason given first counts.
+    #[tokio::test]
+    async fn a_call_the_gateway_stopped_is_not_one_its_client_left() {
+        let (tx, mut rx) = streamscope_core::audit::counted_channel(8);
+        let late = Why { status: 504, category: ErrorCategory::Timeout, detail: "late" };
+        for reasons in [vec![late, Why { detail: "second", ..late }], vec![]] {
+            let (stop, tx) = (Stop::default(), tx.clone());
+            let mut call = Box::pin(stop.clone().over(scoped(async move {
+                describe(|| described(&tx, "tools/call"));
+                forwarded();
+                std::future::pending::<()>().await;
+            })));
+            assert!(futures::poll!(call.as_mut()).is_pending());
+            reasons.iter().for_each(|why| stop.because(*why));
+            drop(call);
+        }
+        let mut rows = Vec::new();
+        for _ in 0..2 {
+            let row = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.expect("a row").expect("open");
+            rows.push((row.status_code, row.error_category, row.error_detail));
+        }
+        rows.sort_by_key(|row| std::cmp::Reverse(row.0));
+        assert_eq!(rows, [
+            (Some(504), Some(ErrorCategory::Timeout), Some("late".to_string())),
+            (Some(499), Some(ErrorCategory::ClientDisconnect), None),
+        ]);
     }
 
     /// A handler dropped after its call was sent leaves the described row,

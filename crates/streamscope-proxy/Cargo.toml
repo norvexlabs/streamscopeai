@@ -23,6 +23,7 @@ libmimalloc-sys = { version = "0.1.49", features = ["extended"], optional = true
 streamscope-core = { path = "../streamscope-core" }
 streamscope-mcp-auth = { path = "../streamscope-mcp-auth" }
 streamscope-edge-api = { path = "../streamscope-edge-api" }
+streamscope-sandbox = { path = "../streamscope-sandbox" }
 axum = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
@@ -52,6 +53,8 @@ bytes = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
 thiserror = { workspace = true }
+# The priority of the threads that run models' programs.
+rustix = { version = "1.1", features = ["process"] }
 
 [dev-dependencies]
 proptest = "1"

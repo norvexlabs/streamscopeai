@@ -88,6 +88,9 @@ pub enum UpstreamError {
     /// compromised upstream returning an oversized body.
     #[error("upstream response exceeded {limit}-byte cap")]
     ResponseTooLarge { limit: u64 },
+    /// The answer is a program's, and programs hold all the memory they may.
+    #[error("no memory free for a program's answer")]
+    NoMemoryForPrograms,
     #[error("upstream returned a malformed SSE stream")]
     BadSse,
     /// The upstream answered a one-shot request by asking the *client* for
@@ -178,19 +181,27 @@ pub(crate) use streamscope_core::mcp::MCP_MAX_RESPONSE_BYTES;
 ///
 /// Thin adapter over the shared [`read_body_capped`](streamscope_core::http_body::read_body_capped)
 /// so the MCP surface's errors stay in [`UpstreamError`]; the bounding itself
-/// is the one implementation every egress path uses.
+/// is the one implementation every egress path uses. A program's answer is
+/// counted in the programs' memory as it is read.
 pub(crate) async fn read_capped_response(
     resp: reqwest::Response,
     cap: u64,
 ) -> Result<bytes::Bytes, UpstreamError> {
-    use streamscope_core::http_body::CappedReadError;
-    streamscope_core::http_body::read_body_capped(resp, cap)
+    use streamscope_core::http_body::{CappedReadError, MeteredReadError, read_body_capped_admitted};
+    let share = super::run_code::answers_share();
+    // Reserves nothing for a program's: only what is counted is kept.
+    let first = if share.is_some() { 0 } else { u64::MAX };
+    read_body_capped_admitted(resp, cap, first, |read| share.as_ref().map_or(Ok(()), |s| s.reading(read)))
         .await
         .map_err(|e| match e {
-            CappedReadError::Oversized { limit_bytes } => {
+            MeteredReadError::Capped(CappedReadError::Oversized { limit_bytes }) => {
                 UpstreamError::ResponseTooLarge { limit: limit_bytes }
             }
-            CappedReadError::Transport(e) => UpstreamError::Transport(e),
+            MeteredReadError::Capped(CappedReadError::Transport(e)) => UpstreamError::Transport(e),
+            MeteredReadError::Refused(_) => {
+                super::left_row::Stop::current().because(super::run_code::NO_ROOM);
+                UpstreamError::NoMemoryForPrograms
+            }
         })
 }
 
@@ -865,6 +876,32 @@ fn parse_sse_outcome(bytes: &[u8]) -> SseOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counted as it is read, at four times its size: a server cannot make the
+    /// gateway keep an answer programs have no memory for.
+    #[tokio::test]
+    async fn a_program_s_answer_is_read_only_into_memory_programs_have() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n").await;
+                let _ = sock.write_all(&[b'x'; 65536]).await;
+            }
+        });
+        let read = || async {
+            let resp = reqwest::Client::new().get(&url).send().await.unwrap();
+            read_capped_response(resp, MCP_MAX_RESPONSE_BYTES).await.map(|b| b.len())
+        };
+        use super::super::run_code::with_room;
+        assert!(matches!(with_room(4 * 65536, read()).await, Ok(65536)));
+        assert!(matches!(with_room(4 * 65536 - 1024, read()).await, Err(UpstreamError::NoMemoryForPrograms)));
+        assert!(matches!(read().await, Ok(65536)), "a direct call's is not counted");
+        server.abort();
+    }
 
     /// A server that answers one request per connection and closes the
     /// connection when a second request arrives on it: an idle keep-alive the

@@ -36,6 +36,7 @@
   import CitationList from '#lib/components/events/CitationList.svelte';
   import StoredMedia from '#lib/components/events/StoredMedia.svelte';
   import { guardrailsTone, dedupeBadgesByCode } from '#lib/badges.js';
+  import { isNestedCall, programCalls } from '#lib/programCalls.js';
   import { m } from '#lib/paraglide/messages.js';
   import type { DiffDetail } from '#lib/components/browse/DiffPanel.svelte';
   import SegmentedControl from '#lib/components/forms/SegmentedControl.svelte';
@@ -571,6 +572,7 @@
             {const vMode = $derived(traceViewMode)}
             {const sysBlocks = $derived((trace.transform_diff?.injection_blocks ?? []).filter((b: InjectionBlock) => b.field === 'system_prompt'))}
             {const injectedSP = $derived(trace.transform_diff?.injected_system_prompt)}
+            {const callsByProgram = $derived(programCalls(trace.events))}
             {#each trace.events as ev}
               {#if ev.type === 'system_prompt'}
                 {const isModified = $derived(vMode === 'effective' && (sysBlocks.length > 0 || !!injectedSP))}
@@ -628,8 +630,10 @@
                   <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tag-orange-text)">tool_call: {ev.name}</span>
                   <pre class="text-xs font-mono text-(--text-primary) whitespace-pre-wrap mt-1">{JSON.stringify(ev.arguments, null, 2)}</pre>
                 </div>
+              {:else if isNestedCall(ev, callsByProgram)}
+                <!-- A call a program made: shown inside the program's own row -->
               {:else if ev.type === 'mcp_call'}
-                <McpCallEvent event={ev} />
+                <McpCallEvent event={ev} calls={callsByProgram.get(ev.request_id)} />
               {:else if ev.type === 'tool_result'}
                 <div class="rounded-lg px-3 py-2 border-l-2" style="background: var(--tag-cyan-bg); border-color: {tagMarkColor('cyan')}">
                   <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tag-cyan-text)">tool_result</span>

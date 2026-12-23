@@ -38,6 +38,10 @@ pub async fn dispatch(
 ) -> Result<(JsonRpcResponse, Option<String>), UpstreamError> {
     let id = request.id.clone().unwrap_or(RpcId::Null);
     if upstream.upstream_url == BUILTIN_WEB_UPSTREAM_URL {
+        // Its tools reach a site or a search engine: such a call leaves its row, whoever ends it.
+        if request.method == "tools/call" {
+            super::left_row::forwarded();
+        }
         return Ok((
             web::handle(auth, upstream, request, id).await,
             None,

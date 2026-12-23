@@ -745,6 +745,65 @@ pub const PROXY_MCP_LISTENER_RECONNECTS_TOTAL: Family = Family {
     ..P
 };
 
+/// How a program of `run_code` ended (`mcp::run_code`): it gave a result, it
+/// raised, it met one of its limits, it ran out of time, it found no place, the
+/// sandbox failed, the gateway stopped, its client went away, or the memory for
+/// programs was full.
+pub const MCP_PROGRAM_RESULTS: [&str; 9] =
+    ["ok", "program_error", "limit", "timeout", "busy", "unavailable", "restarting", "client_left", "memory"];
+pub const PROXY_MCP_PROGRAMS_TOTAL: Family = Family {
+    name: "streamscope_proxy_mcp_programs_total",
+    kind: Kind::Counter,
+    unit: "programs",
+    help: "Programs that models sent to run_code, by how they ended: ok; program_error (the program raised or does not compile); limit (too much work, memory or running time); timeout (45 s, its tools included); busy (no place came free: nothing ran); unavailable (the sandbox failed); restarting (the gateway stopped); client_left; memory (stopped: programs held all the memory they may).",
+    labels: &[Label { name: "result", values: &MCP_PROGRAM_RESULTS }],
+    category: McpGateway,
+    canonical: "OTel MCP: mcp.server.operation.duration (count)",
+    ..P
+};
+pub const PROXY_MCP_PROGRAM_CALLS_TOTAL: Family = Family {
+    name: "streamscope_proxy_mcp_program_calls_total",
+    kind: Kind::Counter,
+    unit: "calls",
+    help: "Tool calls that programs of run_code made. Each is also an MCP request with an audit record of its own.",
+    category: McpGateway,
+    canonical: "OTel MCP: mcp.client.operation.duration (count)",
+    ..P
+};
+pub const PROXY_MCP_PROGRAMS_RUNNING: Family = Family {
+    name: "streamscope_proxy_mcp_programs_running",
+    unit: "programs",
+    help: "Programs of run_code this gateway holds now, those waiting for a tool included.",
+    category: McpGateway,
+    canonical: "Envoy: upstream_rq_active",
+    ..P
+};
+pub const PROXY_MCP_PROGRAM_PLACES: Family = Family {
+    name: "streamscope_proxy_mcp_program_places",
+    unit: "programs",
+    help: "Programs of run_code this gateway can hold at once: 128 for each GiB of its memory limit by default, 0 when it has too little memory and offers none.",
+    category: McpGateway,
+    canonical: "Envoy circuit breakers: remaining_rq (limit)",
+    ..P
+};
+
+pub const PROXY_MCP_PROGRAM_MEMORY_HELD_BYTES: Family = Family {
+    name: "streamscope_proxy_mcp_program_memory_held_bytes",
+    unit: "bytes",
+    help: "Memory the programs of run_code hold together (estimated), out of their own budget.",
+    category: McpGateway,
+    canonical: "Envoy overload manager: envoy.resource_monitors.fixed_heap (used)",
+    ..P
+};
+pub const PROXY_MCP_PROGRAM_MEMORY_LIMIT_BYTES: Family = Family {
+    name: "streamscope_proxy_mcp_program_memory_limit_bytes",
+    unit: "bytes",
+    help: "The budget the programs of run_code share (MCP_PROGRAM_MEMORY_MB, else 20% of the memory limit), 0 when this gateway offers none.",
+    category: McpGateway,
+    canonical: "Envoy overload manager: envoy.resource_monitors.fixed_heap (max_heap_size_bytes)",
+    ..P
+};
+
 // ── Web tools ───────────────────────────────────────────────────────────────
 
 pub const PROXY_WEB_FETCH_MEMORY_HELD_BYTES: Family = Family {
@@ -946,6 +1005,12 @@ pub const PROXY_FAMILIES: &[Family] = &[
     PROXY_MCP_SESSION_CAP_DROPS_TOTAL,
     PROXY_MCP_OPERATION_DURATION_SECONDS,
     PROXY_MCP_LISTENER_RECONNECTS_TOTAL,
+    PROXY_MCP_PROGRAMS_TOTAL,
+    PROXY_MCP_PROGRAM_CALLS_TOTAL,
+    PROXY_MCP_PROGRAMS_RUNNING,
+    PROXY_MCP_PROGRAM_PLACES,
+    PROXY_MCP_PROGRAM_MEMORY_HELD_BYTES,
+    PROXY_MCP_PROGRAM_MEMORY_LIMIT_BYTES,
     PROXY_WEB_FETCH_MEMORY_HELD_BYTES,
     PROXY_WEB_FETCH_MEMORY_LIMIT_BYTES,
     PROXY_WEB_FETCH_MEMORY_REFUSALS_TOTAL,

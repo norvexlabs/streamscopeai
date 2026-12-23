@@ -7,6 +7,8 @@
   import { scopeHref } from '#lib/tenant.js';
   import { isSelfScoped } from '#lib/selfScoped.js';
   import { m as msg } from '#lib/paraglide/messages.js';
+  import { callFailed, programSource, type ProgramCall } from '#lib/programCalls.js';
+  import Self from './McpCallEvent.svelte';
 
   let slug = $derived(page.params.slug ?? '');
   // Portal member plane has no tool-policy page — suppress the deep-link there.
@@ -37,9 +39,18 @@
 
   interface Props {
     event: McpCallEvent;
+    /** The calls this one made, when it ran a program: shown inside it. */
+    calls?: ProgramCall[];
+    /** Shown inside the program that made it: takes the whole width. */
+    nested?: boolean;
   }
 
-  let { event }: Props = $props();
+  let { event, calls = [], nested = false }: Props = $props();
+
+  // A program is one line until opened: what went wrong in its calls is said there.
+  const source = $derived(programSource(event));
+  const failedCalls = $derived(calls.filter(callFailed).length);
+  const flaggedCalls = $derived(calls.filter((c) => (c.guardrails ?? []).length > 0).length);
 
   let isError = $derived(
     event.error_code != null || (event.status_code != null && event.status_code >= 400),
@@ -122,7 +133,7 @@
   );
   let hasArgs   = $derived(argsObj && Object.keys(argsObj).length > 0);
   let hasResult = $derived(resultText != null || event.result != null);
-  let canExpand = $derived(!isListLike && (hasArgs || hasResult));
+  let canExpand = $derived(!isListLike && (hasArgs || hasResult || calls.length > 0));
 
   let expanded = $state(false);
 </script>
@@ -135,8 +146,9 @@
      on the agent's behalf. -->
 <div class="flex justify-center">
   <div
-    class="max-w-[85%] rounded-xl bg-(--bg-primary) border overflow-hidden w-full"
+    class="{nested ? '' : 'max-w-[85%]'} rounded-xl bg-(--bg-primary) border overflow-hidden w-full"
     style="border-color: {borderColor}"
+    data-testid={source != null ? 'program-call' : 'mcp-call'}
   >
     <!-- Collapsed badge row — clickable when there's something to show. -->
     <button
@@ -160,6 +172,17 @@
       </span>
       {#if target}
         <span class="font-mono text-xs text-(--text-primary) truncate" title={target}>{target}</span>
+      {/if}
+      {#if calls.length > 0}
+        <span class="text-[10px] text-(--text-secondary) whitespace-nowrap" data-testid="program-call-count">
+          {calls.length === 1 ? msg.event_program_calls_one() : msg.event_program_calls({ count: calls.length })}
+        </span>
+        {#if failedCalls > 0}
+          <span class="text-[10px] font-semibold text-(--error) whitespace-nowrap">{msg.event_program_failed({ count: failedCalls })}</span>
+        {/if}
+        {#if flaggedCalls > 0}
+          <span class="text-[10px] font-semibold text-(--warning) whitespace-nowrap" title={msg.event_program_flagged_title()}>{msg.event_program_flagged({ count: flaggedCalls })}</span>
+        {/if}
       {/if}
       {#if ruleId}
         <a
@@ -212,7 +235,12 @@
     <!-- Expanded detail panel — request args (table) + response (text/JSON). -->
     {#if expanded}
       <div class="border-t border-(--border) divide-y divide-(--border)">
-        {#if hasArgs && argsObj}
+        {#if source != null}
+          <div class="px-4 py-2.5">
+            <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-1">{msg.event_program()}</p>
+            <pre class="text-xs font-mono text-(--text-primary) whitespace-pre-wrap max-h-96 overflow-y-auto" data-testid="program-source">{source}</pre>
+          </div>
+        {:else if hasArgs && argsObj}
           <div class="px-4 py-2.5">
             <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-1">{msg.event_request()}</p>
             <table class="w-full">
@@ -251,6 +279,16 @@
         {#if event.error_message}
           <div class="px-4 py-2 text-xs text-(--error) font-mono bg-(--error-bg)">
             {event.error_message}
+          </div>
+        {/if}
+        {#if calls.length > 0}
+          <div class="px-4 py-2.5" data-testid="program-calls">
+            <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-1.5">{msg.event_program_made()}</p>
+            <div class="space-y-1.5">
+              {#each calls as call (call.request_id)}
+                <Self event={call} nested />
+              {/each}
+            </div>
           </div>
         {/if}
       </div>

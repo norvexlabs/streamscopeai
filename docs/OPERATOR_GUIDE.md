@@ -423,6 +423,12 @@ policy including the extra week. The following estimates use decimal storage uni
 | 200 | 16.28 GB | 60 GB |
 | 400 | 32.56 GB | 80 GB |
 
+**If models run code with MCP tools**, count each tool call of a program as a call of its own.
+The audit keeps it like a direct call. In a test with answers of 10 KB, each call added about
+3.3 KB, because PostgreSQL compresses the answers. So 100,000 calls a day add about **0.3 GB a
+day**. The test answers were very regular text: yours may compress less. An answer is kept up to
+64 KB. Multiply your daily figure by your retention plus seven days, and add it to the history.
+
 **If several organisations share the VM**, use the longest retention period for a
 conservative disk estimate. Each organisation's records expire on its own schedule.
 PostgreSQL can release a whole weekly partition only after the longest period has passed.
@@ -2127,6 +2133,58 @@ The two measured limits were 512 MiB and 2 GiB. Check your own peak load using t
 [VM sizing calculations](#vm-sizing). For a burst of simultaneous large turns, increase
 gateway memory or add gateway replicas where supported.
 
+#### Memory for models' programs
+
+**The idea.** An administrator can let models
+[run code with MCP tools](ADMIN_GUIDE.md#run-code-one-program-for-many-tool-calls). Programs need
+memory while they run and while they wait for their tools. They have their own part of the gateway's
+memory: at most 20% of its limit. They cannot take the memory of other requests. When their part is
+full, the gateway refuses or stops programs, and everything else continues.
+
+**Choose the size.** Set the gateway's memory limit for the number of people who use it.
+
+| People | Memory limit of each gateway | Programs' part | Programs at the same time | For one person |
+|---|---|---:|---:|---:|
+| Any | Less than 1 GiB | – | None: the tool `run_code` is not offered | – |
+| Up to 250 | 1 GiB | 205 MiB | 128 | 16 |
+| Up to 500 | 2 GiB | 410 MiB | 256 | 32 |
+| Up to 1,000 | 4 GiB | 819 MiB | 512 | 64 |
+| More than 1,000 | 8 GiB, or more gateways | 1,638 MiB | 1,024 | 128 |
+| – | No limit | 820 MB | 512 | 64 |
+
+- This is in addition to the memory for model requests. Use the larger of this table and
+  [VM sizing](#vm-sizing).
+- On a VM, the gateway gets 20% of the RAM. A VM with 8 GB gives it about 1.6 GB, which is enough
+  for programs. A VM with 4 GB is too small for them.
+- On Kubernetes, set the limit in the gateway's `resources`. Each replica has its own part.
+
+**What the gateway counts.**
+
+| What | How much |
+|---|---|
+| A program that computes | 64 MiB, for a small number of programs at once. The others wait for their turn. |
+| A program that waits for its tools | What it keeps, at most 8 MiB. Most programs keep much less than 1 MiB. |
+| The answer of a tool | Four times its size, from the first byte until the program has read it |
+
+One person can use at most a quarter of the memory that programs keep. So one person cannot stop the
+programs of the others.
+
+**What the model sees when the memory is full.** A new program is refused before it makes a call. A
+running program gets an error for the call whose answer does not fit, or it is stopped. The model is
+told which calls were made, and to ask for less or try again later.
+
+**Change the part.** Set `MCP_PROGRAM_MEMORY_MB` in **Settings → System → Models' programs** and
+restart the gateway.
+
+| Value | Effect |
+|---|---|
+| Empty (default) | 20% of the gateway's memory limit |
+| `0`, or less than `200` | This gateway runs no programs |
+| `200` or more | This number of MB, but never more than half of the memory limit |
+
+To see how much of it is used, read [Models' programs](#monitoring--prometheus-metrics) in the
+metrics.
+
 ### Monitoring — Prometheus metrics
 
 Configure Prometheus to scrape `/metrics` on the dedicated internal port of each service.
@@ -2255,6 +2313,25 @@ when the server offers no stream.
 | `failed` | Check for a refused, unreachable or broken server connection. |
 | `egress_refused` | Check the platform egress list for the server address. |
 | `settled_unsupported` | The server offers no stream. The gateway stops retrying. |
+
+**Models' programs.** `streamscope_proxy_mcp_programs_total{result}` counts the programs that models
+sent to `run_code`, by how they ended.
+
+| Result | What it means |
+|---|---|
+| `ok` | The program gave a result. |
+| `program_error` | The program has an error, or a tool it called failed. The model reads the error and corrects it. |
+| `limit` | It used too much computing, memory or running time. |
+| `timeout` | It took more than 45 seconds, its tools included. Look for a slow tool server. |
+| `busy` | No place was free. Nothing ran. See [ProgramsRefused](#streamscopeprogramsrefused). |
+| `unavailable` | The Python sandbox failed. Check the gateway log. |
+| `restarting` | The gateway stopped while it ran. |
+| `client_left` | The client closed the connection. |
+| `memory` | It was stopped: programs held all the memory they may. See [ProgramsRefused](#streamscopeprogramsrefused). |
+
+`streamscope_proxy_mcp_program_memory_held_bytes` is the memory that programs hold now, and
+`streamscope_proxy_mcp_program_memory_limit_bytes` is the most they may hold. The limit is `0` on a
+gateway with too little memory: it does not offer `run_code`.
 
 **Web tools.** `streamscope_proxy_web_operations_total{operation, result}` counts each `search` or
 `fetch` once, whether a Web MCP client or a model tool initiated it. The result is `ok` or the audit
@@ -2493,7 +2570,7 @@ levels share the same instructions.
 | Audit delivery | [AuditRecordsLost](#streamscopeauditrecordslost), [AuditOutboxNearCeiling](#streamscopeauditoutboxnearceiling), [AuditOutboxNotDraining](#streamscopeauditoutboxnotdraining) |
 | Gateway configuration | [ConfigSyncStale](#streamscopeconfigsyncstale), [ConfigRefused](#streamscopeconfigrefused), [ConfigRestartPending](#streamscopeconfigrestartpending) |
 | Providers and queues | [UpstreamBreakersOpen](#streamscopeupstreambreakersopen), [DispatchRefusalsRising](#streamscopedispatchrefusalsrising), [DispatchWaitHigh](#streamscopedispatchwaithigh), [GuardrailScansUnread](#streamscopeguardrailscansunread), [EngineQuiet](#streamscopeenginequiet) |
-| Sessions, requests and tools | [McpSessionCapDrops](#streamscopemcpsessioncapdrops), [RequestMemoryRefusals](#streamscoperequestmemoryrefusals), [WebFetchMemoryRefusals](#streamscopewebfetchmemoryrefusals), [VendorChannelUnmatched](#streamscopevendorchannelunmatched) |
+| Sessions, requests and tools | [McpSessionCapDrops](#streamscopemcpsessioncapdrops), [RequestMemoryRefusals](#streamscoperequestmemoryrefusals), [WebFetchMemoryRefusals](#streamscopewebfetchmemoryrefusals), [ProgramsRefused](#streamscopeprogramsrefused), [VendorChannelUnmatched](#streamscopevendorchannelunmatched) |
 | Resources and monitoring | [MemoryNearLimit](#streamscopememorynearlimit), [ProcessRestarting](#streamscopeprocessrestarting), [MetricsAbsent](#streamscopemetricsabsent) |
 | Control plane and sign-in | [AdminDegraded](#streamscopeadmindegraded), [AdminServerErrors](#streamscopeadminservererrors), [SignInFailuresHigh](#streamscopesigninfailureshigh), [SignInErrors](#streamscopesigninerrors), [DbPoolAcquireTimeouts](#streamscopedbpoolacquiretimeouts) |
 | Audit ingestion and gateway sync | [EdgeIngestRejected](#streamscopeedgeingestrejected), [GatewaysNotSynced](#streamscopegatewaysnotsynced) |
@@ -2615,6 +2692,23 @@ Check disk throughput. Lower `MAX_BODY_SIZE_BYTES` if you want to exclude large 
 
 Check `WEB_FETCH_MEMORY_MIB`. With `busy`, other fetches hold the available memory. With `exceeded`,
 one page is too large. Increase the budget only within the gateway's memory limit.
+
+##### StreamscopeProgramsRefused
+
+A gateway refused or stopped models' programs (`run_code`). The model was told why. The alert counts
+more than five in 15 minutes.
+
+| `result` | What happened |
+|---|---|
+| `busy` | A new program found no free place or no free memory. It made no call. |
+| `memory` | A running program was stopped because programs held all the memory they may. |
+
+Compare what is used with its limit, on the same gateway:
+
+| `streamscope_proxy_mcp_programs_running` with `…_program_places`, or `streamscope_proxy_mcp_program_memory_held_bytes` with `…_limit_bytes` | What to do |
+|---|---|
+| One of them is close to its limit | The gateway is full. Raise its memory limit or add replicas. See [Memory for models' programs](#memory-for-models-programs). |
+| Both are far below | One person or one service account runs many programs at once. Find it in **Requests**, tool `run_code`. |
 
 ##### StreamscopeVendorChannelUnmatched
 

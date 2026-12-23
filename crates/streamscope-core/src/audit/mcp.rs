@@ -84,6 +84,9 @@ pub struct McpAuditRecord {
     /// client states it ([`stated_tool_use_id`]). Written to `mcp_audit.tool_use_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_use_id: Option<String>,
+    /// The request that ran the program this call was made by. `None`: a client made it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_request_id: Option<uuid::Uuid>,
     /// The JSON-RPC `params`, as JSON text: a record waits in the audit
     /// channel and the outbox writer's batch, where a parsed tree would weigh
     /// several times its text.

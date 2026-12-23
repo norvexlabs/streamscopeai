@@ -120,7 +120,7 @@ fn measured(body: &str, fuel: u64, time: Duration) -> (Result<(), Error>, u64) {
     let sandbox = sandbox().unwrap();
     let program = sandbox.compile(&script(body), Mode::Once, Keep::No).unwrap();
     // The clock ticks only while a place is held.
-    let _place = sandbox.places.take();
+    let _place = sandbox.places.take(Kind::Script);
     let mut run = Run::new(sandbox, fuel, time, shout).unwrap();
     let outcome = (|| {
         let (program, program_len) = run.put(&program)?;
@@ -264,7 +264,7 @@ fn a_small_output_cannot_expand_without_bound() {
     let read = |body: &str| {
         let sandbox = sandbox().unwrap();
         let program = sandbox.compile(&script(body), Mode::Once, Keep::No).unwrap();
-        let _place = sandbox.places.take();
+        let _place = sandbox.places.take(Kind::Script);
         let mut run = Run::new(sandbox, RUN_FUEL, Duration::from_secs(60), shout).unwrap();
         let (program, program_len) = run.put(&program).unwrap();
         let (data, data_len) = run.put(&input.encoded()).unwrap();

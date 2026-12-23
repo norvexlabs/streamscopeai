@@ -1,5 +1,6 @@
-//! The two tools of a workspace's merged connection: `search` finds the tools
-//! its caller can call, `call` calls one of them.
+//! The tools of a workspace's merged connection: `search` finds the tools its
+//! caller can call, `call` calls one of them, and `run_code`, where the workspace
+//! has it, runs a program that calls them ([`super::run_code`]).
 //!
 //! `call` runs nothing here. [`unwrap_call`] turns it into the `tools/call` the
 //! client would have sent on the server's own address, before the tool policy,
@@ -18,9 +19,9 @@ use streamscope_core::config::mcp::{McpUpstreamServer, McpVirtualRoute, McpVirtu
 
 use super::handler::{AuthCtx, call_cached, resolve_upstream_auth, upstream_error_to_jsonrpc};
 use super::jsonrpc::{
-    AnsweredCode, INVALID_PARAMS, JsonRpcError, JsonRpcRequest, JsonRpcResponse, METHOD_NOT_FOUND, RpcId,
+    AnsweredCode, INVALID_PARAMS, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MCP_TOOL_EXECUTION_ERROR, METHOD_NOT_FOUND, RpcId,
 };
-use super::{modern, virtualize};
+use super::{modern, run_code, virtualize};
 
 pub mod rank;
 #[cfg(test)]
@@ -45,6 +46,7 @@ const TOOL_TEXT_CHARS: usize = 400;
 const MAX_QUERY_BYTES: usize = 1024;
 
 /// One server behind the connection, with the name its tools carry here.
+#[derive(Clone)]
 pub(super) struct Server<'a> {
     pub name: String,
     pub server: &'a McpVirtualServer,
@@ -78,11 +80,16 @@ pub(super) struct Unwrapped {
     pub request: JsonRpcRequest,
 }
 
+/// Whether `request` is a `tools/call` of the connection's own tool `name`.
+pub(super) fn is_call_of(request: &JsonRpcRequest, name: &str) -> bool {
+    request.method == "tools/call" && request.params.as_ref().and_then(|p| p.get("name")).and_then(Value::as_str) == Some(name)
+}
+
 /// Read a `tools/call` of `call`. `None` for any other request; `Err` is what
 /// the model is told when the call names no tool here.
 pub(super) fn unwrap_call(servers: &[Server<'_>], request: &JsonRpcRequest) -> Option<Result<Unwrapped, String>> {
     let params = request.params.as_ref()?;
-    if request.method != "tools/call" || params.get("name").and_then(Value::as_str) != Some(CALL) {
+    if !is_call_of(request, CALL) {
         return None;
     }
     Some(unwrap_params(servers, params).map(|(server, inner)| Unwrapped {
@@ -140,14 +147,16 @@ const ARGUMENTS_NOT_AN_OBJECT: &str =
 
 /// The connection's `tools/list`. The servers are named with the
 /// administrator's own description, never an upstream's text.
-fn tool_list(servers: &[Server<'_>]) -> Value {
-    json!({ "tools": [
+fn tool_list(servers: &[Server<'_>], programs: bool) -> Value {
+    let run = if programs { format!("`{}` or `{CALL}`", run_code::RUN_CODE) } else { format!("`{CALL}`") };
+    let mut tools = json!([
+
         {
             "name": SEARCH,
             "title": "Search tools",
             "description": format!(
-                "Find tools by what they do. Returns the best matches with their parameters; run one with \
-                 `{CALL}`. Search for a server's name to see its tools.\n\n{}",
+                "Find tools by what they do. Returns the best matches with their parameters; run them with \
+                 {run}. Search for a server's name to see its tools.\n\n{}",
                 server_list(servers)
             ),
             "inputSchema": {
@@ -166,8 +175,8 @@ fn tool_list(servers: &[Server<'_>]) -> Value {
             "name": CALL,
             "title": "Call a tool",
             "description": format!(
-                "Run a tool that `{SEARCH}` found. This is the only way to run it: a found tool cannot be called \
-                 by its own name."
+                "Run a tool that `{SEARCH}` found. {}a found tool cannot be called by its own name.",
+                if programs { "Outside a program, " } else { "This is the only way to run it: " }
             ),
             "inputSchema": {
                 "type": "object",
@@ -185,7 +194,11 @@ fn tool_list(servers: &[Server<'_>]) -> Value {
                 "required": ["name", "arguments"],
             },
         },
-    ]})
+    ]);
+    if programs && let Some(tools) = tools.as_array_mut() {
+        tools.push(run_code::listed(SEARCH, CALL));
+    }
+    json!({ "tools": tools })
 }
 
 fn server_list(servers: &[Server<'_>]) -> String {
@@ -208,12 +221,14 @@ fn server_list(servers: &[Server<'_>]) -> String {
 }
 
 /// Answer a request on the merged connection that is not a call [`unwrap_call`]
-/// hands on, with the error its audit row records.
+/// hands on, with the error its audit row records. `programs`: the connection
+/// has `run_code`, whose own calls the request handler runs.
 pub(super) async fn answer(
     cache: &Arc<super::cache::CapabilityCache>,
     auth: &AuthCtx,
     servers: &[Server<'_>],
     request: &JsonRpcRequest,
+    programs: bool,
 ) -> (JsonRpcResponse, Option<(AnsweredCode, String)>) {
     let id = request.id.clone().unwrap_or(RpcId::Null);
     let capabilities = json!({ "tools": {} });
@@ -232,18 +247,26 @@ pub(super) async fn answer(
             "capabilities": capabilities,
         }),
         "ping" => json!({}),
-        "tools/list" => tool_list(servers),
+        "tools/list" => tool_list(servers, programs),
         "tools/call" => {
             let name = request.params.as_ref().and_then(|p| p.get("name")).and_then(Value::as_str);
             let outcome = match name {
-                Some(SEARCH) => search(cache, auth, servers, request).await,
+                Some(SEARCH) => search(cache, auth, servers, request, programs).await,
                 Some(CALL) => match unwrap_call(servers, request) {
                     Some(Err(told)) => Err(told),
                     // Handed on before this is reached.
                     _ => Err(format!("Use `{SEARCH}`, then `{CALL}`.")),
                 },
+                // Listed before the workspace's setting, or the gateway that answers, changed.
+                Some(run_code::RUN_CODE) if !programs => {
+                    Err(format!("Programs do not run on this connection now. No call was made. Make the calls one by one with `{CALL}`."))
+                }
                 _ => {
-                    let message = format!("unknown tool: this connection has `{SEARCH}` and `{CALL}`");
+                    let message = if programs {
+                        format!("unknown tool: this connection has `{SEARCH}`, `{CALL}` and `{}`", run_code::RUN_CODE)
+                    } else {
+                        format!("unknown tool: this connection has `{SEARCH}` and `{CALL}`")
+                    };
                     return (
                         JsonRpcResponse::err(id, INVALID_PARAMS, message.clone()),
                         Some((AnsweredCode::gateway(INVALID_PARAMS), message)),
@@ -252,15 +275,7 @@ pub(super) async fn answer(
             };
             match outcome {
                 Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
-                // A tool result, not a protocol error: the model reads it and
-                // corrects its call.
-                Err(told) => {
-                    let audited = JsonRpcError { code: INVALID_PARAMS, message: told.clone(), data: None };
-                    return (
-                        JsonRpcResponse::tool_execution_error(id, told.clone(), audited),
-                        Some((AnsweredCode::gateway(INVALID_PARAMS), told)),
-                    );
-                }
+                Err(told) => return refused(id, INVALID_PARAMS, told),
             }
         }
         _ => {
@@ -274,20 +289,60 @@ pub(super) async fn answer(
     (JsonRpcResponse::ok(id, result), None)
 }
 
+/// Answer a `tools/call` of `run_code`, with the error its audit row records.
+/// `call` makes one call of the program, by the name `call` takes.
+pub(super) async fn run_program<F>(
+    cache: &Arc<super::cache::CapabilityCache>,
+    auth: &AuthCtx,
+    servers: &[Server<'_>],
+    request: &JsonRpcRequest,
+    call: impl Fn(String, serde_json::Map<String, Value>) -> F,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> (JsonRpcResponse, Option<(AnsweredCode, String)>)
+where
+    F: Future<Output = Result<String, String>>,
+{
+    let id = request.id.clone().unwrap_or(RpcId::Null);
+    let source = request.params.as_ref().and_then(|p| p.pointer("/arguments/code")).and_then(Value::as_str);
+    let Some(source) = source.filter(|s| !s.trim().is_empty()) else {
+        return refused(id, INVALID_PARAMS, "`code` is missing: give the Python program to run.".into());
+    };
+    // Whoever leaves from here on, the program may have made calls: its row is owed.
+    super::left_row::forwarded();
+    let tools = async {
+        let named = run_code::servers_named(source, servers);
+        let (found, unavailable) = list_tools(cache, auth, &named).await;
+        run_code::Tools::new(&found, unavailable)
+    };
+    // A program is its caller's: a key someone else made is another caller.
+    let person = (auth.tenant_id, auth.account);
+    match run_code::run(person, source.to_owned(), tools, call, shutdown).await {
+        Ok(text) => (JsonRpcResponse::ok(id, json!({ "content": [{ "type": "text", "text": text }], "isError": false })), None),
+        Err(told) => refused(id, MCP_TOOL_EXECUTION_ERROR, told),
+    }
+}
+
+/// A tool result that says what went wrong, not a protocol error: the model reads
+/// it and corrects its call.
+pub(super) fn refused(id: RpcId, code: i32, told: String) -> (JsonRpcResponse, Option<(AnsweredCode, String)>) {
+    let audited = JsonRpcError { code, message: told.clone(), data: None };
+    (JsonRpcResponse::tool_execution_error(id, told.clone(), audited), Some((AnsweredCode::gateway(code), told)))
+}
+
 /// One tool a search ranks, with the server it is on.
-struct Found<'s> {
-    server: &'s Server<'s>,
+pub(super) struct Found<'s> {
+    pub server: &'s Server<'s>,
     /// As its server's own address lists it, that route's prefix included.
-    tool: Value,
+    pub tool: Value,
 }
 
 impl Found<'_> {
     /// The name `call` takes.
-    fn name(&self) -> String {
+    pub fn name(&self) -> String {
         format!("{}__{}", self.server.name, self.text("name"))
     }
 
-    fn text(&self, key: &str) -> &str {
+    pub fn text(&self, key: &str) -> &str {
         self.tool.get(key).and_then(Value::as_str).unwrap_or_default()
     }
 }
@@ -297,6 +352,7 @@ async fn search(
     auth: &AuthCtx,
     servers: &[Server<'_>],
     request: &JsonRpcRequest,
+    programs: bool,
 ) -> Result<String, String> {
     let query = request.params.as_ref().and_then(|p| p.pointer("/arguments/query")).and_then(Value::as_str);
     let query = query.map(str::trim).filter(|q| !q.is_empty());
@@ -305,12 +361,12 @@ async fn search(
     };
     let query = &query[..query.floor_char_boundary(MAX_QUERY_BYTES)];
     let (tools, unavailable) = list_tools(cache, auth, servers).await;
-    Ok(render(query, &tools, servers, &unavailable))
+    Ok(render(query, &tools, servers, &unavailable, programs))
 }
 
 /// Every tool the caller can call, server by server, and what is missing: a
 /// server that did not answer, or one the caller has to sign in to.
-async fn list_tools<'s>(
+pub(super) async fn list_tools<'s>(
     cache: &Arc<super::cache::CapabilityCache>,
     auth: &AuthCtx,
     servers: &'s [Server<'s>],
@@ -400,7 +456,7 @@ async fn list_route(
     Err(told)
 }
 
-fn render(query: &str, tools: &[Found<'_>], servers: &[Server<'_>], unavailable: &[String]) -> String {
+fn render(query: &str, tools: &[Found<'_>], servers: &[Server<'_>], unavailable: &[String], programs: bool) -> String {
     let server_texts: Vec<String> = tools.iter().map(|t| format!("{} {}", t.server.name, t.server.server.name)).collect();
     let texts: Vec<rank::ToolText<'_>> = tools
         .iter()
@@ -423,11 +479,28 @@ fn render(query: &str, tools: &[Found<'_>], servers: &[Server<'_>], unavailable:
     let mut out = if best.is_empty() {
         format!("No tool matches. Try other words, or a server's name.\n\n{}", server_list(servers))
     } else {
-        format!("The {} best matches of {} tools. Run one by calling `{CALL}` as shown.", best.len(), tools.len())
+        let how = if programs {
+            format!("As functions, for a program of `{}`", run_code::RUN_CODE)
+        } else {
+            format!("Run one by calling `{CALL}` as shown.")
+        };
+        format!("The {} best matches of {} tools. {how}", best.len(), tools.len())
     };
+    let python = if programs { run_code::python_names(tools) } else { Vec::new() };
+    if programs && !best.is_empty() {
+        let _ = write!(out, "; `{CALL}` takes the same names, or the one after `# {CALL}:` where there is one.");
+    }
     for i in best {
         let tool = &tools[i];
-        let _ = write!(out, "\n\n{}", signature::call_form(&tool.name(), tool.tool.get("inputSchema")));
+        let (name, input) = (tool.name(), tool.tool.get("inputSchema"));
+        let shown = match python.get(i) {
+            Some(function) => {
+                let own = if *function == name { String::new() } else { format!("\n# {CALL}: {}", Value::String(name)) };
+                signature::function_form(function, input, tool.tool.get("outputSchema")) + &own
+            }
+            None => signature::call_form(&name, input),
+        };
+        let _ = write!(out, "\n\n{shown}");
         let text = signature::one_line(tool.text("description"), TOOL_TEXT_CHARS);
         if !text.is_empty() {
             let _ = write!(out, "\n{text}");
@@ -550,12 +623,12 @@ mod tests {
                          "inputSchema": {"properties": {"title": {"type": "string"}}, "required": ["title"]}}),
         }];
         assert_eq!(
-            render("create an issue", &tools, &servers, &["jira: not answering now".into()]),
+            render("create an issue", &tools, &servers, &["jira: not answering now".into()], false),
             "The 1 best matches of 1 tools. Run one by calling `call` as shown.\n\n\
              call(name=\"git_hub__create_issue\", arguments={\n    \"title\": <str>,\n})\nOpen an issue\n\n\
              Not searched:\n- jira: not answering now"
         );
-        let none = render("weather", &tools, &servers, &[]);
+        let none = render("weather", &tools, &servers, &[], false);
         assert!(none.starts_with("No tool matches.") && none.contains("- git_hub (GitHub)"), "{none}");
     }
 

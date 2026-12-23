@@ -170,6 +170,7 @@ pub(crate) fn events() -> Vec<ConversationEvent> {
             tool_id: Some(format!("{SAID}-mcp-tool")),
             prompt_id: None,
             resource_uri: Some(format!("file:///{SAID}")),
+            program_request_id: None,
             virtual_server_slug: Some("vs".into()),
             upstream_server_name: Some("up".into()),
             status_code: Some(200),
@@ -614,6 +615,7 @@ fn media_bytes_in_mcp_blobs_and_data_urls_are_named_not_embedded() {
         tool_id: None,
         prompt_id: None,
         resource_uri: None,
+        program_request_id: None,
         virtual_server_slug: None,
         upstream_server_name: None,
         status_code: None,
@@ -870,7 +872,7 @@ fn every_secret_position_is_masked_and_a_schema_is_not() {
     .expect("an MCP transform diff");
     let call = ConversationEvent::McpCall {
         request_id: Uuid::nil(), timestamp: "t".into(), method: "tools/call".into(), tool_id: None, prompt_id: None,
-        resource_uri: None, virtual_server_slug: None, upstream_server_name: None, status_code: None, error_code: None,
+        resource_uri: None, program_request_id: None, virtual_server_slug: None, upstream_server_name: None, status_code: None, error_code: None,
         error_message: None, latency_ms: None, transform_diff: Some(mcp), params: None, result: None, blocked: None, guardrails: Vec::new(), turn: 1,
     };
     assert!(!plain_doc(ExportLevel::Full, vec![call]).contains("PW-G"), "an observed rewrite's secret");

@@ -468,6 +468,11 @@ pub enum ConversationEvent {
         prompt_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         resource_uri: Option<String>,
+        /// The request that ran the program this call was made by. The program's
+        /// own call has it as `request_id`; where the timeline holds it, its calls
+        /// follow it directly.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        program_request_id: Option<Uuid>,
         #[serde(skip_serializing_if = "Option::is_none")]
         virtual_server_slug: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]

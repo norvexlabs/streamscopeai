@@ -2,12 +2,12 @@
   import type { components } from '#lib/generated/api-types.js';
   import { formatDuration, formatBytes, formatDateTime } from '#lib/formatters.js';
   import { page } from '$app/state';
-  import { thref } from '#lib/tenant.js';
-  import { toolCallsHref } from '#lib/deeplinks.js';
+  import { scopeHref, thref } from '#lib/tenant.js';
+  import { auditHref, toolCallsHref } from '#lib/deeplinks.js';
 
   let slug = $derived(page.params.slug ?? '');
   import Badge from '#lib/components/Badge.svelte';
-  import { dedupeBadgesByCode } from '#lib/badges.js';
+  import { dedupeBadgesByCode, guardrailsOfBadges } from '#lib/badges.js';
   import CopyButton from '#lib/components/CopyButton.svelte';
   import ExportRequestButton from '#lib/components/export/ExportRequestButton.svelte';
   import RunField from '#lib/components/audit/RunField.svelte';
@@ -15,7 +15,12 @@
   import MetricChip from '#lib/components/audit/MetricChip.svelte';
   import StatusPill from '#lib/components/audit/StatusPill.svelte';
   import McpCallEvent from '#lib/components/events/McpCallEvent.svelte';
-  import { isSelfScoped } from '#lib/selfScoped.js';
+  import { isSelfScoped, portalWorkspace, workspaceQuery } from '#lib/selfScoped.js';
+  import { pageHidden } from '#lib/portalPages.svelte.js';
+  import { adminApi } from '#lib/api-client.js';
+  import { portalApi } from '#lib/portal-client.js';
+  import { fetchAllPages } from '#lib/api-helpers.js';
+  import { isProgram, programWindow, type ProgramCall } from '#lib/programCalls.js';
   import { m } from '#lib/paraglide/messages.js';
 
   type McpAuditLogEntry = components['schemas']['McpAuditLogEntry'];
@@ -46,14 +51,16 @@
   // The McpCallEvent component already knows how to render `tools/call` /
   // `prompts/get` / `resources/read` payloads via ToolCallEvent /
   // ToolResultEvent — feed it the same shape the session view uses.
-  let callEvent = $derived({
+  const eventOf = (row: McpAuditLogEntry) => ({
     type: 'mcp_call' as const,
     request_id: row.request_id,
     timestamp: row.timestamp,
+    turn: 0,
     method: row.method,
     tool_id: row.tool_id ?? null,
     prompt_id: row.prompt_id ?? null,
     resource_uri: row.resource_uri ?? null,
+    program_request_id: row.program_request_id ?? null,
     virtual_server_slug: row.virtual_server_slug ?? null,
     upstream_server_name: row.upstream_server_name ?? null,
     status_code: row.status_code ?? null,
@@ -63,6 +70,39 @@
     transform_diff: row.transform_diff ?? null,
     params: row.params,
     result: row.result,
+  });
+  let callEvent = $derived(eventOf(row));
+
+  // The portal workspace being viewed rides every read and link.
+  const viewedWorkspace = portalWorkspace();
+
+  // The calls a program made, oldest first: rows of their own in the list, and
+  // read here because the list's page may not hold them.
+  let programCalls = $state<ProgramCall[]>([]);
+  let programCallsFailed = $state(false);
+  $effect(() => {
+    let cancelled = false;
+    programCalls = [];
+    programCallsFailed = false;
+    if (!isProgram(row)) return;
+    const query = { kind: 'mcp' as const, program_request_id: row.request_id, ...programWindow(row) };
+    void (async () => {
+      try {
+        const rows = await fetchAllPages((offset, limit) =>
+          selfScoped
+            ? portalApi.GET('/api/v1/portal/audit', { params: { query: { ...query, ...workspaceQuery(viewedWorkspace()), offset, limit } } })
+            : adminApi.GET('/api/v1/admin/audit', { params: { query: { ...query, offset, limit } } }),
+          100,
+        );
+        if (cancelled) return;
+        programCalls = rows
+          .flatMap((r) => (r.kind === 'mcp' ? [{ ...eventOf(r), guardrails: guardrailsOfBadges(r.badges, r.tool_id ?? '') }] : []))
+          .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+      } catch {
+        if (!cancelled) programCallsFailed = true;
+      }
+    })();
+    return () => { cancelled = true; };
   });
 
   function riskClasses(risk: string): string {
@@ -147,6 +187,26 @@
     {/if}
     {#if row.upstream_server_name}
       <DetailField label={m.browse_detail_upstream()} value={row.upstream_server_name} />
+    {/if}
+    {#if row.program_request_id}
+      <DetailField label={m.browse_detail_program()} flex>
+        <!-- A full load: from the audit page itself the link is a fresh deep
+             link (the page reads its filters and focus once, on load). -->
+        {#if pageHidden('requests', page.data)}
+          <span class="font-mono text-[11px] text-(--text-primary)">{row.program_request_id.slice(-8)}</span>
+        {:else}
+          <a
+            class="text-(--accent) hover:text-(--accent-hover) font-mono text-[11px]"
+            data-sveltekit-reload
+            data-testid="program-link"
+            href={scopeHref(slug, page.url.pathname, auditHref({ kind: 'mcp', request_id: row.program_request_id, workspace_id: viewedWorkspace() }))}
+            title={m.browse_detail_program_title()}
+          >
+            {row.program_request_id.slice(-8)}
+          </a>
+        {/if}
+        <CopyButton text={row.program_request_id} />
+      </DetailField>
     {/if}
     {#if row.mcp_session_id}
       <DetailField label={m.browse_detail_mcp_session()} colSpan={2} flex>
@@ -324,6 +384,9 @@
     <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-2">
       {m.browse_detail_jsonrpc_payload()}
     </p>
-    <McpCallEvent event={callEvent} />
+    <McpCallEvent event={callEvent} calls={programCalls} />
+    {#if programCallsFailed}
+      <p class="text-xs text-(--error) mt-2">{m.event_program_load_failed()}</p>
+    {/if}
   </div>
 </div>

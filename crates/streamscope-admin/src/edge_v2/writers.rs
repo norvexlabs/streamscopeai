@@ -1953,7 +1953,7 @@ pub async fn insert_mcp_audit_jsonb(
         INSERT INTO mcp_audit (
             request_id, timestamp, tenant_id, workspace_id,
             virtual_server_id, upstream_server_id, mcp_session_id,
-            method, tool_id, prompt_id, resource_uri, tool_use_id,
+            method, tool_id, prompt_id, resource_uri, tool_use_id, program_request_id,
             params, result, error_code, error_message,
             upstream_latency_ms, request_bytes, response_bytes,
             protocol_version, badges, transform_diff
@@ -1971,6 +1971,7 @@ pub async fn insert_mcp_audit_jsonb(
             j->>'prompt_id',
             j->>'resource_uri',
             j->>'tool_use_id',
+            (j->>'program_request_id')::uuid,
             j->'params',
             j->'result',
             (j->>'error_code')::int,

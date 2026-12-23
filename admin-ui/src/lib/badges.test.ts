@@ -4,6 +4,7 @@ import {
 	BADGE_REGISTRY,
 	badgeFilterGroups,
 	dedupeBadgesByCode,
+	guardrailsOfBadges,
 	needsAttention,
 	offeredBadgeFilter,
 	parseBadgeFilter,
@@ -222,5 +223,23 @@ describe('sentBadgeFilter', () => {
 		expect(sentBadgeFilter('cache_hit,mcp_rpc_error', ['mcp'])).toBe('mcp_rpc_error');
 		expect(sentBadgeFilter('cache_hit', ['mcp'])).toBe('');
 		expect(sentBadgeFilter('', ['llm'])).toBe('');
+	});
+});
+
+describe("the guardrail findings of a row's badges", () => {
+	it('are one per finding or detector error, with what was done', () => {
+		const badges: AuditBadge[] = [
+			{ code: 'modified' },
+			{ code: 'guardrail', action: 'block', categories: ['prompt_injection'], max_confidence: 0.9 },
+			{ code: 'guardrail', action: 'flag', categories: ['prompt_injection'], max_confidence: 0.5 },
+			{ code: 'guardrail_error', reason: 'timeout', withheld: true },
+			{ code: 'guardrail_error', reason: 'timeout' },
+		];
+		expect(guardrailsOfBadges(badges, 't').map((g) => g.outcome)).toEqual(['blocked', 'flagged', 'blocked', 'error']);
+		expect(guardrailsOfBadges(badges, 't')[0]).toMatchObject({ target: 't', category: 'prompt_injection', confidence: 0.9 });
+	});
+	it('are none for other badges, or none at all', () => {
+		expect(guardrailsOfBadges([{ code: 'modified' }], 't')).toEqual([]);
+		expect(guardrailsOfBadges(null, 't')).toEqual([]);
 	});
 });

@@ -58,6 +58,9 @@ pub struct PortalMcpVirtualServer {
     /// `true` when a workspace the list is for sets this server to "Search and
     /// call": its AI clients reach it through the workspace's shared connection.
     pub searched: bool,
+    /// `true` when one of those workspaces also lets models run code with the
+    /// tools reached that way.
+    pub runs_code: bool,
 }
 
 /// A virtual server the caller may use: enabled, and in one of their
@@ -240,7 +243,18 @@ pub async fn list_virtual_servers(
                          AND wma.mode = 'search'
                          AND wm.user_id = $1
                          AND ($2::uuid IS NULL OR wm.workspace_id = $2)
-                  ) AS searched
+                  ) AS searched,
+                  EXISTS (
+                      SELECT 1
+                        FROM workspace_mcp_access wma
+                        JOIN workspace_members wm ON wm.workspace_id = wma.workspace_id
+                        JOIN workspaces w ON w.id = wma.workspace_id
+                       WHERE wma.virtual_server_id = vs.id
+                         AND wma.mode = 'search'
+                         AND w.mcp_run_code
+                         AND wm.user_id = $1
+                         AND ($2::uuid IS NULL OR wm.workspace_id = $2)
+                  ) AS runs_code
            FROM mcp_virtual_servers vs
            WHERE {VISIBLE_VS}
            ORDER BY vs.slug

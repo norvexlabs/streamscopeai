@@ -176,6 +176,8 @@ pub struct AuditQuery {
     /// MCP-side: filter to a single canonical `tool_id` (from the field-
     /// profile registry). Used by Top-Tools deep-links from the dashboards.
     pub tool_id: Option<String>,
+    /// MCP-side: the calls made by the program this request ran, exactly.
+    pub program_request_id: Option<Uuid>,
     /// MCP-side: filter to a single resource URI. Substring match.
     pub resource_uri: Option<String>,
     /// MCP-side: one resource URI, exactly — a dashboard's per-resource figure.
@@ -803,6 +805,9 @@ pub struct McpAuditLogEntry {
     pub tool_id: Option<String>,
     pub prompt_id: Option<String>,
     pub resource_uri: Option<String>,
+    /// The request that ran the program this call was made by (its row is the
+    /// `run_code` call). Null for a call a client made.
+    pub program_request_id: Option<Uuid>,
     /// HTTP status from `gateway_audit.status_code` (SMALLINT → `i16`).
     pub status_code: Option<i16>,
     /// Why the call failed, from the one list every row uses.
@@ -1691,7 +1696,7 @@ pub async fn get_trace_impl(
                 Vec::new()
             });
             let calls = calls.into_iter().map(|(id, c)| (Place { id: Some(id), turn: None }, c)).collect();
-            evts = place_by_tool_call(evts, calls, mcp_call_event).0;
+            evts = place_program_calls(place_by_tool_call(evts, calls, mcp_call_event).0);
         }
         Some(evts)
     } else {
@@ -3558,7 +3563,7 @@ pub async fn get_session_conversation_impl(
                 tracing::warn!("session conversation answers of calls: {e}");
                 Default::default()
             });
-            calls
+            let mut calls: Vec<(Place, McpCallRowForSession)> = calls
                 .into_iter()
                 .filter_map(|m| match answers.get(&m.request_id) {
                     Some(answer) => {
@@ -3567,7 +3572,14 @@ pub async fn get_session_conversation_impl(
                     }
                     None => correlated.contains(&m.request_id).then(|| (Place::default(), m)),
                 })
-                .collect()
+                .collect();
+            // `place_program_calls` puts them inside their program.
+            let made = asking::calls_of_programs(&mut *conn, user, calls.iter().map(|(_, m)| m), &span).await.unwrap_or_else(|e| {
+                tracing::warn!("session conversation calls of programs: {e}");
+                Vec::new()
+            });
+            calls.extend(made.into_iter().filter(|m| !correlated.contains(&m.request_id)).map(|m| (Place::default(), m)));
+            calls
         }
     };
     mcp_rows.sort_by_key(|(_, m)| (m.timestamp, m.request_id));
@@ -3622,6 +3634,7 @@ pub async fn get_session_conversation_impl(
         if !a2a_rows.is_empty() {
             merged = interleave_a2a_calls(merged, a2a_rows);
         }
+        let merged = place_program_calls(merged);
         return Ok(ConversationResponse {
             session_id,
             model,
@@ -3937,13 +3950,20 @@ async fn calls_of_answer(
     let arguments = argument_hashes(asking::asked_calls(&mut *conn, &[answer]).await?);
     let calls = asking::calls_asked(&mut *conn, maker, ids, &arguments, &span).await?;
     let mut answers = asking::answers_of(&mut *conn, maker, &calls, Vec::new()).await?;
-    Ok(calls
+    let mut calls: Vec<(String, McpCallRowForSession)> = calls
         .into_iter()
         .filter_map(|c| {
             let asked = answers.remove(&c.request_id).filter(|a| a.request_id == answer.0)?;
             Some((asked.id, c))
         })
-        .collect())
+        .collect();
+    let made = asking::calls_of_programs(&mut *conn, maker, calls.iter().map(|(_, c)| c), &span).await?;
+    for c in made {
+        let program = calls.iter().find(|(_, p)| Some(p.request_id) == c.program_request_id);
+        let Some(id) = program.map(|(id, _)| id.clone()) else { continue };
+        calls.push((id, c));
+    }
+    Ok(calls)
 }
 
 /// The tool call an MCP row carries out.
@@ -4287,6 +4307,105 @@ fn interleave_a2a_calls(
     merged
 }
 
+/// Put the calls a program made directly after the program's own call, in its
+/// turn and their own order: a program's row is recorded when it ends, after
+/// theirs. A call whose program is not among `events` stays where it is.
+fn place_program_calls(events: Vec<ConversationEvent>) -> Vec<ConversationEvent> {
+    let programs: HashSet<Uuid> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            // A program calls no program: a row naming another stays in place.
+            ConversationEvent::McpCall { request_id, program_request_id: None, .. } => Some(*request_id),
+            _ => None,
+        })
+        .collect();
+    let mut made: std::collections::HashMap<Uuid, Vec<ConversationEvent>> = std::collections::HashMap::new();
+    let mut kept = Vec::with_capacity(events.len());
+    for ev in events {
+        match &ev {
+            ConversationEvent::McpCall { program_request_id: Some(p), .. } if programs.contains(p) => {
+                made.entry(*p).or_default().push(ev);
+            }
+            _ => kept.push(ev),
+        }
+    }
+    if made.is_empty() {
+        return kept;
+    }
+    let mut out = Vec::with_capacity(kept.len() + made.values().map(Vec::len).sum::<usize>());
+    for ev in kept {
+        let program = match &ev {
+            ConversationEvent::McpCall { request_id, turn, program_request_id: None, .. } => Some((*request_id, *turn)),
+            _ => None,
+        };
+        out.push(ev);
+        let Some((request_id, of)) = program else { continue };
+        for mut call in made.remove(&request_id).into_iter().flatten() {
+            if let ConversationEvent::McpCall { turn, .. } = &mut call {
+                *turn = of;
+            }
+            out.push(call);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod program_call_tests {
+    use super::*;
+
+    fn mcp(id: u128, program: Option<u128>, turn: i32) -> ConversationEvent {
+        ConversationEvent::McpCall {
+            request_id: Uuid::from_u128(id),
+            timestamp: "2026-12-01T00:00:00Z".into(),
+            method: "tools/call".into(),
+            tool_id: None,
+            prompt_id: None,
+            resource_uri: None,
+            program_request_id: program.map(Uuid::from_u128),
+            virtual_server_slug: None,
+            upstream_server_name: None,
+            status_code: None,
+            error_code: None,
+            error_message: None,
+            latency_ms: None,
+            transform_diff: None,
+            params: None,
+            result: None,
+            blocked: None,
+            guardrails: Vec::new(),
+            turn,
+        }
+    }
+
+    /// Each event as (id, turn), a boundary as (0, turn).
+    fn placed(events: Vec<ConversationEvent>) -> Vec<(u128, i32)> {
+        place_program_calls(events)
+            .iter()
+            .map(|ev| match ev {
+                ConversationEvent::McpCall { request_id, turn, .. } => (request_id.as_u128(), *turn),
+                other => (0, event_turn(other)),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_program_is_followed_by_the_calls_it_made_in_its_turn() {
+        let boundary = ConversationEvent::TurnBoundary { turn: 2, timestamp: None, metadata: None };
+        let events = vec![mcp(10, Some(1), 1), mcp(5, None, 1), mcp(11, Some(1), 1), mcp(20, Some(2), 1), boundary, mcp(1, None, 2), mcp(2, None, 2), mcp(12, Some(1), 2)];
+        assert_eq!(placed(events), [(5, 1), (0, 2), (1, 2), (10, 2), (11, 2), (12, 2), (2, 2), (20, 2)]);
+    }
+
+    #[test]
+    fn a_call_whose_program_is_not_there_stays_in_place() {
+        let events = vec![mcp(10, Some(9), 1), mcp(11, Some(9), 1), mcp(5, None, 1)];
+        assert_eq!(placed(events), [(10, 1), (11, 1), (5, 1)]);
+        // Nor is one lost that names itself, or a call a program made.
+        let events = vec![mcp(1, Some(1), 1), mcp(2, Some(1), 1), mcp(3, None, 1), mcp(4, Some(3), 1), mcp(6, Some(4), 1)];
+        assert_eq!(placed(events), [(1, 1), (2, 1), (3, 1), (4, 1), (6, 1)]);
+    }
+}
+
 fn mcp_call_event(row: McpCallRowForSession, turn: i32) -> ConversationEvent {
     let guardrails = badge_guardrail(&row.badges.0, &row.tool_id);
     let policy = row.transform_diff.as_ref().and_then(|d| d.0.policy_classification.as_ref()).filter(|p| p.action == "block");
@@ -4307,6 +4426,7 @@ fn mcp_call_event(row: McpCallRowForSession, turn: i32) -> ConversationEvent {
         tool_id: row.tool_id,
         prompt_id: row.prompt_id,
         resource_uri: row.resource_uri,
+        program_request_id: row.program_request_id,
         virtual_server_slug: row.virtual_server_slug,
         upstream_server_name: row.upstream_server_name,
         status_code: row.status_code,

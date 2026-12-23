@@ -28,6 +28,9 @@ pub(crate) const TOOL_RUNS: TimeDelta = TimeDelta::hours(1);
 /// the tool that ran.
 pub(crate) const MERGED_CALL: &str = "call";
 
+/// The tool of it that runs a program: the calls the program makes state its id.
+const PROGRAM_CALL: &str = "run_code";
+
 /// How long after an answer a call can still be recognised by its arguments
 /// alone: the same call is made again later for another reason.
 pub(crate) const SAME_ARGUMENTS_WINDOW: TimeDelta = TimeDelta::minutes(15);
@@ -38,9 +41,10 @@ pub(crate) const SMALL_VALUE: i32 = 16 * 1024;
 
 /// The hash of the arguments of an MCP call `m`, NULL past [`SMALL_VALUE`]: over
 /// the JSON value, as [`asked_calls`] makes the one of each call an answer asked
-/// for, so two spellings of one value are equal.
+/// for, so two spellings of one value are equal. NULL too for the call of a program:
+/// no answer asked for that one, whatever another asked for with equal arguments.
 pub(crate) const ARGUMENTS_HASH: &str =
-    "CASE WHEN pg_column_size(m.params) <= 16384 THEN md5((m.params -> 'arguments')::text) END";
+    "CASE WHEN m.program_request_id IS NULL AND pg_column_size(m.params) <= 16384 THEN md5((m.params -> 'arguments')::text) END";
 
 /// The name a stored tool call `c` was made by, whatever protocol it came from.
 pub(crate) const CALLED_NAME: &str =
@@ -63,7 +67,7 @@ pub(crate) fn names_tool(asked: &str, tool: &str) -> bool {
 
 /// Whether a model that called `asked` can have made the call of `tool` recorded.
 pub(crate) fn may_run(asked: &str, tool: &str) -> bool {
-    names_tool(asked, tool) || names_tool(asked, MERGED_CALL)
+    names_tool(asked, tool) || names_tool(asked, MERGED_CALL) || names_tool(asked, PROGRAM_CALL)
 }
 
 /// Whether an answer begun at `asked` can be the one a call begun at `called`,
@@ -183,7 +187,7 @@ pub(crate) async fn asked_calls(
 /// The answer that asked for each of `calls`, all of `user`'s, by the call's
 /// request id: the one that gave the id the call states, else the one that asked
 /// for the same tool with the same arguments shortly before. A call neither finds
-/// has none. `known` are answers in hand, which count however long before a call
+/// has none. A call a program made has its program's. `known` are answers in hand, which count however long before a call
 /// that states their id: it can wait for its approval.
 ///
 /// Read outside the reader's view too: which answer asked for a call does not
@@ -200,7 +204,22 @@ pub(crate) async fn answers_of(
     let answers = answers_before(conn, user, &unmatched).await?;
     let stated = found.values().map(|a| (a.request_id, a.id.clone())).collect();
     found.extend(by_arguments(unmatched, &answers, &stated));
+    follow_programs(&mut found, calls.iter().map(|c| (c.request_id, c.program_request_id)));
     Ok(found)
+}
+
+/// Gives each call of a program its program's answer, or none where that has none:
+/// it carries the program's id, which a model may have given again by the time of
+/// the call. `calls` are the calls at hand, each with the program that made it.
+fn follow_programs(found: &mut HashMap<Uuid, Answer>, calls: impl Iterator<Item = (Uuid, Option<Uuid>)> + Clone) {
+    let here: HashSet<Uuid> = calls.clone().map(|(call, _)| call).collect();
+    for (call, program) in calls {
+        let Some(program) = program.filter(|program| here.contains(program)) else { continue };
+        match found.get(&program).cloned() {
+            Some(answer) => found.insert(call, answer),
+            None => found.remove(&call),
+        };
+    }
 }
 
 /// The answers of [`answers_of`] that gave the id a call states.
@@ -432,6 +451,40 @@ pub(crate) async fn calls_asked(
     .await
 }
 
+/// The calls made by those of `calls` that are programs and state no id: calls of
+/// one that states it carry it too, and are found by it ([`calls_asked`]).
+pub(crate) async fn calls_of_programs(
+    conn: &mut Scoped,
+    user: Uuid,
+    calls: impl Iterator<Item = &McpCallRowForSession>,
+    span: &CallScope,
+) -> sqlx::Result<Vec<McpCallRowForSession>> {
+    let is_program = |c: &&McpCallRowForSession| {
+        c.tool_id.as_deref() == Some(PROGRAM_CALL) && c.tool_use_id.is_none() && c.program_request_id.is_none()
+    };
+    let programs: Vec<Uuid> = calls.filter(is_program).map(|c| c.request_id).collect();
+    if programs.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+        "SELECT {columns} \
+         FROM {MCP_AUDIT_JOIN} {MCP_CALL_JOINS} \
+         WHERE g.user_id = $1 AND g.kind = 'mcp' AND m.program_request_id = ANY($2) {window} {view} \
+         ORDER BY timestamp, request_id",
+        columns = *MCP_CALL_COLUMNS,
+        window = window_sql(MCP_AUDIT_WINDOW, 3, 4),
+        view = call_view_sql(5, 6),
+    )))
+    .bind(user)
+    .bind(programs)
+    .bind(span.since)
+    .bind(span.until)
+    .bind(span.user)
+    .bind(&span.workspaces)
+    .fetch_all(&mut *conn)
+    .await
+}
+
 /// Who made a request, and how long it took.
 pub(crate) async fn maker_of(
     conn: &mut Scoped,
@@ -543,6 +596,26 @@ mod tests {
         assert!(!after(-5_001));
     }
 
+    /// A model gives an id again in another conversation before the program's calls,
+    /// which carry it: they stay with the program, tied to an answer or not.
+    #[test]
+    fn a_call_of_a_program_has_its_programs_answer() {
+        let answer = |request: u128| Answer {
+            id: "call_0".into(), name: None, request_id: Uuid::from_u128(request), timestamp: DateTime::UNIX_EPOCH, latency_ms: 0, client_session_id: None,
+        };
+        let [program, call, loose, alone, elsewhere, direct] = [1, 2, 3, 4, 5, 6].map(Uuid::from_u128);
+        let mut found = HashMap::from([(program, answer(10)), (call, answer(20)), (alone, answer(20)), (elsewhere, answer(20)), (direct, answer(20))]);
+        let calls = [
+            (program, None), (call, Some(program)), (loose, Some(program)), (Uuid::nil(), None), (alone, Some(Uuid::nil())),
+            // Its program is not at hand: what it carries is all there is.
+            (elsewhere, Some(Uuid::from_u128(99))),
+            (direct, None),
+        ];
+        follow_programs(&mut found, calls.into_iter());
+        let of = |call: Uuid| found.get(&call).map(|a| a.request_id.as_u128());
+        assert_eq!([program, call, loose, alone, elsewhere, direct].map(of), [Some(10), Some(10), Some(10), None, Some(20), Some(20)]);
+    }
+
     /// Each of an answer's equal calls gets one, a call past them follows the last,
     /// and one whose id was stated is left to the request that stated it.
     #[test]
@@ -616,6 +689,6 @@ mod tests {
             assert!(!names_tool(asked, "create-issue"), "{asked}");
         }
         assert!(!names_tool("read", ""));
-        assert!(may_run("mcp__all__call", "read") && !may_run("Bash", "read"));
+        assert!(may_run("mcp__all__call", "read") && may_run("mcp__all__run_code", "read") && !may_run("Bash", "read"));
     }
 }

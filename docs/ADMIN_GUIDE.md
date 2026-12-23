@@ -57,6 +57,7 @@ If you need to install or maintain the service, see the [Operator Guide](OPERATO
   - [4c. Automation recipes (curl)](#4c-automation-recipes-curl)
   - [Remote MCP servers](#remote-mcp-servers)
   - [Search and call: many MCP tools in one connection](#search-and-call-many-mcp-tools-in-one-connection)
+  - [Run code: one program for many tool calls](#run-code-one-program-for-many-tool-calls)
   - [Local MCP servers](#local-mcp-servers)
   - [5b. A2A gateway — Gateways → A2A page](#5b-a2a-gateway--gateways--a2a-page)
   - [Web search and fetch](#web-search-and-fetch)
@@ -414,7 +415,9 @@ provider is what you grant to a workspace.
 2. Open **Access**. Under **LLM providers**, choose **+ Add** and select the downstream provider.
    Grant **MCP servers**, **Local MCP servers** and **A2A agents** separately.
    If a team uses many MCP tools, set its MCP servers to **Search and call**
-   ([why and how](#search-and-call-many-mcp-tools-in-one-connection)).
+   ([why and how](#search-and-call-many-mcp-tools-in-one-connection)). For work that needs many
+   tool calls, you can also let models
+   [run code with these tools](#run-code-one-program-for-many-tool-calls).
 3. Check each grant before you use **Remove**. Existing keys lose access after the next update,
    usually within two seconds. The keys remain valid for other grants. For a pass-through provider,
    the confirmation shows how many keys will stop working until you restore the grant.
@@ -3093,6 +3096,115 @@ What to know:
 | A server uses the old SSE transport | **Search and call** is refused for it. Use its Streamable HTTP address if it has one, or keep it on **All tools**. |
 | A server offers prompts or resources | They are not in the shared connection, which has tools only. Use the server's own address. |
 | A tool asks the user a question during a call | The call ends with an error that says so. Use the server's own address for that tool. |
+
+### Run code: one program for many tool calls
+
+**The idea.** Some questions need many tool calls. With **Search and call**, the model makes them one
+by one, and reads every answer. This is slow, it fills the model's context, and models make mistakes
+when they count or add long lists. With **Run code**, the model gets a third tool, `run_code`. It
+writes one small Python program. The program calls the tools, and the model reads only the result.
+
+**Example.** The workspace `acme` has a customer server and a billing server. Dana asks: "What do our
+customers in Germany owe us in total, in unpaid invoices?" The model searches for the tools, then
+runs this program:
+
+```python
+ids = set()
+n = 1
+while n:
+    p = await crm__list_customers(page=n)
+    ids.update(c['id'] for c in p['customers'] if c['country'] == 'Germany')
+    n = p['next_page']
+rows = [i for group in await asyncio.gather(*(billing__list_invoices(customer_id=x, status='unpaid') for x in ids)) for i in group]
+print(len(ids), len(rows), rows[:1])
+print(sum(i['amount'] for i in rows))
+```
+
+The program makes 15 tool calls. The model receives two lines, not the lists of customers and
+invoices. It answers: 2904.
+
+```text
+12 6 [{'amount': 777, 'customer_id': 'C013', 'id': 'INV-1061', 'status': 'unpaid'}]
+2904
+```
+
+We gave Codex 12 questions about customers, invoices, stock and issues, with and without `run_code`.
+All answers were right both times:
+
+| On average for one question | Without `run_code` | With `run_code` |
+|---|---:|---:|
+| Requests from the agent to its tools | 23 | 3 |
+| Text the model reads | 83,000 tokens | 72,000 tokens |
+| Time | 21 seconds | 18 seconds |
+
+For a question that needs one call only, the model used `call`, and nothing changed.
+
+To turn it on:
+
+1. Open the workspace in **Governance → Workspaces**, then its **Access** tab.
+2. Under **MCP servers**, set at least one server to **Search and call**.
+3. Turn on **Let models run code with these tools**. It is off by default. It applies to every server
+   of the workspace set to **Search and call**.
+4. Members do not need to update their client. A client that is already open may need a restart to
+   see the new tool.
+
+**Who approves what.** Many AI clients ask the user before they run a tool. For `run_code`, the client
+shows the program and asks once. **A person who approves a program approves every call it makes**, also
+calls that change or delete something. If a tool must never run this way, block it with a
+[tool rule](#tool-rules), or keep its server on **All tools**.
+
+What stays the same:
+
+- **Tool rules, limits and guardrails** check each call of a program, like a direct call. A blocked
+  call fails inside the program, and the model is told why.
+- **Each call counts** in the user's limits. The program itself counts as one call too.
+- **The audit log** has one line for the program, with its code, and one line for each call it made. A
+  call's line links to its program. In a session, the calls are shown inside the program.
+- **Access.** A program reaches only the tools the user can already call. It has no network, no files
+  and no secrets. If you remove a server while a program runs, its next calls to this server fail.
+
+When to use it:
+
+| Situation | What to do |
+|---|---|
+| Questions over many records: count, add, compare, find the largest | Turn it on. |
+| Tools with very large answers, when the model needs a small part | Turn it on. |
+| Most tasks need one or two calls | Leave it off. `call` is enough. |
+| The workspace uses a small model, for example one you host yourself | Try it with your own questions first. A small model we host (Gemma, 4B) answered 5 of the same 12 questions right with `run_code`, and 2 without it. That is better, but not enough to trust its answers. |
+| A tool returns an image | The model must use `call`. A program receives text and data only. |
+| A tool asks the user a question during a call | The call ends with an error that says so, in a program and with `call`. Use the server's own address for that tool. |
+
+Limits of one program:
+
+| What | Limit | What the model is told |
+|---|---|---|
+| Time, the tools' time included | 45 seconds | The program was stopped, and which calls were made |
+| Tool calls | 100, and 4 at the same time | The program failed, and which calls were made |
+| One tool's answer | 1 MB | This call failed. The program can continue |
+| All answers together | 16 MB | The program failed |
+| The program's text | 20 KB | The program is too long |
+| The result | 25 KB, and 16 KB of printed text | The rest is cut, and how much was left out |
+| Calculation | About 1 second of work | The program did too much work |
+| The program's own memory | 64 MB while it computes, 8 MB kept while it waits for a tool. Large answers take several times their size | The program failed: read fewer large answers at the same time |
+| Memory of the gateway | The part for programs, shared by everybody ([Operator Guide](OPERATOR_GUIDE.md#memory-for-models-programs)) | The program was refused or stopped, and which calls were made. It can try again later |
+
+**When a program fails, the agent can continue.** The failure is a normal tool answer, not a broken
+connection. It tells the model:
+
+- why the program failed;
+- which calls were made, with their arguments, and which of them have no answer. A program that stops
+  does not undo the calls it made;
+- to do only what is left, with a corrected program or one by one with `call`. Python cannot write some
+  names, for example `list-pages`. The model then also gets the name that `call` needs.
+
+The same happens when you turn the switch off while people work: their agents continue with `call`.
+
+**If `run_code` does not appear**, check these points:
+
+- At least one server of the workspace is set to **Search and call**.
+- The gateway has at least 1 GiB of memory
+  ([Operator Guide](OPERATOR_GUIDE.md#memory-for-models-programs)).
+- The client uses the workspace's shared connection, not a server's own address.
 
 ### Local MCP servers
 

@@ -1061,6 +1061,8 @@ pub struct PortalAuditQuery {
     pub surface: Option<String>,
     pub operation: Option<String>,
     pub tool_id: Option<String>,
+    /// MCP calls made by the program this request ran.
+    pub program_request_id: Option<Uuid>,
     pub resource_uri: Option<String>,
     /// One resource URI, exactly.
     pub resource: Option<String>,
@@ -1280,6 +1282,7 @@ pub async fn my_audit(
     query.surface = q.surface;
     query.operation = q.operation;
     query.tool_id = q.tool_id;
+    query.program_request_id = q.program_request_id;
     query.resource_uri = shown(q.resource_uri);
     query.resource = shown(q.resource);
     query.prompt_id = q.prompt_id;

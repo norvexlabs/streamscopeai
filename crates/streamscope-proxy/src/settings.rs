@@ -60,6 +60,12 @@ pub struct ProxySettings {
     /// Env: `RESPONSE_CACHE_MAX_ENTRIES_PER_TENANT`. Default: 2000.
     pub response_cache_max_entries_per_tenant: usize,
 
+    // -- Models' programs --
+    /// Memory that the programs of `run_code` may hold together, in MB; unset =
+    /// sized from the memory limit, see [`ProxySettings::mcp_program_memory_bytes`];
+    /// 0 runs none. Env: `MCP_PROGRAM_MEMORY_MB`. Default: unset.
+    pub mcp_program_memory_mb: Option<u64>,
+
     // -- Dispatch gate (priority and fairness under load) --
     /// How long a held request waits for capacity when its class names no hold
     /// of its own. Env: `QOS_QUEUE_TTL_MS`. Default: 10000.
@@ -309,6 +315,7 @@ impl Default for ProxySettings {
             public_metadata_rate_limit_window: Duration::from_secs(300),
             response_cache_max_mb: None,
             response_cache_max_entries_per_tenant: 2_000,
+            mcp_program_memory_mb: None,
             qos_queue_ttl_ms: 10_000,
             qos_queue_ttl_max_ms: 540_000,
             qos_max_held_requests: 512,
@@ -369,6 +376,15 @@ const RESPONSE_CACHE_SHARE: MemoryShare = MemoryShare { percent: 15, floor_mb: 0
 /// The session detector when `SESSION_DETECTOR_MAX_MB` is unset: the floor is
 /// room for well over 20 000 recorded turns of long agent sessions.
 const SESSION_DETECTOR_SHARE: MemoryShare = MemoryShare { percent: 10, floor_mb: 32, no_limit_mb: 256 };
+
+/// The programs of `run_code` when `MCP_PROGRAM_MEMORY_MB` is unset. With the
+/// shares of the request bodies (35 %), the cache and the sessions, four fifths
+/// of the memory are given out: the rest is everything else the gateway does.
+const MCP_PROGRAM_SHARE: MemoryShare = MemoryShare { percent: 20, floor_mb: 0, no_limit_mb: 820 };
+
+fn programs_memory(explicit_mb: Option<u64>, limit: Option<u64>) -> u64 {
+    memory_share_bytes(explicit_mb, limit, &MCP_PROGRAM_SHARE).min(limit.map_or(u64::MAX, |limit| limit / 2))
+}
 
 /// Treats an empty or whitespace-only environment value as absent.
 ///
@@ -456,6 +472,7 @@ impl ProxySettings {
             cfg.data_dir = v;
         }
         parse_setting!("RESPONSE_CACHE_MAX_MB", cfg.response_cache_max_mb, opt);
+        parse_setting!("MCP_PROGRAM_MEMORY_MB", cfg.mcp_program_memory_mb, opt);
         parse_setting!("QOS_QUEUE_TTL_MS", cfg.qos_queue_ttl_ms);
         parse_setting!("QOS_QUEUE_TTL_MAX_MS", cfg.qos_queue_ttl_max_ms);
         parse_setting!("QOS_MAX_HELD_REQUESTS", cfg.qos_max_held_requests);
@@ -573,6 +590,10 @@ impl ProxySettings {
             (
                 "RESPONSE_CACHE_MAX_ENTRIES_PER_TENANT".to_string(),
                 self.response_cache_max_entries_per_tenant.to_string(),
+            ),
+            (
+                "MCP_PROGRAM_MEMORY_MB".to_string(),
+                self.mcp_program_memory_mb.map_or_else(String::new, |mb| mb.to_string()),
             ),
             ("QOS_QUEUE_TTL_MS".to_string(), self.qos_queue_ttl_ms.to_string()),
             ("QOS_QUEUE_TTL_MAX_MS".to_string(), self.qos_queue_ttl_max_ms.to_string()),
@@ -705,6 +726,12 @@ impl ProxySettings {
         memory_share_bytes(self.response_cache_max_mb, streamscope_core::cgroup::memory_limit_bytes(), &RESPONSE_CACHE_SHARE)
     }
 
+    /// What programs may hold together: `MCP_PROGRAM_MEMORY_MB`, never over half
+    /// of this process's memory limit, else 20% of that limit, else 820 MB.
+    pub fn mcp_program_memory_bytes(&self) -> u64 {
+        programs_memory(self.mcp_program_memory_mb, streamscope_core::cgroup::memory_limit_bytes())
+    }
+
     /// The session detector's byte ceiling (0 for none): `SESSION_DETECTOR_MAX_MB`
     /// when set, else 10% of this process's memory limit but at least 32 MB,
     /// else 256 MB when no limit is set.
@@ -817,5 +844,16 @@ mod tests {
                 meta.token
             );
         }
+    }
+
+    #[test]
+    fn programs_have_a_fifth_of_the_memory_and_never_over_half() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(programs_memory(None, Some(1000 * MIB)), 200 * MIB);
+        assert_eq!(programs_memory(None, None), 820 * MIB);
+        assert_eq!(programs_memory(Some(500), Some(1000 * MIB)), 500 * MIB);
+        assert_eq!(programs_memory(Some(501), Some(1000 * MIB)), 500 * MIB);
+        assert_eq!(programs_memory(Some(5000), None), 5000 * MIB);
+        assert_eq!(programs_memory(Some(0), Some(1000 * MIB)), 0);
     }
 }

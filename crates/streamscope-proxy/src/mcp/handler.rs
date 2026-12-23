@@ -49,7 +49,7 @@ use streamscope_core::error::{AppError, AuthError};
 use streamscope_core::mcp::sse_events::McpSseEventRecord;
 use streamscope_core::mcp::tokens::DecodedSession;
 use streamscope_core::proxy::AppState;
-use streamscope_core::proxy::outcome::{McpMethod, OutcomeCell, Reason};
+use streamscope_core::proxy::outcome::{self, McpMethod, OutcomeCell, Reason, Surface};
 use uuid::Uuid;
 
 use super::jsonrpc::{
@@ -526,6 +526,7 @@ pub(crate) fn upstream_error_to_jsonrpc(err: &UpstreamError, sign_ins_url: Optio
             AnsweredCode::gateway(UPSTREAM_ERROR),
             format!("upstream response exceeded the {limit}-byte limit"),
         ),
+        UpstreamError::NoMemoryForPrograms => (AnsweredCode::gateway(UPSTREAM_ERROR), super::run_code::NO_MEMORY.into()),
         UpstreamError::BadSse => (AnsweredCode::gateway(UPSTREAM_ERROR), "upstream returned malformed SSE".into()),
         UpstreamError::ServerInitiatedRequest(v) => (
             AnsweredCode::gateway(super::jsonrpc::MCP_UPSTREAM_INPUT_UNSUPPORTED),
@@ -598,6 +599,7 @@ pub(crate) fn upstream_error_to_jsonrpc(err: &UpstreamError, sign_ins_url: Optio
 /// route layer rejects the request before this is constructed if the bearer is
 /// missing, on the wrong mount, or the workspace doesn't permit the addressed
 /// server.
+#[derive(Clone)]
 struct Identity {
     user_id: Uuid,
     tenant_id: Uuid,
@@ -639,6 +641,9 @@ struct Identity {
     /// The model's id for the tool call this request carries out, where the
     /// client states it; every audit row of the request carries it.
     tool_use_id: Option<String>,
+    /// The `run_code` request whose program made this call; every audit row of
+    /// it says so. `None` for a request a client sent.
+    program: Option<Uuid>,
 }
 
 /// Resolve the VS addressed by `slug` and assert the key's workspace permits
@@ -745,6 +750,7 @@ impl Identity {
             conversation_id: None,
             via_merged: false,
             tool_use_id: None,
+            program: None,
         }
     }
 
@@ -1754,6 +1760,119 @@ pub async fn mcp_fwd_handler(
     .await
 }
 
+/// The program a call is made by, for the call's row.
+struct Caller {
+    request_id: Uuid,
+    /// The model's id for its call of `run_code`: a session shows the program's
+    /// calls under the answer that asked for it.
+    tool_use_id: Option<String>,
+    /// Whose program it is, for the row of a call refused before it is known again.
+    identity: Identity,
+    virtual_server_id: Uuid,
+}
+
+/// One call of a program: the `call` its client would have sent, through the
+/// handler a client's request goes through, so nothing about it is decided here.
+/// Answers the tool's JSON, or why there is none.
+///
+/// It carries the credential of the program's request and is authenticated like
+/// any other: a key or a grant withdrawn while a program runs ends its calls.
+///
+/// It is sent as a legacy client's, which declares nothing it can be asked: a
+/// program has no user. Boxed: the handler calls this.
+fn program_call(
+    state: McpRouterState,
+    slug: String,
+    headers: axum::http::HeaderMap,
+    program: Caller,
+    user_agent: Option<String>,
+    name: String,
+    arguments: serde_json::Map<String, serde_json::Value>,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<String, String>> + Send>> {
+    let stats = state.app.proxy_stats.clone();
+    let answer = async move {
+        let request_id = streamscope_core::ids::mint_request_id();
+        let started = Instant::now();
+        let mut identity = match resolve_identity_with_jwt(&state.app, &headers, &slug).await { // scope-checked-in: handle_authenticated_request, below
+            Ok(identity) => identity,
+            Err(e) => {
+                // In a scope of its own: the program's row is still owed.
+                let refused = refused_program_call(&state, &slug, program, request_id, started, user_agent, name, &e);
+                return super::left_row::scoped(refused).await;
+            }
+        };
+        identity.program = Some(program.request_id);
+        identity.tool_use_id = program.tool_use_id;
+        let call = serde_json::json!({
+            "jsonrpc": "2.0",
+            // Its own: the calls of one person share a session with the tool's
+            // server, where two under way with one id would be one.
+            "id": request_id.to_string(),
+            "method": "tools/call",
+            "params": { "name": super::tool_search::CALL, "arguments": { "name": name, "arguments": arguments } },
+        });
+        let mut request = Request::new(Body::from(call.to_string()));
+        *request.headers_mut() = headers;
+        let era = ProtocolEra::Legacy(crate::settings::MCP_GATEWAY_UPSTREAM_PROTOCOL_VERSION.to_string());
+        // A row of its own, also when the program is stopped before the answer.
+        super::left_row::scoped(handle_authenticated_request(
+            state, slug, request, identity, request_id, started, user_agent, None, false, era,
+        ))
+        .await
+    };
+    // Counted as the request it is, and never as the program's own outcome.
+    Box::pin(async move { super::run_code::read_reply(outcome::observed(Surface::Mcp, stats, false, answer).await).await })
+}
+
+/// The answer to a program's call whose credential no longer passes, and its
+/// row: under the program, by the person whose program it is.
+#[allow(clippy::too_many_arguments)]
+async fn refused_program_call(
+    state: &McpRouterState,
+    slug: &str,
+    program: Caller,
+    request_id: Uuid,
+    started: Instant,
+    user_agent: Option<String>,
+    name: String,
+    error: &AppError,
+) -> Response<Body> {
+    let (status, _, detail) = auth_error_for_response(error);
+    let told = if status == StatusCode::SERVICE_UNAVAILABLE {
+        "not called: the gateway could not check your access now, try again later"
+    } else {
+        "not called: the access this program started with was withdrawn"
+    };
+    outcome::report(Reason::of_error(error));
+    let mut identity = program.identity;
+    identity.program = Some(program.request_id);
+    identity.tool_use_id = program.tool_use_id;
+    emit_audit(
+        state,
+        &identity,
+        request_id,
+        slug,
+        Some(program.virtual_server_id),
+        None,
+        "tools/call".to_string(),
+        Some(name),
+        None,
+        None,
+        Some(AnsweredCode::gateway(AUTH_REQUIRED)),
+        Some(detail),
+        started,
+        Instant::now(),
+        0,
+        0,
+        user_agent,
+        None,
+        status,
+        None,
+    )
+    .await;
+    error_response(status, RpcId::Null, AUTH_REQUIRED, told)
+}
+
 /// Shared body for both `/mcp/<slug>` and `/fwd/{key}/mcp/<slug>` — handles
 /// request read, parse, slug resolve, slug binding, rate limiting, dispatch,
 /// and audit emit. The two callers differ only in where the gateway key is
@@ -1893,7 +2012,9 @@ async fn handle_authenticated_request(
     if let InboundMessage::Request(r) = &inbound
         && r.method == "tools/call"
     {
-        identity.tool_use_id = streamscope_core::audit::mcp::stated_tool_use_id(r.params.as_ref());
+        // A program's call states none: it came with its program's.
+        let stated = streamscope_core::audit::mcp::stated_tool_use_id(r.params.as_ref());
+        identity.tool_use_id = stated.or(identity.tool_use_id.take());
     }
 
     // Era validation. Runs before slug resolution and before any upstream
@@ -2599,6 +2720,7 @@ async fn handle_authenticated_request(
             prompt_id: if scope == McpScope::PromptGet { resolved_prompt_id(&request) } else { None },
             resource_uri: if scope == McpScope::ResourceRead { resolved_resource_uri(&request) } else { None },
             tool_use_id: identity.tool_use_id.clone(),
+            program_request_id: identity.program,
             request_bytes: Some(request_bytes),
             protocol_version: identity.declared_protocol_version.clone(),
             // What the normal row records of the call: its parameters, the
@@ -2647,8 +2769,23 @@ async fn handle_authenticated_request(
 
     let dispatch_result = if on_connection {
         let servers = merged_servers.as_deref().unwrap_or_default();
-        let (resp, error) =
-            super::tool_search::answer(&state.mcp.capability_cache, &auth_ctx, servers, &request).await;
+        let programs = virtual_server.merged.as_ref().is_some_and(|m| m.run_code) && super::run_code::offered();
+        let (resp, error) = if programs && super::tool_search::is_call_of(&request, super::run_code::RUN_CODE) {
+            let call = |name, arguments| {
+                let headers = req_headers_for_attribution.clone();
+                let program = Caller {
+                    request_id,
+                    tool_use_id: identity.tool_use_id.clone(),
+                    identity: identity.clone(),
+                    virtual_server_id: virtual_server.id,
+                };
+                program_call(state.clone(), addressed_slug.clone(), headers, program, user_agent.clone(), name, arguments)
+            };
+            super::tool_search::run_program(&state.mcp.capability_cache, &auth_ctx, servers, &request, call, &state.mcp.shutdown_token)
+                .await
+        } else {
+            super::tool_search::answer(&state.mcp.capability_cache, &auth_ctx, servers, &request, programs).await
+        };
         Ok((resp, None, None, error))
     } else {
         dispatch(
@@ -3921,7 +4058,7 @@ async fn mrtr_bridge(
     }
 }
 
-const QUESTION_REFUSED: &str = "The tool asked the user a question, which this connection cannot carry. It works on \
+pub(super) const QUESTION_REFUSED: &str = "The tool asked the user a question, which this connection cannot carry. It works on \
                                 the server's own MCP connection.";
 
 /// An upstream's question on a call made through a merged connection. That
@@ -4107,6 +4244,8 @@ fn stream_method_response(
     // The request ends when this pump has reported how: it holds the outcome
     // until its audit row is written.
     let request_end = OutcomeCell::current();
+    let programs_memory = super::run_code::answers_share();
+    let stop = super::left_row::Stop::current();
 
     audit_tracker.spawn(async move {
         let mut mrtr = mrtr;
@@ -4549,12 +4688,28 @@ fn stream_method_response(
             0u32, /* elicitation_complete */
         );
         let mut client_connected = true;
+        // The client left with its answer: what the server sent after it is not
+        // missed.
+        let mut left_answered = false;
         // Set when the GATEWAY ended the stream on purpose (an MRTR leg).
         // Distinct from `client_connected`, because the two produce opposite
         // audit rows.
         let mut gateway_terminated = false;
 
-        'pump: while let Some(chunk) = byte_stream.next().await {
+        'pump: loop {
+            // A client that has its answer may leave while the server keeps its stream open:
+            // the call ended with the answer, not with what becomes of the stream. A program is
+            // gone for good when it stops reading, and its call's row waits for no server.
+            let chunk = tokio::select! {
+                biased;
+                () = tx.closed(), if final_outcome.is_some() || identity.program.is_some() => {
+                    client_connected = false;
+                    left_answered = final_outcome.is_some();
+                    break 'pump;
+                }
+                chunk = byte_stream.next() => chunk,
+            };
+            let Some(chunk) = chunk else { break 'pump };
             let bytes = match chunk {
                 Ok(b) => b,
                 Err(e) => {
@@ -4571,6 +4726,12 @@ fn stream_method_response(
                     .await;
                 break 'pump;
             }
+            if programs_memory.as_ref().is_some_and(|share| share.reading(total_bytes as u64).is_err()) {
+                stop.because(super::run_code::NO_ROOM);
+                client_connected = false;
+                let _ = tx.send(Err(std::io::Error::other(super::run_code::NO_MEMORY))).await;
+                break 'pump;
+            }
             buf.extend_from_slice(&bytes);
 
             loop {
@@ -4585,6 +4746,7 @@ fn stream_method_response(
                         let session_for_audit = response_session_id_for_task
                             .clone()
                             .or_else(|| inbound_session_id.clone());
+                        let answered = final_outcome.is_some();
                         match process_event(
                             ev,
                             &tx,
@@ -4612,6 +4774,7 @@ fn stream_method_response(
                                 // audit row so the call is visible to
                                 // operators ("nothing silently discarded").
                                 client_connected = false;
+                                left_answered = answered;
                                 break 'pump;
                             }
                             PumpOutcome::Terminated(outcome) => {
@@ -4703,8 +4866,13 @@ fn stream_method_response(
             list_changed_count,
             elicitation_complete_count,
         ) = counters;
-        let client_left = !client_connected && !gateway_terminated && had_error.is_none();
-        if client_left {
+        let left = !client_connected && !left_answered && !gateway_terminated && had_error.is_none();
+        // A program the gateway stopped leaves its call as a client would, and is none.
+        let stopped = if left { stop.why() } else { None };
+        let client_left = left && stopped.is_none();
+        if let Some(why) = stopped {
+            had_error = Some((AnsweredCode::gateway(UPSTREAM_ERROR), why.detail.into()));
+        } else if client_left {
             had_error = Some((AnsweredCode::gateway(UPSTREAM_ERROR), "client disconnected mid-stream".into()));
         }
         // A stream that ran to its end records what its final response
@@ -4776,7 +4944,7 @@ fn stream_method_response(
             error_category: if client_left {
                 Some(ErrorCategory::ClientDisconnect)
             } else {
-                rpc_err.map(super::jsonrpc::audit_error_category)
+                stopped.map(|why| why.category).or_else(|| rpc_err.map(super::jsonrpc::audit_error_category))
             },
             error_detail: rpc_err_msg.clone(),
             limit_bucket: None,
@@ -4800,6 +4968,7 @@ fn stream_method_response(
             },
             resource_uri: None,
             tool_use_id: identity.tool_use_id.clone(),
+            program_request_id: identity.program,
             params: cap_audit_payload(request_params_for_audit.clone()),
             // Streaming `tools/call` / `prompts/get` responses are SSE
             // sequences — there's no single JSON-RPC `result` to capture.
@@ -4956,6 +5125,7 @@ async fn emit_server_initiated_audit_to(
         prompt_id: None,
         resource_uri: None,
         tool_use_id: None,
+        program_request_id: None,
         params: None,
         result: None,
         error_code: None,
@@ -5129,6 +5299,7 @@ async fn emit_sampling_intercept_audit(
         prompt_id: None,
         resource_uri: None,
         tool_use_id: None,
+        program_request_id: identity.program,
         params: None,
         result: None,
         error_code: outcome.rpc_error_code,
@@ -5243,6 +5414,7 @@ async fn emit_list_changed_audit_to(
         prompt_id: None,
         resource_uri: None,
         tool_use_id: None,
+        program_request_id: None,
         params: None,
         result: None,
         error_code: None,
@@ -5344,6 +5516,7 @@ async fn emit_elicitation_complete_audit_to(
         prompt_id: None,
         resource_uri: None,
         tool_use_id: None,
+        program_request_id: None,
         params: None,
         result: None,
         error_code: None,
@@ -9649,6 +9822,7 @@ impl BusAuditEventSink {
             prompt_id: None,
             resource_uri: None,
             tool_use_id: None,
+            program_request_id: None,
             params: None,
             result: None,
             error_code: None,
@@ -9886,6 +10060,7 @@ async fn emit_unauthenticated_audit(
         prompt_id: None,
         resource_uri: None,
         tool_use_id: None,
+        program_request_id: None,
         params: None,
         result: None,
         error_code: Some(AUTH_REQUIRED),
@@ -10395,8 +10570,9 @@ async fn emit_screened_audit(
         status_code: Some(status.as_u16()),
         // An upstream that refused over HTTP with no JSON-RPC error still failed:
         // every failing row names a category, which is what the dashboards count.
+        // Where the gateway ended the call itself, it said why.
         error_category: error
-            .map(super::jsonrpc::audit_error_category)
+            .map(|e| super::left_row::Stop::current().why().map_or_else(|| super::jsonrpc::audit_error_category(e), |why| why.category))
             .or_else(|| (status.is_client_error() || status.is_server_error()).then_some(ErrorCategory::Upstream)),
         error_detail: error_message.clone(),
         virtual_server_id: vs_id,
@@ -10407,6 +10583,7 @@ async fn emit_screened_audit(
         prompt_id,
         resource_uri,
         tool_use_id: identity.tool_use_id.clone(),
+        program_request_id: identity.program,
         params: cap_audit_payload(params),
         result: cap_audit_payload(result),
         error_code,

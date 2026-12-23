@@ -719,6 +719,14 @@ pub fn render_state_prometheus(buf: &mut PromBuf, g: &StateGauges) {
         &crate::mcp::upstream_listen::attempt_ends(),
     );
 
+    let programs = crate::mcp::run_code::counts();
+    labelled_values(buf, &c::PROXY_MCP_PROGRAMS_TOTAL, "result", &c::MCP_PROGRAM_RESULTS, &programs.results);
+    counter(buf, &c::PROXY_MCP_PROGRAM_CALLS_TOTAL, programs.calls);
+    gauge(buf, &c::PROXY_MCP_PROGRAMS_RUNNING, programs.running);
+    gauge(buf, &c::PROXY_MCP_PROGRAM_PLACES, programs.places);
+    gauge(buf, &c::PROXY_MCP_PROGRAM_MEMORY_HELD_BYTES, programs.memory_held);
+    gauge(buf, &c::PROXY_MCP_PROGRAM_MEMORY_LIMIT_BYTES, programs.memory_limit);
+
     counter(buf, &c::PROXY_AUDIT_HELD_REQUESTS_TOTAL, crate::audit_room::held_total());
     counter(buf, &c::PROXY_AUDIT_DROPPED_RECORDS_TOTAL, streamscope_core::audit::dropped_records());
 }

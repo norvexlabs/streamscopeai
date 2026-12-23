@@ -28,6 +28,8 @@ pub(crate) struct McpCallRowForSession {
     pub(crate) arguments_hash: Option<String>,
     pub(crate) prompt_id: Option<String>,
     pub(crate) resource_uri: Option<String>,
+    /// The request whose program made the call; `None` where a client did.
+    pub(crate) program_request_id: Option<Uuid>,
     pub(crate) error_code: Option<i32>,
     pub(crate) error_message: Option<String>,
     pub(crate) status_code: Option<i16>,
@@ -43,7 +45,7 @@ pub(crate) struct McpCallRowForSession {
 /// The select list of an [`McpCallRowForSession`] over `MCP_AUDIT_JOIN` followed
 /// by [`MCP_CALL_JOINS`] — the one copy every read of an MCP call uses.
 pub(crate) static MCP_CALL_COLUMNS: LazyLock<String> = LazyLock::new(|| format!("request_id, timestamp, g.session_id AS client_session_id, m.method, m.tool_id, m.tool_use_id, {ARGUMENTS_HASH} AS arguments_hash, m.prompt_id, \
-     m.resource_uri, m.error_code, m.error_message, \
+     m.resource_uri, m.program_request_id, m.error_code, m.error_message, \
      g.status_code, g.latency_total_ms, m.transform_diff, \
      vs.slug AS virtual_server_slug, up.name AS upstream_server_name, \
      m.params, m.result, m.badges"));

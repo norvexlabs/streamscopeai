@@ -104,6 +104,21 @@ export function guardrailsTone(gs: Pick<GuardrailInfo, 'outcome'>[]): 'error' | 
   return gs.some((g) => g.outcome === 'blocked') ? 'error' : 'warning';
 }
 
+/** The guardrail findings an audit row's badges state, in the shape a session's
+ *  timeline carries them. */
+export function guardrailsOfBadges(badges: readonly AuditBadge[] | null | undefined, target: string): GuardrailInfo[] {
+  const of = { name: 'guardrail:classifier', phase: 'response' as const, target, tool_use_id: '' };
+  return (badges ?? []).flatMap((b): GuardrailInfo[] => {
+    if (b.code === 'guardrail') {
+      return [{ ...of, category: b.categories[0], confidence: b.max_confidence, outcome: b.action === 'block' ? 'blocked' : 'flagged' }];
+    }
+    if (b.code === 'guardrail_error') {
+      return [{ ...of, error: b.reason, outcome: b.withheld ? 'blocked' : 'error' }];
+    }
+    return [];
+  });
+}
+
 /** Category-distinct glyph for a guardrail finding, so a stack of findings on
  *  one message (injection + PII + jailbreak can all fire) is legible at a
  *  glance: PII renders a person, a jailbreak verdict a lock, everything else

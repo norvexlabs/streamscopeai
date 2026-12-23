@@ -333,3 +333,30 @@ fn the_label_vocabularies_are_the_catalogs() {
     assert_eq!(McpMethod::of("notifications/initialized"), McpMethod::Notification);
     assert_eq!(McpMethod::of("server/discover"), McpMethod::Other);
 }
+
+/// A request the gateway makes to itself is one of its own: the one it is made
+/// inside keeps its own outcome, also when the inner one ends after it.
+#[tokio::test]
+async fn a_request_inside_another_is_counted_on_its_own() {
+    let ends = Arc::new(Ends::default());
+    let inner: Arc<dyn ProxyStatsTrait> = ends.clone();
+    let (kept, held) = tokio::sync::oneshot::channel();
+    let kept = Arc::new(Mutex::new(Some(kept)));
+    let route = get(move || async move {
+        let refused = observed(Surface::Mcp, inner, false, async move {
+            let _ = kept.lock().unwrap().take().unwrap().send(OutcomeCell::current().unwrap());
+            Response::new(Body::from("inner"))
+        })
+        .await;
+        let _ = axum::body::to_bytes(refused.into_body(), 1 << 16).await.unwrap();
+        "outer"
+    });
+    let resp = app(Surface::Mcp, &ends, route).oneshot(request()).await.unwrap();
+    let _ = axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap();
+    assert_eq!(ends.taken(), vec![(TWO, Reason::Ok)], "the outer one ended, the inner one is still held");
+    let held = held.await.unwrap();
+    held.report(Reason::ToolError);
+    drop(held);
+    assert_eq!(ends.taken(), vec![(TWO, Reason::Ok), (TWO, Reason::ToolError)]);
+    assert_eq!(ends.1.lock().unwrap().len(), 2);
+}

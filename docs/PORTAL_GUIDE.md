@@ -375,7 +375,8 @@ workspace. When a tool can use MCP (all tools except Aider, Zed and the curl/SDK
   ([section 8](#8-connect-your-accounts-to-mcp-servers)). You do not need to run anything again.
 - **A server marked *search and call*** shares one connection with the other servers marked the same
   way. Your tool then shows one server with two tools, `search` and `call`
-  ([Search and call](#search-and-call)).
+  ([Search and call](#search-and-call)). If it is also marked *can run code*, there is a third tool,
+  `run_code` ([Run code](#run-code)).
 - **A server the tool's setup cannot reach** is left out, with a warning that names the tool and the
   server. For example, an OAuth setup cannot reach a server that needs your tool's own
   `Authorization` header. A pass-through key reaches only a server that uses nothing but what your
@@ -3392,6 +3393,31 @@ finds `github__create_issue`, and runs it with `call`. You do not have to do any
 | `MCP server '…' was left out: your workspace reaches it through its shared connection` | Your tool signs in by itself (OAuth), and this server has no OAuth sign-in | Use a setup with a gateway key, or ask your administrator |
 | `MCP server '…' stays on` | You turned this server off, but another server on the shared connection is on. They share one entry | Turn them all off, or leave them on |
 | `The tool asked the user a question, which this connection cannot carry` | The tool needs an answer from you during the call | Add the server's own address, `/mcp/<slug>`, to your tool |
+
+### Run code
+
+**The idea.** Some questions need many tool calls, for example "how much do our customers in Germany
+owe us?". If your administrator allows it, your agent can write one small Python program that makes
+all the calls. It then reads only the result. This is faster, and it leaves more room for your work.
+
+**Example.** You ask your agent this question. The agent calls `search` to find the tools, then calls
+`run_code` with a program that reads the customers and their invoices. It answers: "2904".
+
+- **The program does not run on your computer.** It runs in the gateway. It has no access to your
+  files or to the internet. It can only call the MCP tools that you can already use.
+- **Read the program before you approve it.** Your tool may ask you before it runs `run_code`. When you
+  approve a program, you approve **every call it makes**, also calls that change or delete something.
+- **You can see what it did.** On the **Requests** and **Sessions** pages of the portal, a program shows
+  its code and each call it made.
+- **To avoid it for one task**, tell your agent to use `call` and not `run_code`.
+
+| What you see | Why | What to do |
+|---|---|---|
+| `Busy: you have … programs running` | You have too many programs at the same time | Wait for one to end |
+| `Busy: too many programs are running now` | Many people run programs now. No call was made | Try again later, or ask your agent to use `call` |
+| `The program was stopped after 45 seconds` | The program took too long | Ask for a smaller part of the work |
+| `Calls made: …. They are not undone.` | The program failed after some calls | Your agent sees which calls were made and can do the rest without a program. Ask it to check what was done before it repeats a change |
+| `RuntimeError` with a tool's message | A tool refused the call, or a rule of your organisation blocked it | Read the message. It names the reason |
 
 ### Local MCP servers in depth
 

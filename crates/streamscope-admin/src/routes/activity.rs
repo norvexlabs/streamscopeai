@@ -167,6 +167,9 @@ pub struct ActivityEvent {
     /// The model request a web call was made for.
     #[serde(skip)]
     pub(crate) parent_request_id: Option<Uuid>,
+    /// The request whose program made this MCP call.
+    #[serde(skip)]
+    pub(crate) program_request_id: Option<Uuid>,
     /// The model's id for the tool call an MCP request carries out, where its
     /// client states it.
     #[serde(skip)]
@@ -217,6 +220,7 @@ impl ActivityEvent {
             cost_currency: None,
             client_session_id: None,
             parent_request_id: None,
+            program_request_id: None,
             tool_use_id: None,
             is_turn: false,
             arguments_hash: None,

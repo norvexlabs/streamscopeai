@@ -735,7 +735,11 @@ pub async fn build_tenant_body(
                                         WHERE a.tenant_id = vs.tenant_id
                                           AND a.workspace_id = vs.workspace_id
                                           AND a.mode = 'search'
-                                        ORDER BY a.virtual_server_id))
+                                        ORDER BY a.virtual_server_id),
+                      'run_code', (SELECT w.mcp_run_code
+                                     FROM workspaces w
+                                    WHERE w.tenant_id = vs.tenant_id
+                                      AND w.id = vs.workspace_id))
                   END AS merged
            FROM mcp_virtual_servers vs
            WHERE tenant_id = $1

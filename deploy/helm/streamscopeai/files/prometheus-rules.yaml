@@ -304,6 +304,14 @@ groups:
           summary: "Web fetches refused for memory on {{ $labels.instance }} ({{ $labels.reason }})"
           description: "{{ $value | humanize }} web fetches were refused in 15 minutes because the fetch memory budget (WEB_FETCH_MEMORY_MIB) was busy or too small for the page."
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopewebfetchmemoryrefusals"
+      - alert: "StreamscopeProgramsRefused"
+        expr: "sum by (job, instance, result) (increase(streamscope_proxy_mcp_programs_total{result=~\"busy|memory\"}[15m])) > 5"
+        labels:
+          severity: "warning"
+        annotations:
+          summary: "Models' programs refused or stopped on {{ $labels.instance }} ({{ $labels.result }})"
+          description: "{{ $value | humanize }} programs of models were refused (busy) or stopped (memory) in 15 minutes: the gateway or one person had as many as they can, or held all the memory programs may."
+          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeprogramsrefused"
       - alert: "StreamscopeVendorChannelUnmatched"
         expr: "sum by (job, instance, channel) (increase(streamscope_proxy_vendor_channel_requests_total{outcome=\"unmatched\"}[15m])) > 0"
         labels:

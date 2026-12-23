@@ -1231,6 +1231,12 @@
                 title={m.portal_qs_searched_help()}
                 data-testid="qs-searched">{m.portal_qs_searched()}</span>
             {/if}
+            {#if v.runs_code}
+              <span
+                class="px-1 py-0.5 rounded-sm bg-(--bg-card) text-[10px] text-(--text-secondary)"
+                title={m.portal_qs_runs_code_help()}
+                data-testid="qs-runs-code">{m.portal_qs_runs_code()}</span>
+            {/if}
             {#if v.connection_status === 'needs_connection'}
               <a
                 href={pthref(slug, '/portal/mcp/connections')}

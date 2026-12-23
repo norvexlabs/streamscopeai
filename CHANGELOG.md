@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.68]
+
+### Added
+
+- **Models can run code with your MCP tools.** For work that needs many calls, a model can now write one short Python
+  program instead of calling the tools one by one. The gateway runs it in a sandbox, makes its calls, several at a time,
+  and gives the model only the result. In our test with Codex, twelve questions took 3 tool requests each on average
+  instead of 23, with fewer tokens and the same right answers. A small model wins less: the Admin Guide has the figures.
+  - **Off by default.** Switch it on for a workspace, in its **Access** tab: "Let models run code with these tools". It
+    applies to the MCP servers set to **Search and call**, and adds the tool `run_code` beside `search` and `call`.
+  - **Each call of a program is a call like any other.** The tool rules, limits, guardrail and sign-ins decide on it, and
+    it has its own entry in the audit log. A session and a request show the calls inside their program.
+  - **A program has no network, no files and no secrets**, and at most 45 seconds and 100 calls.
+  - **When a program fails, the agent can go on.** It reads why, which calls were already made and with what arguments,
+    and how to continue with `call`.
+- **Programs have a memory limit of their own**, taken from no other part of the gateway: 20 % of its memory, or
+  `MCP_PROGRAM_MEMORY_MB`. When it is full, programs are refused or stopped, and model requests go on. **A gateway that
+  offers it needs at least 1 GB of memory**; with less than that, `run_code` does not appear. The Operator Guide says how
+  to choose the size.
+- New metrics count the programs by result, their calls and the memory they hold, and an alert says when programs are
+  refused because the gateway is full.
+
 ## [2026.12.67]
 
 ### Added

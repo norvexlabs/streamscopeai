@@ -180,6 +180,8 @@ pub static SETTINGS_CATALOG: &[SettingMeta] = &[
         "Window, in seconds, the public-metadata cap is counted over."),
     meta!("RESPONSE_CACHE_MAX_MB", Proxy, "Response cache", Integer, "", true,
         "Memory ceiling for cached LLM responses on this edge replica, in MB, across all tenants; 0 refuses every store. Unset: 15% of the replica's memory limit, or 256 MB when it has none."),
+    meta!("MCP_PROGRAM_MEMORY_MB", Proxy, "Models' programs", Integer, "", true,
+        "The memory, in MB, that the programs models run with MCP tools (run_code) may hold together on a gateway. When it is full, programs are refused; other requests keep their memory. Needs at least 200; less, or 0: this gateway runs no programs. Never more than half of the gateway's memory limit. Unset: 20% of that limit, or 820 when it has none."),
     meta!("RESPONSE_CACHE_MAX_ENTRIES_PER_TENANT", Proxy, "Response cache", Integer, "2000", true,
         "Cached responses one tenant may hold on this edge replica, so no tenant can fill the cache."),
     meta!("QOS_QUEUE_TTL_MS", Proxy, "Priority and fairness", Integer, "10000", true,

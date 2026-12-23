@@ -242,6 +242,8 @@
   let savingVisibility = $state(false);
   let countsTowardTenantBudget = $state(true);
   let savingTenantBudgetFlag = $state(false);
+  let runsCode = $state(false);
+  let savingRunsCode = $state(false);
   let savingName = $state(false);
 
   // Seed edit fields once per workspace, NOT on every `detail` reassign — a
@@ -257,6 +259,7 @@
       editClaimPattern = detail.oidc_claim_pattern ?? '';
       sharesWithMembers = detail.member_visibility === 'members';
       countsTowardTenantBudget = detail.counts_toward_tenant_budget;
+      runsCode = detail.mcp_run_code;
       editQosClassId = detail.qos_class_id ?? '';
       editFairnessWeight = detail.fairness_weight;
       overLimit = detail.use_spare_capacity ? 'spare' : 'refuse';
@@ -565,6 +568,24 @@
       }),
     );
   };
+  // Code runs on the connection the "Search and call" servers share: without
+  // one of them the switch acts on nothing, and can only be turned off.
+  const hasSearchedMcp = $derived(mcpServers.some((s) => s.mode === 'search'));
+  async function saveRunsCode(next: boolean) {
+    savingRunsCode = true;
+    const { error } = await adminApi.PATCH('/api/v1/admin/workspaces/{id}', {
+      params: { path: { id } },
+      body: { mcp_run_code: next },
+    });
+    if (error) {
+      toast.error('Failed to save', { body: extractError(error) });
+      runsCode = !next;
+    } else {
+      toast.success(next ? 'Models can now run code with these tools' : 'Models no longer run code with these tools');
+      await loadDetail();
+    }
+    savingRunsCode = false;
+  }
   const addLocalMcp = (serverId: string) =>
     grantChange(adminApi.POST('/api/v1/admin/workspaces/{id}/mcp-local-servers', { params: { path: { id } }, body: { local_server_id: serverId } }));
   const removeLocalMcp = (serverId: string) =>
@@ -1021,6 +1042,25 @@
             choicesHelp="All tools: the AI client gets a connection to this server and sees every tool. Search and call: the servers set to this share one connection with two tools, search and call, so many tools do not fill the model's context. Members set up their AI client again after a change (ssai sync)."
             onchoose={setMcpMode}
           />
+          <section class="card p-4 space-y-2" data-testid="mcp-run-code">
+            <ToggleSetting
+              label="Let models run code with these tools"
+              description="For the servers set to Search and call. The model writes one small program that calls many tools, and gets only the program's result. This helps with loops, large answers and calculations. A person who approves a program approves every call it makes; the tool rules still check each call."
+              bind:value={runsCode}
+              saving={savingRunsCode}
+              disabled={!hasSearchedMcp && !runsCode}
+              onValueChange={saveRunsCode}
+            />
+            <p class="text-xs text-(--text-secondary)" data-testid="mcp-run-code-memory">
+              Memory: programs share at most 20% of each gateway's memory, so other requests keep theirs. Give each gateway 1 GB for up to 250
+              people, 4 GB for 1,000. Below 1 GB it runs no programs. More in the Operator Guide, "Memory for models' programs".
+            </p>
+            {#if !hasSearchedMcp}
+              <p class="text-xs text-(--text-secondary)" data-testid="mcp-run-code-idle">
+                {runsCode ? 'This has no effect now' : 'Not available now'}: no MCP server above is set to Search and call.
+              </p>
+            {/if}
+          </section>
           <!-- The Agent and Inline AI workspaces have no developers to run one. -->
           {#if !isAgent && !isInlineAi}
           <GrantList

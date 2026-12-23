@@ -317,6 +317,8 @@ impl WithoutContent for McpAuditLogEntry {
             method: _,
             tool_id: _,
             prompt_id: _,
+            // Which of the caller's requests ran the program that made it.
+            program_request_id: _,
             status_code: _,
             error_category: _,
             error_code: _,
@@ -654,6 +656,7 @@ mod tests {
             method: "tools/call".into(),
             tool_id: Some("upstream:search".into()),
             prompt_id: Some("summarise".into()),
+            program_request_id: Some(uuid::Uuid::from_u128(8)),
             resource_uri: Some(format!("file:///{SECRET}")),
             status_code: Some(200),
             error_category: Some("rpc_error".into()),
@@ -679,6 +682,7 @@ mod tests {
         assert_eq!(json["method"], "tools/call");
         assert_eq!(json["tool_id"], "upstream:search");
         assert_eq!(json["prompt_id"], "summarise");
+        assert_eq!(json["program_request_id"], uuid::Uuid::from_u128(8).to_string());
         assert_eq!(json["virtual_server_slug"], "tools");
         assert_eq!(json["error_code"], -32000);
         assert_eq!(json["error_category"], "rpc_error");

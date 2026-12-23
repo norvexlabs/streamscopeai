@@ -169,6 +169,10 @@ pub struct Workspace {
     /// its model's server is managed by the gateway and has capacity nobody
     /// within their limit wants; `false` = it is refused. Budgets refuse either way.
     pub use_spare_capacity: bool,
+    /// Whether models may run code with the tools of the MCP servers this
+    /// workspace reaches in `search` mode: their shared connection then also
+    /// offers `run_code`. No effect while no server is in that mode.
+    pub mcp_run_code: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -253,6 +257,11 @@ pub struct UpdateWorkspaceRequest {
     /// being refused. Absent leaves it unchanged.
     #[serde(default)]
     pub use_spare_capacity: Option<bool>,
+    /// Whether the connection shared by the workspace's MCP servers in `search`
+    /// mode also offers `run_code`. Taken with no server in that mode, and then
+    /// without effect. Absent leaves it unchanged.
+    #[serde(default)]
+    pub mcp_run_code: Option<bool>,
     /// Per-kind profile choices to apply. A map entry sets that kind's
     /// assignment three-state; a kind **absent** from the map is left unchanged.
     /// The target profile (for `profile`) must exist in this tenant and match the
@@ -850,7 +859,7 @@ pub(crate) async fn insert_standard_workspace(
         "INSERT INTO workspaces (tenant_id, name, description, oidc_claim_name, oidc_claim_pattern, role) \
          VALUES ($1, $2, $3, $4, $5, 'standard') \
          RETURNING id, tenant_id, name, description, oidc_claim_name, oidc_claim_pattern, role, \
-                   member_visibility, counts_toward_tenant_budget, qos_class_id, fairness_weight, use_spare_capacity, \
+                   member_visibility, counts_toward_tenant_budget, qos_class_id, fairness_weight, use_spare_capacity, mcp_run_code, \
                    created_at, updated_at",
     )
     .bind(tenant_id)
@@ -882,7 +891,7 @@ pub async fn get_workspace(
 ) -> Result<Json<WorkspaceDetail>, ApiError> {
     let workspace = sqlx::query_as::<_, Workspace>(
         "SELECT id, tenant_id, name, description, oidc_claim_name, oidc_claim_pattern, role, \
-                member_visibility, counts_toward_tenant_budget, qos_class_id, fairness_weight, use_spare_capacity, \
+                member_visibility, counts_toward_tenant_budget, qos_class_id, fairness_weight, use_spare_capacity, mcp_run_code, \
                 created_at, updated_at \
          FROM workspaces WHERE id = $1",
     )
@@ -1090,10 +1099,11 @@ pub async fn update_workspace(
             qos_class_id = CASE WHEN $11 THEN $12 ELSE qos_class_id END, \
             fairness_weight = COALESCE($13, fairness_weight), \
             use_spare_capacity = COALESCE($14, use_spare_capacity), \
+            mcp_run_code = COALESCE($15, mcp_run_code), \
             updated_at = now() \
          WHERE id = $1 \
          RETURNING id, tenant_id, name, description, oidc_claim_name, oidc_claim_pattern, role, \
-                   member_visibility, counts_toward_tenant_budget, qos_class_id, fairness_weight, use_spare_capacity, \
+                   member_visibility, counts_toward_tenant_budget, qos_class_id, fairness_weight, use_spare_capacity, mcp_run_code, \
                    created_at, updated_at",
     )
     .bind(id)
@@ -1110,6 +1120,7 @@ pub async fn update_workspace(
     .bind(req.qos_class_id.flatten())
     .bind(req.fairness_weight)
     .bind(req.use_spare_capacity)
+    .bind(req.mcp_run_code)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| {

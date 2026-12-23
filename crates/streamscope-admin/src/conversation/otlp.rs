@@ -1097,9 +1097,30 @@ fn turn_spans(input: TurnInput<'_>) -> Made {
         made.insert(0, span);
         spans.splice(0..0, made);
     }
+    // The calls no program made, by request: the span of each, None of one kept
+    // back. A program comes before the calls it made.
+    let mut programs: std::collections::HashMap<String, Option<Vec<u8>>> = std::collections::HashMap::new();
     for ev in crossed {
-        let agent = kind_of(&ev) == "a2a_call";
+        let kind = kind_of(&ev).to_string();
+        let agent = kind == "a2a_call";
         let found = findings(&ev);
+        if let Some(program) = string(&ev, "program_request_id") {
+            question.blocked += usize::from(refused(ev.get("blocked").unwrap_or(&Value::Null)));
+            let of = programs.get(&program);
+            // Kept back with its program.
+            if of.is_some_and(Option::is_none) {
+                continue;
+            }
+            let mut span = mcp_span(&trace, ev);
+            if let Some(Some(of)) = of {
+                span.parent_span_id.clone_from(of);
+            }
+            let under = guardrail_spans(&trace, &span, found, question);
+            spans.push(span);
+            spans.extend(under);
+            continue;
+        }
+        let request = string(&ev, "request_id");
         question.blocked += usize::from(refused(ev.get("blocked").unwrap_or(&Value::Null)));
         let target = string(&ev, if agent { "agent_slug" } else { "tool_id" });
         let mut span = if agent { agent_span(&trace, ev) } else { mcp_span(&trace, ev) };
@@ -1108,10 +1129,12 @@ fn turn_spans(input: TurnInput<'_>) -> Made {
             call.taken = true;
             if !call.written {
                 // It goes with it, when its result is back.
+                programs.extend(request.map(|r| (r, None)));
                 continue;
             }
             span.parent_span_id.clone_from(&call.span);
         }
+        programs.extend(request.map(|r| (r, Some(span.span_id.clone()))));
         let under = guardrail_spans(&trace, &span, found, question);
         spans.push(span);
         spans.extend(under);

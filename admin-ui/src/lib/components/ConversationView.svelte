@@ -29,6 +29,7 @@
   import RequestParamsPanel from '#lib/components/RequestParamsPanel.svelte';
   import ToolCallEvent from '#lib/components/events/ToolCallEvent.svelte';
   import McpCallEvent from '#lib/components/events/McpCallEvent.svelte';
+  import { isNestedCall, programCalls } from '#lib/programCalls.js';
   import ToolResultEvent from '#lib/components/events/ToolResultEvent.svelte';
   import ToolsChangedEvent from '#lib/components/events/ToolsChangedEvent.svelte';
   import FrameworkReminderEvent from '#lib/components/events/FrameworkReminderEvent.svelte';
@@ -165,6 +166,9 @@
     placedChildIds = placed;
   });
 
+  /** The calls each program of the stream made, by the program's request. */
+  const callsByProgram = $derived(programCalls(events));
+
   /** Build a map of turn number → metadata by scanning all events. */
   const turnMetadata = $derived.by(() => {
     type TurnMeta = ReturnType<typeof eventMetadata> & {};
@@ -267,6 +271,9 @@
         <!-- Time Gap: merged into turn boundary, skip standalone rendering -->
         {#if event.type === 'time_gap'}
           <!-- absorbed into next turn_boundary -->
+
+        <!-- A call a program made: shown inside the program's own row -->
+        {:else if isNestedCall(event, callsByProgram)}
 
         <!-- Compaction Marker -->
         {:else if event.type === 'compaction'}
@@ -852,7 +859,7 @@
              Phase 3b backend join). Distinct from `tool_call` because
              the call did NOT come from the LLM tool catalogue. -->
         {:else if event.type === 'mcp_call'}
-          <McpCallEvent {event} />
+          <McpCallEvent {event} calls={callsByProgram.get(event.request_id)} />
           <div class="flex justify-end">{@render exploreLink(event.request_id, event.timestamp)}</div>
 
         <!-- A2A gateway call — one agent invoking another, interleaved by the

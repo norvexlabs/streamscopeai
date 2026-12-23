@@ -1,6 +1,7 @@
-//! A tool as the whole `call` that runs it: what `search` shows a model in place
-//! of the JSON Schema, which is several times longer. Shown as a function of its
-//! own, a tool is called by its own name, which no client knows.
+//! A tool as the whole `call` that runs it, or as the function a program calls:
+//! what `search` shows a model in place of the JSON Schema, which is several times
+//! longer. Where no program runs, a tool shown as a function would be called by
+//! its own name, which no client knows.
 //!
 //! The schema is an upstream's, so nothing in it is trusted: every walk is
 //! bounded by [`MAX_DEPTH`] and [`MAX_NODES`] (a `$ref` cycle ends there too),
@@ -12,6 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use serde_json::Value;
+
+use super::CALL;
+use crate::mcp::run_code::names;
 
 const MAX_DEPTH: usize = 4;
 const MAX_NODES: usize = 400;
@@ -26,6 +30,8 @@ const MAX_TOOL_NAME_BYTES: usize = 512;
 const MAX_PARTS: usize = 16;
 const MAX_NOTES: usize = 4;
 const MAX_TEXT_CHARS: usize = 200;
+/// A return type longer than this is shown as its kind alone.
+const MAX_RETURN_BYTES: usize = 1536;
 
 /// Whether a tool's full name can be shown as it is, for `call` to be given
 /// back: on one line, and short enough to leave room for the parameters.
@@ -43,13 +49,55 @@ pub(super) fn can_show(name: &str) -> bool {
 /// is left out, counted in the closing note. Names are JSON strings: `call` takes
 /// the upstream's exact spelling.
 pub fn call_form(tool: &str, schema: Option<&Value>) -> String {
-    let mut out = format!("call(name={}, arguments={{", quoted(tool));
+    form(format!("call(name={}, arguments={{", quoted(tool)), schema, false, "})")
+}
+
+/// The tool as the function a program calls, with the type of what it returns:
+///
+/// ```text
+/// async def git__list(*,
+///     repo: str,  # owner/name
+///     page: int = ...,
+/// ) -> list
+/// ```
+///
+/// `function` is its Python name. Bounded as [`call_form`] is.
+pub fn function_form(function: &str, schema: Option<&Value>, output: Option<&Value>) -> String {
+    let end = format!(") -> {}", output.filter(|s| s.is_object()).map_or_else(|| "Any".into(), return_type));
+    let shown = form(format!("async def {function}(*,"), schema, true, &end);
+    // Python allows no bare `*`.
+    shown.replacen("(*,)", "()", 1)
+}
+
+fn return_type(output: &Value) -> String {
+    let mut walk = Walk { root: output, nodes: 0 };
+    let full = walk.python_type(output, 0);
+    if full.len() <= MAX_RETURN_BYTES { full } else { short_type(walk.resolve(output)).into() }
+}
+
+/// The parameters a program names otherwise than the tool does: the program's name, the tool's.
+pub fn renamed_parameters(schema: Option<&Value>) -> HashMap<String, String> {
+    let Some(root) = schema.filter(|s| s.is_object()) else { return HashMap::new() };
+    let parameters = Walk { root, nodes: 0 }.root().parameters;
+    let python = names::parameters(parameters.iter().map(|p| p.name));
+    python.into_iter().filter(|(name, python)| name != python).map(|(name, python)| (python, name.to_owned())).collect()
+}
+
+/// `open`, one line a parameter, `close`. `python`: as a function's own parameters.
+fn form(open: String, schema: Option<&Value>, python: bool, close: &str) -> String {
+    let mut out = open;
     let Some(root) = schema.filter(|s| s.is_object()) else {
-        out.push_str("})");
+        out.push_str(close);
         return out;
     };
     let mut walk = Walk { root, nodes: 0 };
-    let Root { parameters, notes } = walk.root();
+    let Root { mut parameters, notes } = walk.root();
+    if python {
+        let mut names = names::parameters(parameters.iter().map(|p| p.name));
+        for p in &mut parameters {
+            p.python = names.remove(p.name);
+        }
+    }
     let short_len = |p: &Parameter<'_>| p.line(walk.short(p), None).len();
     // Room kept for the required names still to come, so a long one before them
     // takes none of it.
@@ -91,7 +139,7 @@ pub fn call_form(tool: &str, schema: Option<&Value>) -> String {
         }
     }
     if lines.is_empty() && notes.is_empty() && left_out == 0 {
-        out.push_str("})");
+        out.push_str(close);
         return out;
     }
     out.push('\n');
@@ -100,7 +148,7 @@ pub fn call_form(tool: &str, schema: Option<&Value>) -> String {
     if left_out > 0 {
         let _ = writeln!(out, "    # {left_out} more parameters not shown, {left_out_required} of them required");
     }
-    out.push_str("})");
+    out.push_str(close);
     out
 }
 
@@ -109,6 +157,8 @@ struct Parameter<'a> {
     /// One, or one per arm that describes it: any of them may be the value's.
     specs: Vec<&'a Value>,
     required: bool,
+    /// Its name in a program; `None` where the tool's own is shown.
+    python: Option<String>,
 }
 
 impl Parameter<'_> {
@@ -117,6 +167,13 @@ impl Parameter<'_> {
     }
 
     fn line(&self, python_type: &str, text: Option<&str>) -> String {
+        if let Some(python) = &self.python {
+            let default = if self.required { "" } else { " = ..." };
+            let own = (python != self.name).then(|| format!("{CALL}: {}", quoted(self.name)));
+            let text: Vec<&str> = own.as_deref().into_iter().chain(text).collect();
+            let text = if text.is_empty() { String::new() } else { format!("  # {}", text.join("; ")) };
+            return format!("    {python}: {python_type}{default},{text}\n");
+        }
         let optional = if self.required { "" } else { " (optional)" };
         let text = text.map(|t| format!("  # {t}")).unwrap_or_default();
         format!("    {}: <{python_type}{optional}>,{text}\n", quoted(self.name))
@@ -197,7 +254,7 @@ impl<'a> Walk<'a> {
                     None => {
                         // The root's own word on a parameter stands for every arm.
                         seen.insert(name, if i < parts.len() { usize::MAX } else { parameters.len() });
-                        parameters.push(Parameter { name, specs: vec![spec], required: required.contains(name.as_str()) });
+                        parameters.push(Parameter { name, specs: vec![spec], required: required.contains(name.as_str()), python: None });
                     }
                     Some(&at) => {
                         if let Some(p) = parameters.get_mut(at) {
@@ -209,7 +266,7 @@ impl<'a> Walk<'a> {
         }
         // A required name the schema does not describe is still one the upstream asks for.
         let bare = parts.iter().chain(&arms).flat_map(|p| required_names(p)).filter(|n| seen.insert(n, usize::MAX).is_none());
-        parameters.extend(bare.map(|name| Parameter { name, specs: vec![&Value::Null], required: required.contains(name) }));
+        parameters.extend(bare.map(|name| Parameter { name, specs: vec![&Value::Null], required: required.contains(name), python: None }));
         // Stable: the schema's own order within each half.
         parameters.sort_by_key(|p| !p.required);
         Root { parameters, notes }
@@ -417,7 +474,7 @@ fn quoted(s: &str) -> String {
 }
 
 /// `text` on one line, control characters and runs of blanks as one space.
-pub(super) fn one_line(text: &str, max_chars: usize) -> String {
+pub(in crate::mcp) fn one_line(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut chars = 0usize;
     for word in text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()) {
@@ -466,6 +523,48 @@ mod tests {
     "weight": <int | float (optional)>,
 })"#
         );
+    }
+
+    #[test]
+    fn a_function_names_its_parameters_as_python_can_and_says_what_it_returns() {
+        let schema = json!({
+            "properties": {
+                "from": {"type": "string", "description": "First day"},
+                "page-size": {"type": "integer"},
+                "repo": {"type": "string", "description": "owner/name"},
+            },
+            "required": ["repo", "from"],
+        });
+        let output = json!({"type": "object", "required": ["items"], "properties": {
+            "items": {"type": "array", "items": {"type": "string"}}, "next": {"type": "integer"}}});
+        assert_eq!(
+            function_form("git__list", Some(&schema), Some(&output)),
+            r#"async def git__list(*,
+    from_: str,  # call: "from"; First day
+    repo: str,  # owner/name
+    page_size: int = ...,  # call: "page-size"
+) -> {"items": list[str], "next": NotRequired[int]}"#
+        );
+        let renamed = renamed_parameters(Some(&schema));
+        assert_eq!(renamed, HashMap::from([("from_".into(), "from".into()), ("page_size".into(), "page-size".into())]));
+    }
+
+    #[test]
+    fn a_function_without_parameters_or_output_schema_is_still_a_function() {
+        for schema in [None, Some(json!({})), Some(json!(true))] {
+            assert_eq!(function_form("ping", schema.as_ref(), None), "async def ping() -> Any");
+        }
+        assert_eq!(function_form("ping", None, Some(&json!({"type": "array"}))), "async def ping() -> list");
+    }
+
+    #[test]
+    fn a_long_return_type_is_shown_as_its_kind() {
+        let keys = |n: usize| -> Value {
+            let properties: Map<String, Value> = (0..n).map(|i| (format!("key_{i:04}"), json!({"type": "string"}))).collect();
+            json!({"type": "object", "properties": properties})
+        };
+        assert!(function_form("t", None, Some(&keys(3))).contains("key_0002"));
+        assert_eq!(function_form("t", None, Some(&keys(300))), "async def t() -> dict");
     }
 
     #[test]

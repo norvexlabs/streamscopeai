@@ -5721,6 +5721,298 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
+          "description": "Places taken by programs: streamscope_proxy_mcp_programs_running / streamscope_proxy_mcp_program_places, per replica.",
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "line+area"
+                }
+              },
+              "min": 0,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "transparent",
+                    "value": null
+                  },
+                  {
+                    "color": "yellow",
+                    "value": 0.8
+                  },
+                  {
+                    "color": "red",
+                    "value": 0.9
+                  }
+                ]
+              },
+              "unit": "percentunit"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 0,
+            "y": 91
+          },
+          "id": 80,
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "max by (instance) (streamscope_proxy_mcp_programs_running{job=~\"$job\",instance=~\"$instance\"}) / max by (instance) (streamscope_proxy_mcp_program_places{job=~\"$job\",instance=~\"$instance\"} > 0)",
+              "instant": false,
+              "legendFormat": "{{instance}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Places taken by programs",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Program memory held (of budget): streamscope_proxy_mcp_program_memory_held_bytes / streamscope_proxy_mcp_program_memory_limit_bytes, per replica.",
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "line+area"
+                }
+              },
+              "min": 0,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "transparent",
+                    "value": null
+                  },
+                  {
+                    "color": "yellow",
+                    "value": 0.8
+                  },
+                  {
+                    "color": "red",
+                    "value": 0.9
+                  }
+                ]
+              },
+              "unit": "percentunit"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 8,
+            "y": 91
+          },
+          "id": 81,
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "max by (instance) (streamscope_proxy_mcp_program_memory_held_bytes{job=~\"$job\",instance=~\"$instance\"}) / max by (instance) (streamscope_proxy_mcp_program_memory_limit_bytes{job=~\"$job\",instance=~\"$instance\"} > 0)",
+              "instant": false,
+              "legendFormat": "{{instance}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Program memory held (of budget)",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Programs that models sent to run_code, by how they ended: ok; program_error (the program raised or does not compile); limit (too much work, memory or running time); timeout (45 s, its tools included); busy (no place came free: nothing ran); unavailable (the sandbox failed); restarting (the gateway stopped); client_left; memory (stopped: programs held all the memory they may).",
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "drawStyle": "bars",
+                "fillOpacity": 60,
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "normal"
+                }
+              },
+              "min": 0,
+              "unit": "ops"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "ok"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "fixedColor": "green",
+                      "mode": "fixed"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 16,
+            "y": 91
+          },
+          "id": 82,
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (result) (rate(streamscope_proxy_mcp_programs_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+              "instant": false,
+              "legendFormat": "{{result}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Programs run for models, by how they ended",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Tool calls that programs of run_code made. Each is also an MCP request with an audit record of its own.",
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                }
+              },
+              "min": 0,
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 0,
+            "y": 99
+          },
+          "id": 83,
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(streamscope_proxy_mcp_program_calls_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+              "instant": false,
+              "legendFormat": "per second",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Tool calls made by programs",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "description": "MCP requests that answered a method, each observed once when it ended: from its arrival to its final answer (a streamed answer's end), by method and how it ended (read from the request's outcome). A notification channel held open is not timed.",
           "fieldConfig": {
             "defaults": {
@@ -5789,10 +6081,10 @@
           "gridPos": {
             "h": 8,
             "w": 8,
-            "x": 0,
-            "y": 91
+            "x": 8,
+            "y": 99
           },
-          "id": 80,
+          "id": 84,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -5872,10 +6164,10 @@
           "gridPos": {
             "h": 8,
             "w": 8,
-            "x": 8,
-            "y": 91
+            "x": 16,
+            "y": 99
           },
-          "id": 81,
+          "id": 85,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -5931,10 +6223,10 @@
           "gridPos": {
             "h": 8,
             "w": 8,
-            "x": 16,
-            "y": 91
+            "x": 0,
+            "y": 107
           },
-          "id": 82,
+          "id": 86,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -5968,9 +6260,9 @@
             "h": 2,
             "w": 24,
             "x": 0,
-            "y": 99
+            "y": 115
           },
-          "id": 83,
+          "id": 87,
           "options": {
             "content": "**Web tools** — How each built-in web search and fetch ended, the memory the fetches may hold together, the fetches refused for want of it, and the pages waiting for text extraction.",
             "mode": "markdown"
@@ -6027,9 +6319,9 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 101
+            "y": 117
           },
-          "id": 84,
+          "id": 88,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6117,9 +6409,9 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 101
+            "y": 117
           },
-          "id": 85,
+          "id": 89,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6176,9 +6468,9 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 101
+            "y": 117
           },
-          "id": 86,
+          "id": 90,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6235,9 +6527,9 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 109
+            "y": 125
           },
-          "id": 87,
+          "id": 91,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6294,9 +6586,9 @@
             "h": 8,
             "w": 16,
             "x": 8,
-            "y": 109
+            "y": 125
           },
-          "id": 88,
+          "id": 92,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6337,7 +6629,7 @@
         "x": 0,
         "y": 81
       },
-      "id": 89,
+      "id": 93,
       "panels": [
         {
           "gridPos": {
@@ -6346,7 +6638,7 @@
             "x": 0,
             "y": 82
           },
-          "id": 90,
+          "id": 94,
           "options": {
             "content": "**Process resources** — CPU, memory against the container limit, and restarts of each process.",
             "mode": "markdown"
@@ -6385,7 +6677,7 @@
             "x": 0,
             "y": 84
           },
-          "id": 91,
+          "id": 95,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6464,7 +6756,7 @@
             "x": 8,
             "y": 84
           },
-          "id": 92,
+          "id": 96,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6523,7 +6815,7 @@
             "x": 16,
             "y": 84
           },
-          "id": 93,
+          "id": 97,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6583,7 +6875,7 @@
             "x": 0,
             "y": 92
           },
-          "id": 94,
+          "id": 98,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6642,7 +6934,7 @@
             "x": 8,
             "y": 92
           },
-          "id": 95,
+          "id": 99,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6689,7 +6981,7 @@
             "x": 16,
             "y": 92
           },
-          "id": 96,
+          "id": 100,
           "options": {
             "cellHeight": "sm",
             "showHeader": true

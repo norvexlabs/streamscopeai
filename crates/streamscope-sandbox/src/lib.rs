@@ -10,10 +10,12 @@
 //! - **Its output is untrusted**: every pointer, length and value is checked ([`wire`]).
 //! - **It runs on the thread that asks**, as any other work of a request does: the threads serving
 //!   requests bound how many run, so a script never waits for a place there and is never refused
-//!   for lack of one.
+//!   for lack of one. A [`program`], which calls tools, has places of its own: it never takes a
+//!   script's.
 
 mod engine_config;
 mod permits;
+pub mod program;
 pub mod wire;
 
 use std::collections::HashMap;
@@ -26,7 +28,7 @@ use wasmtime::{
     Store, StoreLimits, StoreLimitsBuilder, Trap, TypedFunc, WasmParams, WasmResults,
 };
 
-use permits::Places;
+use permits::{Kind, Places};
 pub use wire::{Input, Value};
 
 /// The interpreter, compiled ahead of time from `guest/`.
@@ -122,6 +124,15 @@ struct Host {
     started: Instant,
     redact_pii: RedactPii,
     reply: String,
+    /// A program's tools. A script has none.
+    is_tool: Option<program::IsTool>,
+}
+
+impl Host {
+    fn new(memory: usize, redact_pii: RedactPii, is_tool: Option<program::IsTool>) -> Self {
+        let limits = StoreLimitsBuilder::new().memory_size(memory).build();
+        Self { limits, started: Instant::now(), redact_pii, reply: String::new(), is_tool }
+    }
 }
 
 /// Every program compiled, by key, so a test can count them.
@@ -203,7 +214,7 @@ impl Default for Budget {
 pub fn run(source: &str, mode: Mode, input: &Input<'_>, redact_pii: RedactPii, budget: &mut Budget) -> Result<Value, Error> {
     let sandbox = sandbox()?;
     let program = sandbox.compile(source, mode, Keep::Yes)?;
-    let _place = sandbox.places.take();
+    let _place = sandbox.places.take(Kind::Script);
     if budget.fuel == 0 || budget.time < TICK {
         return Err(Error::ChainSpent);
     }
@@ -241,16 +252,18 @@ fn text(bytes: &[u8]) -> String {
 impl Sandbox {
     fn new() -> wasmtime::Result<Self> {
         let mut pool = PoolingAllocationConfig::default();
-        let total = places();
-        let count = u32::try_from(total)?;
-        pool.total_core_instances(count).total_memories(count).total_tables(count).max_memory_size(MEMORY);
+        // One pool for both kinds: two engines could not share the module. Each run's own limit is
+        // its instance's; the pool's is only the larger of them.
+        let (scripts, programs) = (places(), program::places());
+        let count = u32::try_from(scripts + programs)?;
+        pool.total_core_instances(count).total_memories(count).total_tables(count).max_memory_size(program::MEMORY.max(MEMORY));
         let mut config = engine_config::engine_config();
         config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
         let engine = Engine::new(&config)?;
         // SAFETY: the bytes are the ones this binary was built with, made by `builder/`.
         let module = unsafe { Module::deserialize(&engine, MODULE)? };
         let instances = linker(&engine)?.instantiate_pre(&module)?;
-        let places = Arc::new(Places::new(total));
+        let places = Arc::new(Places::new(scripts, programs));
         std::thread::Builder::new().name("script-clock".to_owned()).spawn({
             let (engine, places) = (engine.clone(), Arc::clone(&places));
             move || loop {
@@ -297,7 +310,7 @@ impl Sandbox {
     fn compile_now(&self, source: &str) -> Compiled {
         #[cfg(test)]
         COMPILED.lock().unwrap_or_else(PoisonError::into_inner).push(Sha256::digest(source.as_bytes()).into());
-        let _place = self.places.take();
+        let _place = self.places.take(Kind::Script);
         let mut run = Run::new(self, COMPILE_FUEL, COMPILE_TIME, |_| String::new())?;
         let (ptr, len) = run.put(source.as_bytes())?;
         run.call::<_, ()>("compile", (ptr, len))?;
@@ -315,8 +328,11 @@ struct Run {
 
 impl Run {
     fn new(sandbox: &Sandbox, fuel: u64, time: Duration, redact_pii: RedactPii) -> Result<Self, Error> {
-        let limits = StoreLimitsBuilder::new().memory_size(MEMORY).build();
-        let mut store = Store::new(&sandbox.engine, Host { limits, started: Instant::now(), redact_pii, reply: String::new() });
+        Self::open(sandbox, fuel, time, Host::new(MEMORY, redact_pii, None))
+    }
+
+    fn open(sandbox: &Sandbox, fuel: u64, time: Duration, host: Host) -> Result<Self, Error> {
+        let mut store = Store::new(&sandbox.engine, host);
         store.limiter(|host| &mut host.limits);
         store.set_epoch_deadline(u64::try_from(time.as_millis() / TICK.as_millis()).unwrap_or(u64::MAX));
         let unavailable = |e: wasmtime::Error| Error::Unavailable(format!("{e:#}"));
@@ -392,6 +408,11 @@ fn linker(engine: &Engine) -> wasmtime::Result<Linker<Host>> {
     linker.func_wrap("host", "reply", |mut caller: Caller<'_, Host>, ptr: u32| {
         let reply = std::mem::take(&mut caller.data_mut().reply);
         write(&mut caller, ptr, reply.as_bytes())
+    })?;
+    linker.func_wrap("host", "is_tool", |mut caller: Caller<'_, Host>, ptr: u32, len: u32| -> wasmtime::Result<i32> {
+        let memory = memory(&mut caller)?;
+        let Some(Ok(name)) = slice(memory.data(&caller), ptr, len).map(str::from_utf8) else { return Ok(0) };
+        Ok(caller.data().is_tool.as_ref().is_some_and(|is_tool| is_tool(name)).into())
     })?;
 
     let wasi = "wasi_snapshot_preview1";

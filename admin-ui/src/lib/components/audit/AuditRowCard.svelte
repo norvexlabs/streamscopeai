@@ -16,6 +16,11 @@
   import TagBadge from '#lib/components/TagBadge.svelte';
   import Badge from '#lib/components/Badge.svelte';
   import { m } from '#lib/paraglide/messages.js';
+  import { page } from '$app/state';
+  import { auditHref } from '#lib/deeplinks.js';
+  import { pageHidden } from '#lib/portalPages.svelte.js';
+  import { portalWorkspace } from '#lib/selfScoped.js';
+  import { scopeHref } from '#lib/tenant.js';
   import { dedupeBadgesByCode, needsAttention } from '#lib/badges.js';
   import { auditKindColor, auditKindLabel, type AuditKind } from '#lib/colormaps/audit_kinds.js';
 
@@ -45,6 +50,7 @@
 
   let { row, expanded, onToggle, onFilterUser, showKindChip = true, filtered = [] }: Props = $props();
 
+  const viewedWorkspace = portalWorkspace();
   const kind = $derived(row.kind as AuditKind);
   const latencyMs = $derived(row.latency_total_ms ?? null);
   // Surface the security/policy/failure badges (guardrail, blocked tool, SSRF,
@@ -164,6 +170,22 @@
       {#if row.tool_id || row.prompt_id || row.resource_uri}
         <span>&middot;</span>
         <span class="font-mono text-(--text-primary)">{row.tool_id || row.prompt_id || row.resource_uri}</span>
+      {/if}
+      {#if row.program_request_id}
+        <span>&middot;</span>
+        {#if pageHidden('requests', page.data)}
+          <span>{m.audit_row_in_program()}</span>
+        {:else}
+          <!-- A full load: the page reads its focus once, on load. -->
+          <a
+            class="text-(--accent) hover:text-(--accent-hover) hover:underline"
+            data-sveltekit-reload
+            data-testid="audit-row-program"
+            href={scopeHref(page.params.slug ?? '', page.url.pathname, auditHref({ kind: 'mcp', request_id: row.program_request_id, workspace_id: viewedWorkspace() }))}
+            title={m.browse_detail_program_title()}
+            onclick={(e) => e.stopPropagation()}
+          >{m.audit_row_in_program()}</a>
+        {/if}
       {/if}
     {:else if row.kind === 'a2a'}
       {#if row.agent_slug}

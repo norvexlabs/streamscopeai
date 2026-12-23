@@ -1285,6 +1285,99 @@
       "unit": "connections"
     },
     {
+      "canonical": "OTel MCP: mcp.server.operation.duration (count)",
+      "category": "mcp_gateway",
+      "dashboard_omitted": null,
+      "help": "Programs that models sent to run_code, by how they ended: ok; program_error (the program raised or does not compile); limit (too much work, memory or running time); timeout (45 s, its tools included); busy (no place came free: nothing ran); unavailable (the sandbox failed); restarting (the gateway stopped); client_left; memory (stopped: programs held all the memory they may).",
+      "labels": [
+        {
+          "name": "result",
+          "values": [
+            "ok",
+            "program_error",
+            "limit",
+            "timeout",
+            "busy",
+            "unavailable",
+            "restarting",
+            "client_left",
+            "memory"
+          ]
+        }
+      ],
+      "name": "streamscope_proxy_mcp_programs_total",
+      "presence": "always",
+      "samples": "every",
+      "service": "proxy",
+      "type": "counter",
+      "unit": "programs"
+    },
+    {
+      "canonical": "OTel MCP: mcp.client.operation.duration (count)",
+      "category": "mcp_gateway",
+      "dashboard_omitted": null,
+      "help": "Tool calls that programs of run_code made. Each is also an MCP request with an audit record of its own.",
+      "labels": [],
+      "name": "streamscope_proxy_mcp_program_calls_total",
+      "presence": "always",
+      "samples": "every",
+      "service": "proxy",
+      "type": "counter",
+      "unit": "calls"
+    },
+    {
+      "canonical": "Envoy: upstream_rq_active",
+      "category": "mcp_gateway",
+      "dashboard_omitted": null,
+      "help": "Programs of run_code this gateway holds now, those waiting for a tool included.",
+      "labels": [],
+      "name": "streamscope_proxy_mcp_programs_running",
+      "presence": "always",
+      "samples": "every",
+      "service": "proxy",
+      "type": "gauge",
+      "unit": "programs"
+    },
+    {
+      "canonical": "Envoy circuit breakers: remaining_rq (limit)",
+      "category": "mcp_gateway",
+      "dashboard_omitted": null,
+      "help": "Programs of run_code this gateway can hold at once: 128 for each GiB of its memory limit by default, 0 when it has too little memory and offers none.",
+      "labels": [],
+      "name": "streamscope_proxy_mcp_program_places",
+      "presence": "always",
+      "samples": "every",
+      "service": "proxy",
+      "type": "gauge",
+      "unit": "programs"
+    },
+    {
+      "canonical": "Envoy overload manager: envoy.resource_monitors.fixed_heap (used)",
+      "category": "mcp_gateway",
+      "dashboard_omitted": null,
+      "help": "Memory the programs of run_code hold together (estimated), out of their own budget.",
+      "labels": [],
+      "name": "streamscope_proxy_mcp_program_memory_held_bytes",
+      "presence": "always",
+      "samples": "every",
+      "service": "proxy",
+      "type": "gauge",
+      "unit": "bytes"
+    },
+    {
+      "canonical": "Envoy overload manager: envoy.resource_monitors.fixed_heap (max_heap_size_bytes)",
+      "category": "mcp_gateway",
+      "dashboard_omitted": null,
+      "help": "The budget the programs of run_code share (MCP_PROGRAM_MEMORY_MB, else 20% of the memory limit), 0 when this gateway offers none.",
+      "labels": [],
+      "name": "streamscope_proxy_mcp_program_memory_limit_bytes",
+      "presence": "always",
+      "samples": "every",
+      "service": "proxy",
+      "type": "gauge",
+      "unit": "bytes"
+    },
+    {
       "canonical": "Envoy overload manager: overload.<resource>.pressure",
       "category": "web_tools",
       "dashboard_omitted": null,

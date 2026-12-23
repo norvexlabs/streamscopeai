@@ -768,7 +768,7 @@ const MCP_COLUMNS: &str = "\
     request_id, timestamp, g.user_id, g.app_id, g.session_id, g.run_id, g.attestation, \
     m.mcp_session_id, m.virtual_server_id, vs.slug AS virtual_server_slug, \
     m.upstream_server_id, up.name AS upstream_server_name, \
-    m.method, m.tool_id, m.prompt_id, m.resource_uri, \
+    m.method, m.tool_id, m.prompt_id, m.resource_uri, m.program_request_id, \
     g.status_code, g.error_category, m.error_code, m.error_message, \
     g.latency_total_ms, m.upstream_latency_ms, \
     m.request_bytes, m.response_bytes, \
@@ -850,6 +850,10 @@ fn mcp_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> St
     }
     if query.tool_id.is_some() {
         sql.push_str(&format!(" AND m.tool_id = ${bind_idx}"));
+        bind_idx += 1;
+    }
+    if query.program_request_id.is_some() {
+        sql.push_str(&format!(" AND m.program_request_id = ${bind_idx}"));
         bind_idx += 1;
     }
     if query.resource_uri.is_some() {
@@ -945,6 +949,9 @@ pub(crate) async fn read_mcp<T: ArmRow>(
     }
     if let Some(tool_id) = &query.tool_id {
         q = q.bind(tool_id);
+    }
+    if let Some(program) = query.program_request_id {
+        q = q.bind(program);
     }
     if let Some(resource_uri) = &query.resource_uri {
         q = q.bind(contains_pattern(resource_uri));
@@ -1783,6 +1790,21 @@ mod tests {
             assert!(!sql.contains(".badges @> ANY(") && !sql.contains("g.key_id = $"), "{arm}: {sql}");
             assert!(!sql.contains("g.run_id = $"), "{arm}: {sql}");
             assert!(!sql.contains("latency_total_ms DESC"), "{arm}: {sql}");
+        }
+    }
+
+    /// The calls of one program are MCP rows: the MCP arm alone reads the filter.
+    #[test]
+    fn a_program_s_calls_are_filtered_on_the_mcp_arm() {
+        let mut query = AuditQuery::default();
+        query.tool_id = Some("t".into());
+        query.program_request_id = Some(Uuid::nil());
+        query.resource_uri = Some("r".into());
+        for (arm, sql, _) in arm_statements(ArmRead::Keys, &query) {
+            assert_eq!(sql.contains(" AND m.tool_id = $1 AND m.program_request_id = $2 AND m.resource_uri ILIKE $3"), arm == "mcp", "{arm}: {sql}");
+        }
+        for (arm, sql, _) in arm_statements(ArmRead::Keys, &AuditQuery::default()) {
+            assert!(!sql.contains("program_request_id"), "{arm}: {sql}");
         }
     }
 

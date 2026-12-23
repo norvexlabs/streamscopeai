@@ -318,6 +318,13 @@ def gateway_alerts():
             description="{{ $value | humanize }} web fetches were refused in 15 minutes because the fetch memory "
                         "budget (WEB_FETCH_MEMORY_MIB) was busy or too small for the page."),
         rule_alert(
+            "StreamscopeProgramsRefused",
+            'sum by (job, instance, result) (increase(streamscope_proxy_mcp_programs_total{result=~"busy|memory"}[15m])) > 5',
+            severity="warning", anchor="streamscopeprogramsrefused",
+            summary="Models' programs refused or stopped on {{ $labels.instance }} ({{ $labels.result }})",
+            description="{{ $value | humanize }} programs of models were refused (busy) or stopped (memory) in 15 "
+                        "minutes: the gateway or one person had as many as they can, or held all the memory programs may."),
+        rule_alert(
             "StreamscopeVendorChannelUnmatched",
             'sum by (job, instance, channel) (increase(streamscope_proxy_vendor_channel_requests_total{outcome="unmatched"}[15m])) > 0',
             severity="warning", anchor="streamscopevendorchannelunmatched",

@@ -812,6 +812,7 @@ impl Redactor {
                 tool_id,
                 prompt_id,
                 resource_uri,
+                program_request_id: _,
                 virtual_server_slug: _,
                 upstream_server_name: _,
                 status_code: _,

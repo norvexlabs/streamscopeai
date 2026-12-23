@@ -663,12 +663,25 @@ pub async fn observe(
     req: Request,
     next: Next,
 ) -> Response {
+    let head = req.method() == axum::http::Method::HEAD;
+    observed(surface, sink, head, next.run(req)).await
+}
+
+/// `answer` as a request of its own, observed once at its end: what [`observe`]
+/// does for a route, for a request the gateway makes to itself inside another
+/// one. That one's outcome is not touched by it. `head`: the answer carries no
+/// body on the wire.
+pub async fn observed(
+    surface: Surface,
+    sink: Arc<dyn ProxyStatsTrait>,
+    head: bool,
+    answer: impl Future<Output = Response>,
+) -> Response {
     use futures::FutureExt as _;
     sink.record_arrival(surface);
-    let head = req.method() == axum::http::Method::HEAD;
     let cell = OutcomeCell::new(surface, sink);
     let mut unanswered = Unanswered(Some(cell.clone()));
-    let answered = std::panic::AssertUnwindSafe(CURRENT.scope(cell.clone(), next.run(req))).catch_unwind().await;
+    let answered = std::panic::AssertUnwindSafe(CURRENT.scope(cell.clone(), answer)).catch_unwind().await;
     unanswered.0 = None;
     let response = match answered {
         Ok(response) => response,

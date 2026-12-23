@@ -614,6 +614,52 @@ fn an_mcp_call_is_under_the_tool_call_that_made_it() {
     assert!(tree(&made).contains(&"invoke_agent The Desk < execute_tool a2a__desk".to_string()), "{:?}", tree(&made));
 }
 
+/// The calls a program made are under it, whatever they are named: none is
+/// taken for a tool call of the client's. Where the program is not there, they
+/// are under the question.
+#[test]
+fn a_program_s_calls_are_under_it() {
+    let at = "2026-12-01T00:00:15Z";
+    let mcp = |tool: &str, id: &str| json!({ "type": "mcp_call", "turn": 0, "method": "tools/call", "tool_id": tool, "request_id": id, "timestamp": at });
+    let by = |mut call: Value, program: &str| {
+        call["program_request_id"] = json!(program);
+        call
+    };
+    let web = |id: &str| json!({ "type": "web_call", "turn": 0, "operation": "fetch", "request_id": id, "timestamp": at });
+    let session = |program: Option<Value>| {
+        let mut first = turn(0, 10, 200, vec![user("q")], vec![calls("c1", "team__run_code"), calls("c2", "kb.search")]);
+        first.extend(program);
+        first.extend([by(mcp("search", "a"), "p"), by(mcp("fetch", "b"), "p"), mcp("search", "c"), web("d")]);
+        first
+    };
+    let done = || turn(1, 20, 200, vec![result("c1", "x"), result("c2", "y")], vec![answer("a")]);
+    let calls_of = |made: &[Span]| {
+        let mut lines: Vec<String> = tree(made).into_iter().filter(|l| l.starts_with("tools/call") || l.starts_with("execute_tool web_")).collect();
+        lines.sort();
+        lines
+    };
+    let (made, _) = held(vec![session(Some(mcp("run_code", "p"))), done()], 21);
+    assert_eq!(calls_of(&made), [
+        "execute_tool web_fetch < question 1 · m",
+        "tools/call fetch < tools/call run_code",
+        "tools/call run_code < execute_tool team__run_code",
+        "tools/call search < execute_tool kb.search",
+        "tools/call search < tools/call run_code",
+    ]);
+    let (alone, _) = held(vec![session(None), done()], 21);
+    assert_eq!(calls_of(&alone), [
+        "execute_tool web_fetch < question 1 · m",
+        "tools/call fetch < question 1 · m",
+        "tools/call search < execute_tool kb.search",
+        "tools/call search < question 1 · m",
+    ]);
+    // Kept back with the program, until its result is there.
+    let (early, again) = held(vec![session(Some(mcp("run_code", "p")))], 16);
+    assert!(again.is_some());
+    // The question's own line is not made yet.
+    assert_eq!(calls_of(&early), ["execute_tool web_fetch < ?"], "the call no program made");
+}
+
 /// A tool call the gateway stopped made none: the call that ran is the next
 /// one's. One whose result is not back yet waits for it, as its span does.
 #[test]
@@ -744,7 +790,7 @@ fn a_finding_is_a_line_and_is_in_the_questions_name() {
             rule_id: None, rule_title: None, reason: "no".into(), phase: "request".into(), not_applied, record: None }));
         let call = ConversationEvent::McpCall {
             request_id: uuid::Uuid::nil(), timestamp: "2026-12-01T00:00:15Z".into(), method: "tools/call".into(), tool_id: Some("kb".into()),
-            prompt_id: None, resource_uri: None, virtual_server_slug: None, upstream_server_name: None, status_code: None, error_code: None,
+            prompt_id: None, resource_uri: None, program_request_id: None, virtual_server_slug: None, upstream_server_name: None, status_code: None, error_code: None,
             error_message: None, latency_ms: None, transform_diff: None, params: None, result: None,
             blocked, guardrails: serde_json::from_value(found).expect("findings"), turn: 0,
         };

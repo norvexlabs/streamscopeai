@@ -810,6 +810,17 @@ def proxy_sections(t):
         rates_by(t, "Entries refused at the cap", "streamscope_proxy_mcp_session_cap_drops_total", "map", bars=True),
         rates_by(t, "Notification streams ended", "streamscope_proxy_mcp_listener_reconnects_total", "result",
                  bars=True),
+        one(t, "Places taken by programs",
+            t.of_ceiling("mcp_program_places_share", "Places taken by programs",
+                         "streamscope_proxy_mcp_programs_running", "streamscope_proxy_mcp_program_places",
+                         category="mcp_gateway"), ALERT),
+        one(t, "Program memory of budget",
+            t.of_ceiling("mcp_program_memory_share", "Program memory of budget",
+                         "streamscope_proxy_mcp_program_memory_held_bytes", "streamscope_proxy_mcp_program_memory_limit_bytes",
+                         category="mcp_gateway"), ALERT),
+        rates_by(t, "Programs run for models, by how they ended", "streamscope_proxy_mcp_programs_total", "result",
+                 bars=True),
+        one(t, "Tool calls made by programs", t.rate("streamscope_proxy_mcp_program_calls_total")),
         quantiles("MCP operation duration", t.discovered_percentiles(mcp_op)),
         Graph("MCP operation p95 by method", [(t.discovered_percentiles(mcp_op, (95,), by="mcp_method")[95], INFO)]),
         Graph("MCP operation p95 by how it ended",
@@ -1230,6 +1241,13 @@ def proxy_triggers(t):
                   anchor="streamscopewebfetchmemoryrefusals", scope="capacity",
                   description="More than 5 web fetches were refused in 15 minutes because the fetch memory budget "
                               "(WEB_FETCH_MEMORY_MIB) was busy or too small for the page.")
+    programs = "streamscope_proxy_mcp_programs_total"
+    for r in ("busy", "memory"):
+        t.trigger("StreamscopeProgramsRefused", f"Models' programs refused or stopped ({r})",
+                  f"avg({t.ref(t.rate(programs, ('result', '=', r)))},15m)*900>5", priority="WARNING",
+                  anchor="streamscopeprogramsrefused", scope="capacity",
+                  description="More than 5 programs of models were refused (busy) or stopped (memory) in 15 minutes: the "
+                              "gateway or one person had as many as they can, or held all the memory programs may.")
     vendor = "streamscope_proxy_vendor_channel_requests_total"
     for ch in t.cat.label_values(t.svc, vendor, "channel"):
         t.trigger("StreamscopeVendorChannelUnmatched", f"Unlisted {ch} vendor calls",

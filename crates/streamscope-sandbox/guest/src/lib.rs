@@ -3,6 +3,8 @@
 //! The host treats everything this module writes as untrusted. A panic here is a
 //! trap that ends this one run.
 
+mod json;
+mod program;
 mod values;
 
 use std::cell::{Cell, RefCell};

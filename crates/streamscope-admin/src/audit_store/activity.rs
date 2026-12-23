@@ -122,6 +122,8 @@ async fn read(
     let (kept, more_before, more_after) = nearest(before, after, limit);
     let mut events = rows(conn, &kept).await?;
     let shown = events.len();
+    let programs = programs_of(conn, &events, workspaces).await?;
+    events.extend(rows(conn, &programs).await?);
     let held: HashSet<Uuid> = events.iter().map(|e| e.request_id).collect();
     let mut answers = answers_around(conn, &moments_to_read(start, &events), workspaces).await?;
     answers.retain(|(request, _)| !held.contains(request));
@@ -131,6 +133,32 @@ async fn read(
     events.truncate(shown);
     let sessions = titles(conn, &events, scope).await?;
     Ok(Found { events, sessions, more_before, more_after })
+}
+
+/// The programs that made calls of `events` and are not among them, oldest first,
+/// to tie the calls by and not to show. A program's row is written when it ends,
+/// after its calls': within [`asking::TOOL_RUNS`] of them.
+async fn programs_of(conn: &mut Scoped, events: &[ActivityEvent], workspaces: Option<&[Uuid]>) -> sqlx::Result<Vec<Key>> {
+    let held: HashSet<Uuid> = events.iter().map(|e| e.request_id).collect();
+    let calls = || events.iter().filter(|e| e.program_request_id.is_some_and(|p| !held.contains(&p)));
+    let (Some(first), Some(last)) = (calls().map(began).min(), calls().map(|e| e.timestamp).max()) else {
+        return Ok(Vec::new());
+    };
+    let mut programs: Vec<Uuid> = calls().filter_map(|e| e.program_request_id).collect();
+    programs.sort_unstable();
+    programs.dedup();
+    sqlx::query_as(
+        "SELECT g.request_id, g.timestamp FROM gateway_audit g \
+         WHERE g.request_id = ANY($1) AND g.timestamp >= $2 AND g.timestamp <= $3 \
+           AND g.kind = 'mcp' AND ($4::uuid[] IS NULL OR g.workspace_id = ANY($4)) \
+         ORDER BY g.timestamp, g.request_id",
+    )
+    .bind(programs)
+    .bind(first)
+    .bind(last + asking::TOOL_RUNS)
+    .bind(workspaces)
+    .fetch_all(&mut *conn)
+    .await
 }
 
 /// Whose answers, around what moments, may have asked for a call of `events` and
@@ -279,6 +307,7 @@ struct Row {
     /// The conversation of a request that failed before it was a turn.
     named_session_id: Option<Uuid>,
     parent_request_id: Option<Uuid>,
+    program_request_id: Option<Uuid>,
     target_id: Option<String>,
     target: Option<String>,
     tool: Option<String>,
@@ -310,7 +339,7 @@ async fn rows(conn: &mut Scoped, keys: &[Key]) -> sqlx::Result<Vec<ActivityEvent
                 left(COALESCE(m.error_message, x.error_message, g.error_detail, w.error_detail, g.error_category), 300) AS error, \
                 g.user_id, u.email AS user_email, g.key_id, COALESCE(ak.name, ic.name) AS key_name, \
                 g.app_id, left(g.user_agent, 80) AS user_agent, \
-                g.session_id AS client_session_id, ct.session_id AS turn_session_id, a.conversation_id AS named_session_id, w.parent_request_id, \
+                g.session_id AS client_session_id, ct.session_id AS turn_session_id, a.conversation_id AS named_session_id, w.parent_request_id, m.program_request_id, \
                 COALESCE(NULLIF(a.model_used, ''), m.virtual_server_id::text, x.agent_id::text) AS target_id, \
                 COALESCE(NULLIF(a.model_used, ''), NULLIF(a.model_requested, ''), vs.slug, ag.name) AS target, \
                 m.tool_id AS tool, COALESCE(m.method, x.method, w.operation) AS operation, \
@@ -332,7 +361,7 @@ async fn rows(conn: &mut Scoped, keys: &[Key]) -> sqlx::Result<Vec<ActivityEvent
            WHERE g.kind = 'llm' AND t.request_id = k.rid AND t.timestamp = k.ts \
              AND t.timestamp >= $3 AND t.timestamp <= $4 LIMIT 1) ct ON true \
          LEFT JOIN LATERAL ( \
-           SELECT m.virtual_server_id, m.method, m.tool_id, m.tool_use_id, m.error_message, COALESCE(m.resource_uri, m.prompt_id) AS subject, \
+           SELECT m.virtual_server_id, m.method, m.tool_id, m.tool_use_id, m.program_request_id, m.error_message, COALESCE(m.resource_uri, m.prompt_id) AS subject, \
                   CASE WHEN pg_column_size(m.params) <= {SMALL_VALUE} THEN m.params -> 'arguments' END AS arguments, {ARGUMENTS_HASH} AS arguments_hash \
            FROM mcp_audit m \
            WHERE g.kind = 'mcp' AND m.request_id = k.rid AND m.timestamp = k.ts \
@@ -408,6 +437,7 @@ fn event(r: Row) -> ActivityEvent {
         cost_currency: r.cost_currency,
         client_session_id: r.client_session_id,
         parent_request_id: r.parent_request_id,
+        program_request_id: r.program_request_id,
         tool_use_id: r.tool_use_id,
         arguments_hash: r.arguments_hash,
         asked_ids,
@@ -517,6 +547,7 @@ fn began(e: &ActivityEvent) -> DateTime<Utc> {
 ///    else first after it. Several conversations can share that id (a sub-agent
 ///    under its parent's), so this one is the most likely, not a certain one.
 ///
+/// A call a program made goes where its program goes, whatever these say of it.
 /// Where several answers fit 2 or 3, [`asking::asking`] chooses. A call no turn
 /// here answers for keeps the client's session id.
 fn tie_calls(events: &mut [ActivityEvent]) {
@@ -631,21 +662,47 @@ fn tie_calls(events: &mut [ActivityEvent]) {
             e.client_program = None;
         }
     }
+    // A program's calls go with it, tied to a turn or not.
+    let programs: HashSet<Uuid> = events.iter().filter_map(|e| e.program_request_id).collect();
+    let programs = clients_of(events, &programs);
+    for e in events.iter_mut() {
+        if let Some(program) = e.program_request_id.and_then(|program| programs.get(&program)) {
+            program.give(e);
+        }
+    }
     // The built-in web server's record names no session and no client: it has
     // those of the MCP call it was made for, tied to a turn or not.
     let made: HashSet<Uuid> = events.iter().filter(|e| e.kind == ActivityKind::Web).filter_map(|e| e.parent_request_id).collect();
-    let calls: HashMap<Uuid, _> = events
-        .iter()
-        .filter(|e| e.kind == ActivityKind::Mcp && made.contains(&e.request_id))
-        .map(|e| (e.request_id, (e.session_id, e.app_id.clone(), e.client_program.clone())))
-        .collect();
+    let calls = clients_of(events, &made);
     for e in events.iter_mut().filter(|e| e.kind == ActivityKind::Web) {
-        if let Some((session, app, program)) = e.parent_request_id.and_then(|parent| calls.get(&parent)) {
-            e.session_id = *session;
-            e.app_id.clone_from(app);
-            e.client_program.clone_from(program);
+        if let Some(call) = e.parent_request_id.and_then(|parent| calls.get(&parent)) {
+            call.give(e);
         }
     }
+}
+
+/// The conversation and the client of an MCP call, for what was done for it.
+struct ClientOf {
+    session: Option<Uuid>,
+    app: Option<String>,
+    program: Option<String>,
+}
+
+impl ClientOf {
+    fn give(&self, e: &mut ActivityEvent) {
+        e.session_id = self.session;
+        e.app_id.clone_from(&self.app);
+        e.client_program.clone_from(&self.program);
+    }
+}
+
+/// Those of the MCP calls of `events` that are among `requests`.
+fn clients_of(events: &[ActivityEvent], requests: &HashSet<Uuid>) -> HashMap<Uuid, ClientOf> {
+    events
+        .iter()
+        .filter(|e| e.kind == ActivityKind::Mcp && requests.contains(&e.request_id))
+        .map(|e| (e.request_id, ClientOf { session: e.session_id, app: e.app_id.clone(), program: e.client_program.clone() }))
+        .collect()
 }
 
 /// The first message of each session the events name. A confined reader gets
@@ -878,6 +935,29 @@ mod tests {
         let mut events = vec![web, mcp];
         tie_calls(&mut events);
         assert_eq!((events[0].session_id, events[0].app_id.as_deref()), (Some(Uuid::from_u128(9)), Some("cli")));
+    }
+
+    /// A parent and its sub-agent share a client session: the program goes by its
+    /// arguments to the one that asked, and its calls, which no one asked for, too.
+    #[test]
+    fn the_calls_of_a_program_go_where_it_goes() {
+        let program = ActivityEvent { tool_use_id: Some("toolu_p".into()), app_id: Some("cli".into()), ..made(ActivityKind::Mcp, 9, 1, Some(9), None) };
+        let call = |second, session| ActivityEvent { program_request_id: Some(program.request_id), ..made(ActivityKind::Mcp, second, 1, session, None) };
+        let record = ActivityEvent { parent_request_id: Some(call(5, Some(9)).request_id), ..made(ActivityKind::Web, 6, 1, None, None) };
+        let mut events = vec![
+            ActivityEvent { asked_ids: vec![("toolu_p".into(), String::new())], ..made(ActivityKind::Llm, 1, 1, Some(9), Some(1)) },
+            // The other's turn begins between the program's start and its calls.
+            made(ActivityKind::Llm, 4, 1, Some(9), Some(2)),
+            call(5, Some(9)),
+            record,
+            call(7, None),
+            // A call whose program is not read goes by the rules of any call.
+            ActivityEvent { program_request_id: Some(Uuid::nil()), ..made(ActivityKind::Mcp, 8, 1, Some(9), None) },
+            program.clone(),
+        ];
+        tie_calls(&mut events);
+        let of: Vec<_> = events[2..].iter().map(|e| (e.session_id.map(|s| s.as_u128()), e.app_id.as_deref())).collect();
+        assert_eq!(of, [(Some(1), Some("cli")), (Some(1), Some("cli")), (Some(1), Some("cli")), (Some(2), None), (Some(1), Some("cli"))]);
     }
 
     #[test]

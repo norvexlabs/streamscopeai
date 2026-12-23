@@ -167,7 +167,9 @@ servers, with per-user OAuth, per-method scopes and both protocol eras served si
 catalog of 100+ remote MCP servers is a click away, and an MCP server that runs on the developer's
 own machine is defined once by the admin and written into each tool's configuration. A team with many
 servers can put them behind two tools, **search and call**, so their tool lists do not fill the model's
-context. A built-in web MCP server fetches pages
+context. For work that needs many calls, it can also let the model **run code**: a short Python program,
+in a sandbox on the gateway, makes the calls and gives the model only the result. Each of its calls passes
+the same rules and has its own audit record. A built-in web MCP server fetches pages
 behind an SSRF guard, and searches the web through the backend you choose: your own SearXNG, or
 Staan, a European web search API. Agent2Agent traffic gets the same authentication, policy and
 audit.
