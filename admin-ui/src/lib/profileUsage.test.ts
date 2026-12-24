@@ -43,6 +43,7 @@ describe('profileUsage', () => {
 		]);
 		expect(usage.get(DEFAULT)).toEqual(['Stray']);
 		expect(kindTakesOff('client_access')).toBe(false);
+		expect(kindTakesOff('skills_mcp')).toBe(false);
 		expect(kindTakesOff('tools')).toBe(true);
 	});
 

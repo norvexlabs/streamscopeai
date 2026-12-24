@@ -78,6 +78,26 @@ pub struct Destination {
     ports: Option<Vec<Span>>,
 }
 
+/// What kind of place an entry names, for a person who decides on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    /// One host name.
+    Host,
+    /// Every name under a suffix.
+    Subdomains,
+    /// A public address or prefix.
+    Address,
+    /// An address or a prefix holding one that is not public: this machine, a
+    /// private network.
+    Private,
+    /// The whole public Internet.
+    Internet,
+    /// The cloud metadata address alone, which no entry ever matches.
+    Metadata,
+}
+
 /// Why an entry is refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DestinationError {
@@ -176,6 +196,38 @@ impl Destination {
     /// literal address can match.
     pub fn is_address(&self) -> bool {
         matches!(self.target, Target::Net(_) | Target::Internet)
+    }
+
+    /// The kind of place this entry names. A prefix is [`Reach::Private`] when
+    /// its first or its last address is, or when it is so short that private
+    /// ranges lie inside it.
+    pub fn reach(&self) -> Reach {
+        let net = match &self.target {
+            Target::Exact(_) => return Reach::Host,
+            Target::Suffix(_) => return Reach::Subdomains,
+            Target::Internet => return Reach::Internet,
+            Target::Net(net) => *net,
+        };
+        if net.is_one() && is_imds_ip(net.addr) {
+            return Reach::Metadata;
+        }
+        // No private range is wider than the prefix that holds it: `10.0.0.0/8`
+        // is the shortest of IPv4, `fc00::/7` of IPv6.
+        let holds_private = net.len < if net.addr.is_ipv4() { 8 } else { 7 }
+            || PRIVATE_STARTS.iter().any(|start| net.contains(*start));
+        if holds_private || is_internal_ip(net.addr) { Reach::Private } else { Reach::Address }
+    }
+
+    /// The one host and the first port this entry names, as an allow entry;
+    /// `None` when it names more than one host.
+    pub fn single(&self) -> Option<(String, u16)> {
+        let host = match &self.target {
+            Target::Exact(name) => name.clone(),
+            Target::Net(net) if net.is_one() => net.addr.to_string(),
+            _ => return None,
+        };
+        let port = self.ports.as_ref().and_then(|p| p.first()).map_or(DEFAULT_PORT, |s| s.first);
+        Some((host, port))
     }
 
     fn has_port(&self, port: u16, mode: Mode) -> bool {
@@ -528,6 +580,11 @@ struct Prefix {
 }
 
 impl Prefix {
+    /// A single address.
+    fn is_one(self) -> bool {
+        self.len == if self.addr.is_ipv4() { 32 } else { 128 }
+    }
+
     fn contains(self, ip: IpAddr) -> bool {
         match (self.addr, canonical_ip(ip)) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {
@@ -542,6 +599,37 @@ impl Prefix {
         }
     }
 }
+
+/// The first address of each range [`is_internal_ip`] calls internal: a prefix
+/// wider than such a range holds its first address.
+const PRIVATE_STARTS: [IpAddr; 18] = {
+    const fn v4(a: u8, b: u8, c: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, 0))
+    }
+    const fn v6(a: u16, b: u16, c: u16) -> IpAddr {
+        IpAddr::V6(Ipv6Addr::new(a, b, c, 0, 0, 0, 0, 0))
+    }
+    [
+        v4(0, 0, 0),
+        v4(10, 0, 0),
+        v4(100, 64, 0),
+        v4(127, 0, 0),
+        v4(169, 254, 0),
+        v4(172, 16, 0),
+        v4(192, 0, 0),
+        v4(192, 168, 0),
+        v4(198, 18, 0),
+        v4(224, 0, 0),
+        v4(240, 0, 0),
+        v6(0, 0, 0),
+        v6(0x64, 0xff9b, 1),
+        v6(0x2002, 0x0a00, 0),
+        v6(0xfc00, 0, 0),
+        v6(0xfe80, 0, 0),
+        v6(0xfec0, 0, 0),
+        v6(0xff00, 0, 0),
+    ]
+};
 
 /// An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is that IPv4 address.
 fn canonical_ip(ip: IpAddr) -> IpAddr {
@@ -1215,4 +1303,42 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn an_entry_says_what_kind_of_place_it_names() {
+        for (entry, reach) in [
+            ("git.corp.example:22", Reach::Host),
+            ("*.corp.example", Reach::Subdomains),
+            ("@internet", Reach::Internet),
+            ("8.8.8.8", Reach::Address),
+            ("8.8.0.0/16", Reach::Address),
+            ("9.0.0.0/8", Reach::Address),
+            ("[2001:4860::]/32", Reach::Address),
+            ("10.0.0.0/8", Reach::Private),
+            ("10.1.2.3", Reach::Private),
+            ("8.0.0.0/7", Reach::Private),
+            ("172.0.0.0/8", Reach::Private),
+            ("192.0.0.0/8", Reach::Private),
+            ("127.0.0.1:5432", Reach::Private),
+            ("[::1]", Reach::Private),
+            ("[fd00::]/8", Reach::Private),
+            ("[fc00::]/6", Reach::Private),
+            ("169.254.0.0/16", Reach::Private),
+            ("169.254.169.254", Reach::Metadata),
+            ("[fd00:ec2::254]", Reach::Metadata),
+            ("[::ffff:169.254.169.254]", Reach::Metadata),
+        ] {
+            assert_eq!(Destination::parse(entry).unwrap().reach(), reach, "{entry}");
+        }
+    }
+
+    #[test]
+    fn only_an_entry_of_one_host_is_single() {
+        let one = |e: &str| Destination::parse(e).unwrap().single();
+        assert_eq!(one("A.example:8000-9000,22"), Some(("a.example".into(), 22)));
+        assert_eq!(one("10.0.0.1"), Some(("10.0.0.1".into(), DEFAULT_PORT)));
+        for wide in ["*.a.example", "10.0.0.0/31", "@internet"] {
+            assert_eq!(one(wide), None, "{wide}");
+        }
+    }
 }

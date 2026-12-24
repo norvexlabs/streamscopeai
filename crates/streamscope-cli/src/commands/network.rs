@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
-use streamscope_client_templates::destination::{Mode, NameDecision, Policy};
+use streamscope_client_templates::destination::{Destination, Mode, NameDecision, Policy};
 use streamscope_client_templates::network_profile::{
     check_name, Catalog, Kind, Origin, Part, ProfileDocument, ProfileError, Resolved, Verdict, GATEWAY, PROJECT_PREFIX, RESERVED,
     WORKSPACE,
@@ -318,6 +318,29 @@ pub fn choose(
         warnings.push(format!("ignoring the allowed destination {:?} of {} ({})", s.entry, s.origin, s.error));
     }
     Ok(Choice { resolved, source, warnings })
+}
+
+/// What the profile `name` allows and the workspace's does not, for a request
+/// to the administrator.
+pub fn beyond_the_workspace(access: &ClientAccess, host_key: &str, name: &str) -> Result<Vec<String>> {
+    let local = load_for_choice(access, host_key, Some(name))?;
+    let project = if name.starts_with(PROJECT_PREFIX) { Some(project_here_without_choice(host_key)?) } else { None };
+    beyond(access, local.as_ref(), project.as_ref(), name)
+}
+
+fn beyond(access: &ClientAccess, local: Option<&GatewayProfiles>, project: Option<&Project>, name: &str) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
+    let parts = Parts::new(access, local, project, &mut warnings);
+    for w in &warnings {
+        crate::ui::warn("", format_args!("{w}"));
+    }
+    let of = |n: &str| Ok::<_, anyhow::Error>(resolve_named(access, local, &parts, n, Source::Flag)?.policy().allow.canonical());
+    let workspace = of(WORKSPACE)?;
+    let entries: Vec<String> = of(name)?.into_iter().filter(|e| !workspace.contains(e)).collect();
+    if entries.is_empty() {
+        bail!("'{name}' allows nothing the workspace's network profile does not");
+    }
+    Ok(entries)
 }
 
 /// What `ssai network trust` approves: the profile `name` names (the one the
@@ -652,20 +675,16 @@ pub async fn run(command: NetworkCommand) -> Result<()> {
             }
             let (name, port) = split_destination(&destination)?;
             println!("{} — {}", destination, choice.label());
-            let verdicts = check(&choice.resolved, &gateways, &name, port, |n, p| async move {
-                tokio::time::timeout(RESOLVE_TIMEOUT, tokio::net::lookup_host((n.as_str(), p)))
-                    .await
-                    .with_context(|| format!("resolve {n}: no answer in {}s", RESOLVE_TIMEOUT.as_secs()))?
-                    .with_context(|| format!("resolve {n}"))
-                    .map(|addrs| addrs.map(|a| a.ip()).collect())
-            })
-            .await?;
+            let verdicts = check(&choice.resolved, &gateways, &name, port, lookup).await?;
             let mut any = false;
             for (what, verdict) in &verdicts {
                 any |= verdict.starts_with("allowed");
                 println!("  {what}: {verdict}");
             }
             if !any {
+                if let Some(entry) = to_ask(&verdicts, &access, &gateways, &name, port, lookup).await {
+                    println!("  ask your administrator: ssai request network {entry}");
+                }
                 std::process::exit(1);
             }
             Ok(())
@@ -725,6 +744,48 @@ fn show_named_text(
 
 /// How long `ssai network check` waits for a name to resolve.
 const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The addresses `name` resolves to.
+async fn lookup(name: String, port: u16) -> Result<Vec<IpAddr>> {
+    tokio::time::timeout(RESOLVE_TIMEOUT, tokio::net::lookup_host((name.as_str(), port)))
+        .await
+        .with_context(|| format!("resolve {name}: no answer in {}s", RESOLVE_TIMEOUT.as_secs()))?
+        .with_context(|| format!("resolve {name}"))
+        .map(|addrs| addrs.map(|a| a.ip()).collect())
+}
+
+/// What to ask the administrator for, to have the refused `name:port` opened.
+/// `None` where an approval would not open it: a block refuses it, under the
+/// profile checked (`verdicts`) or the workspace's, which an approval adds to;
+/// no entry opens it; or the workspace's profile reaches it already, and this
+/// run chose another.
+async fn to_ask<F, Fut>(
+    verdicts: &[(String, String)],
+    access: &ClientAccess,
+    gateways: &[String],
+    name: &str,
+    port: u16,
+    resolve: F,
+) -> Option<String>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<IpAddr>>>,
+{
+    let unlisted = |v: &[(String, String)]| v.iter().all(|(_, verdict)| verdict == NOT_ALLOWED);
+    if verdicts.is_empty() || !unlisted(verdicts) {
+        return None;
+    }
+    let workspace = choose(access, None, Some(WORKSPACE), None).ok()?.resolved;
+    // A name that does not resolve here is asked for by its name.
+    if let Ok(v) = check(&workspace, gateways, name, port, resolve).await
+        && !unlisted(&v)
+    {
+        return None;
+    }
+    let host = if name.contains(':') { format!("[{name}]") } else { name.to_string() };
+    let entry = if port == 443 { host } else { format!("{host}:{port}") };
+    Destination::parse(&entry).is_ok().then_some(entry)
+}
 
 /// The guard's verdict on `name:port` under `resolved`, as `(what, verdict)`
 /// lines: the gateway (one of `gateways`' origins) is always reached; a name
@@ -788,12 +849,15 @@ fn split_destination(s: &str) -> Result<(String, u16)> {
     Ok((host.trim_end_matches('.').to_ascii_lowercase(), port))
 }
 
+/// [`Verdict::NotAllowed`], the one refusal an entry undoes.
+const NOT_ALLOWED: &str = "refused: nothing allows it";
+
 fn verdict_text(v: &Verdict<'_>) -> String {
     match v {
         Verdict::Permitted(Some(by)) => format!("allowed by {by}"),
         Verdict::Permitted(None) => "allowed".to_string(),
         Verdict::Blocked(by) => format!("refused: blocked by {by}"),
-        Verdict::NotAllowed => "refused: nothing allows it".to_string(),
+        Verdict::NotAllowed => NOT_ALLOWED.to_string(),
         Verdict::Metadata => "refused: the cloud metadata address, which no entry opens".to_string(),
         Verdict::LocalAddress => {
             "refused: a local address, which an allowed name never reaches — allow the address itself".to_string()
@@ -977,6 +1041,9 @@ mod tests {
         };
         ClientAccess {
             clients: vec!["claude-code".into()],
+            skills: Default::default(),
+            local_mcp: Default::default(),
+            requests: Default::default(),
             sandbox: SandboxPolicy {
                 groups: vec![
                     group("internet", "Internet", &["@internet:1-65535"]),
@@ -1412,6 +1479,29 @@ mod tests {
         assert_eq!(line(check(&gateway, &gw, "example.org", 443, never).await.unwrap()), "example.org: refused: nothing allows it");
         assert_eq!(line(check(&workspace, &gw, "example.org", 443, at).await.unwrap()), "93.184.215.14: allowed by Internet", "the positive control");
         assert_eq!(line(check(&workspace, &gw, "10.0.0.1", 443, never).await.unwrap()), "10.0.0.1: refused: nothing allows it");
+    }
+
+    #[tokio::test]
+    async fn a_request_is_offered_only_where_an_approval_opens_the_destination() {
+        let a = access(true);
+        let gw = vec!["https://gw.example".to_string()];
+        let asked = async |profile: &str, name: &str, port: u16, ip: &str| {
+            let resolved = choose(&a, None, Some(profile), None).unwrap().resolved;
+            let at = |_: String, _: u16| {
+                let ip = ip.parse::<IpAddr>().map_err(anyhow::Error::from);
+                async move { ip.map(|ip| vec![ip]) }
+            };
+            let verdicts = check(&resolved, &gw, name, port, at).await.unwrap();
+            to_ask(&verdicts, &a, &gw, name, port, at).await
+        };
+        assert_eq!(asked("workspace", "db.corp.example", 443, "10.0.0.7").await.as_deref(), Some("db.corp.example"));
+        assert_eq!(asked("workspace", "db.corp.example", 5432, "10.0.0.7").await.as_deref(), Some("db.corp.example:5432"));
+        assert_eq!(asked("workspace", "fd00::7", 443, "fd00::7").await.as_deref(), Some("[fd00::7]"));
+        assert_eq!(asked("gateway", "db.corp.example", 443, "no address").await.as_deref(), Some("db.corp.example"), "it does not resolve");
+        assert_eq!(asked("gateway", "example.org", 443, "93.184.215.14").await, None, "the workspace's reaches it");
+        assert_eq!(asked("workspace", "pastebin.com", 443, "104.20.1.1").await, None, "a block refuses it");
+        assert_eq!(asked("gateway", "pastebin.com", 443, "104.20.1.1").await, None, "the workspace's block refuses it");
+        assert_eq!(asked("workspace", "169.254.169.254", 80, "169.254.169.254").await, None, "no entry opens it");
     }
 
     #[test]

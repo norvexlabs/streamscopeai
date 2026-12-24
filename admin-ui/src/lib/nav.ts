@@ -80,6 +80,7 @@ export function buildPortalNav(): NavCluster[] {
 			items: [
 				{ kind: 'leaf', href: '/portal/quickstart', label: m.nav_portal_quickstart(), icon: 'compass' },
 				{ kind: 'leaf', href: '/portal/keys', label: m.nav_portal_api_keys(), icon: 'key' },
+				{ kind: 'leaf', href: '/portal/access-requests', label: m.nav_portal_access_requests(), icon: 'bell' },
 			],
 		},
 		{
@@ -169,6 +170,8 @@ export const adminNav: NavCluster[] = [
 			{ kind: 'leaf', href: '/transforms', label: 'Transforms', icon: 'bolt', hideForSystem: true },
 			{ kind: 'leaf', href: '/experts', label: 'Experts', icon: 'lightbulb', hideForSystem: true },
 			{ kind: 'leaf', href: '/client-access', label: 'Portal & clients', icon: 'clipboardCheck', hideForSystem: true },
+			{ kind: 'leaf', href: '/skills', label: 'Skills & local MCP', icon: 'book', hideForSystem: true },
+			{ kind: 'leaf', href: '/access-requests', label: 'Access requests', icon: 'bell', hideForSystem: true },
 			{ kind: 'leaf', href: '/destinations', label: 'Destinations', icon: 'compass', hideForSystem: true },
 			{ kind: 'leaf', href: '/export', label: 'Session export', icon: 'externalLink', hideForSystem: true },
 		],

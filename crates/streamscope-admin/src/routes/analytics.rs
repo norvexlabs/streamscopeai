@@ -4374,8 +4374,18 @@ pub(crate) async fn current_budget_spend(
         .collect())
 }
 
+/// What developers asked for that nobody has answered yet.
+#[derive(Serialize, ToSchema, sqlx::FromRow)]
+pub struct AttentionAccessRequests {
+    pub pending: i64,
+    /// When the one that waits longest was sent.
+    pub oldest: Option<DateTime<Utc>>,
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct AttentionResponse {
+    /// Whatever the period and the workspace filter.
+    pub access_requests: AttentionAccessRequests,
     pub alerts: AttentionAlerts,
     pub blocked: AttentionBlocked,
     pub guardrail: AttentionGuardrail,
@@ -4400,7 +4410,7 @@ pub struct AttentionResponse {
     tag = "Analytics",
     params(CrossAttentionQuery),
     responses(
-        (status = 200, description = "Attention queue: counts of items needing operator action over the requested window — flagged sessions, blocked tool calls, guardrail findings, errors, upstream refusals — plus the organisation's unrevoked keys (gateway and automation, whatever the workspace filter) expired or expiring within `expiry_window_days`, the keys whose maker left, the budget scopes of the current day/month and the upstreams' health now. Each tile on the Dashboard Overview reads from a field on this response and deep-links into the corresponding management surface.", body = AttentionResponse),
+        (status = 200, description = "Attention queue: counts of items needing operator action over the requested window — flagged sessions, blocked tool calls, guardrail findings, errors, upstream refusals — plus the organisation's unrevoked keys (gateway and automation, whatever the workspace filter) expired or expiring within `expiry_window_days`, the keys whose maker left, the access requests nobody answered, the budget scopes of the current day/month and the upstreams' health now. Each tile on the Dashboard Overview reads from a field on this response and deep-links into the corresponding management surface.", body = AttentionResponse),
         (status = 400, description = "Invalid time window", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),

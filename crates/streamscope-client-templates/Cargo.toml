@@ -16,6 +16,11 @@ handlebars = { workspace = true }
 # is off by default on musl, windows-gnu and FreeBSD.
 pest = { workspace = true }
 thiserror = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+zip = { workspace = true }
+# zip inflates with it: the pure-Rust backend is its default feature.
+flate2 = { workspace = true }
 utoipa = { workspace = true, optional = true }
 
 [features]
@@ -29,7 +34,7 @@ proptest = "1"
 shlex = { workspace = true }
 
 [package.metadata.cargo-machete]
-ignored = ["pest"]
+ignored = ["pest", "flate2"]
 
 [lints]
 workspace = true

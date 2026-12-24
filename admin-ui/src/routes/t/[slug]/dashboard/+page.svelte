@@ -389,6 +389,7 @@
 
 	// Deep-link a notification to where the operator acts on it.
 	function notificationHrefFor(n: NotificationItem): string {
+		if (n.kind === 'access_requested') return thref(slug, '/access-requests');
 		switch (n.target_kind) {
 			case 'session':
 				return n.target_id ? thref(slug, `/sessions/${n.target_id}`) : thref(slug, '/sessions');
@@ -445,6 +446,16 @@
 	     budget day/month, upstream health now). Each tile shows a ↑/↓ chip
 	     inline with the number when the count moved in the latest refresh. -->
 	<MetricGrid class="mb-8">
+		<AttentionCard
+			{loading}
+			label="Access requests"
+			period="now"
+			count={attention?.access_requests.pending}
+			severity={attention && attention.access_requests.pending > 0 ? 'warning' : 'ok'}
+			subtitle={attention?.access_requests.oldest ? `oldest ${formatRelTime(attention.access_requests.oldest)}` : undefined}
+			icon="bell"
+			href={thref(slug, '/access-requests')}
+		/>
 		<AttentionCard
 			{loading}
 			label="Upstream health"

@@ -157,6 +157,7 @@ pub async fn run(args: RestoreArgs) -> Result<()> {
     for part in &parts {
         put_back(part)?;
     }
+    super::installed_skills::release();
     crate::ui::success_out(
         "",
         format_args!(

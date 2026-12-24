@@ -361,7 +361,7 @@
         portalApi.GET('/api/v1/portal/mcp/virtual-servers', { params: { query: { workspace_id: id, offset, limit } } }))
         .catch(() => null),
       fetchAllPages<PortalMcpLocalServer>((offset, limit) =>
-        portalApi.GET('/api/v1/portal/mcp/local-servers', { params: { query: { workspace_id: id, offset, limit } } }))
+        portalApi.GET('/api/v1/portal/local-mcp-servers', { params: { query: { workspace_id: id, offset, limit } } }))
         .catch(() => null),
       // A failed key list offers no key to reuse; a new one can still be minted.
       fetchAllPages<QuickstartKey>((offset, limit) =>

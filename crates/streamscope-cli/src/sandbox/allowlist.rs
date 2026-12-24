@@ -204,6 +204,7 @@ pub(super) fn learned_from(home: &Path, value: &serde_json::Value) -> Vec<PathBu
                 // Nor on or above a folder no profile may write (Claude Code's
                 // native install).
                 .filter(|p| !dir_touches_secret(p, &never_written(home)))
+                .filter(|p| !is_anothers(home, p))
                 .collect()
         })
         .unwrap_or_default()
@@ -215,6 +216,35 @@ pub(super) fn learned_from(home: &Path, value: &serde_json::Value) -> Vec<PathBu
 /// ([`profiles::NEVER_WRITTEN`]).
 pub(super) fn never_written(home: &Path) -> Vec<PathBuf> {
     profiles::NEVER_WRITTEN.iter().flat_map(|e| resolve_in(home, e)).collect()
+}
+
+/// Whether `dir` overlaps what the built-in profiles hand out themselves: what
+/// every run only reads ([`profiles::BASE_READ`], the shared skills among it)
+/// or a client's own state. A learn pass sees a read as it sees a write, and
+/// what it adds is writable by every client: a grant here would let one change
+/// the approved skills, or another client's settings. The launched client's
+/// own state is granted by its profile, so nothing is lost to it. The secrets
+/// and [`never_written`] are here for their links: each is compared as written
+/// and where its links lead, since a grant follows them.
+pub(super) fn is_anothers(home: &Path, dir: &Path) -> bool {
+    // Where it leads, and its place in its real folder: that holds a link that
+    // could be replaced, or what is not there yet.
+    let place = |p: &Path| Some(std::fs::canonicalize(p.parent()?).ok()?.join(p.file_name()?));
+    let both = |p: PathBuf| [std::fs::canonicalize(&p).ok(), place(&p), Some(p)].into_iter().flatten();
+    // A secret can be the start of a file's name (`~/.ssh/id_`): every file it
+    // means counts.
+    let meant = |p: PathBuf| {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let files = p.parent().and_then(|parent| std::fs::read_dir(parent).ok()).into_iter().flatten().flatten();
+        let files: Vec<PathBuf> = files.filter(|f| f.file_name().to_string_lossy().starts_with(&name)).map(|f| f.path()).collect();
+        files.into_iter().chain([p])
+    };
+    let dirs = [Some(dir.to_path_buf()), std::fs::canonicalize(dir).ok()];
+    let dirs: Vec<PathBuf> = dirs.into_iter().flatten().collect();
+    let state = profiles::AGENTS.iter().flat_map(|a| a.state_dirs);
+    let theirs = profiles::BASE_READ.iter().chain(state).flat_map(|e| resolve_in(home, e)).chain(never_written(home));
+    let theirs = theirs.chain(secret_deny(home).into_iter().flat_map(meant)).flat_map(both);
+    theirs.into_iter().any(|p| dirs.iter().any(|d| d.starts_with(&p) || p.starts_with(d)))
 }
 
 /// The user-installed tool directories granted read + execute

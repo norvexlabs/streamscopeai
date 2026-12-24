@@ -5,6 +5,61 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.78]
+
+### Added
+
+- **Skills and local MCP servers are trusted per workspace.** The new page **Governance → Skills & local MCP** holds
+  profiles, one for each workspace. A profile has a mode for skills and one for local MCP servers. **Open** says nothing.
+  **Guided**, the default, names what nobody approved. **Locked** starts the tool only with what is approved. An approved
+  skill or server is **Available** to the developers, or **Installed for everyone**.
+- **A library of skills and a library of local MCP servers.** They propose 25 much used public skills and 25 widely used
+  servers. None is approved in advance: read a skill file by file, or the command a server starts, then approve it. Add
+  your own skills from GitHub or as a ZIP, and your own servers by their command.
+- **`ssai run` checks before it starts a tool.** It compares the skills and local MCP servers the tool would load with the
+  workspace's profile, in every sandbox and on every system. What is blocked stops the tool in every mode.
+- **`ssai skills` and `ssai mcp`** list what your tools load here and how each one stands. `trust` accepts one for
+  yourself, where the workspace allows it. `ssai skills add` installs an approved skill.
+- **Developers can ask for access.** `ssai request network`, `ssai request skill` and `ssai request mcp` send a request to
+  the administrators. They answer under **Governance → Access requests**, and an approval changes the profile at once.
+  `ssai run` and `ssai sync` tell the developer once when a request is answered, and the portal's Home shows it until they
+  have seen it. A refused destination now names the `ssai request network` command, also in `ssai network check` and with
+  a network profile of their own.
+
+### Changed
+
+- **Local MCP servers moved to Governance → Skills & local MCP → MCP library.** Gateways → MCP now shows only the servers
+  at an address.
+- **BREAKING (admin and portal API):** local MCP servers have their own addresses. `/api/v1/admin/mcp/local-servers` is now
+  `/api/v1/admin/local-mcp-servers`, and `/api/v1/portal/mcp/local-servers` is now `/api/v1/portal/local-mcp-servers`. To add
+  a package of the catalog, send `from` (`entry_id`, `package_index`) to `POST /api/v1/admin/local-mcp-servers`.
+  `/mcp/catalog/{id}/actions/adopt` now adopts only a server at an address: `package_index`, `name`, `description` and
+  `launch` are refused there with HTTP 422, and its answer has no `local_server_id`. Workspace grants of local servers are
+  gone: send `profiles` when you add a server, or approve it in a profile.
+- **BREAKING: the local MCP servers of a workspace now come from its Skills & local MCP profile.** Earlier grants are not
+  carried over. Until you approve the servers in a profile, the next `ssai sync` removes them from the developers' tools.
+- **BREAKING: there is no way back to the previous version without a backup.** The old grants are deleted from the database,
+  and the previous version needs them. `ssai-stow rollback` refuses it and says so. To go back, restore the backup taken
+  before the upgrade.
+- **BREAKING (`ssai`): every `ssai` must update to this version.** An older one is refused, and says how to update.
+
+### Fixed
+
+- **The MCP catalog shows an entry's warning.** Before, the console did not display it.
+- **On macOS, a sandboxed tool that opened many connections at once kept its network.** Before, about a hundred
+  connections at the same moment could cut the tool off until the run ended.
+
+### Security
+
+- **`ssai run` refuses a project folder that holds the files of `ssai`**, such as `~/.config` on Linux. A tool started there
+  could read your sign-in and change what you trust. Start the tool in the folder you work on instead.
+- **`ssai run --sandbox learn` no longer opens the folders of your other AI tools (Linux).** A tool that only read
+  `~/.agents` or `~/.claude` in a learning run could write there in every later sandboxed run. Such folders are no longer
+  recorded, and those recorded before are no longer used.
+- **On Windows, a file in the project can no longer stand in for a program a tool starts by name.** Before, `cmd` ran an
+  `npx.cmd` in the current folder instead of the real `npx`. In a run and in `ssai sandbox exec`, write `.\build.bat` to
+  start a script of the project, not `build.bat`.
+
 ## [2026.12.77]
 
 ### Added

@@ -2,22 +2,24 @@
 //!
 //! A local server is neither an upstream nor a virtual server: the gateway
 //! never connects to it and no edge reads it. An administrator stores the
-//! command line that starts it ([`LocalLaunch`]: typed by hand, or prefilled
-//! from a catalog package at adopt), grants it to workspaces, and client
-//! provisioning (the web Quickstart and `ssai provision`) writes it into a
-//! member's client config. Every rule about a launch is read from
+//! command line that starts it ([`LocalLaunch`]: typed by hand, or taken from
+//! a package a catalog entry declares) and approves it in Skills & local MCP
+//! profiles ([`super::skills_mcp_profiles`]), the one thing that gives it to a
+//! workspace. Client provisioning (the web Quickstart and `ssai provision`)
+//! writes it into a member's client config. Every rule about a launch is read from
 //! [`streamscope_core::mcp::local_server`], never restated here.
 
 use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use streamscope_core::mcp::local_server::{is_display_text, LocalLaunch};
+use streamscope_core::mcp::local_server::{self as local, is_display_text, LocalLaunch};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::mcp::is_valid_slug;
 use super::{is_unique_violation, ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
+use super::skills_mcp_profiles::{Approval, OfOneName};
 use crate::db::tenant::{Scoped, TenantConn};
 
 /// SELECT column list shared by every read and RETURNING.
@@ -41,11 +43,13 @@ struct LocalRow {
     updated_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// A workspace a local server is granted to.
+/// A Skills & local MCP profile that approves a local server.
 #[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct McpLocalServerWorkspace {
+pub struct McpLocalServerProfile {
     pub id: Uuid,
     pub name: String,
+    /// `ssai sync` writes it for every developer; otherwise each chooses it.
+    pub installed: bool,
 }
 
 /// A local MCP server as returned to the console.
@@ -67,8 +71,9 @@ pub struct McpLocalServer {
     /// The catalog entry the server was adopted from, while it exists.
     pub catalog_entry_id: Option<Uuid>,
     pub enabled: bool,
-    /// The workspaces the server is granted to, by name. Empty when none is.
-    pub workspaces: Vec<McpLocalServerWorkspace>,
+    /// The profiles that approve the server, by name: the developers of their
+    /// workspaces are given it. Empty when none does.
+    pub profiles: Vec<McpLocalServerProfile>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -84,7 +89,7 @@ impl From<LocalRow> for McpLocalServer {
             launch: r.launch,
             catalog_entry_id: r.catalog_entry_id,
             enabled: r.enabled,
-            workspaces: Vec::new(),
+            profiles: Vec::new(),
             created_at: r.created_at,
             updated_at: r.updated_at,
         }
@@ -195,90 +200,54 @@ pub(crate) struct NewLocalServer<'a> {
     pub enabled: bool,
 }
 
-/// Fill each server's `workspaces` in one read, whatever the number of rows.
-pub(crate) async fn with_workspaces(conn: &mut Scoped, servers: &mut [McpLocalServer]) -> Result<(), ApiError> {
+/// Fill each server's `profiles` in one read, whatever the number of rows.
+pub(crate) async fn with_profiles(conn: &mut Scoped, servers: &mut [McpLocalServer]) -> Result<(), ApiError> {
     if servers.is_empty() {
         return Ok(());
     }
     let ids: Vec<Uuid> = servers.iter().map(|s| s.id).collect();
-    let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
-        "SELECT a.local_server_id, w.id, w.name FROM workspace_mcp_local_access a \
-           JOIN workspaces w ON w.tenant_id = a.tenant_id AND w.id = a.workspace_id \
-          WHERE a.local_server_id = ANY($1) ORDER BY lower(w.name), w.id",
+    let rows: Vec<(Uuid, Uuid, String, bool)> = sqlx::query_as(
+        "SELECT m.server_id, p.id, p.name, m.installed FROM skills_mcp_servers m \
+           JOIN profiles p ON p.tenant_id = m.tenant_id AND p.id = m.profile_id \
+          WHERE m.server_id = ANY($1) ORDER BY lower(p.name), p.id",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await
     .map_err(|e| {
-        tracing::error!(error = %e, "load local servers' workspaces");
+        tracing::error!(error = %e, "load local servers' profiles");
         ApiError::internal("failed to load local servers")
     })?;
-    for (server_id, id, name) in rows {
+    for (server_id, id, name, installed) in rows {
         if let Some(server) = servers.iter_mut().find(|s| s.id == server_id) {
-            server.workspaces.push(McpLocalServerWorkspace { id, name });
+            server.profiles.push(McpLocalServerProfile { id, name, installed });
         }
     }
     Ok(())
 }
 
-/// Grant `server_id` to each of `workspace_ids`, refusing — before anything
-/// is written — a workspace that does not exist in the tenant, and the Agent
-/// and Inline AI workspaces: they hold the gateway's own keys and have no
-/// developer to hand a local server to. The one gate every grant goes through.
-pub(crate) async fn grant_to_workspaces(
+/// A Skills & local MCP profile to approve a new server in.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LocalServerProfileChoice {
+    pub id: Uuid,
+    /// `ssai sync` writes it for every developer; otherwise each chooses it.
+    #[serde(default)]
+    pub installed: bool,
+}
+
+/// Approve the new server `server_id` in each of `profiles`.
+async fn approve_in_profiles(
     conn: &mut Scoped,
     tenant_id: Uuid,
     server_id: Uuid,
-    workspace_ids: &[Uuid],
-) -> Result<i64, ApiError> {
-    ensure_developer_workspaces(conn, workspace_ids).await?;
-    let mut granted = 0i64;
-    for ws_id in workspace_ids {
-        granted += sqlx::query(
-            "INSERT INTO workspace_mcp_local_access (workspace_id, local_server_id, tenant_id) \
-             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-        )
-        .bind(ws_id)
-        .bind(server_id)
-        .bind(tenant_id)
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "grant local server");
-            ApiError::internal("failed to grant local MCP server")
-        })?
-        .rows_affected() as i64;
-    }
-    Ok(granted)
-}
-
-/// Every one of `workspace_ids` is a workspace of this tenant that has
-/// developers: 404 for one that is not there, 400 for the Agent or the Inline
-/// AI workspace.
-pub(crate) async fn ensure_developer_workspaces(conn: &mut Scoped, workspace_ids: &[Uuid]) -> Result<(), ApiError> {
-    if workspace_ids.is_empty() {
-        return Ok(());
-    }
-    // RLS scopes the read: an id of another tenant is simply not found.
-    let rows: Vec<(Uuid, String, String)> =
-        sqlx::query_as("SELECT id, role, name FROM workspaces WHERE id = ANY($1)")
-            .bind(workspace_ids)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "read workspaces for a local server grant");
-                ApiError::internal("failed to grant local MCP server")
-            })?;
-    for ws_id in workspace_ids {
-        let Some((_, role, name)) = rows.iter().find(|(id, _, _)| id == ws_id) else {
-            return Err(ApiError::not_found("workspace not found", ApiErrorCode::WorkspaceNotFound));
-        };
-        if matches!(role.as_str(), "agent" | "inline") {
-            return Err(ApiError::bad_request(format!(
-                "the '{name}' workspace has no developers: a local MCP server cannot be granted to it"
-            ))
-            .code(ApiErrorCode::McpLocalServerWorkspaceIneligible));
-        }
+    profiles: &[LocalServerProfileChoice],
+) -> Result<(), ApiError> {
+    // One order, so that two writers of the same profiles wait and never deadlock.
+    let ordered: std::collections::BTreeMap<Uuid, bool> = profiles.iter().map(|p| (p.id, p.installed)).collect();
+    for (profile, installed) in ordered {
+        let approval = Approval::LocalServer { server_id, installed: Some(installed) };
+        super::skills_mcp_profiles::approve_in(conn, tenant_id, profile, approval, OfOneName::Refuse).await?;
     }
     Ok(())
 }
@@ -317,8 +286,8 @@ pub(crate) async fn insert_local_server(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/local-servers",
-    tag = "MCP Local Servers",
+    path = "/api/v1/admin/local-mcp-servers",
+    tag = "Local MCP Servers",
     params(PageQuery),
     responses(
         (status = 200, description = "Local MCP servers, by name", body = OffsetPage<McpLocalServer>),
@@ -345,14 +314,14 @@ pub async fn list_mcp_local_servers(
             ApiError::internal("failed to list local servers")
         })?;
     let mut rows: Vec<McpLocalServer> = rows.into_iter().map(McpLocalServer::from).collect();
-    with_workspaces(db.conn(), &mut rows).await?;
+    with_profiles(db.conn(), &mut rows).await?;
     Ok(Json(OffsetPage::from_overfetched(rows, limit, offset)))
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/local-servers/{id}",
-    tag = "MCP Local Servers",
+    path = "/api/v1/admin/local-mcp-servers/{id}",
+    tag = "Local MCP Servers",
     params(("id" = Uuid, Path, description = "Local server ID")),
     responses(
         (status = 200, description = "Local MCP server", body = McpLocalServer),
@@ -378,36 +347,125 @@ pub async fn get_mcp_local_server(
         .map(McpLocalServer::from)
         .ok_or(ApiError::not_found("local server not found", ApiErrorCode::McpLocalServerNotFound))?;
     let mut servers = [server];
-    with_workspaces(db.conn(), &mut servers).await?;
+    with_profiles(db.conn(), &mut servers).await?;
     let [server] = servers;
     Ok(Json(server))
 }
 
-/// Request body for creating a local server from a typed command line.
+/// A package of a catalog entry.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogPackageRef {
+    pub entry_id: Uuid,
+    /// Its position in the document's `packages[]`.
+    pub package_index: usize,
+}
+
+/// Request body for creating a local server: from a typed command line, or
+/// `from` a package that a catalog entry declares.
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateMcpLocalServer {
-    pub slug: String,
-    pub name: String,
+    /// The package to start from: what the body leaves out is taken from it.
+    /// Without one, `slug`, `name` and `launch` are required.
+    #[serde(default)]
+    pub from: Option<CatalogPackageRef>,
+    /// Taken, it is a 409. Left out beside `from`, a free one is derived from
+    /// the name.
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
-    pub launch: LocalLaunch,
+    /// Required beside `from` too, when no command is derived from the
+    /// package. A variable the package declares secret holds no value.
+    #[serde(default)]
+    pub launch: Option<LocalLaunch>,
     #[serde(default)]
     pub enabled: Option<bool>,
-    /// Workspaces to grant the new server to. The Agent and Inline AI
-    /// workspaces are refused.
+    /// Skills & local MCP profiles to approve the new server in.
     #[serde(default)]
-    pub workspace_ids: Vec<Uuid>,
+    pub profiles: Vec<LocalServerProfileChoice>,
+}
+
+/// What a new server is, whatever it was made from.
+struct Described {
+    slug: String,
+    name: String,
+    description: Option<String>,
+    launch: LocalLaunch,
+}
+
+fn invalid(msg: impl Into<String>) -> ApiError {
+    ApiError::bad_request(msg.into()).code(ApiErrorCode::McpLocalServerInvalid)
+}
+
+/// A server typed by hand.
+fn typed(req: &CreateMcpLocalServer) -> Result<Described, ApiError> {
+    let (Some(slug), Some(name), Some(launch)) = (&req.slug, &req.name, &req.launch) else {
+        return Err(invalid("a server needs a slug, a name and a launch, or a catalog package to start from"));
+    };
+    let description = req.description.as_deref().map(str::trim).filter(|d| !d.is_empty());
+    Ok(Described { slug: slug.clone(), name: name.clone(), description: description.map(str::to_string), launch: launch.clone() })
+}
+
+/// A server made from a catalog entry's package: the launch the request
+/// carries, else the one derived from the package, with the package's secret
+/// variables kept valueless.
+async fn from_package(
+    conn: &mut Scoped,
+    package: &CatalogPackageRef,
+    req: &CreateMcpLocalServer,
+) -> Result<Described, ApiError> {
+    let entry = super::mcp_catalog::load_entry(conn, package.entry_id).await?;
+    let doc = &entry.server_json;
+    let views = doc.package_views();
+    let index = package.package_index;
+    let view = views
+        .get(index)
+        .and_then(Option::as_ref)
+        .ok_or_else(|| invalid(format!("package_index {index} is out of range: the server declares {} package(s)", views.len())))?;
+    let prefill = local::prefill(view);
+    let mut launch = match (&req.launch, prefill.underived) {
+        (Some(launch), _) => launch.clone(),
+        (None, None) => prefill.launch,
+        (None, Some(why)) => return Err(invalid(why.to_string())),
+    };
+    // A variable the package declares secret is one here too, whatever the
+    // request says of it: `validate` then refuses a value for it.
+    launch.keep_secrets(None, &local::secret_env_names(view));
+    // What the administrator gave is held to the rule as typed; a default
+    // taken from the document is first made to fit the field (a registry
+    // description runs over several lines). One that still fails says which
+    // field to override.
+    let name = match req.name.as_deref() {
+        Some(name) => name.to_string(),
+        None => default_name(doc.display_name()),
+    };
+    validate_name(&name)?;
+    let description = match req.description.as_deref() {
+        Some(d) => d.trim().to_string(),
+        None => default_description(&doc.description),
+    };
+    // A slug the administrator chose is theirs: taken, it is refused. Only a
+    // slug derived here is moved to a free one.
+    let slug = match req.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => super::mcp_catalog::free_slug(conn, &name).await?,
+    };
+    Ok(Described { slug, name, description: Some(description).filter(|d| !d.is_empty()), launch })
 }
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/mcp/local-servers",
-    tag = "MCP Local Servers",
+    path = "/api/v1/admin/local-mcp-servers",
+    tag = "Local MCP Servers",
     request_body = CreateMcpLocalServer,
     responses(
         (status = 201, description = "Local server created", body = McpLocalServer),
         (status = 400, description = "Bad request", body = ApiErrorResponse),
-        (status = 404, description = "A workspace to grant it to was not found", body = ApiErrorResponse),
+        (status = 404, description = "The catalog entry, or a profile to approve it in, was not found", body = ApiErrorResponse),
         (status = 409, description = "Slug taken", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
@@ -418,14 +476,17 @@ pub async fn create_mcp_local_server(
     mut db: TenantConn,
     Json(req): Json<CreateMcpLocalServer>,
 ) -> Result<(StatusCode, Json<McpLocalServer>), ApiError> {
-    validate_slug(&req.slug)?;
-    validate_name(&req.name)?;
-    let description = req.description.as_deref().map(str::trim).filter(|d| !d.is_empty());
-    validate_description(description)?;
-    req.launch.validate().map_err(|e| launch_error(&e))?;
-    refuse_taken_slug(db.conn(), &req.slug).await?;
     let tenant_id = db.tenant_uuid();
-    // The server and its grants are one write: a refused workspace leaves no
+    let new = match &req.from {
+        Some(package) => from_package(db.conn(), package, &req).await?,
+        None => typed(&req)?,
+    };
+    validate_slug(&new.slug)?;
+    validate_name(&new.name)?;
+    validate_description(new.description.as_deref())?;
+    new.launch.validate().map_err(|e| launch_error(&e))?;
+    refuse_taken_slug(db.conn(), &new.slug).await?;
+    // The server and its approvals are one write: a refused profile leaves no
     // server behind.
     let fail = |e: sqlx::Error| {
         tracing::error!(error = %e, "create local server");
@@ -436,18 +497,18 @@ pub async fn create_mcp_local_server(
         &mut tx,
         tenant_id,
         NewLocalServer {
-            slug: &req.slug,
-            name: &req.name,
-            description,
-            launch: &req.launch,
-            catalog_entry_id: None,
+            slug: &new.slug,
+            name: &new.name,
+            description: new.description.as_deref(),
+            launch: &new.launch,
+            catalog_entry_id: req.from.as_ref().map(|p| p.entry_id),
             enabled: req.enabled.unwrap_or(true),
         },
     )
     .await?;
-    grant_to_workspaces(&mut tx, tenant_id, row.id, &req.workspace_ids).await?;
+    approve_in_profiles(&mut tx, tenant_id, row.id, &req.profiles).await?;
     let mut servers = [row];
-    with_workspaces(&mut tx, &mut servers).await?;
+    with_profiles(&mut tx, &mut servers).await?;
     tx.commit().await.map_err(fail)?;
     let [row] = servers;
     Ok((StatusCode::CREATED, Json(row)))
@@ -479,8 +540,8 @@ pub struct UpdateMcpLocalServer {
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/mcp/local-servers/{id}",
-    tag = "MCP Local Servers",
+    path = "/api/v1/admin/local-mcp-servers/{id}",
+    tag = "Local MCP Servers",
     params(("id" = Uuid, Path, description = "Local server ID")),
     request_body = UpdateMcpLocalServer,
     responses(
@@ -557,7 +618,7 @@ pub async fn update_mcp_local_server(
         .await
         .map_err(fail)?;
     let mut servers = [McpLocalServer::from(row)];
-    with_workspaces(&mut tx, &mut servers).await?;
+    with_profiles(&mut tx, &mut servers).await?;
     tx.commit().await.map_err(fail)?;
     let [server] = servers;
     Ok(Json(server))
@@ -565,11 +626,11 @@ pub async fn update_mcp_local_server(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/mcp/local-servers/{id}",
-    tag = "MCP Local Servers",
+    path = "/api/v1/admin/local-mcp-servers/{id}",
+    tag = "Local MCP Servers",
     params(("id" = Uuid, Path, description = "Local server ID")),
     responses(
-        (status = 200, description = "Local server deleted, with its workspace grants", body = ActionResponse),
+        (status = 200, description = "Local server deleted, with its approvals", body = ActionResponse),
         (status = 404, description = "Not found", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),

@@ -148,6 +148,9 @@ pub struct McpLocalServer {
     /// The whole launch as one line — the administrator's environment values,
     /// the command and its arguments — as the gateway renders it.
     pub command_line: String,
+    /// The workspace installs it for everyone. Absent from an earlier gateway.
+    #[serde(default)]
+    pub installed: bool,
 }
 
 /// What the CLI reads of a local MCP server's launch: the command (for the
@@ -183,6 +186,101 @@ pub struct ClientAccess {
     /// The ids of the clients the workspace is offered.
     pub clients: Vec<String>,
     pub sandbox: SandboxPolicy,
+    /// Absent from a gateway of an earlier release: nothing is approved or
+    /// blocked, and what is unknown is named.
+    #[serde(default)]
+    pub skills: streamscope_client_templates::trust::SkillTrust,
+    #[serde(default)]
+    pub local_mcp: streamscope_client_templates::trust::LocalMcpTrust,
+    #[serde(default)]
+    pub requests: OwnRequests,
+}
+
+/// What the caller asked their administrator for in this workspace.
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize, PartialEq)]
+pub struct OwnRequests {
+    /// The answers they were not shown yet. Never recorded: read back from a
+    /// record, an answer would be told again.
+    #[serde(default, skip_serializing)]
+    pub answers: Vec<AccessRequest>,
+}
+
+/// How a server asked for starts; of a variable, its name alone.
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize, PartialEq)]
+pub struct RequestedLaunch {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<RequestedVariable>,
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
+pub struct RequestedVariable {
+    pub name: String,
+}
+
+/// What a developer asks the administrator for.
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AccessRequestContent {
+    Network {
+        entries: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network_profile: Option<String>,
+    },
+    Skill {
+        name: String,
+    },
+    LocalServer {
+        name: String,
+        #[serde(default)]
+        launch: RequestedLaunch,
+    },
+    /// A kind a later gateway knows: listed, never sent.
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessRequestStatus {
+    Open,
+    Approved,
+    Declined,
+    Withdrawn,
+}
+
+impl AccessRequestStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Open => "pending",
+            Self::Approved => "approved",
+            Self::Declined => "declined",
+            Self::Withdrawn => "withdrawn",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct AccessRequest {
+    pub id: uuid::Uuid,
+    pub workspace_id: uuid::Uuid,
+    pub content: AccessRequestContent,
+    pub status: AccessRequestStatus,
+    #[serde(default)]
+    pub answer: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    /// It is answered, and the developer was not shown the answer yet.
+    #[serde(default)]
+    pub unseen: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct CreateAccessRequest {
+    pub workspace_id: uuid::Uuid,
+    pub content: AccessRequestContent,
+    pub reason: String,
 }
 
 /// What the sandbox is offered: the groups (the tenant's destination lists,
@@ -538,13 +636,67 @@ impl ApiClient {
 
     /// The local MCP servers `workspace_id` is handed.
     pub async fn mcp_local_servers(&self, workspace_id: uuid::Uuid) -> Result<Vec<McpLocalServer>> {
-        self.get_all_pages(&self.portal_url(&format!("/mcp/local-servers?workspace_id={workspace_id}")))
+        self.get_all_pages(&self.portal_url(&format!("/local-mcp-servers?workspace_id={workspace_id}")))
             .await
     }
 
     /// What `workspace_id` is offered now.
     pub async fn client_access(&self, workspace_id: uuid::Uuid) -> Result<ClientAccess> {
         self.get_json(&self.portal_url(&format!("/client-access?workspace_id={workspace_id}"))).await
+    }
+
+    /// The files of a skill `workspace` approves, as a ZIP.
+    pub async fn approved_skill(&self, workspace: uuid::Uuid, hash: &str) -> Result<Vec<u8>> {
+        use base64::Engine as _;
+        #[derive(Deserialize)]
+        struct Files {
+            archive: String,
+        }
+        let mut url = reqwest::Url::parse(&self.portal_url("/skills/approved-files")).context("the gateway's address")?;
+        url.query_pairs_mut().append_pair("workspace_id", &workspace.to_string()).append_pair("hash", hash);
+        let files: Files = self.get_json(url.as_str()).await?;
+        base64::engine::general_purpose::STANDARD.decode(files.archive).context("the skill's files do not read")
+    }
+
+    /// The caller's own requests, the latest first.
+    pub async fn access_requests(&self) -> Result<Vec<AccessRequest>> {
+        self.get_all_pages(&self.portal_url("/access-requests")).await
+    }
+
+    pub async fn create_access_request(&self, req: &CreateAccessRequest) -> Result<AccessRequest> {
+        let url = self.portal_url("/access-requests");
+        let resp = self.http.post(&url).bearer_auth(&self.bearer).json(req).send().await.with_context(|| format!("POST {url}"))?;
+        decode_response(resp).await
+    }
+
+    /// Ask for a skill: its folder travels as a ZIP.
+    pub async fn request_skill(&self, workspace: uuid::Uuid, reason: &str, zip: Vec<u8>) -> Result<AccessRequest> {
+        let mut url = reqwest::Url::parse(&self.portal_url("/access-requests/actions/request-skill")).context("the gateway's address")?;
+        url.query_pairs_mut().append_pair("workspace_id", &workspace.to_string()).append_pair("reason", reason);
+        let resp = self
+            .http
+            .post(url.clone())
+            .header(reqwest::header::CONTENT_TYPE, "application/zip")
+            .bearer_auth(&self.bearer)
+            .body(zip)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        decode_response(resp).await
+    }
+
+    pub async fn withdraw_access_request(&self, id: uuid::Uuid) -> Result<()> {
+        let url = self.portal_url(&format!("/access-requests/{id}/actions/withdraw"));
+        let resp = self.http.post(&url).bearer_auth(&self.bearer).send().await.with_context(|| format!("POST {url}"))?;
+        decode_response::<serde_json::Value>(resp).await.map(|_| ())
+    }
+
+    /// Say which answers the developer was shown.
+    pub async fn mark_answers_seen(&self, ids: &[uuid::Uuid]) -> Result<()> {
+        let url = self.portal_url("/access-requests/actions/mark-seen");
+        let body = serde_json::json!({ "ids": ids });
+        let resp = self.http.post(&url).bearer_auth(&self.bearer).json(&body).send().await.with_context(|| format!("POST {url}"))?;
+        decode_response::<serde_json::Value>(resp).await.map(|_| ())
     }
 
     /// A short-lived key for one run.

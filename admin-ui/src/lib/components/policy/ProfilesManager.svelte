@@ -260,7 +260,7 @@
   <p class="text-sm text-(--text-secondary) max-w-2xl">
     The <strong>Default</strong> applies to every workspace with no profile of its own. Another
     profile is an independent copy: assign it to a workspace (Workspaces → Access) to give that team
-    its own clients and sandbox rules. An edit to the Default does not reach it.
+    its own {info.distinct}. An edit to the Default does not reach it.
     {info.openHint}
   </p>
   {:else}

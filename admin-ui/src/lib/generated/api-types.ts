@@ -148,6 +148,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/access-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What developers asked for. */
+        get: operations["list_access_requests"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/access-requests/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One request, with what is needed to decide on it. */
+        get: operations["get_access_request"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/access-requests/{id}/actions/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Give what was asked, in the way chosen. */
+        post: operations["approve_access_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/access-requests/{id}/actions/decline": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Refuse what was asked. */
+        post: operations["decline"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/activity": {
         parameters: {
             query?: never;
@@ -2123,6 +2191,71 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/local-mcp-blocks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_server_blocks"];
+        put?: never;
+        /** Block a local MCP server. */
+        post: operations["create_server_block"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/local-mcp-blocks/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["delete_server_block"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/local-mcp-servers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_mcp_local_servers"];
+        put?: never;
+        post: operations["create_mcp_local_server"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/local-mcp-servers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_mcp_local_server"];
+        put?: never;
+        post?: never;
+        delete: operations["delete_mcp_local_server"];
+        options?: never;
+        head?: never;
+        patch: operations["update_mcp_local_server"];
+        trace?: never;
+    };
     "/api/v1/admin/maintenance/flush-response-cache": {
         parameters: {
             query?: never;
@@ -2473,38 +2606,6 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/mcp/local-servers": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_mcp_local_servers"];
-        put?: never;
-        post: operations["create_mcp_local_server"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/mcp/local-servers/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["get_mcp_local_server"];
-        put?: never;
-        post?: never;
-        delete: operations["delete_mcp_local_server"];
-        options?: never;
-        head?: never;
-        patch: operations["update_mcp_local_server"];
         trace?: never;
     };
     "/api/v1/admin/mcp/oauth-clients": {
@@ -3082,6 +3183,46 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["update_profile_guardrail_policy"];
+        trace?: never;
+    };
+    "/api/v1/admin/profiles/{id}/skills-mcp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_content"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Replace the sections sent: the modes, the approved skills, the approved
+         *     local MCP servers.
+         */
+        patch: operations["update_content"];
+        trace?: never;
+    };
+    "/api/v1/admin/profiles/{id}/skills-mcp/actions/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve one skill's version or one server beside what the profile approves.
+         *     A skill approved at another version moves to this one.
+         */
+        post: operations["approve_in_skills_mcp_profile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/admin/prompt-ids": {
@@ -4012,6 +4153,171 @@ export interface paths {
         patch: operations["update_web_settings"];
         trace?: never;
     };
+    "/api/v1/admin/skill-blocks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_blocks"];
+        put?: never;
+        /** Block a skill by its name or by one content of it. */
+        post: operations["create_block"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/skill-blocks/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["delete_block"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/skill-versions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What is in one version of a skill. It says what is there, never that it is
+         *     safe.
+         */
+        get: operations["review"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/skill-versions/{id}/actions/fetch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Fetch the files of a version known by its source alone. */
+        post: operations["fetch_version"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/skill-versions/{id}/file": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One file of a version, to read before deciding. */
+        get: operations["file"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/skills": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The skills the organisation knows, and where each is approved. */
+        get: operations["list_skills"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/skills/actions/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bring in a skill from its folder on GitHub, at the commit its address says
+         *     now.
+         */
+        post: operations["import"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/skills/actions/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bring in a skill from a ZIP. Its origin is not checked, and the library says
+         *     so.
+         */
+        post: operations["upload"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/skills/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_skill"];
+        put?: never;
+        post?: never;
+        /**
+         * Remove a skill. One that came with the product is hidden for good: an
+         *     update does not bring it back. A version a developer waits an answer for
+         *     stays with the request, in no list and approved nowhere.
+         */
+        delete: operations["delete_skill"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/tenants": {
         parameters: {
             query?: never;
@@ -4776,38 +5082,6 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["update_loop_guard"];
-        trace?: never;
-    };
-    "/api/v1/admin/workspaces/{id}/mcp-local-servers": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_workspace_mcp_local_servers"];
-        put?: never;
-        post: operations["add_mcp_local_server"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/workspaces/{id}/mcp-local-servers/{server_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        delete: operations["remove_mcp_local_server"];
-        options?: never;
-        head?: never;
-        patch?: never;
         trace?: never;
     };
     "/api/v1/admin/workspaces/{id}/mcp-servers": {
@@ -5642,6 +5916,78 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/portal/access-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What the caller asked for, and the answers. */
+        get: operations["portal_list_access_requests"];
+        put?: never;
+        /** Ask the administrators for something the workspace does not give. */
+        post: operations["portal_create_access_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/portal/access-requests/actions/mark-seen": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Say which answers the caller was shown. An id that is not an answered
+         *     request of theirs changes nothing, and the answer does not tell.
+         */
+        post: operations["portal_mark_access_answers_seen"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/portal/access-requests/actions/request-skill": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ask the administrators to approve a skill, at the version sent. */
+        post: operations["request_skill"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/portal/access-requests/{id}/actions/withdraw": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Take back an open request of the caller's own. */
+        post: operations["portal_withdraw_access_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/portal/activity": {
         parameters: {
             query?: never;
@@ -5931,6 +6277,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/portal/local-mcp-servers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["portal_list_mcp_local_servers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/portal/mcp/connections": {
         parameters: {
             query?: never;
@@ -6034,22 +6396,6 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["portal_update_mcp_inputs"];
-        trace?: never;
-    };
-    "/api/v1/portal/mcp/local-servers": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["portal_list_mcp_local_servers"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
         trace?: never;
     };
     "/api/v1/portal/mcp/virtual-servers": {
@@ -6257,6 +6603,23 @@ export interface paths {
             cookie?: never;
         };
         get: operations["my_session_linked"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/portal/skills/approved-files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The files of a skill the workspace approves, for `ssai` to write. */
+        get: operations["approved_files"];
         put?: never;
         post?: never;
         delete?: never;
@@ -6859,6 +7222,139 @@ export interface components {
             token: string;
             user: components["schemas"]["AdminAccountResponse"];
         };
+        /** @description What an approval does, by what was asked for: one of another kind is refused. */
+        AccessApproval: {
+            how: components["schemas"]["NetworkApproval"];
+            /** @enum {string} */
+            kind: "network";
+        } | {
+            /**
+             * @description Written on every developer's machine; otherwise each chooses it.
+             *     Left out: as the profile has it now, and not installed when it is new.
+             */
+            installed?: boolean | null;
+            /** @enum {string} */
+            kind: "skill";
+        } | {
+            /** @description As for a skill. */
+            installed?: boolean | null;
+            /** @enum {string} */
+            kind: "local_server";
+        };
+        /** @description A request, as the person who made it sees it. */
+        AccessRequest: {
+            /** @description The administrator's line, with their decision. Empty when there is none. */
+            answer: string;
+            content: components["schemas"]["AccessRequestContent"];
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            decided_at?: string | null;
+            /** Format: uuid */
+            id: string;
+            reason: string;
+            status: components["schemas"]["AccessRequestStatus"];
+            /** @description It is answered, and the person who asked was not shown the answer yet. */
+            unseen: boolean;
+            /** Format: uuid */
+            workspace_id: string;
+            workspace_name: string;
+        };
+        /** @description What is asked for. */
+        AccessRequestContent: {
+            /** @description In the destination-list syntax (`git.corp.example:443`). */
+            entries: string[];
+            /** @enum {string} */
+            kind: "network";
+            /**
+             * @description The network profile of the run they were refused in, where the
+             *     developer's CLI knows it.
+             */
+            network_profile?: string | null;
+        } | {
+            description: string;
+            /** Format: int32 */
+            file_count: number;
+            has_scripts: boolean;
+            /** @description Names its exact content. */
+            hash: string;
+            /** @enum {string} */
+            kind: "skill";
+            name: string;
+        } | {
+            /** @enum {string} */
+            kind: "local_server";
+            launch: components["schemas"]["LocalLaunch"];
+            name: string;
+        } | {
+            /** @enum {string} */
+            kind: "other";
+        };
+        /** @description One request, with what is needed to decide on it. */
+        AccessRequestDetail: components["schemas"]["AdminAccessRequest"] & {
+            /** @description The other workspaces on that profile: an answer reaches them too. */
+            other_workspaces: components["schemas"]["ReachedWorkspace"][];
+            /**
+             * Format: uuid
+             * @description The profile an answer changes.
+             */
+            profile_id: string;
+            profile_name: string;
+            review: components["schemas"]["AccessRequestReview"];
+        };
+        /** @description What an administrator needs to decide on, by what is asked for. */
+        AccessRequestReview: {
+            destinations: components["schemas"]["RequestedDestination"][];
+            /** @enum {string} */
+            kind: "network";
+        } | {
+            /**
+             * Format: uuid
+             * @description The version of this name the profile approves now.
+             */
+            approved_version_id?: string | null;
+            /** @description A block names it: approving it does not undo that. */
+            blocked: boolean;
+            /** @description The profile installs the skill of this name for everyone now. */
+            installed: boolean;
+            /** @enum {string} */
+            kind: "skill";
+            /**
+             * @description The skill of this name the profile approves now comes from there,
+             *     another place: approving this one takes its place.
+             */
+            replaces_source?: string | null;
+            /**
+             * Format: uuid
+             * @description The version to review. Absent once its files are gone.
+             */
+            version_id?: string | null;
+        } | {
+            /** @description A block names it: approving it does not undo that. */
+            blocked: boolean;
+            command_line: string;
+            /** @description The profile installs that server for everyone now. */
+            installed: boolean;
+            /** @enum {string} */
+            kind: "local_server";
+            /**
+             * Format: uuid
+             * @description The local MCP server that already starts this way.
+             */
+            server_id?: string | null;
+            /** @description The name it gets in the client's configuration, when it is new. */
+            slug: string;
+            /**
+             * @description That server is switched off for the whole organisation: approving
+             *     it does not switch it on.
+             */
+            switched_off: boolean;
+        };
+        /**
+         * @description Where a request stands.
+         * @enum {string}
+         */
+        AccessRequestStatus: "open" | "approved" | "declined" | "withdrawn";
         /**
          * @description What a side-effecting action did, reported in [`ActionResponse::impact`].
          *     One type for every action, so the spec states the shape; an action sets
@@ -7066,10 +7562,6 @@ export interface components {
             /** Format: uuid */
             agent_id: string;
         };
-        AddMcpLocalServerRequest: {
-            /** Format: uuid */
-            local_server_id: string;
-        };
         AddMcpServerRequest: {
             /** Format: uuid */
             virtual_server_id: string;
@@ -7082,6 +7574,25 @@ export interface components {
         AddProviderRequest: {
             /** Format: uuid */
             provider_id: string;
+        };
+        /** @description A skill just brought in. */
+        AddedSkill: components["schemas"]["LibrarySkill"] & {
+            /**
+             * Format: uuid
+             * @description The version that was sent, which the library may have known already.
+             */
+            version_id: string;
+        };
+        /** @description A request in the administrator's list. */
+        AdminAccessRequest: components["schemas"]["AccessRequest"] & {
+            /**
+             * Format: int64
+             * @description How many other people have the same request open, in any workspace.
+             */
+            also_asked: number;
+            user_email: string;
+            /** Format: uuid */
+            user_id: string;
         };
         AdminAccountResponse: {
             /** Format: date-time */
@@ -7179,8 +7690,8 @@ export interface components {
             type: "refused";
         };
         /**
-         * @description Request body for adopting a catalog entry: one of its remotes (the gateway
-         *     connects to it) or one of its packages (a developer's machine starts it).
+         * @description Request body for adopting a catalog entry's remote, which the gateway
+         *     connects to.
          */
         AdoptCatalogEntry: {
             /**
@@ -7188,11 +7699,6 @@ export interface components {
              *     entry carries OAuth hints, else `headers`.
              */
             auth_mode?: string | null;
-            /**
-             * @description The local server's description (a package adopt). Defaults to the
-             *     document's.
-             */
-            description?: string | null;
             /**
              * @description Who fills each input the remote declares: input id → `admin` | `user`
              *     | `client`. Every declared input needs one.
@@ -7204,25 +7710,10 @@ export interface components {
             inputs?: {
                 [key: string]: string;
             };
-            launch?: components["schemas"]["LocalLaunch"] | null;
-            /**
-             * @description The local server's name (a package adopt). Defaults to the document's
-             *     title, else its name; validated like a typed server's.
-             */
-            name?: string | null;
             /** @description OAuth client id/secret to register on the upstream (per_user_oauth). */
             oauth_client_id?: string | null;
             oauth_client_secret?: string | null;
-            /**
-             * @description Which of the document's `packages[]` to adopt as a local server. The
-             *     remote-only fields (`url_variables`, `auth_mode`, `fillers`, `inputs`,
-             *     `secret_inputs`, the OAuth client) are then refused.
-             */
-            package_index?: number | null;
-            /**
-             * @description Which of the document's `remotes[]` to adopt. Defaults to the first
-             *     when no `package_index` is given; refused beside one.
-             */
+            /** @description Which of the document's `remotes[]` to adopt: the first by default. */
             remote_index?: number | null;
             /**
              * @description Values of the secret admin-filled inputs: input id → value. Encrypted
@@ -7232,10 +7723,8 @@ export interface components {
                 [key: string]: string;
             };
             /**
-             * @description Slug for the new `/mcp/<slug>` endpoint, or for the local server.
-             *     Defaults to a slugified name. For an endpoint a numeric suffix is
-             *     appended on collision; for a local server only a slug the server
-             *     derived is suffixed — one given here that is taken is a 409.
+             * @description Slug for the new `/mcp/<slug>` endpoint. Defaults to a slugified name;
+             *     a numeric suffix is appended on collision.
              */
             slug?: string | null;
             /**
@@ -7249,18 +7738,13 @@ export interface components {
             /** @description Workspaces to grant the new endpoint to. */
             workspace_ids?: string[];
         };
-        /**
-         * @description Result of an adopt action: the upstream and endpoint a remote adopt
-         *     created, or the local server a package adopt created.
-         */
+        /** @description Result of an adopt action: the upstream and the endpoint it created. */
         AdoptResult: {
-            /** Format: uuid */
-            local_server_id?: string | null;
             slug: string;
             /** Format: uuid */
-            upstream_id?: string | null;
+            upstream_id: string;
             /** Format: uuid */
-            virtual_server_id?: string | null;
+            virtual_server_id: string;
             /** Format: int64 */
             workspaces_granted: number;
         };
@@ -7457,7 +7941,7 @@ export interface components {
          *     never on the message.
          * @enum {string}
          */
-        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "sign_in_too_old" | "run_key_parent_refused" | "run_key_sandbox_refused" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "export_destination_not_found" | "export_destination_name_taken" | "export_rule_invalid" | "export_not_offered" | "export_send_failed" | "export_request_has_no_session" | "export_delivery_not_found" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_sandbox_required" | "idp_connection_changed" | "stored_secret_reentry_required" | "a2a_agent_changed" | "oidc_app_not_found" | "admin_address_refused" | "mcp_search_not_supported" | "guardrail_check_locked" | "detector_not_found" | "detector_name_taken" | "detector_in_use" | "question_not_found" | "question_name_taken" | "question_in_use";
+        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "sign_in_too_old" | "run_key_parent_refused" | "run_key_sandbox_refused" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "export_destination_not_found" | "export_destination_name_taken" | "export_rule_invalid" | "export_not_offered" | "export_send_failed" | "export_request_has_no_session" | "export_delivery_not_found" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_sandbox_required" | "idp_connection_changed" | "stored_secret_reentry_required" | "a2a_agent_changed" | "oidc_app_not_found" | "admin_address_refused" | "mcp_search_not_supported" | "guardrail_check_locked" | "detector_not_found" | "detector_name_taken" | "detector_in_use" | "question_not_found" | "question_name_taken" | "question_in_use" | "access_request_not_found" | "access_request_invalid" | "access_request_exists" | "access_request_limit" | "access_request_decided" | "access_request_needs_person" | "access_request_list_blocks" | "skill_not_found" | "skill_invalid" | "skill_not_fetched" | "profile_changed" | "skill_source_changed" | "skill_source_unreachable" | "skill_block_exists" | "mcp_local_block_exists";
         /** @description Structured error response body matching the proxy's `ErrorResponse` format. */
         ApiErrorResponse: {
             error: components["schemas"]["ApiErrorBody"];
@@ -7822,6 +8306,34 @@ export interface components {
             left_by_rollback?: boolean;
             target: components["schemas"]["HostVersion"];
         };
+        /** @description One skill or one local MCP server to approve. */
+        Approval: {
+            /** @description Left out: as the profile has it now, and not installed when it is new. */
+            installed?: boolean | null;
+            /** @enum {string} */
+            kind: "skill";
+            /** Format: uuid */
+            version_id: string;
+        } | {
+            /** @description Left out: as the profile has it now, and not installed when it is new. */
+            installed?: boolean | null;
+            /** @enum {string} */
+            kind: "local_server";
+            /** Format: uuid */
+            server_id: string;
+        };
+        ApproveAccessRequest: {
+            /** @description A line the developer reads. */
+            answer?: string;
+            approval: components["schemas"]["AccessApproval"];
+            /**
+             * Format: uuid
+             * @description The profile the review showed (`profile_id` of the request). When the
+             *     workspace is on another one by now, nothing is written: the approval
+             *     would reach workspaces nobody reviewed.
+             */
+            profile_id: string;
+        };
         /**
          * @description The content a reviewer approves: the suggestion's `content_hash` as the
          *     list showed it. Required on every approve body — an agent re-proposal
@@ -7842,11 +8354,62 @@ export interface components {
              */
             profile_id?: string | null;
         };
+        /** @description One approved local MCP server. */
+        ApprovedServer: {
+            /** @description The server's id, as `ssai provision` records it. */
+            id: string;
+            installed: boolean;
+            launch: components["schemas"]["TrustedLaunch"];
+            slug: string;
+        };
+        /** @description One approved version of a skill. */
+        ApprovedSkill: {
+            /** @description [`skill_hash`] of the approved folder. */
+            hash: string;
+            /**
+             * @description `ssai sync` writes it on every developer's machine; otherwise the
+             *     developer chooses it.
+             */
+            installed: boolean;
+            name: string;
+        };
+        /** @description The files of one approved version. */
+        ApprovedSkillFiles: {
+            /** @description The folder as a ZIP, in base64. */
+            archive: string;
+            hash: string;
+            name: string;
+        };
         /**
          * @description How a tool rule that asks ended, on one MCP call.
          * @enum {string}
          */
         AskOutcome: "pending" | "approved" | "refused" | "cancelled" | "cannot_ask" | "not_applied";
+        /**
+         * @description What is asked for, as it is sent. A skill is sent as a file, to its own
+         *     route ([`request_skill`]).
+         */
+        AskedFor: {
+            /** @description In the destination-list syntax (`git.corp.example:443`). */
+            entries: string[];
+            /** @enum {string} */
+            kind: "network";
+            /**
+             * @description The network profile of the run they were refused in, where the
+             *     developer's CLI knows it.
+             */
+            network_profile?: string | null;
+        } | {
+            /** @enum {string} */
+            kind: "local_server";
+            /**
+             * @description The command and its arguments, and the names of its variables: a
+             *     value is refused.
+             */
+            launch: components["schemas"]["LocalLaunch"];
+            /** @description What the developer's configuration calls it. */
+            name: string;
+        };
         /**
          * @description A workspace's **explicit** profile choice for one `kind`. Present only when
          *     the workspace has a row for that kind (an absent kind inherits the tenant
@@ -7866,6 +8429,16 @@ export interface components {
             list_id: string;
             mode: components["schemas"]["DestinationMode"];
             name: string;
+        };
+        /** @description What developers asked for that nobody has answered yet. */
+        AttentionAccessRequests: {
+            /**
+             * Format: date-time
+             * @description When the one that waits longest was sent.
+             */
+            oldest?: string | null;
+            /** Format: int64 */
+            pending: number;
         };
         AttentionAlerts: {
             /** @description The sessions `total` counts. */
@@ -7972,6 +8545,8 @@ export interface components {
             total: number;
         };
         AttentionResponse: {
+            /** @description Whatever the period and the workspace filter. */
+            access_requests: components["schemas"]["AttentionAccessRequests"];
             alerts: components["schemas"]["AttentionAlerts"];
             blocked: components["schemas"]["AttentionBlocked"];
             budget: components["schemas"]["AttentionBudget"];
@@ -9480,6 +10055,23 @@ export interface components {
          * @enum {string}
          */
         BlockKind: "text" | "thinking";
+        /** @description What names a blocked local MCP server. */
+        BlockedServer: {
+            /** @description A registry package, at any version. */
+            package: string;
+        } | {
+            /** @description A whole command line: the program, then its arguments. */
+            command: string[];
+        };
+        /**
+         * @description What names a blocked skill: every version of a name, or one exact content
+         *     under any name.
+         */
+        BlockedSkill: {
+            name: string;
+        } | {
+            hash: string;
+        };
         /** @description Info about a tool blocked by policy. */
         BlockedToolInfo: {
             /**
@@ -9958,7 +10550,21 @@ export interface components {
             /** Format: int32 */
             toolCount?: number | null;
             tools?: components["schemas"]["CatalogTool"][];
+            /** @description What an administrator should know before anything else. */
+            warning?: string | null;
         };
+        /** @description A package of a catalog entry. */
+        CatalogPackageRef: {
+            /** Format: uuid */
+            entry_id: string;
+            /** @description Its position in the document's `packages[]`. */
+            package_index: number;
+        };
+        /**
+         * @description Where the servers of an entry run.
+         * @enum {string}
+         */
+        CatalogRuns: "remote" | "local";
         /** @description A tool a catalog entry advertised when it was imported. */
         CatalogTool: {
             description?: string | null;
@@ -10362,7 +10968,10 @@ export interface components {
         };
         /** @description A client whose config names an alias, and as what. */
         ClientModel: {
-            /** @description The client's tag, or `*` for every client not named for that role. */
+            /**
+             * @description The client's tag (its profile's id where it has none), or `*` for every
+             *     client not named for that role.
+             */
             client: string;
             role: components["schemas"]["ClientModelRole"];
         };
@@ -11119,6 +11728,16 @@ export interface components {
              */
             slug: string;
         };
+        CreateAccessRequest: {
+            content: components["schemas"]["AskedFor"];
+            /** @description Why, in one line. Required for the network. */
+            reason?: string;
+            /**
+             * Format: uuid
+             * @description The workspace it is for: the caller is a member of it.
+             */
+            workspace_id: string;
+        };
         CreateAdminAccountRequest: {
             /** @description Optional display name (kept in sync with a sibling gateway user row). */
             display_name?: string | null;
@@ -11361,6 +11980,11 @@ export interface components {
              */
             proxy_base_url?: string | null;
         };
+        CreateLocalServerBlock: {
+            reason?: string;
+            /** @description A registry package at any version, or one whole command line. */
+            server: components["schemas"]["BlockedServer"];
+        };
         /**
          * @description Request body for creating a custom catalog entry: a pasted `server.json`
          *     document (the gateway fetches nothing).
@@ -11378,18 +12002,23 @@ export interface components {
              */
             source_name?: string | null;
         };
-        /** @description Request body for creating a local server from a typed command line. */
+        /**
+         * @description Request body for creating a local server: from a typed command line, or
+         *     `from` a package that a catalog entry declares.
+         */
         CreateMcpLocalServer: {
             description?: string | null;
             enabled?: boolean | null;
-            launch: components["schemas"]["LocalLaunch"];
-            name: string;
-            slug: string;
+            from?: components["schemas"]["CatalogPackageRef"] | null;
+            launch?: components["schemas"]["LocalLaunch"] | null;
+            name?: string | null;
+            /** @description Skills & local MCP profiles to approve the new server in. */
+            profiles?: components["schemas"]["LocalServerProfileChoice"][];
             /**
-             * @description Workspaces to grant the new server to. The Agent and Inline AI
-             *     workspaces are refused.
+             * @description Taken, it is a 409. Left out beside `from`, a free one is derived from
+             *     the name.
              */
-            workspace_ids?: string[];
+            slug?: string | null;
         };
         CreateMcpUpstreamServer: {
             /**
@@ -11844,6 +12473,14 @@ export interface components {
             /** @description Human-facing display name (e.g. "CI bot"). */
             name: string;
         };
+        /** @description What a block names: exactly one of the two. */
+        CreateSkillBlock: {
+            /** @description One content, under any name. */
+            hash?: string | null;
+            /** @description Every version of a name. */
+            name?: string | null;
+            reason?: string;
+        };
         CreateTenantRequest: {
             name: string;
             slug: string;
@@ -12036,6 +12673,10 @@ export interface components {
             media_dedup?: components["schemas"]["MediaDedupStats"] | null;
             platform?: components["schemas"]["PlatformStorage"] | null;
             tools_dedup?: components["schemas"]["ToolsDedupStats"] | null;
+        };
+        DeclineAccessRequest: {
+            /** @description A line the developer reads. */
+            answer?: string;
         };
         /**
          * @description A profile's default for the container sandbox: the image a project
@@ -14587,6 +15228,13 @@ export interface components {
             /** Format: int64 */
             affected_users: number;
         };
+        ImportSkillRequest: {
+            /**
+             * @description The skill's folder on GitHub, as its page's address says it:
+             *     `https://github.com/<owner>/<repository>/tree/<branch, tag or commit>/<folder>`.
+             */
+            url: string;
+        };
         IngestRequest: {
             /**
              * Format: uuid
@@ -15187,6 +15835,23 @@ export interface components {
         KnownServerToolTypesResponse: {
             server_types: components["schemas"]["KnownServerToolType"][];
         };
+        /** @description A skill of the library. */
+        LibrarySkill: {
+            approved_in: components["schemas"]["SkillApproval"][];
+            description: string;
+            /** Format: uuid */
+            id: string;
+            licence: string;
+            name: string;
+            publisher: string;
+            /** @description It came with the product. */
+            seeded: boolean;
+            /** @description The repository it comes from; empty for one sent as a file. */
+            source: string;
+            /** @description Newest first. */
+            versions: components["schemas"]["SkillVersion"][];
+            warning: string;
+        };
         /**
          * @description LibreChat's settings: its sign-in requests the token for the gateway and
          *     forwards it on model and MCP requests.
@@ -15330,6 +15995,33 @@ export interface components {
          * @enum {string}
          */
         LocalMcpForm: "none" | "config" | "project";
+        /** @description The local MCP servers a workspace trusts. */
+        LocalMcpTrust: {
+            approved: components["schemas"]["ApprovedServer"][];
+            blocked: components["schemas"]["BlockedServer"][];
+            mode: components["schemas"]["TrustMode"];
+        };
+        /** @description A local MCP server no run starts with. */
+        LocalServerBlock: {
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            reason: string;
+            server: components["schemas"]["BlockedServer"];
+        };
+        LocalServerChoice: {
+            installed?: boolean;
+            /** Format: uuid */
+            server_id: string;
+        };
+        /** @description A Skills & local MCP profile to approve a new server in. */
+        LocalServerProfileChoice: {
+            /** Format: uuid */
+            id: string;
+            /** @description `ssai sync` writes it for every developer; otherwise each chooses it. */
+            installed?: boolean;
+        };
         LoginRequest: {
             email: string;
             password: string;
@@ -15363,6 +16055,11 @@ export interface components {
              * @description Repetitions at which tool calls are refused (at least nudge_at + 2, at most 50).
              */
             stop_at: number;
+        };
+        /** @description The answers the caller was shown. */
+        MarkAnswersSeen: {
+            /** @description Requests of the caller's own; any other id is passed over. */
+            ids: string[];
         };
         MatchCondition: {
             op: components["schemas"]["Op"];
@@ -15554,8 +16251,8 @@ export interface components {
             command_line?: string | null;
             identifier: string;
             /**
-             * @description The package's position in the document's `packages[]`: what adopt takes
-             *     as `package_index`.
+             * @description The package's position in the document's `packages[]`: the `package_index`
+             *     that creating a local server from it takes.
              */
             index: number;
             /**
@@ -15756,14 +16453,25 @@ export interface components {
             launch: components["schemas"]["LocalLaunch"];
             name: string;
             /**
+             * @description The profiles that approve the server, by name: the developers of their
+             *     workspaces are given it. Empty when none does.
+             */
+            profiles: components["schemas"]["McpLocalServerProfile"][];
+            /**
              * @description The server's key in a client's MCP config, and the prefix of its tool
              *     names (`mcp__<slug>__…`).
              */
             slug: string;
             /** Format: date-time */
             updated_at: string;
-            /** @description The workspaces the server is granted to, by name. Empty when none is. */
-            workspaces: components["schemas"]["McpLocalServerWorkspace"][];
+        };
+        /** @description A Skills & local MCP profile that approves a local server. */
+        McpLocalServerProfile: {
+            /** Format: uuid */
+            id: string;
+            /** @description `ssai sync` writes it for every developer; otherwise each chooses it. */
+            installed: boolean;
+            name: string;
         };
         McpLocalServerSelection: {
             /**
@@ -15773,12 +16481,6 @@ export interface components {
             enabled: boolean;
             /** Format: uuid */
             local_server_id: string;
-        };
-        /** @description A workspace a local server is granted to. */
-        McpLocalServerWorkspace: {
-            /** Format: uuid */
-            id: string;
-            name: string;
         };
         /**
          * @description Mirrors `streamscope_core::config::tool_rules::RiskResult` as the proxy's MCP
@@ -16646,6 +17348,20 @@ export interface components {
             digest: components["schemas"]["Digest"];
             resource: components["schemas"]["ResourceName"];
         };
+        /** @description What an approval of a network request does. */
+        NetworkApproval: {
+            /** @enum {string} */
+            type: "workspace";
+        } | {
+            name: string;
+            /** @enum {string} */
+            type: "preset";
+        } | {
+            /** Format: uuid */
+            list_id: string;
+            /** @enum {string} */
+            type: "list";
+        };
         /**
          * @description Hardcoded normaliser kinds. Adding one requires a new variant here and a
          *     new arm in [`apply_forms`], and an entry in [`Normalizer::ALL`]; the
@@ -16665,7 +17381,7 @@ export interface components {
              *     `credential_expiring` | `guardrail_detection` | `upstream_unhealthy` |
              *     `upstream_recovered` | `appliance_upgrade_available` |
              *     `agent_analysis_failing` | `edge_sync_rows_dropped` |
-             *     `mcp_upstream_unusable` | `key_maker_left`.
+             *     `mcp_upstream_unusable` | `key_maker_left` | `access_requested`.
              */
             kind: string;
             /**
@@ -16785,6 +17501,70 @@ export interface components {
         /** @description Static per-provider OAuth-setup guides for the upstream-server modal. */
         OauthProviderRecipesResponse: {
             recipes: components["schemas"]["OauthProviderRecipe"][];
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
+        OffsetPage_AccessRequest: {
+            has_more: boolean;
+            items: {
+                /** @description The administrator's line, with their decision. Empty when there is none. */
+                answer: string;
+                content: components["schemas"]["AccessRequestContent"];
+                /** Format: date-time */
+                created_at: string;
+                /** Format: date-time */
+                decided_at?: string | null;
+                /** Format: uuid */
+                id: string;
+                reason: string;
+                status: components["schemas"]["AccessRequestStatus"];
+                /** @description It is answered, and the person who asked was not shown the answer yet. */
+                unseen: boolean;
+                /** Format: uuid */
+                workspace_id: string;
+                workspace_name: string;
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
+        OffsetPage_AdminAccessRequest: {
+            has_more: boolean;
+            items: (components["schemas"]["AccessRequest"] & {
+                /**
+                 * Format: int64
+                 * @description How many other people have the same request open, in any workspace.
+                 */
+                also_asked: number;
+                user_email: string;
+                /** Format: uuid */
+                user_id: string;
+            })[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
         };
         /**
          * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
@@ -18105,6 +18885,66 @@ export interface components {
          * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
          *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
          */
+        OffsetPage_LibrarySkill: {
+            has_more: boolean;
+            items: {
+                approved_in: components["schemas"]["SkillApproval"][];
+                description: string;
+                /** Format: uuid */
+                id: string;
+                licence: string;
+                name: string;
+                publisher: string;
+                /** @description It came with the product. */
+                seeded: boolean;
+                /** @description The repository it comes from; empty for one sent as a file. */
+                source: string;
+                /** @description Newest first. */
+                versions: components["schemas"]["SkillVersion"][];
+                warning: string;
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
+        OffsetPage_LocalServerBlock: {
+            has_more: boolean;
+            items: {
+                /** Format: date-time */
+                created_at: string;
+                /** Format: uuid */
+                id: string;
+                reason: string;
+                server: components["schemas"]["BlockedServer"];
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
         OffsetPage_McpLocalServer: {
             has_more: boolean;
             items: {
@@ -18130,14 +18970,17 @@ export interface components {
                 launch: components["schemas"]["LocalLaunch"];
                 name: string;
                 /**
+                 * @description The profiles that approve the server, by name: the developers of their
+                 *     workspaces are given it. Empty when none does.
+                 */
+                profiles: components["schemas"]["McpLocalServerProfile"][];
+                /**
                  * @description The server's key in a client's MCP config, and the prefix of its tool
                  *     names (`mcp__<slug>__…`).
                  */
                 slug: string;
                 /** Format: date-time */
                 updated_at: string;
-                /** @description The workspaces the server is granted to, by name. Empty when none is. */
-                workspaces: components["schemas"]["McpLocalServerWorkspace"][];
             }[];
             /** Format: int64 */
             limit: number;
@@ -18240,7 +19083,7 @@ export interface components {
                  *     `credential_expiring` | `guardrail_detection` | `upstream_unhealthy` |
                  *     `upstream_recovered` | `appliance_upgrade_available` |
                  *     `agent_analysis_failing` | `edge_sync_rows_dropped` |
-                 *     `mcp_upstream_unusable` | `key_maker_left`.
+                 *     `mcp_upstream_unusable` | `key_maker_left` | `access_requested`.
                  */
                 kind: string;
                 /**
@@ -18989,6 +19832,33 @@ export interface components {
          * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
          *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
          */
+        OffsetPage_SkillBlock: {
+            has_more: boolean;
+            items: {
+                /** Format: date-time */
+                created_at: string;
+                hash?: string | null;
+                /** Format: uuid */
+                id: string;
+                name?: string | null;
+                reason: string;
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
         OffsetPage_SuggestionResponse: {
             has_more: boolean;
             items: {
@@ -19672,32 +20542,6 @@ export interface components {
          * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
          *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
          */
-        OffsetPage_WorkspaceMcpLocalServer: {
-            has_more: boolean;
-            items: {
-                description?: string | null;
-                enabled: boolean;
-                /** Format: uuid */
-                id: string;
-                name: string;
-                slug: string;
-            }[];
-            /** Format: int64 */
-            limit: number;
-            /** Format: int64 */
-            offset: number;
-            /**
-             * @description `true` when a text search stopped at its scan budget before it could
-             *     fill the page: more matches may exist past what was scanned, and
-             *     `has_more` says nothing about them — narrow the window or the term.
-             *     Always `false` for a list without a search.
-             */
-            scan_cut: boolean;
-        };
-        /**
-         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
-         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
-         */
         OffsetPage_WorkspaceMcpServer: {
             has_more: boolean;
             items: {
@@ -20042,6 +20886,14 @@ export interface components {
             p95_ms: number;
             /** Format: double */
             p99_ms: number;
+        };
+        /**
+         * @description What `ssai run` and `ssai sync` tell the caller about their own requests
+         *     for one workspace.
+         */
+        OwnRequests: {
+            /** @description The answers the caller was not shown yet, the first one given first. */
+            answers: components["schemas"]["AccessRequest"][];
         };
         PatchEndpointRequest: {
             /** @description The server's key again, needed for a host the server does not use yet. */
@@ -20503,6 +21355,12 @@ export interface components {
             team?: components["schemas"]["PortalHomeTeam"] | null;
             /** @description The caller's own LLM traffic since 00:00 UTC. */
             today: components["schemas"]["PortalSpendWindow"];
+            /**
+             * Format: int64
+             * @description How many answers to the caller's access requests they were not shown
+             *     yet, in every workspace.
+             */
+            unseen_answers: number;
         };
         PortalHomeTeam: {
             /** @description The accounting currency the pool figures are in. */
@@ -20627,6 +21485,11 @@ export interface components {
             description?: string | null;
             /** Format: uuid */
             id: string;
+            /**
+             * @description `ssai sync` writes it for every developer of the workspace; otherwise
+             *     each one chooses it.
+             */
+            installed: boolean;
             /**
              * @description The command line the client config is written with. An `env` entry
              *     with no value is the member's to fill in their own config.
@@ -21214,6 +22077,17 @@ export interface components {
             /** @description The profile this one inherits from; absent, it is standalone. */
             extends?: string | null;
         };
+        /** @description A local MCP server approved in a profile. */
+        ProfileLocalServer: {
+            command_line: string;
+            /** @description `false`: switched off for the whole organisation, so nobody gets it. */
+            enabled: boolean;
+            installed: boolean;
+            name: string;
+            /** Format: uuid */
+            server_id: string;
+            slug: string;
+        };
         ProfileRow: {
             /** Format: date-time */
             created_at: string;
@@ -21245,6 +22119,25 @@ export interface components {
             tool_enforcement?: components["schemas"]["ToolEnforcement"] | null;
             /** Format: date-time */
             updated_at: string;
+        };
+        /** @description A skill approved in a profile. */
+        ProfileSkill: {
+            description: string;
+            hash: string;
+            /** @description Written on every developer's machine; otherwise each chooses it. */
+            installed: boolean;
+            name: string;
+            /** @description The library holds a later version, which is not approved here. */
+            newer: boolean;
+            /** Format: uuid */
+            skill_id: string;
+            /** @description The repository it comes from; empty for one sent as a file. */
+            source: string;
+            /**
+             * Format: uuid
+             * @description The one version approved.
+             */
+            version_id: string;
         };
         /**
          * @description New-profile inheritance mode × initial content. `mode` is the tagged
@@ -21854,6 +22747,17 @@ export interface components {
          */
         RcloneConfigFrom: "operator" | "unknown";
         /**
+         * @description What kind of place an entry names, for a person who decides on it.
+         * @enum {string}
+         */
+        Reach: "host" | "subdomains" | "address" | "private" | "internet" | "metadata";
+        /** @description A workspace an answer reaches. */
+        ReachedWorkspace: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+        };
+        /**
          * @description Who decides a route's reasoning — what a client config should offer.
          * @enum {string}
          */
@@ -22130,6 +23034,21 @@ export interface components {
             source: string;
             subfolder?: string | null;
             url: string;
+        };
+        /** @description One destination asked for, and what the workspace does with it today. */
+        RequestedDestination: {
+            /**
+             * @description The workspace's profile allows it already: the run used another network
+             *     profile, or a developer asks for what they have.
+             */
+            already_allowed: boolean;
+            /**
+             * @description The attached lists that block it. Allowing it does not undo a block:
+             *     the entry has to leave these.
+             */
+            blocked_by: string[];
+            entry: string;
+            reach: components["schemas"]["Reach"];
         };
         /**
          * @description A resource body, already canonical (see [`crate::digest`]); the edge
@@ -23633,6 +24552,113 @@ export interface components {
             missing?: components["schemas"]["ContentKey"][];
             /** @enum {string} */
             outcome: "retry";
+        };
+        /** @description A profile that approves a version of a skill. */
+        SkillApproval: {
+            installed: boolean;
+            /** Format: uuid */
+            profile_id: string;
+            profile_name: string;
+            /** Format: uuid */
+            version_id: string;
+        };
+        /** @description A skill no run starts with. */
+        SkillBlock: {
+            /** Format: date-time */
+            created_at: string;
+            hash?: string | null;
+            /** Format: uuid */
+            id: string;
+            name?: string | null;
+            reason: string;
+        };
+        /**
+         * @description What a version changes against another one.
+         * @enum {string}
+         */
+        SkillChange: "added" | "changed" | "removed";
+        SkillChoice: {
+            installed?: boolean;
+            /** Format: uuid */
+            version_id: string;
+        };
+        /**
+         * @description Something in a skill a person should look at. It is a fact about the text,
+         *     never a verdict: a skill with none of them can still ask for harm in words.
+         * @enum {string}
+         */
+        SkillFact: "script" | "binary" | "hidden_characters" | "inline_command" | "allowed_tools" | "hooks" | "link";
+        SkillFileChange: {
+            change: components["schemas"]["SkillChange"];
+            path: string;
+        };
+        /** @description One file of a skill, for the review page. */
+        SkillFileReview: {
+            /** Format: int64 */
+            bytes: number;
+            facts: components["schemas"]["SkillFact"][];
+            path: string;
+        };
+        /** @description One file of a version, as text. */
+        SkillFileText: {
+            /** @description The text goes on: only its first part is here. */
+            cut: boolean;
+            path: string;
+            /** @description `null` for a file that is not text. */
+            text?: string | null;
+        };
+        /** @description What an administrator reads before they decide on a version. */
+        SkillReview: {
+            /**
+             * Format: uuid
+             * @description The version compared with: the one `against` names.
+             */
+            against?: string | null;
+            changes: components["schemas"]["SkillFileChange"][];
+            files: components["schemas"]["SkillFileReview"][];
+            version: components["schemas"]["SkillVersion"];
+        };
+        /** @description The skills a workspace trusts. */
+        SkillTrust: {
+            approved: components["schemas"]["ApprovedSkill"][];
+            blocked: components["schemas"]["BlockedSkill"][];
+            mode: components["schemas"]["TrustMode"];
+        };
+        /** @description One content of a skill. */
+        SkillVersion: {
+            /** Format: date-time */
+            created_at: string;
+            /**
+             * @description Its files are here. `false`: known by its source alone, until it is
+             *     fetched (`actions/fetch`).
+             */
+            fetched: boolean;
+            /** Format: int32 */
+            file_count?: number | null;
+            has_scripts?: boolean | null;
+            hash: string;
+            /** Format: uuid */
+            id: string;
+            source_commit?: string | null;
+            /**
+             * @description Where it was fetched from; `null` for one sent as a file, whose origin
+             *     nobody checked.
+             */
+            source_url?: string | null;
+        };
+        /** @description What a profile does with skills and local MCP servers. */
+        SkillsMcpContent: {
+            local_mcp_mode: components["schemas"]["TrustMode"];
+            /** @description By slug. */
+            servers: components["schemas"]["ProfileLocalServer"][];
+            /** @description By name. */
+            skills: components["schemas"]["ProfileSkill"][];
+            skills_mode: components["schemas"]["TrustMode"];
+        };
+        /** @description A profile's content, and the state it is in. */
+        SkillsMcpProfile: components["schemas"]["SkillsMcpContent"] & {
+            /** @description Changes when the modes or what is approved do. */
+            revision: string;
         };
         /**
          * @description List filter on a row's origin: shipped with the product (`builtin`) or
@@ -26020,6 +27046,11 @@ export interface components {
                 /** Format: uuid */
                 id: string;
                 /**
+                 * @description `ssai sync` writes it for every developer of the workspace; otherwise
+                 *     each one chooses it.
+                 */
+                installed: boolean;
+                /**
                  * @description The command line the client config is written with. An `env` entry
                  *     with no value is the member's to fill in their own config.
                  */
@@ -26740,6 +27771,30 @@ export interface components {
             /** Format: int64 */
             total_translated: number;
         };
+        /**
+         * @description What a run does with a skill or a local MCP server nobody approved. A
+         *     blocked one is refused in every mode.
+         * @enum {string}
+         */
+        TrustMode: "open" | "guided" | "locked";
+        /** @description One environment variable of a trusted launch. */
+        TrustedEnv: {
+            name: string;
+            /**
+             * @description The value the administrator set. Absent: the developer's own, which is
+             *     never compared, printed or sent.
+             */
+            value?: string | null;
+        };
+        /**
+         * @description How an approved local MCP server starts. A client's entry is compared to
+         *     this, never by its name.
+         */
+        TrustedLaunch: {
+            args?: string[];
+            command: string;
+            env?: components["schemas"]["TrustedEnv"][];
+        };
         /** @description Body for `POST /api/v1/admin/session-answers/actions/try`. */
         TrySessionQuestionRequest: {
             /** Format: uuid */
@@ -27441,6 +28496,18 @@ export interface components {
             overrides: {
                 [key: string]: string | null;
             };
+        };
+        /** @description The sections sent replace the stored ones; the others stay as they are. */
+        UpdateSkillsMcpContent: {
+            local_mcp_mode?: components["schemas"]["TrustMode"] | null;
+            /**
+             * @description The `revision` that was read: refused when the profile changed since,
+             *     so a list made from an older state removes nothing it did not show.
+             */
+            revision?: string | null;
+            servers?: components["schemas"]["LocalServerChoice"][] | null;
+            skills?: components["schemas"]["SkillChoice"][] | null;
+            skills_mode?: components["schemas"]["TrustMode"] | null;
         };
         UpdateSnippetRequest: {
             content: string;
@@ -28384,7 +29451,16 @@ export interface components {
         WorkspaceClientAccess: {
             /** @description The ids of the client profiles the workspace is offered. */
             clients: string[];
+            /**
+             * @description The local MCP servers the workspace trusts, and what a run does with
+             *     another.
+             */
+            local_mcp: components["schemas"]["LocalMcpTrust"];
+            /** @description What the caller asked their administrators for in this workspace. */
+            requests: components["schemas"]["OwnRequests"];
             sandbox: components["schemas"]["SandboxPolicy"];
+            /** @description The skills the workspace trusts, and what a run does with another. */
+            skills: components["schemas"]["SkillTrust"];
         };
         WorkspaceDetail: {
             /**
@@ -28439,11 +29515,6 @@ export interface components {
             a2a_agents: components["schemas"]["WorkspaceA2aAgent"][];
             /** @description Per-kind profile selections (`workspace_profile_assignments` → `profiles`). */
             assigned_profiles: components["schemas"]["AssignedProfile"][];
-            /**
-             * @description The local MCP servers (run on a member's own machine) the workspace is
-             *     handed.
-             */
-            mcp_local_servers: components["schemas"]["WorkspaceMcpLocalServer"][];
             mcp_servers: components["schemas"]["WorkspaceMcpServer"][];
             /** Format: int64 */
             member_count: number;
@@ -28549,15 +29620,6 @@ export interface components {
             loop_guard?: components["schemas"]["LoopGuardSettings"] | null;
             /** @description The tenant default an inheriting workspace runs. */
             tenant_default: components["schemas"]["LoopGuardSettings"];
-        };
-        /** @description A local MCP server granted to a workspace. */
-        WorkspaceMcpLocalServer: {
-            description?: string | null;
-            enabled: boolean;
-            /** Format: uuid */
-            id: string;
-            name: string;
-            slug: string;
         };
         WorkspaceMcpServer: {
             description?: string | null;
@@ -29308,6 +30370,209 @@ export interface operations {
             };
         };
     };
+    list_access_requests: {
+        parameters: {
+            query?: {
+                /** @description Only the requests in this state. */
+                status?: components["schemas"]["AccessRequestStatus"];
+                /** @description Maximum number of items to return. Default 50. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every developer's requests, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_AdminAccessRequest"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_access_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The request */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request, and what an answer to it changes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessRequestDetail"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    approve_access_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The request */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApproveAccessRequest"];
+            };
+        };
+        responses: {
+            /** @description Approved: what was asked is written, and every open request for the same in this workspace is closed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminAccessRequest"];
+                };
+            };
+            /** @description The answer or the choice cannot be applied; nothing is written */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No such request, or no such list */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Answered already (`access_request_decided`), a preset's name taken, a list this profile blocks (`access_request_list_blocks`), or the workspace is on another profile than the one reviewed (`profile_changed`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    decline: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The request */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeclineAccessRequest"];
+            };
+        };
+        responses: {
+            /** @description Declined, with every open request for the same in this workspace */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminAccessRequest"];
+                };
+            };
+            /** @description The answer is too long */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Answered already (`access_request_decided`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     activity: {
         parameters: {
             query: {
@@ -29929,7 +31194,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Attention queue: counts of items needing operator action over the requested window — flagged sessions, blocked tool calls, guardrail findings, errors, upstream refusals — plus the organisation's unrevoked keys (gateway and automation, whatever the workspace filter) expired or expiring within `expiry_window_days`, the keys whose maker left, the budget scopes of the current day/month and the upstreams' health now. Each tile on the Dashboard Overview reads from a field on this response and deep-links into the corresponding management surface. */
+            /** @description Attention queue: counts of items needing operator action over the requested window — flagged sessions, blocked tool calls, guardrail findings, errors, upstream refusals — plus the organisation's unrevoked keys (gateway and automation, whatever the workspace filter) expired or expiring within `expiry_window_days`, the keys whose maker left, the access requests nobody answered, the budget scopes of the current day/month and the upstreams' health now. Each tile on the Dashboard Overview reads from a field on this response and deep-links into the corresponding management surface. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -37318,6 +38583,407 @@ export interface operations {
             };
         };
     };
+    list_server_blocks: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What no run starts with, in every workspace */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_LocalServerBlock"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_server_block: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateLocalServerBlock"];
+            };
+        };
+        responses: {
+            /** @description Blocked in every workspace, whatever its profile approves */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LocalServerBlock"];
+                };
+            };
+            /** @description A package with a version, or no program (`mcp_local_server_invalid`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Blocked already (`mcp_local_block_exists`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_server_block: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The block */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Not blocked any more */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_mcp_local_servers: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Local MCP servers, by name */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_McpLocalServer"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_mcp_local_server: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateMcpLocalServer"];
+            };
+        };
+        responses: {
+            /** @description Local server created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpLocalServer"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The catalog entry, or a profile to approve it in, was not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Slug taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_mcp_local_server: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Local server ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Local MCP server */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpLocalServer"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_mcp_local_server: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Local server ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Local server deleted, with its approvals */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_mcp_local_server: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Local server ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateMcpLocalServer"];
+            };
+        };
+        responses: {
+            /** @description Local server updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpLocalServer"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     flush_tenant_cache: {
         parameters: {
             query?: never;
@@ -37426,7 +39092,9 @@ export interface operations {
     list_mcp_catalog: {
         parameters: {
             query?: {
-                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                /** @description Only the entries with a server that runs there; every entry when absent. */
+                runs?: components["schemas"]["CatalogRuns"];
+                /** @description Maximum number of items to return. Default 50. */
                 limit?: number;
                 /** @description Number of items to skip from the beginning. Default 0. */
                 offset?: number;
@@ -38501,281 +40169,6 @@ export interface operations {
             };
             /** @description Not found */
             404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    list_mcp_local_servers: {
-        parameters: {
-            query?: {
-                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
-                limit?: number;
-                /** @description Number of items to skip from the beginning. Default 0. */
-                offset?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Local MCP servers, by name */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OffsetPage_McpLocalServer"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    create_mcp_local_server: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateMcpLocalServer"];
-            };
-        };
-        responses: {
-            /** @description Local server created */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["McpLocalServer"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description A workspace to grant it to was not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Slug taken */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    get_mcp_local_server: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Local server ID */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Local MCP server */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["McpLocalServer"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    delete_mcp_local_server: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Local server ID */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Local server deleted, with its workspace grants */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    update_mcp_local_server: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Local server ID */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["UpdateMcpLocalServer"];
-            };
-        };
-        responses: {
-            /** @description Local server updated */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["McpLocalServer"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -41251,6 +42644,173 @@ export interface operations {
             };
             /** @description The body does not parse — an unknown field, check or mode among them (`validation_failed`); nothing is written */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_content: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Skills & local MCP profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The two modes and what is approved */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillsMcpProfile"];
+                };
+            };
+            /** @description Profile not found / not a skills & local MCP profile */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_content: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Skills & local MCP profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateSkillsMcpContent"];
+            };
+        };
+        responses: {
+            /** @description The updated content */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillsMcpProfile"];
+                };
+            };
+            /** @description An unknown version or server, or two skills of one name (`skill_invalid`); nothing is written */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Profile not found / not a skills & local MCP profile */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description A version whose files are not here yet (`skill_not_fetched`), or a change since `revision` was read (`profile_changed`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    approve_in_skills_mcp_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Skills & local MCP profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Approval"];
+            };
+        };
+        responses: {
+            /** @description The updated content */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillsMcpProfile"];
+                };
+            };
+            /** @description An unknown version or server, or another skill of that name is approved (`skill_invalid`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Profile not found / not a skills & local MCP profile */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description A version whose files are not here yet (`skill_not_fetched`) */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -45048,6 +46608,518 @@ export interface operations {
             };
         };
     };
+    list_blocks: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What no run starts with, in every workspace */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_SkillBlock"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_block: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSkillBlock"];
+            };
+        };
+        responses: {
+            /** @description Blocked in every workspace, whatever its profile approves */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillBlock"];
+                };
+            };
+            /** @description Not exactly one of `name` and `hash`, or one that does not read (`skill_invalid`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Blocked already (`skill_block_exists`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_block: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The block */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Not blocked any more */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    review: {
+        parameters: {
+            query?: {
+                /** @description Say what changes against this version, of any skill. */
+                against?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The version */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Its files, and what deserves a look in each */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillReview"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Its files are not here yet (`skill_not_fetched`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    fetch_version: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The version */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Its files are here */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillVersion"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description What the source gives is not what the hash names (`skill_source_changed`); nothing is stored */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description GitHub did not answer (`skill_source_unreachable`) */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    file: {
+        parameters: {
+            query: {
+                /** @description The file's path, as the review lists it. */
+                path: string;
+            };
+            header?: never;
+            path: {
+                /** @description The version */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The file's text */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillFileText"];
+                };
+            };
+            /** @description No such version, or no such file in it */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Its files are not here yet (`skill_not_fetched`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_skills: {
+        parameters: {
+            query?: {
+                /** @description Only the skills whose name, description or publisher holds this text. */
+                search?: string;
+                /** @description Maximum number of items to return. Default 50. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The library, by name */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_LibrarySkill"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    import: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportSkillRequest"];
+            };
+        };
+        responses: {
+            /** @description In the library; nothing is approved by it */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddedSkill"];
+                };
+            };
+            /** @description Not the address of a folder on GitHub, or not a skill (`skill_invalid`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description GitHub did not answer (`skill_source_unreachable`) */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    upload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description The skill's folder as a ZIP, under 2 MB */
+        requestBody: {
+            content: {
+                "application/zip": number[];
+            };
+        };
+        responses: {
+            /** @description In the library; nothing is approved by it */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddedSkill"];
+                };
+            };
+            /** @description Not a skill (`skill_invalid`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Over the size limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_skill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The skill */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The skill, its versions and where they are approved */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibrarySkill"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_skill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The skill */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed from the library, and from every profile that approved it */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_tenants: {
         parameters: {
             query?: {
@@ -48732,149 +50804,6 @@ export interface operations {
             };
         };
     };
-    list_workspace_mcp_local_servers: {
-        parameters: {
-            query?: {
-                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
-                limit?: number;
-                /** @description Number of items to skip from the beginning. Default 0. */
-                offset?: number;
-            };
-            header?: never;
-            path: {
-                /** @description Workspace id */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Granted local MCP servers */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OffsetPage_WorkspaceMcpLocalServer"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    add_mcp_local_server: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Workspace id */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["AddMcpLocalServerRequest"];
-            };
-        };
-        responses: {
-            /** @description Local MCP server granted */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description The Agent or the Inline AI workspace: it has no developers */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    remove_mcp_local_server: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Workspace id */
-                id: string;
-                /** @description Local server id */
-                server_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Local MCP server removed */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
     list_workspace_mcp_servers: {
         parameters: {
             query?: {
@@ -51306,6 +53235,340 @@ export interface operations {
             };
         };
     };
+    portal_list_access_requests: {
+        parameters: {
+            query?: {
+                /** @description Only the requests in this state. */
+                status?: components["schemas"]["AccessRequestStatus"];
+                /** @description Maximum number of items to return. Default 50. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's own requests, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_AccessRequest"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description An automation key */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    portal_create_access_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateAccessRequest"];
+            };
+        };
+        responses: {
+            /** @description Sent to the administrators */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessRequest"];
+                };
+            };
+            /** @description The content or the reason cannot be sent (`access_request_invalid`, `destination_entry_invalid`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not a member of the workspace, or an automation key */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The caller has the same request open (`access_request_exists`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Too many open requests, or too many today (`access_request_limit`) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    portal_mark_access_answers_seen: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MarkAnswersSeen"];
+            };
+        };
+        responses: {
+            /** @description Those of the ids that are answered requests of the caller's are not told again */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Too many ids (`access_request_invalid`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description An automation key */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    request_skill: {
+        parameters: {
+            query: {
+                workspace_id: string;
+                /** @description Why, in one line. */
+                reason?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description The skill's folder, as a ZIP of at most 2 MiB */
+        requestBody: {
+            content: {
+                "application/zip": number[];
+            };
+        };
+        responses: {
+            /** @description Asked; the files wait with the request */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessRequest"];
+                };
+            };
+            /** @description Not a skill (`skill_invalid`), or the reason is too long */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not a person (`access_request_needs_person`), or not a member of the workspace */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Asked already (`access_request_exists`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Too many requests waiting, or made today (`access_request_limit`) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    portal_withdraw_access_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The request */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Withdrawn */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description An automation key */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No such request of the caller's */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description It was answered already (`access_request_decided`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     my_activity: {
         parameters: {
             query: {
@@ -52217,6 +54480,56 @@ export interface operations {
             };
         };
     };
+    portal_list_mcp_local_servers: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+                /**
+                 * @description Only the servers this workspace is handed — what a configuration made
+                 *     for it can carry. The caller must be a member. Left out: every server
+                 *     any of the caller's workspaces is handed (an `ak-` key: its bound
+                 *     workspace's).
+                 */
+                workspace_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Local MCP servers the user's workspaces are handed — or the one workspace named — by slug */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TotalPage_PortalMcpLocalServer"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not a member of the workspace named, or a key bound to another */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     portal_list_mcp_connections: {
         parameters: {
             query?: never;
@@ -52467,56 +54780,6 @@ export interface operations {
             };
             /** @description No such upstream */
             404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    portal_list_mcp_local_servers: {
-        parameters: {
-            query?: {
-                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
-                limit?: number;
-                /** @description Number of items to skip from the beginning. Default 0. */
-                offset?: number;
-                /**
-                 * @description Only the servers this workspace is handed — what a configuration made
-                 *     for it can carry. The caller must be a member. Left out: every server
-                 *     any of the caller's workspaces is handed (an `ak-` key: its bound
-                 *     workspace's).
-                 */
-                workspace_id?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Local MCP servers the user's workspaces are handed — or the one workspace named — by slug */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["TotalPage_PortalMcpLocalServer"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not a member of the workspace named, or a key bound to another */
-            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -53303,6 +55566,66 @@ export interface operations {
             };
             /** @description Session not found or not owned */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    approved_files: {
+        parameters: {
+            query: {
+                workspace_id: string;
+                /** @description The approved version's hash, as the workspace's access answer names it. */
+                hash: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The skill's files */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovedSkillFiles"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not a member of the workspace */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The workspace's profile does not approve this version, or a block names it (`skill_not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

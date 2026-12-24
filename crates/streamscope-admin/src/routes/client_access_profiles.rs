@@ -36,6 +36,8 @@ use streamscope_client_templates::network_profile::{
     check_name, Catalog, Group, Preset, ProfileDocument, WorkspaceLists, MAX_PROFILES,
 };
 use streamscope_client_templates::sandbox_image::DefaultImage;
+use streamscope_client_templates::trust::{LocalMcpTrust, SkillTrust};
+use streamscope_core::config::ProfileKind;
 use super::portal_auth::PortalUser;
 use super::portal_manager::MemberOf;
 use streamscope_core::auth::provenance::SandboxRequirement;
@@ -246,6 +248,13 @@ pub struct WorkspaceClientAccess {
     /// The ids of the client profiles the workspace is offered.
     pub clients: Vec<String>,
     pub sandbox: SandboxPolicy,
+    /// The skills the workspace trusts, and what a run does with another.
+    pub skills: SkillTrust,
+    /// The local MCP servers the workspace trusts, and what a run does with
+    /// another.
+    pub local_mcp: LocalMcpTrust,
+    /// What the caller asked their administrators for in this workspace.
+    pub requests: super::access_requests::OwnRequests,
 }
 
 /// What a workspace is offered.
@@ -260,8 +269,12 @@ impl ClientAccess {
         self.clients.contains(client_id)
     }
 
-    pub fn into_wire(self) -> WorkspaceClientAccess {
-        WorkspaceClientAccess { clients: self.clients.into_iter().collect(), sandbox: self.sandbox }
+    pub fn into_wire(
+        self,
+        (skills, local_mcp): (SkillTrust, LocalMcpTrust),
+        requests: super::access_requests::OwnRequests,
+    ) -> WorkspaceClientAccess {
+        WorkspaceClientAccess { clients: self.clients.into_iter().collect(), sandbox: self.sandbox, skills, local_mcp, requests }
     }
 }
 
@@ -592,18 +605,47 @@ pub async fn attach_developer_defaults(
 /// both read it.
 macro_rules! resolved_profile_sql {
     ($workspace:literal) => {
+        resolved_profile_sql!($workspace, "'client_access'")
+    };
+    ($workspace:literal, $kind:literal) => {
         concat!(
             "COALESCE( \
                (SELECT p.id FROM workspace_profile_assignments a \
-                JOIN profiles p ON p.id = a.profile_id AND p.kind = 'client_access' \
-                JOIN workspaces w ON w.id = a.workspace_id AND w.role NOT IN ('agent', 'inline') \
+                JOIN profiles p ON p.id = a.profile_id AND p.kind = ",
+            $kind,
+            " JOIN workspaces w ON w.id = a.workspace_id AND w.role NOT IN ('agent', 'inline') \
                 WHERE a.workspace_id = ",
             $workspace,
-            " AND a.kind = 'client_access'), \
-               (SELECT id FROM profiles WHERE kind = 'client_access' AND is_default))"
+            " AND a.kind = ",
+            $kind,
+            "), (SELECT id FROM profiles WHERE kind = ",
+            $kind,
+            " AND is_default))"
         )
     };
 }
+
+/// Whether the developers of the workspace `$workspace` (a SQL expression for
+/// its id) are given the local MCP server `$server` (one for its id), as a SQL
+/// condition: the profile that workspace resolves to approves it, Available or
+/// Installed. The one answer for every reader; the Agent and the Inline AI
+/// workspaces have no developers and are given none.
+macro_rules! local_server_given_sql {
+    ($workspace:literal, $server:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM skills_mcp_servers given \
+               JOIN workspaces gw ON gw.id = ",
+            $workspace,
+            " AND gw.role NOT IN ('agent', 'inline') WHERE given.server_id = ",
+            $server,
+            " AND given.profile_id = ",
+            resolved_profile_sql!($workspace, "'skills_mcp'"),
+            ")"
+        )
+    };
+}
+pub(super) use local_server_given_sql;
+pub(super) use resolved_profile_sql;
 
 /// Whether the experts' alerts on a session of the workspace `$workspace` (a
 /// SQL expression for its id) reach a portal member, as a SQL condition: the
@@ -631,8 +673,9 @@ pub(crate) const PARENT_ALERTS_SHOWN: &str = alerts_shown_sql!("ps.workspace_id"
 /// [`alerts_shown_sql`] for the session `sa` an audit row belongs to.
 pub(crate) const AUDIT_SESSION_ALERTS_SHOWN: &str = alerts_shown_sql!("sa.workspace_id");
 
-/// The profile workspace `$1` resolves to.
-const RESOLVE_PROFILE_SQL: &str = concat!("SELECT ", resolved_profile_sql!("$1"));
+/// The profile of kind `$2` workspace `$1` resolves to, for a kind of
+/// [`ProfileKind::always_one_whole_profile`].
+const RESOLVE_PROFILE_SQL: &str = concat!("SELECT ", resolved_profile_sql!("$1", "$2"));
 
 /// What the portal hides for a caller (`$1` the user, `$2` the workspace an
 /// `ak-` key is bound to, or NULL): what the profile of EVERY workspace the
@@ -688,6 +731,7 @@ pub(crate) async fn hidden_pages(conn: &mut Scoped, user: &PortalUser) -> Result
 async fn resolve_profile(conn: &mut Scoped, workspace_id: Uuid) -> Result<Option<Uuid>, ApiError> {
     let profile: Option<Uuid> = sqlx::query_scalar(RESOLVE_PROFILE_SQL)
         .bind(workspace_id)
+        .bind(ProfileKind::ClientAccess.as_str())
         .fetch_one(&mut *conn)
         .await
         .map_err(read_failed("resolve client-access profile"))?;
@@ -695,6 +739,17 @@ async fn resolve_profile(conn: &mut Scoped, workspace_id: Uuid) -> Result<Option
         tracing::warn!("no Default client-access profile: no client is offered");
     }
     Ok(profile)
+}
+
+/// The skills and local MCP profile of `member`'s workspace. `None` for a
+/// tenant without a Default: nothing is approved, and both modes are Guided.
+pub(crate) async fn resolve_skills_mcp_profile(conn: &mut Scoped, member: MemberOf) -> Result<Option<Uuid>, ApiError> {
+    sqlx::query_scalar(RESOLVE_PROFILE_SQL)
+        .bind(member.workspace_id())
+        .bind(ProfileKind::SkillsMcp.as_str())
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(read_failed("resolve skills and local MCP profile"))
 }
 
 /// The ids of the live clients `profile_id` offers.
@@ -758,6 +813,164 @@ pub(crate) async fn effective_client_access(conn: &mut Scoped, member: MemberOf)
     }
     let sandbox = SandboxPolicy { groups, workspace, presets, settings };
     Ok(ClientAccess { clients, sandbox })
+}
+
+/// The profile of `kind` (Portal & clients, or skills and local MCP)
+/// `workspace_id` resolves to, for an administrator who answers its developers'
+/// requests: which profile it is, never what it offers
+/// ([`effective_client_access`]).
+pub(super) async fn profile_of_workspace(conn: &mut Scoped, workspace_id: Uuid, kind: ProfileKind) -> Result<Uuid, ApiError> {
+    let profile: Option<Uuid> = sqlx::query_scalar(RESOLVE_PROFILE_SQL)
+        .bind(workspace_id)
+        .bind(kind.as_str())
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(read_failed("resolve the workspace's profile"))?;
+    profile
+        .ok_or_else(|| ApiError::not_found("profile not found", ApiErrorCode::ProfileNotFound))
+}
+
+/// The workspaces with developers on the profile `profile_id` of `kind`, but
+/// `except`.
+pub(super) async fn workspaces_on(
+    conn: &mut Scoped,
+    profile_id: Uuid,
+    kind: ProfileKind,
+    except: Uuid,
+) -> Result<Vec<super::access_requests::ReachedWorkspace>, ApiError> {
+    sqlx::query_as(concat!(
+        "SELECT ws.id, ws.name FROM workspaces ws \
+          WHERE ws.id <> $2 AND ws.role NOT IN ('agent', 'inline') AND ",
+        resolved_profile_sql!("ws.id", "$3"),
+        " = $1 ORDER BY lower(ws.name), ws.id"
+    ))
+    .bind(profile_id)
+    .bind(except)
+    .bind(kind.as_str())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(read_failed("load the profile's workspaces"))
+}
+
+/// What an approval changed: the list it used, and both sides for the audit.
+pub(super) struct Applied {
+    pub list_id: Option<Uuid>,
+    pub before: serde_json::Value,
+    pub after: serde_json::Value,
+}
+
+/// How the lists made for a profile's requests are named.
+const REQUESTED: &str = "Requested: ";
+
+/// Allow `entries` in the profile's own list of requested destinations, made
+/// and attached at the first approval. It is told by its name among the lists
+/// the profile allows, so a second approval adds to it, and an administrator
+/// who renames or detaches it keeps it as it is.
+pub(super) async fn allow_requested(
+    tx: &mut crate::db::tenant::TenantTx<'_>,
+    tenant_id: Uuid,
+    profile_id: Uuid,
+    entries: &[String],
+) -> Result<Applied, ApiError> {
+    lock_profile(tx, profile_id).await?;
+    let own: Option<Uuid> = sqlx::query_scalar(
+        "SELECT l.id FROM client_access_destinations d \
+           JOIN destination_lists l ON l.id = d.list_id AND NOT l.suppressed AND starts_with(l.name, $2) \
+          WHERE d.profile_id = $1 AND d.mode = 'allow' \
+            AND NOT EXISTS (SELECT 1 FROM client_access_destinations o WHERE o.list_id = l.id AND o.profile_id <> $1) \
+          ORDER BY l.created_at, l.id LIMIT 1",
+    )
+    .bind(profile_id)
+    .bind(REQUESTED)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(write_failed("find the list of requested destinations"))?;
+    if let Some(list_id) = own {
+        let (before, after) = super::destination_lists::add_entries(tx, list_id, entries).await?;
+        return Ok(Applied { list_id: Some(list_id), before: serde_json::json!(before), after: serde_json::json!(after) });
+    }
+    let profile: String = sqlx::query_scalar("SELECT name FROM profiles WHERE id = $1")
+        .bind(profile_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(write_failed("read the profile's name"))?;
+    let short: String = profile.chars().take(70).collect();
+    let name = format!("{REQUESTED}{short}");
+    let list = super::destination_lists::insert_list(
+        tx,
+        tenant_id,
+        &name,
+        &format!("{name} ({})", &Uuid::new_v4().simple().to_string()[..8]),
+        "What developers asked for and an administrator approved.",
+        entries,
+    )
+    .await?;
+    attach_allowed(tx, tenant_id, profile_id, list.id).await?;
+    Ok(Applied { list_id: Some(list.id), before: serde_json::Value::Null, after: serde_json::json!(list) })
+}
+
+/// Add `entries` to the list `list_id`, and have the profile allow that list.
+/// A list the profile blocks is refused: adding to it would block them.
+pub(super) async fn allow_in_list(
+    tx: &mut crate::db::tenant::TenantTx<'_>,
+    tenant_id: Uuid,
+    profile_id: Uuid,
+    list_id: Uuid,
+    entries: &[String],
+) -> Result<Applied, ApiError> {
+    lock_profile(tx, profile_id).await?;
+    let (before, after) = super::destination_lists::add_entries(tx, list_id, entries).await?;
+    attach_allowed(tx, tenant_id, profile_id, list_id).await?;
+    Ok(Applied { list_id: Some(list_id), before: serde_json::json!(before), after: serde_json::json!(after) })
+}
+
+async fn attach_allowed(conn: &mut Scoped, tenant_id: Uuid, profile_id: Uuid, list_id: Uuid) -> Result<(), ApiError> {
+    sqlx::query(
+        "INSERT INTO client_access_destinations (tenant_id, profile_id, list_id, mode) VALUES ($1, $2, $3, 'allow') \
+         ON CONFLICT (tenant_id, profile_id, list_id) DO NOTHING",
+    )
+    .bind(tenant_id)
+    .bind(profile_id)
+    .bind(list_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(write_failed("attach the list"))?;
+    let mode: String = sqlx::query_scalar("SELECT mode FROM client_access_destinations WHERE profile_id = $1 AND list_id = $2")
+        .bind(profile_id)
+        .bind(list_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(write_failed("read the attachment"))?;
+    match DestinationMode::parse(&mode) {
+        Some(DestinationMode::Allow) => Ok(()),
+        _ => Err(ApiError::conflict(
+            "the workspace's profile blocks this list: what is added to it would be blocked",
+            ApiErrorCode::AccessRequestListBlocks,
+        )),
+    }
+}
+
+/// Offer `entries` as a preset named `name`, on top of the workspace profile.
+pub(super) async fn offer_preset(
+    tx: &mut crate::db::tenant::TenantTx<'_>,
+    tenant_id: Uuid,
+    profile_id: Uuid,
+    name: &str,
+    entries: &[String],
+) -> Result<Applied, ApiError> {
+    let groups = lock_for_write(tx, profile_id).await?;
+    let before = load_presets(tx, profile_id).await?;
+    let mut after = before.clone();
+    after.push(Preset {
+        name: name.to_string(),
+        document: ProfileDocument {
+            extends: Some(streamscope_client_templates::network_profile::WORKSPACE.to_string()),
+            allow: entries.to_vec(),
+            ..Default::default()
+        },
+    });
+    write_presets(tx, tenant_id, profile_id, &groups, &after).await?;
+    Ok(Applied { list_id: None, before: serde_json::json!(before), after: serde_json::json!(after) })
 }
 
 /// Every live destination list with a handle, as a profile names it — by
@@ -835,12 +1048,19 @@ async fn load_presets(conn: &mut Scoped, profile_id: Uuid) -> Result<Vec<Preset>
 /// and seeding (a reset to the seed, a profile made from the seed) take it,
 /// before they read the profile. Returns those lists.
 async fn lock_for_write(conn: &mut Scoped, profile_id: Uuid) -> Result<Vec<Group>, ApiError> {
+    lock_profile(conn, profile_id).await?;
+    load_groups(conn, true).await
+}
+
+/// The first of those locks alone, for a write that then locks the one list it
+/// changes: with every list share-locked, two of them would deadlock.
+async fn lock_profile(conn: &mut Scoped, profile_id: Uuid) -> Result<(), ApiError> {
     sqlx::query("SELECT 1 FROM profiles WHERE id = $1 FOR NO KEY UPDATE")
         .bind(profile_id)
         .execute(&mut *conn)
         .await
-        .map_err(write_failed("lock the profile for its write"))?;
-    load_groups(conn, true).await
+        .map(drop)
+        .map_err(write_failed("lock the profile for its write"))
 }
 
 /// Check `presets` — names, count, and each one against `groups` (the live
@@ -1322,20 +1542,22 @@ pub(crate) async fn copy_content(
     member_count(conn, dest_id).await
 }
 
-/// Whether `profile_id` is the tenant's Default client-access profile, read
-/// for a workspace assignment about to be written in the caller's transaction;
-/// 404 when it is no client-access profile of this tenant.
+/// Whether `profile_id` is the tenant's Default profile of `kind`, one of
+/// [`ProfileKind::always_one_whole_profile`], read for a workspace assignment
+/// about to be written in the caller's transaction; 404 when it is no such
+/// profile of this tenant.
 ///
-/// INVARIANT: no client-access assignment row names the Default profile — the
+/// INVARIANT: no assignment row of such a kind names the Default profile — the
 /// assignment stores "the Default" as no row, and a promotion deletes the rows
 /// naming the profile it promotes ([`release_assignments`]). The read is
 /// `FOR SHARE` so the two cannot cross: the assignment takes its share lock
 /// before it writes its row, and the promotion, which updates that profile row
 /// before it deletes, takes no workspace or share lock of its own.
-pub(crate) async fn is_default_for_assignment(conn: &mut Scoped, profile_id: Uuid) -> Result<bool, ApiError> {
+pub(crate) async fn is_default_for_assignment(conn: &mut Scoped, kind: ProfileKind, profile_id: Uuid) -> Result<bool, ApiError> {
     let is_default: Option<bool> =
-        sqlx::query_scalar("SELECT is_default FROM profiles WHERE id = $1 AND kind = 'client_access' FOR SHARE")
+        sqlx::query_scalar("SELECT is_default FROM profiles WHERE id = $1 AND kind = $2 FOR SHARE")
             .bind(profile_id)
+            .bind(kind.as_str())
             .fetch_optional(&mut *conn)
             .await
             .map_err(read_failed("read the profile to assign"))?;
@@ -1347,13 +1569,19 @@ pub(crate) async fn is_default_for_assignment(conn: &mut Scoped, profile_id: Uui
 /// would pin its workspace to this profile after a later promotion of another,
 /// with no matching choice in the workspace's picker. Runs after the
 /// promotion's update of the profile row ([`is_default_for_assignment`]).
-pub(crate) async fn release_assignments(conn: &mut Scoped, tenant_id: Uuid, profile_id: Uuid) -> Result<(), ApiError> {
+pub(crate) async fn release_assignments(
+    conn: &mut Scoped,
+    tenant_id: Uuid,
+    kind: ProfileKind,
+    profile_id: Uuid,
+) -> Result<(), ApiError> {
     sqlx::query(
         "DELETE FROM workspace_profile_assignments \
-         WHERE tenant_id = $1 AND kind = 'client_access' AND profile_id = $2",
+         WHERE tenant_id = $1 AND kind = $3 AND profile_id = $2",
     )
     .bind(tenant_id)
     .bind(profile_id)
+    .bind(kind.as_str())
     .execute(&mut *conn)
     .await
     .map_err(write_failed("release assignments of the promoted profile"))?;

@@ -3,7 +3,7 @@
 //! configuration is only ever set up globally, so a command about "your tools"
 //! reads both places, always the project first — through [`here`], never one
 //! scope alone. Also the one rule on what may be a project: never the home
-//! folder, nor a folder above it ([`check`]).
+//! folder or the CLI's own, nor a folder above either ([`check`]).
 
 use std::path::{Path, PathBuf};
 
@@ -207,12 +207,14 @@ fn project_in(from: &Path, home: Option<&Path>) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Refuse `folder` as a tool's project when it is the home folder, or a folder
-/// above it. The project is what a tool may read and change, so every file of
-/// the account would be in it. The rule holds for every sandbox, and without
-/// one; nothing turns it off.
+/// Refuse `folder` as a tool's project when it is the home folder or the CLI's
+/// own, or a folder above either. The project is what a tool may read and
+/// change: every file of the account would be in it, or the sign-in, the keys
+/// and the record of what the workspace and the developer trust. The rule holds
+/// for every sandbox, and without one; nothing turns it off.
 pub fn check(folder: &Path) -> Result<()> {
-    match refusal_in(folder, home().as_deref()) {
+    let own = crate::state::config_dir().ok();
+    match refusal_in(folder, home().as_deref()).or_else(|| refusal_of_own(folder, own.as_deref())) {
         Some(why) => bail!("{why}. Use a folder of its own for the project: `cd` into it, then run the command again"),
         None => Ok(()),
     }
@@ -231,6 +233,19 @@ fn refusal_in(folder: &Path, home: Option<&Path>) -> Option<String> {
         "{} {what}, so it cannot be a project: a tool started here could read and change every file in it",
         folder.display()
     ))
+}
+
+/// Why `folder` cannot be a project where the CLI keeps its own files in `own`.
+fn refusal_of_own(folder: &Path, own: Option<&Path>) -> Option<String> {
+    let own = own?;
+    holds(folder, Some(own)).then(|| {
+        format!(
+            "{} holds the folder where ssai keeps your sign-in and what you trust ({}), so it cannot be a project: a \
+             tool started here could read and change them",
+            folder.display(),
+            own.display()
+        )
+    })
 }
 
 /// The user's home: the variable the CLI reads, else the account's own.
@@ -374,6 +389,28 @@ mod tests {
         }
         assert_eq!(refusal_in(&project, Some(&named)), None);
         assert_eq!(refusal_in(&named.join("app"), Some(&named)), None);
+    }
+
+    #[test]
+    fn a_folder_that_holds_the_clis_own_is_refused_and_one_beside_it_is_not() {
+        let dir = Dir::new("own");
+        let own = dir.make("dana/.config/streamscopeai");
+        let refused = |folder: &Path| refusal_of_own(folder, Some(&own));
+        for folder in [&own, &dir.0.join("dana/.config")] {
+            assert!(refused(folder).unwrap().contains("where ssai keeps your sign-in"), "{}", folder.display());
+        }
+        for allowed in [&dir.make("dana/.config/nvim"), &dir.make("dana/work/app"), &dir.make("dana/.config/streamscopeai-notes")] {
+            assert_eq!(refused(allowed), None, "{}", allowed.display());
+        }
+        assert_eq!(refusal_of_own(&dir.make("dana/work"), None), None);
+        // Kept in a repository of settings, and reached by a link.
+        #[cfg(unix)]
+        {
+            let real = dir.make("dana/dotfiles/ssai");
+            let named = dir.make("other").join("streamscopeai");
+            std::os::unix::fs::symlink(&real, &named).unwrap();
+            assert!(refusal_of_own(&dir.0.join("dana/dotfiles"), Some(&named)).is_some());
+        }
     }
 
     #[test]

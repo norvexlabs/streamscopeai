@@ -287,6 +287,7 @@ const GLOBAL_STATE: &[&str] = &[
     "backups/",
     "sandbox-user.json",
     "sandbox-grants.json",
+    "sandbox-home-opened",
     "sandbox-profile.json",
     "update-check.json",
     "sandbox-run.lock",
@@ -676,6 +677,15 @@ pub fn resolve_scope(dir: Option<&Path>, local: bool, global: bool) -> Result<Ma
     match crate::places::project_at_or_above(&std::env::current_dir()?) {
         Some(root) => Ok(ManifestScope::Project(project_root_path(&root)?)),
         None => Ok(ManifestScope::Global),
+    }
+}
+
+/// The project a command that only looks is about: the provisioned one the
+/// current folder is in, else that folder, as `ssai run` takes it.
+pub fn project_here() -> Result<PathBuf> {
+    match resolve_scope(None, false, false)? {
+        ManifestScope::Project(root) => Ok(root),
+        ManifestScope::Global => project_root_path(&std::env::current_dir().context("the current folder does not exist any more")?),
     }
 }
 
@@ -2327,6 +2337,24 @@ mod manifest_tests {
         .unwrap();
         assert_eq!(m.hosts["https://gw#acme"].proxy_origins, ["https://gw"], "the rest reads as written");
         assert!(!serde_json::to_string(&m).unwrap().contains("planted"));
+    }
+
+    /// A record never keeps an answer: a run that starts on it, the gateway
+    /// away, would tell it again.
+    #[test]
+    fn an_answer_to_a_request_is_not_recorded() {
+        let mut access = an_answer("a");
+        access.requests = serde_json::from_value(serde_json::json!({"answers": [{
+            "id": uuid::Uuid::from_u128(1), "workspace_id": uuid::Uuid::nil(), "workspace_name": "dev", "unseen": true,
+            "content": {"kind": "network", "entries": ["git.example.com"]}, "reason": "", "status": "approved",
+            "answer": "", "created_at": "2026-12-24T10:00:00Z", "decided_at": "2026-12-24T11:00:00Z",
+        }]}))
+        .unwrap();
+        assert_eq!(access.requests.answers.len(), 1, "the control: it was read");
+        let written = serde_json::to_string(&ClientAccessRecord::now(access)).unwrap();
+        assert!(!written.contains("git.example.com"), "{written}");
+        let back: ClientAccessRecord = serde_json::from_str(&written).unwrap();
+        assert!(back.access.requests.answers.is_empty());
     }
 
     /// Each gateway's workspace has its own record, and recording one keeps

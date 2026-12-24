@@ -118,6 +118,20 @@ export const PROFILE_KINDS: Record<ProfileListKind, ProfileKindInfo> = {
 		countsOwnAdditions: true,
 		standaloneOnly: false,
 	},
+	skills_mcp: {
+		root: '/skills',
+		label: 'Skills & local MCP',
+		noun: 'skills & local MCP profile',
+		distinct: 'set of approved skills and local MCP servers',
+		offRuns: '',
+		openHint: 'Open a profile to choose what it approves, and what happens with the rest.',
+		placeholder: 'Finance',
+		seedOption: 'Nothing approved, both modes Guided',
+		blankOption: null,
+		count: { one: 'approved', many: 'approved', title: 'Skills and local MCP servers this profile approves' },
+		countsOwnAdditions: false,
+		standaloneOnly: true,
+	},
 };
 
 /** A profile's content count as its list line shows it, with its tooltip. */

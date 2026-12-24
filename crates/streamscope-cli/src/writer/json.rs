@@ -403,6 +403,22 @@ pub fn parse_jsonc(text: &str) -> Result<Value> {
     jsonc_parser::parse_to_serde_value(text, &jsonc_options()).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+/// Whether an object of the document `text` holds one key twice.
+pub fn repeats_a_key(text: &str) -> bool {
+    fn in_value(value: &jsonc_parser::ast::Value) -> bool {
+        match value {
+            jsonc_parser::ast::Value::Object(o) => {
+                let mut seen = std::collections::HashSet::new();
+                o.properties.iter().any(|p| !seen.insert(p.name.as_str()) || in_value(&p.value))
+            }
+            jsonc_parser::ast::Value::Array(a) => a.elements.iter().any(in_value),
+            _ => false,
+        }
+    }
+    let ast = jsonc_parser::parse_to_ast(text, &jsonc_parser::CollectOptions::default(), &jsonc_options());
+    ast.ok().and_then(|a| a.value).is_some_and(|v| in_value(&v))
+}
+
 /// `text` (whose value is `before`) edited so its value becomes `after`,
 /// touching only the members that differ: comments, layout and the order of
 /// the user's keys stay. The result is read back and must carry `after`

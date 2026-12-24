@@ -100,7 +100,8 @@ pub async fn run(args: RunArgs) -> Result<()> {
     // the attached destination lists beside the gateway (a learn run the
     // gateway alone). Unknown (never
     // recorded, gateway unreachable): the gateway alone.
-    let access = current_access(&resolved.access_source(args.host.as_deref())).await?;
+    let source = resolved.access_source(args.host.as_deref());
+    let access = current_access(&source).await?;
     if let Some(a) = &access
         && !a.clients.contains(&resolved.client_id)
     {
@@ -408,6 +409,28 @@ pub async fn run(args: RunArgs) -> Result<()> {
         }
         _ => None,
     };
+    // What the client would load is held against what the workspace trusts, as
+    // the gateway last answered. A trust file that does not read counts for
+    // nothing, and says so.
+    let workspace = resolved.workspace_id.map(|id| (host_key.clone(), id));
+    let elsewhere = workspace.as_ref().map(|(gateway, id)| super::installed_skills::approved_elsewhere(gateway, *id)).unwrap_or_default();
+    let rules = sandbox::trust::Rules {
+        trust: sandbox::trust::Trust {
+            skills: access.as_ref().map(|a| {
+                let mut skills = a.skills.clone();
+                skills.approved.extend(elsewhere);
+                skills
+            }),
+            local_mcp: access.as_ref().map(|a| a.local_mcp.clone()),
+        },
+        own: sandbox::trust::store::path()
+            .and_then(|p| sandbox::trust::store::read(&p))
+            .map(|own| own.for_project(&super::project_network::project_key(&project_root)))
+            .inspect_err(|e| crate::ui::warn("", format_args!("what you trusted yourself is not counted: {e:#}")))
+            .ok(),
+        gateway: gateway_origins(&host_key, &proxy_origins),
+        workspace,
+    };
     let spec = LaunchSpec {
         claude_settings,
         run_keys,
@@ -424,6 +447,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
         destinations,
         network_label,
         local_profile,
+        rules: Some(rules),
         default_image: access.as_ref().and_then(|a| a.sandbox.settings.default_image.clone()),
         env,
         ca_files,
@@ -450,7 +474,20 @@ pub async fn run(args: RunArgs) -> Result<()> {
         }
     }
 
+    // Last before the tool starts, and said to the gateway beside it: the tool
+    // waits for neither.
+    let told = access.as_ref().map(|a| super::request::tell(&a.requests)).unwrap_or_default();
+    let marked = source
+        .session
+        .into_inner()
+        .filter(|_| !told.is_empty())
+        .map(|api| tokio::spawn(async move { super::request::mark_seen(&api, &told).await }));
+
     let launched = sandbox::launch(spec, tier, crate::ui::verbose(), args.ui).await;
+    // Done long ago, but for a tool that stopped at once; bounded by itself.
+    if let Some(marked) = marked {
+        let _ = marked.await;
+    }
     // A docker sandbox `auto` picked that refuses (its image changed since
     // the last prepare, say) says how it was picked and the way past it.
     let code = match launched {
@@ -469,6 +506,13 @@ pub async fn run(args: RunArgs) -> Result<()> {
     // After the tool has exited: until then the sandbox runs this very file.
     daily_update_check(&host_key).await;
     std::process::exit(code);
+}
+
+/// Every origin of the gateway: where its API is, and where its models and
+/// MCP servers are.
+pub(crate) fn gateway_origins(host_key: &str, proxy_origins: &[String]) -> Vec<String> {
+    let own = host_key.split('#').next().unwrap_or(host_key).to_string();
+    std::iter::once(own).chain(proxy_origins.iter().cloned()).collect()
 }
 
 /// The gateway (`sk-`) key a client's config embeds: what a run key stands in
@@ -539,6 +583,7 @@ pub(crate) async fn key_outside_a_run(client: &str, workspace: Option<uuid::Uuid
                     host_key: host_key.clone(),
                     workspace_id: ws.workspace_id,
                     named: None,
+                    session: Default::default(),
                 };
                 Some((key, source))
             });
@@ -1029,6 +1074,9 @@ struct AccessSource {
     workspace_id: Option<uuid::Uuid>,
     /// The command's `--host`, when given.
     named: Option<String>,
+    /// The session the gateway answered on, once it was asked: what is told
+    /// it after that opens none, which could rotate the sign-in.
+    session: std::sync::OnceLock<crate::api::ApiClient>,
 }
 
 impl AccessSource {
@@ -1044,6 +1092,7 @@ impl ResolvedClient {
             host_key: self.host_key.clone(),
             workspace_id: self.workspace_id,
             named: host.map(String::from),
+            session: Default::default(),
         }
     }
 }
@@ -1091,8 +1140,8 @@ fn named_by_the_job(host_key: &str, urls: [Option<String>; 2]) -> Option<String>
     urls.into_iter().flatten().find(|url| crate::oauth::parse_portal_url(url).is_ok_and(|(origin, _)| origin == recorded))
 }
 
-/// Ask the gateway what the workspace offers.
-async fn ask_access(resolved: &AccessSource) -> Result<ClientAccess> {
+/// The workspace, and a session on its gateway.
+async fn open_api(resolved: &AccessSource) -> Result<(uuid::Uuid, crate::api::ApiClient)> {
     let workspace_id = resolved.workspace_id.context("no workspace is recorded — re-run: ssai sync")?;
     // An automation key goes to the gateway the job names, never to one that
     // only a project's file names; and by the job's own URL, whose tenant part
@@ -1107,10 +1156,18 @@ async fn ask_access(resolved: &AccessSource) -> Result<ClientAccess> {
     } else {
         resolved.host_key.clone()
     };
+    let session = super::session::open(Some(&selector)).await?;
+    Ok((workspace_id, session.api))
+}
+
+/// Ask the gateway what the workspace offers.
+async fn ask_access(resolved: &AccessSource) -> Result<ClientAccess> {
     // The session opens outside the timeout: it may rotate the refresh token,
     // and an answer dropped after the rotation would retire the login.
-    let session = super::session::open(Some(&selector)).await?;
-    tokio::time::timeout(ACCESS_TIMEOUT, session.api.client_access(workspace_id)).await.context("the gateway did not answer")?
+    let (workspace_id, api) = open_api(resolved).await?;
+    let access = tokio::time::timeout(ACCESS_TIMEOUT, api.client_access(workspace_id)).await.context("the gateway did not answer")??;
+    let _ = resolved.session.set(api);
+    Ok(access)
 }
 
 /// [`ask_access`], and record the answer.
@@ -1149,6 +1206,36 @@ type Chosen = (Policy, String, Option<String>);
 /// the global one; asked again when the record is stale, as `ssai run` does.
 /// With them, the gateway's origins a run always reaches.
 pub(crate) async fn access_for_host(host: Option<&str>) -> Result<(String, ClientAccess, Vec<String>)> {
+    let (source, access, origins, _) = source_for_host(host).await?;
+    Ok((source.host_key, access, origins))
+}
+
+/// The workspace a command speaks for, found as [`access_for_host`] does.
+pub(crate) struct WorkspaceTarget {
+    source: AccessSource,
+    pub host_key: String,
+    pub workspace_id: uuid::Uuid,
+    /// The record of set-up tools that names it.
+    pub manifest: PathBuf,
+    pub access: ClientAccess,
+    pub proxy_origins: Vec<String>,
+}
+
+/// What the workspace offers now, for a command that shows it or changes what
+/// the developer has of it: the gateway is asked each time.
+pub(crate) async fn workspace_target(host: Option<&str>) -> Result<WorkspaceTarget> {
+    let (source, access, proxy_origins, manifest) = source_for_host(host).await?;
+    let workspace_id = source.workspace_id.context("no workspace is recorded — re-run: ssai sync")?;
+    Ok(WorkspaceTarget { host_key: source.host_key.clone(), source, workspace_id, manifest, access, proxy_origins })
+}
+
+impl WorkspaceTarget {
+    pub(crate) async fn open(&self) -> Result<crate::api::ApiClient> {
+        Ok(open_api(&self.source).await?.1)
+    }
+}
+
+async fn source_for_host(host: Option<&str>) -> Result<(AccessSource, ClientAccess, Vec<String>, PathBuf)> {
     let scope = resolve_scope(None, false, false)?;
     let mut scopes = Vec::new();
     if matches!(scope, ManifestScope::Project(_)) {
@@ -1156,7 +1243,8 @@ pub(crate) async fn access_for_host(host: Option<&str>) -> Result<(String, Clien
     }
     scopes.push(ManifestScope::Global);
     for manifest_scope in scopes {
-        let manifest = Manifest::load(&Paths::for_scope(&manifest_scope)?)?;
+        let paths = Paths::for_scope(&manifest_scope)?;
+        let manifest = Manifest::load(&paths)?;
         let entries = host_entries(&manifest, host);
         let (host_key, ws) = match entries.as_slice() {
             [] => continue,
@@ -1170,11 +1258,12 @@ pub(crate) async fn access_for_host(host: Option<&str>) -> Result<(String, Clien
             host_key: host_key.clone(),
             workspace_id: ws.workspace_id,
             named: host.map(String::from),
+            session: Default::default(),
         };
         let access = current_access(&source).await?.context(
             "what this workspace offers is not recorded, and the gateway did not answer — run: ssai sync",
         )?;
-        return Ok((host_key.clone(), access, ws.proxy_origins.clone()));
+        return Ok((source, access, ws.proxy_origins.clone(), paths.manifest()));
     }
     bail!("no provisioned gateway here{} — `ssai status` lists them", host.map(|h| format!(" matches --host {h:?}")).unwrap_or_default())
 }

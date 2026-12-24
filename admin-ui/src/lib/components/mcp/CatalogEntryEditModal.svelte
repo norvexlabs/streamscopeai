@@ -395,7 +395,7 @@
               </p>
             {/if}
             <p class="text-xs text-(--text-secondary)">
-              A package runs on each developer's machine and can be added as a local server from the catalog.
+              A package runs on each developer's machine and is chosen under Skills & local MCP → MCP library.
               Packages are written in the server.json view and kept as they are.
             </p>
           </div>

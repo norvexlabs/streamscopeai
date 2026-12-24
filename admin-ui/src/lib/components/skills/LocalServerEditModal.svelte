@@ -6,7 +6,7 @@
    * - `editing` a row → edit it;
    * - `adopt` → add a catalog entry's package as a local server, the command
    *   line prefilled from the package.
-   * Creating and adopting also pick the workspaces to grant the server to.
+   * Creating and adopting also pick the profiles that approve the server.
    *
    * A pasted command line fills the command, argument and environment rows;
    * the rows stay what is saved.
@@ -31,7 +31,7 @@
   import Icon from '#lib/components/Icon.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
-  import WorkspaceGrantChecklist from '#lib/components/mcp/WorkspaceGrantChecklist.svelte';
+  import ProfileApprovalChecklist from '#lib/components/skills/ProfileApprovalChecklist.svelte';
   import { displayName } from '#lib/mcp/serverJson.js';
   import {
     MAX_ARGS,
@@ -68,7 +68,7 @@
   let description = $state('');
   let enabled = $state(true);
   let launch = $state<LaunchForm>(emptyLaunchForm());
-  let selectedWorkspaces = $state<Set<string>>(new Set());
+  let selectedProfiles = $state<Set<string>>(new Set());
   let formError = $state('');
   let slugTaken = $state(false);
   /** Set by a save attempt: a variable row without a name then says so. */
@@ -94,7 +94,7 @@
   const dirty = useDirtyForm();
   let snapshot = $state<string | null>(null);
   function fieldSignature() {
-    return JSON.stringify([slug, name, description, enabled, launch, [...selectedWorkspaces].sort()]);
+    return JSON.stringify([slug, name, description, enabled, launch, [...selectedProfiles].sort()]);
   }
 
   // Before the fields render: each binds to a key this sets.
@@ -126,7 +126,7 @@
         enabled = true;
         launch = emptyLaunchForm();
       }
-      selectedWorkspaces = new Set();
+      selectedProfiles = new Set();
       pasted = '';
       pasteError = '';
       pasteNote = '';
@@ -228,14 +228,13 @@
     }
     saving = true;
     if (adopt) {
-      const { data, error } = await adminApi.POST('/api/v1/admin/mcp/catalog/{id}/actions/adopt', {
-        params: { path: { id: adopt.entry.id } },
+      const { data, error } = await adminApi.POST('/api/v1/admin/local-mcp-servers', {
         body: {
-          package_index: adopt.pkg.index,
+          from: { entry_id: adopt.entry.id, package_index: adopt.pkg.index },
           slug: typedSlug || undefined,
           name: typedName || undefined,
           launch: built,
-          workspace_ids: [...selectedWorkspaces],
+          profiles: [...selectedProfiles].map((id) => ({ id })),
         },
       });
       saving = false;
@@ -243,7 +242,7 @@
         refused(error);
         return;
       }
-      toast.success('Local server added', data?.slug ? `${data.slug} is in the Local servers tab` : undefined);
+      toast.success('Local server added', data?.slug ? `${data.slug} is one of your servers` : undefined);
     } else if (editing) {
       // Only what changed is sent: an untouched command line is not re-validated
       // against rules its stored form predates, and a concurrent edit to
@@ -260,7 +259,7 @@
         onclose();
         return;
       }
-      const { error } = await adminApi.PATCH('/api/v1/admin/mcp/local-servers/{id}', {
+      const { error } = await adminApi.PATCH('/api/v1/admin/local-mcp-servers/{id}', {
         params: { path: { id: editing.id } },
         body,
       });
@@ -270,14 +269,14 @@
         return;
       }
     } else {
-      const { error } = await adminApi.POST('/api/v1/admin/mcp/local-servers', {
+      const { error } = await adminApi.POST('/api/v1/admin/local-mcp-servers', {
         body: {
           slug: typedSlug,
           name: typedName,
           description: description.trim() || undefined,
           launch: built,
           enabled,
-          workspace_ids: [...selectedWorkspaces],
+          profiles: [...selectedProfiles].map((id) => ({ id })),
         },
       });
       saving = false;
@@ -296,7 +295,7 @@
     <div class="space-y-3 text-sm" data-testid="local-server-form">
       <p class="text-xs text-(--text-secondary)">
         This server runs on each developer's own machine: client provisioning writes the command line below
-        into the client configs of the workspaces it is granted to. The gateway never connects to it.
+        into the client configs of the workspaces whose profile approves it. The gateway never connects to it.
       </p>
 
       {#if adopt}
@@ -552,10 +551,7 @@
       </div>
 
       {#if adopt || !editing}
-        <WorkspaceGrantChecklist
-          developersOnly
-          bind:selected={selectedWorkspaces}
-          note="Members of a granted workspace get the server in their client config at their next provisioning. Skip to grant later." />
+        <ProfileApprovalChecklist bind:selected={selectedProfiles} />
       {/if}
       {#if !adopt}
         <label class="flex items-center gap-2 text-sm text-(--text-primary)">

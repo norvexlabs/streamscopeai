@@ -61,6 +61,20 @@ fn fail_on(violations: Vec<String>, rule: &str) {
     );
 }
 
+/// Every operation has a name of its own. The console's client types an endpoint
+/// by it: of two that share one (a handler's name is the default), the second
+/// silently takes the first's types.
+#[test]
+fn every_operation_has_a_name_of_its_own() {
+    let mut named: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for o in operations() {
+        let id = o.op["operationId"].as_str().unwrap_or_default().to_string();
+        named.entry(id).or_default().push(format!("{} {}", o.method, o.path));
+    }
+    let shared = named.into_iter().filter(|(id, ops)| id.is_empty() || ops.len() > 1);
+    fail_on(shared.map(|(id, ops)| format!("{id:?}: {}", ops.join(", "))).collect(), "give each handler its own operation_id");
+}
+
 /// Errors: every documented 4xx/5xx answer is the `ApiErrorResponse` envelope.
 /// A response line without `body = ApiErrorResponse` publishes an error shape
 /// the client cannot type.

@@ -20,6 +20,7 @@
       case 'no_key': return { icon: 'key', tone: 'info' };
       case 'key': return { icon: 'key', tone: t.expired ? 'error' : 'warning' };
       case 'mcp': return { icon: 'lock', tone: 'warning' };
+      case 'answers': return { icon: 'bell', tone: 'info' };
       case 'cli': return { icon: 'desktop', tone: 'warning' };
     }
   }
@@ -54,6 +55,9 @@
               {m.portal_home_todo_mcp({ count: t.count, names: t.names.join(', ') })}
             </span>
             <a href={pthref(slug, '/portal/mcp/connections')} class={linkClass} data-testid="home-todo-mcp-link">{m.portal_home_todo_mcp_action()}</a>
+          {:else if t.kind === 'answers'}
+            <span class="flex-1 min-w-0 text-(--text-primary)">{m.portal_home_todo_answers({ count: t.count })}</span>
+            <a href={pthref(slug, '/portal/access-requests')} class={linkClass} data-testid="home-todo-answers-link">{m.portal_home_todo_answers_action()}</a>
           {:else}
             <span class="flex-1 min-w-0 text-(--text-primary)" data-host={t.host}>
               {m.portal_home_todo_cli({ host: t.host, version: t.version, latest: t.latest })}

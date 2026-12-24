@@ -319,6 +319,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
             println!("{label}:");
         }
         let session = &sessions[s.session];
+        let (gateway, workspace) = (s.entry_key.clone(), s.workspace_id);
         // Before a key is created: the answer to the question above, or another
         // sync, may have left time for a record this one would write over.
         match s.manifest.is_still_saved(&s.place.paths) {
@@ -332,7 +333,25 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
                 continue;
             }
         }
-        match write(s, session, &mut keys, &run_stamp).await {
+        let skills_of = s.place.paths.manifest();
+        let wrote = write(s, session, &mut keys, &run_stamp).await;
+        // The tools' own files failing leaves the skills to be brought up to
+        // date all the same.
+        if !wrote.as_ref().is_err_and(refused) {
+            let setup = super::installed_skills::SetUp { gateway: &gateway, workspace, manifests: vec![skills_of] };
+            let delivered = match session.api.client_access(workspace).await {
+                Ok(access) => {
+                    let told = super::request::tell(&access.requests);
+                    super::request::mark_seen(&session.api, &told).await;
+                    super::installed_skills::deliver_trusted(&session.api, &setup, &access.skills).await
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = delivered {
+                failed.push((format!("{label}: skills"), e));
+            }
+        }
+        match wrote {
             Ok(()) => {}
             Err(e) if ends_the_run(&label, &e) => too_old = Some(e),
             Err(e) => failed.push((label, e)),
@@ -516,13 +535,18 @@ async fn take_back(
     // the gateway refuses a bundle naming one. A list that cannot be read
     // leaves what is offered UNKNOWN: the recorded servers are kept, nothing
     // is withdrawn, and the sync goes on.
+    // The ones the workspace installs for everyone join every selection.
     let has_local = ws.clients.iter().any(|c| selected.contains(&c.client_id) && !c.mcp_local_servers.is_empty());
-    let offered: Option<BTreeMap<uuid::Uuid, String>> = if !has_local {
-        Some(BTreeMap::new())
-    } else {
+    let mut installed: Vec<uuid::Uuid> = Vec::new();
+    let offered: Option<BTreeMap<uuid::Uuid, String>> = {
         match api.mcp_local_servers(workspace_id).await {
-            Ok(list) => Some(list.into_iter().map(|s| (s.id, s.slug)).collect()),
+            Ok(list) => {
+                installed.extend(list.iter().filter(|s| s.installed).map(|s| s.id));
+                Some(list.into_iter().map(|s| (s.id, s.slug)).collect())
+            }
             Err(e) if refused(&e) => return Err(e),
+            // No tool has one: nothing to keep, and nothing to say.
+            Err(_) if !has_local => None,
             Err(e) => {
                 crate::ui::warn(
                     "",
@@ -556,14 +580,14 @@ async fn take_back(
         .collect();
 
     // ----- The synced clients' templates -----
-    // Read once per run for a synced client that has a local server (does its
-    // setup still write one?) or has no server and no provider at all (is it
+    // Read once per run for a synced client that has a local server or is to
+    // have one (does its setup write one?) or has no server and no provider at all (is it
     // a setup of MCP servers only, with nothing to write?). One whose
     // template cannot be read keeps its selection, and its bundle answers.
     let mut recorded_templates: Templates = BTreeMap::new();
     for c in ws.clients.iter().filter(|c| {
         selected.contains(&c.client_id)
-            && (!c.mcp_local_servers.is_empty() || (c.mcp_server_ids.is_empty() && c.provider_id.is_none()))
+            && (!installed.is_empty() || !c.mcp_local_servers.is_empty() || (c.mcp_server_ids.is_empty() && c.provider_id.is_none()))
     }) {
         let profile = match api.client_profile(&c.client_id, workspace_id).await {
             Err(e) if refused(&e) => return Err(e),
@@ -586,6 +610,7 @@ async fn take_back(
     for plan in plans.iter_mut().filter(|p| selected.contains(&p.client_id)) {
         let asked = plan.mcp_local_server_ids.len();
         if recorded_templates.contains_key(&plan.client_id) {
+            super::provision::add_installed(plan, &installed);
             super::provision::keep_local_where_writable(std::slice::from_mut(plan), &local_slugs, |id| {
                 recorded_templates.get(id).map(Vec::as_slice)
             });

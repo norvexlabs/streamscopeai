@@ -228,12 +228,7 @@ async fn accept_loop(port: u16, listener: tokio::net::TcpListener, connect: Conn
     let mut conns = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
-                let Ok((mut tcp, _)) = accepted else {
-                    // Out of descriptors, say: back off instead of spinning.
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    continue;
-                };
+            (mut tcp, _) = super::guard::accepted(|| listener.accept()) => {
                 let connect = connect.clone();
                 conns.spawn(async move {
                     let Ok(Ok(unix)) = tokio::task::spawn_blocking(move || connect(port)).await else { return };

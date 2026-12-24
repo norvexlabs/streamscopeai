@@ -850,6 +850,7 @@ mod tests {
             destinations: Default::default(),
             network_label: String::new(),
             local_profile: None,
+            rules: None,
             default_image: None,
             env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             ca_files: vec![],

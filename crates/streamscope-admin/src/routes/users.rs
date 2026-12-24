@@ -892,6 +892,12 @@ pub async fn delete_user(
         ApiError::internal("failed to delete user")
     })?;
 
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE").bind(id).execute(&mut *tx).await.map_err(|e| {
+        tracing::error!("delete user: lock: {e}");
+        ApiError::internal("failed to delete user")
+    })?;
+    super::access_requests::forget_requests(&mut tx, Some(id), None).await?;
+
     // Delete user.
     let result = sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(id)

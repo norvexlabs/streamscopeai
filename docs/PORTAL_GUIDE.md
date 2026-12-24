@@ -47,7 +47,9 @@ shown comes from real runs, with those names put in.
   [SSH](#ssh-from-a-sandboxed-run), [servers the agent starts](#servers-the-agent-starts),
   [a key for each run](#a-key-for-each-run), [which sandbox a run uses](#which-sandbox-a-run-uses), [network profiles](#network-profiles-in-depth),
   [private certificate](#a-gateway-with-a-private-certificate), [OpenCode's web UI](#opencodes-web-ui-in-the-sandbox),
-  [a tool that asks you first](#a-tool-that-asks-you-first), [per-client notes](#per-client-notes),
+  [a tool that asks you first](#a-tool-that-asks-you-first),
+  [skills and local servers](#skills-and-local-servers-your-workspace-trusts),
+  [ask for access](#ask-your-administrator-for-access), [per-client notes](#per-client-notes),
   [the container sandbox](#the-container-sandbox-linux)
 
 ## How Streamscope works
@@ -396,7 +398,8 @@ workspace. When a tool can use MCP (all tools except Aider, Zed and the curl/SDK
 **Local MCP servers** are servers your administrator gives your workspace to start on your own
 computer. `provision` offers them with the command each one runs (`--local-mcp <slug>` selects one,
 `--local-mcp-disabled <slug>` selects one written off). Before it writes one, it prints that command
-and the environment variables you must fill in yourself. Claude Code gets one only in a project.
+and the environment variables you must fill in yourself. A server your administrator installs for
+everyone is written without a question. Claude Code gets one only in a project.
 Running again and removing: [Local MCP servers in depth](#local-mcp-servers-in-depth).
 
 ### Your key stays out of git
@@ -504,17 +507,26 @@ tool your administrator disabled is refused. When your administrator requires th
 
 **Start your tools in a project folder.** The tool can read and change every file of the folder it
 works in. So `ssai run` refuses your home folder, and any folder that contains it, such as `/home` or
-`/`. This is the same on every system, and with `--sandbox off` too. No option changes it.
+`/`. It also refuses a folder that contains the files of `ssai` itself, such as `~/.config` on Linux: your
+sign-in is there. This is the same on every system, and with `--sandbox off` too. No option changes it.
 
 | What you ran | Why it is refused | What to do |
 |---|---|---|
 | `ssai run claude` in your home folder | the tool could read and change all your files | `cd` into your project's folder, then run it again |
 | `ssai run claude` in `/` or `/home` | that folder contains your home folder | the same |
+| `ssai run claude` in `~/.config` | the tool could read your sign-in, and change what you trust | start it in the folder you work on, such as `~/.config/nvim` |
 | `ssai provision --local` in your home folder | every folder in it would then belong to that project | run it in your project's folder, or use `ssai provision --global` |
 
 The `ssai network` commands about a run are refused there for the same reason, and so is `ssai sandbox
 exec` for a container sandbox. On Windows, `ssai sandbox exec` still works there: it starts in the sandbox
 account's own folder.
+
+**Skills and local servers.** Before it starts your tool, `ssai run` looks at the skills and the local
+MCP servers the tool would load. It names those that nobody in your organization approved, or
+refuses to start with them if your administrator decided so
+([Skills and local servers your workspace trusts](#skills-and-local-servers-your-workspace-trusts)).
+If something you need is missing, [ask your administrator](#ask-your-administrator-for-access) from
+the terminal. Your next `ssai run` tells you the answer.
 
 **When your administrator asks for the sandbox**, always start your tools with `ssai run`. Each run
 then gets its own short-lived key, and you have nothing to do for it. A tool you start directly may
@@ -622,6 +634,10 @@ example.com — the workspace network profile
   104.20.23.154: allowed by Internet
 ```
 
+When nothing allows the destination, the last line is the command that asks for it. That line is not
+there when a request cannot help: a block refuses the destination, or the workspace's profile allows
+it already and you checked another profile.
+
 A profile allows and blocks **lists** — **Internet** (every public address), **GitHub**, **npm**,
 your company's own — and single destinations. A block always wins over an allow.
 
@@ -631,11 +647,12 @@ tool exits:
 ```console
 $ ssai run --network gateway claude-code -- curl -sS https://example.com
 curl: (56) CONNECT tunnel failed, response 403
-! warning: the sandbox blocked network access to example.com:443 — use a network profile that allows it (`ssai network list`), or ask your administrator to add what the project needs to an allowed destination list
+! warning: the sandbox blocked network access to example.com:443 — use a network profile that allows it (`ssai network list`), or ask your administrator: ssai request network --last
 ```
 
-Then choose a profile that allows it, add it to a profile of your own, or ask your administrator,
-and run `ssai sync`.
+Then choose a profile that allows it, or add it to a profile of your own. You can also ask your
+administrator: `ssai request network --last` lets you choose among what your last run was refused
+([Ask your administrator for access](#ask-your-administrator-for-access)).
 
 **Your own profiles.** If your administrator allows it, you can keep profiles of your own in
 `network.json` (`~/.config/streamscopeai/` on Linux and macOS, `%LOCALAPPDATA%\streamscopeai\config\`
@@ -747,8 +764,8 @@ Check them before you run the tool outside the sandbox.
 Some tools keep their configuration or data in an unusual place, and fail in the sandbox. Run such a
 tool once with `--sandbox learn` (Linux and WSL2). The tool's network stays limited to the gateway,
 but its files are open while `ssai` watches which folders under your home it uses. Every later
-`ssai run` allows those folders. It never records your credentials, and it prints exactly what it
-added.
+`ssai run` allows those folders. It prints exactly what it added. It never records your credentials,
+the shared skills in `~/.agents`, or the folders of your other AI tools.
 
 ### The Windows sandbox
 
@@ -795,10 +812,14 @@ Good to know:
 - The agent's commits carry your git identity (`user.name`, `user.email`), not the sandbox account's.
 - Claude Code: provision it for the project. The sandbox account does not see the MCP servers in
   Claude Code's global settings.
+- `cmd` looks for a program on the `PATH` only, not in the current folder first
+  (`NoDefaultCurrentDirectoryInExePath` is set), so a file in the project cannot stand in for a
+  program. Run a script of the project as `.\build.bat`.
 - Node-based tools do not read the Windows certificate store. With a private certificate authority,
   run `setx NODE_EXTRA_CA_CERTS <root file>`.
 - What a tool keeps in its own folders (OpenCode's sessions database, a log) is in the sandbox
-  account's profile, which your account may not open. `ssai sandbox exec -- <command>` runs one
+  account's profile. `ssai run` gives your account access to that folder, so that it can check what
+  the tool would load from there. `ssai sandbox exec -- <command>` runs one
   command the way `ssai run` starts a tool: as the sandbox account, in the current folder, with git
   trusting the project, and with your `PATH`. With `--client <tool>`, it also gets the folders a run
   of that tool gets by default (where the tool keeps its files: Codex's `CODEX_HOME`, Claude Code's
@@ -968,6 +989,9 @@ to find a problem). When you are logged in to several gateways, `--host <origin>
 | `ssai status` | what you are logged in to, what is provisioned here and globally, what was edited since | |
 | `ssai run <tool>` | starts a provisioned tool in the sandbox, from a project folder ([section 5](#5-run-an-agent-in-the-sandbox)) | `--sandbox auto\|native\|docker\|learn\|off`, `--network <profile>`, `--trust-network`, `--ca-file`, `-e KEY=VALUE`, `--verbose` (each destination the network guard allows or blocks, as it happens), `--private-root` (Windows); the tool's own options after `--` |
 | `ssai network list\|lists\|show\|check\|trust` | the sandbox's network profiles: which ones a run may use, the administrator's destination lists to reuse in your own, what one allows, the decision on one destination, approving the project's choice ([Network sandboxing](#network-sandboxing)) | `--host`; `show [<name>]`, `show --project`; `check <host[:port]> [--network <name>]`; `trust [<name>] [--digest <digest>]` |
+| `ssai skills` · `add` · `remove` · `trust` | the skills your tools can load here and how each one stands; adding an approved one; trusting one yourself ([Skills and local servers](#skills-and-local-servers-your-workspace-trusts)) | `--host`; `trust --yes` |
+| `ssai mcp` · `trust` | the same for local MCP servers | `--host`; `trust --yes` |
+| `ssai request` · `network` · `skill` · `mcp` · `withdraw` | your requests and their answers; asking for a site, a skill or a local server ([Ask your administrator for access](#ask-your-administrator-for-access)) | `--reason`, `--yes`, `--host`; `network --last`, `network --profile <name>` |
 | `ssai sandbox setup` · `revoke` · `uninstall` | the Windows sandbox account ([The Windows sandbox](#the-windows-sandbox)); on FreeBSD, the service that builds each run's jail, as root ([The FreeBSD sandbox](#the-freebsd-sandbox)) | `setup --check`, `revoke [<folder>]`, `revoke --all` |
 | `ssai sandbox doctor` | checks what the sandbox needs on this computer and in a project, and repairs it ([When the agent cannot open a file](#when-the-agent-cannot-open-a-file)) | `[<folder>]`, `--all`, `--fix`, `--yes`, `--verbose` |
 | `ssai sandbox prepare <tool>` · `status` · `prune` | the container sandbox's images; `prepare` also updates the tool to its latest release ([The container sandbox](#the-container-sandbox-linux)) | `prune --project [<folder>]`, `--home`, `--engine`, `--state`, `--client <tool>` |
@@ -990,6 +1014,8 @@ for each of those 7 days, and your 5 latest sessions. Next to them, only what ap
   - a key that expires within 7 days, or expired in the last 7 days (a key made to live 7 days or
     less, such as the CLI's keys for one CI run, is not listed);
   - the MCP servers that wait for your sign-in or your values ([section 8](#8-connect-your-accounts-to-mcp-servers));
+  - the new answers to your access requests, in all your workspaces. The line goes away when you open
+    **Access requests** ([Ask your administrator for access](#ask-your-administrator-for-access));
   - each computer whose `ssai` is older than the one the gateway serves, named by its host name, with
     `ssai update` to copy. A computer not seen in 30 days is not listed. The line goes away at the
     computer's first call after the update.
@@ -1009,6 +1035,7 @@ for each of those 7 days, and your 5 latest sessions. Next to them, only what ap
 | Activity | **Sessions**, **Requests** | [10](#10-review-your-activity) |
 | Set up | **Quickstart** | [2](#2-install-the-ssai-cli) to [4](#4-provision-your-tools) (CLI), [9](#the-web-wizard) (Web wizard) |
 | Set up | **API keys** | [9](#api-keys) |
+| Set up | **Access requests** | [Ask your administrator for access](#ask-your-administrator-for-access) |
 | MCP tools | **Sign-ins**, **Try a server** | [8](#8-connect-your-accounts-to-mcp-servers) |
 | Team | **Members & limits** | [11](#11-run-your-team-workspace-managers) |
 
@@ -1323,7 +1350,8 @@ them.
 - **your manager** — a key with a budget, an exception to your limit, or an automation key for a
   pipeline ([section 12](#12-ci-and-pipelines));
 - **your administrator** — to join a workspace, a provider or MCP server your workspace does not
-  reach, the pool or the member default, a destination the sandbox refuses, or to become a manager.
+  reach, the pool or the member default, or to become a manager. For a destination the sandbox
+  refuses, use `ssai request network` ([Ask your administrator for access](#ask-your-administrator-for-access)).
 
 ### What a manager is
 
@@ -1445,7 +1473,7 @@ project, then let the job run `ssai provision` again.
 | a tool in a long `ssai run` starts to answer 401 | the key of the run ended: stop the tool and run `ssai run` again ([A key for each run](#a-key-for-each-run)) |
 | *this run has no key of its own* | `ssai` could not get the run's key and started the tool with your normal one; the message says why |
 | `ssai run` stops on a `noexec` mount | set `STREAMSCOPE_TMPDIR` to a folder of your own on a disk that allows programs to run |
-| `! warning: the sandbox blocked network access to …` | run `ssai network check <host:port>` to see why; choose a profile that allows it, add it to one of yours, or ask your administrator, then `ssai sync` ([Network sandboxing](#network-sandboxing)) |
+| `! warning: the sandbox blocked network access to …` | run `ssai network check <host:port>` to see why; choose a profile that allows it, add it to one of yours, or ask your administrator with `ssai request network --last` ([Network sandboxing](#network-sandboxing)) |
 | in the sandbox, `ssh` says *Could not resolve hostname* or cannot connect | `ssh` does not use proxy settings: [SSH from a sandboxed run](#ssh-from-a-sandboxed-run) |
 | `curl: (56) CONNECT tunnel failed, response 403` in the sandbox | the network profile refuses that destination (see the line above) |
 | a tool fails in the sandbox with "permission denied" on a folder | `ssai run --sandbox learn <tool>` once (Linux and WSL2) |
@@ -1841,8 +1869,7 @@ A name is `workspace` (also `policy`), `gateway` (the gateway alone), one of you
 your administrator defines — its handle, entries, and which of the workspace's profile and the presets
 allow or block it by name — whether or not a profile uses it; `ssai network check
 <host[:port]> [--network <name>]` the verdict on one destination and what decided it. Your CLI picks
-an administrator's change up on its next `ssai sync`, or on its next `ssai run` once its copy is an
-hour old. A name that does not resolve refuses the run. While what the workspace offers is unknown
+an administrator's change up at your next `ssai run`, `ssai network` command or `ssai sync`. A name that does not resolve refuses the run. While what the workspace offers is unknown
 (never recorded, or recorded by an `ssai` before 2026.11.95, and the gateway does not answer) a run reaches the gateway alone — but the workspace's
 requirements (the clients it offers, a required sandbox) are not applied until it answers — and any `--network`
 but `gateway` refuses it.
@@ -2000,7 +2027,8 @@ the destinations it refused (`--verbose` shows every decision as it happens) —
 profiles, those nothing allowed as the entries to add to it, and apart those a block refused, which
 no allow undoes (`ssai network check <host>` names the block), and a name you allowed that resolves only to
 this machine (`127.0.0.1`), which a name never reaches: allow the address itself. To get a destination the project needs otherwise, pick a
-profile that allows it, or ask your administrator to add it to an allowed list, then run `ssai sync`.
+profile that allows it, or ask your administrator with `ssai request network --last`. `run`
+names that command when a request can help, also when the run used one of your own profiles.
 
 **Limits.** What goes through the guard, and what differs between the sandboxes: [How programs in the sandbox reach the network](#how-programs-in-the-sandbox-reach-the-network).
 
@@ -2928,7 +2956,7 @@ ssai sandbox prune [--project] --engine   # only the engine's cache (its images,
 | What you see | What to do |
 |---|---|
 | `no space left on device` | `ssai sandbox status`, then `ssai sandbox prune` |
-| `the sandbox blocked network access to <host>:<port>` | the run's network profile does not allow it: `ssai network check <host:port>` says what decided it; pick a profile that allows it (`ssai network list`), add it to one of yours, or ask your administrator, then `ssai sync` |
+| `the sandbox blocked network access to <host>:<port>` | the run's network profile does not allow it: `ssai network check <host:port>` says what decided it; pick a profile that allows it (`ssai network list`), add it to one of yours, or ask your administrator with `ssai request network --last` |
 | the banner names an old network profile | `ssai sync` |
 | the image changed, or needs a rebuild | read the change, then `ssai sandbox prepare <tool>` |
 | `another --sandbox docker run is live on this project` | end the other run |
@@ -3518,6 +3546,94 @@ Decision
 mcp_2026_07_28 = true
 ```
 
+### Skills and local servers your workspace trusts
+
+**The idea.** A skill is a folder of instructions that your tool loads by itself. A local MCP server is a program that your tool starts. Both can do harm when they come from an unknown place. Your administrator approves the ones they know. `ssai run` compares what your tool would load with that list, before the tool starts.
+
+**Example.** You downloaded the skill `pdf`, which nobody in your organization approved. Your tool starts, and `ssai` tells you about the skill first:
+
+```
+$ ssai run claude
+ssai: claude can use what nobody in your organization has approved. Look at it first:
+  skill pdf in ~/.agents/skills/pdf: not approved
+    trust it yourself: ssai skills trust pdf
+    or ask your administrator: ssai request skill pdf
+```
+
+**What happens depends on your workspace's mode:**
+
+| Mode | What is not approved |
+|---|---|
+| **Open** | runs, and nothing is said |
+| **Guided** | runs, and `ssai` names it until you trust it or it is approved |
+| **Locked** | the tool does not start, even when you trust it |
+
+What your administrator blocked never starts, in every mode.
+
+| What `ssai` says | Why | What to do |
+|---|---|---|
+| `not approved` | nobody approved it | read it, then trust it, ask for it, or delete it |
+| `not approved`, in a folder `of the container` | the skill is only inside the container of the project: it came with the image, or an agent wrote it there. `ssai skills` on your computer does not find it | copy it into your project, for example into `.agents/skills`, then trust it or ask for it from there. Or take it out: change the image, or run `ssai sandbox exec --client <tool> -- sh -c 'rm -r <its folder>'` |
+| `not the approved version` | its files are not the ones that were approved | run `ssai sync` if `ssai` installed it, else ask for this version |
+| `not the approved server: …` | a server with this name is approved, but it starts in another way | if `ssai` installed it, set your tool up again with `ssai provision` (`ssai provision --local` for the tools of a project), else ask for this server |
+| `it changed since you trusted it` | a file changed | read it again, then trust it again |
+| `blocked by your administrator` | it is known to be bad | delete it from the place that is named; for a skill that comes with the tool, ask your administrator to lift the block |
+| `the project has its own copy of the approved package`, `a settings file of the project says where npm packages come from`, or `the project has a file named as a program it starts` (Windows looks for a program in the current folder first) | the project would make the approved command run other code | take that copy, setting or file out of the project |
+| `one of its variables can make it run other code` | a variable such as `NODE_OPTIONS` or `PATH` is set, and your administrator gave no value for it | take the variable out, or ask your administrator to set its value |
+| `a part of it is read from the environment or a command` | the command holds a part such as `${HOME}`, so what starts is not known in advance | write that part out |
+| `it gives more than one way to start` | the server has a command and an address, and tools do not agree which one counts | keep only one |
+| `a script that can add any MCP server or skill` | Crush runs a `crushrc` file when it starts | read it, then trust it; or put its settings in `crush.json` |
+| `not behind the gateway` | the server is on another computer, and your tool connects to it directly | ask your administrator to add it to the gateway |
+
+**See what you have.** `ssai skills` and `ssai mcp` list what your tools can load in the current folder, how each one stands, and what is approved and not here yet.
+
+**Get an approved skill.**
+
+- A skill **installed for everyone** is written by `ssai sync`. If you change it, the next sync puts the approved files back.
+- An **available** skill is your choice: `ssai skills add <name>`, and `ssai skills remove <name>`.
+
+`ssai` writes a skill in `~/.agents/skills`, and in `~/.claude/skills` for Claude Code. A folder of that name that you had before is never changed: `ssai` tells you that it kept it. In the container sandbox, the tools get a copy that they cannot change, of this workspace's skills only. When no tool is set up for the workspace any more, for example after `ssai forget`, `ssai` removes the skills it wrote for it.
+
+**Trust one yourself.** `ssai skills trust <name>` shows its files and asks you. `ssai mcp trust <name>` shows the command, the folder it starts in and the names of its variables. Your trust is for this exact content, on this computer. It counts when your tool runs in a sandbox: with `--sandbox off` or `--sandbox learn`, `ssai` still names what nobody approved. For a server that a project defines, it is for that project only, and a changed value of a variable counts as a change.
+
+**When it is checked.** `ssai run` checks at the start, in every sandbox and with `--sandbox off`. If something new appears while your tool runs, `ssai` names it when the tool stops. The skills that Codex brings with its own program need no approval: `ssai run` deletes them before each start (`~/.codex/skills/.system`), and Codex writes them again, so a change an agent made there is gone. If your administrator blocked one of them, Codex does not start. On a new computer, the first run writes them: `ssai` then names the blocked one after that run, and refuses the next.
+
+### Ask your administrator for access
+
+**The idea.** When a site, a skill or a local server is missing, ask for it from the terminal. Your administrator sees exactly what you ask for, and the answer changes your workspace.
+
+**Example.** Your last run was refused a site, and your work needs it:
+
+```bash
+ssai request network downloads.example.com --reason "the build downloads its tools there"
+```
+
+| You need | Command |
+|---|---|
+| a site that the sandbox refuses | `ssai request network <host[:port]> --reason "..."`, or `ssai request network --last` to choose among what your last run was refused |
+| a skill you have here, or a command of your project (`.claude/commands/ship.md`) | `ssai request skill <name>` |
+| a local server your tool is set up with | `ssai request mcp <name>` |
+| a local server you do not have yet | `ssai request mcp <name> -- npx -y <package>@<version>` |
+
+`ssai` shows what it sends and asks you first. For a skill, its files are sent: a file that can hold passwords, such as `.env`, stops the request. For a server, the names of its variables are sent, never their values. In a script, add `--yes`.
+
+`ssai request` lists your requests in the current workspace, and the answers. `ssai request withdraw <number>` takes one back. The portal's **Access requests** page lists your requests in all your workspaces. An automation key cannot ask.
+
+**You are told the answer once.** When your administrator approves or declines, your next `ssai run` or `ssai sync` in that workspace says it, with their message if they wrote one:
+
+```
+ssai: your request for downloads.example.com was approved
+ssai: your request for the skill pdf was declined: "use the one of the design team"
+```
+
+| Where | What you see |
+|---|---|
+| `ssai run`, `ssai sync` | one line for each new answer, only in a terminal. In a script nothing is said, and the answer stays new |
+| `ssai request` | every request and its answer |
+| the portal's **Home** | one line under **To do**, until you open **Access requests** |
+
+An answer that one of them showed you is not new any more for the others. What is approved applies from your next `ssai run`. A network profile that your administrator made for your request is one you choose: `ssai network list` shows it.
+
 ### Local MCP servers in depth
 
 **The idea.** A local MCP server runs on your own computer, started by your tool with a command your
@@ -3554,6 +3670,8 @@ that a client may need the runner wrapped (`cmd /c npx …`).
 
 - It prints a server's command line again when your administrator changed it — the command, an
   argument or an environment value.
+- It adds a server your administrator installs for everyone to each tool that can start one. The
+  options of `provision` do not leave it out; turn it off in the tool if you do not want it.
 - It removes, saying so, a server the workspace is no longer offered (turned off, revoked or
   deleted). Nothing else in the file is touched, and the tool stays managed.
 - A tool set up for MCP servers only that is left with none is left alone: `provision` and `sync`

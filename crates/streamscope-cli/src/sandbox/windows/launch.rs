@@ -1320,10 +1320,49 @@ pub fn run_direct(
     Ok(status?.code().unwrap_or(1))
 }
 
+/// The account's own home folder.
+pub fn account_home(account: &Account) -> io::Result<PathBuf> {
+    let vars = account_defaults(account)?;
+    let home = vars.into_iter().find(|(k, _)| k.eq_ignore_ascii_case("USERPROFILE")).map(|(_, v)| PathBuf::from(v));
+    home.ok_or_else(|| io::Error::other("the sandbox account names no profile folder"))
+}
+
+/// Let the developer (`owner_sid`) read and change the account's home: what a
+/// run left there is checked before the next one, and the developer deletes
+/// it. The account owns the folder and gives the access itself, so no
+/// administrator is needed; the developer can already run any program as the
+/// account. Done once per account: `ssai`'s own folder, which no agent
+/// reaches, records that it was finished. A folder an agent closes again is
+/// judged unread.
+pub fn open_account_home(account: &Account, owner_sid: &str) -> io::Result<()> {
+    let home = account_home(account)?;
+    let done = crate::state::config_dir().map_err(io::Error::other)?.join("sandbox-home-opened");
+    if std::fs::read_to_string(&done).is_ok_and(|sid| sid == account.sid) && std::fs::read_dir(&home).is_ok() {
+        return Ok(());
+    }
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
+    let grant = format!("*{owner_sid}:(OI)(CI)M");
+    let words = [utf8(&system.join("icacls.exe"))?, utf8(&home)?, "/grant", &grant, "/q"].map(cmdline::quote);
+    let null = null_device()?;
+    let started = start(account, &words.join(" "), None, &system, [&null, &null, &null])?;
+    // SAFETY: the command's process handle, open while `started` lives.
+    let ended = unsafe { WaitForSingleObject(started.process.0, 600_000) } == WAIT_OBJECT_0;
+    // SAFETY: the command's job; anything it left ends with it.
+    unsafe { TerminateJobObject(started.job.0, 1) };
+    if !ended {
+        return Err(io::Error::other("icacls did not finish in 10 minutes"));
+    }
+    let status = exit_status(&started.process)?;
+    if !status.success() {
+        return Err(io::Error::other(format!("icacls ended with {status}")));
+    }
+    std::fs::write(&done, &account.sid)
+}
+
 /// The account's own environment (its `USERPROFILE`, `APPDATA`, `TEMP`, …),
 /// as a sign-in with its profile builds it: read once per process from
 /// `cmd /u /c set` run as the account, which prints it as UTF-16.
-fn account_defaults(account: &Account) -> io::Result<Vec<(String, String)>> {
+pub fn account_defaults(account: &Account) -> io::Result<Vec<(String, String)>> {
     type Vars = Vec<(String, String)>;
     static CACHE: Mutex<Vec<(String, Vars)>> = Mutex::new(Vec::new());
     if let Some((_, vars)) = CACHE.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(n, _)| *n == account.name) {

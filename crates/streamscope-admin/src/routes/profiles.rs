@@ -193,19 +193,16 @@ pub(crate) fn choice_unsupported(message: &'static str) -> ApiError {
     ApiError::bad_request(message).code(ApiErrorCode::ProfileChoiceUnsupported)
 }
 
-/// What a new profile of `kind` may start as. A client-access profile owns its
-/// whole content — the clients offered, the sandbox's destinations and
-/// settings — so it is Standalone, and starts from a copy of another or from
-/// the seed: there is no Default beneath it to layer on, and an empty one would
-/// offer its workspaces no client.
+/// What a new profile of `kind` may start as. One that owns its whole content
+/// ([`ProfileKind::always_one_whole_profile`]) is Standalone: there is no
+/// Default beneath it to layer on. A client-access profile also starts from a
+/// copy of another or from the seed: an empty one would offer its workspaces no
+/// client.
 fn start_choice_allowed(kind: ProfileKind, standalone: bool, content: &StartContent) -> Result<(), ApiError> {
-    if kind != ProfileKind::ClientAccess {
-        return Ok(());
+    if kind.always_one_whole_profile() && !standalone {
+        return Err(choice_unsupported("a profile of this kind is Standalone: it cannot layer on the Default"));
     }
-    if !standalone {
-        return Err(choice_unsupported("a client-access profile is Standalone: it cannot layer on the Default"));
-    }
-    if matches!(content, StartContent::Blank) {
+    if kind == ProfileKind::ClientAccess && matches!(content, StartContent::Blank) {
         return Err(choice_unsupported("a client-access profile starts from a copy of another or from the seed"));
     }
     Ok(())
@@ -319,6 +316,7 @@ async fn rule_count_for(
         ProfileKind::Expert => super::expert_profiles::member_count(conn, id).await,
         ProfileKind::ClientAccess => super::client_access_profiles::member_count(conn, id).await,
         ProfileKind::Export => super::export::rule_count(conn, id).await,
+        ProfileKind::SkillsMcp => super::skills_mcp_profiles::approved_count(conn, id).await,
         ProfileKind::Guardrail => Ok(0),
     }
 }
@@ -358,6 +356,8 @@ pub(crate) async fn apply_profile_seed(
         }
         // The seed sends nothing.
         ProfileKind::Export => super::export::remove_rules(conn, profile_id).await,
+        // The seed approves nothing.
+        ProfileKind::SkillsMcp => super::skills_mcp_profiles::remove_content(conn, profile_id).await,
     }
 }
 
@@ -435,6 +435,7 @@ async fn copy_profile_content(
             super::client_access_profiles::copy_content(tx, tenant_id, source_id, dest_id).await
         }
         ProfileKind::Export => super::export::copy_rules(tx, tenant_id, source_id, dest_id).await,
+        ProfileKind::SkillsMcp => super::skills_mcp_profiles::copy_content(tx, tenant_id, source_id, dest_id).await,
     }
 }
 
@@ -554,6 +555,8 @@ async fn absorb_base_into(
         // Default's clients or destinations into it would offer what its admin
         // had trimmed.
         ProfileKind::ClientAccess => {}
+        // The same: what the promoted profile approves is what its admin chose.
+        ProfileKind::SkillsMcp => {}
         // A Layered profile already sent what the Default sends, and goes on; a
         // Standalone one becomes the Default as it stands, as it sends more the
         // moment anything is added to it.
@@ -665,6 +668,7 @@ pub async fn list_profiles(
             grouped.into_iter().collect()
         }
         ProfileKind::Export => super::export::rule_counts(db.conn()).await?,
+        ProfileKind::SkillsMcp => super::skills_mcp_profiles::approved_counts(db.conn()).await?,
         ProfileKind::Guardrail => std::collections::HashMap::new(),
     };
     let locked = guardrail_locked(db.conn(), tenant_id, &rows).await?;
@@ -1021,6 +1025,10 @@ pub async fn delete_profile(
             // Its rules are dropped by the `export_rules.profile_id` FK (ON
             // DELETE CASCADE) when the row is deleted below.
         }
+        ProfileKind::SkillsMcp => {
+            // Its modes and approvals are dropped by their `profile_id` FKs (ON
+            // DELETE CASCADE) when the row is deleted below.
+        }
     }
     // `is_default` was read before this transaction, so the delete states the
     // rule itself: a profile promoted since then is not removed (Postgres
@@ -1221,8 +1229,8 @@ pub async fn set_default_profile(
     }
     // The workspaces assigned the promoted profile now inherit it (no
     // assignment row names the Default — `is_default_for_assignment`).
-    if kind == ProfileKind::ClientAccess {
-        super::client_access_profiles::release_assignments(&mut tx, tenant_id, id).await?;
+    if kind.always_one_whole_profile() {
+        super::client_access_profiles::release_assignments(&mut tx, tenant_id, kind, id).await?;
     }
     // After the Default has changed: the Layered profiles follow the new one.
     let guardrail_after = match kind {
@@ -1424,6 +1432,14 @@ mod tests {
             assert!(refused(ProfileKind::ClientAccess, false, &content));
         }
         assert!(refused(ProfileKind::ClientAccess, true, &StartContent::Blank));
+    }
+
+    #[test]
+    fn a_skills_and_local_mcp_profile_is_standalone_and_may_be_blank() {
+        for content in starts() {
+            assert!(!refused(ProfileKind::SkillsMcp, true, &content));
+            assert!(refused(ProfileKind::SkillsMcp, false, &content));
+        }
     }
 
     #[test]

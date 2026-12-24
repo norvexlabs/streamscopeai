@@ -65,6 +65,7 @@ pub async fn exec(argv: Vec<String>, cwd: PathBuf, agent: Option<&'static AgentP
             }
             None => Vec::new(),
         };
+        env.push((crate::sandbox::PATH_ALONE.into(), "1".into()));
         env.extend(given);
         // A run refreshing a copy the command reads holds the run lock
         // exclusively: the command waits until it is done (taking the lock

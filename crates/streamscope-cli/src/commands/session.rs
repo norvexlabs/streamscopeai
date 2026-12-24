@@ -250,7 +250,7 @@ pub fn pick_many_ticked(question: &str, items: &[Choice], min: usize, ticked: &[
     }
     let default = default_selection_label(ticked, items.len());
     loop {
-        print!("Enter numbers to provision (e.g. 1,3,5 / all / none) [{default}]: ");
+        print!("Enter numbers (e.g. 1,3,5 / all / none) [{default}]: ");
         std::io::stdout().flush()?;
         let mut line = String::new();
         let eof = std::io::stdin().read_line(&mut line)? == 0;

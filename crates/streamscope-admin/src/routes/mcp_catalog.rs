@@ -3,11 +3,10 @@
 //!
 //! Tenant-scoped seed data (mirrors `model_catalog`): every tenant gets the
 //! shipped catalog seeded as builtins; an admin browses it here, pastes a
-//! `server.json` to add one (no server-side fetch), and adopts an entry.
-//! Adopting one of its remotes provisions the real upstream, virtual server,
-//! route and workspace grants; adopting one of its packages creates a local
-//! server (the command line a developer's machine starts) and its workspace
-//! grants.
+//! `server.json` to add one (no server-side fetch), and adopts one of an
+//! entry's remotes: the real upstream, virtual server, route and workspace
+//! grants. A package an entry declares becomes a local server in
+//! [`super::mcp_local`], never here.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -101,8 +100,8 @@ pub struct McpCatalogAdoptedLocalServer {
 /// form.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct McpCatalogPackage {
-    /// The package's position in the document's `packages[]`: what adopt takes
-    /// as `package_index`.
+    /// The package's position in the document's `packages[]`: the `package_index`
+    /// that creating a local server from it takes.
     pub index: usize,
     pub registry_type: String,
     pub identifier: String,
@@ -258,11 +257,39 @@ pub async fn list_oauth_provider_recipes(
     }))
 }
 
+/// Where the servers of an entry run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogRuns {
+    /// At an address: the document declares a remote.
+    Remote,
+    /// On the developer's machine: the document declares a package.
+    Local,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct CatalogQuery {
+    /// Only the entries with a server that runs there; every entry when absent.
+    pub runs: Option<CatalogRuns>,
+    /// Maximum number of items to return. Default 50.
+    pub limit: Option<i64>,
+    /// Number of items to skip from the beginning. Default 0.
+    pub offset: Option<i64>,
+}
+
+/// The listed entries: `$1` asks for a declared remote, `$2` for a package.
+/// `packages` is stored as the document gave it, whatever it holds, so nothing
+/// here may raise on a value that is not an array.
+const CATALOG_LISTED: &str = "NOT suppressed \
+     AND (NOT $1 OR (jsonb_typeof(server_json->'remotes') = 'array' AND server_json->'remotes' <> '[]')) \
+     AND (NOT $2 OR (jsonb_typeof(server_json->'packages') = 'array' AND server_json->'packages' <> '[]'))";
+
 #[utoipa::path(
     get,
     path = "/api/v1/admin/mcp/catalog",
     tag = "MCP Catalog",
-    params(PageQuery),
+    params(CatalogQuery),
     responses(
         (status = 200, description = "Paginated list of catalog entries", body = TotalPage<McpCatalogEntry>),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
@@ -272,10 +299,14 @@ pub async fn list_oauth_provider_recipes(
 )]
 pub async fn list_mcp_catalog(
     mut db: TenantConn,
-    Query(page): Query<PageQuery>,
+    Query(q): Query<CatalogQuery>,
 ) -> Result<Json<TotalPage<McpCatalogEntry>>, ApiError> {
-    let (limit, offset) = page.resolve();
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mcp_catalog WHERE NOT suppressed")
+    let (limit, offset) = PageQuery { limit: q.limit, offset: q.offset }.resolve();
+    let (remote, local) = (q.runs == Some(CatalogRuns::Remote), q.runs == Some(CatalogRuns::Local));
+    let count = format!("SELECT COUNT(*) FROM mcp_catalog WHERE {CATALOG_LISTED}");
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(&*count))
+        .bind(remote)
+        .bind(local)
         .fetch_one(db.conn())
         .await
         .map_err(|e| {
@@ -286,11 +317,13 @@ pub async fn list_mcp_catalog(
     let sql = format!(
         r#"SELECT {CATALOG_SELECT_COLS}
            FROM mcp_catalog
-           WHERE NOT suppressed
+           WHERE {CATALOG_LISTED}
            ORDER BY {CATALOG_ORDER}
-           LIMIT $1 OFFSET $2"#
+           LIMIT $3 OFFSET $4"#
     );
     let rows = sqlx::query_as::<_, CatalogRow>(sqlx::AssertSqlSafe(&*sql))
+        .bind(remote)
+        .bind(local)
         .bind(limit)
         .bind(offset)
         .fetch_all(db.conn())
@@ -345,38 +378,33 @@ pub async fn get_mcp_catalog_entry(
 
 // ── Adopt: provision the full MCP chain from a catalog entry ────────────────
 
-/// Request body for adopting a catalog entry: one of its remotes (the gateway
-/// connects to it) or one of its packages (a developer's machine starts it).
+/// One listed entry, for what is made from it.
+pub(super) async fn load_entry(conn: &mut Scoped, id: Uuid) -> Result<McpCatalogEntry, ApiError> {
+    let sql = format!(r#"SELECT {CATALOG_SELECT_COLS} FROM mcp_catalog WHERE id = $1 AND NOT suppressed"#);
+    sqlx::query_as::<_, CatalogRow>(sqlx::AssertSqlSafe(&*sql))
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "load catalog entry");
+            ApiError::internal("failed to load the catalog entry")
+        })?
+        .map(McpCatalogEntry::from)
+        .ok_or(ApiError::not_found("catalog entry not found", ApiErrorCode::McpCatalogEntryNotFound))
+}
+
+/// Request body for adopting a catalog entry's remote, which the gateway
+/// connects to.
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AdoptCatalogEntry {
-    /// Slug for the new `/mcp/<slug>` endpoint, or for the local server.
-    /// Defaults to a slugified name. For an endpoint a numeric suffix is
-    /// appended on collision; for a local server only a slug the server
-    /// derived is suffixed — one given here that is taken is a 409.
+    /// Slug for the new `/mcp/<slug>` endpoint. Defaults to a slugified name;
+    /// a numeric suffix is appended on collision.
     #[serde(default)]
     pub slug: Option<String>,
-    /// Which of the document's `remotes[]` to adopt. Defaults to the first
-    /// when no `package_index` is given; refused beside one.
+    /// Which of the document's `remotes[]` to adopt: the first by default.
     #[serde(default)]
     pub remote_index: Option<usize>,
-    /// Which of the document's `packages[]` to adopt as a local server. The
-    /// remote-only fields (`url_variables`, `auth_mode`, `fillers`, `inputs`,
-    /// `secret_inputs`, the OAuth client) are then refused.
-    #[serde(default)]
-    pub package_index: Option<usize>,
-    /// The local server's name (a package adopt). Defaults to the document's
-    /// title, else its name; validated like a typed server's.
-    #[serde(default)]
-    pub name: Option<String>,
-    /// The local server's description (a package adopt). Defaults to the
-    /// document's.
-    #[serde(default)]
-    pub description: Option<String>,
-    /// The local server's command line (a package adopt). Defaults to the one
-    /// derived from the package; required when none is derived. A variable the
-    /// package declares secret is stored as secret, and holds no value.
-    #[serde(default)]
-    pub launch: Option<LocalLaunch>,
     /// Values of the remote URL's `{variables}` (a variable's default fills
     /// an absent one). Never secret. Stored, with the defaults used, as the
     /// upstream's `url_variables`.
@@ -407,13 +435,11 @@ pub struct AdoptCatalogEntry {
     pub workspace_ids: Vec<Uuid>,
 }
 
-/// Result of an adopt action: the upstream and endpoint a remote adopt
-/// created, or the local server a package adopt created.
+/// Result of an adopt action: the upstream and the endpoint it created.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AdoptResult {
-    pub upstream_id: Option<Uuid>,
-    pub virtual_server_id: Option<Uuid>,
-    pub local_server_id: Option<Uuid>,
+    pub upstream_id: Uuid,
+    pub virtual_server_id: Uuid,
     pub slug: String,
     pub workspaces_granted: i64,
 }
@@ -476,39 +502,16 @@ struct OauthEndpoints {
 // `secret_inputs` and the OAuth client secret redacted). The generic
 // change-diff registry maps this route to `mcp_catalog`, whose row adopt never
 // mutates, so the before/after diff is intentionally empty — the provisioned
-// upstream/endpoint ids ride the response, not a row diff. A package adopt
-// records the local server it stored — its launch included, which the request
-// may leave to the derivation — through the diff sink.
+// upstream/endpoint ids ride the response, not a row diff.
 pub async fn adopt_mcp_catalog_entry(
     State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Path(id): Path<Uuid>,
-    axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
     Json(req): Json<AdoptCatalogEntry>,
 ) -> Result<Json<AdoptResult>, ApiError> {
     let tenant_id = db.tenant_uuid();
 
-    // Load the source entry (RLS-scoped).
-    let sql = format!(r#"SELECT {CATALOG_SELECT_COLS} FROM mcp_catalog WHERE id = $1 AND NOT suppressed"#);
-    let entry: McpCatalogEntry = sqlx::query_as::<_, CatalogRow>(sqlx::AssertSqlSafe(&*sql))
-        .bind(id)
-        .fetch_optional(db.conn())
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "adopt: load catalog entry");
-            ApiError::internal("failed to adopt catalog entry")
-        })?
-        .ok_or(
-            ApiError::not_found("catalog entry not found", ApiErrorCode::McpCatalogEntryNotFound),
-        )?
-        .into();
-    if let Some(package_index) = req.package_index {
-        return adopt_package(&mut db, &entry, package_index, req, &audit_sink).await.map(Json);
-    }
-    if req.launch.is_some() || req.name.is_some() || req.description.is_some() {
-        return Err(ApiError::bad_request("launch, name and description are only valid with package_index")
-            .code(ApiErrorCode::McpLocalServerInvalid));
-    }
+    let entry = load_entry(db.conn(), id).await?;
     let doc = &entry.server_json;
     let remote_index = req.remote_index.unwrap_or(0);
     let hints = doc.catalog_meta().oauth;
@@ -762,121 +765,16 @@ pub async fn adopt_mcp_catalog_entry(
     })?;
 
     Ok(Json(AdoptResult {
-        upstream_id: Some(upstream_id),
-        virtual_server_id: Some(virtual_server_id),
-        local_server_id: None,
+        upstream_id,
+        virtual_server_id,
         slug,
         workspaces_granted,
     }))
 }
 
-/// Adopt one package of an entry as a local server: the command line the
-/// request carries (else the one derived from the package), stored with the
-/// package's secret variables kept valueless, and granted to the workspaces
-/// named.
-async fn adopt_package(
-    db: &mut TenantConn,
-    entry: &McpCatalogEntry,
-    package_index: usize,
-    req: AdoptCatalogEntry,
-    audit_sink: &crate::middleware::AuditDiffSink,
-) -> Result<AdoptResult, ApiError> {
-    let invalid = |msg: String| ApiError::bad_request(msg).code(ApiErrorCode::McpLocalServerInvalid);
-    if req.remote_index.is_some()
-        || req.auth_mode.is_some()
-        || !req.url_variables.is_empty()
-        || !req.fillers.is_empty()
-        || !req.inputs.is_empty()
-        || !req.secret_inputs.is_empty()
-        || req.oauth_client_id.is_some()
-        || req.oauth_client_secret.is_some()
-    {
-        return Err(invalid(
-            "a package is adopted as a local server: remote_index, url_variables, auth_mode, fillers, \
-             inputs, secret_inputs and the OAuth client are only valid for a remote"
-                .to_string(),
-        ));
-    }
-    let doc = &entry.server_json;
-    let views = doc.package_views();
-    let view = views.get(package_index).and_then(Option::as_ref).ok_or_else(|| {
-        invalid(format!(
-            "package_index {package_index} is out of range: the server declares {} package(s)",
-            views.len()
-        ))
-    })?;
-    let prefill = local::prefill(view);
-    let mut launch = match (req.launch, prefill.underived) {
-        (Some(launch), _) => launch,
-        (None, None) => prefill.launch,
-        (None, Some(why)) => return Err(invalid(why.to_string())),
-    };
-    // A variable the package declares secret is one here too, whatever the
-    // request says of it: `validate` then refuses a value for it.
-    launch.keep_secrets(None, &local::secret_env_names(view));
-    launch.validate().map_err(|e| mcp_local::launch_error(&e))?;
-
-    // What the administrator gave is held to the rule as typed; a default
-    // taken from the document is first made to fit the field (a registry
-    // description runs over several lines). One that still fails says which
-    // field to override.
-    let name = match req.name.as_deref() {
-        Some(name) => name.to_string(),
-        None => mcp_local::default_name(doc.display_name()),
-    };
-    mcp_local::validate_name(&name)?;
-    let description = match req.description.as_deref() {
-        Some(d) => d.trim().to_string(),
-        None => mcp_local::default_description(&doc.description),
-    };
-    let description = Some(description.as_str()).filter(|d| !d.is_empty());
-    mcp_local::validate_description(description)?;
-    // A slug the administrator chose is theirs: taken, it is refused. Only a
-    // slug derived here is moved to a free one.
-    let slug = match req.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => {
-            mcp_local::validate_slug(s)?;
-            mcp_local::refuse_taken_slug(db.conn(), s).await?;
-            s.to_string()
-        }
-        None => free_local_slug(db, &slugify(&name)).await?,
-    };
-    let tenant_id = db.tenant_uuid();
-
-    let fail = |e: sqlx::Error| {
-        tracing::error!(error = %e, "adopt package");
-        ApiError::internal("failed to adopt catalog entry")
-    };
-    let mut tx = db.conn().begin().await.map_err(fail)?;
-    let server = mcp_local::insert_local_server(
-        &mut tx,
-        tenant_id,
-        mcp_local::NewLocalServer {
-            slug: &slug,
-            name: &name,
-            description,
-            launch: &launch,
-            catalog_entry_id: Some(entry.id),
-            enabled: true,
-        },
-    )
-    .await?;
-    let workspaces_granted = mcp_local::grant_to_workspaces(&mut tx, tenant_id, server.id, &req.workspace_ids).await?;
-    tx.commit().await.map_err(fail)?;
-    audit_sink.record(None::<&mcp_local::McpLocalServer>, Some(&server));
-
-    Ok(AdoptResult {
-        upstream_id: None,
-        virtual_server_id: None,
-        local_server_id: Some(server.id),
-        slug: server.slug,
-        workspaces_granted,
-    })
-}
-
 /// `base`, then `base-2`, `base-3`, … (capped at the 31-char slug length):
 /// the first one [`mcp_local::slug_is_taken`] says is free, if any of fifty is.
-async fn first_free_slug(db: &mut TenantConn, base: &str) -> Result<Option<String>, ApiError> {
+async fn first_free_slug(conn: &mut Scoped, base: &str) -> Result<Option<String>, ApiError> {
     for n in 1..=50 {
         let candidate = if n == 1 {
             base.to_string()
@@ -885,7 +783,7 @@ async fn first_free_slug(db: &mut TenantConn, base: &str) -> Result<Option<Strin
             let head: String = base.chars().take(31 - suffix.len()).collect();
             format!("{}{suffix}", head.trim_end_matches('-'))
         };
-        if !mcp_local::slug_is_taken(db.conn(), &candidate).await? {
+        if !mcp_local::slug_is_taken(conn, &candidate).await? {
             return Ok(Some(candidate));
         }
     }
@@ -894,17 +792,17 @@ async fn first_free_slug(db: &mut TenantConn, base: &str) -> Result<Option<Strin
 
 /// A free slug for a new endpoint, from `base`.
 async fn unique_slug(db: &mut TenantConn, base: &str) -> Result<String, ApiError> {
-    first_free_slug(db, base).await?.ok_or_else(|| {
+    first_free_slug(db.conn(), base).await?.ok_or_else(|| {
         ApiError::bad_request("could not derive a free slug — pass one explicitly")
             .code(ApiErrorCode::McpVirtualServerSlugTaken)
     })
 }
 
-/// A free slug for a new local server, from a `base` the server derived.
-async fn free_local_slug(db: &mut TenantConn, base: &str) -> Result<String, ApiError> {
-    first_free_slug(db, base)
+/// A free slug for a new local server called `name`.
+pub(super) async fn free_slug(conn: &mut Scoped, name: &str) -> Result<String, ApiError> {
+    first_free_slug(conn, &slugify(name))
         .await?
-        .ok_or_else(|| mcp_local::slug_taken("could not derive a free slug for the local server — pass one explicitly"))
+        .ok_or_else(|| mcp_local::slug_taken("could not derive a free slug for the local server: add it by hand first"))
 }
 
 /// Find a free upstream name from `base`, appending ` (2)`, ` (3)`, … on

@@ -58,6 +58,8 @@ If you need to install or maintain the service, see the [Operator Guide](OPERATO
   - [Remote MCP servers](#remote-mcp-servers)
   - [Search and call: many MCP tools in one connection](#search-and-call-many-mcp-tools-in-one-connection)
   - [Run code: one program for many tool calls](#run-code-one-program-for-many-tool-calls)
+  - [Skills and local servers you trust](#skills-and-local-servers-you-trust)
+  - [Access requests](#access-requests)
   - [Local MCP servers](#local-mcp-servers)
   - [5b. A2A gateway — Gateways → A2A page](#5b-a2a-gateway--gateways--a2a-page)
   - [Web search and fetch](#web-search-and-fetch)
@@ -413,7 +415,8 @@ provider is what you grant to a workspace.
 1. Open **Default** for a first test. Choose **+ New Workspace** if a team needs different
    permissions, limits or policies.
 2. Open **Access**. Under **LLM providers**, choose **+ Add** and select the downstream provider.
-   Grant **MCP servers**, **Local MCP servers** and **A2A agents** separately.
+   Grant **MCP servers** and **A2A agents** separately. Local MCP servers and skills come from the
+   workspace's profile ([Skills and local servers you trust](#skills-and-local-servers-you-trust)).
    If a team uses many MCP tools, set its MCP servers to **Search and call**
    ([why and how](#search-and-call-many-mcp-tools-in-one-connection)). For work that needs many
    tool calls, you can also let models
@@ -490,6 +493,8 @@ Open **Configuration → Gateways**. Choose the kind of work your team needs.
 |---|---|
 | Call tools on a remote server | In **MCP**, adopt a catalog entry or connect a server and create a virtual endpoint. [Configure remote tools](#remote-mcp-servers). |
 | Run a tool on a developer's computer | Review the command before offering a [local MCP server](#local-mcp-servers). |
+| Decide which skills and local servers developers may use | Approve them in a profile. See [Skills and local servers you trust](#skills-and-local-servers-you-trust). |
+| Answer what developers ask for | Open **Governance → Access requests**. See [Access requests](#access-requests). |
 | Delegate a task to another agent | Register its card under **A2A**. See [Remote agents](#5b-a2a-gateway--gateways--a2a-page). |
 
 MCP stands for Model Context Protocol. A virtual server gives clients one address for tools
@@ -3239,17 +3244,113 @@ The same happens when you turn the switch off while people work: their agents co
   ([Operator Guide](OPERATOR_GUIDE.md#memory-for-models-programs)).
 - The client uses the workspace's shared connection, not a server's own address.
 
+### Skills and local servers you trust
+
+**The idea.** A **skill** is a folder of instructions, sometimes with scripts, that an AI tool loads by itself. A local MCP server is a program that the tool starts. Both can come from anywhere, and both act with the developer's rights. Here you decide which ones your developers' tools may run with. `ssai run` checks them each time it starts a tool, in every sandbox and without one.
+
+**Example.** Your developers use many skills from the internet. You approve the ten you read, you leave the mode on **Guided**, and `ssai` names every other skill to the developer who has it.
+
+Open **Governance → Skills & local MCP**. It has four tabs:
+
+| Tab | What it holds |
+|---|---|
+| **Profiles** | What each workspace may use. A workspace with no profile of its own follows the Default |
+| **Skill library** | The skills your organization knows, each with its versions. Being in the library approves nothing |
+| **MCP library** | The local MCP servers: yours, then widely used ones to choose from. Being in the library approves nothing |
+| **Blocked** | What never starts, in every workspace |
+
+The Skill library starts with 25 well-known skills, and the MCP library with 25 widely used local servers. They are suggestions: nothing is approved until you do it.
+
+#### Choose a mode
+
+A profile has one mode for skills and one for local MCP servers.
+
+| Mode | What is not approved |
+|---|---|
+| **Open** | runs, and nothing is said |
+| **Guided** (at the start) | runs, and `ssai` names it until the developer trusts it or you approve it |
+| **Locked** | does not run: `ssai run` stops and says what to remove or to ask for |
+
+What you block never starts, in every mode, even when a developer trusts it.
+
+A change reaches a developer at their next `ssai run`: it asks the gateway at every start. `ssai sync`, `ssai skills` and `ssai mcp` ask too.
+
+In **Locked**, a skill is approved one version at a time. The skills in a project's own repository count too: approve them, or the project's tools do not start.
+
+#### Approve a skill
+
+1. Open **Skill library**. Find the skill, or choose **Add a skill** and give the address of its folder on GitHub, or a ZIP file.
+2. Open its card. You see its files, and what deserves a look: scripts, commands, links, hidden characters. Its text is shown as it is.
+3. Choose the profile, then how its developers get it:
+
+| Choice | What happens |
+|---|---|
+| **Available** | each developer adds it with `ssai skills add <name>` |
+| **Installed for everyone** | `ssai sync` writes it on each developer's computer |
+
+4. Choose **Approve**.
+
+You approve the exact files you saw. If one character changes, it is another version, and it is not approved. For a later version, add the skill again from the same address: the profile tells you that the library holds a later version, and the skill's card shows what changed. The approved version stays until you approve the new one.
+
+A profile holds one skill of each name. If you approve a developer's request for a skill of a name that is approved already, the new one takes its place. The request tells you when the approved one comes from another source.
+
+**A command of a project** is one `.md` file, for example `.claude/commands/ship.md`. You can approve it like a skill, under the name `ship.md`. It is approved where the project has it. It cannot be installed for everyone.
+
+`ssai` writes an installed skill in `~/.agents/skills`, and in `~/.claude/skills` for Claude Code. Aider and Open Code Review read no skills. A folder of the same name that was there first is kept, and the developer is told. When you remove the approval, the next `ssai sync` removes what it wrote. It also removes it when no tool is set up for the workspace any more.
+
+#### Approve a local server
+
+A server is approved in the same profile as the skills:
+
+1. Open **MCP library**. Find the server, or choose **Add server** and type its command ([Local MCP servers](#local-mcp-servers)).
+2. Open its card. You see the command it starts on the developer's computer, and the variables that each developer fills. To change the command first, choose **Change it first**.
+3. Choose the profile, then how its developers get it: **Available** means each developer selects it, and **Installed for everyone** means `ssai sync` writes it in every tool that can start one.
+4. Choose **Approve**. A proposed server then becomes one of yours.
+
+A developer's own copy of an approved server is accepted when it starts the same command, with the same names of variables. It is not accepted when the project makes that command run other code: its own copy of the package in `node_modules`, or a file such as `.npmrc` that names another registry.
+
+Some variables can make a program run other code, for example `NODE_OPTIONS`, `PATH` or `npm_config_registry`. If an approved server has one, set its value yourself. While the developer fills it in, `ssai run` does not count the server as approved. A request shows you the names of the variables, and `ssai request` refuses these.
+
+#### Block
+
+On **Blocked**, choose **Block something**. Block a skill by its name, or one version of it from its review. Block a local server by its package, at every version, or from its card in the MCP library. When the card's command names no known package, this exact command is blocked. The tool does not start until the developer removes it. A blocked server is no longer offered to anybody, also where a profile approves it.
+
+#### What this does not do
+
+- It checks when a tool starts with `ssai run`. A tool that is started directly is not checked. To make sure that `ssai run` is used, [ask for the sandbox](#ask-for-the-sandbox).
+- A skill that arrives while a tool is running is named when the tool stops, and checked at the next start.
+- A developer can have tools set up for two workspaces of your organization on one computer. A skill that one workspace installed there is accepted in the runs of the other, because every tool reads the same folder.
+- Python keeps compiled files (`__pycache__`) beside a skill's scripts. They are not part of what you approve, so `ssai run` deletes them from approved skills before a tool starts. Python makes them again.
+- An approval says that you accept these files. It does not prove that they are safe: a text can ask an agent to do harm.
+
+### Access requests
+
+**The idea.** A developer who needs a website, a skill or a local server asks from the terminal. You answer in the console, and your answer changes the workspace's profile at once.
+
+**Example.** Dana's build needs a download server. She runs `ssai request network downloads.example.com --reason "the build downloads its tools there"`. You approve it for the workspace. Her next `ssai run` reaches it.
+
+Open **Governance → Access requests**: **Pending** shows the requests that wait for you. The dashboard **Overview** has an **Access requests** tile with their number and the age of the oldest one; select it to open the page. Administrators also get one notification a day while requests wait.
+
+| Request | What you can approve |
+|---|---|
+| **Network** | the destinations for every run of the workspace, only in a network profile that the developer chooses, or in a destination list you have |
+| **Skill** | the exact files that were sent; choose **Read its files** first |
+| **Local MCP server** | the command that was sent; the values of its variables are never sent |
+
+An approval changes the profile of the workspace. The request tells you which other workspaces use the same profile, because they get it too. **Decline** needs no change: the developer reads your message in `ssai request`, and a declined skill's files are deleted.
+
+An automation key cannot ask, and cannot read the requests.
+
 ### Local MCP servers
 
 **The idea.** A local server runs on the developer’s computer. Review the command and its source before making it available to a team.
 
-**Example.** If a tool needs local project files, offer its command to a workspace and check which clients can run it.
+**Example.** If a tool needs local project files, offer its command in a team's profile and check which clients can run it.
 
-**Local MCP servers** — the **Local Servers** tab. Some MCP servers do not live at an address:
+**Local MCP servers** are in **Governance → Skills & local MCP → MCP library**. Some MCP servers do not live at an address:
 they run on the developer's own machine, started by the developer's client (a browser driver, a
-repository indexer, an in-house tool). You keep them in the same place as the others, with the
-same lifecycle: describe one, grant it to workspaces, and it is written into each member's client
-configuration.
+repository indexer, an in-house tool). You keep them beside the skills: describe one, approve it in a
+[Skills & local MCP profile](#skills-and-local-servers-you-trust), and it is written into the client configurations of the developers whose workspace uses that profile.
 
 - **What you store is a command line**: the command, its arguments, and its environment variables.
   Anything the developer's machine can start is a local server — a program on the `PATH`, a
@@ -3263,7 +3364,7 @@ configuration.
   with uv; nothing installs them for the developer. On Windows some clients cannot start `npx` or
   `uvx` directly and need the command wrapped (`cmd` with `/c npx …`): give Windows developers a
   server of their own with that command, or have them edit the written entry.
-- **Add one by hand** with **New local server** — type the command, its arguments and its variables
+- **Add one by hand** with **Add server** — type the command, its arguments and its variables
   row by row, or paste a whole command line (`LOG_LEVEL=info npx -y some-server --port 8080`) into
   **Paste a command line** and let the form split it into those rows, which stay editable.
 
@@ -3271,27 +3372,26 @@ configuration.
   `&&`, `;`, a redirection, `$(…)`, a comment — is refused and changes nothing, because nothing
   goes through a shell on the developer's machine.
 
-  Or add one **from the catalog**: a catalog entry whose `server.json` declares `packages` offers
-  **Add as local server** for each package. Adopting a package only prefills the form, and only
-  what is safe to derive from someone else's document.
+  Or choose a **proposed one**: an entry whose `server.json` declares `packages` has a card in the
+  library. Its command is prepared only from what is safe to derive from someone else's document.
 
   An npm package becomes `npx -y <package>@<version>` and a PyPI package `uvx <package>==<version>`,
   followed by the package's own fixed arguments (a flag with no value is written as the flag).
 
   Its environment variables are prefilled too: one with a fixed value keeps it, a required one with
   none is left for each developer, and an optional one with none is left out. Any other package
-  opens the same form with the command empty and a line saying why, and you type it: a container
+  has no command, its card says why, and you choose **Type its command**: a container
   image, a NuGet or MCPB package, one that pins no version, one that does not run over stdio, one
   that names its own program to run instead of `npx` / `uvx` or passes arguments to the runner
   itself (they decide what it runs), one with an argument left to the user, and one whose values
   hold text a client would expand (`$…`, `{env:…}`, a backtick).
 
-  You can edit the name and the slug before adopting; a slug you choose that is already in use is
+  With **Change it first** you can edit the name and the slug too; a slug you choose that is already in use is
   refused, while one derived for you is made unique. Paste a `server.json` from the MCP Registry
-  with **New entry** to get such an entry; a document may declare a remote address, packages, or
-  both, and one with neither is refused.
+  with **Import server.json** to get such an entry; a document may declare a remote address, packages,
+  or both, and one with neither is refused. One with an address is also in the catalog of **Gateways → MCP**.
 
-  The shipped catalog lists servers reached at an address only.
+  The library proposes 25 widely used local servers. None is offered to anybody until you approve it.
 - **No secret goes through the gateway to a configuration file.** An environment variable either
   holds a plain value you set (a log level, a region), or is **left for each developer**: their
   configuration is written with a `<paste-your-…-here>` placeholder, they replace it with their
@@ -3304,17 +3404,17 @@ configuration.
   Removing the variable removes the mark with it. The mark guards against a mistake; it does not
   stop an administrator from typing a secret into another field, so do not. Values a developer
   supplies live in the environment only; arguments are always fixed.
-- **Grant it** when you create or adopt it (**Grant to workspaces**), or later on the workspace page
-  under **Local MCP servers**, exactly like an MCP endpoint; the Local Servers list shows the
-  workspaces each server is granted to.
+- **Give it to developers** by approving it in a profile, from its card, when you create it, or in the
+  profile itself. The card shows the profiles that approve the server. **Available** lets each developer select it; **Installed for everyone** writes it into
+  every tool that can start one.
 
-  The Agent and Inline AI workspaces cannot be granted one: they have no developers. Members of a
-  granted workspace see the server in the portal Quickstart, below the gateway's servers and
+  The Agent and Inline AI workspaces get none: they have no developers. Members of a workspace that
+  uses the profile see the server in the portal Quickstart, below the gateway's servers and
   marked as running on their machine, with its whole command line (your environment values
   included); `ssai provision` proposes it too.
 
   A setup that gets only local servers needs no gateway key, and none is created for it.
-- **Turning one off, revoking its grant or deleting it reaches each developer at their next `ssai
+- **Turning one off, removing it from the profile or deleting it reaches each developer at their next `ssai
   sync`**: the whole entry is removed from the client configurations the CLI wrote — the value the
   developer pasted into it included — the sync says which server was removed, and everything else
   in those configurations is kept (a client set up for MCP servers only, whose last server this
@@ -5866,7 +5966,7 @@ Open a profile to edit it:
     once and every preset and profile naming it follows.
 
     The list and the preset may share a name — one is a list, the other a profile. Developers see it
-    on their next `ssai sync`, or within the hour on their next run or `ssai network` command:
+    on their next run, `ssai sync` or `ssai network` command:
     `ssai network show corp-internal` prints what it allows, and their own profiles can build on
     it ([Portal Guide § Network profiles in depth](PORTAL_GUIDE.md#network-profiles-in-depth)).
   - **Let developers add their own network profiles** (on by default) — a developer may keep
@@ -5910,7 +6010,7 @@ Open a profile to edit it:
 
   A project's own file replaces all of it; without either, the run is refused and names the file to
   write. The sandbox adds the tool to the image itself, as for any image. A developer's machine
-  picks a change up on its next `ssai sync`, or on its own within the hour, and asks for `ssai
+  picks a change up on its next `ssai run` or `ssai sync`, and asks for `ssai
   sandbox prepare` before pulling a new image.
 
   These settings apply to the workspaces on this profile. `ssai` enforces these on the developer's
@@ -5997,8 +6097,7 @@ Open a profile to edit it:
 
   A copy of a profile keeps the switch; a profile reset to the seed has it on.
 
-The developers' CLI picks a change up on its next `ssai sync`, or on its next `ssai run` once its
-copy is an hour old. A CLI that has never received the settings — or, just updated, holds only an earlier release's copy —
+The developers' CLI picks a change up on its next `ssai run` or `ssai sync`. A CLI that has never received the settings — or, just updated, holds only an earlier release's copy —
 and cannot reach the gateway runs
 with the gateway as its only destination, and cannot apply the client and sandbox requirements until
 it reaches it — nor can the tool reach its model.
@@ -6276,6 +6375,8 @@ Portal pages use `/portal/t/acme/`.
 | Governance | Experts | `/experts` | Expert definitions, prompts, memory, agent control |
 | Governance | Portal & clients | `/client-access` | Per workspace: the clients the portal and CLI offer; what the developers' sandbox may reach |
 | Governance | Destinations | `/destinations` | Destination lists the sandbox and the Web tool attach as allow or block |
+| Governance | Skills & local MCP | `/skills` | Per workspace: the skills and local MCP servers developers' tools may run with; the skill library; what is blocked |
+| Governance | Access requests | `/access-requests` | What developers ask for from the terminal, and your answers |
 | Governance | Session export | `/export` | Which sessions are sent to another product, where, and what was sent |
 | Configuration | Clients | `/clients` | Detect AI apps hitting the gateway; per-application quickstart profiles |
 | Configuration | Gateways → LLM | `/gateways/llm` | Upstream servers, model sync, downstream routes, pricing, aliases |

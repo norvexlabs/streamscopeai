@@ -82,15 +82,37 @@ impl Trail {
         }
     }
 
-    fn backlog(self) -> &'static AtomicUsize {
-        static BACKLOG: [AtomicUsize; Trail::ALL.len()] = [const { AtomicUsize::new(0) }; Trail::ALL.len()];
-        &BACKLOG[self.index()]
+    fn queue(self) -> &'static TrailQueue {
+        &trail_queues()[self.index()]
     }
+}
 
-    fn writers(self) -> &'static Semaphore {
-        static OPEN: [Semaphore; Trail::ALL.len()] = [const { Semaphore::const_new(WRITERS) }; Trail::ALL.len()];
-        &OPEN[self.index()]
-    }
+/// One trail's rows on their way to the database.
+struct TrailQueue {
+    /// Rows being written or waiting to be.
+    backlog: AtomicUsize,
+    /// Turns to write one.
+    writers: Semaphore,
+}
+
+type TrailQueues = [TrailQueue; Trail::ALL.len()];
+
+const fn new_queues() -> TrailQueues {
+    [const { TrailQueue { backlog: AtomicUsize::new(0), writers: Semaphore::const_new(WRITERS) } }; Trail::ALL.len()]
+}
+
+#[cfg(not(test))]
+fn trail_queues() -> &'static TrailQueues {
+    static QUEUES: TrailQueues = new_queues();
+    &QUEUES
+}
+
+/// Each test thread has queues of its own: a test that fills one, or runs on a paused
+/// clock, must not meet the rows of another test.
+#[cfg(test)]
+fn trail_queues() -> &'static TrailQueues {
+    thread_local!(static QUEUES: &'static TrailQueues = Box::leak(Box::new(new_queues())));
+    QUEUES.with(|q| *q)
 }
 
 /// What makes a row the same row on every attempt: its key and its time, both
@@ -109,19 +131,20 @@ impl RowStamp {
 }
 
 /// One of a trail's rows being written, for as long as it is held.
-struct InBacklog(Trail);
+struct InBacklog(&'static AtomicUsize);
 
 impl InBacklog {
     /// Join `trail`'s backlog, and say whether it was full already.
     fn join(trail: Trail) -> (Self, bool) {
-        let before = trail.backlog().fetch_add(1, Ordering::Relaxed);
-        (Self(trail), before >= BACKLOG_MAX)
+        let backlog = &trail.queue().backlog;
+        let before = backlog.fetch_add(1, Ordering::Relaxed);
+        (Self(backlog), before >= BACKLOG_MAX)
     }
 }
 
 impl Drop for InBacklog {
     fn drop(&mut self) {
-        self.0.backlog().fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -193,7 +216,7 @@ impl RowWrite {
     pub async fn settled(&mut self, attempt: impl Future<Output = Result<(), sqlx::Error>>) -> bool {
         // The turn is waited for within the same bound, and given back before the pause.
         let left = GIVE_UP_AFTER.saturating_sub(self.started.elapsed());
-        let Ok(writer) = tokio::time::timeout(left, self.trail.writers().acquire()).await else {
+        let Ok(writer) = tokio::time::timeout(left, self.trail.queue().writers.acquire()).await else {
             lost(self.trail, self.request_id, "the rows before it were not written in time");
             return true;
         };
@@ -935,8 +958,6 @@ pub(crate) const ADMIN_ACTION_OVERRIDES: &[(Method, &str, &str)] = &[
     (Method::POST, "/workspaces/{id}/mcp-servers", "workspaces.grant_mcp_access"),
     (Method::PATCH, "/workspaces/{id}/mcp-servers/{server_id}", "workspaces.update_mcp_access"),
     (Method::DELETE, "/workspaces/{id}/mcp-servers/{server_id}", "workspaces.revoke_mcp_access"),
-    (Method::POST, "/workspaces/{id}/mcp-local-servers", "workspaces.grant_mcp_local_access"),
-    (Method::DELETE, "/workspaces/{id}/mcp-local-servers/{server_id}", "workspaces.revoke_mcp_local_access"),
     (Method::POST, "/workspaces/{id}/a2a-agents", "workspaces.grant_a2a_access"),
     (Method::DELETE, "/workspaces/{id}/a2a-agents/{agent_id}", "workspaces.revoke_a2a_access"),
     // Server batch model ops.
@@ -1003,6 +1024,9 @@ pub(crate) const CONTROL_PLANE_ACTION_OVERRIDES: &[(Method, &str, &str)] = &[
     // --- Portal plane (mounted under /api/v1/portal) ---
     (Method::POST, "/keys/{id}/actions/revoke", "portal_key.revoke"),
     (Method::POST, "/keys", "portal_key.create"),
+    (Method::POST, "/access-requests", "portal_access_request.create"),
+    (Method::POST, "/access-requests/{id}/actions/withdraw", "portal_access_request.withdraw"),
+    (Method::POST, "/access-requests/actions/mark-seen", "portal_access_request.mark_seen"),
     (Method::GET, "/sessions/{id}/export", "portal_session.export"),
     (Method::POST, "/mcp/connections/{upstream_id}/actions/connect", "portal_mcp.connect"),
     (Method::POST, "/mcp/connections/actions/complete", "portal_mcp.complete_connection"),
@@ -1181,7 +1205,12 @@ fn diff_target_table(base: &str) -> Option<(&'static str, &'static str)> {
         "/mcp/virtual-routes" => row("mcp_virtual_routes"),
         "/mcp/oauth-clients" => row("mcp_oauth_clients"),
         "/mcp/catalog" => row("mcp_catalog"),
-        "/mcp/local-servers" => row("mcp_local_servers"),
+        "/local-mcp-servers" => row("mcp_local_servers"),
+        "/local-mcp-blocks" => row("mcp_local_blocks"),
+        "/skill-blocks" => row("skill_blocks"),
+        // A version holds its archive: a content far over a diff. The skill's
+        // own row says what was removed.
+        "/skills" => row("skill_library"),
         "/mcp/issued-tokens" => Some(("oauth_issued_tokens", "jti")),
         "/route-policies" => row("route_policies"),
         "/cache-presets" => row("cache_presets"),
@@ -1680,7 +1709,6 @@ mod tests {
     }
 
     /// The answer waits a moment for its row; past it the row is still written.
-    /// (The admin trail: the test below fills the two others' process-wide backlogs.)
     #[tokio::test(start_paused = true)]
     async fn a_slow_audit_write_outlives_the_answer() {
         let done = Arc::new(tokio::sync::Notify::new());

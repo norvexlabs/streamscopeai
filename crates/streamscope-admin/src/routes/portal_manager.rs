@@ -143,7 +143,7 @@ pub(crate) async fn require_workspace_member(
     Ok(MemberOf { workspace_id })
 }
 
-fn not_a_member() -> ApiError {
+pub(super) fn not_a_member() -> ApiError {
     ApiError::forbidden("you are not a member of this workspace").code(ApiErrorCode::WorkspaceMembershipRequired)
 }
 

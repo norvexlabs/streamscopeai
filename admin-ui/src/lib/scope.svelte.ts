@@ -476,9 +476,9 @@ export function profileLite(p: {
     };
 }
 
-export type ProfileListKind = 'tools' | 'guardrail' | 'transform' | 'expert' | 'client_access' | 'export';
+export type ProfileListKind = 'tools' | 'guardrail' | 'transform' | 'expert' | 'client_access' | 'export' | 'skills_mcp';
 
-const PROFILE_LIST_KINDS: readonly ProfileListKind[] = ['tools', 'guardrail', 'transform', 'expert', 'client_access', 'export'];
+const PROFILE_LIST_KINDS: readonly ProfileListKind[] = ['tools', 'guardrail', 'transform', 'expert', 'client_access', 'export', 'skills_mcp'];
 
 /** A read of one profile list: its order among that kind's reads, and the
  *  tenant it asked for. */
@@ -500,15 +500,17 @@ class ProfileLists {
         expert: new TenantHeld<ProfileLite[]>([]),
         client_access: new TenantHeld<ProfileLite[]>([]),
         export: new TenantHeld<ProfileLite[]>([]),
+        skills_mcp: new TenantHeld<ProfileLite[]>([]),
     };
-    readonly #reads: Record<ProfileListKind, number> = { tools: 0, guardrail: 0, transform: 0, expert: 0, client_access: 0, export: 0 };
-    readonly #landed: Record<ProfileListKind, number> = { tools: 0, guardrail: 0, transform: 0, expert: 0, client_access: 0, export: 0 };
+    readonly #reads: Record<ProfileListKind, number> = { tools: 0, guardrail: 0, transform: 0, expert: 0, client_access: 0, export: 0, skills_mcp: 0 };
+    readonly #landed: Record<ProfileListKind, number> = { tools: 0, guardrail: 0, transform: 0, expert: 0, client_access: 0, export: 0, skills_mcp: 0 };
 
     get tools(): ProfileLite[] { return this.#lists.tools.value; }
     get guardrail(): ProfileLite[] { return this.#lists.guardrail.value; }
     get transform(): ProfileLite[] { return this.#lists.transform.value; }
     get expert(): ProfileLite[] { return this.#lists.expert.value; }
     get clientAccess(): ProfileLite[] { return this.#lists.client_access.value; }
+    get skillsMcp(): ProfileLite[] { return this.#lists.skills_mcp.value; }
     get sessionExport(): ProfileLite[] { return this.#lists.export.value; }
 
     begin(kind: ProfileListKind): ProfileRead {

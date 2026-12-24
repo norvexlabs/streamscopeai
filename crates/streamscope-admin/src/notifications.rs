@@ -62,6 +62,9 @@ pub enum NotificationKind {
     /// ([`crate::key_maker`]). One per maker; the Dashboard's tile and the Keys
     /// page list them until each is rotated or revoked.
     KeyMakerLeft,
+    /// Developers asked for access ([`crate::routes::access_requests`]). One a
+    /// day for the organisation, whose count grows.
+    AccessRequested,
 }
 
 impl NotificationKind {
@@ -79,6 +82,7 @@ impl NotificationKind {
             NotificationKind::EdgeSyncRowsDropped => "edge_sync_rows_dropped",
             NotificationKind::McpUpstreamUnusable => "mcp_upstream_unusable",
             NotificationKind::KeyMakerLeft => "key_maker_left",
+            NotificationKind::AccessRequested => "access_requested",
         }
     }
 
@@ -95,7 +99,7 @@ impl NotificationKind {
             | NotificationKind::EdgeSyncRowsDropped
             | NotificationKind::McpUpstreamUnusable
             | NotificationKind::KeyMakerLeft => 1,
-            NotificationKind::UpstreamRecovered => 0,
+            NotificationKind::UpstreamRecovered | NotificationKind::AccessRequested => 0,
         }
     }
 }

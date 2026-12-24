@@ -286,6 +286,9 @@ pub struct CatalogMeta {
     /// generated; absent when it was not probed (a templated URL names no host).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub liveness: Option<String>,
+    /// What an administrator should know before anything else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<CatalogTool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

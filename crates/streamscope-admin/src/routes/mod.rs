@@ -6,6 +6,7 @@
 //! - **edge nodes**: the edge node registry (the edge protocol itself is `edge_v2`)
 
 pub mod a2a;
+pub mod access_requests;
 pub mod activity;
 pub mod admin_audit;
 pub mod admin_auth;
@@ -68,6 +69,8 @@ pub mod catalog;
 pub(crate) mod stored_secret;
 pub mod service_accounts;
 pub mod settings;
+pub mod skills;
+pub mod skills_mcp_profiles;
 pub mod tenants;
 pub mod tool_field_profiles;
 pub mod profiles;
@@ -912,8 +915,9 @@ pub enum ApiErrorCode {
     /// One client config was asked for an MCP endpoint and a local MCP server
     /// with the same slug: it holds one entry per slug. Append-only.
     McpServerSlugClash,
-    /// A local MCP server granted to the Agent or the Inline AI workspace,
-    /// which have no developers to hand it to. Append-only.
+    /// Not sent any more: a local MCP server is approved in a profile, never
+    /// granted to a workspace. Append-only.
+    #[allow(dead_code)]
     McpLocalServerWorkspaceIneligible,
     /// An edit naming another slug for a local MCP server: the slug is fixed
     /// at creation. Append-only.
@@ -1086,6 +1090,38 @@ pub enum ApiErrorCode {
     /// The question cannot be deleted: something asks it, which the message
     /// names. Append-only.
     QuestionInUse,
+    /// No access request with that id the caller may see. Append-only.
+    AccessRequestNotFound,
+    /// What is asked for, or its reason or answer, cannot be sent. Append-only.
+    AccessRequestInvalid,
+    /// The caller has the same request open. Append-only.
+    AccessRequestExists,
+    /// Too many requests open, or made in a day. Append-only.
+    AccessRequestLimit,
+    /// The request was answered or withdrawn already. Append-only.
+    AccessRequestDecided,
+    /// An automation key asked for access. Append-only.
+    AccessRequestNeedsPerson,
+    /// The list chosen for an approval is one the workspace's profile blocks.
+    /// Append-only.
+    AccessRequestListBlocks,
+    /// No such skill, version of one, file in it or block. Append-only.
+    SkillNotFound,
+    /// What was given is not a skill, or a profile cannot approve it so; the
+    /// message says why. Append-only.
+    SkillInvalid,
+    /// The version is known by its source alone: fetch it first. Append-only.
+    SkillNotFetched,
+    /// The profile is not in the state the change was made from.
+    ProfileChanged,
+    /// The source gives other files than the version's hash names. Append-only.
+    SkillSourceChanged,
+    /// The repository could not be fetched. Append-only.
+    SkillSourceUnreachable,
+    /// The skill is blocked already. Append-only.
+    SkillBlockExists,
+    /// The local MCP server is blocked already. Append-only.
+    McpLocalBlockExists,
 }
 
 /// Structured error response body matching the proxy's `ErrorResponse` format.
@@ -3033,7 +3069,7 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
             "/mcp/upstreams/{id}/connections/{user_id}",
             axum::routing::delete(mcp::delete_mcp_upstream_connection),
         )
-        // MCP server catalog — browse `server.json` entries; adopt a remote or a package.
+        // MCP server catalog — browse `server.json` entries; adopt a remote.
         .route(
             "/mcp/catalog",
             get(mcp_catalog::list_mcp_catalog).post(mcp_catalog::create_mcp_catalog_entry),
@@ -3057,11 +3093,11 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
         )
         // Local MCP servers — command lines a developer's machine starts.
         .route(
-            "/mcp/local-servers",
+            "/local-mcp-servers",
             get(mcp_local::list_mcp_local_servers).post(mcp_local::create_mcp_local_server),
         )
         .route(
-            "/mcp/local-servers/{id}",
+            "/local-mcp-servers/{id}",
             get(mcp_local::get_mcp_local_server)
                 .patch(mcp_local::update_mcp_local_server)
                 .delete(mcp_local::delete_mcp_local_server),
@@ -3093,6 +3129,29 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
             "/tool-rule-detectors",
             get(tool_rules::list_tool_rule_detectors),
         )
+        .route("/skills", get(skills::list))
+        .route("/skills/actions/import", post(skills::import))
+        .route("/skills/actions/upload", post(skills::upload))
+        .route("/skills/{id}", get(skills::get_one).delete(skills::delete))
+        .route("/skill-versions/{id}", get(skills::review))
+        .route("/skill-versions/{id}/file", get(skills::file))
+        .route("/skill-versions/{id}/actions/fetch", post(skills::fetch_version))
+        .route("/skill-blocks", get(skills::list_blocks).post(skills::create_block))
+        .route("/skill-blocks/{id}", axum::routing::delete(skills::delete_block))
+        .route(
+            "/local-mcp-blocks",
+            get(skills_mcp_profiles::list_server_blocks).post(skills_mcp_profiles::create_server_block),
+        )
+        .route("/local-mcp-blocks/{id}", axum::routing::delete(skills_mcp_profiles::delete_server_block))
+        .route(
+            "/profiles/{id}/skills-mcp",
+            get(skills_mcp_profiles::get_content).patch(skills_mcp_profiles::update_content),
+        )
+        .route("/profiles/{id}/skills-mcp/actions/approve", post(skills_mcp_profiles::approve))
+        .route("/access-requests", get(access_requests::list))
+        .route("/access-requests/{id}", get(access_requests::get_one))
+        .route("/access-requests/{id}/actions/approve", post(access_requests::approve))
+        .route("/access-requests/{id}/actions/decline", post(access_requests::decline))
         // Destination lists — the static `actions/reset` segment precedes `{id}`.
         .route(
             "/destination-lists/actions/reset",
@@ -3289,7 +3348,7 @@ pub fn portal_router() -> Router<Arc<AdminState>> {
         .route("/stats", get(portal::my_stats))
         // --- MCP self-service ---
         .route("/mcp/virtual-servers", get(portal_mcp::list_virtual_servers))
-        .route("/mcp/local-servers", get(portal_mcp::list_local_servers))
+        .route("/local-mcp-servers", get(portal_mcp::list_local_servers))
         // --- MCP per-user OAuth connections ---
         .route("/mcp/connections", get(portal_mcp_connections::list_connections))
         .route(
@@ -3320,6 +3379,12 @@ pub fn portal_router() -> Router<Arc<AdminState>> {
         .route("/provision/actions/bundle", post(provision::bundle))
         .route("/client-access", get(provision::client_access))
         .route("/run-keys/actions/issue", post(run_keys::create_run_key))
+        .route("/skills/approved-files", get(skills_mcp_profiles::approved_files))
+        // --- What the caller asks their administrators for ---
+        .route("/access-requests", get(access_requests::list_mine).post(access_requests::create))
+        .route("/access-requests/actions/request-skill", post(access_requests::request_skill))
+        .route("/access-requests/actions/mark-seen", post(access_requests::mark_seen))
+        .route("/access-requests/{id}/actions/withdraw", post(access_requests::withdraw))
         // --- Workspace manager (elevated workspace role) ---
         .route(
             "/workspaces/{id}/members",

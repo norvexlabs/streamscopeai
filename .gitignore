@@ -72,3 +72,6 @@ __pycache__/
 /deploy/opentofu/**/terraform.rc
 /deploy/opentofu/**/.tofurc
 /deploy/opentofu/**/tofu.rc
+
+# what the message compiler caches
+admin-ui/project.inlang/cache/

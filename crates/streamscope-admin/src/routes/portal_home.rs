@@ -78,6 +78,9 @@ pub struct PortalHome {
     /// not a dotted number, and one on an OS whose served binary does not
     /// carry `cli_version` (`ssai update` would not bring it) are not listed.
     pub cli_updates: Vec<PortalCliHost>,
+    /// How many answers to the caller's access requests they were not shown
+    /// yet, in every workspace.
+    pub unseen_answers: i64,
     /// The caller's own LLM traffic since 00:00 UTC.
     pub today: PortalSpendWindow,
     /// The caller's own LLM traffic over the last 7 UTC days, today included:
@@ -247,6 +250,12 @@ pub async fn home(
         served
     };
 
+    // A hint too.
+    let unseen_answers = super::access_requests::unseen_answers(db.conn(), user.user_id).await.unwrap_or_else(|e| {
+        tracing::warn!("portal home: access requests: {e}");
+        0
+    });
+
     // Spend: the caller's own rows (no workspace widening), the population
     // the API keys page's per-key figures count, per UTC day over the strip.
     let own = PortalDataScope::resolve(db.conn(), &user, None).await?;
@@ -340,6 +349,7 @@ pub async fn home(
         mcp_sign_in_total,
         cli_version,
         cli_updates,
+        unseen_answers,
         today: strip.today,
         last_7_days_drill_down: (!hidden.hides(super::portal_pages::PortalPage::Requests)).then(|| {
             super::drill::DrillDown::portal_requests(

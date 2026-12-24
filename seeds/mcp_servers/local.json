@@ -1,0 +1,946 @@
+[
+  {
+    "source": "local-packages",
+    "source_name": "local:@playwright/mcp",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "com.microsoft/playwright-mcp",
+      "description": "Drive a browser: open pages, click, fill, read",
+      "version": "0.0.88",
+      "title": "Playwright",
+      "repository": {
+        "url": "https://github.com/microsoft/playwright-mcp",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "@playwright/mcp",
+          "version": "0.0.88",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          }
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Browser",
+          "warning": "It starts a browser on the machine. In a container, use an image that has one."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:chrome-devtools-mcp",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "com.google.chrome/devtools-mcp",
+      "description": "Inspect and measure a page in Chrome",
+      "version": "1.17.0",
+      "title": "Chrome DevTools",
+      "repository": {
+        "url": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "chrome-devtools-mcp",
+          "version": "1.17.0",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          },
+          "packageArguments": [
+            {
+              "type": "named",
+              "name": "--no-usage-statistics"
+            }
+          ]
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Browser",
+          "warning": "It starts a browser on the machine. In a container, use an image that has one."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:@upstash/context7-mcp",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "com.upstash/context7",
+      "description": "Current documentation of libraries",
+      "version": "4.9.19",
+      "title": "Context7",
+      "repository": {
+        "url": "https://github.com/upstash/context7",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "@upstash/context7-mcp",
+          "version": "4.9.19",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          }
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Documentation",
+          "warning": "What the developer asks is sent to Context7. The registry holds no proof of where this package was built."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:@modelcontextprotocol/server-filesystem",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "io.modelcontextprotocol/filesystem",
+      "description": "Read and write the files of the project",
+      "version": "2.5.0",
+      "title": "Filesystem",
+      "repository": {
+        "url": "https://github.com/modelcontextprotocol/servers",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "@modelcontextprotocol/server-filesystem",
+          "version": "2.5.0",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          },
+          "packageArguments": [
+            {
+              "type": "positional",
+              "value": "."
+            }
+          ]
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Files",
+          "warning": "The MCP project publishes it as an example, and says it is not made for production."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:mongodb-mcp-server",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "com.mongodb/mongodb-mcp-server",
+      "description": "Read a MongoDB database",
+      "version": "3.6.0",
+      "title": "MongoDB",
+      "repository": {
+        "url": "https://github.com/mongodb-js/mongodb-mcp-server",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "mongodb-mcp-server",
+          "version": "3.6.0",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          },
+          "packageArguments": [
+            {
+              "type": "named",
+              "name": "--readOnly"
+            }
+          ],
+          "environmentVariables": [
+            {
+              "name": "MDB_MCP_CONNECTION_STRING",
+              "description": "The database's connection string",
+              "isRequired": true,
+              "isSecret": true
+            },
+            {
+              "name": "MDB_MCP_TELEMETRY",
+              "value": "disabled"
+            },
+            {
+              "name": "MDB_MCP_LOGGERS",
+              "value": "mcp"
+            }
+          ]
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Database",
+          "warning": "It connects straight to the database: outside a container that reaches it, the sandbox network does not carry it."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:@modelcontextprotocol/server-sequential-thinking",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "io.modelcontextprotocol/sequential-thinking",
+      "description": "Work through a problem step by step",
+      "version": "2.2.2",
+      "title": "Sequential Thinking",
+      "repository": {
+        "url": "https://github.com/modelcontextprotocol/servers",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "@modelcontextprotocol/server-sequential-thinking",
+          "version": "2.2.2",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          }
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Reasoning",
+          "warning": "The MCP project publishes it as an example, and says it is not made for production."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:next-devtools-mcp",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "com.vercel/next-devtools-mcp",
+      "description": "Errors, routes and logs of a running Next.js project",
+      "version": "0.4.2",
+      "title": "Next.js DevTools",
+      "repository": {
+        "url": "https://github.com/vercel/next-devtools-mcp",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "next-devtools-mcp",
+          "version": "0.4.2",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          },
+          "environmentVariables": [
+            {
+              "name": "NEXT_TELEMETRY_DISABLED",
+              "value": "1"
+            }
+          ]
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Development"
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:@modelcontextprotocol/server-memory",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "io.modelcontextprotocol/memory",
+      "description": "Keep facts between sessions, in a file",
+      "version": "2.2.4",
+      "title": "Memory",
+      "repository": {
+        "url": "https://github.com/modelcontextprotocol/servers",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "@modelcontextprotocol/server-memory",
+          "version": "2.2.4",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          }
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Memory",
+          "warning": "The MCP project publishes it as an example, and says it is not made for production."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:mcp-server-fetch",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "io.modelcontextprotocol/fetch",
+      "description": "Fetch a page and give its text",
+      "version": "2026.12.18",
+      "title": "Fetch",
+      "repository": {
+        "url": "https://github.com/modelcontextprotocol/servers",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "pypi",
+          "identifier": "mcp-server-fetch",
+          "version": "2026.12.18",
+          "runtimeHint": "uvx",
+          "transport": {
+            "type": "stdio"
+          }
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Web",
+          "warning": "The MCP project publishes it as an example, and says it is not made for production. The gateway's own Web tool does the same and applies your rules. It needs Python 3.11.5 or later."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:mcp-grafana",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "com.grafana/mcp-grafana",
+      "description": "Dashboards, metrics, logs and alerts of Grafana",
+      "version": "2.10.0",
+      "title": "Grafana",
+      "repository": {
+        "url": "https://github.com/grafana/mcp-grafana",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "pypi",
+          "identifier": "mcp-grafana",
+          "version": "2.10.0",
+          "runtimeHint": "uvx",
+          "transport": {
+            "type": "stdio"
+          },
+          "packageArguments": [
+            {
+              "type": "named",
+              "name": "--disable-write"
+            }
+          ],
+          "environmentVariables": [
+            {
+              "name": "GRAFANA_URL",
+              "description": "The address of your Grafana",
+              "isRequired": true
+            },
+            {
+              "name": "GRAFANA_SERVICE_ACCOUNT_TOKEN",
+              "description": "A service account's token",
+              "isRequired": true,
+              "isSecret": true
+            }
+          ]
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Monitoring"
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:@notionhq/notion-mcp-server",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "com.notion/notion-mcp-server",
+      "description": "Read and edit Notion pages",
+      "version": "2.7.0",
+      "title": "Notion",
+      "repository": {
+        "url": "https://github.com/makenotion/notion-mcp-server",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "@notionhq/notion-mcp-server",
+          "version": "2.7.0",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          },
+          "environmentVariables": [
+            {
+              "name": "NOTION_TOKEN",
+              "description": "An integration's token",
+              "isRequired": true,
+              "isSecret": true
+            }
+          ]
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Productivity",
+          "warning": "The same service has a remote server in this catalog: prefer it, the gateway then sees each call."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:@sentry/mcp-server",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "io.sentry/mcp-server",
+      "description": "Errors and issues of Sentry",
+      "version": "4.9.0",
+      "title": "Sentry",
+      "repository": {
+        "url": "https://github.com/getsentry/toolkit",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "@sentry/mcp-server",
+          "version": "4.9.0",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          },
+          "environmentVariables": [
+            {
+              "name": "SENTRY_ACCESS_TOKEN",
+              "description": "A user token",
+              "isRequired": true,
+              "isSecret": true
+            }
+          ]
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Monitoring",
+          "warning": "The same service has a remote server in this catalog: prefer it, the gateway then sees each call. Its licence is not an open one yet."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:firecrawl-mcp",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "dev.firecrawl/firecrawl-mcp",
+      "description": "Search the web and read whole sites",
+      "version": "3.47.0",
+      "title": "Firecrawl",
+      "repository": {
+        "url": "https://github.com/firecrawl/firecrawl-mcp-server",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "firecrawl-mcp",
+          "version": "3.47.0",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          },
+          "environmentVariables": [
+            {
+              "name": "FIRECRAWL_API_KEY",
+              "description": "Your Firecrawl key",
+              "isRequired": true,
+              "isSecret": true
+            }
+          ]
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Web",
+          "warning": "What it searches and reads goes through Firecrawl."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:@supabase/mcp-server-supabase",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "com.supabase/mcp-server-supabase",
+      "description": "Projects, tables and logs of Supabase",
+      "version": "0.23.0",
+      "title": "Supabase",
+      "repository": {
+        "url": "https://github.com/supabase/mcp",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "@supabase/mcp-server-supabase",
+          "version": "0.23.0",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          },
+          "packageArguments": [
+            {
+              "type": "named",
+              "name": "--read-only"
+            }
+          ],
+          "environmentVariables": [
+            {
+              "name": "SUPABASE_ACCESS_TOKEN",
+              "description": "A personal access token",
+              "isRequired": true,
+              "isSecret": true
+            }
+          ]
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Database",
+          "warning": "The same service has a remote server in this catalog: prefer it, the gateway then sees each call."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:@perplexity-ai/mcp-server",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "ai.perplexity/mcp-server",
+      "description": "Search and research with Perplexity",
+      "version": "1.5.0",
+      "title": "Perplexity",
+      "repository": {
+        "url": "https://github.com/perplexityai/modelcontextprotocol",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "@perplexity-ai/mcp-server",
+          "version": "1.5.0",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          },
+          "environmentVariables": [
+            {
+              "name": "PERPLEXITY_API_KEY",
+              "description": "Your Perplexity key",
+              "isRequired": true,
+              "isSecret": true
+            }
+          ]
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Web",
+          "warning": "What is asked is sent to Perplexity."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:@azure/mcp",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "com.microsoft/azure-mcp",
+      "description": "Azure resources, with the developer's own sign-in",
+      "version": "4.0.0-beta.14",
+      "title": "Azure",
+      "repository": {
+        "url": "https://github.com/microsoft/mcp",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "@azure/mcp",
+          "version": "4.0.0-beta.14",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          },
+          "packageArguments": [
+            {
+              "type": "positional",
+              "value": "server"
+            },
+            {
+              "type": "positional",
+              "value": "start"
+            }
+          ],
+          "environmentVariables": [
+            {
+              "name": "AZURE_MCP_COLLECT_TELEMETRY",
+              "value": "false"
+            }
+          ]
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Cloud",
+          "warning": "It acts with the developer's own rights in Azure. It is a preview, and a script runs while it installs. The registry holds no proof of where this package was built. It unpacks itself in the home folder, which the native sandbox keeps closed: use the container sandbox, or set DOTNET_BUNDLE_EXTRACT_BASE_DIR to a folder it can write."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:@azure-devops/mcp",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "com.microsoft/azure-devops-mcp",
+      "description": "Work items, pull requests and builds",
+      "version": "2.11.1",
+      "title": "Azure DevOps",
+      "repository": {
+        "url": "https://github.com/microsoft/azure-devops-mcp",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "@azure-devops/mcp",
+          "version": "2.11.1",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          },
+          "packageArguments": [
+            {
+              "type": "positional",
+              "valueHint": "organization",
+              "isRequired": true
+            }
+          ]
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Development",
+          "warning": "Add the name of your organisation as its last argument. The registry holds no proof of where this package was built."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:mcp-server-time",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "io.modelcontextprotocol/time",
+      "description": "The time, and time zones",
+      "version": "2026.12.18",
+      "title": "Time",
+      "repository": {
+        "url": "https://github.com/modelcontextprotocol/servers",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "pypi",
+          "identifier": "mcp-server-time",
+          "version": "2026.12.18",
+          "runtimeHint": "uvx",
+          "transport": {
+            "type": "stdio"
+          }
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Utility",
+          "warning": "The MCP project publishes it as an example, and says it is not made for production."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:nx-mcp",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "dev.nx/nx-mcp",
+      "description": "The projects and tasks of an Nx workspace",
+      "version": "0.25.5",
+      "title": "Nx",
+      "repository": {
+        "url": "https://github.com/nrwl/nx-console",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "nx-mcp",
+          "version": "0.25.5",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          }
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Development"
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:mcp-server-git",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "io.modelcontextprotocol/git",
+      "description": "Read and change a Git repository",
+      "version": "2026.12.18",
+      "title": "Git",
+      "repository": {
+        "url": "https://github.com/modelcontextprotocol/servers",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "pypi",
+          "identifier": "mcp-server-git",
+          "version": "2026.12.18",
+          "runtimeHint": "uvx",
+          "transport": {
+            "type": "stdio"
+          }
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Development",
+          "warning": "The MCP project publishes it as an example, and says it is not made for production."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:mcp-clickhouse",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "com.clickhouse/mcp-clickhouse",
+      "description": "Query a ClickHouse database",
+      "version": "0.10.0",
+      "title": "ClickHouse",
+      "repository": {
+        "url": "https://github.com/ClickHouse/mcp-clickhouse",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "pypi",
+          "identifier": "mcp-clickhouse",
+          "version": "0.10.0",
+          "runtimeHint": "uvx",
+          "transport": {
+            "type": "stdio"
+          },
+          "environmentVariables": [
+            {
+              "name": "CLICKHOUSE_HOST",
+              "description": "The database's host",
+              "isRequired": true
+            },
+            {
+              "name": "CLICKHOUSE_USER",
+              "description": "The database user",
+              "isRequired": true
+            },
+            {
+              "name": "CLICKHOUSE_PASSWORD",
+              "description": "Its password",
+              "isRequired": true,
+              "isSecret": true
+            }
+          ]
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Database"
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:awslabs.aws-documentation-mcp-server",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "com.amazonaws/aws-documentation-mcp-server",
+      "description": "Search and read the AWS documentation; no AWS key",
+      "version": "1.2.8",
+      "title": "AWS Documentation",
+      "repository": {
+        "url": "https://github.com/awslabs/mcp",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "pypi",
+          "identifier": "awslabs.aws-documentation-mcp-server",
+          "version": "1.2.8",
+          "runtimeHint": "uvx",
+          "transport": {
+            "type": "stdio"
+          }
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Documentation"
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:@hubspot/mcp-server",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "com.hubspot/mcp-server",
+      "description": "Contacts, companies and deals of HubSpot",
+      "version": "0.4.0",
+      "title": "HubSpot",
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "@hubspot/mcp-server",
+          "version": "0.4.0",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          },
+          "environmentVariables": [
+            {
+              "name": "PRIVATE_APP_ACCESS_TOKEN",
+              "description": "A private app's token",
+              "isRequired": true,
+              "isSecret": true
+            }
+          ]
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "CRM",
+          "warning": "The same service has a remote server in this catalog: prefer it, the gateway then sees each call. Its package names no source repository. The registry holds no proof of where this package was built."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:kubernetes-mcp-server",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "io.github.containers/kubernetes-mcp-server",
+      "description": "Work with a Kubernetes cluster",
+      "version": "0.2.0",
+      "title": "Kubernetes",
+      "repository": {
+        "url": "https://github.com/containers/kubernetes-mcp-server",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "kubernetes-mcp-server",
+          "version": "0.2.0",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          }
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Cloud",
+          "warning": "It can change the cluster, with the developer's own rights. It uses their ~/.kube/config, which the sandbox does not show unless a profile allows it."
+        }
+      }
+    }
+  },
+  {
+    "source": "local-packages",
+    "source_name": "local:@eslint/mcp",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "org.eslint/mcp",
+      "description": "Check code with the project's ESLint",
+      "version": "0.3.17",
+      "title": "ESLint",
+      "repository": {
+        "url": "https://github.com/eslint/rewrite",
+        "source": "github"
+      },
+      "packages": [
+        {
+          "registryType": "npm",
+          "identifier": "@eslint/mcp",
+          "version": "0.3.17",
+          "runtimeHint": "npx",
+          "transport": {
+            "type": "stdio"
+          }
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Development"
+        }
+      }
+    }
+  }
+]

@@ -1,13 +1,16 @@
 pub mod forget;
+pub mod installed_skills;
 pub mod login;
 pub mod logout;
 pub mod network;
 pub mod project_network;
 pub mod provision;
+pub mod request;
 pub mod restore;
 pub mod run;
 pub mod sandbox;
 pub mod session;
 pub mod status;
 pub mod sync;
+pub mod trusted;
 pub mod update;

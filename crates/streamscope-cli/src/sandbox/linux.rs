@@ -542,12 +542,13 @@ fn is_under_any(p: &Path, prefixes: &[PathBuf]) -> bool {
 /// The directory a path observed in a learn pass would add to the profile
 /// ([`reduce_to_profile_dir`]), never one inside or above the CLI's own trees
 /// (`own`, [`own_trees`]): it would grant the CLI's cache (engine logs, other
-/// runs' scratch dirs) or config (login tokens) to every later run.
+/// runs' scratch dirs) or config (login tokens) to every later run. Nor one
+/// the built-in profiles hand out ([`allowlist::is_anothers`]).
 fn learnable_dir(home: &Path, observed: &Path, own: &[PathBuf]) -> Option<PathBuf> {
     if !observed.is_absolute() || own.iter().any(|o| observed.starts_with(o)) {
         return None;
     }
-    reduce_to_profile_dir(home, observed).filter(|dir| !dir_touches_secret(dir, own))
+    reduce_to_profile_dir(home, observed).filter(|dir| !dir_touches_secret(dir, own) && !allowlist::is_anothers(home, dir))
 }
 
 /// Fold the paths observed during a learn pass into the global profile. Reads the
@@ -663,8 +664,53 @@ mod learn_tests {
         let own = [PathBuf::from("/home/u/dotfiles/config/streamscopeai")];
         assert_eq!(learnable_dir(home, Path::new("/home/u/dotfiles/foo"), &own), None);
         assert_eq!(learn("relative/path"), None);
-        // Positive control: the same reduction learns a client's own cache.
-        assert_eq!(learn("/home/u/.cache/opencode/x"), Some(PathBuf::from("/home/u/.cache/opencode")));
+        // Positive control: the same reduction learns a tool's cache.
+        assert_eq!(learn("/home/u/.cache/some-tool/x"), Some(PathBuf::from("/home/u/.cache/some-tool")));
+    }
+
+    /// A read in a learn pass must not make the approved skills, or the
+    /// settings of another client, writable in every later run.
+    #[test]
+    fn a_learn_pass_never_opens_the_shared_skills_or_a_clients_state() {
+        let home = Path::new("/home/u");
+        let learned = |p: &str| {
+            let value = serde_json::json!({ "fs_rw": [p] });
+            (learnable_dir(home, Path::new(&format!("{p}/x")), &[]).is_some(), !allowlist::learned_from(home, &value).is_empty())
+        };
+        for p in ["/home/u/.agents", "/home/u/.agents/skills", "/home/u/.claude", "/home/u/.config/opencode", "/home/u/.config/git", "/home/u/.pi"] {
+            assert_eq!(learned(p), (false, false), "{p}");
+        }
+        // Positive controls: a folder no profile hands out, and a name that
+        // only begins like one.
+        for p in ["/home/u/.some-tool", "/home/u/.config/some-tool", "/home/u/.claude-notes"] {
+            assert_eq!(learned(p), (true, true), "{p}");
+        }
+    }
+
+    /// A linked folder is opened at its target.
+    #[test]
+    fn a_learn_pass_never_opens_the_target_of_a_linked_folder() {
+        let home = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("ss-learn-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        // `~/.agents/skills` itself is not there yet.
+        for dir in ["dotfiles/agents", "dots/gh", "tokens", "other", "vault/aws", "keys/ssh", "safe", ".vagrant.d"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(home.join("vault/aws"), home.join(".aws")).unwrap();
+        // The start of a name in the list, and the file itself a link.
+        std::fs::write(home.join("safe/key"), "k").unwrap();
+        std::os::unix::fs::symlink(home.join("safe/key"), home.join(".vagrant.d/insecure_private_key")).unwrap();
+        std::os::unix::fs::symlink(home.join("keys/ssh"), home.join(".ssh")).unwrap();
+        std::os::unix::fs::symlink(home.join("dotfiles/agents"), home.join(".agents")).unwrap();
+        // A link in a linked folder: its place counts beside its target.
+        std::fs::write(home.join("tokens/hosts.yml"), "t").unwrap();
+        std::fs::create_dir_all(home.join(".config")).unwrap();
+        std::os::unix::fs::symlink(home.join("dots/gh"), home.join(".config/gh")).unwrap();
+        std::os::unix::fs::symlink(home.join("tokens/hosts.yml"), home.join("dots/gh/hosts.yml")).unwrap();
+        let learn = |p: &str| learnable_dir(&home, &home.join(p), &[]).is_some();
+        let learned = ["dots/x", "tokens/x", "dotfiles/agents/skills/pdf/SKILL.md", "vault/x", "keys/x", "safe/x", "other/x"].map(learn);
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(learned, [false, false, false, false, false, false, true]);
     }
 
     #[test]
@@ -684,6 +730,7 @@ mod learn_tests {
             destinations: Default::default(),
             network_label: String::new(),
             local_profile: None,
+            rules: None,
             default_image: None,
             env: vec![],
             ca_files: vec![],
@@ -742,6 +789,7 @@ mod learn_tests {
                     destinations: Default::default(),
                     network_label: String::new(),
                     local_profile: None,
+                    rules: None,
                     default_image: None,
                     env: vec![],
                     ca_files: vec![],
@@ -829,6 +877,7 @@ mod learn_tests {
             destinations: Default::default(),
             network_label: String::new(),
             local_profile: None,
+            rules: None,
             default_image: None,
             env: vec![],
             ca_files: vec![],
@@ -879,6 +928,7 @@ mod learn_tests {
             destinations: Default::default(),
             network_label: String::new(),
             local_profile: None,
+            rules: None,
             default_image: None,
             env: vec![],
             ca_files: vec![],
@@ -928,6 +978,7 @@ mod learn_tests {
             windows_seed: &[],
             windows_skills: None,
             runs_commands: &[],
+            loads: profiles::NO_LOADS,
             container: None,
         };
         let home = std::env::temp_dir().join(format!("ss-tool-home-{}", std::process::id()));
@@ -957,6 +1008,7 @@ mod learn_tests {
             destinations: Default::default(),
             network_label: String::new(),
             local_profile: None,
+            rules: None,
             default_image: None,
             env: vec![],
             ca_files: vec![],
@@ -1016,6 +1068,7 @@ mod learn_tests {
                 destinations: Default::default(),
                 network_label: String::new(),
                 local_profile: None,
+                rules: None,
                 default_image: None,
                 env: vec![],
                 ca_files: vec![],
@@ -1079,6 +1132,7 @@ mod learn_tests {
             destinations: Default::default(),
             network_label: String::new(),
             local_profile: None,
+            rules: None,
             default_image: None,
             env: vec![],
             ca_files: vec![],
@@ -1140,6 +1194,7 @@ mod learn_tests {
             destinations: Default::default(),
             network_label: String::new(),
             local_profile: None,
+            rules: None,
             default_image: None,
             env: vec![],
             ca_files: vec![],

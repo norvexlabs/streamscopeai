@@ -16,6 +16,7 @@ use streamscope_core::mcp::local_server::LocalLaunch;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
+use super::client_access_profiles::{local_server_given_sql, resolved_profile_sql};
 use super::portal_auth::PortalUser;
 use super::{ApiError, ApiErrorResponse, PageQuery, TotalPage};
 use crate::db::tenant::TenantConn;
@@ -287,6 +288,7 @@ struct LocalRow {
     description: Option<String>,
     #[sqlx(json)]
     launch: LocalLaunch,
+    installed: bool,
 }
 
 /// A local MCP server a member's workspace is handed: a server their own
@@ -305,18 +307,28 @@ pub struct PortalMcpLocalServer {
     /// values as `NAME=value`, then the command and its arguments, each part
     /// quoted as a shell would need it.
     pub command_line: String,
+    /// `ssai sync` writes it for every developer of the workspace; otherwise
+    /// each one chooses it.
+    pub installed: bool,
 }
 
-/// A local server the caller is handed: enabled, and granted to one of their
-/// workspaces (`$1` the user, `$2` the one workspace the list is for or NULL)
-/// — the shape of [`VISIBLE_VS`].
-const VISIBLE_LOCAL: &str = "l.enabled \
-    AND l.id IN ( \
-          SELECT a.local_server_id \
-          FROM workspace_mcp_local_access a \
-          JOIN workspace_members wm ON wm.workspace_id = a.workspace_id \
-          WHERE wm.user_id = $1 \
-            AND ($2::uuid IS NULL OR wm.workspace_id = $2))";
+/// A local server the caller is handed: enabled, and approved by the profile of
+/// one of their workspaces (`$1` the user, `$2` the one workspace the list is
+/// for or NULL), and named by no block (`$3` those that are).
+const VISIBLE_LOCAL: &str = concat!(
+    "l.enabled AND l.id <> ALL($3) AND EXISTS (SELECT 1 FROM workspace_members wm \
+          WHERE wm.user_id = $1 AND ($2::uuid IS NULL OR wm.workspace_id = $2) AND ",
+    local_server_given_sql!("wm.workspace_id", "l.id"),
+    ")"
+);
+
+/// Whether one of those workspaces' profiles installs it for everyone.
+const INSTALLED_LOCAL: &str = concat!(
+    "EXISTS (SELECT 1 FROM workspace_members wm JOIN workspaces w ON w.id = wm.workspace_id AND w.role NOT IN ('agent', 'inline') \
+          JOIN skills_mcp_servers m ON m.installed AND m.server_id = l.id AND m.profile_id = ",
+    resolved_profile_sql!("wm.workspace_id", "'skills_mcp'"),
+    " WHERE wm.user_id = $1 AND ($2::uuid IS NULL OR wm.workspace_id = $2))"
+);
 
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -330,7 +342,7 @@ pub struct LocalServersQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/portal/mcp/local-servers",
+    path = "/api/v1/portal/local-mcp-servers",
     tag = "Portal MCP",
     operation_id = "portal_list_mcp_local_servers",
     params(PageQuery, LocalServersQuery),
@@ -360,20 +372,23 @@ pub async fn list_local_servers(
         tracing::error!("portal list mcp local servers: {e}");
         ApiError::internal("internal error")
     };
+    let blocked = super::skills_mcp_profiles::blocked_ids(db.conn()).await?;
     let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM mcp_local_servers l WHERE {VISIBLE_LOCAL}"
     )))
     .bind(user.user_id)
     .bind(scope)
+    .bind(&blocked)
     .fetch_one(db.conn())
     .await
     .map_err(failed)?;
     let rows = sqlx::query_as::<_, LocalRow>(sqlx::AssertSqlSafe(format!(
-        "SELECT l.id, l.slug, l.name, l.description, l.launch FROM mcp_local_servers l \
-          WHERE {VISIBLE_LOCAL} ORDER BY l.slug LIMIT $3 OFFSET $4"
+        "SELECT l.id, l.slug, l.name, l.description, l.launch, {INSTALLED_LOCAL} AS installed FROM mcp_local_servers l \
+          WHERE {VISIBLE_LOCAL} ORDER BY l.slug LIMIT $4 OFFSET $5"
     )))
     .bind(user.user_id)
     .bind(scope)
+    .bind(&blocked)
     .bind(limit)
     .bind(offset)
     .fetch_all(db.conn())
@@ -382,6 +397,7 @@ pub async fn list_local_servers(
     let rows: Vec<PortalMcpLocalServer> = rows
         .into_iter()
         .map(|r| PortalMcpLocalServer {
+            installed: r.installed,
             id: r.id,
             slug: r.slug,
             name: r.name,

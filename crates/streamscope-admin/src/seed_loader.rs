@@ -145,6 +145,38 @@ pub(crate) fn parse_mcp_catalog(content: &str) -> Result<Vec<McpCatalogSeed>, St
     Ok(entries)
 }
 
+/// A skill the product offers: where one exact version of it is, never its text.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillSeed {
+    /// The stable per-tenant seed key.
+    pub key: String,
+    pub name: String,
+    pub description: String,
+    pub publisher: String,
+    pub licence: String,
+    pub source: String,
+    pub warning: String,
+    pub url: String,
+    pub commit: String,
+    pub hash: String,
+    pub file_count: i32,
+    pub has_scripts: bool,
+}
+
+pub(crate) fn parse_skills(content: &str) -> Result<Vec<SkillSeed>, String> {
+    let seeds: Vec<SkillSeed> = serde_json::from_str(content).map_err(|e| format!("invalid skills seed: {e}"))?;
+    for s in &seeds {
+        if !streamscope_client_templates::skill::is_skill_name(&s.name)
+            || !streamscope_client_templates::trust::is_skill_hash(&s.hash)
+            || !crate::routes::skills::is_fetchable(&s.url, &s.source, &s.commit)
+        {
+            return Err(format!("invalid skills seed entry '{}'", s.key));
+        }
+    }
+    Ok(seeds)
+}
+
 /// A QoS class loaded from `seeds/qos_classes/classes.json`.
 ///
 /// `is_default` and `mint_default_for` are read ONLY when a tenant is created:
@@ -399,12 +431,25 @@ impl SeedLoader {
     /// error, never an empty catalog (a reset would otherwise wipe the tenant's
     /// catalog and re-seed nothing).
     pub fn load_mcp_catalog(&self) -> Result<Vec<McpCatalogSeed>, String> {
-        let path = self.base_dir.join("mcp_servers/catalog.json");
-        let content = std::fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read MCP catalog seed: {e}"))?;
-        let entries = parse_mcp_catalog(&content)?;
+        let mut entries = Vec::new();
+        // The remote servers and the packages a machine runs: each file is
+        // generated whole from its own source.
+        for file in ["catalog.json", "local.json"] {
+            let content = std::fs::read_to_string(self.base_dir.join("mcp_servers").join(file))
+                .map_err(|e| format!("failed to read MCP catalog seed {file}: {e}"))?;
+            entries.extend(parse_mcp_catalog(&content)?);
+        }
         tracing::info!(count = entries.len(), "loaded MCP catalog seeds");
         Ok(entries)
+    }
+
+    /// Load the skills offered from `seeds/skills/skills.json`. One entry that
+    /// does not read fails the whole load: a part of the list would take the
+    /// rest for skills it no longer offers.
+    pub fn load_skills(&self) -> Result<Vec<SkillSeed>, String> {
+        let content = std::fs::read_to_string(self.base_dir.join("skills/skills.json"))
+            .map_err(|e| format!("failed to read the skills seed: {e}"))?;
+        parse_skills(&content)
     }
 
     /// Load prompt snippets from `seeds/snippets/*.md`.
@@ -1292,6 +1337,42 @@ let y = 2;
         let mut keys = std::collections::HashSet::new();
         for e in &entries {
             assert!(keys.insert(e.source_name.clone()), "duplicate source_name {}", e.source_name);
+        }
+    }
+
+    /// Every package offered gives a pinned command, but the one that needs an
+    /// argument only the administrator knows.
+    #[test]
+    fn the_shipped_local_servers_derive_a_pinned_command() {
+        let entries = repo_seed_loader().load_mcp_catalog().expect("the shipped MCP catalog loads");
+        let mut typed = Vec::new();
+        let mut derived = 0;
+        for e in entries.iter().filter(|e| e.source_name.starts_with("local:")) {
+            let packages = e.server_json.packages.clone().unwrap_or_default();
+            let packages: Vec<streamscope_core::mcp::local_server::PackageView> =
+                serde_json::from_value(packages).unwrap_or_else(|err| panic!("{}: {err}", e.source_name));
+            let [package] = packages.as_slice() else { panic!("{}: one package", e.source_name) };
+            let start = streamscope_core::mcp::local_server::prefill(package);
+            if start.underived.is_some() {
+                typed.push(e.source_name.as_str());
+                continue;
+            }
+            start.launch.validate().unwrap_or_else(|err| panic!("{}: {err}", e.source_name));
+            derived += 1;
+        }
+        assert_eq!(typed, ["local:@azure-devops/mcp"]);
+        assert!(derived >= 20, "{derived}");
+    }
+
+    #[test]
+    fn the_shipped_skills_read_and_one_that_does_not_fails_the_load() {
+        let skills = repo_seed_loader().load_skills().expect("the shipped skills load");
+        assert!(skills.len() >= 20);
+        let mut keys = std::collections::HashSet::new();
+        assert!(skills.iter().all(|s| keys.insert((&s.name, &s.source))), "the library's live name is unique");
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../seeds/skills/skills.json")).unwrap();
+        for (from, to) in [("\"sha256:", "\"sha512:"), ("https://github.com/", "https://github.example/")] {
+            assert!(parse_skills(&text.replacen(from, to, 1)).is_err(), "{to}");
         }
     }
 

@@ -58,8 +58,6 @@
   let { params }: PageProps = $props();
 
   type McpVirtualServer = components['schemas']['McpVirtualServerRow'];
-  type WorkspaceMcpLocalServer = components['schemas']['WorkspaceMcpLocalServer'];
-  type McpLocalServer = components['schemas']['McpLocalServer'];
   type UserOverride = components['schemas']['UserRateLimitOverride'];
   type LimitsOverview = components['schemas']['WorkspaceLimitsOverview'];
   type LimitStack = components['schemas']['EffectiveLimitStack'];
@@ -71,7 +69,6 @@
   let members = $state<WorkspaceMemberRow[]>([]);
   let providers = $state<WorkspaceProvider[]>([]);
   let mcpServers = $state<WorkspaceMcpServer[]>([]);
-  let mcpLocalServers = $state<WorkspaceMcpLocalServer[]>([]);
   let a2aAgents = $state<WorkspaceA2aAgent[]>([]);
   let overrides = $state<UserOverride[]>([]);
   // Every exception, or none: the exception modal seeds from this list, and a
@@ -85,7 +82,6 @@
   // Reference data (whole tenant pool — toggled against the workspace allowlist).
   let allProviders = $state<DownstreamProvider[]>([]);
   let allMcp = $state<McpVirtualServer[]>([]);
-  let allLocalMcp = $state<McpLocalServer[]>([]);
   let allA2a = $state<A2aAgentRow[]>([]);
 
   const isDefault = $derived(detail?.role === 'default');
@@ -93,7 +89,6 @@
   const isInlineAi = $derived(detail?.role === 'inline');
   const allowedProviderIds = $derived(new Set(providers.map((p) => p.id)));
   const allowedMcpIds = $derived(new Set(mcpServers.map((s) => s.id)));
-  const allowedLocalMcpIds = $derived(new Set(mcpLocalServers.map((s) => s.id)));
   const allowedA2aIds = $derived(new Set(a2aAgents.map((a) => a.id)));
 
   type WsTab = 'overview' | 'members' | 'access' | 'limits';
@@ -109,7 +104,6 @@
     detail = data ?? null;
     providers = data?.providers ?? [];
     mcpServers = data?.mcp_servers ?? [];
-    mcpLocalServers = data?.mcp_local_servers ?? [];
     a2aAgents = data?.a2a_agents ?? [];
   }
 
@@ -203,16 +197,14 @@
   }
 
   async function loadReference() {
-    const [p, m, a, l] = await Promise.all([
+    const [p, m, a] = await Promise.all([
       adminApi.GET('/api/v1/admin/downstream-providers', { params: { query: { offset: 0, limit: 500 } } }),
       adminApi.GET('/api/v1/admin/mcp/virtual-servers', { params: { query: { offset: 0, limit: 500 } } }),
       adminApi.GET('/api/v1/admin/a2a/agents', { params: { query: { offset: 0, limit: 500 } } }),
-      adminApi.GET('/api/v1/admin/mcp/local-servers', { params: { query: { offset: 0, limit: 500 } } }),
     ]);
     allProviders = p.data?.items ?? [];
     allMcp = m.data?.items ?? [];
     allA2a = a.data?.items ?? [];
-    allLocalMcp = l.data?.items ?? [];
   }
 
   async function loadAll() {
@@ -492,21 +484,6 @@
   const mcpOauthIncomplete = $derived(
     allMcp.filter((vs) => !allowedMcpIds.has(vs.id) && vs.oauth_incomplete).length,
   );
-  // A local server runs on the member's machine: a grant has client
-  // provisioning write its command line into the member's client config.
-  const grantedLocalMcp = $derived<GrantEntry[]>(
-    mcpLocalServers.map((s) => ({
-      id: s.id,
-      label: s.name,
-      sublabel: s.slug,
-      warning: s.enabled ? undefined : 'Turned off in the MCP gateway\'s Local servers tab.',
-    })),
-  );
-  const localMcpCandidates = $derived<GrantEntry[]>(
-    allLocalMcp
-      .filter((s) => !allowedLocalMcpIds.has(s.id))
-      .map((s) => ({ id: s.id, label: s.name, sublabel: s.slug })),
-  );
   const grantedA2a = $derived<GrantEntry[]>(
     a2aAgents.map((a) => ({ id: a.id, label: a.name, sublabel: a.slug })),
   );
@@ -561,10 +538,6 @@
       { mcp_run_code: next },
       next ? 'Models can now run code with these tools' : 'Models no longer run code with these tools',
     );
-  const addLocalMcp = (serverId: string) =>
-    grantChange(adminApi.POST('/api/v1/admin/workspaces/{id}/mcp-local-servers', { params: { path: { id } }, body: { local_server_id: serverId } }));
-  const removeLocalMcp = (serverId: string) =>
-    grantChange(adminApi.DELETE('/api/v1/admin/workspaces/{id}/mcp-local-servers/{server_id}', { params: { path: { id, server_id: serverId } } }));
   const addA2a = (agentId: string) =>
     grantChange(adminApi.POST('/api/v1/admin/workspaces/{id}/a2a-agents', { params: { path: { id } }, body: { agent_id: agentId } }));
   const removeA2a = (agentId: string) =>
@@ -1037,20 +1010,6 @@
               </p>
             {/if}
           </section>
-          <!-- The Agent and Inline AI workspaces have no developers to run one. -->
-          {#if !isAgent && !isInlineAi}
-          <GrantList
-            title="Local MCP servers"
-            testid="grants-mcp-local"
-            emptyTitle="No local MCP servers granted"
-            granted={grantedLocalMcp}
-            candidates={localMcpCandidates}
-            emptyText="No local MCP server is written into this workspace's members' client configs."
-            addPlaceholder="Search local MCP servers to grant…"
-            onadd={addLocalMcp}
-            onremove={removeLocalMcp}
-          />
-          {/if}
           <GrantList
             title="A2A agents"
             testid="grants-a2a"
@@ -1131,6 +1090,17 @@
               allowOff={kindTakesOff('client_access')}
               help="Which clients the portal and the CLI offer this workspace's members, and what their sandbox may reach."
               manageHref={(pid) => `/client-access/profiles/${pid}`}
+              onchanged={loadDetail}
+            />
+            <WorkspaceProfilePicker
+              kind="skills_mcp"
+              label="Skills & local MCP"
+              workspaceId={id}
+              current={assignmentState('skills_mcp')}
+              profiles={profileLists.skillsMcp}
+              allowOff={kindTakesOff('skills_mcp')}
+              help="Which skills and local MCP servers this workspace's developers are given, and may run with."
+              manageHref={(pid) => `/skills/profiles/${pid}`}
               onchanged={loadDetail}
             />
           {/if}

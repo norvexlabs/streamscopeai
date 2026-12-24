@@ -520,6 +520,19 @@ async fn run_container(
             home_dirs.push(dir.clone());
         }
     }
+    // The skills `ssai` wrote are in this computer's home, which the container
+    // does not have.
+    let given_by = spec.rules.as_ref().and_then(|r| r.workspace.as_ref());
+    let skills = given_by.map(|(gateway, id)| crate::commands::installed_skills::copies(gateway, *id, &run.run.join("copies").join("skills")));
+    for (name, from) in skills.into_iter().flatten() {
+        files.extend(skill_mounts(&from, &name, &home));
+        for dir in [".agents", ".agents/skills"] {
+            let at = format!("{}/{dir}", home.trim_end_matches('/'));
+            if !home_dirs.contains(&at) {
+                home_dirs.push(at);
+            }
+        }
+    }
     // What is mounted read-only is a copy in the run dir, never the original:
     // with an engine the container is privileged, and its root could remount
     // a bind read-write and change the developer's file — the `ssai` binary
@@ -844,6 +857,7 @@ async fn run_container(
         tty,
         ui: ui.as_ref().map(super::EnginePlan::env),
         opencode,
+        trust: crate::sandbox::trust::InContainer::of(spec, &workspace, &cwd),
         compose,
         state: planned.clients.clone(),
         layers: planned.layers.clone(),
@@ -905,9 +919,7 @@ async fn run_container(
     };
     signals.restore_defaults();
 
-    if let Some(line) = super::refused_note(spec, &guard.refused()) {
-        crate::ui::warn("", line);
-    }
+    super::report_refused(spec, &guard.refused());
     let status = status?;
     if ui.is_some() && ended_by_the_user(&status) {
         return Ok(0);
@@ -961,6 +973,16 @@ struct FileMounts {
     /// The directories under the container's home that hold a mounted file,
     /// for init to give the agent user.
     home_dirs: Vec<String>,
+}
+
+/// Where the skill `name`, copied to `from`, is mounted: the shared skills
+/// folder, and the one Claude Code reads for the whole machine, which its
+/// state volume cannot hide.
+fn skill_mounts(from: &Path, name: &str, home: &str) -> [(PathBuf, String); 2] {
+    [
+        (from.to_path_buf(), format!("{}/.agents/skills/{name}", home.trim_end_matches('/'))),
+        (from.to_path_buf(), format!("/etc/claude-code/.claude/skills/{name}")),
+    ]
 }
 
 /// Every file (or directory) the run's CA list names — its CA bundles and
@@ -1765,6 +1787,7 @@ mod tests {
             destinations: Default::default(),
             network_label: String::new(),
             local_profile: None,
+            rules: None,
             default_image: None,
             env: vec![],
             ca_files: vec![],
@@ -1839,6 +1862,12 @@ mod tests {
         let none = file_mounts(&spec(vec![host.join(".codex.toml")]), "/home/vscode", None, &[]).unwrap();
         assert!(none.mounts.is_empty() && none.home_dirs.is_empty());
         let _ = std::fs::remove_dir_all(&host);
+    }
+
+    #[test]
+    fn an_installed_skill_is_where_every_client_of_the_container_reads() {
+        let at = skill_mounts(Path::new("/run/copies/skills/pdf"), "pdf", "/home/vscode/");
+        assert_eq!(at.map(|(_, to)| to), ["/home/vscode/.agents/skills/pdf", "/etc/claude-code/.claude/skills/pdf"]);
     }
 
     /// A client the agent may run as a tool has its home files mounted like

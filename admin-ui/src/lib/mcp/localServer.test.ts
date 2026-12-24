@@ -3,6 +3,7 @@ import {
   MAX_ARGS,
   MAX_ENV,
   applyCommandLine,
+  blockOf,
   emptyLaunchForm,
   formFromLaunch,
   launchFromForm,
@@ -221,5 +222,29 @@ describe('launchProblem', () => {
 
   it('refuses a variable declared twice', () => {
     expect(launchProblem(base({ env: [{ name: 'A', value: '1' }, { name: 'A' }] }))).toContain('twice');
+  });
+});
+
+describe('blockOf', () => {
+  it.each([
+    ['npx', ['-y', '@acme/docs@1.2.3', '--root', '.'], { package: '@acme/docs' }],
+    ['npx', ['-y', 'docs'], { package: 'docs' }],
+    ['uvx', ['acme-docs==1.2.3'], { package: 'acme-docs' }],
+    ['uvx', ['acme-docs@latest'], { package: 'acme-docs' }],
+  ])('names the package of %s %j', (command, args, expected) => {
+    expect(blockOf({ command, args })).toEqual(expected);
+  });
+
+  // Anything else names no package for certain: the whole command is blocked.
+  it.each([
+    ['npx', ['docs']],
+    ['npx', ['-y', '--package', 'x', 'docs']],
+    ['npx', ['-y', 'git+https://example.com/x.git']],
+    ['npx', ['-y', './docs']],
+    ['uvx', ['--from', 'x', 'docs']],
+    ['docker', ['run', 'acme/docs']],
+    ['serve', []],
+  ])('blocks the command %s %j', (command, args) => {
+    expect(blockOf({ command, args })).toEqual({ command: [command, ...args] });
   });
 });

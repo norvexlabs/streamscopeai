@@ -241,6 +241,28 @@ enum Command {
     /// a destination against one.
     #[command(subcommand)]
     Network(commands::network::NetworkCommand),
+    /// Ask your administrator for what the sandbox refuses, and see the
+    /// answers. Alone, it lists your requests.
+    #[command(args_conflicts_with_subcommands = true)]
+    Request {
+        #[command(subcommand)]
+        command: Option<commands::request::RequestCommand>,
+        /// Gateway, when several are provisioned (origin or origin#slug).
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// The skills your clients can load here: how each stands in your
+    /// workspace, and the ones you trust yourself.
+    Skills {
+        #[command(subcommand)]
+        command: Option<commands::trusted::SkillsCommand>,
+    },
+    /// The local MCP servers your clients are set up with here: how each
+    /// stands in your workspace, and the ones you trust yourself.
+    Mcp {
+        #[command(subcommand)]
+        command: Option<commands::trusted::McpCommand>,
+    },
     /// Set up the Windows sandbox account; manage the docker sandbox's images
     /// and volumes (`ssai run --sandbox docker`).
     #[command(subcommand)]
@@ -252,6 +274,16 @@ enum Command {
     /// tools' state volumes the start file names. Not for direct use.
     #[command(name = "__sandbox-state", hide = true)]
     SandboxState { start_file: std::path::PathBuf },
+    /// Inside a docker-sandbox container, as the agent user: hold the skills
+    /// and MCP servers the agent would load against what the workspace
+    /// trusts. Not for direct use.
+    #[command(name = "__trust-check", hide = true)]
+    TrustCheck {
+        start_file: std::path::PathBuf,
+        /// The agent has ended: what was there before comes on stdin.
+        #[arg(long)]
+        after: bool,
+    },
     /// Inside a docker-sandbox container, as the agent user: print what
     /// OpenCode's configs there do to the provisioned one. Not for direct use.
     #[command(name = "__opencode-check", hide = true)]
@@ -386,6 +418,7 @@ fn main() {
         Command::JailRelay { guard, port, forward } => finish(sandbox::jail_relay(guard, *port, forward)),
         Command::SandboxInit { start_file } => finish(sandbox::podman_init(start_file)),
         Command::SandboxState { start_file } => finish(sandbox::podman_state(start_file)),
+        Command::TrustCheck { start_file, after } => finish(sandbox::podman_trust(start_file, *after)),
         Command::SandboxSweep { root, container_root_uid, container_root_gid } => {
             finish(sandbox::podman_sweep(root, *container_root_uid, *container_root_gid))
         }
@@ -557,7 +590,7 @@ fn on_cli_thread<T: Send + 'static>(work: impl FnOnce() -> anyhow::Result<T> + S
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-/// Run an async subcommand. `RunConfined`, `SandboxInit`, `SandboxState`, `SandboxSweep`,
+/// Run an async subcommand. `RunConfined`, `SandboxInit`, `SandboxState`, `TrustCheck`, `SandboxSweep`,
 /// `OpencodeCheck`, `SandboxSetup`, `SandboxHost`, `Jaild`, `JailExec` and `JailRelay` are handled in `main` before
 /// the runtime starts, so they never reach here.
 async fn dispatch(command: Command) -> anyhow::Result<()> {
@@ -594,6 +627,9 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
             run_keys::print_key(&client, workspace, form).await
         }
         Command::Network(command) => commands::network::run(command).await,
+        Command::Request { command, host } => commands::request::run(command, host).await,
+        Command::Skills { command } => commands::trusted::skills(command).await,
+        Command::Mcp { command } => commands::trusted::mcp(command).await,
         Command::Sandbox(command) => commands::sandbox::run(command).await,
         Command::Connect { host, port } => sandbox::guard::connect_through(&host, port).await,
         Command::RunConfined { .. }
@@ -602,6 +638,7 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
         | Command::JailRelay { .. }
         | Command::SandboxInit { .. }
         | Command::SandboxState { .. }
+        | Command::TrustCheck { .. }
         | Command::SandboxSweep { .. }
         | Command::OpencodeCheck { .. }
         | Command::SandboxSetup { .. }

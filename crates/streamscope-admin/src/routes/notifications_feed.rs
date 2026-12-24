@@ -22,7 +22,7 @@ pub struct NotificationItem {
     /// `credential_expiring` | `guardrail_detection` | `upstream_unhealthy` |
     /// `upstream_recovered` | `appliance_upgrade_available` |
     /// `agent_analysis_failing` | `edge_sync_rows_dropped` |
-    /// `mcp_upstream_unusable` | `key_maker_left`.
+    /// `mcp_upstream_unusable` | `key_maker_left` | `access_requested`.
     pub kind: String,
     /// 0 info, 1 warning, 2 critical.
     pub severity: i16,

@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
+use super::client_access_profiles::{local_server_given_sql, resolved_profile_sql};
 use super::downstream::ClientSlot;
 
 use streamscope_core::auth::virtual_key::{generate_forward_key, generate_virtual_key, hash_key};
@@ -217,14 +218,14 @@ pub async fn list_clients(
     .await
     .unwrap_or(false);
 
-    let has_local_mcp_access: bool = sqlx::query_scalar(
-        "SELECT EXISTS( \
-            SELECT 1 FROM mcp_local_servers l \
-            WHERE l.enabled AND EXISTS ( \
-                    SELECT 1 FROM workspace_mcp_local_access a \
-                    WHERE a.workspace_id = $1 AND a.local_server_id = l.id))",
-    )
+    let blocked = super::skills_mcp_profiles::blocked_ids(db.conn()).await?;
+    let has_local_mcp_access: bool = sqlx::query_scalar(concat!(
+        "SELECT EXISTS(SELECT 1 FROM mcp_local_servers l WHERE l.enabled AND l.id <> ALL($2) AND ",
+        local_server_given_sql!("$1", "l.id"),
+        ")"
+    ))
     .bind(workspace_id)
+    .bind(&blocked)
     .fetch_one(db.conn())
     .await
     .unwrap_or(false);
@@ -844,14 +845,15 @@ pub(crate) async fn load_local_selection(
             .code(ApiErrorCode::ValidationFailed));
     }
     type Row = (Uuid, String, String, Option<String>, sqlx::types::Json<LocalLaunch>, bool);
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT l.id, l.slug, l.name, l.description, l.launch, \
-                EXISTS (SELECT 1 FROM workspace_mcp_local_access a \
-                         WHERE a.workspace_id = $2 AND a.local_server_id = l.id) \
-           FROM mcp_local_servers l WHERE l.id = ANY($1) AND l.enabled",
-    )
+    let blocked = super::skills_mcp_profiles::blocked_ids(tx).await?;
+    let rows: Vec<Row> = sqlx::query_as(concat!(
+        "SELECT l.id, l.slug, l.name, l.description, l.launch, ",
+        local_server_given_sql!("$2", "l.id"),
+        " AND l.id <> ALL($3) FROM mcp_local_servers l WHERE l.id = ANY($1) AND l.enabled"
+    ))
     .bind(&ids)
     .bind(member.workspace_id())
+    .bind(&blocked)
     .fetch_all(&mut *tx)
     .await
     .map_err(|e| {

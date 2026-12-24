@@ -554,6 +554,7 @@ mod tests {
             destinations: Default::default(),
             network_label: String::new(),
             local_profile: None,
+            rules: None,
             default_image: None,
             env: vec![],
             ca_files: vec![],

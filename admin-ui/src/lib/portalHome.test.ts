@@ -13,6 +13,7 @@ function home(over: Partial<PortalHome> = {}): PortalHome {
     mcp_sign_in_total: 0,
     cli_version: '2026.11.29',
     cli_updates: [],
+    unseen_answers: 0,
     today: { requests: 0, spend: usd(0) },
     last_7_days: { requests: 0, spend: usd(0) },
     daily: [],
@@ -61,6 +62,13 @@ describe('homeTodos', () => {
     const [next] = homeTodos(home({ expiring_keys: at(NOW + 1) }), NOW);
     expect(now).toMatchObject({ kind: 'key', expired: true });
     expect(next).toMatchObject({ kind: 'key', expired: false });
+  });
+
+  it('says the unseen answers in one line, before the out-of-date CLI hosts, and nothing without any', () => {
+    const cli = [{ host: 'laptop', os: 'linux', version: '2026.1.1', last_seen_at: '2026-11-11T00:00:00Z' }];
+    expect(homeTodos(home({ unseen_answers: 1 }), NOW)).toEqual([{ kind: 'answers', count: 1 }]);
+    expect(homeTodos(home({ unseen_answers: 2, cli_updates: cli }), NOW).map((t) => t.kind)).toEqual(['answers', 'cli']);
+    expect(homeTodos(home({ unseen_answers: 0, cli_updates: cli }), NOW).map((t) => t.kind)).toEqual(['cli']);
   });
 
   it('lists the waiting MCP servers as one line counting every one of them', () => {

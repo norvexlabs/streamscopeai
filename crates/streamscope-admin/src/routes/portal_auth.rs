@@ -487,7 +487,7 @@ pub(crate) fn parse_cli_agent(ua: &str) -> Option<CliAgent<'_>> {
 const PROVISION_ALLOWED: &[(&str, &str)] = &[
     ("GET", "/auth/me"),
     ("GET", "/mcp/virtual-servers"),
-    ("GET", "/mcp/local-servers"),
+    ("GET", "/local-mcp-servers"),
     ("GET", "/keys"),
     ("POST", "/keys"),
     ("POST", "/keys/{}/actions/revoke"),
@@ -498,6 +498,12 @@ const PROVISION_ALLOWED: &[(&str, &str)] = &[
     ("POST", "/provision/actions/bundle"),
     ("GET", "/client-access"),
     ("POST", "/run-keys/actions/issue"),
+    ("GET", "/skills/approved-files"),
+    ("GET", "/access-requests"),
+    ("POST", "/access-requests"),
+    ("POST", "/access-requests/actions/request-skill"),
+    ("POST", "/access-requests/actions/mark-seen"),
+    ("POST", "/access-requests/{}/actions/withdraw"),
 ];
 
 pub(crate) fn provision_scope_allows(method: &axum::http::Method, path: &str) -> bool {

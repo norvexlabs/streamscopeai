@@ -15,7 +15,6 @@
   import CimdClientsCard from '#lib/components/mcp/CimdClientsCard.svelte';
   import WebSettingsTab from '#lib/components/mcp/WebSettingsTab.svelte';
   import CatalogTab from '#lib/components/mcp/CatalogTab.svelte';
-  import LocalServersTab from '#lib/components/mcp/LocalServersTab.svelte';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import { useTabState } from '#lib/hooks.svelte.js';
 
@@ -29,8 +28,8 @@
   type OauthClientRow = components['schemas']['OauthClientRow'];
   type CimdClientRow = components['schemas']['CimdClientRow'];
 
-  type Tab = 'endpoints' | 'oauth' | 'upstream-servers' | 'local-servers' | 'catalog' | 'tokens' | 'web';
-  const TABS = ['endpoints', 'oauth', 'upstream-servers', 'local-servers', 'catalog', 'tokens', 'web'] as const satisfies readonly Tab[];
+  type Tab = 'endpoints' | 'oauth' | 'upstream-servers' | 'catalog' | 'tokens' | 'web';
+  const TABS = ['endpoints', 'oauth', 'upstream-servers', 'catalog', 'tokens', 'web'] as const satisfies readonly Tab[];
   const tab = useTabState<Tab>(TABS, 'endpoints');
 
   let upstreams = $state<UpstreamRow[]>([]);
@@ -350,7 +349,6 @@
     { id: 'endpoints', label: 'Endpoints' },
     { id: 'oauth', label: 'OAuth' },
     { id: 'upstream-servers', label: 'Upstream Servers' },
-    { id: 'local-servers', label: 'Local Servers' },
     { id: 'catalog', label: 'Catalog' },
     { id: 'tokens', label: 'Tokens' },
     { id: 'web', label: 'Web' },
@@ -413,8 +411,6 @@
         onDelete={(row: UpstreamRow) => (pendingDeleteUpstream = row)}
         onToggleEnabled={toggleUpstreamEnabled}
       />
-    {:else if active === 'local-servers'}
-      <LocalServersTab />
     {:else if active === 'catalog'}
       <CatalogTab onConfigureOauth={configureAdoptedOauth} />
     {:else if active === 'tokens'}

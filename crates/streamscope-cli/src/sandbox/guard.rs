@@ -138,6 +138,8 @@ pub async fn start_for_account(policy: EgressPolicy, verbose: bool, account_sid:
 
 #[cfg_attr(target_os = "freebsd", allow(dead_code, reason = "the jail reaches the guard on its unix socket"))]
 async fn listen(policy: EgressPolicy, verbose: bool, check: Option<PeerCheck>) -> Result<Guard> {
+    #[cfg(unix)]
+    raise_open_files();
     let listener = TcpListener::bind("127.0.0.1:0").await.context("bind egress guard on loopback")?;
     let port = listener.local_addr()?.port();
     let policy = Arc::new(policy);
@@ -145,7 +147,8 @@ async fn listen(policy: EgressPolicy, verbose: bool, check: Option<PeerCheck>) -
     let task = {
         let refused = refused.clone();
         tokio::spawn(async move {
-            while let Ok((sock, peer)) = listener.accept().await {
+            loop {
+                let (sock, peer) = accepted(|| listener.accept()).await;
                 // The guard binds 127.0.0.1, so only local processes can reach
                 // it. Without a peer check, any local process may use it —
                 // another local user's included (SO_PEERCRED is
@@ -235,6 +238,7 @@ impl SocketGuard {
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub async fn start_unix(policy: EgressPolicy, verbose: bool, path: &std::path::Path, admit: Admit) -> Result<SocketGuard> {
     use std::os::unix::fs::PermissionsExt;
+    raise_open_files();
     let listener = tokio::net::UnixListener::bind(path)
         .with_context(|| format!("bind egress guard on {}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))
@@ -244,7 +248,8 @@ pub async fn start_unix(policy: EgressPolicy, verbose: bool, path: &std::path::P
     let task = {
         let refused = refused.clone();
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
+            loop {
+                let (mut sock, _) = accepted(|| listener.accept()).await;
                 match sock.peer_cred() {
                     Ok(cred) if admit.admits(cred.uid()) => {}
                     peer => {
@@ -261,6 +266,35 @@ pub async fn start_unix(policy: EgressPolicy, verbose: bool, path: &std::path::P
         })
     };
     Ok(SocketGuard { refused, _task: task })
+}
+
+/// The next connection. An accept that fails (out of file descriptors, a
+/// connection gone before it was taken) is tried again after a pause: a guard
+/// that stopped listening would leave the run without a network until it ends.
+pub(super) async fn accepted<T, F: Future<Output = std::io::Result<T>>>(accept: impl Fn() -> F) -> T {
+    loop {
+        match accept().await {
+            Ok(connection) => return connection,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+        }
+    }
+}
+
+/// Each connection of a run holds two descriptors here, and a client starting
+/// several package runners opens hundreds: macOS gives a program 256. The run
+/// inherits the raised limit.
+#[cfg(unix)]
+fn raise_open_files() {
+    const WANTED: libc::rlim_t = 8192;
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: both calls read or write this one local struct. A refusal leaves
+    // the limit as it was.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < WANTED {
+            limit.rlim_cur = WANTED.min(limit.rlim_max);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
 }
 
 /// Handle one admitted connection on its own task.
@@ -855,6 +889,17 @@ mod tests {
         ] {
             assert_eq!(Request::parse(refused), None, "{refused:?}");
         }
+    }
+
+    /// Out of file descriptors for a moment, then not: the guard still listens.
+    #[tokio::test]
+    async fn a_failed_accept_is_tried_again() {
+        let tries = std::cell::Cell::new(0);
+        let accept = || {
+            tries.set(tries.get() + 1);
+            std::future::ready(if tries.get() < 3 { Err(std::io::Error::from_raw_os_error(24)) } else { Ok("connection") })
+        };
+        assert_eq!((accepted(accept).await, tries.get()), ("connection", 3));
     }
 
     #[tokio::test]

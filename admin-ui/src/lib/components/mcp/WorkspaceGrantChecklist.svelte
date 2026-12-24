@@ -1,9 +1,7 @@
 <!--
   The workspaces a new server is granted to, picked while creating it or
   adopting it from the catalog. Loads the tenant's workspaces when it mounts;
-  `selected` holds the picked workspace ids. With `developersOnly` the Agent
-  and Inline AI workspaces are left out: they have no developers, and the
-  server refuses a local MCP server granted to either.
+  `selected` holds the picked workspace ids.
 -->
 <script lang="ts">
   import { adminApi } from '#lib/api-client.js';
@@ -18,11 +16,8 @@
   let {
     selected = $bindable(),
     note,
-    developersOnly = false,
   }: {
     selected: Set<string>;
-    /** Leave out the Agent and Inline AI workspaces. */
-    developersOnly?: boolean;
     /** What a grant gives the workspace's members, said under the list. */
     note: string;
   } = $props();
@@ -37,9 +32,7 @@
     });
     if (error) loadError = extractError(error, 'Failed to load workspaces');
     else if (data) {
-      workspaces = developersOnly
-        ? data.items.filter((ws) => ws.role !== 'agent' && ws.role !== 'inline')
-        : data.items;
+      workspaces = data.items;
     }
     loading = false;
   });

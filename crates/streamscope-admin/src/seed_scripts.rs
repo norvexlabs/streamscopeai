@@ -39,12 +39,13 @@ enum SeedGroup {
     AppRegistry,
     ClientProfiles,
     DestinationLists,
+    Skills,
     ToolRules,
     ToolFieldProfiles,
     Workspaces,
 }
 
-const SEED_GROUPS: [SeedGroup; 12] = [
+const SEED_GROUPS: [SeedGroup; 13] = [
     SeedGroup::Scripts,
     SeedGroup::Catalog,
     SeedGroup::McpCatalog,
@@ -54,6 +55,7 @@ const SEED_GROUPS: [SeedGroup; 12] = [
     SeedGroup::AppRegistry,
     SeedGroup::ClientProfiles,
     SeedGroup::DestinationLists,
+    SeedGroup::Skills,
     SeedGroup::ToolRules,
     SeedGroup::ToolFieldProfiles,
     SeedGroup::Workspaces,
@@ -71,6 +73,7 @@ impl SeedGroup {
             Self::AppRegistry => "app_registry",
             Self::ClientProfiles => "client_profiles",
             Self::DestinationLists => "destination_lists",
+            Self::Skills => "skills",
             Self::ToolRules => "tool_rules",
             Self::ToolFieldProfiles => "tool_field_profiles",
             Self::Workspaces => "workspaces",
@@ -96,6 +99,7 @@ impl SeedGroup {
             Self::AppRegistry => sync_app_registry(tid, c, loader).await.map(drop),
             Self::ClientProfiles => sync_client_profiles(tid, c, loader).await.map(drop),
             Self::DestinationLists => sync_destination_lists(tid, c, loader).await.map(drop),
+            Self::Skills => sync_skills(tid, c, loader).await.map(drop),
             Self::ToolRules => {
                 sync_tool_rules(tid, c, loader).await?;
                 sync_tool_profiles(tid, c, loader).await
@@ -126,6 +130,15 @@ async fn write_workspaces(
         "export",
         "Default",
         "The tenant default export profile — applied to every workspace that has not selected another profile.",
+    )
+    .await?;
+    // The skills and local MCP Default approves nothing and is Guided.
+    ensure_default_profile(
+        &mut *c,
+        tid,
+        "skills_mcp",
+        "Default",
+        "The tenant default for skills and local MCP servers — applied to every workspace with no profile of its own.",
     )
     .await?;
     // The Default expert profile's membership is seeded ONCE, at tenant
@@ -1722,6 +1735,81 @@ async fn sync_client_profiles(
     Ok(synced)
 }
 
+/// The builtin upsert for `skill_library`: it rewrites only a builtin the
+/// user has not removed, and only when a seeded column differs — the
+/// `IS DISTINCT FROM` tuples list exactly the columns `SET` writes (locked by
+/// `every_builtin_upsert_compares_exactly_the_columns_it_sets`).
+pub(crate) const SKILL_UPSERT: &str = "INSERT INTO skill_library \
+               (tenant_id, seed_key, name, description, publisher, licence, source, warning, is_builtin) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true) \
+             ON CONFLICT (tenant_id, seed_key) DO UPDATE SET \
+               description = EXCLUDED.description, publisher = EXCLUDED.publisher, licence = EXCLUDED.licence, \
+               warning = EXCLUDED.warning, updated_at = now() \
+             WHERE skill_library.is_builtin AND NOT skill_library.suppressed \
+               AND (skill_library.description, skill_library.publisher, skill_library.licence, skill_library.warning) \
+                   IS DISTINCT FROM (EXCLUDED.description, EXCLUDED.publisher, EXCLUDED.licence, EXCLUDED.warning)";
+
+/// Offer the shipped skills: each skill's card, and the version the seed names
+/// beside the ones the library has. It approves nothing and takes nothing away:
+/// a version an administrator approved stays when the seed names a later one.
+async fn sync_skills(tenant_id: uuid::Uuid, conn: &mut Scoped, loader: &SeedLoader) -> Result<usize, sqlx::Error> {
+    let seeds = loader.load_skills().map_err(|e| {
+        tracing::error!(%tenant_id, error = %e, "skills seed unusable, nothing synced");
+        sqlx::Error::Protocol(e)
+    })?;
+    let mut synced = 0usize;
+    for s in &seeds {
+        let failed = |e: &sqlx::Error| tracing::error!(%tenant_id, key = %s.key, "failed to sync skill: {e}");
+        // One the administrator imported from the same place keeps its card:
+        // the library holds a name once for each source.
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM skill_library WHERE tenant_id = $1 AND name = $2 AND source = $3 \
+               AND NOT suppressed AND seed_key IS DISTINCT FROM $4)",
+        )
+        .bind(tenant_id)
+        .bind(&s.name)
+        .bind(&s.source)
+        .bind(&s.key)
+        .fetch_one(&mut *conn)
+        .await
+        .inspect_err(failed)?;
+        if !taken {
+            sqlx::query(SKILL_UPSERT)
+                .bind(tenant_id)
+                .bind(&s.key)
+                .bind(&s.name)
+                .bind(&s.description)
+                .bind(&s.publisher)
+                .bind(&s.licence)
+                .bind(&s.source)
+                .bind(&s.warning)
+                .execute(&mut *conn)
+                .await
+                .inspect_err(failed)?;
+        }
+        sqlx::query(
+            "INSERT INTO skill_versions (tenant_id, skill_id, hash, source_url, source_commit, file_count, has_scripts) \
+             SELECT tenant_id, id, $4, $5, $6, $7, $8 FROM skill_library \
+              WHERE tenant_id = $1 AND name = $2 AND source = $3 AND NOT suppressed \
+             ON CONFLICT (tenant_id, skill_id, hash) DO NOTHING",
+        )
+        .bind(tenant_id)
+        .bind(&s.name)
+        .bind(&s.source)
+        .bind(&s.hash)
+        .bind(&s.url)
+        .bind(&s.commit)
+        .bind(s.file_count)
+        .bind(s.has_scripts)
+        .execute(&mut *conn)
+        .await
+        .inspect_err(failed)?;
+        synced += 1;
+    }
+    tracing::debug!(%tenant_id, synced, "synced skills");
+    Ok(synced)
+}
+
 /// The builtin upsert for `destination_lists`: it rewrites only a builtin the
 /// user has not edited or deleted, and only when a seeded column differs — the
 /// `IS DISTINCT FROM` tuples list exactly the columns `SET` writes (locked by
@@ -2089,6 +2177,7 @@ mod tests {
             ("apps", APP_UPSERT),
             ("client_profiles", CLIENT_PROFILE_UPSERT),
             ("destination_lists", DESTINATION_LIST_UPSERT),
+            ("skill_library", SKILL_UPSERT),
             ("tool_policy_rules", TOOL_RULE_UPSERT),
             ("tool_field_profiles", TOOL_FIELD_PROFILE_UPSERT),
         ] {

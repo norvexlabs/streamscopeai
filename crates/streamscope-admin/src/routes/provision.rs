@@ -169,6 +169,8 @@ pub async fn bundle(
     // so a bad selection fails before any key is minted.
     let profiles = load_profiles(&mut tx).await?;
     let access = super::client_access_profiles::effective_client_access(&mut tx, member).await?;
+    let trust = super::skills_mcp_profiles::effective_trust(&mut tx, member).await?;
+    let requests = super::access_requests::own_requests(&mut tx, user.user_id, member.workspace_id()).await?;
     // A service account's key is never asked where it comes from.
     let requirement = match user.cli_login {
         Some(_) => access.sandbox.settings.requirement,
@@ -300,7 +302,7 @@ pub async fn bundle(
         minted_keys: ctx.minted_keys,
         minted_secrets: ctx.minted_secrets,
         clients,
-        client_access: access.into_wire(),
+        client_access: access.into_wire(trust, requests),
     }))
 }
 
@@ -361,5 +363,7 @@ pub async fn client_access(
 ) -> Result<Json<super::client_access_profiles::WorkspaceClientAccess>, ApiError> {
     let member = require_workspace_member(db.conn(), &user, q.workspace_id).await?;
     let access = super::client_access_profiles::effective_client_access(db.conn(), member).await?;
-    Ok(Json(access.into_wire()))
+    let trust = super::skills_mcp_profiles::effective_trust(db.conn(), member).await?;
+    let requests = super::access_requests::own_requests(db.conn(), user.user_id, member.workspace_id()).await?;
+    Ok(Json(access.into_wire(trust, requests)))
 }

@@ -850,6 +850,75 @@ pub(crate) fn canonical_entries(entries: &[String]) -> Result<Vec<String>, ApiEr
         .map_err(|e| ApiError::bad_request(e.to_string()).code(ApiErrorCode::DestinationEntryInvalid))
 }
 
+/// Create a list of `entries` named `name`, or `other_name` where another live
+/// list has that name, in the caller's transaction.
+pub(super) async fn insert_list(
+    tx: &mut crate::db::tenant::TenantTx<'_>,
+    tenant_id: Uuid,
+    name: &str,
+    other_name: &str,
+    description: &str,
+    entries: &[String],
+) -> Result<DestinationList, ApiError> {
+    let taken: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM destination_lists WHERE name = $1 AND NOT suppressed)")
+        .bind(name)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(name_conflict("create destination list"))?;
+    let name = valid_name(if taken { other_name } else { name })?;
+    let id = Uuid::new_v4();
+    let handle = free_handle(tx, name, id).await?;
+    let row: ListRow = sqlx::query_as(
+        "INSERT INTO destination_lists (tenant_id, id, handle, name, description, entries) VALUES ($1, $2, $3, $4, $5, $6) \
+         RETURNING id, seed_key, handle, name, description, entries, is_builtin, seeded, created_at, updated_at",
+    )
+    .bind(tenant_id)
+    .bind(id)
+    .bind(handle)
+    .bind(name)
+    .bind(valid_description(description)?)
+    .bind(serde_json::json!(canonical_entries(entries)?))
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(name_conflict("create destination list"))?;
+    Ok(row.into_list(Vec::new()))
+}
+
+/// Add `entries` to the live list `id`, in the caller's transaction; returns
+/// it as it was and as it is. As an administrator's edit: a seeded list that
+/// gains an entry is theirs from then on.
+pub(super) async fn add_entries(
+    conn: &mut Scoped,
+    id: Uuid,
+    entries: &[String],
+) -> Result<(DestinationList, DestinationList), ApiError> {
+    let failed = |e| {
+        tracing::error!("add to destination list: {e}");
+        ApiError::internal("failed to update destination list")
+    };
+    sqlx::query("SELECT 1 FROM destination_lists WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+        .map_err(failed)?;
+    let before = load_one(conn, id).await?;
+    let union = canonical_entries(&[before.entries.as_slice(), entries].concat())?;
+    if union == before.entries {
+        return Ok((before.clone(), before));
+    }
+    if holds_internet(&union) {
+        refuse_internet_on_web(conn, id).await?;
+    }
+    sqlx::query("UPDATE destination_lists SET entries = $2, is_builtin = false, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(serde_json::json!(union))
+        .execute(&mut *conn)
+        .await
+        .map_err(failed)?;
+    let after = load_one(conn, id).await?;
+    Ok((before, after))
+}
+
 async fn load_one(conn: &mut Scoped, id: Uuid) -> Result<DestinationList, ApiError> {
     let row: ListRow = sqlx::query_as(
         "SELECT id, seed_key, handle, name, description, entries, is_builtin, seeded, created_at, updated_at \

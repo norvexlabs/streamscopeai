@@ -341,8 +341,10 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
     // for a client with no LLM template at all, toward the MCP template that
     // has a form for one.
     let has_mcp = mcp_choice.chosen.as_ref().is_some_and(|ids| !ids.is_empty());
-    let wants_local =
-        !args.no_mcp && !args.no_local_mcp && !(args.local_mcp.is_empty() && args.local_mcp_disabled.is_empty());
+    // One the workspace installs for everyone counts as named: such a client
+    // would otherwise never get it. (Not answered: read again below, which says so.)
+    let wants_local = (!args.no_mcp && !args.no_local_mcp && !(args.local_mcp.is_empty() && args.local_mcp_disabled.is_empty()))
+        || api.mcp_local_servers(workspace.id).await.is_ok_and(|offered| offered.iter().any(|s| s.installed));
 
     // ----- Templates -----
     let overrides = parse_template_overrides(&args.template_overrides)?;
@@ -637,6 +639,8 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
             }
             plan.mcp_server_ids = gateway;
             plan.mcp_local_server_ids = local_choice.for_client(&plan.client_id, recorded_local);
+            let installed: Vec<uuid::Uuid> = local_choice.offered.iter().filter(|s| s.installed).map(|s| s.id).collect();
+            add_installed(plan, &installed);
             let recorded_off = recorded.as_ref().map(|c| c.mcp_off_server_ids.as_slice()).unwrap_or(&[]);
             // A local server goes only to a client whose template — the one
             // it ends up with — has a form for one. A client asked for one it
@@ -1042,6 +1046,17 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
         }
     }
 
+    if !args.dry_run
+        && !args.print
+        && let Err(e) = super::installed_skills::deliver(
+            api,
+            &super::installed_skills::SetUp { gateway: &session.key, workspace: workspace.id, manifests: scope_jobs.iter().map(|j| j.paths.manifest()).collect() },
+        )
+        .await
+    {
+        crate::ui::warn("", format_args!("the skills your workspace installs could not be written ({e:#}) — run ssai sync"));
+    }
+
     if !failures.is_empty() {
         if wrote_any {
             bail!(PartialWrite(format!(
@@ -1356,18 +1371,11 @@ pub(crate) fn provision_one(
     println!("{} {} provisioned → {}", crate::ui::check(), console::style(&cb.label).bold(), shown.join(", "));
     // The one thing the user needs next: how to launch the tool. Show the direct
     // launch, then the recommended sandboxed launch — `ssai run` confines
-    // the tool's egress to the gateway (audited, no vendor-direct calls) — on
-    // the platforms that have the sandbox.
+    // the tool's egress to the gateway (audited, no vendor-direct calls).
     match &cb.launch_command {
         Some(cmd) => {
             println!("  {}       {}", crate::ui::muted("Run:"), crate::ui::accent(cmd));
-            if cfg!(any(target_os = "linux", target_os = "macos")) {
-                println!(
-                    "  {} {}",
-                    crate::ui::muted("Sandboxed:"),
-                    crate::ui::accent(format!("ssai run {}", cb.client_id))
-                );
-            }
+            println!("  {} {}", crate::ui::muted("Sandboxed:"), crate::ui::accent(format!("ssai run {}", cb.client_id)));
         }
         None => println!("  Restart {} to pick up the gateway.", cb.label),
     }
@@ -3460,6 +3468,37 @@ impl LocalChoice {
     }
 }
 
+/// Add the local servers the workspace installs for everyone to what `plan`'s
+/// developer chose.
+pub(crate) fn add_installed(plan: &mut ClientPlan, installed: &[uuid::Uuid]) {
+    for id in installed {
+        if !plan.mcp_local_server_ids.contains(id) {
+            plan.mcp_local_server_ids.push(*id);
+        }
+    }
+}
+
+/// The local MCP servers the workspace hands out. A failed read fails the run
+/// where servers are `recorded` (which of them are still handed out is then not
+/// known) or where the gateway refuses this CLI; else it is said, and none.
+async fn offered_or_none(
+    api: &ApiClient,
+    workspace_id: uuid::Uuid,
+    recorded: &BTreeSet<uuid::Uuid>,
+) -> Result<Vec<crate::api::McpLocalServer>> {
+    let read = api.mcp_local_servers(workspace_id).await;
+    if let Err(e) = &read
+        && (!recorded.is_empty() || e.chain().any(|c| c.is::<crate::UpgradeRequired>()))
+    {
+        return read;
+    }
+    let (offered, warning) = proposal_or_none(read);
+    if let Some(warning) = warning {
+        crate::ui::warn("", format_args!("{warning}"));
+    }
+    Ok(offered)
+}
+
 /// Resolve which local MCP servers (started by this machine) the clients that
 /// have a form for one get.
 ///
@@ -3469,7 +3508,9 @@ impl LocalChoice {
 /// proposes them, each with its command line ([`local_pick`]): ONE selection,
 /// written to every one of those clients. Any other run
 /// with no flag changes nothing: each client keeps the ones it was provisioned
-/// with, a client provisioned for the first time gets none.
+/// with, a client provisioned for the first time gets none. The ones the
+/// workspace installs for everyone are added to any selection
+/// ([`add_installed`]).
 ///
 /// A run that would keep recorded servers must know which are still handed to
 /// the workspace, so that read failing fails the run; with nothing recorded
@@ -3490,7 +3531,8 @@ async fn resolve_local_mcp_servers(
         off: Some(Vec::new()),
     };
     if args.no_mcp || args.no_local_mcp {
-        return Ok(none);
+        // But for the ones the workspace installs for everyone.
+        return Ok(LocalChoice { offered_read: true, offered: offered_or_none(api, workspace_id, recorded).await?, ..none });
     }
     if !args.local_mcp.is_empty() || !args.local_mcp_disabled.is_empty() {
         if let Some(both) = args.local_mcp.iter().find(|s| args.local_mcp_disabled.contains(s)) {
@@ -3504,22 +3546,7 @@ async fn resolve_local_mcp_servers(
         return Ok(LocalChoice { offered, offered_read: true, chosen: Some(chosen), picked_for: None, off: Some(off) });
     }
     let asks = !targets.is_empty() && !args.yes;
-    let offered = if !recorded.is_empty() {
-        api.mcp_local_servers(workspace_id).await?
-    } else if asks {
-        let read = match api.mcp_local_servers(workspace_id).await {
-            // Not a list to do without: the gateway refuses this CLI.
-            Err(e) if e.chain().any(|c| c.is::<crate::UpgradeRequired>()) => return Err(e),
-            read => read,
-        };
-        let (offered, warning) = proposal_or_none(read);
-        if let Some(warning) = warning {
-            crate::ui::warn("", format_args!("{warning}"));
-        }
-        offered
-    } else {
-        return Ok(none);
-    };
+    let offered = offered_or_none(api, workspace_id, recorded).await?;
     if !asks || offered.is_empty() {
         return Ok(LocalChoice { offered, offered_read: true, chosen: None, picked_for: None, off: None });
     }
@@ -3591,7 +3618,7 @@ fn proposal_or_none(
 fn warn_connect_first(servers: &[McpVirtualServer]) {
     for s in servers {
         if s.connection_status == "needs_connection" {
-            crate::ui::note("  ", format_args!("connect '{}' in the portal first (Portal → MCP Connections) — the config is written now and works once linked", s.name));
+            crate::ui::note("  ", format_args!("connect '{}' in the portal first (Portal → Sign-ins) — the config is written now and works once linked", s.name));
         }
         if !s.client_headers.is_empty() {
             crate::ui::note("  ", format_args!("'{}' reads {} from your MCP client: replace the <paste-your-…-here> placeholder in the written config with your value", s.name, s.client_headers.join(", ")));
@@ -5150,6 +5177,17 @@ mod splice_tests {
             assert!(n.contains("container engine") && !n.contains("native") && !n.contains("runner"), "{engine}: {n}");
         }
         assert!(!notes("dockerize", false).contains("container engine"));
+    }
+
+    /// Asked for no server of their own, a developer goes on without the list;
+    /// one with recorded servers does not lose them to a failed read.
+    #[tokio::test]
+    async fn a_list_that_cannot_be_read_stops_only_who_has_servers() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let api = crate::api::ApiClient::new(&format!("http://127.0.0.1:{port}"), "t").unwrap();
+        let ws = uuid::Uuid::from_u128(1);
+        assert!(super::offered_or_none(&api, ws, &Default::default()).await.unwrap().is_empty());
+        assert!(super::offered_or_none(&api, ws, &[ws].into()).await.is_err());
     }
 
     /// The optional proposal of local servers: read, it is offered as it is;

@@ -24,9 +24,9 @@ describe('profileCount', () => {
 });
 
 describe('PROFILE_KINDS', () => {
-	it('only_portal_and_clients_is_standalone_only_and_every_other_kind_names_its_off', () => {
+	it('only_the_two_developer_kinds_are_standalone_only_and_every_other_kind_names_its_off', () => {
 		for (const [kind, info] of Object.entries(PROFILE_KINDS)) {
-			expect(info.standaloneOnly, kind).toBe(kind === 'client_access');
+			expect(info.standaloneOnly, kind).toBe(kind === 'client_access' || kind === 'skills_mcp');
 			if (!info.standaloneOnly) expect(info.offRuns, kind).not.toBe('');
 			expect(info.root.startsWith('/'), kind).toBe(true);
 		}

@@ -383,6 +383,9 @@
             <option value="downstream_providers">Downstream providers</option>
             <option value="route_policies">Route policies</option>
             <option value="mcp">MCP</option>
+            <option value="skills">Skills</option>
+            <option value="local_mcp_servers">Local MCP servers</option>
+            <option value="access_requests">Access requests</option>
             <option value="tool_rules">Tool rules</option>
             <option value="tool_field_profiles">Tool field profiles</option>
             <option value="transforms">Transforms</option>

@@ -3,6 +3,7 @@
   import { adminApi } from '#lib/api-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
   import type { components } from '#lib/generated/api-types.js';
+  import CatalogCard from '#lib/components/CatalogCard.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import TagBadge, { type TagColor } from '#lib/components/TagBadge.svelte';
   import FilterInput from '#lib/components/FilterInput.svelte';
@@ -12,15 +13,16 @@
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import CatalogAdoptModal from '#lib/components/mcp/CatalogAdoptModal.svelte';
   import CatalogEntryEditModal from '#lib/components/mcp/CatalogEntryEditModal.svelte';
-  import LocalServerEditModal from '#lib/components/mcp/LocalServerEditModal.svelte';
+  import CatalogLinks from '#lib/components/mcp/CatalogLinks.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import { toast } from '#lib/toast.svelte.js';
-  import { authKind, catalogMeta, displayName, type AuthKind } from '#lib/mcp/serverJson.js';
+  import { authKind, catalogFacts, displayName, type AuthKind } from '#lib/mcp/serverJson.js';
   import { declaredInputs } from '#lib/mcp/headerInputs.js';
+  import { page } from '$app/state';
+  import { thref } from '#lib/tenant.js';
   import { onMount } from 'svelte';
 
   type CatalogEntry = components['schemas']['McpCatalogEntry'];
-  type CatalogPackage = components['schemas']['McpCatalogPackage'];
 
   // Lets the parent page send the operator to a just-adopted upstream's OAuth
   // form when a per_user_oauth server was adopted without its client.
@@ -36,8 +38,6 @@
 
   let selected = $state<CatalogEntry | null>(null);
   let adopting = $state<CatalogEntry | null>(null);
-  /// The package being added as a local server, with its entry.
-  let adoptingPackage = $state<{ entry: CatalogEntry; pkg: CatalogPackage } | null>(null);
   let pendingDelete = $state<CatalogEntry | null>(null);
   let pendingReset = $state(false);
   // Edit/create: `editorOpen` gates the modal; `editing` null → create.
@@ -57,32 +57,15 @@
     return AUTH_LABELS[authKind(entry.server_json)];
   }
 
-  /** The plain facts a card and the detail view show, read once per entry. */
-  function view(entry: CatalogEntry) {
-    const sj = entry.server_json;
-    const meta = catalogMeta(sj);
-    return {
-      title: displayName(sj),
-      description: sj.description,
-      icon: sj.icons?.[0]?.src ?? null,
-      category: meta.category ?? null,
-      featured: meta.featured === true,
-      liveness: meta.liveness ?? null,
-      toolCount: meta.toolCount ?? meta.tools?.length ?? 0,
-      tools: meta.tools ?? [],
-      scopes: meta.oauth?.defaultScopes ?? [],
-      website: sj.websiteUrl ?? null,
-      repository: sj.repository?.url ?? null,
-      remotes: sj.remotes ?? [],
-    };
-  }
+  const view = (entry: CatalogEntry) => catalogFacts(entry.server_json);
 
   async function load() {
     loading = true;
     error = '';
     try {
+      // One that only runs on a developer's machine is in the MCP library.
       entries = await fetchAllPages((offset, limit) =>
-        adminApi.GET('/api/v1/admin/mcp/catalog', { params: { query: { offset, limit } } }));
+        adminApi.GET('/api/v1/admin/mcp/catalog', { params: { query: { runs: 'remote', offset, limit } } }));
     } catch (e) {
       error = extractError(e, 'Failed to load catalog');
     } finally {
@@ -97,11 +80,6 @@
   function openAdopt(entry: CatalogEntry) {
     selected = null;
     adopting = entry;
-  }
-
-  function openAdoptPackage(entry: CatalogEntry, pkg: CatalogPackage) {
-    selected = null;
-    adoptingPackage = { entry, pkg };
   }
 
   function openCreate(asJson: boolean) {
@@ -120,7 +98,7 @@
   async function onEntrySaved() {
     editorOpen = false;
     editing = null;
-    toast.success('Catalog entry saved');
+    toast.success('Catalog entry saved', 'One without an address is under Skills & local MCP → MCP library');
     await load();
   }
 
@@ -154,7 +132,7 @@
   const categories = $derived.by(() => {
     const set = new Set<string>();
     for (const e of entries) {
-      const c = catalogMeta(e.server_json).category;
+      const c = view(e).category;
       if (c) set.add(c);
     }
     return [...set].sort();
@@ -165,9 +143,7 @@
     return entries.filter((e) => {
       const v = view(e);
       if (category && v.category !== category) return false;
-      // The auth filter is about remotes: an entry that declares only packages
-      // has no auth mode, so no choice of the filter lists it.
-      if (authMode && (v.remotes.length === 0 || authKind(e.server_json) !== authMode)) return false;
+      if (authMode && authKind(e.server_json) !== authMode) return false;
       if (q) {
         const hay = `${e.server_json.name} ${v.title} ${v.description} ${v.category ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -181,18 +157,6 @@
     return entry.adopted_upstreams.map((u) => u.name).join(', ');
   }
 
-  /** The local servers added from an entry's packages, by name. */
-  function adoptedLocalNames(entry: CatalogEntry): string {
-    return entry.adopted_local_servers.map((s) => s.name).join(', ');
-  }
-
-  /** What the Adopted badge of a card says on hover. */
-  function adoptedTitle(entry: CatalogEntry): string {
-    const parts: string[] = [];
-    if (entry.adopted_upstreams.length > 0) parts.push(`Adopted as ${adoptedNames(entry)}`);
-    if (entry.adopted_local_servers.length > 0) parts.push(`Added as local server ${adoptedLocalNames(entry)}`);
-    return parts.join(' · ');
-  }
 </script>
 
 <div class="card">
@@ -201,9 +165,9 @@
     <div>
       <h3 class="text-lg font-semibold text-(--text-primary)">Server Catalog</h3>
       <p class="text-sm text-(--text-secondary) mt-1">
-        Curated MCP servers. Browse, review tools and auth needs, then adopt a remote server to wire it
-        into your gateway in a single step, or add a packaged one as a local server that runs on each
-        developer's machine.
+        Curated MCP servers at an address. Browse, review tools and auth needs, then adopt one to wire it into
+        your gateway in a single step. Servers that run on the developer's machine are in the
+        <a href={thref(page.params.slug ?? '', '/skills?tab=mcp')} class="text-(--accent) hover:underline">MCP library</a>.
       </p>
     </div>
     <div class="ml-4 flex shrink-0 items-center gap-2">
@@ -277,50 +241,26 @@
       {#each filtered as entry (entry.id)}
         {const ab = $derived(authBadge(entry))}
         {const v = $derived(view(entry))}
-        <button
-          type="button"
-          data-testid="catalog-card"
-          data-source-name={entry.source_name}
+        <CatalogCard
+          testid="catalog-card"
+          sourceName={entry.source_name}
+          title={v.title}
+          description={v.description}
+          image={v.icon}
+          icon="globe"
+          featured={v.featured}
           onclick={() => (selected = entry)}
-          class="flex flex-col gap-2 rounded-xl border border-(--border) bg-(--bg-primary) p-4 text-left transition-colors hover:border-(--accent)"
         >
-          <div class="flex items-start gap-3">
-            <div class="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-(--bg-card)">
-              {#if v.icon}
-                <img src={v.icon} alt="" class="h-6 w-6 object-contain" loading="lazy" />
-              {:else}
-                <Icon name="globe" size="sm" tone="neutral" />
-              {/if}
-            </div>
-            <div class="min-w-0 flex-1">
-              <div class="flex items-center gap-1.5">
-                <span class="truncate font-medium text-(--text-primary)">{v.title}</span>
-                {#if v.featured}
-                  <Icon name="sparkles" size="xs" tone="warning" />
-                {/if}
-              </div>
-              {#if v.description}
-                <p class="mt-0.5 line-clamp-2 text-xs text-(--text-secondary)">{v.description}</p>
-              {/if}
-            </div>
-          </div>
-          <div class="mt-auto flex flex-wrap items-center gap-1.5">
-            {#if entry.adopted_upstreams.length > 0 || entry.adopted_local_servers.length > 0}
-              <span data-testid="catalog-adopted" title={adoptedTitle(entry)}>
+          {#snippet badges()}
+            {#if entry.adopted_upstreams.length > 0}
+              <span data-testid="catalog-adopted" title="Adopted as {adoptedNames(entry)}">
                 <TagBadge color="indigo">Adopted</TagBadge>
               </span>
             {/if}
             {#if v.category}
               <TagBadge color="cyan">{v.category}</TagBadge>
             {/if}
-            {#if v.remotes.length > 0}
-              <TagBadge color={ab.color}>{ab.label}</TagBadge>
-            {/if}
-            {#if entry.packages.length > 0}
-              <span data-testid="catalog-local" title="Declares a package: can be added as a local server that runs on each developer's machine">
-                <TagBadge color="orange">Local</TagBadge>
-              </span>
-            {/if}
+            <TagBadge color={ab.color}>{ab.label}</TagBadge>
             {#if v.liveness}
               <TagBadge color={v.liveness === 'alive' ? 'teal' : 'amber'}>{v.liveness}</TagBadge>
             {/if}
@@ -329,8 +269,8 @@
                 <Icon name="wrench" size="xs" tone="neutral" />{v.toolCount}
               </span>
             {/if}
-          </div>
-        </button>
+          {/snippet}
+        </CatalogCard>
       {/each}
     </div>
   {/if}
@@ -349,8 +289,7 @@
     <div class="space-y-4 text-sm" data-testid="catalog-detail">
       <div class="flex flex-wrap items-center gap-1.5">
         {#if v.category}<TagBadge color="cyan">{v.category}</TagBadge>{/if}
-        {#if v.remotes.length > 0}<TagBadge color={ab.color}>{ab.label}</TagBadge>{/if}
-        {#if selected.packages.length > 0}<TagBadge color="orange">Local</TagBadge>{/if}
+        <TagBadge color={ab.color}>{ab.label}</TagBadge>
         {#if v.liveness}<TagBadge color={v.liveness === 'alive' ? 'teal' : 'amber'}>{v.liveness}</TagBadge>{/if}
         <code class="text-xs text-(--text-secondary)">{selected.server_json.name}@{selected.server_json.version}</code>
       </div>
@@ -362,14 +301,9 @@
           (Upstream Servers tab).
         </p>
       {/if}
-      {#if selected.adopted_local_servers.length > 0}
-        <p class="text-xs text-(--text-secondary)" data-testid="catalog-adopted-local-as">
-          Added as local server
-          <span class="font-mono text-(--text-primary)">{adoptedLocalNames(selected)}</span>
-          (Local servers tab).
-        </p>
+      {#if v.warning}
+        <div data-testid="catalog-warning"><FormError severity="warning" message={v.warning} /></div>
       {/if}
-
       {#if v.description}
         <p class="text-(--text-secondary)">{v.description}</p>
       {/if}
@@ -396,34 +330,12 @@
         </div>
       {/each}
 
-      {#each selected.packages as pkg (pkg.index)}
-        {const entry = $derived(selected)}
-        <div class="space-y-1" data-testid="catalog-package">
-          <div class="text-xs uppercase tracking-wide text-(--text-secondary)">
-            Package{selected.packages.length > 1 ? ` ${pkg.index + 1}` : ''} · {pkg.registry_type} · {pkg.transport}
-          </div>
-          <div class="flex items-center justify-between gap-3">
-            <code class="min-w-0 break-all rounded-sm bg-(--bg-primary) px-2 py-1 text-xs text-(--text-primary)">{pkg.identifier}{pkg.version ? `@${pkg.version}` : ''}</code>
-            <button
-              type="button"
-              class="shrink-0 rounded-lg border border-(--border) px-3 py-1.5 text-xs font-medium text-(--accent) hover:bg-(--bg-primary)"
-              data-testid="catalog-adopt-package"
-              onclick={() => openAdoptPackage(entry, pkg)}
-            >
-              Add as local server
-            </button>
-          </div>
-          {#if pkg.command_line}
-            <code class="block break-all font-mono text-xs text-(--text-secondary)" data-testid="catalog-package-command-line">{pkg.command_line}</code>
-          {/if}
-          <p class="text-xs text-(--text-secondary)">
-            Runs on each developer's machine; the gateway does not connect to it.
-          </p>
-          {#if pkg.underived_message}
-            <p class="text-xs text-(--text-secondary)" data-testid="catalog-package-underived">{pkg.underived_message}</p>
-          {/if}
-        </div>
-      {/each}
+      {#if selected.packages.length > 0}
+        <p class="text-xs text-(--text-secondary)">
+          It can also run on the developer's machine: approve it in the
+          <a href={thref(page.params.slug ?? '', '/skills?tab=mcp')} class="text-(--accent) hover:underline">MCP library</a>.
+        </p>
+      {/if}
 
       {#if v.scopes.length > 0}
         <div class="space-y-1">
@@ -454,22 +366,7 @@
         </div>
       {/if}
 
-      {#if v.website || v.repository}
-        <div class="flex flex-wrap gap-3 pt-1">
-          {#if v.website}
-            <a href={v.website} target="_blank" rel="noopener noreferrer"
-               class="inline-flex items-center gap-1 text-(--accent) hover:underline">
-              <Icon name="externalLink" size="xs" tone="info" />Website
-            </a>
-          {/if}
-          {#if v.repository}
-            <a href={v.repository} target="_blank" rel="noopener noreferrer"
-               class="inline-flex items-center gap-1 text-(--accent) hover:underline">
-              <Icon name="externalLink" size="xs" tone="info" />Repository
-            </a>
-          {/if}
-        </div>
-      {/if}
+      <CatalogLinks website={v.website} repository={v.repository} />
     </div>
   {/if}
 
@@ -489,16 +386,14 @@
     >
       Edit
     </button>
-    {#if (selected?.server_json.remotes ?? []).length > 0}
-      <button
-        type="button"
-        class="btn-primary px-3"
-        data-testid="catalog-adopt"
-        onclick={() => selected && openAdopt(selected)}
-      >
-        Adopt
-      </button>
-    {/if}
+    <button
+      type="button"
+      class="btn-primary px-3"
+      data-testid="catalog-adopt"
+      onclick={() => selected && openAdopt(selected)}
+    >
+      Adopt
+    </button>
   {/snippet}
 </Modal>
 
@@ -511,17 +406,6 @@
     if (result.needsOauthConfig && result.upstreamId) {
       onConfigureOauth?.(result.upstreamId);
     }
-  }}
-/>
-
-<LocalServerEditModal
-  open={adoptingPackage !== null}
-  editing={null}
-  adopt={adoptingPackage}
-  onclose={() => (adoptingPackage = null)}
-  onsaved={() => {
-    adoptingPackage = null;
-    void load();
   }}
 />
 

@@ -8,14 +8,18 @@
 //! [`destination`] is the other half of what the CLI is provisioned with: the
 //! entry syntax of a tenant's destination lists and the matcher the sandbox
 //! guard applies (and the server's Web filter), and [`network_profile`] the
-//! named sandbox network profiles built from those lists.
+//! named sandbox network profiles built from those lists. [`trust`] is what a
+//! workspace says of skills and local MCP servers, and the hash of a skill.
 
+pub mod blocked;
 pub mod companions;
 pub mod destination;
 pub mod fixture;
 pub mod network_profile;
 pub mod render;
 pub mod sandbox_image;
+pub mod skill;
+pub mod trust;
 pub mod types;
 
 pub use companions::{companion_files, CompanionFile};

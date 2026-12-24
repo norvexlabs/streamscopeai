@@ -157,34 +157,12 @@ static FORMAT_OR_SEPARATOR_BUT_JOINER: std::sync::LazyLock<regex::Regex> = std::
 /// The emoji presentation selector (U+FE0F).
 const EMOJI_SELECTOR: char = '\u{FE0F}';
 
-/// A character no general category marks as format but a reader cannot see
-/// either: the fillers (the Hangul ones U+115F, U+1160, U+3164, U+FFA0, the
-/// Khmer inherent vowels U+17B4, U+17B5), the combining grapheme joiner
-/// (U+034F), the selectors (Mongolian U+180B–U+180F, the variation selectors
-/// U+FE00–U+FE0F), and the blocks reserved for invisible operators
-/// (U+2060–U+206F) and for tags and variation selectors (U+E0000–U+E0FFF),
-/// their unassigned code points included.
-fn is_filler_or_selector(c: char) -> bool {
-    matches!(
-        c,
-        '\u{034F}'
-            | '\u{115F}'..='\u{1160}'
-            | '\u{17B4}'..='\u{17B5}'
-            | '\u{180B}'..='\u{180F}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FFA0}'
-            | '\u{E0000}'..='\u{E0FFF}'
-    )
-}
-
 /// Text that runs as it reads: no control character, and none a reader
 /// cannot see or that reorders what they see. A command an administrator
 /// reviews must not differ from what it shows — an emoji's selector or joiner
 /// included, since nothing a machine starts needs one.
 pub fn is_plain_text(text: &str) -> bool {
-    !text.chars().any(|c| c.is_control() || is_filler_or_selector(c)) && !FORMAT_OR_SEPARATOR.is_match(text)
+    !text.chars().any(|c| c.is_control() || streamscope_client_templates::skill::is_filler_or_selector(c)) && !FORMAT_OR_SEPARATOR.is_match(text)
 }
 
 /// Text a person reads as it is written — a name a developer picks a server
@@ -193,7 +171,7 @@ pub fn is_plain_text(text: &str) -> bool {
 /// and zero-width joiner (U+200D), and the zero-width non-joiner (U+200C) of
 /// Persian, Urdu and Indic words — so such text is not refused.
 pub fn is_display_text(text: &str) -> bool {
-    !text.chars().any(|c| c.is_control() || (is_filler_or_selector(c) && c != EMOJI_SELECTOR))
+    !text.chars().any(|c| c.is_control() || (streamscope_client_templates::skill::is_filler_or_selector(c) && c != EMOJI_SELECTOR))
         && !FORMAT_OR_SEPARATOR_BUT_JOINER.is_match(text)
 }
 

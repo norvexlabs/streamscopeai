@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   authKind,
   changedUrlValues,
+  catalogFacts,
   catalogMeta,
   displayName,
   emptyServerJson,
@@ -20,6 +21,12 @@ function doc(over: Record<string, unknown> = {}): ServerJson {
 }
 
 describe('catalogMeta', () => {
+  it('reads the warning an administrator must see first', () => {
+    const d = doc({ _meta: { 'ai.streamscope/catalog': { warning: 'It acts on your account.' } } });
+    expect(catalogMeta(d).warning).toBe('It acts on your account.');
+    expect(catalogFacts(d).warning).toBe('It acts on your account.');
+  });
+
   it('reads the gateway namespace and drops malformed fields', () => {
     const d = doc({
       _meta: {

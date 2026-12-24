@@ -23,7 +23,7 @@ use crate::routes::audit::{AuditKind, SessionAlertFilter};
 use crate::routes::drill::{AuditDrill, DrillDown, DrillScope, SessionsDrill, ToolCallsDrill};
 use crate::routes::{AnalyticsScope, ApiError, parse_workspace_ids};
 use crate::routes::analytics::{
-    AttentionAlerts, AttentionBlocked, AttentionBudget, AttentionErrors, AttentionExpiring,
+    AttentionAccessRequests, AttentionAlerts, AttentionBlocked, AttentionBudget, AttentionErrors, AttentionExpiring,
     AttentionGuardrail, AttentionResponse, AttentionUpstreams, CrossAttentionQuery,
     ProfileCoverage, ToolCallKind, ToolCallOutcome, ToolDrillDowns, ToolEntry, ToolInventoryResponse,
     ToolRiskFilter, ToolSummary,
@@ -1098,6 +1098,18 @@ pub(crate) async fn cross_attention(
                 ApiError::internal("database query failed")
             })?;
 
+    // Set aside from the window too: a request waits until it is answered.
+    let access_requests: AttentionAccessRequests = sqlx::query_as(
+        "SELECT COUNT(*) AS pending, MIN(created_at) AS oldest FROM access_requests WHERE tenant_id = $1 AND status = 'open'",
+    )
+    .bind(tenant_id)
+    .fetch_one(db.conn())
+    .await
+    .map_err(|e| {
+        tracing::error!("cross attention access requests: {e}");
+        ApiError::internal("database query failed")
+    })?;
+
     // The keys whose maker left: the set the Keys page's "Maker has left" status
     // lists. Like an expiry, no traffic of a workspace.
     let keys_of_left_makers: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
@@ -1243,6 +1255,7 @@ pub(crate) async fn cross_attention(
     let guardrail_total = guardrail.0.unwrap_or(0);
     let errors_total = errors.iter().map(|(_, n)| n).sum();
     Ok(AttentionResponse {
+        access_requests,
         alerts: AttentionAlerts {
             total: alerts_total,
             major: alerts.1.unwrap_or(0),

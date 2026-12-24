@@ -46,6 +46,8 @@ export function catalogMeta(doc: ServerJson): CatalogMeta {
   if (raw.featured === true) out.featured = true;
   const liveness = str(raw.liveness);
   if (liveness) out.liveness = liveness;
+  const warning = str(raw.warning);
+  if (warning) out.warning = warning;
   if (typeof raw.toolCount === 'number') out.toolCount = raw.toolCount;
   if (Array.isArray(raw.tools)) {
     out.tools = raw.tools.flatMap((t) => {
@@ -164,4 +166,24 @@ export function changedUrlValues(
   typed: Record<string, string>,
 ): Record<string, string> {
   return Object.fromEntries(Object.entries(typed).filter(([k, v]) => v !== '' && v !== stored[k]));
+}
+
+/** The plain facts the cards and dialogs of a catalogue show of a document. */
+export function catalogFacts(doc: ServerJson) {
+  const meta = catalogMeta(doc);
+  return {
+    title: displayName(doc),
+    description: doc.description,
+    icon: doc.icons?.[0]?.src ?? null,
+    category: meta.category ?? null,
+    featured: meta.featured === true,
+    liveness: meta.liveness ?? null,
+    toolCount: meta.toolCount ?? meta.tools?.length ?? 0,
+    tools: meta.tools ?? [],
+    scopes: meta.oauth?.defaultScopes ?? [],
+    warning: meta.warning ?? null,
+    website: doc.websiteUrl ?? null,
+    repository: doc.repository?.url ?? null,
+    remotes: doc.remotes ?? [],
+  };
 }

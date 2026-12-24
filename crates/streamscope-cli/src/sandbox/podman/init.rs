@@ -80,6 +80,9 @@ pub struct Start {
     pub ui: Option<Vec<(String, String)>>,
     /// An OpenCode agent's gateway, for init to judge what OpenCode loads here.
     pub opencode: Option<OpencodeCheck>,
+    /// What the skills and MCP servers the agent would load are held against,
+    /// read by `__trust-check` as the agent.
+    pub trust: Option<crate::sandbox::trust::InContainer>,
     /// A compose-based devcontainer's side services, started in the engine
     /// before the lifecycle commands.
     pub compose: Option<ComposeUp>,
@@ -187,7 +190,7 @@ pub fn main(path: &Path) -> Result<()> {
     let mut engine = if start.engine { Some(start_engine(&start, ca_fallback)?) } else { None };
     // An engine that started is stopped on every way out: its cache is a
     // volume the next run starts from.
-    let agent = match prepare_home(&start)
+    let (agent, found) = match prepare_home(&start)
         .and_then(|()| super::state::install(&start.state, &start.layers, start.uid, start.gid))
         .and_then(|()| super::state::install_git_identity(&start.git_identity, &start.env, start.uid))
         .and_then(|()| prepare_state(&start, path, &signals, &mut engine))
@@ -200,12 +203,13 @@ pub fn main(path: &Path) -> Result<()> {
         })
         .and_then(|()| lifecycle(&start, &signals, &mut engine))
         .map(|()| report_opencode(&start, &signals, &mut engine))
-        .and_then(|()| {
-            if signals.stop_pending(&mut engine) { bail!("the run was stopped before the agent started") } else { Ok(()) }
+        .and_then(|()| check_trust(&start, path, &signals, &mut engine))
+        .and_then(|found| {
+            if signals.stop_pending(&mut engine) { bail!("the run was stopped before the agent started") } else { Ok(found) }
         })
-        .and_then(|()| spawn_agent(&start))
+        .and_then(|found| Ok((spawn_agent(&start)?, found)))
     {
-        Ok(agent) => agent,
+        Ok(started) => started,
         Err(e) => {
             if let Some(engine) = engine {
                 stop(engine);
@@ -214,6 +218,9 @@ pub fn main(path: &Path) -> Result<()> {
         }
     };
     let code = signals.wait_for(agent, &mut engine);
+    if let Some(found) = found {
+        check_trust_after(&start, path, found, &signals, &mut engine);
+    }
     if let Some(engine) = engine {
         stop(engine);
     }
@@ -300,6 +307,69 @@ fn report_opencode(start: &Start, signals: &SignalSet, engine: &mut Option<libc:
             signals.wait_for(child.id() as libc::pid_t, engine);
         }
         Err(e) => crate::say!(warn, "OpenCode's configs in the sandbox were not checked: {e:#}"),
+    }
+}
+
+/// Hold the skills and MCP servers the agent would load against what the
+/// workspace trusts: after the lifecycle commands, which may add some, and as
+/// the agent, whose files init never reads. A check that did not run refuses
+/// the start, as a refusal does. Gives what it found, for [`check_trust_after`]:
+/// in memory of init's, so the agent never holds it.
+fn check_trust(start: &Start, path: &Path, signals: &SignalSet, engine: &mut Option<libc::pid_t>) -> Result<Option<std::fs::File>> {
+    if start.trust.is_none() {
+        return Ok(None);
+    }
+    // SAFETY: a constant, NUL-ended name; the descriptor is owned by the file alone.
+    let found = unsafe {
+        let fd = libc::memfd_create(c"ssai-found".as_ptr(), libc::MFD_CLOEXEC);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("keep what the check finds");
+        }
+        <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd)
+    };
+    let mut cmd = trust_command(start, path, false)?;
+    cmd.stdin(std::process::Stdio::null()).stdout(found.try_clone().context("keep what the check finds")?);
+    let child = cmd.spawn().context("start the check of the skills and MCP servers")?;
+    match signals.wait_for(child.id() as libc::pid_t, engine) {
+        0 => Ok(Some(found)),
+        _ => bail!("the agent was not started"),
+    }
+}
+
+/// Once the agent has ended, name the skills and MCP servers that are new or
+/// changed since `found` was read. It decides nothing: one that fails is said.
+fn check_trust_after(start: &Start, path: &Path, mut found: std::fs::File, signals: &SignalSet, engine: &mut Option<libc::pid_t>) {
+    use std::io::Seek as _;
+    let child = found.rewind().context("read what was there before").and_then(|()| {
+        let mut cmd = trust_command(start, path, true)?;
+        cmd.stdin(found);
+        cmd.spawn().context("start the check")
+    });
+    if !child.is_ok_and(|child| signals.wait_for(child.id() as libc::pid_t, engine) == 0) {
+        crate::say!(warn, "the skills and MCP servers added in this run were not looked for: they are checked at the next start");
+    }
+}
+
+fn trust_command(start: &Start, path: &Path, after: bool) -> Result<std::process::Command> {
+    let mut argv = vec![super::plan::INIT_BINARY.to_string(), "__trust-check".into(), path.to_string_lossy().into_owned()];
+    if after {
+        argv.push("--after".into());
+    }
+    agent_command(start, &argv, &start.cwd)
+}
+
+/// `__trust-check`: the check itself, from the start file. Before the agent
+/// starts, what it found goes to stdout; `after` it, that comes on stdin.
+pub fn trust_step(path: &Path, after: bool) -> Result<()> {
+    let start: Start = serde_json::from_str(&std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?)
+        .context("read the start file")?;
+    let Some(trust) = &start.trust else { return Ok(()) };
+    if after {
+        return trust.after(&serde_json::from_reader(std::io::stdin().lock()).context("read what was there before")?);
+    }
+    match trust.before()? {
+        Some(found) => serde_json::to_writer(std::io::stdout().lock(), &found).context("keep what was found"),
+        None => std::process::exit(1),
     }
 }
 
@@ -1071,6 +1141,7 @@ mod tests {
             tty: true,
             ui: Some(vec![("OPENCODE_PASSWORD".into(), "p".into())]),
             opencode: None,
+            trust: None,
             compose: Some(ComposeUp {
                 config_argv: vec!["/opt/ssai-agent/compose/docker-compose".into(), "config".into()],
                 argv: vec!["/opt/ssai-agent/compose/docker-compose".into(), "up".into()],
@@ -1182,6 +1253,7 @@ mod tests {
             tty: false,
             ui: None,
             opencode: None,
+            trust: None,
             compose: None,
             state: vec![],
             layers: vec![],

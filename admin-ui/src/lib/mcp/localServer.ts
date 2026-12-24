@@ -146,3 +146,19 @@ export function launchProblem(launch: LocalLaunch): string | null {
   }
   return null;
 }
+
+type BlockedServer = components['schemas']['BlockedServer'];
+
+/** What blocks a server started by `launch`: its package at every version,
+ *  when the command is a registry's runner and a package in the plain form the
+ *  catalogue writes, else this exact command. */
+export function blockOf(launch: LocalLaunch): BlockedServer {
+  const args = launch.args ?? [];
+  const named =
+    launch.command === 'npx' && args[0] === '-y'
+      ? /^((?:@[\w.-]+\/)?[A-Za-z0-9][\w.-]*)(?:@[^@/\s]+)?$/.exec(args[1] ?? '')
+      : launch.command === 'uvx'
+        ? /^([A-Za-z0-9][\w.-]*)(?:(?:==|@)[^@/=\s]+)?$/.exec(args[0] ?? '')
+        : null;
+  return named ? { package: named[1] } : { command: [launch.command, ...args] };
+}

@@ -114,9 +114,12 @@ Learn more: [Tool rules](docs/ADMIN_GUIDE.md#tool-rules) ·
   other projects, your passwords and your private network stay out of its reach.
 - **It works on Linux, macOS, Windows and FreeBSD**, or in the project's own container on Linux.
 - **You can require it.** The gateway sees whether a request comes from the sandbox, and can refuse the others.
+- **You decide what an agent may load.** People add skills (ready-made instructions) and small tool programs to their
+  agents. You approve the ones you trust and block the others. A developer who needs one more asks with one command.
 
 Learn more: [Quick start for users](docs/PORTAL_GUIDE.md#quick-start-your-first-session) ·
-[The sandbox](docs/PORTAL_GUIDE.md#5-run-an-agent-in-the-sandbox)
+[The sandbox](docs/PORTAL_GUIDE.md#5-run-an-agent-in-the-sandbox) ·
+[Skills and local servers](docs/ADMIN_GUIDE.md#skills-and-local-servers-you-trust)
 
 ### Control the cost
 

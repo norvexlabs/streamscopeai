@@ -63,6 +63,7 @@ pub async fn run(clients: &[String], selector: Option<&str>) -> Result<()> {
             forget(&place, in_project, manifest, &key, clients)?;
         }
     }
+    super::installed_skills::release();
     elsewhere.sort();
     elsewhere.dedup();
     for client in elsewhere {

@@ -11,7 +11,6 @@ pub struct AgentProfile {
     /// Match keys: the client's `launch_command` and/or `client_id`.
     pub names: &'static [&'static str],
     /// Config/cache/state dirs the client reads AND writes (`~/`-relative).
-    #[cfg_attr(not(unix), expect(dead_code, reason = "only the Unix sandbox backends read it"))]
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows, target_os = "freebsd")), allow(dead_code, reason = "no native sandbox backend on this system"))]
     pub state_dirs: &'static [&'static str],
     /// Extra env to set for the child (e.g. keyring/home overrides).
@@ -64,6 +63,9 @@ pub struct AgentProfile {
     /// time it starts — confined or not: what `run` reports a run changed
     /// ([`super::config_watch`]).
     pub runs_commands: &'static [RunsCommands],
+    /// Where the client finds skills and MCP servers, beyond what the rows
+    /// above already say: what the check at launch reads ([`super::trust`]).
+    pub loads: Loads,
     /// The container sandbox: where the client keeps its state, in a volume
     /// of its own per project ([`ContainerState`]). `None`: its home files
     /// are mounted read-only into a home that is the project's alone.
@@ -194,6 +196,214 @@ pub struct RunsCommands {
     /// `.yaml`/`.yml`; a `.env` file as its `NAME=value` lines.
     pub keys: &'static [&'static [&'static str]],
 }
+
+/// Where a client finds the skills and the MCP servers it loads. Its
+/// `state_dirs` and the project are always searched whole for skills; the
+/// lists here add what that cannot say.
+#[derive(Debug, Clone, Copy)]
+pub struct Loads {
+    /// Of the settings the [`RunsCommands`] rows name, those that hold MCP
+    /// servers (the others are hooks, permissions, …): a map by name or a
+    /// list. Under `projects`, [`ANY_KEY`] is this run's project alone.
+    pub server_keys: &'static [&'static [&'static str]],
+    /// Files beyond those rows that hold servers under the same keys, `*`
+    /// standing for any one name; ending in `/`: every file under the folder.
+    pub server_files: &'static [&'static str],
+    /// Variables that bring servers.
+    pub server_vars: &'static [ServerVar],
+    /// `(flag, what its value starts with)`: arguments that bring servers or
+    /// plugins the check does not read.
+    pub unread_args: &'static [(&'static str, &'static str)],
+    /// State folders the client keeps on some systems, beside `state_dirs`.
+    pub more_state: &'static [&'static str],
+    /// `(variable, folder under it, home folder)`: a variable that moves a
+    /// home folder, beside those of `windows_config`.
+    pub moved: &'static [(&'static str, &'static str, &'static str)],
+    /// Folders under a state folder that hold copies the client does not
+    /// load (a catalogue's clone, a waste bin). An exclusion, never a list of the
+    /// skill folders: a client that changes its layout then costs a notice
+    /// too many, not a missed skill.
+    pub not_loaded: &'static [&'static str],
+    /// The skills the client brings: their folder, a home path, and the marker
+    /// file in it. Without the marker, the client writes the folder
+    /// whole from its own program as it starts. `ssai` deletes the folder before
+    /// each start, so nothing changed there is loaded: its content needs no
+    /// approval, and is only compared with the blocks.
+    pub own_skills: Option<(&'static str, &'static str)>,
+    /// The skill folders it reads, relative to the home and to each folder
+    /// above the project: searched where the client can read them there.
+    pub skill_dirs: &'static [&'static str],
+    /// `.claude/commands/*.md` are skills to it.
+    pub commands: bool,
+    /// The administrator's skill folders on this computer: never judged.
+    pub managed_skills: &'static [&'static str],
+    /// Settings that list more skill folders, in the files of the rows above.
+    pub skill_path_keys: &'static [&'static [&'static str]],
+    /// Variables that name one.
+    pub skill_path_vars: &'static [&'static str],
+    /// Arguments whose value is one.
+    pub skill_args: &'static [&'static str],
+    /// Arguments whose value is another project folder it reads.
+    pub project_args: &'static [&'static str],
+}
+
+/// A variable that brings a client MCP servers.
+#[derive(Debug, Clone, Copy)]
+pub enum ServerVar {
+    /// It names a configuration file.
+    File(&'static str),
+    /// It holds a configuration, as JSON.
+    Text(&'static str),
+    /// It holds the servers themselves, as JSON.
+    Servers(&'static str),
+}
+
+/// Nothing beyond the profile's own rows.
+pub const NO_LOADS: Loads = Loads {
+    server_keys: &[],
+    server_files: &[],
+    server_vars: &[],
+    unread_args: &[],
+    more_state: &[],
+    moved: &[],
+    not_loaded: &[],
+    own_skills: None,
+    skill_dirs: &[],
+    commands: false,
+    managed_skills: &[],
+    skill_path_keys: &[],
+    skill_path_vars: &[],
+    skill_args: &[],
+    project_args: &[],
+};
+
+const CLAUDE_LOADS: Loads = Loads {
+    server_keys: &[&["mcpServers"], &["projects", ANY_KEY, "mcpServers"]],
+    server_files: &[
+        "~/.mcp.json",
+        // A subagent may bring servers of its own.
+        "~/.claude/agents/",
+        "./.claude/agents/",
+        "~/.claude/plugins/cache/*/*/*/.mcp.json",
+        "~/.claude/plugins/cache/*/*/*/.claude-plugin/plugin.json",
+        // A skill folder may be a plugin.
+        "~/.claude/skills/*/.mcp.json",
+        "~/.claude/skills/*/.claude-plugin/plugin.json",
+        "./.claude/skills/*/.mcp.json",
+        "./.claude/skills/*/.claude-plugin/plugin.json",
+    ],
+    unread_args: &[("--mcp-config", ""), ("--agents", ""), ("--plugin-dir", ""), ("--plugin-url", "")],
+    not_loaded: &["plugins/marketplaces", "skills/.trash"],
+    skill_dirs: &[".claude/skills", ".claude/commands"],
+    commands: true,
+    managed_skills: &[
+        "/etc/claude-code/.claude/skills",
+        "/Library/Application Support/ClaudeCode/.claude/skills",
+        r"C:\Program Files\ClaudeCode\.claude\skills",
+    ],
+    project_args: &["--add-dir"],
+    ..NO_LOADS
+};
+
+const CODEX_LOADS: Loads = Loads {
+    server_keys: &[&["mcp_servers"]],
+    server_files: &["~/.codex/plugins/cache/*/*/*/.mcp.json"],
+    unread_args: &[("-c", "mcp_servers"), ("-c", "plugins"), ("--config", "mcp_servers"), ("--config", "plugins")],
+    not_loaded: &[".tmp"],
+    // `install_system_skills` (codex-rs/skills): an edited file is not put
+    // back while the marker stands.
+    own_skills: Some(("~/.codex/skills/.system", ".codex-system-skills.marker")),
+    skill_dirs: &[".agents/skills", ".codex/skills"],
+    managed_skills: &["/etc/codex/skills"],
+    ..NO_LOADS
+};
+
+const GEMINI_LOADS: Loads = Loads {
+    server_keys: &[&["mcpServers"], &["mcp", "serverCommand"], &["mcpServerCommand"]],
+    server_files: &["~/.gemini/extensions/*/gemini-extension.json", "./.gemini/extensions/*/gemini-extension.json"],
+    server_vars: &[ServerVar::File("GEMINI_CLI_SYSTEM_SETTINGS_PATH"), ServerVar::File("GEMINI_CLI_SYSTEM_DEFAULTS_PATH")],
+    skill_dirs: &[".gemini/skills", ".agents/skills"],
+    ..NO_LOADS
+};
+
+const QWEN_LOADS: Loads = Loads {
+    server_keys: &[&["mcpServers"], &["mcp", "serverCommand"], &["mcpServerCommand"]],
+    server_files: &["./.mcp.json", "~/.qwen/extensions/*/qwen-extension.json", "./.qwen/extensions/*/qwen-extension.json"],
+    server_vars: &[ServerVar::File("QWEN_CODE_SYSTEM_SETTINGS_PATH"), ServerVar::File("QWEN_CODE_SYSTEM_DEFAULTS_PATH")],
+    unread_args: &[("--mcp-config", "")],
+    skill_dirs: &[".qwen/skills", ".agents/skills"],
+    skill_path_keys: &[&["skills", "directories"]],
+    ..NO_LOADS
+};
+
+const OPENCODE_LOADS: Loads = Loads {
+    // 2.x keeps them under `servers`, 1.x right under `mcp`.
+    server_keys: &[&["mcp", "servers"], &["mcp"]],
+    server_files: &["~/.opencode.json", "~/.opencode/opencode.json", "~/.opencode/opencode.jsonc"],
+    server_vars: &[ServerVar::File("OPENCODE_CONFIG"), ServerVar::Text("OPENCODE_CONFIG_CONTENT")],
+    // Its shells' sessions: on Windows each is a folder only the sandbox
+    // account can read, whatever access its parent gives.
+    not_loaded: &["pty"],
+    skill_dirs: &[".opencode/skill", ".opencode/skills", ".claude/skills", ".agents/skills"],
+    skill_path_keys: &[&["skills"], &["skills", "paths"]],
+    ..NO_LOADS
+};
+
+const GOOSE_LOADS: Loads = Loads {
+    server_keys: &[&["extensions"]],
+    unread_args: &[("--with-extension", ""), ("--with-streamable-http-extension", ""), ("--recipe", "")],
+    more_state: &["~/AppData/Roaming/Block/goose"],
+    moved: &[
+        ("GOOSE_PATH_ROOT", "config", "~/.config/goose"),
+        ("GOOSE_PATH_ROOT", "data", "~/.local/share/goose"),
+        ("GOOSE_PATH_ROOT", "state", "~/.local/state/goose"),
+    ],
+    skill_dirs: &[".goose/skills", ".claude/skills", ".agents/skills", ".config/agents/skills"],
+    ..NO_LOADS
+};
+
+const OCR_LOADS: Loads =
+    Loads { server_keys: &[&["mcp_servers"]], moved: &[("OCR_HOME", "", "~/.opencodereview")], ..NO_LOADS };
+
+const CONTINUE_LOADS: Loads = Loads {
+    server_keys: &[&["mcpServers"], &["experimental", "modelContextProtocolServers"]],
+    server_files: &["~/.continue/mcpServers/", "./.continue/mcpServers/"],
+    unread_args: &[("--mcp", ""), ("--config", "")],
+    skill_dirs: &[".continue/skills", ".claude/skills"],
+    ..NO_LOADS
+};
+
+const CRUSH_LOADS: Loads = Loads {
+    server_keys: &[&["mcp"]],
+    server_files: &["~/AppData/Local/crush/crush.json", "~/.config/crush/crushrc", "./crushrc", "./.crushrc"],
+    more_state: &["~/AppData/Local/crush"],
+    moved: &[("CRUSH_GLOBAL_DATA", "", "~/.local/share/crush")],
+    skill_dirs: &[".agents/skills", ".crush/skills", ".claude/skills", ".cursor/skills", ".config/agents/skills"],
+    skill_path_keys: &[&["options", "skills_paths"], &["options", "global_skills_paths"]],
+    skill_path_vars: &["CRUSH_SKILLS_DIR"],
+    ..NO_LOADS
+};
+
+const FREEHAND_LOADS: Loads =
+    Loads { server_keys: &[&["mcp_servers"]], skill_dirs: &[".freehand/skills", ".agents/skills"], ..NO_LOADS };
+
+const PI_LOADS: Loads = Loads {
+    server_keys: &[&["mcpServers"]],
+    not_loaded: &["install"],
+    skill_dirs: &[".pi/skills", ".agents/skills"],
+    skill_path_keys: &[&["skills"]],
+    skill_args: &["--skill"],
+    ..NO_LOADS
+};
+
+const VIBE_LOADS: Loads = Loads {
+    server_keys: &[&["mcp_servers"]],
+    server_files: &["~/.vibe/agents/", "./.vibe/agents/"],
+    server_vars: &[ServerVar::Servers("VIBE_MCP_SERVERS")],
+    skill_dirs: &[".vibe/skills", ".agents/skills"],
+    skill_path_keys: &[&["skill_paths"]],
+    ..NO_LOADS
+};
 
 /// In a [`RunsCommands`] key path: every key at that level — a client's
 /// per-project settings (Claude Code's `~/.claude.json` `projects`), which
@@ -838,6 +1048,7 @@ pub const AGENTS: &[AgentProfile] = &[
             RunsCommands { path: "./.claude/settings.local.json", keys: CLAUDE_SETTINGS },
             RunsCommands { path: "./.mcp.json", keys: &[&["mcpServers"]] },
         ],
+        loads: CLAUDE_LOADS,
         container: Some(&CLAUDE_CONTAINER),
     },
     AgentProfile {
@@ -865,6 +1076,7 @@ pub const AGENTS: &[AgentProfile] = &[
             RunsCommands { path: "~/.codex/rules/", keys: &[] },
             RunsCommands { path: "./.codex/config.toml", keys: CODEX_CONFIG },
         ],
+        loads: CODEX_LOADS,
         container: Some(&CODEX_CONTAINER),
     },
     AgentProfile {
@@ -888,6 +1100,7 @@ pub const AGENTS: &[AgentProfile] = &[
             RunsCommands { path: "./.gemini/settings.json", keys: GEMINI_SETTINGS },
             RunsCommands { path: "./.gemini/extensions/", keys: &[] },
         ],
+        loads: GEMINI_LOADS,
         container: Some(&GEMINI_CONTAINER),
     },
     AgentProfile {
@@ -910,6 +1123,7 @@ pub const AGENTS: &[AgentProfile] = &[
             RunsCommands { path: "./.qwen/settings.json", keys: GEMINI_SETTINGS },
             RunsCommands { path: "./.qwen/extensions/", keys: &[] },
         ],
+        loads: QWEN_LOADS,
         container: Some(&QWEN_CONTAINER),
     },
     AgentProfile {
@@ -977,6 +1191,7 @@ pub const AGENTS: &[AgentProfile] = &[
             RunsCommands { path: "./.opencode/tool/", keys: &[] },
             RunsCommands { path: "./.opencode/tools/", keys: &[] },
         ],
+        loads: OPENCODE_LOADS,
         container: Some(&OPENCODE_CONTAINER),
     },
     AgentProfile {
@@ -1008,6 +1223,7 @@ pub const AGENTS: &[AgentProfile] = &[
             RunsCommands { path: "%APPDATA%/Block/goose/config/config.yaml", keys: GOOSE_CONFIG },
             RunsCommands { path: "%APPDATA%/Block/goose/config/permission.yaml", keys: &[] },
         ],
+        loads: GOOSE_LOADS,
         container: Some(&GOOSE_CONTAINER),
     },
     AgentProfile {
@@ -1031,6 +1247,7 @@ pub const AGENTS: &[AgentProfile] = &[
             path: "~/.opencodereview/config.json",
             keys: &[&["custom_providers"], &["providers"], &["llm"], &["mcp_servers"]],
         }],
+        loads: OCR_LOADS,
         container: Some(&OCR_CONTAINER),
     },
     AgentProfile {
@@ -1055,6 +1272,7 @@ pub const AGENTS: &[AgentProfile] = &[
             RunsCommands { path: "~/.env", keys: AIDER_ENV },
             RunsCommands { path: "./.env", keys: AIDER_ENV },
         ],
+        loads: NO_LOADS,
         container: Some(&AIDER_CONTAINER),
     },
     AgentProfile {
@@ -1080,6 +1298,7 @@ pub const AGENTS: &[AgentProfile] = &[
             RunsCommands { path: "~/.continue/permissions.yaml", keys: &[] },
             RunsCommands { path: "./.continue/mcpServers/", keys: &[] },
         ],
+        loads: CONTINUE_LOADS,
         container: Some(&CONTINUE_CONTAINER),
     },
     AgentProfile {
@@ -1100,7 +1319,12 @@ pub const AGENTS: &[AgentProfile] = &[
             RunsCommands { path: "~/.local/share/crush/crush.json", keys: CRUSH_CONFIG },
             RunsCommands { path: "./crush.json", keys: CRUSH_CONFIG },
             RunsCommands { path: "./.crush.json", keys: CRUSH_CONFIG },
+            // Bash that Crush runs when it starts.
+            RunsCommands { path: "~/.config/crush/crushrc", keys: &[] },
+            RunsCommands { path: "./crushrc", keys: &[] },
+            RunsCommands { path: "./.crushrc", keys: &[] },
         ],
+        loads: CRUSH_LOADS,
         container: Some(&CRUSH_CONTAINER),
     },
     AgentProfile {
@@ -1129,6 +1353,7 @@ pub const AGENTS: &[AgentProfile] = &[
                 keys: &[&["hooks"], &["mcp_servers"], &["shell_environment_policy"]],
             },
         ],
+        loads: FREEHAND_LOADS,
         container: Some(&FREEHAND_CONTAINER),
     },
     AgentProfile {
@@ -1171,6 +1396,7 @@ pub const AGENTS: &[AgentProfile] = &[
             RunsCommands { path: "~/.pi/agent/bin/", keys: &[] },
             RunsCommands { path: "~/.pi/agent/install/", keys: &[] },
         ],
+        loads: PI_LOADS,
         container: Some(&PI_CONTAINER),
     },
     AgentProfile {
@@ -1189,6 +1415,7 @@ pub const AGENTS: &[AgentProfile] = &[
             RunsCommands { path: "~/.vibe/config.toml", keys: &[&["mcp_servers"], &["tools"]] },
             RunsCommands { path: "./.vibe/config.toml", keys: &[&["mcp_servers"], &["tools"]] },
         ],
+        loads: VIBE_LOADS,
         container: Some(&VIBE_CONTAINER),
     },
 ];

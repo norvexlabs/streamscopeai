@@ -12,6 +12,7 @@ pub mod guard;
 pub mod profiles;
 mod pinned;
 pub mod protect;
+pub mod trust;
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod allowlist;
@@ -25,6 +26,7 @@ mod linux;
 mod macos;
 #[cfg(target_os = "linux")]
 mod podman;
+pub mod refused;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod relay;
 pub mod forward;
@@ -125,6 +127,10 @@ pub struct LaunchSpec {
     /// The developer's own profile in use (`network.json`), by name: what
     /// the sandbox refused is then suggested as entries to add to it.
     pub local_profile: Option<String>,
+    /// What the skills and MCP servers the client would load are held against
+    /// before it starts ([`trust`]); `None` for a run with no gateway answer
+    /// to hold them against.
+    pub rules: Option<trust::Rules>,
     /// The workspace's default container image, for a project without a
     /// `sandbox.json` (read by the container tier, Linux only).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -592,9 +598,18 @@ fn print_sandbox_banner(spec: &LaunchSpec, tier: Tier) {
     }
 }
 
+/// At the end of a run: what the sandbox refused is said, and kept for
+/// `ssai request network --last`.
+fn report_refused(spec: &LaunchSpec, refused: &[guard::Refused]) {
+    refused::record(spec, refused);
+    if let Some(line) = refused_note(spec, refused) {
+        crate::ui::warn("", line);
+    }
+}
+
 /// The end-of-run line naming what the sandbox refused (`host:port` each),
 /// and what to do. With one of the developer's own profiles: the entries
-/// nothing allowed, to add to its `allow`; an allowed name that resolved only
+/// nothing allowed, to add to its `allow` or to ask for; an allowed name that resolved only
 /// to a local address, whose address must be allowed instead; a block's
 /// refusal said apart — no allow undoes a block, and `ssai network check`
 /// names which one. Otherwise: another profile or the administrator.
@@ -613,7 +628,8 @@ fn refused_note(spec: &LaunchSpec, refused: &[guard::Refused]) -> Option<String>
             let mut parts = Vec::new();
             if !open.is_empty() {
                 parts.push(format!(
-                    "to reach {}, add {} to the `allow` of your profile '{name}' in {}",
+                    "to reach {}, add {} to the `allow` of your profile '{name}' in {}, or ask your administrator: ssai \
+                     request network --last",
                     open.join(", "),
                     if open.len() == 1 { "it" } else { "them" },
                     crate::commands::network::FILE
@@ -638,8 +654,8 @@ fn refused_note(spec: &LaunchSpec, refused: &[guard::Refused]) -> Option<String>
             let local = quoted(RefusedWhy::LocalOnly);
             let them = if refused.len() == 1 { "it" } else { "them" };
             let mut what = format!(
-                "use a network profile that allows {them} (`ssai network list`), or ask your administrator to add what \
-                 the project needs to an allowed destination list"
+                "use a network profile that allows {them} (`ssai network list`), or ask your administrator{}",
+                if refused::to_ask(refused).is_empty() { "" } else { ": ssai request network --last" }
             );
             if !local.is_empty() {
                 what.push_str(&format!(
@@ -692,13 +708,23 @@ fn destinations_note(spec: &LaunchSpec) -> String {
     note
 }
 
+/// Makes `cmd` look for a program on the `PATH` alone (Windows).
+const PATH_ALONE: &str = "NoDefaultCurrentDirectoryInExePath";
+
 /// Launch `spec` under the resolved `tier`. Returns the client's exit code.
 /// `verbose` surfaces the egress guard's per-connection denial lines; they stay
 /// silent by default so they can't corrupt the client's TUI.
 /// `ui`: serve the client's web UI instead of starting the client
 /// ([`profiles::UiSpec`]; [`ui_refusal`] said it can).
-pub async fn launch(spec: LaunchSpec, tier: Tier, verbose: bool, ui: bool) -> Result<i32> {
+pub async fn launch(mut spec: LaunchSpec, tier: Tier, verbose: bool, ui: bool) -> Result<i32> {
     print_sandbox_banner(&spec, tier);
+    // `cmd` looks for a program in the current folder first, so a project's
+    // `docs.cmd` would run in place of the `docs` an approved package brings.
+    // With this variable it looks on the `PATH` alone. The run's own value
+    // stands; the developer's reaches the client only without a sandbox.
+    if cfg!(windows) && !matches!(tier, Tier::Docker) && !spec.env.iter().any(|(k, _)| k.eq_ignore_ascii_case(PATH_ALONE)) {
+        spec.env.push((PATH_ALONE.into(), "1".into()));
+    }
     // What the run changes that makes a client run a command when it next
     // starts: the project's settings on every sandbox, the home's too where
     // the run reaches it. Read before anything starts.
@@ -711,7 +737,18 @@ pub async fn launch(spec: LaunchSpec, tier: Tier, verbose: bool, ui: bool) -> Re
     // worker, as the other blocking steps of a launch are.
     let read = |w: &config_watch::Watch| tokio::task::block_in_place(|| w.snapshot());
     let before = watch.as_ref().map(read);
+    // The skills and MCP servers the client would load. Under the container
+    // its init has it read inside, as the agent; the Windows sandbox reads it
+    // once the account's configuration copies are filled.
+    let here = match tier {
+        Tier::Docker => None,
+        Tier::Native | Tier::Learn if cfg!(windows) => None,
+        _ => tokio::task::block_in_place(|| trust::Here::check(&spec, &spec.args, tier, None))?,
+    };
     let result = launch_tier(spec, tier, verbose, ui).await;
+    if let Some(here) = &here {
+        tokio::task::block_in_place(|| here.after());
+    }
     if let (Some(watch), Some(before)) = (&watch, &before)
         && let Some(note) = config_watch::Watch::report(before, &read(watch))
     {
@@ -825,6 +862,20 @@ pub fn podman_runc() -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
         bail!("runc runs only in a Linux container")
+    }
+}
+
+/// `__trust-check`: hold what the agent would load against what the workspace
+/// trusts, as the agent, before it starts.
+pub fn podman_trust(start_file: &Path, after: bool) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        podman::init::trust_step(start_file, after)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (start_file, after);
+        bail!("__trust-check runs only in a Linux container")
     }
 }
 
@@ -1721,6 +1772,8 @@ async fn stop_engine(child: &mut ConfinedChild) {
 /// in to the engine's web UI ([`serve_ui`]), and the run lasts until the
 /// user stops it or the engine exits.
 async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool, ui: bool) -> Result<i32> {
+    #[cfg(windows)]
+    let own_args = spec.args.clone();
     // Once per launch, before any of its confined commands (client, probe,
     // engine) builds a policy that grants them.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
@@ -1784,6 +1837,18 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool, ui: b
         }
         hold
     };
+    // Read once the copies hold what the client starts with: its skills and
+    // MCP servers, in the developer's folders and the account's.
+    #[cfg(windows)]
+    let here = tokio::task::block_in_place(|| {
+        // What stays closed is judged unread, as the workspace's mode says.
+        if let Err(e) = windows::launch::open_account_home(&account, &owner_sid) {
+            crate::say!(warn, "what the sandbox account keeps is not all readable to you: {e}");
+        }
+        let home = windows::launch::account_home(&account).context("find the sandbox account's home folder")?;
+        let env = windows::launch::account_defaults(&account).context("read the sandbox account's environment")?;
+        trust::Here::check(&spec, &own_args, if learn { Tier::Learn } else { Tier::Native }, Some((home, env)))
+    })?;
     // What each copy holds as the client starts, to tell at the end
     // whether the run changed it.
     #[cfg(windows)]
@@ -2070,6 +2135,10 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool, ui: b
     reap_leftovers().await;
     #[cfg(windows)]
     windows_after_run(&spec, &grants, &account_sid, &owner_sid, &hold).await;
+    #[cfg(windows)]
+    if let Some(here) = &here {
+        tokio::task::block_in_place(|| here.after());
+    }
     #[cfg(target_os = "linux")]
     records.apply(&spec, &scratch);
     // FreeBSD: the jail goes, every process left in it with it.
@@ -2083,9 +2152,7 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool, ui: b
     }
 
     // Once the client has the terminal back: what the sandbox refused.
-    if let Some(line) = refused_note(&spec, &guard.refused()) {
-        crate::ui::warn("", line);
-    }
+    report_refused(&spec, &guard.refused());
 
     Ok(status?.code().unwrap_or(1))
 }
@@ -2821,6 +2888,7 @@ mod tests {
             destinations: Default::default(),
             network_label: String::new(),
             local_profile: None,
+            rules: None,
             default_image: None,
             env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             ca_files: vec![],
@@ -3032,6 +3100,7 @@ mod tests {
             destinations: Default::default(),
             network_label: String::new(),
             local_profile: None,
+            rules: None,
             default_image: None,
             env: vec![("SSL_CERT_FILE".into(), "/mine.pem".into())],
             ca_files: vec![],
@@ -3207,11 +3276,12 @@ mod tests {
         assert!(line.contains(r#"a block refused "pastebin.com:443" — an allow does not undo it"#), "{line}");
         let line = refused_note(&spec, &[at("github.com:22", Unlisted)]).unwrap();
         assert!(line.contains(r#"to reach "github.com:22", add it to the `allow`"#), "{line}");
+        assert!(line.contains("or ask your administrator: ssai request network --last"), "{line}");
         let line = refused_note(&spec, &[at("pastebin.com:443", Blocked)]).unwrap();
-        assert!(!line.contains("add it"), "a block alone suggests no allow: {line}");
+        assert!(!line.contains("add it") && !line.contains("ssai request"), "a block alone suggests no allow: {line}");
         let line = refused_note(&spec, &[at("dev.example:8080", LocalOnly)]).unwrap();
         assert!(line.contains(r#""dev.example:8080" resolved to a local address"#) && line.contains("allow that address itself"), "{line}");
-        assert!(!line.contains("add it to the `allow`"), "adding the name would change nothing: {line}");
+        assert!(!line.contains("add it to the `allow`") && !line.contains("ssai request"), "the name would change nothing: {line}");
         spec.local_profile = None;
         let line = refused_note(&spec, &[at("dev.example:8080", LocalOnly)]).unwrap();
         assert!(line.contains(r#""dev.example:8080" resolved to a local address"#) && line.contains("only an entry for that address"), "the workspace's or a preset's: {line}");

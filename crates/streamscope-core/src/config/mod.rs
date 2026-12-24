@@ -91,6 +91,11 @@ pub enum ProfileKind {
     /// (`export_rules`). Admin-side only, and never in a config body
     /// ([`Self::on_edge`]).
     Export,
+    /// Which skills and local MCP servers a workspace's developers may run
+    /// with (`skills_mcp_settings`, `skills_mcp_skills`, `skills_mcp_servers`).
+    /// Applied by `ssai run`, so admin-side only, and never in a config body
+    /// ([`Self::on_edge`]).
+    SkillsMcp,
 }
 
 impl ProfileKind {
@@ -98,7 +103,7 @@ impl ProfileKind {
     /// drift test. Adding a variant here + to the enum is the only place a new
     /// kind's identity is declared.
     pub const ALL: &'static [ProfileKind] =
-        &[ProfileKind::Tools, ProfileKind::Guardrail, ProfileKind::Transform, ProfileKind::Expert, ProfileKind::ClientAccess, ProfileKind::Export];
+        &[ProfileKind::Tools, ProfileKind::Guardrail, ProfileKind::Transform, ProfileKind::Expert, ProfileKind::ClientAccess, ProfileKind::Export, ProfileKind::SkillsMcp];
 
     /// Stable wire / DB string for the kind. Keep in sync with [`Self::parse`].
     pub fn as_str(self) -> &'static str {
@@ -109,15 +114,32 @@ impl ProfileKind {
             ProfileKind::Expert => "expert",
             ProfileKind::ClientAccess => "client_access",
             ProfileKind::Export => "export",
+            ProfileKind::SkillsMcp => "skills_mcp",
         }
     }
 
-    /// Whether the kind's profiles ride the config body. Client access and
-    /// export are read by admin-api alone (the portal and the provision bundle;
-    /// the export worker), so they are left out and an edge never has to know
-    /// them.
+    /// Whether the kind's profiles ride the config body. Client access, export
+    /// and skills and local MCP are read by admin-api alone (the portal and the
+    /// provision bundle; the export worker), so they are left out and an edge
+    /// never has to know them.
     pub fn on_edge(self) -> bool {
-        !matches!(self, ProfileKind::ClientAccess | ProfileKind::Export)
+        !matches!(self, ProfileKind::ClientAccess | ProfileKind::Export | ProfileKind::SkillsMcp)
+    }
+
+    /// Whether a workspace always runs with exactly one whole profile of the
+    /// kind. Then:
+    /// - every profile is Standalone: nothing is layered on the Default;
+    /// - no workspace turns the kind Off;
+    /// - choosing the Default is inheriting it, and is stored as no assignment;
+    /// - the Agent and Inline AI workspaces, which have no developers, keep the
+    ///   Default.
+    ///
+    /// The one place this is decided. A new kind answers here before it builds.
+    pub fn always_one_whole_profile(self) -> bool {
+        match self {
+            ProfileKind::ClientAccess | ProfileKind::SkillsMcp => true,
+            ProfileKind::Tools | ProfileKind::Guardrail | ProfileKind::Transform | ProfileKind::Expert | ProfileKind::Export => false,
+        }
     }
 
     /// Parse a stored or request `kind` string. `None` for an unrecognized
@@ -130,6 +152,7 @@ impl ProfileKind {
             "expert" => Some(ProfileKind::Expert),
             "client_access" => Some(ProfileKind::ClientAccess),
             "export" => Some(ProfileKind::Export),
+            "skills_mcp" => Some(ProfileKind::SkillsMcp),
             _ => None,
         }
     }

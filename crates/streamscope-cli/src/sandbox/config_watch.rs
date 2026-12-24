@@ -96,30 +96,10 @@ impl Watch {
                     }
                     continue;
                 }
-                if !home_too {
-                    continue;
-                }
-                if let Some(rest) = trimmed.strip_prefix("%APPDATA%/") {
-                    if let Some(dir) = var("APPDATA") {
-                        places.push(place(row.path.to_string(), dir.join(rest)));
-                    }
-                    continue;
-                }
-                let Some(rest) = trimmed.strip_prefix("~/") else { continue };
-                // Where the client reads it by default, and where the
-                // developer's own variable moves it, when set.
-                if let Some(home) = home {
-                    places.push(place(row.path.to_string(), home.join(rest)));
-                }
-                if let Some((name, dir, under)) = config_var(agent, rest, var) {
-                    let dir = match (dir.strip_prefix("~"), home) {
-                        (Ok(r), Some(home)) => home.join(r),
-                        _ => dir,
-                    };
-                    if dir.is_absolute() {
-                        let shown = if under.is_empty() { format!("${name}") } else { format!("${name}/{under}") };
-                        places.push(place(if folder { format!("{shown}/") } else { shown }, dir.join(under)));
-                    }
+                if home_too {
+                    places.extend(home_places(agent, trimmed, home, var).into_iter().map(|(label, path)| {
+                        place(if folder { format!("{label}/") } else { label }, path)
+                    }));
                 }
             }
         }
@@ -231,35 +211,55 @@ impl Watch {
     }
 }
 
-/// The client's configuration variable that moves `rest` (a home row's path
-/// without `~/`), when set: `(name, its value, rest relative to it)`.
-fn config_var(
+/// Where a client reads the home path `row` (`~/…`, or `%APPDATA%/…`): at its
+/// default place, and where a variable the developer set moves it — with the
+/// name each is printed as.
+pub(super) fn home_places(
     agent: &profiles::AgentProfile,
-    rest: &str,
+    row: &str,
+    home: Option<&Path>,
     var: &dyn Fn(&str) -> Option<PathBuf>,
-) -> Option<(&'static str, PathBuf, String)> {
-    for c in agent.windows_config {
-        let Some(at) = c.value.strip_prefix('~') else { continue };
-        let at = at.trim_start_matches('/');
-        let under = if at.is_empty() {
-            rest
-        } else if rest == at {
-            ""
-        } else if let Some(u) = rest.strip_prefix(at).and_then(|u| u.strip_prefix('/')) {
-            u
-        } else {
-            continue;
-        };
-        if let Some(value) = var(c.var) {
-            return Some((c.var, value, under.to_string()));
-        }
+) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    if let Some(rest) = row.strip_prefix("%APPDATA%/") {
+        out.extend(var("APPDATA").map(|dir| (row.to_string(), dir.join(rest))));
+    } else if let (Some(rest), Some(home)) = (row.strip_prefix("~/"), home) {
+        out.push((row.to_string(), home.join(rest)));
     }
-    None
+    // The first of the client's own variables that is set: the others name
+    // folders below it.
+    let own = agent.windows_config.iter().map(|c| (c.var, "", c.value)).chain(agent.loads.moved.iter().copied());
+    let xdg = [
+        ("XDG_CONFIG_HOME", "", "~/.config"),
+        ("XDG_DATA_HOME", "", "~/.local/share"),
+        ("XDG_STATE_HOME", "", "~/.local/state"),
+        ("XDG_CACHE_HOME", "", "~/.cache"),
+    ];
+    let moved = |(name, sub, from): (&'static str, &str, &str)| {
+        let rest = under(row, from)?;
+        let dir = var(name)?;
+        let dir = match (dir.strip_prefix("~"), home) {
+            (Ok(r), Some(home)) => home.join(r),
+            _ => dir,
+        };
+        let rest = [sub, rest].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join("/");
+        let shown = if rest.is_empty() { format!("${name}") } else { format!("${name}/{rest}") };
+        dir.is_absolute().then(|| (shown, if rest.is_empty() { dir } else { dir.join(&rest) }))
+    };
+    out.extend({ own }.find_map(moved));
+    out.extend(xdg.into_iter().find_map(moved));
+    out
+}
+
+/// `row` relative to the folder `from`, when it is it or under it.
+fn under<'a>(row: &'a str, from: &str) -> Option<&'a str> {
+    let rest = row.strip_prefix(from)?;
+    if rest.is_empty() { Some(rest) } else { rest.strip_prefix('/') }
 }
 
 /// Every value at `key` in `doc`, with its printed path: an [`ANY_KEY`]
 /// segment stands for each key at its level, printed escaped.
-fn lookup<'a>(doc: &'a Value, key: &[&str], shown: String, out: &mut Vec<(String, &'a Value)>) {
+pub(super) fn lookup<'a>(doc: &'a Value, key: &[&str], shown: String, out: &mut Vec<(String, &'a Value)>) {
     let Some((first, rest)) = key.split_first() else {
         out.push((shown, doc));
         return;
@@ -276,7 +276,7 @@ fn lookup<'a>(doc: &'a Value, key: &[&str], shown: String, out: &mut Vec<(String
     }
 }
 
-fn parse(path: &Path, bytes: &[u8]) -> Option<Value> {
+pub(super) fn parse(path: &Path, bytes: &[u8]) -> Option<Value> {
     let text = std::str::from_utf8(bytes).ok()?;
     if path.file_name().is_some_and(|n| n == ".env") {
         return Some(dotenv(text));
@@ -369,7 +369,7 @@ fn sha(bytes: &[u8]) -> [u8; 32] {
 
 /// Open `path` only if it is a regular file — never blocking on a FIFO put
 /// in its place since it was looked at.
-fn open_regular(path: &Path) -> Option<std::fs::File> {
+pub(super) fn open_regular(path: &Path) -> Option<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -379,7 +379,7 @@ fn open_regular(path: &Path) -> Option<std::fs::File> {
 }
 
 /// At most `cap` bytes of a regular file, and whether that was all of it.
-fn read_bounded(path: &Path, cap: u64) -> Option<(Vec<u8>, bool)> {
+pub(super) fn read_bounded(path: &Path, cap: u64) -> Option<(Vec<u8>, bool)> {
     let mut bytes = Vec::new();
     open_regular(path)?.take(cap + 1).read_to_end(&mut bytes).ok()?;
     let whole = bytes.len() as u64 <= cap;
@@ -707,6 +707,7 @@ mod tests {
             destinations: Default::default(),
             network_label: String::new(),
             local_profile: None,
+            rules: None,
             default_image: None,
             env: vec![],
             ca_files: vec![],

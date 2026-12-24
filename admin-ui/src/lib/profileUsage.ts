@@ -18,7 +18,7 @@ const SERVICE_ROLES = new Set(['agent', 'inline']);
 
 /** The kinds a workspace cannot be turned Off for: an assignment with no
  *  profile resolves to the Default there, as the server resolves it. */
-const NEVER_OFF = new Set(['client_access']);
+const NEVER_OFF = new Set(['client_access', 'skills_mcp']);
 
 /** Whether a workspace can be turned Off for `kind`. */
 export function kindTakesOff(kind: string): boolean {
@@ -50,9 +50,12 @@ export function profileUsage(
 	return usage;
 }
 
+/** The first three names, and how many more. */
+export function firstNames(names: string[]): string {
+	return names.length <= 3 ? names.join(', ') : `${names.slice(0, 3).join(', ')} and ${names.length - 3} more`;
+}
+
 /** The "Used by" line for one profile's workspaces. */
 export function usedByLabel(names: string[]): string {
-	if (names.length === 0) return 'Used by no workspace';
-	if (names.length <= 3) return `Used by ${names.join(', ')}`;
-	return `Used by ${names.slice(0, 3).join(', ')} and ${names.length - 3} more`;
+	return names.length === 0 ? 'Used by no workspace' : `Used by ${firstNames(names)}`;
 }
