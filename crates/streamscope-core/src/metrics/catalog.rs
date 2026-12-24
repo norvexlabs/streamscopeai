@@ -418,7 +418,7 @@ pub fn exposition_problems_on(service: Service, text: &str, features: &[&str], b
         }
         let series = line.split(' ').next().unwrap_or("");
         let (name, labels) = match series.split_once('{') {
-            Some((n, rest)) => (n, rest.strip_suffix('}').unwrap_or(rest)),
+            Some((n, rest)) => (n, rest.trim_suffix('}')),
             None => (series, ""),
         };
         let family = find(name).or_else(|| {

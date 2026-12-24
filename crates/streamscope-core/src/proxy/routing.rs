@@ -353,7 +353,7 @@ impl UpstreamTarget {
 /// The single-target form of [`resolve_all_upstreams`], kept for the tests
 /// that assert one pick at a time; production resolves the failover list.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn resolve_upstream(
     request: &ApiRequest,
     user: &UserContext,
@@ -839,7 +839,7 @@ pub(crate) fn forwarded_path_target<'a>(
 /// Only the user's per-key model_map (scoped to the key's downstream provider)
 /// is consulted. Returns `ModelNotFound` if the model is not in the key's
 /// downstream routes.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn resolve_all_upstreams(
     request: &ApiRequest,
     user: &UserContext,
@@ -1059,7 +1059,7 @@ pub(crate) fn no_serving_endpoint(model_id: Option<&str>) -> AppError {
 /// Resolve upstream target(s) by model name (for media endpoints that don't use `ApiRequest`).
 ///
 /// Same logic as [`resolve_all_upstreams`] but accepts a raw model string instead of `ApiRequest`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn resolve_all_upstreams_by_model(
     model: &str,
     user: &UserContext,

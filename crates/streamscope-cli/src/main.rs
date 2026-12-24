@@ -483,7 +483,7 @@ async fn update_when_refused(result: anyhow::Result<()>, watching: bool) -> anyh
 /// installed: on Unix in this process's place (`exec`, so a supervisor's
 /// signal reaches it), elsewhere as a child whose exit code this process
 /// exits with. Returns only when the binary cannot be started.
-fn run_again(exe: &std::path::Path) -> anyhow::Result<std::convert::Infallible> {
+fn run_again(exe: &std::path::Path) -> anyhow::Result<!> {
     // What the refused run printed without a newline is not lost with its image.
     use std::io::Write;
     let _ = std::io::stdout().flush();

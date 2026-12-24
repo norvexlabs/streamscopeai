@@ -251,7 +251,7 @@ impl<T: Clone> Cached<T> {
 
     /// [`Self::get_or_try_build`] for a `build` that cannot fail.
     pub fn get_or_build(&self, egress: crate::ssrf::Egress, build: impl FnOnce() -> T) -> T {
-        match self.get_or_try_build::<std::convert::Infallible>(egress, || Ok(build())) {
+        match self.get_or_try_build::<!>(egress, || Ok(build())) {
             Ok(value) => value,
             Err(never) => match never {},
         }

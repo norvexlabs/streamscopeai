@@ -391,7 +391,7 @@ pub fn to_budget_units(amount: f64) -> u64 {
 // Four scope ids, each paired with whether its bucket is enforced. Bundling
 // them into a struct would only move the same fields behind a name the two
 // production call sites (a `RequestMeta`, a `UserContext`) would have to build.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn update_budget_usage(
     tenant_id: Uuid,
     tenant_capped: bool,

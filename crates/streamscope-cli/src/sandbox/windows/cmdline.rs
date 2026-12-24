@@ -113,7 +113,7 @@ mod tests {
                         i += 2;
                         continue;
                     }
-                    quoted = !quoted;
+                    quoted.toggle();
                     i += 1;
                 } else {
                     arg.push(chars[i]);

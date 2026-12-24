@@ -161,7 +161,7 @@ impl PendingInterceptedCall {
     /// exactly that; observing, the call keeps the arguments the model sent and
     /// is never blocked, and the record says what enforcing would have done,
     /// marked not applied.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn police_as(
         &mut self,
         observe: bool,
@@ -976,7 +976,7 @@ pub struct BlockAccumulator {
 }
 
 impl BlockAccumulator {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         interests: BlockInterests,
         tool_rules: Vec<crate::config::tool_rules::Rule>,
@@ -2702,7 +2702,7 @@ fn settle_finish_reason_json(
 /// Returns the captured `BlockedToolInfo` list and a list of tool names that
 /// were blocked. Callers feed the names into `BadgeBuilder::add_tool_blocked`
 /// so the audit chip rolls up name + count.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn apply_response_policy_json(
     response_json: &mut serde_json::Value,
     upstream_version: crate::api::sse::ApiVersion,
@@ -3360,7 +3360,7 @@ pub struct RealCallsRemoved {
 /// none, when the policy cannot act ([`response_tool_policy_acts`]), when one
 /// is a Responses built-in tool's, and when one carries a Gemini thought
 /// signature (a continuation without the signed call may be refused).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn real_calls_the_policy_removes(
     response_json: &serde_json::Value,
     upstream_version: crate::api::sse::ApiVersion,
@@ -4265,7 +4265,7 @@ enum ToolCallPolicy {
 
 /// Walk response/tool_calls rules; first matching block-or-effective-replace wins.
 /// Mirrors `BlockAccumulator::check_tool_policy` for the non-streaming path.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn evaluate_response_tool_call_policy(
     rules: &[crate::config::tool_rules::Rule],
     withheld_tools: &[crate::proxy::content::BlockedToolInfo],
@@ -4296,7 +4296,6 @@ fn evaluate_response_tool_call_policy(
 /// server are already known (`call`), not read from its name — a call the
 /// gateway runs on its own server. Reads no withheld tool: `name` is the
 /// rules' title for the call, not a name the client declared.
-#[allow(clippy::too_many_arguments)]
 fn evaluate_resolved_tool_call_policy(
     rules: &[crate::config::tool_rules::Rule],
     field_profiles: &crate::config::tool_rules::FieldProfileSet,

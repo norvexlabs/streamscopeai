@@ -4510,7 +4510,7 @@ impl EventEmitter {
     }
 
     /// Create the appropriate emitter for the given protocol translation path.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         client_version: ApiVersion,
         upstream_version: ApiVersion,
@@ -6093,7 +6093,7 @@ pub async fn serve_cached_response(
         let stream = futures::stream::iter(
             chunks
                 .into_iter()
-                .map(Ok::<Bytes, std::convert::Infallible>),
+                .map(Ok::<Bytes, !>),
         );
         (StatusCode::OK, headers, Body::from_stream(stream)).into_response()
     } else {
@@ -6281,7 +6281,7 @@ fn split_cached_channels(body: &serde_json::Value, protocol: ApiVersion) -> (Str
 /// `client_body` is the client-facing JSON for a non-streaming response (stored
 /// verbatim for an exact same-protocol replay); a streaming response has none,
 /// and is canonicalized into a Chat Completions body instead.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn cache_store_payload(
     ts: &TransformState,
     meta: &RequestMeta,
@@ -6876,7 +6876,7 @@ pub(crate) fn record_calls_not_carried(response_json: &serde_json::Value, upstre
 }
 
 /// Translate a non-streaming upstream JSON response to the client's protocol format.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn translate_non_streaming(
     response_json: &serde_json::Value,
     client_version: ApiVersion,

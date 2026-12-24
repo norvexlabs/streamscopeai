@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use super::dispatch_gate::{DispatchGate, EndpointLoad};
 use crate::config::Registry;
+use crate::credential_header::CredentialHeader;
 
 /// What one engine said about itself.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -320,7 +321,7 @@ impl EngineInfo {
 /// client appends; vLLM serves `/metrics` beside `/v1`, never under it.
 pub fn engine_metrics_url(endpoint_url: &str) -> String {
     let base = endpoint_url.trim_end_matches('/');
-    let base = base.strip_suffix("/v1").unwrap_or(base).trim_end_matches('/');
+    let base = base.trim_suffix("/v1").trim_end_matches('/');
     format!("{base}/metrics")
 }
 
@@ -1093,7 +1094,7 @@ async fn read_one(
     // poller reports as the endpoint going quiet.
     let state = match credential {
         Ok(Some(credential)) if !credential.trim().is_empty() => {
-            request = request.bearer_auth(credential);
+            request = request.bearer_credential(credential);
             CredentialState::Presented
         }
         Ok(_) => CredentialState::None,

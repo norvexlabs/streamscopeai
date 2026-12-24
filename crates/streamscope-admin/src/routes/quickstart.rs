@@ -1137,7 +1137,7 @@ pub(crate) struct RenderContext {
 /// It mints a key bound to a workspace, so it takes the [`MemberOf`] that only
 /// the membership gate hands out: a caller that has not passed the gate for
 /// that workspace cannot call it.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) async fn build_render_context(
     tx: &mut Scoped,
     state: &AdminState,

@@ -1225,7 +1225,7 @@ pub fn cleanup(account: &Account, account_sid: &str, timeout: Duration) -> io::R
     // SAFETY: the cleanup's job; anything it left ends with it.
     unsafe { TerminateJobObject(started.job.0, 1) };
     let bytes = reader.join().map_err(|_| io::Error::other("read the sandbox cleanup's report"))?;
-    Ok((String::from_utf8_lossy(&bytes).into_owned(), clean))
+    Ok((String::from_utf8_lossy_owned(bytes), clean))
 }
 
 /// Run `program` with `args` as the account, in `dir` (its profile when

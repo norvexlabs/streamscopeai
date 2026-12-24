@@ -419,7 +419,7 @@ async fn scanning_expert_ids(conn: &mut Scoped, id: Uuid) -> Result<Vec<Uuid>, A
     let members = running_expert_ids(conn, id).await?;
     sqlx::query_scalar(
         "SELECT id FROM agent_experts \
-         WHERE id = ANY($1) AND enabled AND input_types && ARRAY['session', 'session_cluster']",
+         WHERE id = ANY($1) AND enabled AND input_types && ARRAY['session', 'session_cluster', 'session_question']",
     )
     .bind(&members)
     .fetch_all(&mut *conn)

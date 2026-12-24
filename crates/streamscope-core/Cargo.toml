@@ -105,6 +105,9 @@ pulldown-cmark = { version = "0.13", default-features = false }
 # connection tests (`auth::idp`). Already linked by jsonwebtoken's backend.
 aws-lc-rs = "1"
 
+# The CPU time of a thread, for the tests that say how much work a function does.
+libc = "0.2"
+
 # Paused time and a one-shot router for the request-body deadline tests.
 tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true, features = ["util"] }

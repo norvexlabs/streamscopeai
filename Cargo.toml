@@ -41,7 +41,6 @@ encoding_rs = "0.8"
 # HTTP framework
 axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["full"] }
-hyper = { version = "1", features = ["full"] }
 tower = "0.5"
 http-body = "1"
 flate2 = "1"
@@ -75,7 +74,6 @@ serde_json = "1"
 
 # Database
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "uuid", "chrono", "json"] }
-sqlx-sqlite = { version = "0.9", package = "sqlx", features = ["sqlite", "runtime-tokio"] }
 
 # Config hot reload
 arc-swap = "1"
@@ -95,7 +93,6 @@ dashmap = { version = "6", features = ["serde"] }
 
 # Async stream composition
 async-stream = "0.3"
-pin-project-lite = "0.2"
 
 # Encryption
 aes-gcm = "0.11"
@@ -116,7 +113,7 @@ hex = "0.4"
 
 # Password hashing & JWT
 argon2 = "0.6"
-jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 
 # OpenID Connect relying party (admin-api only — the proxy has no RP role).
 # `default-features = false` is load-bearing: the defaults pull `oauth2/reqwest`,
@@ -165,3 +162,4 @@ toml = "1"
 # we don't need; only the core template engine plus per-format escape hooks
 # stay in.
 handlebars = { version = "6", default-features = false }
+pest = { version = "2.9.7", default-features = false, features = ["stack-guard"] }

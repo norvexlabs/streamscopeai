@@ -952,8 +952,7 @@ impl UpstreamAuth {
     /// Add the user's OAuth token as `Authorization: Bearer`. `None` when the
     /// token is not a valid header value.
     pub fn push_bearer(&mut self, token: &str) -> Option<()> {
-        let mut v = HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
-        v.set_sensitive(true);
+        let v = crate::credential_header::credential_value(&format!("Bearer {token}")).ok()?;
         self.headers.push((reqwest::header::AUTHORIZATION, v));
         self.secrets.push(token.to_string());
         Some(())
@@ -1106,7 +1105,9 @@ pub(crate) fn resolve_validated(
         }
         let name = HeaderName::from_bytes(h.name.as_bytes())
             .map_err(|_| ResolveError::Declaration(RemoteError::InvalidHeaderName(h.name.clone())))?;
-        let mut hv = HeaderValue::from_str(&value).map_err(|_| ResolveError::InvalidValue(h.name.clone()))?;
+        // From bytes: the text constructors take ASCII alone, a field value may
+        // hold any UTF-8 (`is_field_value`).
+        let mut hv = HeaderValue::from_bytes(value.as_bytes()).map_err(|_| ResolveError::InvalidValue(h.name.clone()))?;
         hv.set_sensitive(true);
         if !secret_parts.is_empty() || h.input.is_secret {
             auth.secrets.extend(secret_parts.iter().map(|s| (*s).to_string()));

@@ -76,7 +76,7 @@ signal-hook = "0.4"
 # The Windows root store as PEM, the base `run --ca-file` adds to (Windows has
 # no bundle file).
 rustls-native-certs = "0.8"
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_NetManagement",
@@ -100,7 +100,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 # The Task Scheduler's COM interfaces (the sandbox account's tasks, deleted
 # after a run), which windows-sys does not carry.
-windows = { version = "0.62", features = ["Win32_System_Com", "Win32_System_Ole", "Win32_System_TaskScheduler", "Win32_System_Variant"] }
+windows = { version = "0.101", features = ["Win32_System_Com", "Win32_System_Ole", "Win32_System_TaskScheduler", "Win32_System_Variant"] }
 
 [dev-dependencies]
 # PKCE cross-check: the CLI hand-rolls verifier/challenge generation to keep

@@ -5,7 +5,7 @@
   import { toast } from '#lib/toast.svelte.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
   import {
-    ANSWER_TYPES, emptyRow, LIMITS, questionBody, questionForm, questionProblem, type Question,
+    ANSWER_TYPES, emptyRow, LIMITS, questionBody, questionForm, questionProblem, sessionOutcomeForm, type Question,
   } from '#lib/guardrailQuestions.js';
   import type { Detector } from '#lib/guardrailDetectors.js';
   import FormModal from '#lib/components/forms/FormModal.svelte';
@@ -106,6 +106,12 @@
   onsave={save}
 >
   <div class="space-y-4">
+    {#if !saved}
+      <p class="text-xs text-(--text-secondary)">
+        For a question about a whole session, start from one that judge models know:
+        <button type="button" onclick={() => { draft = sessionOutcomeForm(); form.markDirty(); }} class="text-(--accent) hover:underline">Did the agent do what the user asked?</button>
+      </p>
+    {/if}
     <FormField label="Name" for="question-name" help="Shown in the profiles, and beside what the question finds.">
       <TextInput id="question-name" bind:value={draft.name} oninput={form.markDirty} maxlength={100} placeholder="Legal advice" />
     </FormField>
@@ -119,7 +125,7 @@
     </FormField>
     {#if draft.type !== 'noul'}{@render answers(draft.type)}{/if}
     {#if saved && saved.used_by.length > 0}
-      <FormError severity="warning" message="Checks ask this question now. A new wording changes its answers: try it before you save it." />
+      <FormError severity="warning" message="Something asks this question now. A new wording changes its answers: try it before you save it." />
     {/if}
     <QuestionTrial form={draft} {models} />
   </div>

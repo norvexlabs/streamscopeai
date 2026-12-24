@@ -35,9 +35,15 @@ const APPLIANCE_TIMEOUT_MS = 200_000;
 const SESSION_EXPORT_PATH = /^v1\/(admin|portal)\/sessions\/[^/]+\/export$/;
 const SESSION_EXPORT_TIMEOUT_MS = 200_000;
 
+/** A trial of a question on a session reads the session, then waits up to 60 s
+ *  for the model: its own "no answer in time" must come first. */
+const SESSION_TRIAL_PATH = 'v1/admin/session-answers/actions/try';
+const SESSION_TRIAL_TIMEOUT_MS = 90_000;
+
 function upstreamTimeoutMs(path: string): number {
   if (path.startsWith(APPLIANCE_PREFIX)) return APPLIANCE_TIMEOUT_MS;
   if (SESSION_EXPORT_PATH.test(path)) return SESSION_EXPORT_TIMEOUT_MS;
+  if (path === SESSION_TRIAL_PATH) return SESSION_TRIAL_TIMEOUT_MS;
   return UPSTREAM_TIMEOUT_MS;
 }
 

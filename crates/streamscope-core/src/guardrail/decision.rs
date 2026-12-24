@@ -52,7 +52,7 @@ fn miss(why: NoAnswer, cfg: &ClassifierConfig) -> Miss {
         NoAnswer::Late => Some(GuardrailError::Timeout(cfg.timeout_ms)),
         NoAnswer::Refused(status) => Some(GuardrailError::CredentialRefused(status)),
         NoAnswer::Rejected(status) => Some(GuardrailError::Transport(format!("the decision model rejected the request (HTTP {status})"))),
-        NoAnswer::Transport(what) => Some(GuardrailError::Transport(what)),
+        NoAnswer::Failed(what) | NoAnswer::Transport(what) => Some(GuardrailError::Transport(what)),
         NoAnswer::Unreadable(what) => Some(GuardrailError::Parse(what)),
     };
     Miss { why, stops }
@@ -477,7 +477,10 @@ mod tests {
             (400, json!({ "detail": "bad" }), Some("transport")),
             (422, json!({ "detail": [{ "loc": ["body"], "msg": "bad", "type": "missing" }] }), Some("transport")),
             (429, json!({}), Some("transport")),
+            (500, json!({ "error": { "message": "input (6126 tokens) is too large to process. increase the physical batch size" } }), None),
+            (500, json!({}), Some("transport")),
             (501, json!({}), Some("transport")),
+            (502, json!({}), Some("transport")),
             (529, json!({}), Some("transport")),
             (200, json!([]), Some("parse")),
         ] {

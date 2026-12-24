@@ -670,7 +670,6 @@ fn synthesize_assistant_raw(turn: &TurnRow<'_>) -> Value {
 /// `is_from_history` marks assistant content that came from the client's
 /// request history (vs. proxy-captured response); see
 /// `ConversationEvent::Message::is_from_history`.
-#[allow(clippy::too_many_arguments)]
 fn append_message_events(
     events: &mut Vec<ConversationEvent>,
     msg: &DomainMessage,
@@ -1198,7 +1197,7 @@ fn append_message_events(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn flush_text(
     events: &mut Vec<ConversationEvent>,
     role: &str,

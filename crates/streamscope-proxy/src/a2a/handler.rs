@@ -124,7 +124,7 @@ pub async fn agent_card_handler(
         .is_some_and(|inm| {
             inm.split(',').any(|t| {
                 let t = t.trim();
-                t == "*" || t.strip_prefix("W/").unwrap_or(t) == etag
+                t == "*" || t.trim_prefix("W/") == etag
             })
         });
 
@@ -849,7 +849,7 @@ async fn screen_request(
 /// Returns the rewritten slots when enforcement changed something — the caller
 /// writes them back where they came from. A stream passes `Enforcement::Observe`:
 /// those bytes are already on the wire, so a finding can only be recorded.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn screen_reply_slots(
     tool_policy: &ToolPolicy,
     guardrail: &streamscope_core::guardrail::GuardrailSettings,

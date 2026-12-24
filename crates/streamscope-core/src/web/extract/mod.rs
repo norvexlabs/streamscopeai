@@ -132,16 +132,17 @@ pub fn extract(body: &[u8], content_type: &str, class: ContentClass, page_url: &
     Extracted { text: rendered.markdown, meta, notice: (!notices.is_empty()).then(|| notices.join(" ")) }
 }
 
-/// Asserts that `run(n)` takes time linear in `n`: an input four times larger
-/// takes about four times as long, where a quadratic run takes sixteen. Both
-/// sizes are timed in turn and the best of each compared, so the verdict is
-/// about the code and not about how busy the machine is, as a deadline would be.
+/// Asserts that `run(n)`, which works on the thread that calls it, takes time
+/// linear in `n`: an input four times larger takes about four times as long,
+/// where a quadratic run takes sixteen. The time is this thread's on a CPU, and
+/// the best of each size is compared, so the verdict is about the code and not
+/// about how busy the machine is, as a deadline would be.
 #[cfg(test)]
 pub(crate) fn assert_linear(n: usize, run: impl Fn(usize)) {
     let timed = |n| {
-        let started = std::time::Instant::now();
+        let started = crate::test_clock::thread_cpu_time();
         run(n);
-        started.elapsed()
+        crate::test_clock::thread_cpu_time() - started
     };
     let (mut small, mut large) = (std::time::Duration::MAX, std::time::Duration::MAX);
     for round in 1..=12 {

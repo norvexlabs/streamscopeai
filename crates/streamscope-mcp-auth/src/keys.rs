@@ -797,7 +797,7 @@ mod tests {
         let token = encode(
             &Header::new(Algorithm::HS256),
             &serde_json::json!({"sub": "s"}),
-            &EncodingKey::from_secret(b"whatever"),
+            &EncodingKey::from_secret(b"whatever").expect("key"),
         )
         .expect("encode");
         assert_matches!(

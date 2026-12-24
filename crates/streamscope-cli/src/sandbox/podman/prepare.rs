@@ -927,7 +927,7 @@ fn image_file(base_id: &str, path: &str) -> Result<String> {
         .stderr(Stdio::null())
         .output()
         .with_context(|| format!("read the image's {path}"))?;
-    Ok(if out.status.success() { String::from_utf8_lossy(&out.stdout).into_owned() } else { String::new() })
+    Ok(if out.status.success() { String::from_utf8_lossy_owned(out.stdout) } else { String::new() })
 }
 
 fn lookup(passwd: &str, group_file: &str, user: &str) -> Result<AgentUser> {

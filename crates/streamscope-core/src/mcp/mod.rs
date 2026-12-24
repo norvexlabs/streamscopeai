@@ -1,16 +1,18 @@
 //! Shared MCP gateway primitives used by both proxy and admin-api.
 //!
-//! Two concerns live here. Stateless cross-instance virtualization: signed
+//! Three concerns live here. Stateless cross-instance virtualization: signed
 //! opaque session ids, request ids, and resource URIs, which the proxy mints
 //! on outbound and decodes on inbound so any sibling instance can route a
 //! request correctly without consulting per-session state. And the upstream
 //! OAuth hop: the guarded transport and client shape that admin-api's
-//! authorization-code exchange and the proxy's token refresh both use.
+//! authorization-code exchange and the proxy's token refresh both use. And the
+//! reading of a list a server answers in pages.
 
 pub mod header_inputs;
 pub mod local_server;
 pub mod oauth_client;
 pub mod oauth_http;
+pub mod pages;
 pub mod sse_events;
 pub mod tokens;
 

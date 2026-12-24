@@ -61,7 +61,7 @@ impl Record {
 
     /// The image's name: the reference, or the build's tag.
     pub fn reference(&self) -> &str {
-        self.source.strip_prefix("image:").unwrap_or(&self.source)
+        self.source.trim_prefix("image:")
     }
 }
 

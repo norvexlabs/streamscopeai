@@ -376,7 +376,7 @@ pub fn mount_points(text: &str) -> Vec<String> {
                 i += 1;
             }
         }
-        String::from_utf8_lossy(&out).into_owned()
+        String::from_utf8_lossy_owned(out)
     };
     text.lines().filter_map(|l| l.split(' ').nth(4)).map(decode).filter(|p| p != "/").collect()
 }

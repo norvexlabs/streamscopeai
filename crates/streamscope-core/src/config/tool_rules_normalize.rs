@@ -520,7 +520,7 @@ const APPLET_DISPATCHER: &str = "busybox";
 /// fraction, and an optional unit suffix (`5`, `0.5`, `10s`, `2m`, `1h`, `7d`).
 /// A bare `0` — `timeout`'s "wait forever" — is covered by the same shape.
 fn is_duration_operand(token: &str) -> bool {
-    let digits = token.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(token);
+    let digits = token.trim_suffix(['s', 'm', 'h', 'd']);
     digits.chars().all(|c| c.is_ascii_digit() || c == '.')
         && digits.chars().any(|c| c.is_ascii_digit())
 }
@@ -788,7 +788,7 @@ fn percent_decode_lossy(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8_lossy_owned(out)
 }
 
 fn hex_nybble(b: u8) -> Option<u8> {

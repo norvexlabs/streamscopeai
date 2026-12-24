@@ -2486,12 +2486,7 @@ fn repair_tool_call_pairing(messages: &mut Vec<Message>) {
     }
 
     // Pass 6: remove empty assistant messages (had only tool_calls, all stripped)
-    messages.retain(|m| {
-        if m.role == "assistant" && m.tool_calls.is_none() && m.content.is_none() {
-            return false;
-        }
-        true
-    });
+    messages.retain(|m| m.role != "assistant" || m.tool_calls.is_some() || m.content.is_some());
 
     // Pass 7: re-order — if user message sits between assistant(tc) and its tool responses,
     // merge it into the last tool response (vLLM rejects "user" after "tool").

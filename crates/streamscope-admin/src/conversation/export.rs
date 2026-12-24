@@ -168,6 +168,7 @@ impl SessionExportHeader {
             format: _,
             events,
             raw_turns: _,
+            gaps: _,
             alert_level,
             alert_expert_axis,
             alert_note,

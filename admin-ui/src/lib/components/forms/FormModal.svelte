@@ -77,12 +77,15 @@
         onclick={cancel}
         class="px-4 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors"
       >Cancel</button>
+      <!-- Not `disabled` while it saves: that takes the focus out of the dialog,
+           and Escape no longer reaches it. -->
       <button
         type="button"
-        onclick={onsave}
-        disabled={saving || saveDisabled}
+        onclick={() => { if (!saving) void onsave(); }}
+        disabled={saveDisabled}
+        aria-disabled={saving}
         title={saveDisabled ? saveDisabledHint : ''}
-        class="px-4 py-2 bg-(--accent) text-(--accent-fg) text-sm rounded-lg hover:bg-(--accent-hover) disabled:opacity-50 transition-colors"
+        class="px-4 py-2 bg-(--accent) text-(--accent-fg) text-sm rounded-lg hover:bg-(--accent-hover) disabled:opacity-50 aria-disabled:opacity-50 transition-colors"
       >
         {saving ? 'Saving…' : saveLabel}
       </button>

@@ -1002,7 +1002,7 @@ fn diff_target_table(base: &str) -> Option<(&'static str, &'static str)> {
         // under this column name.
         "/client-profiles" => Some(("client_profiles", "profile_key")),
         "/transforms/programs" => row("transform_programs"),
-        "/transforms/experts" => row("agent_experts"),
+        "/experts" => row("agent_experts"),
         "/workspaces" => row("workspaces"),
         "/edge-nodes" => row("edge_nodes"),
         // Portal manager mint/revoke of a member's key — the row is an api_key.

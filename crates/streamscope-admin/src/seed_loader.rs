@@ -285,7 +285,7 @@ impl SeedLoader {
         };
         feed(streamscope_core::VERSION.as_bytes(), &mut hasher);
         for path in &files {
-            let rel = path.strip_prefix(&self.base_dir).unwrap_or(path);
+            let rel = path.trim_prefix(&self.base_dir);
             feed(rel.to_string_lossy().as_bytes(), &mut hasher);
             feed(&std::fs::read(path).ok()?, &mut hasher);
         }
@@ -1059,7 +1059,7 @@ fn split_frontmatter(content: &str) -> Option<(&str, &str)> {
     let body = &after_first[closing + 4..]; // skip \n---
     // Skip the rest of the closing --- line
     let body = body.trim_start_matches(|c: char| c != '\n');
-    let body = body.strip_prefix('\n').unwrap_or(body);
+    let body = body.trim_prefix('\n');
     Some((frontmatter, body))
 }
 

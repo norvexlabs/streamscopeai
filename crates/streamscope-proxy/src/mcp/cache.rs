@@ -219,10 +219,7 @@ pub fn is_cacheable(upstream: &McpUpstreamServer) -> bool {
 /// structured response (`notifications/*`, `sampling/createMessage`)
 /// are also uncacheable.
 pub fn is_cacheable_method(method: &str) -> bool {
-    matches!(
-        method,
-        "tools/list" | "prompts/list" | "resources/list" | "resources/templates/list"
-    )
+    streamscope_core::mcp::pages::list_key(method).is_some()
 }
 
 #[cfg(test)]

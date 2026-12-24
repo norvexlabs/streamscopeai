@@ -75,7 +75,7 @@ pub fn log_tail(socket: &str, id: &str, lines: u32) -> Result<String> {
         bail!("{id:?} is not a container id");
     }
     let raw = exchange(socket, &format!("/containers/{id}/logs?stdout=1&stderr=1&tail={lines}"), TIMEOUT, ANSWER_CAP)?;
-    Ok(String::from_utf8_lossy(&demux(&raw)).into_owned())
+    Ok(String::from_utf8_lossy_owned(demux(&raw)))
 }
 
 /// A container's log stream as the engine sends it without a terminal:

@@ -78,7 +78,8 @@ pub fn headers(given: &BTreeMap<String, String>) -> Result<HeaderMap, String> {
     let mut map = HeaderMap::new();
     for (name, value) in given {
         let header = HeaderName::try_from(name.trim()).ok().filter(|h| !RESERVED.contains(&h.as_str()));
-        let (Some(header), Ok(mut value)) = (header, HeaderValue::try_from(value.trim())) else { return Err(name.clone()) };
+        // From bytes: the text constructors take ASCII alone.
+        let (Some(header), Ok(mut value)) = (header, HeaderValue::from_bytes(value.trim().as_bytes())) else { return Err(name.clone()) };
         value.set_sensitive(true);
         map.insert(header, value);
     }
@@ -449,6 +450,7 @@ mod tests {
     fn a_header_that_frames_the_request_is_refused() {
         let one = |k: &str, v: &str| headers(&BTreeMap::from([(k.to_string(), v.to_string())]));
         assert_eq!(one("Authorization", " Bearer x ").unwrap()["authorization"], "Bearer x");
+        assert_eq!(one("x-team", "Qualité").unwrap()["x-team"].as_bytes(), "Qualité".as_bytes());
         for (name, value) in [("Host", "x"), ("content-length", "1"), ("Content-Type", "x"), ("a b", "x"), ("", "x"), ("x", "a\r\nb: c")] {
             assert_eq!(one(name, value).unwrap_err(), name);
         }

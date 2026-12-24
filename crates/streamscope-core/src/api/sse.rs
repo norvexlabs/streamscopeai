@@ -198,7 +198,7 @@ fn read_event(frame: &str) -> Option<SseEvent> {
 /// lone `\r`. A reader that misses the last takes a `data` line for the end of a
 /// comment, which the client reads.
 fn lines(frame: &str) -> impl Iterator<Item = &str> {
-    frame.split('\n').flat_map(|l| l.strip_suffix('\r').unwrap_or(l).split('\r'))
+    frame.split('\n').flat_map(|l| l.trim_suffix('\r').split('\r'))
 }
 
 /// Where the blank line that ends an event begins: a line end (`\r\n`, `\n` or

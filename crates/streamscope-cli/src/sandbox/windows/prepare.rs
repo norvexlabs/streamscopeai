@@ -725,7 +725,7 @@ fn git_path(p: &Path) -> String {
     let text = p.to_string_lossy();
     let text = match text.strip_prefix(r"\\?\UNC\") {
         Some(rest) => format!(r"\\{rest}"),
-        None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_string(),
+        None => text.trim_prefix(r"\\?\").to_string(),
     };
     text.replace('\\', "/")
 }

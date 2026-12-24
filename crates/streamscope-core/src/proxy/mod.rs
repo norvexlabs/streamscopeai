@@ -1188,7 +1188,7 @@ fn extract_forward_auth_context(
 /// It arrives extracted rather than as a raw query string on purpose: the query
 /// carries a live key, and `path` — which every log line, audit record and
 /// routing decision below reads — must stay free of it.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn proxy_handler_inner(
     state: Arc<AppState>,
     headers: axum::http::HeaderMap,
@@ -1275,7 +1275,7 @@ const REFUSED_BODY_WAIT: std::time::Duration = std::time::Duration::from_secs(2)
 ///
 /// The read and the row are a tracked task's: a client that leaves meanwhile
 /// drops the handler, and its refusal is recorded all the same.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn record_over_limit(
     state: &Arc<AppState>,
     ctx: &TenantRequestCtx,
@@ -1382,7 +1382,7 @@ fn describe_refused(
     Some(RefusedRequest { model, sent_by, conversation })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn proxy_request(
     state: Arc<AppState>,
     headers: axum::http::HeaderMap,

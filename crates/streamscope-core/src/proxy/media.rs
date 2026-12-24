@@ -1381,7 +1381,6 @@ pub async fn fwd_media_handler(
 // ---------------------------------------------------------------------------
 
 /// Shared media handler implementation: auth -> rate limit -> route -> forward -> audit.
-#[allow(clippy::too_many_arguments)]
 async fn media_handler_inner(
     state: Arc<AppState>,
     headers: axum::http::HeaderMap,
@@ -2323,7 +2322,6 @@ pub async fn fwd_catchall_handler(
 }
 
 /// Shared catch-all handler: auth -> policy check -> rate limit -> forward -> audit.
-#[allow(clippy::too_many_arguments)]
 async fn catchall_handler_inner(
     state: Arc<AppState>,
     headers: axum::http::HeaderMap,

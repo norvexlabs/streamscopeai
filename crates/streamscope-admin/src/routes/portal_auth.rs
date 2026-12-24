@@ -1040,7 +1040,7 @@ pub(crate) fn generate_portal_jwt(
     };
 
     let (header, signing_key) = ring.signing_header(&claims.tenant_id);
-    jsonwebtoken::encode(&header, &claims, &EncodingKey::from_secret(&signing_key)).map_err(|e| {
+    EncodingKey::from_secret(&signing_key).and_then(|key| jsonwebtoken::encode(&header, &claims, &key)).map_err(|e| {
         tracing::error!("portal JWT encode: {e}");
         ApiError::internal("internal error")
     })

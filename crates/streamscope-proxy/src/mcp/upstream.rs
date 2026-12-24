@@ -49,6 +49,14 @@ pub enum UpstreamReply {
     Streaming(reqwest::Response, Option<String>),
 }
 
+/// Without the server's URL, which may hold a credential: the text of the error
+/// goes to the log.
+impl From<reqwest::Error> for UpstreamError {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Transport(e.without_url())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum UpstreamError {
     #[error("transport not supported: {0}")]
@@ -78,7 +86,7 @@ pub enum UpstreamError {
         required_capabilities: Option<serde_json::Value>,
     },
     #[error("transport: {0}")]
-    Transport(#[from] reqwest::Error),
+    Transport(reqwest::Error),
     #[error("decode: {0}")]
     Decode(#[from] serde_json::Error),
     #[error("upstream returned an empty body")]
@@ -197,7 +205,7 @@ pub(crate) async fn read_capped_response(
             MeteredReadError::Capped(CappedReadError::Oversized { limit_bytes }) => {
                 UpstreamError::ResponseTooLarge { limit: limit_bytes }
             }
-            MeteredReadError::Capped(CappedReadError::Transport(e)) => UpstreamError::Transport(e),
+            MeteredReadError::Capped(CappedReadError::Transport(e)) => e.into(),
             MeteredReadError::Refused(_) => {
                 super::left_row::Stop::current().because(super::run_code::NO_ROOM);
                 UpstreamError::NoMemoryForPrograms
@@ -462,7 +470,9 @@ pub(crate) fn pinned_plain_http_client(
 /// The deadline shape and pool sizing of a guarded client.
 fn with_deadlines(builder: reqwest::ClientBuilder, streaming: bool) -> reqwest::ClientBuilder {
     let s = crate::settings::proxy_settings();
-    let mut builder = builder.pool_max_idle_per_host(8);
+    // Fewer than the calls in flight to one server closes a connection at the end
+    // of most of them: at a high rate the ports for new ones run out.
+    let mut builder = builder.pool_max_idle_per_host(streamscope_core::settings::core_settings().upstream_pool_max_idle);
     if streaming {
         // 0 means "no bound" on either knob. reqwest reads a zero Duration as
         // an immediate deadline, so an operator asking for unlimited would
@@ -763,6 +773,7 @@ pub async fn forward_client_response(
     upstream_auth: &UpstreamAuth,
     body: &serde_json::Value,
     mcp_session_id: &str,
+    protocol_version: Option<&str>,
     request_timeout_ms: i32,
 ) -> Result<u16, UpstreamError> {
     if let Err(e) =
@@ -776,9 +787,16 @@ pub async fn forward_client_response(
         .post(upstream_url)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
-        .header("Mcp-Session-Id", mcp_session_id)
         .timeout(Duration::from_millis(request_timeout_ms.max(1) as u64))
         .body(serialized);
+    // A server that opened no session is named none, not an empty one.
+    if !mcp_session_id.is_empty() {
+        builder = builder.header("Mcp-Session-Id", mcp_session_id);
+    }
+    // Due on every message after `initialize`, not on requests alone.
+    if let Some(version) = protocol_version.filter(|v| !v.is_empty()) {
+        builder = builder.header("MCP-Protocol-Version", version);
+    }
     builder = upstream_auth.apply(builder);
     let resp = builder.send().await?;
     let status = resp.status();
@@ -877,6 +895,16 @@ fn parse_sse_outcome(bytes: &[u8]) -> SseOutcome {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_failed_connection_is_told_without_the_servers_url() {
+        // Port 9 of this machine: nothing listens there.
+        let failed = reqwest::Client::new().get("http://127.0.0.1:9/mcp?api_key=s3cret").send().await.unwrap_err();
+        assert!(failed.to_string().contains("s3cret"), "the control: {failed}");
+        let told = UpstreamError::from(failed);
+        assert!(!format!("{told} {told:?}").contains("s3cret"), "{told:?}");
+        assert!(matches!(told, UpstreamError::Transport(e) if e.is_connect()));
+    }
+
     /// Counted as it is read, at four times its size: a server cannot make the
     /// gateway keep an answer programs have no memory for.
     #[tokio::test]
@@ -945,6 +973,47 @@ mod tests {
         let pooled = with_deadlines(reqwest::Client::builder().no_proxy(), false).build().unwrap();
         assert!(pooled.post(&url).send().await.is_ok());
         assert!(pooled.post(&url).send().await.is_err(), "the pooled client reuses the connection the server closes");
+        server.abort();
+    }
+
+    /// Calls made at once keep their connections for the next ones.
+    #[tokio::test]
+    async fn calls_at_once_reuse_their_connections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const AT_ONCE: usize = 40;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let opened = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Answers a round only once all its calls are in, so each has a connection of its own.
+        let round = std::sync::Arc::new(tokio::sync::Barrier::new(AT_ONCE));
+        let server = tokio::spawn({
+            let opened = opened.clone();
+            async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    opened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let round = round.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        while socket.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                            round.wait().await;
+                            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await;
+                        }
+                    });
+                }
+            }
+        });
+        let client = with_deadlines(reqwest::Client::builder().no_proxy(), false).build().unwrap();
+        for _ in 0..2 {
+            let calls = (0..AT_ONCE).map(|_| async {
+                let answer = client.get(&url).send().await.unwrap();
+                streamscope_core::http_body::read_body_capped(answer, 64).await.unwrap()
+            });
+            assert!(futures::future::join_all(calls).await.iter().all(|body| body[..] == *b"ok"));
+            // A connection goes back to the pool just after its answer is read.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        let opened = opened.load(std::sync::atomic::Ordering::Relaxed);
+        assert!((AT_ONCE..AT_ONCE + 10).contains(&opened), "{opened} connections for two rounds of {AT_ONCE} calls");
         server.abort();
     }
 

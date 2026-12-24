@@ -33,7 +33,7 @@ fn violations(f: &Family) -> Vec<String> {
     if !f.name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
         out.push(format!("{} is not snake_case ASCII", f.name));
     }
-    let base = f.name.strip_suffix("_total").unwrap_or(f.name);
+    let base = f.name.trim_suffix("_total");
     match f.kind {
         Kind::Counter if !f.name.ends_with("_total") => out.push(format!("counter {} does not end _total", f.name)),
         Kind::Gauge | Kind::Histogram if f.name.ends_with("_total") => {

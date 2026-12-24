@@ -63,8 +63,8 @@
   <div>
     <h3 class="text-sm font-semibold text-(--text-primary)">Questions</h3>
     <p class="text-xs text-(--text-secondary) mt-1">
-      Your own questions about a text, answered by a detector of the type Decision model. A question does nothing until a profile under
-      <span class="text-(--text-primary)">Governance → Guardrail</span> asks it.
+      Your own questions about a text, answered by a detector of the type Decision model. A question does nothing until something asks it: a
+      guardrail profile, about a text, or an expert (<span class="text-(--text-primary)">Experts → Definitions</span>), about a finished session.
     </p>
   </div>
   <button onclick={() => edit(null)} class="btn-primary shrink-0">+ New question</button>
@@ -96,7 +96,7 @@
               {#if q.answer}
                 <p class="text-xs text-(--text-tertiary)">{answerText(q)}</p>
               {:else}
-                <p class="text-xs text-(--error)">Its saved answers cannot be read, so every check that asks it fails. Edit it and save it again.</p>
+                <p class="text-xs text-(--error)">Its saved answers cannot be read, so whatever asks it gets no answer. Edit it and save it again.</p>
               {/if}
             </div>
             <div class="flex items-center gap-3 shrink-0 text-xs">

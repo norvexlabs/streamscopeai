@@ -328,6 +328,21 @@ mod tests {
         );
     }
 
+    /// RFC 7515 § 4.1.11: a `crit` extension the verifier does not implement
+    /// refuses the token, however good its signature is.
+    #[test]
+    fn a_token_with_an_unknown_critical_extension_is_rejected() {
+        let ring = ring();
+        let claims = fixture_claims("acme", "https://example.com/mcp/a");
+        let (header, key) = ring.ec_signing_header(keys::SIGNING_EC_ALG, "acme");
+        assert!(decode_and_verify(&encode(&header, &claims, &key).unwrap(), &ring).is_ok());
+        let critical = jsonwebtoken::Header { crit: Some(vec!["cnf-proof".into()]), ..header };
+        assert_matches!(
+            decode_and_verify(&encode(&critical, &claims, &key).unwrap(), &ring).unwrap_err(),
+            McpJwtError::InvalidSignature
+        );
+    }
+
     #[test]
     fn a_token_with_no_kid_is_rejected() {
         let ring = ring();
@@ -378,7 +393,7 @@ mod tests {
                     ..jsonwebtoken::Header::new(Algorithm::HS256)
                 },
                 &claims,
-                &EncodingKey::from_secret(&public_point),
+                &EncodingKey::from_secret(&public_point).expect("key"),
             )
             .expect("forge");
 

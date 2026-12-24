@@ -5,6 +5,66 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.76]
+
+### Changed
+
+- **The gateway and the command-line tools are built with the current Rust and newer libraries**, and the images are on
+  Alpine 3.25. The database has a new image too. PostgreSQL stays on version 18: your data is not converted.
+- **Opening an AI client and closing it again no longer makes a row in Sessions.** Inside `ssai run`, a client that only
+  connected to an MCP server and listed its tools had a row "tools only, no conversation". Now a run is in Sessions once
+  it talks to a model or uses a tool, a resource or a prompt. The requests of the connection are still in the Audit Log.
+- The setting `MCP_LEGACY_SSE_ABANDONED_TTL_SECS` is gone: nothing needs it.
+
+### Fixed
+
+- **An MCP server that lists its tools in pages now shows all of them.** The gateway read the first page only, so the
+  other tools were missing from the client's list, from `search` and from the **Test** button, and nothing said so. The
+  same is fixed for prompts, resources and resource templates. When a server has more than the gateway can read,
+  `search` says it.
+- **MCP servers with the old SSE transport.** Two conversations of one user could get each other's answer when they
+  called the server at the same moment. A server that asks for the complete MCP handshake refused every call. After the
+  connection was lost, or on a second virtual server of the same server, calls could fail too. When an administrator
+  moved a server to another address, open connections stayed on the old address and got the new credentials; now the
+  server is called at its new address.
+- **MCP servers that wait for the complete handshake, with a client of the older protocol.** No server heard that the
+  handshake was complete, so one that waits for it refused every request and its tools were missing. Now every server
+  behind the address hears it.
+- **Many calls at the same moment to one MCP server** no longer open a new connection for most of them. At a very high rate
+  the gateway could run out of network ports, and calls failed with "upstream transport error". `UPSTREAM_POOL_MAX_IDLE` now
+  applies to MCP servers and agents too.
+
+### Security
+
+- **The log no longer holds the full address of an MCP server when a connection fails.** An address such as
+  `https://mcp.example.com/sse?api_key=...` was written with its key by the gateway, by the **Test** button and by the
+  discovery of a sign-in. The log now names the host at most. If one of your servers has a credential in its address,
+  replace that credential when others can read your old logs.
+- **The database image has fewer known vulnerabilities**: of the 16 of high or critical severity that a scan found, 10 remain.
+
+## [2026.12.75]
+
+### Added
+
+- **An expert can ask one question about each finished session.** For example: "Did the agent do what the user asked?". A
+  small decision model reads the session and answers with a probability, and you choose from which number the session is
+  flagged, with an alert if you want one. Under **Experts → Definitions**, press **Ask a question**, choose one of your
+  questions and a decision model, and try it on a session before you save. The answer is on the page of the session, and
+  **Answers** on the expert's card counts the results. A session that was read only in part is never shown as clean. When
+  the model is away, or fails on a session, that session waits and is asked about again. We have not measured how often a model is wrong.
+- **A question to start from**, for whole sessions, in the window of a new question.
+- **Admin API:** `/api/v1/admin/session-answers`, with `summary` and `actions/try`. An expert has a new field
+  `session_question`. In `used_by` of a detector or a question, an expert is `session_expert`.
+
+### Fixed
+
+- **An expert no longer judges a session that it could not read.** When the database failed during the read, the expert
+  got an empty session and passed it. The session is now read again in the next cycle.
+- **A text that is too long for a decision model on a llama.cpp server is seen as too long.** Before, the guardrail took the
+  answer of that server for a failure.
+- **In the console, Escape closes a dialog again after a refused save.** The console asks first when there are unsaved edits.
+- **A change to an expert shows its values before and after** in the admin audit log.
+
 ## [2026.12.74]
 
 ### Added

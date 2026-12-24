@@ -19,7 +19,6 @@
 //! Not asked, on purpose: the portal plane, the OAuth surfaces, the edge
 //! protocol, public metadata, and signing out (which only ends sessions).
 
-use std::convert::Infallible;
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
@@ -82,9 +81,9 @@ impl Caller {
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for Caller {
-    type Rejection = Infallible;
+    type Rejection = !;
 
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, !> {
         Ok(Self::of(&parts.headers, &parts.extensions))
     }
 }

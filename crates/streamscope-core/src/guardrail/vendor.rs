@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use super::classifier::{BatchRead, ClassifierConfig, GuardrailCategory, GuardrailDetector, GuardrailError, Verdict, WindowPlan};
 use super::settings::ClassifierProtocol;
 use super::vendor_credential::{Opened, VendorSecret};
+use crate::credential_header::CredentialHeader;
 
 /// Calls in flight at once for one round.
 pub(super) const CONCURRENCY: usize = 4;
@@ -278,9 +279,9 @@ impl VendorClassifier {
             let req = self.client.post(&url).json(&body);
             let req = match (&self.opened.secret, self.cfg.protocol) {
                 (VendorSecret::ApiKey { key, .. }, ClassifierProtocol::AzurePromptShields) => {
-                    req.header("Ocp-Apim-Subscription-Key", key)
+                    req.credential_header("Ocp-Apim-Subscription-Key", key)
                 }
-                (VendorSecret::ApiKey { key, .. }, _) => req.bearer_auth(key),
+                (VendorSecret::ApiKey { key, .. }, _) => req.bearer_credential(key),
                 (VendorSecret::ServiceAccount { .. }, _) => req.bearer_auth(token.as_deref().unwrap_or_default()),
             };
             // Text reached the vendor unless the connection never opened.

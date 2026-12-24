@@ -619,7 +619,6 @@ async fn classify_non_stream_answer(
     Err(format!("expected a stream, got {content_type:?}"))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn listen_once(
     client: &reqwest::Client,
     upstream_url: &str,
@@ -680,7 +679,7 @@ async fn listen_once(
         }
     };
     let builder = upstream_auth.apply(builder);
-    let resp = builder.send().await.map_err(|e| e.to_string())?;
+    let resp = builder.send().await.map_err(|e| e.without_url().to_string())?;
     let status = resp.status();
     if status.as_u16() == 405 || status.as_u16() == 501 {
         return Ok(Unsupported::Yes);
@@ -714,7 +713,7 @@ async fn listen_once(
         if shared.cancelled.load(Ordering::SeqCst) {
             return Ok(Unsupported::No);
         }
-        let bytes = chunk.map_err(|e| e.to_string())?;
+        let bytes = chunk.map_err(|e| e.without_url().to_string())?;
         buf.extend_from_slice(&bytes);
         loop {
             match decoder.decode(&mut buf) {
@@ -793,7 +792,7 @@ fn forward(raw: &str, modern_stream: bool, sink: &dyn UpstreamEventSink) -> Opti
             }
         }
     }
-    sink.on_event(payload);
+    sink.on_event(payload, None);
     None
 }
 
@@ -813,7 +812,7 @@ mod tests {
 
     struct Collect(std::sync::Mutex<Vec<Value>>);
     impl UpstreamEventSink for Collect {
-        fn on_event(&self, payload: Value) {
+        fn on_event(&self, payload: Value, _client_session: Option<&str>) {
             self.0.lock_or_poisoned().push(payload);
         }
     }

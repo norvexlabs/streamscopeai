@@ -165,7 +165,7 @@ pub fn teardown(host: &mut impl Host, lines: &[Line], boot: &str, note: &mut dyn
                 None if *in_jail => match &root {
                     Some(root) => host.mounted_in(root, target).filter(|e| {
                         let on = Path::new(&e.on);
-                        e.fstype == "nullfs" && (on == target || on == root.join(target.strip_prefix("/").unwrap_or(target)))
+                        e.fstype == "nullfs" && (on == target || on == root.join(target.trim_prefix("/")))
                     }),
                     None => None,
                 },

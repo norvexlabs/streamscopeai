@@ -47,7 +47,7 @@ images:
       - { path: artifacts/cli/ssai-windows-x86_64.exe, required: true }
   admin-ui:   { context: ., dockerfile: admin-ui/Dockerfile }
   provision:  { context: ., dockerfile: deploy/docker/Dockerfile.provision, inputs: [deploy/docker/Dockerfile.provision, deploy/docker/provision.sh, LICENSE, NOTICE] }
-  postgres:   { ref: "postgres:18.7-alpine3.24@sha256:35e905948140421ac0f2eb620a4c387d3d9de12d20e6654f14917dbd2851e0df" }
+  postgres:   { ref: "postgres:18.7-alpine3.25@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5" }
 
 audit: { fail_on: high, fixable_only: true, allow: audit-allow.yaml }
 

@@ -61,7 +61,7 @@ pub struct FlowState {
 const FLOW_SCHEMA_VERSION: u8 = 1;
 
 impl FlowState {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         state: String,
         code_verifier: String,

@@ -84,7 +84,7 @@ impl From<AppError> for Box<RequestPhaseFailure> {
 /// of what the tools say of themselves ([`tool_descriptions`]). This is the one entry
 /// point shared by the forwarding proxy path and the out-of-band `/v1/analyze`
 /// RPC, so both apply identical policy in identical order.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub async fn run_request_phase(
     request: &mut ApiRequest,
     user: &UserContext,

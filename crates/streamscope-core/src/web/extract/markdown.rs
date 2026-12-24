@@ -760,7 +760,7 @@ pub fn escape(word: &str, line_start: bool) -> String {
 /// Whether the text after a `&` reads as a character reference
 /// (`name;`, `#digits;`, `#xhex;`).
 fn starts_reference(after: &[char]) -> bool {
-    let body = after.strip_prefix(&['#']).unwrap_or(after);
+    let body = after.trim_prefix(&['#']);
     let len = body.iter().take(32).take_while(|c| c.is_ascii_alphanumeric()).count();
     len > 0 && body.get(len) == Some(&';')
 }
@@ -785,7 +785,7 @@ fn guard_node_end(mut word: String) -> String {
     // a page backslash before it is always doubled.
     if let Some(at) = word.rfind('&') {
         let tail = &word[at + 1..];
-        let name = tail.strip_prefix('#').unwrap_or(tail);
+        let name = tail.trim_prefix('#');
         let open = name.bytes().all(|b| b.is_ascii_alphanumeric());
         if open {
             word.insert(at, '\\');

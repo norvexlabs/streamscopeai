@@ -7,7 +7,7 @@
 //! per-session alerts (severity + note), and updated expert memory. Experts are
 //! loaded from seed files and execute via LLM tool calling (`submit_analysis`).
 
-mod analysis;
+pub(crate) mod analysis;
 pub mod experts;
 pub mod metrics;
 pub(crate) mod suggestion;

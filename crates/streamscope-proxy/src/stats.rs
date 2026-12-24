@@ -115,8 +115,9 @@ pub struct ProxyStats {
     startup_time: Instant,
     num_cores: u16,
     /// Persistent sysinfo::System for the off-cgroup CPU/memory fallback (local
-    /// dev). cpu_usage() requires two consecutive refresh_processes() calls.
-    sys: Mutex<sysinfo::System>,
+    /// dev), `None` where the platform gives no statistics. cpu_usage() requires
+    /// two consecutive refresh_processes() calls.
+    sys: Mutex<Option<sysinfo::System>>,
     /// Last cgroup CPU sample `(cumulative usage_usec, instant)` for the
     /// utilization delta. `None` when not running under a cgroup.
     cpu_sampler: Mutex<Option<(u64, Instant)>>,
@@ -179,9 +180,13 @@ impl ProxyStats {
 
         // Create persistent System and do initial refresh so the next
         // refresh_processes() call can compute a CPU delta.
-        let mut sys = sysinfo::System::new();
-        let pid = sysinfo::Pid::from_u32(std::process::id());
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+        let mut sys = sysinfo::System::new()
+            .inspect_err(|e| tracing::warn!("host statistics unavailable, reported as zero: {e}"))
+            .ok();
+        if let Some(sys) = &mut sys {
+            let pid = sysinfo::Pid::from_u32(std::process::id());
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+        }
 
         // Prime the cgroup CPU sampler so the first heartbeat reports a real
         // delta over the startup→first-snapshot window (None off-cgroup).
@@ -256,6 +261,7 @@ impl ProxyStats {
             tracing::warn!("sysinfo mutex was poisoned, recovering");
             e.into_inner()
         });
+        let Some(sys) = sys.as_mut() else { return (0.0, 0) };
         sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
         sys.process(pid).map(|p| (p.cpu_usage(), p.memory())).unwrap_or((0.0, 0))
     }
@@ -269,6 +275,7 @@ impl ProxyStats {
             tracing::warn!("sysinfo mutex was poisoned, recovering");
             e.into_inner()
         });
+        let Some(sys) = sys.as_mut() else { return (0, 0) };
         sys.refresh_memory();
         let total = sys.total_memory();
         let used = total.saturating_sub(sys.available_memory());

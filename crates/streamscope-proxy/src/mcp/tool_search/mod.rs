@@ -18,8 +18,9 @@ use serde_json::{Value, json};
 use streamscope_core::config::mcp::{McpUpstreamServer, McpVirtualRoute, McpVirtualServer, split_route_prefix};
 use streamscope_core::config::tool_names::{MERGED_CALL, MERGED_SEARCH, merged_server_name};
 use streamscope_core::guardrail::Reader;
+use streamscope_core::mcp::pages;
 
-use super::handler::{AuthCtx, call_cached, resolve_upstream_auth, upstream_error_to_jsonrpc};
+use super::handler::{AuthCtx, call_cached_by, resolve_upstream_auth, upstream_error_to_jsonrpc};
 use super::jsonrpc::{
     AnsweredCode, INVALID_PARAMS, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MCP_TOOL_EXECUTION_ERROR, METHOD_NOT_FOUND, RpcId,
 };
@@ -39,6 +40,10 @@ pub(super) const CALL: &str = MERGED_CALL;
 /// How long a search waits for the servers' lists, all together. It then answers
 /// without the ones that did not come, and says so.
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long before that deadline the pages of a list stop being read, so that
+/// those that came are searched.
+const PAGES_END: Duration = Duration::from_millis(500);
 /// Servers asked for their list at the same time.
 const LISTS_AT_ONCE: usize = 32;
 /// Servers named in the description of `search`; the rest are counted.
@@ -335,8 +340,8 @@ where
     super::left_row::forwarded();
     let tools = async {
         let named = run_code::servers_named(source, servers);
-        let (found, unavailable) = list_tools(cache, auth, &named).await;
-        run_code::Tools::new(&found, unavailable)
+        let (found, missing) = list_tools(cache, auth, &named).await;
+        run_code::Tools::new(&found, missing)
     };
     // A program is its caller's: a key someone else made is another caller.
     let person = (auth.tenant_id, auth.account);
@@ -390,10 +395,10 @@ async fn search(
         return (Err(told), Screening::nothing());
     };
     let query = &query[..query.floor_char_boundary(MAX_QUERY_BYTES)];
-    let (tools, unavailable) = list_tools(cache, auth, servers).await;
+    let (tools, missing) = list_tools(cache, auth, servers).await;
     let chosen = Chosen::of(query, &tools, programs);
     let shown = chosen.shown(&tools);
-    let print = |shown: &[Shown]| chosen.render(shown, servers, &unavailable);
+    let print = |shown: &[Shown]| chosen.render(shown, servers, &missing);
     let reader = Reader { tenant: auth.tenant_id, user: auth.user_id };
     match ListGuard::of(&auth.guardrail, reader, &list_request().method) {
         Some(guard) => {
@@ -414,13 +419,32 @@ fn list_request() -> JsonRpcRequest {
     }
 }
 
-/// Every tool the caller can call, server by server, and what is missing: a
-/// server that did not answer, or one the caller has to sign in to.
+/// The servers a list of tools lacks something of: a line each, with why.
+#[derive(Default, Clone)]
+pub(super) struct Missing {
+    /// Those that gave no list: one did not answer, or the caller has to sign in to it.
+    pub(super) servers: Vec<String>,
+    /// Those with more tools than the list has. The ones it has can be called.
+    pub(super) tools: Vec<String>,
+}
+
+impl Missing {
+    /// What the model is told, the servers that gave no list under `heading`.
+    pub(super) fn told(&self, heading: &str) -> Vec<String> {
+        [(heading, &self.servers), ("These servers have more tools than were found here:", &self.tools)]
+            .into_iter()
+            .filter(|(_, lines)| !lines.is_empty())
+            .map(|(heading, lines)| format!("{heading}\n- {}", lines.join("\n- ")))
+            .collect()
+    }
+}
+
+/// Every tool the caller can call, server by server, and what is missing.
 pub(super) async fn list_tools<'s>(
     cache: &Arc<super::cache::CapabilityCache>,
     auth: &AuthCtx,
     servers: &'s [Server<'s>],
-) -> (Vec<Found<'s>>, Vec<String>) {
+) -> (Vec<Found<'s>>, Missing) {
     let request = &list_request();
     // One deadline for all of them: a few at a time, silent servers would
     // otherwise add up.
@@ -442,25 +466,30 @@ pub(super) async fn list_tools<'s>(
     let mut lists: Vec<_> = futures::stream::iter(lists).buffer_unordered(LISTS_AT_ONCE).collect().await;
     lists.sort_by_key(|(place, _)| *place);
     let mut tools = Vec::new();
-    let mut unavailable = Vec::new();
+    let mut missing = Missing::default();
     for ((server, built_in), (_, list)) in asked.into_iter().zip(lists) {
         match list {
-            Ok(list) => {
+            Ok((list, cut)) => {
+                if cut {
+                    missing.tools.push(format!("{}: it has more tools than could be read", server.name));
+                }
                 let listed = list.len();
                 let before = tools.len();
                 tools.extend(list.into_iter().map(|tool| Found { server, tool, built_in }).filter(|t| signature::can_show(&t.name())));
                 let hidden = listed - (tools.len() - before);
                 if hidden > 0 {
-                    unavailable.push(format!("{}: {hidden} tools whose names cannot be shown", server.name));
+                    missing.tools.push(format!("{}: {hidden} tools whose names cannot be shown", server.name));
                 }
             }
-            Err(why) => unavailable.push(format!("{}: {why}", server.name)),
+            Err(why) => missing.servers.push(format!("{}: {why}", server.name)),
         }
     }
-    unavailable.dedup();
-    (tools, unavailable)
+    missing.servers.dedup();
+    missing.tools.dedup();
+    (tools, missing)
 }
 
+/// The tools one route offers, and whether its server has more than were read.
 async fn list_route(
     cache: &Arc<super::cache::CapabilityCache>,
     auth: &AuthCtx,
@@ -469,22 +498,23 @@ async fn list_route(
     upstream: &McpUpstreamServer,
     request: &JsonRpcRequest,
     deadline: tokio::time::Instant,
-) -> Result<Vec<Value>, String> {
+) -> Result<(Vec<Value>, bool), String> {
     let asked = async {
         // First, so a list the cache holds is not shown to a user who cannot call it.
         resolve_upstream_auth(auth, upstream).await?;
-        call_cached(cache, auth, upstream, request, None, &route.prefix).await
+        call_cached_by(cache, auth, upstream, request, None, &route.prefix, Some(deadline - PAGES_END)).await
     };
     // What the model is told, then what the log says: an upstream's own text goes
     // to neither.
     let (told, code) = match tokio::time::timeout_at(deadline, asked).await {
         Ok(Ok((JsonRpcResponse { result: Some(mut result), .. }, _))) => {
-            let Some(list) = result.get_mut("tools") else { return Ok(Vec::new()) };
+            let cut = pages::is_cut(&result);
+            let Some(list) = result.get_mut("tools") else { return Ok((Vec::new(), cut)) };
             virtualize::stamp_named_array(list, &route.prefix, route.tools_filter.as_ref());
             virtualize::retain_routable(list, server.routes, route);
             return Ok(match list.take() {
-                Value::Array(tools) => tools,
-                _ => Vec::new(),
+                Value::Array(tools) => (tools, cut),
+                _ => (Vec::new(), cut),
             });
         }
         Ok(Ok((resp, _))) => ("it refused to list its tools".to_string(), resp.error.map(|e| e.code)),
@@ -552,7 +582,7 @@ impl Chosen {
 
     /// What the search prints. INVARIANT: a server's text is read from `shown`
     /// alone, [`Self::shown`] as the guardrail left it.
-    fn render(&self, shown: &[Shown], servers: &[Server<'_>], unavailable: &[String]) -> String {
+    fn render(&self, shown: &[Shown], servers: &[Server<'_>], missing: &Missing) -> String {
         let (best, in_lines) = shown.split_at(self.listing.whole.len());
         let mut out = if best.is_empty() {
             format!("No tool matches. Try other words, or a server's name.\n\n{}", server_list(servers))
@@ -571,11 +601,8 @@ impl Chosen {
             let _ = write!(out, "\n\n{}", whole(&tool.name, tool.function.as_deref(), &tool.tool));
         }
         out.push_str(&self.listing.lines(&self.names, in_lines));
-        if !unavailable.is_empty() {
-            let _ = write!(out, "\n\nNot searched:");
-            for line in unavailable {
-                let _ = write!(out, "\n- {line}");
-            }
+        for part in missing.told("Not searched:") {
+            let _ = write!(out, "\n\n{part}");
         }
         out
     }
@@ -718,18 +745,21 @@ mod tests {
                          "inputSchema": {"properties": {"title": {"type": "string"}}, "required": ["title"]}}),
             built_in: false,
         }];
-        let render = |query: &str, unavailable: &[String]| {
+        let render = |query: &str, servers_missing: &[&str], tools_missing: &[&str]| {
+            let lines = |of: &[&str]| of.iter().map(|s| s.to_string()).collect();
+            let missing = Missing { servers: lines(servers_missing), tools: lines(tools_missing) };
             let chosen = Chosen::of(query, &tools, false);
-            chosen.render(&chosen.shown(&tools), &servers, unavailable)
+            chosen.render(&chosen.shown(&tools), &servers, &missing)
         };
         assert_eq!(
-            render("create an issue", &["jira: not answering now".into()]),
+            render("create an issue", &["jira: not answering now"], &["git_hub: it has more"]),
             "The 1 best matches of 1 tools. Run one with your tool `call`, as shown. \
              Found tools are not in your own list of tools: their names go in `name`.\n\n\
              call(name=\"git_hub__create_issue\", arguments={\n    \"title\": <str>,\n})\nOpen an issue\n\n\
-             Not searched:\n- jira: not answering now"
+             Not searched:\n- jira: not answering now\n\n\
+             These servers have more tools than were found here:\n- git_hub: it has more"
         );
-        let none = render("weather", &[]);
+        let none = render("weather", &[], &[]);
         assert!(none.starts_with("No tool matches.") && none.contains("- git_hub (GitHub)"), "{none}");
     }
 
@@ -752,9 +782,9 @@ mod tests {
                 let chosen = Chosen::of("page", &tools, programs);
                 let mut shown = chosen.shown(&tools);
                 assert_eq!(shown.len(), described, "{count} {programs}");
-                assert_eq!(chosen.render(&shown, &servers, &[]).matches("the server's own words").count(), described);
+                assert_eq!(chosen.render(&shown, &servers, &Missing::default()).matches("the server's own words").count(), described);
                 shown.iter_mut().for_each(|s| s.tool["description"] = json!("a notice"));
-                let text = chosen.render(&shown, &servers, &[]);
+                let text = chosen.render(&shown, &servers, &Missing::default());
                 assert!(!text.contains("the server's own words"), "{text}");
                 assert_eq!(text.matches("a notice").count(), described, "{text}");
             }

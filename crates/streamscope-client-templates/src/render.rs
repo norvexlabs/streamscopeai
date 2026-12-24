@@ -699,6 +699,26 @@ mod tests {
         assert_matches!(err, RenderError::Template(_));
     }
 
+    /// The parser recurses once per level: without its stack check, this text
+    /// ends the process instead of failing the render.
+    #[test]
+    fn a_deeply_nested_body_is_an_error() {
+        let deep = 100_000;
+        for body in [
+            format!("{{{{x {}", "(a ".repeat(deep)),
+            format!("{{{{x {}1{}}}}}", "(a ".repeat(deep), ")".repeat(deep)),
+            format!("{{{{x {}", "[".repeat(deep)),
+        ] {
+            let err = std::thread::Builder::new()
+                .stack_size(2 << 20)
+                .spawn(move || render(&body, TemplateFormat::Text, &BTreeMap::new()).unwrap_err())
+                .unwrap()
+                .join()
+                .unwrap();
+            assert_matches!(err, RenderError::Template(_));
+        }
+    }
+
     #[test]
     fn validate_rejects_broken_json() {
         let body = r#"{ "k": {{n}} broken "#;

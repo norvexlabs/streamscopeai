@@ -14,6 +14,7 @@
 use axum::{Extension, Json};
 use serde::Deserialize;
 use streamscope_core::config::upstream_transport::UpstreamTransport;
+use streamscope_core::credential_header::CredentialHeader;
 use streamscope_core::pricing::{Rates, Unit};
 use streamscope_core::proxy::response_cache::CacheSettings;
 use utoipa::ToSchema;
@@ -366,9 +367,9 @@ async fn probe_one_target(
         transport,
     };
     req = match endpoint.stored_credential_header().await {
-        Ok(Some((name, value))) => req.header(name, value),
+        Ok(Some((name, value))) => req.credential_header(name, &value),
         // Protocol-decided: this probe is the OpenAI-shaped embeddings endpoint.
-        Ok(None) => req.header("Authorization", format!("Bearer {api_key}")),
+        Ok(None) => req.bearer_credential(&api_key),
         Err(_) => {
             return (
                 false,

@@ -12,17 +12,22 @@
 //!
 //! This module owns:
 //!
-//! 1. **Drain task**: opens GET /sse, parses events, demuxes by id into a
-//!    pending oneshot map, and forwards server-initiated payloads (sampling,
+//! 1. **Drain task**: opens GET /sse, parses events, hands each answer to the
+//!    call that waits for it, and forwards server-initiated payloads (sampling,
 //!    elicitation, list_changed notifications) to a caller-provided sink.
 //!    Reconnects with backoff on connection drop.
 //!
-//! 2. **`call_request(req)`** — registers a oneshot for `req.id`, POSTs
-//!    the body to the discovered endpoint, awaits the matching response
-//!    on the GET channel with a per-call timeout. Returns `SessionLost`
-//!    (mapped to JSON-RPC `-32507`) on connection drop or timeout.
+//! 2. **`call_request(req)`** — POSTs the request to the discovered endpoint
+//!    under an id of the gateway's own, awaits the matching response on the
+//!    GET channel with a per-call timeout, and answers it under the client's
+//!    id. Returns `SessionLost` (mapped to JSON-RPC `-32507`) on connection
+//!    drop or timeout. **`notify(req)`** POSTs what has no answer.
 //!
-//! 3. **`LegacySseSessionMap`** — per-process map keyed by
+//! 3. **What the gateway's own `initialize` learned** — kept with the
+//!    connection it was sent on, and gone with it: a new connection is a new
+//!    session on the server.
+//!
+//! 4. **`LegacySseSessionMap`** — per-process map keyed by
 //!    `(tenant_id, upstream_id, agent_session_id)`. Bounded by
 //!    `MCP_LEGACY_SSE_MAX_SESSIONS_PER_INSTANCE` (default 256), idle TTL
 //!    30 min via the same sweeper that runs the `McpSessionMap`.
@@ -38,11 +43,13 @@
 //!   sampling-aware reverse-routing-through-this-session is a follow-up.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use futures::StreamExt;
 use streamscope_core::api::sse::SseDecoder;
 use streamscope_core::config::mcp::McpUpstreamServer;
@@ -66,17 +73,19 @@ impl<T> MutexExt<T> for Mutex<T> {
 }
 
 use super::jsonrpc::{JsonRpcRequest, JsonRpcResponse, RpcId};
+use super::session::UpstreamHandshake;
 use super::upstream::{
     MCP_MAX_RESPONSE_BYTES, UpstreamError, read_capped_response, redact_upstream_body,
 };
 
-/// Caller-supplied sink for upstream-originated events that don't match a
-/// pending request id. Production wiring forwards these to the
+/// Caller-supplied sink for what the upstream sends of its own accord. Production wiring forwards these to the
 /// `PerUserEventBus` (concurrent GET-channel subscribers see them) and
 /// emits the corresponding audit row. Tests use a plain
 /// `Mutex<Vec<Value>>` for assertions.
 pub trait UpstreamEventSink: Send + Sync + 'static {
-    fn on_event(&self, payload: serde_json::Value);
+    /// `client_session` is the client's own session, once a request of it was
+    /// on the connection; `None` before that, and where several share it.
+    fn on_event(&self, payload: serde_json::Value, client_session: Option<&str>);
 }
 
 /// Identity of a legacy-SSE session — one per (tenant, user, upstream,
@@ -85,12 +94,27 @@ pub trait UpstreamEventSink: Send + Sync + 'static {
 /// (or being attributed for) A's upstream session. Within the same user
 /// the agent_session_id splits failure domains across concurrent agent
 /// sessions on the same upstream.
-#[derive(Clone, Hash, PartialEq, Eq, Debug)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 pub struct SessionKey {
     pub tenant_id: Uuid,
     pub user_id: Uuid,
     pub upstream_id: Uuid,
     pub agent_session_id: String,
+    /// The address the connection is to. A server that moved is reached on
+    /// another one: this one is never given what is meant for the new address.
+    pub url: String,
+}
+
+/// For the log, so without the URL: it may hold a credential.
+impl std::fmt::Debug for SessionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionKey")
+            .field("tenant_id", &self.tenant_id)
+            .field("user_id", &self.user_id)
+            .field("upstream_id", &self.upstream_id)
+            .field("agent_session_id", &self.agent_session_id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Resolve the idle-eviction window from settings (`MCP_SESSION_IDLE_TTL_SECS`).
@@ -100,87 +124,77 @@ fn session_idle_ttl() -> Duration {
     Duration::from_secs(crate::settings::proxy_settings().mcp_session_idle_ttl_secs)
 }
 
-struct PendingMap {
-    inner: DashMap<String, oneshot::Sender<JsonRpcResponse>>,
-    /// IDs whose caller already gave up (timed out / disconnected).
-    /// Late-arriving responses for these IDs are dropped instead of
-    /// being routed to a recycled oneshot. Without this set a server
-    /// that responds slowly + an agent that recycles JSON-RPC ids per
-    /// session would route the previous call's payload to the new
-    /// caller. Entries age out after `ABANDONED_TTL`.
-    abandoned: DashMap<String, Instant>,
+/// A call in flight: the id its client gave it, and where its answer goes.
+struct Waiting {
+    client_id: RpcId,
+    answer: oneshot::Sender<JsonRpcResponse>,
 }
 
-/// Resolve the abandoned-id TTL from settings.
-fn abandoned_ttl() -> Duration {
-    Duration::from_secs(crate::settings::proxy_settings().mcp_legacy_sse_abandoned_ttl_secs)
+/// The calls in flight on one session, by the id the gateway sent each under.
+///
+/// INVARIANT: an id is used once in the life of the session, whatever ids the
+/// clients choose. Several conversations of one user share a session, and each
+/// numbers its calls from 1; an answer that comes after its caller left finds
+/// nobody, never a later call.
+#[derive(Default)]
+struct Pending {
+    waiting: DashMap<u64, Waiting>,
+    last_id: AtomicU64,
 }
 
-impl PendingMap {
-    fn new() -> Self {
-        Self {
-            inner: DashMap::new(),
-            abandoned: DashMap::new(),
-        }
+impl Pending {
+    /// Wait for the answer to a call. It is forgotten when the returned guard
+    /// goes, however the call ends.
+    fn register(&self, client_id: RpcId) -> (InFlight<'_>, oneshot::Receiver<JsonRpcResponse>) {
+        let id = self.last_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (answer, answered) = oneshot::channel();
+        self.waiting.insert(id, Waiting { client_id, answer });
+        (InFlight { pending: self, id }, answered)
     }
 
-    fn insert(&self, id_key: String, tx: oneshot::Sender<JsonRpcResponse>) {
-        // If the id was previously abandoned, the caller is reusing the
-        // same id for a fresh request. Clear the abandoned marker so the
-        // new oneshot can correctly receive THIS call's response.
-        self.abandoned.remove(&id_key);
-        self.inner.insert(id_key, tx);
+    fn take(&self, id: u64) -> Option<Waiting> {
+        self.waiting.remove(&id).map(|(_, waiting)| waiting)
     }
 
-    fn remove(&self, id_key: &str) -> Option<oneshot::Sender<JsonRpcResponse>> {
-        self.inner.remove(id_key).map(|(_, tx)| tx)
-    }
-
-    /// Mark an id as abandoned (timeout / disconnect). Late-arriving
-    /// responses are silently dropped. Call before / instead of `remove`
-    /// when the caller has already given up on the response.
-    fn abandon(&self, id_key: &str) {
-        self.inner.remove(id_key);
-        self.abandoned.insert(id_key.to_string(), Instant::now());
-    }
-
-    /// True if this id was abandoned within `ABANDONED_TTL`. Used by
-    /// `handle_event` to drop late responses instead of forwarding them
-    /// to the event sink (where they'd surface as bogus server-initiated
-    /// events).
-    fn is_abandoned(&self, id_key: &str) -> bool {
-        // A clock younger than the TTL: nothing has expired yet.
-        let Some(cutoff) = Instant::now().checked_sub(abandoned_ttl()) else {
-            return self.abandoned.contains_key(id_key);
-        };
-        // An expired marker is cleared on the way. Each call takes the shard
-        // lock alone: a guard of `abandoned` still alive at a later call on it
-        // waits on its own lock, and parks the worker for good.
-        if self.abandoned.remove_if(id_key, |_, stamp| *stamp < cutoff).is_some() {
-            return false;
-        }
-        self.abandoned.contains_key(id_key)
-    }
-
-    /// Drop every pending oneshot. Drives every awaiting `call_request` to
-    /// `Err(RecvError)` which the caller maps to `SessionLost`.
+    /// Drop every waiter: each awaiting call ends in `SessionLost`.
     fn drain(&self) -> usize {
-        let keys: Vec<String> = self
-            .inner
-            .iter()
-            .map(|kv| kv.key().clone())
-            .collect();
-        let n = keys.len();
-        for k in keys {
-            self.inner.remove(&k);
-        }
-        // Abandoned markers past their TTL go here too. `retain` decides under
-        // each shard's lock, so an id abandoned afresh meanwhile keeps its marker.
-        if let Some(cutoff) = Instant::now().checked_sub(abandoned_ttl()) {
-            self.abandoned.retain(|_, stamp| *stamp >= cutoff);
-        }
+        let n = self.waiting.len();
+        self.waiting.clear();
         n
     }
+}
+
+struct InFlight<'a> {
+    pending: &'a Pending,
+    id: u64,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.pending.waiting.remove(&self.id);
+    }
+}
+
+/// A JSON-RPC message as it is POSTed.
+#[derive(serde::Serialize)]
+struct Outbound<'a> {
+    jsonrpc: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
+    method: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<&'a serde_json::Value>,
+}
+
+/// The connection a session is on now.
+#[derive(Default)]
+struct Connection {
+    /// Counts the connections, so what was learned on one is not kept for the next.
+    number: u64,
+    /// The gateway's own `initialize` on it, and the inputs it was sent with.
+    handshake: Option<(u64, UpstreamHandshake)>,
+    /// Counts the handshakes, so a call says which one it was made under.
+    handshakes: u64,
 }
 
 /// One legacy-SSE upstream connection. The drain task owns the GET stream;
@@ -195,7 +209,13 @@ pub struct LegacySseSession {
     /// request (a per-user OAuth rotation, a changed input), so reconnects
     /// pick them up without rebuilding the session.
     upstream_auth: arc_swap::ArcSwap<UpstreamAuth>,
-    pending: Arc<PendingMap>,
+    /// The session of the client the connection serves ([`Self::serve`]).
+    client_session: arc_swap::ArcSwapOption<String>,
+    pending: Pending,
+    connection: Mutex<Connection>,
+    /// Held while the gateway initializes the connection, so requests that
+    /// arrive together send one `initialize`.
+    opening: tokio::sync::Mutex<()>,
     request_timeout: Duration,
     last_activity: Mutex<Instant>,
     drain_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -216,7 +236,6 @@ impl LegacySseSession {
         reconnect_backoff: Duration,
         sink: Arc<dyn UpstreamEventSink>,
     ) -> Arc<Self> {
-        let pending = Arc::new(PendingMap::new());
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let messages_url = arc_swap::ArcSwap::new(Arc::new(None));
         let auth_slot = arc_swap::ArcSwap::new(Arc::new(upstream_auth));
@@ -225,7 +244,10 @@ impl LegacySseSession {
             key: key.clone(),
             messages_url,
             upstream_auth: auth_slot,
-            pending: pending.clone(),
+            client_session: arc_swap::ArcSwapOption::empty(),
+            pending: Pending::default(),
+            connection: Mutex::default(),
+            opening: tokio::sync::Mutex::default(),
             request_timeout,
             last_activity: Mutex::new(Instant::now()),
             drain_handle: Mutex::new(None),
@@ -240,7 +262,6 @@ impl LegacySseSession {
                 run_drain(
                     upstream_url,
                     session,
-                    pending,
                     sink,
                     reconnect_backoff,
                     cancelled,
@@ -254,6 +275,16 @@ impl LegacySseSession {
 
     pub fn refresh_auth(&self, upstream_auth: UpstreamAuth) {
         self.upstream_auth.store(Arc::new(upstream_auth));
+    }
+
+    /// The connection serves the client's session `id`, which names what the
+    /// server sends of its own accord. It is known only after `initialize`, and
+    /// differs from the connection's key where the server is not the first one
+    /// behind the address.
+    pub fn serve(&self, id: &str) {
+        if self.client_session.load().as_deref().map(String::as_str) != Some(id) {
+            self.client_session.store(Some(Arc::new(id.to_string())));
+        }
     }
 
     pub fn touch(&self) {
@@ -278,6 +309,58 @@ impl LegacySseSession {
         }
     }
 
+    /// What the gateway's own `initialize` learned on this connection, sent
+    /// first by `initialize` when it was not yet, or was with other `inputs`.
+    pub async fn initialized(
+        &self,
+        inputs: u64,
+        initialize: impl Future<Output = Result<UpstreamHandshake, UpstreamError>>,
+    ) -> Result<UpstreamHandshake, UpstreamError> {
+        let Ok(_opening) = tokio::time::timeout(self.request_timeout, self.opening.lock()).await else {
+            return Err(UpstreamError::SessionLost("the connection is still being initialized".into()));
+        };
+        let number = {
+            let connection = self.connection.lock_or_poisoned();
+            if let Some((_, held)) = connection.handshake.as_ref().filter(|(with, _)| *with == inputs) {
+                return Ok(held.clone());
+            }
+            connection.number
+        };
+        let handshake = initialize.await?;
+        let mut connection = self.connection.lock_or_poisoned();
+        if connection.number == number {
+            connection.handshakes += 1;
+            connection.handshake = Some((inputs, handshake.clone()));
+        }
+        Ok(handshake)
+    }
+
+    /// The number of the handshake a call sent now is made under.
+    pub fn handshakes(&self) -> u64 {
+        self.connection.lock_or_poisoned().handshakes
+    }
+
+    /// The server refused a call made under the handshake `number` as one it does
+    /// not know: the next request sends another, unless one was sent since.
+    pub fn forget_handshake(&self, number: u64) {
+        let mut connection = self.connection.lock_or_poisoned();
+        if connection.handshakes == number {
+            connection.handshake = None;
+        }
+    }
+
+    /// The connection is gone, and with it all that was said on it. Returns how
+    /// many calls were waiting for an answer.
+    fn disconnected(&self) -> usize {
+        // An attempt that never opened ends no connection.
+        if self.messages_url.swap(Arc::new(None)).is_some() {
+            let mut connection = self.connection.lock_or_poisoned();
+            connection.number += 1;
+            connection.handshake = None;
+        }
+        self.pending.drain()
+    }
+
     /// POST a JSON-RPC request to the discovered endpoint, await the
     /// matching response on the GET channel. Returns `SessionLost` on
     /// connection drop or timeout. The request MUST carry an `id`.
@@ -287,92 +370,80 @@ impl LegacySseSession {
         request: &JsonRpcRequest,
     ) -> Result<JsonRpcResponse, UpstreamError> {
         self.touch();
-        let id_key = match request.id.as_ref() {
-            Some(RpcId::Number(n)) => format!("n:{n}"),
-            Some(RpcId::String(s)) => format!("s:{s}"),
+        let client_id = match &request.id {
+            Some(id @ (RpcId::Number(_) | RpcId::String(_))) => id.clone(),
             Some(RpcId::Null) | None => {
                 return Err(UpstreamError::SessionLost(
                     "request without id cannot await on legacy SSE session".into(),
                 ));
             }
         };
-
-        // Wait briefly for the endpoint URL to land if the drain task hasn't
-        // finished its handshake yet. Bounded by request_timeout; it's the
-        // same bound the caller already accepts for the round-trip.
+        // The endpoint first: a connection that drops meanwhile drops every
+        // waiter, and this call is not on it.
         let messages_url = self.await_endpoint().await?;
-
-        // `messages_url` is the server-controlled `endpoint` event — an absolute
-        // URL we POST the credentials to. Vet it for an internal IP-literal before
-        // sending; the guarded client additionally pins the resolved IP at DNS
-        // time, so a hostname resolving internal is also refused at connect.
-        if let Err(e) = streamscope_mcp_auth::ssrf::check_url_for(
+        let (in_flight, answered) = self.pending.register(client_id);
+        self.post(
+            client,
             &messages_url,
-            super::upstream::MCP_EGRESS,
-        ) {
-            return Err(UpstreamError::SsrfRefused(e.to_string()));
-        }
-
-        let (tx, rx) = oneshot::channel();
-        self.pending.insert(id_key.clone(), tx);
-
-        let body = serde_json::to_vec(request)?;
-        let auth_snapshot = self.upstream_auth.load_full();
-        let builder = client
-            .post(&messages_url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .timeout(self.request_timeout)
-            .body(body);
-        let builder = auth_snapshot.apply(builder);
-
-        let post_resp = match builder.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                self.pending.remove(&id_key);
-                return Err(UpstreamError::Transport(e));
-            }
-        };
-        let status = post_resp.status();
-        if !status.is_success() && status.as_u16() != 202 {
-            self.pending.remove(&id_key);
-            let raw_bytes = read_capped_response(post_resp, MCP_MAX_RESPONSE_BYTES)
-                .await
-                .unwrap_or_default();
-            let raw = String::from_utf8_lossy(&raw_bytes);
-            let redacted = redact_upstream_body(&raw, &auth_snapshot);
-            return Err(UpstreamError::Http {
-                status: status.as_u16(),
-                body: redacted,
-                jsonrpc_code: super::upstream::jsonrpc_error_code(&raw_bytes),
-                required_capabilities: super::upstream::jsonrpc_required_capabilities(&raw_bytes),
-            });
-        }
-
-        // Drain post body so the connection returns to the pool.
-        // 202 Accepted typically has empty body; some servers return 200 +
-        // empty. Either way the response we care about arrives on GET.
-        match tokio::time::timeout(self.request_timeout, rx).await {
+            &Outbound {
+                jsonrpc: &request.jsonrpc,
+                id: Some(in_flight.id),
+                method: &request.method,
+                params: request.params.as_ref(),
+            },
+        )
+        .await?;
+        match tokio::time::timeout(self.request_timeout, answered).await {
             Ok(Ok(resp)) => {
                 self.touch();
                 Ok(resp)
             }
-            Ok(Err(_recv)) => Err(UpstreamError::SessionLost(
-                "drain task ended before response arrived".into(),
-            )),
-            Err(_timeout) => {
-                // Stamp the id as abandoned so a late-arriving response
-                // is dropped instead of routed to a recycled oneshot
-                // owned by the next call (which would silently return
-                // the previous call's payload). The abandoned set ages
-                // out after `ABANDONED_TTL`.
-                self.pending.abandon(&id_key);
-                Err(UpstreamError::SessionLost(format!(
-                    "no response within {}ms",
-                    self.request_timeout.as_millis()
-                )))
-            }
+            Ok(Err(_dropped)) => Err(UpstreamError::SessionLost("the connection ended before the answer".into())),
+            Err(_timeout) => Err(UpstreamError::SessionLost(format!(
+                "no response within {}ms",
+                self.request_timeout.as_millis()
+            ))),
         }
+    }
+
+    /// POST a notification: nothing answers it.
+    pub async fn notify(&self, client: &reqwest::Client, request: &JsonRpcRequest) -> Result<(), UpstreamError> {
+        self.touch();
+        let messages_url = self.await_endpoint().await?;
+        let message = Outbound { jsonrpc: &request.jsonrpc, id: None, method: &request.method, params: request.params.as_ref() };
+        self.post(client, &messages_url, &message).await
+    }
+
+    /// POST one message to the endpoint. The answer to it, if any, comes on the
+    /// GET channel: a success here says only that it was taken.
+    async fn post(&self, client: &reqwest::Client, messages_url: &str, message: &Outbound<'_>) -> Result<(), UpstreamError> {
+        // `messages_url` is the server-controlled `endpoint` event — an absolute
+        // URL we POST the credentials to. Vet it for an internal IP-literal before
+        // sending; the guarded client additionally pins the resolved IP at DNS
+        // time, so a hostname resolving internal is also refused at connect.
+        if let Err(e) = streamscope_mcp_auth::ssrf::check_url_for(messages_url, super::upstream::MCP_EGRESS) {
+            return Err(UpstreamError::SsrfRefused(e.to_string()));
+        }
+        let auth_snapshot = self.upstream_auth.load_full();
+        let builder = client
+            .post(messages_url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .timeout(self.request_timeout)
+            .body(serde_json::to_vec(message)?);
+        let response = auth_snapshot.apply(builder).send().await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let raw_bytes = read_capped_response(response, MCP_MAX_RESPONSE_BYTES).await.unwrap_or_default();
+        let raw = String::from_utf8_lossy(&raw_bytes);
+        Err(UpstreamError::Http {
+            status: status.as_u16(),
+            body: redact_upstream_body(&raw, &auth_snapshot),
+            jsonrpc_code: super::upstream::jsonrpc_error_code(&raw_bytes),
+            required_capabilities: super::upstream::jsonrpc_required_capabilities(&raw_bytes),
+        })
     }
 
     async fn await_endpoint(&self) -> Result<String, UpstreamError> {
@@ -413,7 +484,6 @@ impl Drop for LegacySseSession {
 async fn run_drain(
     upstream_url: String,
     session: Arc<LegacySseSession>,
-    pending: Arc<PendingMap>,
     sink: Arc<dyn UpstreamEventSink>,
     reconnect_backoff: Duration,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
@@ -434,7 +504,6 @@ async fn run_drain(
                     &upstream_url,
                     &auth_snapshot,
                     &session,
-                    pending.as_ref(),
                     sink.as_ref(),
                 )
                 .await
@@ -449,12 +518,9 @@ async fn run_drain(
                 tracing::warn!(session = ?session.key, error = %e, "legacy SSE drain ended with error");
             }
         }
-        // Reset endpoint — must be re-discovered on reconnect.
-        session.messages_url.store(Arc::new(None));
-        // Resolve every in-flight call with a session-lost-style oneshot
-        // close. Dropping the senders is enough — the receivers' RecvError
-        // becomes `SessionLost` at the call site.
-        let dropped = pending.drain();
+        // Every call in flight ends in `SessionLost`; the endpoint is discovered
+        // again on the next connection.
+        let dropped = session.disconnected();
         if dropped > 0 {
             tracing::debug!(session = ?session.key, dropped, "legacy SSE drain reset pending");
         }
@@ -470,7 +536,6 @@ async fn drain_once(
     upstream_url: &str,
     upstream_auth: &UpstreamAuth,
     session: &Arc<LegacySseSession>,
-    pending: &PendingMap,
     sink: &dyn UpstreamEventSink,
 ) -> Result<(), String> {
     let builder = upstream_auth.apply(
@@ -478,7 +543,7 @@ async fn drain_once(
             .get(upstream_url)
             .header("Accept", "text/event-stream"),
     );
-    let resp = builder.send().await.map_err(|e| e.to_string())?;
+    let resp = builder.send().await.map_err(|e| e.without_url().to_string())?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("GET failed: HTTP {}", status.as_u16()));
@@ -493,13 +558,13 @@ async fn drain_once(
         {
             return Ok(());
         }
-        let bytes = chunk.map_err(|e| e.to_string())?;
+        let bytes = chunk.map_err(|e| e.without_url().to_string())?;
         buf.extend_from_slice(&bytes);
         loop {
             match decoder.decode(&mut buf) {
                 Ok(Some(ev)) => {
                     session.touch();
-                    handle_event(ev, upstream_url, session, pending, sink);
+                    handle_event(ev, upstream_url, session, sink);
                 }
                 Ok(None) => break,
                 Err(e) => return Err(format!("SSE decode error: {e}")),
@@ -509,7 +574,7 @@ async fn drain_once(
     // EOF: try to drain a tail event the server flushed without `\n\n`.
     if let Ok(Some(ev)) = decoder.decode_eof(&mut buf) {
         session.touch();
-        handle_event(ev, upstream_url, session, pending, sink);
+        handle_event(ev, upstream_url, session, sink);
     }
     Ok(())
 }
@@ -518,7 +583,6 @@ fn handle_event(
     ev: streamscope_core::api::sse::SseEvent,
     upstream_url: &str,
     session: &Arc<LegacySseSession>,
-    pending: &PendingMap,
     sink: &dyn UpstreamEventSink,
 ) {
     if ev.event_type.as_deref() == Some("endpoint") {
@@ -539,42 +603,23 @@ fn handle_event(
         }
     };
 
-    if let Some(id_key) = id_key_from_value(&payload) {
-        // Late response for a call the caller already gave up on —
-        // dropping is mandatory to prevent routing it to a future call
-        // that recycled the same id.
-        if pending.is_abandoned(&id_key) {
-            tracing::debug!(
-                id_key = %id_key,
-                "legacy SSE: dropping late response for abandoned id"
-            );
-            return;
-        }
-        if let Some(tx) = pending.remove(&id_key) {
-            match serde_json::from_value::<JsonRpcResponse>(payload.clone()) {
-                Ok(resp) => {
-                    let _ = tx.send(resp);
-                    return;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "legacy SSE: payload with known id is not a JSON-RPC response — forwarding to sink"
-                    );
-                }
-            }
-        }
+    // A message with a method is the server's own: a request of its, whose id is
+    // of its choosing and may be one of ours, or a notification.
+    if payload.get("method").is_some() {
+        sink.on_event(payload, session.client_session.load().as_deref().map(String::as_str));
+        return;
     }
-
-    sink.on_event(payload);
-}
-
-fn id_key_from_value(value: &serde_json::Value) -> Option<String> {
-    let id = value.get("id")?;
-    match id {
-        serde_json::Value::Number(n) => Some(format!("n:{n}")),
-        serde_json::Value::String(s) => Some(format!("s:{s}")),
-        _ => None,
+    let Some(waiting) = payload.get("id").and_then(serde_json::Value::as_u64).and_then(|id| session.pending.take(id)) else {
+        tracing::debug!(session = ?session.key, "legacy SSE: dropping an answer nobody waits for");
+        return;
+    };
+    match serde_json::from_value::<JsonRpcResponse>(payload) {
+        Ok(mut resp) => {
+            resp.id = waiting.client_id;
+            let _ = waiting.answer.send(resp);
+        }
+        // The waiter goes, and its call ends in `SessionLost`.
+        Err(e) => tracing::warn!(error = %e, "legacy SSE: an answer is not a JSON-RPC response"),
     }
 }
 
@@ -656,7 +701,6 @@ impl LegacySseSessionMap {
     /// opens a new one (under the cap). Returns `None` when the cap is
     /// exhausted and no idle entry is available to evict — the caller
     /// surfaces `-32507` to the agent.
-    #[allow(clippy::too_many_arguments)]
     pub fn get_or_open(
         self: &Arc<Self>,
         key: SessionKey,
@@ -682,15 +726,22 @@ impl LegacySseSessionMap {
                 return None;
             }
         }
-        let session = LegacySseSession::open(
-            key.clone(),
-            upstream,
-            upstream_auth,
-            request_timeout,
-            reconnect_backoff,
-            sink,
-        );
-        self.inner.insert(key.clone(), session.clone());
+        // Decided under the entry's lock: two requests that find no session open
+        // one, not one each with only the last kept.
+        let session = match self.inner.entry(key.clone()) {
+            Entry::Occupied(held) => {
+                let held = held.get().clone();
+                held.refresh_auth(upstream_auth);
+                held.touch();
+                return Some(held);
+            }
+            Entry::Vacant(free) => {
+                let session =
+                    LegacySseSession::open(key.clone(), upstream, upstream_auth, request_timeout, reconnect_backoff, sink);
+                free.insert(session.clone());
+                session
+            }
+        };
         self.order.lock_or_poisoned().push_back(key);
         Some(session)
     }
@@ -750,49 +801,6 @@ impl LegacySseSessionMap {
 mod tests {
     use super::*;
 
-    /// Runs `f` on its own thread and fails if it has not returned within 10 s:
-    /// a self-deadlock parks that thread for good instead of failing.
-    fn returns_in_time<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(f());
-        });
-        match rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(v) => v,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("the call did not return: it waits on a lock it holds"),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("the call panicked (its own message is above)"),
-        }
-    }
-
-    #[test]
-    fn an_expired_abandoned_id_is_cleared_and_the_call_returns() {
-        let pending = std::sync::Arc::new(PendingMap::new());
-        let expired = Instant::now()
-            .checked_sub(abandoned_ttl() + Duration::from_secs(1))
-            .expect("the clock is past one TTL");
-        pending.abandoned.insert("n:1".into(), expired);
-        let p = pending.clone();
-        assert!(!returns_in_time(move || p.is_abandoned("n:1")));
-        assert!(!pending.abandoned.contains_key("n:1"));
-
-        // Positive control: an id abandoned now is still reported, and kept.
-        pending.abandon("n:2");
-        let p = pending.clone();
-        assert!(returns_in_time(move || p.is_abandoned("n:2")));
-        assert!(pending.abandoned.contains_key("n:2"));
-        assert!(!pending.is_abandoned("n:3"));
-    }
-
-    #[test]
-    fn id_key_handles_number_and_string() {
-        let v = serde_json::json!({"id": 42, "result": {}});
-        assert_eq!(id_key_from_value(&v), Some("n:42".into()));
-        let v = serde_json::json!({"id": "abc", "result": {}});
-        assert_eq!(id_key_from_value(&v), Some("s:abc".into()));
-        let v = serde_json::json!({"result": {}});
-        assert_eq!(id_key_from_value(&v), None);
-    }
-
     #[test]
     fn resolve_endpoint_absolute_only_on_the_same_origin() {
         assert_eq!(
@@ -839,99 +847,201 @@ mod tests {
         received: std::sync::Mutex<Vec<serde_json::Value>>,
     }
     impl UpstreamEventSink for CountingSink {
-        fn on_event(&self, payload: serde_json::Value) {
+        fn on_event(&self, payload: serde_json::Value, _client_session: Option<&str>) {
             self.received.lock_or_poisoned().push(payload);
         }
     }
 
+    fn session() -> Arc<LegacySseSession> {
+        Arc::new(LegacySseSession {
+            key: SessionKey {
+                tenant_id: Uuid::nil(),
+                user_id: Uuid::nil(),
+                upstream_id: Uuid::nil(),
+                agent_session_id: "agent-1".into(),
+                url: "http://x.example/sse".into(),
+            },
+            client_session: arc_swap::ArcSwapOption::empty(),
+            messages_url: arc_swap::ArcSwap::new(Arc::new(None)),
+            upstream_auth: arc_swap::ArcSwap::new(Arc::new(UpstreamAuth::none())),
+            pending: Pending::default(),
+            connection: Mutex::default(),
+            opening: tokio::sync::Mutex::default(),
+            request_timeout: Duration::from_secs(5),
+            last_activity: Mutex::new(Instant::now()),
+            drain_handle: Mutex::new(None),
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    /// Hands `data` to `session` as the server's; returns what went to the sink.
+    fn event(session: &Arc<LegacySseSession>, event_type: Option<&str>, data: &str) -> Vec<serde_json::Value> {
+        let sink = CountingSink { received: std::sync::Mutex::new(Vec::new()) };
+        let ev = streamscope_core::api::sse::SseEvent {
+            event_type: event_type.map(str::to_string),
+            data: data.to_string(),
+            id: None,
+        };
+        handle_event(ev, "http://x.example/sse", session, &sink);
+        sink.received.into_inner().unwrap()
+    }
+
+    fn number(n: u64) -> RpcId {
+        RpcId::Number(n.into())
+    }
+
+    fn answer(id: u64, says: &str) -> String {
+        serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {"says": says}}).to_string()
+    }
+
+    #[tokio::test]
+    async fn two_calls_under_one_client_id_each_get_their_own_answer() {
+        let session = session();
+        let (first, first_answer) = session.pending.register(number(7));
+        let (second, second_answer) = session.pending.register(number(7));
+        assert!(event(&session, None, &answer(second.id, "second")).is_empty(), "an answer is not the sink's");
+        assert!(event(&session, None, &answer(first.id, "first")).is_empty());
+        for (got, says) in [(first_answer.await.unwrap(), "first"), (second_answer.await.unwrap(), "second")] {
+            assert_eq!((got.id, got.result.unwrap()["says"].as_str()), (number(7), Some(says)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_reaches_no_later_call() {
+        let session = session();
+        let gone = session.pending.register(number(1)).0.id;
+        assert!(session.pending.waiting.is_empty(), "a caller that left waits for nothing");
+        let (next, mut next_answer) = session.pending.register(number(1));
+        assert_ne!(next.id, gone);
+        assert!(event(&session, None, &answer(gone, "late")).is_empty());
+        assert!(next_answer.try_recv().is_err());
+        event(&session, None, &answer(next.id, "mine"));
+        assert_eq!(next_answer.await.unwrap().result.unwrap()["says"], "mine");
+    }
+
+    #[tokio::test]
+    async fn a_request_of_the_server_under_an_id_of_ours_answers_no_call() {
+        let session = session();
+        let (call, mut call_answer) = session.pending.register(number(1));
+        let asks = serde_json::json!({"jsonrpc": "2.0", "id": call.id, "method": "sampling/createMessage", "params": {}});
+        assert_eq!(event(&session, None, &asks.to_string()), [asks]);
+        assert!(call_answer.try_recv().is_err());
+        event(&session, None, &answer(call.id, "mine"));
+        assert!(call_answer.await.is_ok(), "the call still waits after it");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_ends_every_call() {
+        let session = session();
+        let (_one, one) = session.pending.register(number(1));
+        let (_two, two) = session.pending.register(RpcId::String("a".into()));
+        assert_eq!(session.disconnected(), 2);
+        assert!(one.await.is_err() && two.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_connection_is_initialized_once_and_the_next_one_again() {
+        let session = session();
+        let open = || session.messages_url.store(Arc::new(Some("http://x.example/messages".into())));
+        open();
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+        let init = || async {
+            sent.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Ok(UpstreamHandshake::legacy(None, serde_json::json!({}), "v".into(), None))
+        };
+        let (a, b) = tokio::join!(session.initialized(1, init()), session.initialized(1, init()));
+        assert!(a.is_ok() && b.is_ok());
+        assert_eq!(sent.load(Ordering::SeqCst), 1, "requests that arrive together send one");
+        session.initialized(2, init()).await.unwrap();
+        assert_eq!(sent.load(Ordering::SeqCst), 2, "other inputs are another session's");
+        session.disconnected();
+        open();
+        session.initialized(2, init()).await.unwrap();
+        assert_eq!(sent.load(Ordering::SeqCst), 3, "a new connection knows nothing");
+        // One that drops while it is initialized is not remembered as open.
+        let dropped = async {
+            session.disconnected();
+            open();
+            init().await
+        };
+        session.initialized(3, dropped).await.unwrap();
+        session.initialized(3, init()).await.unwrap();
+        assert_eq!(sent.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_moved_gets_a_connection_of_its_own() {
+        let map = LegacySseSessionMap::new(4);
+        let upstream = super::super::upstream_auth::test_support::upstream(
+            streamscope_core::config::mcp::McpAuthMode::Headers, serde_json::json!([]), serde_json::json!({}));
+        let get = |url: &str| {
+            let key = SessionKey { url: url.into(), ..session().key.clone() };
+            let sink = Arc::new(CountingSink { received: std::sync::Mutex::new(Vec::new()) });
+            let wait = Duration::from_secs(5);
+            map.get_or_open(key, &upstream, UpstreamAuth::none(), wait, wait, sink).unwrap()
+        };
+        let old = get("http://127.0.0.1:9/old");
+        assert!(Arc::ptr_eq(&old, &get("http://127.0.0.1:9/old")));
+        let new = get("http://127.0.0.1:9/new");
+        assert!(!Arc::ptr_eq(&old, &new) && Arc::ptr_eq(&new, &get("http://127.0.0.1:9/new")));
+        // A request that began before the move ends where it began.
+        assert!(Arc::ptr_eq(&old, &get("http://127.0.0.1:9/old")) && !old.cancelled.load(Ordering::SeqCst));
+        old.cancel();
+        new.cancel();
+    }
+
     #[test]
-    fn pending_map_drain_clears_entries() {
-        let pending = PendingMap::new();
-        let (tx1, _rx1) = oneshot::channel::<JsonRpcResponse>();
-        let (tx2, _rx2) = oneshot::channel::<JsonRpcResponse>();
-        pending.insert("n:1".into(), tx1);
-        pending.insert("n:2".into(), tx2);
-        assert_eq!(pending.drain(), 2);
-        assert!(pending.remove("n:1").is_none());
+    fn a_key_is_logged_without_its_url() {
+        let key = SessionKey { url: "https://mcp.example/sse?api_key=s3cret".into(), ..session().key.clone() };
+        let logged = format!("{key:?}");
+        assert!(logged.contains("agent-1") && !logged.contains("s3cret") && !logged.contains("mcp.example"), "{logged}");
     }
 
     #[tokio::test]
-    async fn handle_event_routes_response_to_pending() {
-        // Build a synthetic session shell. We can't easily exercise the
-        // real `open()` path in a unit test (it spawns a real HTTP GET);
-        // instead we exercise `handle_event` directly with a constructed
-        // session/pending pair.
-        let pending = PendingMap::new();
-        let (tx, rx) = oneshot::channel::<JsonRpcResponse>();
-        pending.insert("n:7".into(), tx);
-        let sink_concrete = Arc::new(CountingSink {
-            received: std::sync::Mutex::new(Vec::new()),
-        });
-        let sink: Arc<dyn UpstreamEventSink> = sink_concrete.clone();
-
-        let session = Arc::new(LegacySseSession {
-            key: SessionKey {
-                tenant_id: Uuid::nil(),
-                user_id: Uuid::nil(),
-                upstream_id: Uuid::nil(),
-                agent_session_id: "agent-1".into(),
-            },
-            messages_url: arc_swap::ArcSwap::new(Arc::new(None)),
-            upstream_auth: arc_swap::ArcSwap::new(Arc::new(UpstreamAuth::none())),
-            pending: Arc::new(PendingMap::new()),
-            request_timeout: Duration::from_secs(5),
-            last_activity: Mutex::new(Instant::now()),
-            drain_handle: Mutex::new(None),
-            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        });
-
-        let ev = streamscope_core::api::sse::SseEvent {
-            event_type: None,
-            data: r#"{"jsonrpc":"2.0","id":7,"result":{"ok":true}}"#.to_string(),
-            id: None,
+    async fn a_late_refusal_leaves_a_newer_handshake() {
+        let session = session();
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+        let init = || async {
+            sent.fetch_add(1, Ordering::SeqCst);
+            Ok(UpstreamHandshake::legacy(None, serde_json::json!({}), "v".into(), None))
         };
-        handle_event(ev, "http://x.example/sse", &session, &pending, sink.as_ref());
-
-        let resp = rx.await.expect("response delivered");
-        assert!(resp.error.is_none());
-        assert_eq!(
-            sink_concrete.received.lock_or_poisoned().len(),
-            0,
-            "response must NOT also flow to sink"
-        );
+        session.initialized(1, init()).await.unwrap();
+        let made_under = session.handshakes();
+        for refused in 0..2 {
+            session.forget_handshake(made_under);
+            session.initialized(1, init()).await.unwrap();
+            assert_eq!(sent.load(Ordering::SeqCst), 2, "refusal {refused}");
+        }
     }
 
+    /// A request that waits while the server is down is there through several
+    /// attempts to connect: the connection that opens is initialized once.
     #[tokio::test]
-    async fn handle_event_endpoint_sets_messages_url() {
-        let pending = PendingMap::new();
-        let sink = Arc::new(CountingSink {
-            received: std::sync::Mutex::new(Vec::new()),
-        }) as Arc<dyn UpstreamEventSink>;
-        let session = Arc::new(LegacySseSession {
-            key: SessionKey {
-                tenant_id: Uuid::nil(),
-                user_id: Uuid::nil(),
-                upstream_id: Uuid::nil(),
-                agent_session_id: "agent-1".into(),
-            },
-            messages_url: arc_swap::ArcSwap::new(Arc::new(None)),
-            upstream_auth: arc_swap::ArcSwap::new(Arc::new(UpstreamAuth::none())),
-            pending: Arc::new(PendingMap::new()),
-            request_timeout: Duration::from_secs(5),
-            last_activity: Mutex::new(Instant::now()),
-            drain_handle: Mutex::new(None),
-            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        });
-        let ev = streamscope_core::api::sse::SseEvent {
-            event_type: Some("endpoint".to_string()),
-            data: "/messages?session=abc".to_string(),
-            id: None,
+    async fn a_connection_that_opens_late_is_initialized_once() {
+        let session = session();
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+        let init = || async {
+            sent.fetch_add(1, Ordering::SeqCst);
+            Ok(UpstreamHandshake::legacy(None, serde_json::json!({}), "v".into(), None))
         };
-        handle_event(ev, "http://x.example/sse", &session, &pending, sink.as_ref());
-        let url = session.messages_url.load_full();
-        assert_eq!(
-            url.as_ref().clone(),
-            Some("http://x.example/messages?session=abc".to_string())
-        );
+        let connects = async {
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                session.disconnected();
+            }
+            session.messages_url.store(Arc::new(Some("http://x.example/messages".into())));
+        };
+        let (first, ()) = tokio::join!(session.initialized(1, init()), connects);
+        first.unwrap();
+        session.initialized(1, init()).await.unwrap();
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn handle_event_endpoint_sets_messages_url() {
+        let session = session();
+        assert!(event(&session, Some("endpoint"), "/messages?session=abc").is_empty());
+        assert_eq!(session.messages_url.load_full().as_deref(), Some("http://x.example/messages?session=abc"));
     }
 }

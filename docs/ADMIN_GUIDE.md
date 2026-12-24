@@ -3107,6 +3107,7 @@ What to know:
 | A server needs the user's own account | The user connects it under **Portal → Sign-ins**. Until then, `search` tells the model that the server needs a sign-in. |
 | A server does not answer | `search` returns the tools of the other servers and names the one that did not answer. |
 | A server takes more than 10 seconds to list its tools | A search does not wait longer: it answers without that server, and says so. Keep it on **All tools**. |
+| A server has more tools than the gateway can read | `search` uses the ones it read, and says that the server has more. |
 | A server needs a header from the client | **Search and call** is refused for it. Keep it on **All tools**. |
 | A server uses the old SSE transport | **Search and call** is refused for it. Use its Streamable HTTP address if it has one, or keep it on **All tools**. |
 | A server offers prompts or resources | They are not in the shared connection, which has tools only. Use the server's own address. |
@@ -3931,7 +3932,7 @@ number the answer counts as a finding.
 
 1. Under **Settings → Guardrail**, the administrator presses **+ Add detector**. They choose the type
    **Decision model**, give it the name `Judge`, and enter its address.
-2. On the same page, under **Questions**, they press **+ Add question**. The name is `Legal advice`. The
+2. On the same page, under **Questions**, they press **+ New question**. The name is `Legal advice`. The
    question is "Does this text ask for legal advice about a real case?". The answer is **Yes or no**.
 3. In the same window, under **Try it on a sample**, they write "Can my landlord keep my deposit?" and press
    **Ask**. The page shows the probability of a finding. They try some more texts, also texts that have nothing
@@ -3947,6 +3948,9 @@ name of the question beside the message.
 **Start with Observe, and stay there until you know the mistakes.** A model can be wrong about any question. How
 often depends on the question, on the model and on your texts, and we have no measure of it. Read the findings of
 some weeks before you choose **Enforce**. Do not use a question as the only protection for an important rule.
+
+A question can also be asked about a whole session, once it is finished:
+[Ask a question about each session](#ask-a-question-about-each-session).
 
 **The answer to a question** is one of three:
 
@@ -3982,7 +3986,7 @@ allow the text.
 | "Choose the decision model that answers the question" | The question is on, and nobody answers it. There is no default for questions | Choose a detector in the row of the check |
 | "The profile … would ask … and have no detector for it" | You change the Default profile. A profile that follows it has this question on, and takes its detector from the Default | Choose a detector in that profile, or turn the question off there. Then change the Default |
 | "One detector is asked at most 4 things about a text" | More questions make each answer slower. Prompt injection counts as one, when the same detector looks for it | Turn one off for this kind of text, or choose another decision model for it |
-| A question cannot be deleted | A check asks it. The row names the profiles and the checks | Turn it **Off** there |
+| A question cannot be deleted | A check or an expert asks it. The row names them | Turn it **Off**, or choose another question, there |
 | Requests have a guardrail error badge | The model did not answer, or did not read the whole text | Press **Test** on the detector. Raise its **Longest wait** |
 | After a return to an older version of the gateway, no question is asked | A version from before questions does not know them. It leaves these checks out, also those in **Enforce** | Upgrade again. Your questions and your choices are still there |
 | The probabilities changed, and you changed nothing | The name of the model follows its newest version | Enter the name of a fixed version in **Model**, then try your questions again |
@@ -4626,6 +4630,9 @@ To find them all, choose **Ask rule** in the **Badges** filter.
 
 **Example.** Enable the cost expert for a workspace and review its findings before making changes.
 
+An expert can also [ask one question about each finished session](#ask-a-question-about-each-session), answered by a small
+decision model.
+
 Experts start disabled. Configure an upstream model, then open **Experts → Settings** to enable
 analysis and choose how often it runs. Track the results in **Dashboard → Experts**.
 
@@ -4681,6 +4688,66 @@ progress first. To change only one workspace, give it a separate profile.
 
 Disabled experts keep their position. Repeating analysis never lowers alert severity.
 An identical note or issue appears once. Different wording can create another entry.
+
+#### Ask a question about each session
+
+**The idea.** A normal expert runs a prompt on a large model and writes what it found. Sometimes you need only one
+answer about each session, for example "Did the agent do what the user asked?". A **decision model** is made for this.
+It is small, it reads the session and your question, and it answers with a probability, a number from 0 to 1. You
+choose from which number the answer is a finding.
+
+**Example.** `acme` wants to find the sessions where an agent did not finish its work.
+
+1. Under **Settings → Guardrail**, the administrator adds a detector of the type **Decision model**.
+2. On the same page, under **Questions**, they press **+ New question**, and then **Did the agent do what the user
+   asked?**. This fills in a question that open judge models were trained on. They press **Add question**.
+3. Under **Experts → Definitions**, they press **Ask a question**. They enter the name `session_outcome`, and choose the
+   question and the decision model.
+4. Under **Try it on a session**, they paste the address of a session they know, and press **Ask**. They try good and
+   bad sessions, and look for a number that separates them. They enter it in **Finding from**.
+5. They press **Create expert**. Under **Experts → Profiles**, they add the expert to the profiles of the workspaces
+   where it must run.
+
+From now on, each session is asked about once it is finished: no request for the **session cooldown**. The answer is on
+the page of the session. **Answers**, on the card of the expert, lists the sessions and counts the results.
+
+| Result | Meaning |
+|---|---|
+| **Flagged** | The probability reached your number. The session gets an alert, if you chose one |
+| **Clean** | It did not, and the model read the whole session |
+| **Partly read** | It did not, but the session was longer than **Read at most**. The part in the middle was not read |
+| **Not judged** | There is no answer. The page of the session says why |
+| **Waiting** | There is no answer yet: it came too late, or the model failed. The question is asked again in the next cycles |
+
+A session is never **Clean** when a part of it was not read. The rate counts only the sessions that are flagged or clean.
+
+- **A model can be wrong.** How often depends on the model, on the question and on your sessions, and we have no measure
+  of it. Read some flagged and some clean sessions before you trust the rate.
+- **When a session goes on, it is asked about again**, and the new answer replaces the old one. An alert that was raised
+  stays.
+- **When you change the words of a question**, new sessions get the new words. Old answers keep the old ones, and each
+  wording is counted apart. To ask again about old sessions, use **Analysis start**.
+- **Read at most** is 32 KB if you do not change it, about 8,000 tokens. Do not enter more than your model can read: some
+  models drop the rest and do not say so.
+- **Use another decision model than the guardrail**, if you can. A long session keeps a small model busy for seconds, and
+  a check of a user's message then waits.
+- **When the detector does not answer**, no session is skipped. You get a notification, and the questions go on when it
+  is back.
+- **When the model fails on one session**, the session is **Waiting**, and the next one is read. It is asked about again
+  after the new sessions. When it has failed three more times, each time just after an answer about another session, it is
+  **Not judged**. A session that is too long for the model is **Not judged** at once.
+- **When an expert gets no answer about three sessions in a row**, it stops until the next cycle and you get a
+  notification. Look at the settings of the detector first, for example the name of the model.
+- **A detector is asked for five minutes in each cycle.** The rest waits for the next one, and you get a notification. If
+  this comes back every day, lower the **Analysis Interval** in the agent settings, or use a faster model.
+- Sessions of sub-agents are not asked about: they are a part of the work of another session.
+- **The analysis must be on**, as for every expert. An expert profile that is **Off** also stops the questions. The judge
+  model of the profile is not used.
+- **The sessions go to the address of the detector**, with what users wrote and what tools returned. For sessions that
+  must stay inside, run the model on your own servers. The answers are visible to administrators only. An alert is shown
+  to a member under the same rule as the alert of any other expert.
+- **After a return to an older version of the gateway**, no question about a session is asked. After the next upgrade, the
+  questions go on where they stopped.
 
 ### Transforms
 
@@ -5286,6 +5353,8 @@ Click one to replay it.
 - **To see every request of a run**, open its row, then click **View the run's requests**. For a run with
   one conversation, click its tag **Sandboxed**. **Audit Log** opens with the requests of this run: models,
   MCP, agents and web.
+- **A run that only connected is not in the list.** A client that starts, lists the tools of its MCP servers and
+  stops has done nothing to replay. Its requests are in **Audit Log**.
 - You can also start from a request: open it and click its **Run** line. It opens the requests of the same run.
 - **The row counts what your filters keep.** With an **App** filter, for example, the run shows only the
   conversations of this app, and their cost.

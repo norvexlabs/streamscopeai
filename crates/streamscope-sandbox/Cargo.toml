@@ -15,7 +15,7 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 # No compiler at run time: the module is compiled ahead of time by `builder/`,
 # which pins this same version.
-wasmtime = { version = "=51.0.2", default-features = false, features = ["runtime", "pooling-allocator", "std"] }
+wasmtime = { version = "=52.0.1", default-features = false, features = ["runtime", "pooling-allocator", "std"] }
 
 [dev-dependencies]
 proptest = "1"

@@ -93,7 +93,7 @@ struct Turn {
 const TURN_OVERHEAD_BYTES: usize = std::mem::size_of::<Turn>() + 2 * std::mem::size_of::<usize>() + std::mem::size_of::<Arc<Turn>>();
 
 impl Turn {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         request_id: Uuid,
         session_id: Uuid,
@@ -482,7 +482,7 @@ impl SessionDetector {
     /// Two copies arriving together get one turn between them: each detects
     /// outside the entry's lock (a prefix scan, not to be held under it), and
     /// the first to register wins — a later one takes its info.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn detect_serving(
         &self,
         user_id: Uuid,
@@ -532,7 +532,7 @@ impl SessionDetector {
     /// the same request sent again, or the conversation's next turn, will have.
     /// Takes no turn number and registers no turn: the retry is numbered as if
     /// this one never came.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn conversation_of_refused(
         &self,
         user_id: Uuid,

@@ -369,11 +369,7 @@ pub fn is_reverse_shell(value: &str) -> bool {
     // Interpreter one-liners: a socket AND a shell hand-off.
     let opens_socket = SOCKET_MARKERS.iter().any(|m| v.contains(m));
     let hands_off_shell = SHELL_HANDOFF_MARKERS.iter().any(|m| v.contains(m));
-    if opens_socket && hands_off_shell {
-        return true;
-    }
-
-    false
+    opens_socket && hands_off_shell
 }
 
 // ─── is_imds_request ──────────────────────────────────────────────────────

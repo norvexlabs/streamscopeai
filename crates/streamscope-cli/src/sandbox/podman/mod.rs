@@ -482,7 +482,7 @@ fn path_with_ssai(path: &str) -> String {
     if path.split(':').any(|d| d == dir) { path.to_string() } else { format!("{path}:{dir}") }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn run_container(
     spec: &LaunchSpec,
     config: &config::DockerConfig,

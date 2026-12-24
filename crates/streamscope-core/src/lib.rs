@@ -37,6 +37,7 @@ pub mod audit;
 pub mod auth;
 pub mod cgroup;
 pub mod config;
+pub mod credential_header;
 pub mod crypto;
 pub mod decision;
 pub mod edge_wire;
@@ -60,6 +61,8 @@ pub mod runtime;
 pub mod scripting;
 pub mod settings;
 pub mod settings_catalog;
+#[cfg(test)]
+mod test_clock;
 pub mod tls;
 pub mod usage;
 pub mod web;

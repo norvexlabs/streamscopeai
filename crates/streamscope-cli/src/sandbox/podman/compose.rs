@@ -971,7 +971,7 @@ pub fn parse_dotenv(text: &str) -> Vec<(String, String)> {
 /// podman (which reads a short name only with a search list, or a terminal to
 /// ask): no registry host is Docker Hub, and one name alone is its `library/`.
 fn docker_reference(image: &str) -> String {
-    let image = image.strip_prefix("docker://").unwrap_or(image);
+    let image = image.trim_prefix("docker://");
     let first = image.split('/').next().unwrap_or_default();
     let has_registry = image.contains('/') && (first.contains(['.', ':']) || first == "localhost");
     match (has_registry, image.contains('/')) {

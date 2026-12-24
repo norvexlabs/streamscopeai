@@ -73,6 +73,7 @@ pub mod tool_field_profiles;
 pub mod profiles;
 pub mod qos_classes;
 pub mod questions;
+pub mod session_answers;
 pub mod tool_rules;
 pub mod transforms;
 pub mod server_analytics;
@@ -3197,6 +3198,7 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
         .nest("/export", export::export_router())
         .nest("/detectors", detectors::detectors_router())
         .nest("/questions", questions::questions_router())
+        .nest("/session-answers", session_answers::session_answers_router())
         // Config sync status (tenant-scoped)
         .route("/config-sync/tenant-status", get(crate::edge_v2::status::tenant_sync_status))
         // Changelog

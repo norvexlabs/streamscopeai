@@ -470,7 +470,7 @@ fn front_matter(text: &str) -> Option<Value> {
     let rest = text.strip_prefix("---")?;
     let rest = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n'))?;
     let end = rest.find("\n---")?;
-    let yaml = rest[..end].strip_suffix('\r').unwrap_or(&rest[..end]);
+    let yaml = rest[..end].trim_suffix('\r');
     let parse = |y: &str| yaml_serde::from_str::<Value>(y).ok().filter(Value::is_object);
     parse(yaml).or_else(|| parse(&block_scalar_values(yaml)))
 }
@@ -482,7 +482,7 @@ fn front_matter(text: &str) -> Option<Value> {
 fn block_scalar_values(yaml: &str) -> String {
     let out: Vec<String> = yaml
         .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .map(|l| l.trim_suffix('\r'))
         .map(|line| {
             let keep = line.to_string();
             let trimmed = line.trim();

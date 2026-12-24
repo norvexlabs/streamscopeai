@@ -518,7 +518,6 @@ pub fn from_api_request(
 /// kept — the projection a chain of programs that read no messages gets, which
 /// so never converts a long history. On Chat Completions the system prompt is
 /// read from the leading system messages alone.
-#[allow(clippy::too_many_arguments)]
 pub fn without_conversation(
     req: &ApiRequest,
     user: &UserContext,
@@ -565,7 +564,7 @@ fn system_prompt_text(req: &ApiRequest, domain: &DomainRequest) -> Option<String
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn project(
     req: &ApiRequest,
     domain: DomainRequest,

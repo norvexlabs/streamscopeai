@@ -15,6 +15,7 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 
 use crate::api::sse::ApiVersion;
 use crate::config::upstream_transport::{SignInBackend, UpstreamTransport};
+use crate::credential_header::CredentialHeader;
 use crate::error::AppError;
 use crate::settings::core_settings;
 
@@ -581,7 +582,7 @@ impl UpstreamClient {
     ///
     /// When `auth_override` is `Some`, the client's original auth header is forwarded
     /// instead of using the `api_key` parameter (BYOK mode).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub async fn forward(
         &self,
         endpoint: UpstreamEndpoint<'_>,
@@ -600,7 +601,7 @@ impl UpstreamClient {
 
     /// [`Self::forward`], telling `in_flight` when the request's bytes go out
     /// (after its credential is ready) and when the send got no answer.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     async fn forward_sent(
         &self,
         endpoint: UpstreamEndpoint<'_>,
@@ -647,7 +648,7 @@ impl UpstreamClient {
         // (the Azure surfaces) wins; otherwise the header is protocol-decided,
         // using the BYOK override when the client supplied one.
         if let Some((name, value)) = endpoint.credential_header(auth_override).await? {
-            req = req.header(name, value);
+            req = req.credential_header(name, &value);
         } else if let Some(fwd) = auth_override {
             let is_bearer = fwd.header_value.starts_with("Bearer ");
             let credential = if let Some(stripped) = fwd.header_value.strip_prefix("Bearer ") {
@@ -662,34 +663,34 @@ impl UpstreamClient {
                 ApiVersion::AnthropicMessages => {
                     if is_bearer {
                         // OAuth token — forward as Authorization: Bearer (Anthropic requires this for OAuth)
-                        req = req.header("authorization", &fwd.header_value);
+                        req = req.credential_header("authorization", &fwd.header_value);
                     } else {
                         // API key — forward as x-api-key
-                        req = req.header("x-api-key", credential);
+                        req = req.credential_header("x-api-key", credential);
                     }
                     req = anthropic_headers(req, original_headers, true);
                 }
                 ApiVersion::GoogleGemini => {
                     if is_bearer {
-                        req = req.header("authorization", &fwd.header_value);
+                        req = req.credential_header("authorization", &fwd.header_value);
                     } else {
-                        req = req.header("x-goog-api-key", credential);
+                        req = req.credential_header("x-goog-api-key", credential);
                     }
                 }
                 _ => {
-                    req = req.header("authorization", format!("Bearer {credential}"));
+                    req = req.bearer_credential(credential);
                 }
             }
         } else {
             match api_version {
                 ApiVersion::AnthropicMessages => {
-                    req = anthropic_headers(req.header("x-api-key", endpoint.api_key), original_headers, false);
+                    req = anthropic_headers(req.credential_header("x-api-key", endpoint.api_key), original_headers, false);
                 }
                 ApiVersion::GoogleGemini => {
-                    req = req.header("x-goog-api-key", endpoint.api_key);
+                    req = req.credential_header("x-goog-api-key", endpoint.api_key);
                 }
                 _ => {
-                    req = req.header("authorization", format!("Bearer {}", endpoint.api_key));
+                    req = req.bearer_credential(endpoint.api_key);
                 }
             }
         }
@@ -746,7 +747,6 @@ impl UpstreamClient {
     /// Unlike [`forward`], this accepts an explicit endpoint `path` (e.g. `/v1/embeddings`)
     /// and `content_type` (e.g. `application/json` or `multipart/form-data; boundary=...`).
     /// Used for media endpoints where the path and content type vary per endpoint.
-    #[allow(clippy::too_many_arguments)]
     pub async fn forward_media(
         &self,
         endpoint: UpstreamEndpoint<'_>,
@@ -760,7 +760,7 @@ impl UpstreamClient {
     }
 
     /// [`Self::forward_media`], telling `in_flight` as [`Self::forward_sent`] does.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     async fn forward_media_sent(
         &self,
         endpoint: UpstreamEndpoint<'_>,
@@ -787,16 +787,16 @@ impl UpstreamClient {
         // OpenAI-shaped, so the fallback is Bearer — the BYOK override when the
         // client supplied one, else the stored key.
         if let Some((name, value)) = endpoint.credential_header(auth_override).await? {
-            req = req.header(name, value);
+            req = req.credential_header(name, &value);
         } else if let Some(fwd) = auth_override {
             let credential = if let Some(stripped) = fwd.header_value.strip_prefix("Bearer ") {
                 stripped
             } else {
                 &fwd.header_value
             };
-            req = req.header("authorization", format!("Bearer {credential}"));
+            req = req.bearer_credential(credential);
         } else {
-            req = req.header("authorization", format!("Bearer {}", endpoint.api_key));
+            req = req.bearer_credential(endpoint.api_key);
         }
 
         // Forward select headers from the original request. This is an
@@ -851,7 +851,7 @@ impl UpstreamClient {
     /// Forward a media request with configurable retry and exponential backoff.
     ///
     /// Retries on transient errors (429, 500, 502, 503) up to `max_retries` times.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub async fn forward_media_with_retry(
         &self,
         endpoint: UpstreamEndpoint<'_>,
@@ -869,7 +869,7 @@ impl UpstreamClient {
     /// [`Self::forward_media_with_retry`], telling `in_flight` whether a
     /// provider is working on the request ([`InFlight`]): never while the
     /// retry waits or a refusal's body is read.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub async fn forward_media_with_retry_tracked(
         &self,
         endpoint: UpstreamEndpoint<'_>,
@@ -930,7 +930,7 @@ impl UpstreamClient {
     /// Unlike [`forward_media`], this sends the request using the caller's HTTP method
     /// (GET, POST, PUT, DELETE, PATCH) rather than always POSTing. The path and content-type
     /// are forwarded as-is.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub async fn forward_catchall(
         &self,
         endpoint: UpstreamEndpoint<'_>,
@@ -957,16 +957,16 @@ impl UpstreamClient {
         // (the Azure surfaces) wins; otherwise Bearer, from the BYOK override
         // when the client supplied one.
         if let Some((name, value)) = endpoint.credential_header(auth_override).await? {
-            req = req.header(name, value);
+            req = req.credential_header(name, &value);
         } else if let Some(fwd) = auth_override {
             let credential = if let Some(stripped) = fwd.header_value.strip_prefix("Bearer ") {
                 stripped
             } else {
                 &fwd.header_value
             };
-            req = req.header("authorization", format!("Bearer {credential}"));
+            req = req.bearer_credential(credential);
         } else {
-            req = req.header("authorization", format!("Bearer {}", endpoint.api_key));
+            req = req.bearer_credential(endpoint.api_key);
         }
 
         // Forward select headers from the original request. This is an
@@ -1002,7 +1002,7 @@ impl UpstreamClient {
     /// Forward a catch-all request with configurable retry and exponential backoff.
     ///
     /// Retries on transient errors (429, 500, 502, 503) up to `max_retries` times.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub async fn forward_catchall_with_retry(
         &self,
         endpoint: UpstreamEndpoint<'_>,
@@ -1058,7 +1058,7 @@ impl UpstreamClient {
     /// Retries on transient errors (429, 500, 502, 503) up to `max_retries` times.
     /// Non-retryable error responses (e.g. 400, 401, 404) are returned as `Err(AppError::Upstream)` immediately.
     /// Successful responses are returned as `Ok(response)`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub async fn forward_with_retry(
         &self,
         endpoint: UpstreamEndpoint<'_>,
@@ -1082,7 +1082,7 @@ impl UpstreamClient {
     /// [`Self::forward_with_retry`], telling `in_flight` whether a provider is
     /// working on the request ([`InFlight`]): never while the retry waits out
     /// a backoff or a refusal's body is read.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub async fn forward_with_retry_tracked(
         &self,
         endpoint: UpstreamEndpoint<'_>,
@@ -1180,7 +1180,7 @@ impl UpstreamClient {
 
         let mut req = self.client()?.get(&url).header("accept", "application/json").timeout(SIGN_IN_MODEL_LIST_TIMEOUT);
         if let Some((name, value)) = endpoint.credential_header(auth_override).await? {
-            req = req.header(name, value);
+            req = req.credential_header(name, &value);
         }
         for name in backend.account_headers {
             for value in original_headers.get_all(*name) {

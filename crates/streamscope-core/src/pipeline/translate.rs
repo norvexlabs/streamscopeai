@@ -3231,7 +3231,7 @@ impl ChatCompletionsResponseBuilder {
             crate::api::domain_request::freeform_whole_text(&held.arguments)
         } else {
             let open = crate::api::domain_request::FREEFORM_ARGS_OPEN;
-            Self::freeform_text(held.arguments.strip_prefix(open).unwrap_or(&held.arguments))
+            Self::freeform_text(held.arguments.trim_prefix(open))
         };
         // A streamed call is custom until its end; one written whole, or
         // already ended, has none to come.

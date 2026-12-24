@@ -2485,6 +2485,11 @@ pub struct RawTurn {
 
 #[derive(Serialize, ToSchema)]
 pub struct ConversationResponse {
+    /// What `events` lacks: the turns that did not build, which a marker stands
+    /// for, and the messages whose body is not stored. For a reader in this
+    /// process.
+    #[serde(skip)]
+    pub gaps: usize,
     pub session_id: Uuid,
     pub model: String,
     /// Whose session it is.
@@ -3008,6 +3013,7 @@ pub async fn get_session_conversation_impl(
         }
 
         return Ok(ConversationResponse {
+            gaps: 0,
             session_id,
             model,
             user_id: session_identity.user_id,
@@ -3034,6 +3040,7 @@ pub async fn get_session_conversation_impl(
 
     // Parsed / ParsedRaw: walk turns chronologically, emitting events
     let mut events: Vec<ConversationEvent> = Vec::new();
+    let mut gaps = 0;
     let mut turn_params: Vec<TurnParams> = Vec::new();
     // Request ids of this session's LLM turns — the parent key for threading
     // substitution-loop web rows (their own `gateway_audit.session_id` isn't the
@@ -3183,6 +3190,7 @@ pub async fn get_session_conversation_impl(
                 .filter(|h| !seen_hashes.contains(*h))
                 .filter_map(|h| msg_map.get(h))
                 .collect();
+            gaps += hashes.iter().filter(|h| !seen_hashes.contains(*h) && !msg_map.contains_key(*h)).count();
             let echoes = match protocol {
                 Some(p) => captured_answers.echoes(p, &unseen),
                 None => vec![false; unseen.len()],
@@ -3312,12 +3320,15 @@ pub async fn get_session_conversation_impl(
                         last_params_signature = signature;
                     }
                 }
-                Err(why) => events.push(unrendered_turn_marker(
-                    turn_number,
-                    why,
-                    Some(meta),
-                    include_raw.then(|| messages_arr.clone()),
-                )),
+                Err(why) => {
+                    gaps += 1;
+                    events.push(unrendered_turn_marker(
+                        turn_number,
+                        why,
+                        Some(meta),
+                        include_raw.then(|| messages_arr.clone()),
+                    ));
+                }
             }
 
             // Track this turn's request id + its web-surface guardrail findings
@@ -3563,6 +3574,7 @@ pub async fn get_session_conversation_impl(
         }
         let merged = place_program_calls(merged);
         return Ok(ConversationResponse {
+            gaps,
             session_id,
             model,
             user_id: session_identity.user_id,
@@ -3588,6 +3600,7 @@ pub async fn get_session_conversation_impl(
     }
 
     Ok(ConversationResponse {
+        gaps,
         session_id,
         model,
         user_id: session_identity.user_id,
@@ -4526,20 +4539,24 @@ pub(crate) async fn serve_media_blob(
 ///
 /// Every answer says it takes byte ranges ([`serve_media_blob`]): WebKit plays
 /// `<audio>` / `<video>` only from a server that does.
-fn media_blob_headers(media_type: String) -> [(axum::http::HeaderName, String); 5] {
+fn media_blob_headers(media_type: String) -> [(axum::http::HeaderName, axum::http::HeaderValue); 5] {
+    use axum::http::HeaderValue;
     let essence = media_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     let inline = matches!(
         essence.as_str(),
         "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/avif" | "image/bmp"
     ) || essence.starts_with("audio/")
         || essence.starts_with("video/");
-    let csp = "default-src 'none'; sandbox";
+    // The recorded type is a client's own text: sent as its bytes, and one no
+    // header can carry never costs the viewer the file.
+    let media_type = HeaderValue::from_bytes(media_type.as_bytes())
+        .unwrap_or(HeaderValue::from_static("application/octet-stream"));
     [
         (axum::http::header::CONTENT_TYPE, media_type),
-        (axum::http::header::CONTENT_DISPOSITION, if inline { "inline" } else { "attachment" }.to_string()),
-        (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-        (axum::http::header::CONTENT_SECURITY_POLICY, csp.to_string()),
-        (axum::http::header::ACCEPT_RANGES, "bytes".to_string()),
+        (axum::http::header::CONTENT_DISPOSITION, HeaderValue::from_static(if inline { "inline" } else { "attachment" })),
+        (axum::http::header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        (axum::http::header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox")),
+        (axum::http::header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
     ]
 }
 
@@ -4860,6 +4877,19 @@ mod tests {
         }
         for mt in ["image/png", "image/jpeg", "IMAGE/WEBP", "audio/mpeg", "video/mp4"] {
             assert_eq!(served(mt), ("inline".into(), true), "{mt}");
+        }
+    }
+
+    /// The recorded type is a client's own text: a non-ASCII one is served as
+    /// its bytes, one no header can carry under the generic type; both answer
+    /// with the file.
+    #[test]
+    fn a_blob_is_served_whatever_text_its_type_is() {
+        for (mt, sent) in [("image/pngé", "image/pngé"), ("image/png\r\nx: y", "application/octet-stream")] {
+            let resp = media_blob_response(mt.into(), b"x".to_vec());
+            assert_eq!(resp.status(), StatusCode::OK, "{mt:?}");
+            assert_eq!(resp.headers()[axum::http::header::CONTENT_TYPE].as_bytes(), sent.as_bytes());
+            assert_eq!(resp.headers()[axum::http::header::CONTENT_DISPOSITION], "attachment");
         }
     }
 

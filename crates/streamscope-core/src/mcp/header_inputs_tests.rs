@@ -149,6 +149,21 @@ fn a_default_fills_a_missing_value() {
 }
 
 #[test]
+fn a_value_outside_ascii_is_sent_as_its_bytes() {
+    let remote = with_fillers(
+        Remote {
+            url: "https://h.example/mcp".into(),
+            headers: vec![header("X-Team", required())],
+            ..Remote::default()
+        },
+        &[("X-Team", Filler::Admin)],
+    );
+    let admin = map(&[("X-Team", "Qualité")]);
+    let auth = resolve(&remote, false, InputValues { admin: Some(&admin), ..InputValues::default() }).unwrap();
+    assert_eq!(auth.headers()[0].1.as_bytes(), "Qualité".as_bytes());
+}
+
+#[test]
 fn a_template_header_splices_its_variables() {
     let mut h = header("Authorization", Input { value: Some("Bearer {token}".into()), ..Input::default() });
     h.variables.insert("token".into(), secret());

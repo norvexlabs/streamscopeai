@@ -231,11 +231,11 @@ pub async fn discover_upstream_oauth(
     let resp = match result {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
-            tracing::warn!(upstream = %body.upstream_url, "oauth discovery failed: {e}");
+            tracing::warn!(upstream = host_of(&body.upstream_url), "oauth discovery failed: {e}");
             return Err(discovery_failed());
         }
         Err(_elapsed) => {
-            tracing::warn!(upstream = %body.upstream_url, "oauth discovery exceeded deadline");
+            tracing::warn!(upstream = host_of(&body.upstream_url), "oauth discovery exceeded deadline");
             return Err(discovery_failed());
         }
     };
@@ -257,6 +257,11 @@ pub async fn discover_upstream_oauth(
     Ok(Json(resp))
 }
 
+/// The host of a server's URL, for the log: the rest may hold a credential.
+pub(super) fn host_of(url: &str) -> String {
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "?".into())
+}
+
 /// Discover `upstream_url`'s OAuth endpoints (RFC 9728 → 8414) under the same
 /// deadline and with the same single generic refusal as the discover action —
 /// for a catalog adopt whose entry carries no OAuth hints. The caller refreshes
@@ -270,11 +275,11 @@ pub(crate) async fn discover_oauth_endpoints(upstream_url: &str) -> Result<Disco
     {
         Ok(Ok(resp)) => Ok(resp),
         Ok(Err(e)) => {
-            tracing::warn!(upstream = %upstream_url, "oauth discovery failed: {e}");
+            tracing::warn!(upstream = host_of(upstream_url), "oauth discovery failed: {e}");
             Err(discovery_failed())
         }
         Err(_elapsed) => {
-            tracing::warn!(upstream = %upstream_url, "oauth discovery exceeded deadline");
+            tracing::warn!(upstream = host_of(upstream_url), "oauth discovery exceeded deadline");
             Err(discovery_failed())
         }
     }
@@ -338,11 +343,11 @@ pub async fn register_upstream_oauth_client(
             .code(ApiErrorCode::McpUpstreamDcrUnsupported));
         }
         Ok(Err(RegistrationError::Failed(e))) => {
-            tracing::warn!(upstream = %body.upstream_url, "oauth client registration failed: {e}");
+            tracing::warn!(upstream = host_of(&body.upstream_url), "oauth client registration failed: {e}");
             return Err(registration_failed());
         }
         Err(_elapsed) => {
-            tracing::warn!(upstream = %body.upstream_url, "oauth client registration exceeded deadline");
+            tracing::warn!(upstream = host_of(&body.upstream_url), "oauth client registration exceeded deadline");
             return Err(registration_failed());
         }
     };
@@ -666,7 +671,7 @@ async fn www_authenticate_for(
         streamscope_mcp_auth::ssrf::resolve_and_pin_https_or_listed(url, egress)
             .await
             .map_err(|e| match e {
-                streamscope_mcp_auth::SsrfError::PlainHttp => derr!("probe target is not https: {url}"),
+                streamscope_mcp_auth::SsrfError::PlainHttp => derr!("probe target is not https: {}", host_of(url)),
                 e => derr!("ssrf: {e}"),
             })?;
     let client = build_client(&host, &addrs)?;
@@ -676,7 +681,7 @@ async fn www_authenticate_for(
         .json(body)
         .send()
         .await
-        .map_err(|e| derr!("initialize probe failed: {e}"))?;
+        .map_err(|e| derr!("initialize probe failed: {}", e.without_url()))?;
     let status = resp.status();
     if (status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN)
         && let Some(h) = resp.headers().get(axum::http::header::WWW_AUTHENTICATE)
@@ -696,7 +701,7 @@ pub(crate) async fn fetch_json(url: &str, egress: Egress) -> Result<Vec<u8>, Dis
         streamscope_mcp_auth::ssrf::resolve_and_pin_https_or_listed(url, egress)
             .await
             .map_err(|e| match e {
-                streamscope_mcp_auth::SsrfError::PlainHttp => derr!("metadata fetch is not https: {url}"),
+                streamscope_mcp_auth::SsrfError::PlainHttp => derr!("metadata fetch is not https: {}", host_of(url)),
                 e => derr!("ssrf: {e}"),
             })?;
     let client = build_client(&host, &addrs)?;
@@ -705,7 +710,7 @@ pub(crate) async fn fetch_json(url: &str, egress: Egress) -> Result<Vec<u8>, Dis
         .header("Accept", "application/json")
         .send()
         .await
-        .map_err(|e| derr!("fetch failed: {e}"))?;
+        .map_err(|e| derr!("fetch failed: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(derr!("non-success status {}", resp.status()));
     }
@@ -725,7 +730,7 @@ async fn post_json_capped(
         streamscope_mcp_auth::ssrf::resolve_and_pin_https_or_listed(url, egress)
             .await
             .map_err(|e| match e {
-                streamscope_mcp_auth::SsrfError::PlainHttp => derr!("registration target is not https: {url}"),
+                streamscope_mcp_auth::SsrfError::PlainHttp => derr!("registration target is not https: {}", host_of(url)),
                 e => derr!("ssrf: {e}"),
             })?;
     let client = build_client(&host, &addrs)?;
@@ -735,7 +740,7 @@ async fn post_json_capped(
         .json(body)
         .send()
         .await
-        .map_err(|e| derr!("registration POST failed: {e}"))?;
+        .map_err(|e| derr!("registration POST failed: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(derr!("non-success status {}", resp.status()));
     }
@@ -749,7 +754,7 @@ async fn post_json_capped(
 async fn read_capped_body(resp: reqwest::Response) -> Result<Vec<u8>, DiscoveryError> {
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     let mut stream = resp;
-    while let Some(chunk) = stream.chunk().await.map_err(|e| derr!("body read: {e}"))? {
+    while let Some(chunk) = stream.chunk().await.map_err(|e| derr!("body read: {}", e.without_url()))? {
         if buf.len() + chunk.len() > BODY_CAP {
             return Err(derr!("body exceeds {BODY_CAP} cap"));
         }
@@ -845,6 +850,12 @@ fn registrable_domain(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_servers_url_is_logged_by_its_host_alone() {
+        assert_eq!(host_of("https://user:pw@mcp.example:8443/s3cret?api_key=s3cret"), "mcp.example");
+        assert_eq!(host_of("no url, s3cret"), "?");
+    }
 
     #[test]
     fn parses_resource_metadata_header() {

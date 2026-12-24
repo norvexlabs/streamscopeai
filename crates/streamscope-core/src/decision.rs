@@ -23,6 +23,8 @@ use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::credential_header::CredentialHeader;
+use crate::guardrail::{ClassifierProtocol, CredentialMiss, Detector, VendorSecret};
 use crate::http_body::{read_body_capped, sanitize_reqwest, CappedReadError};
 
 /// How many options a choice may have.
@@ -270,35 +272,37 @@ impl Serialize for Options<'_> {
     }
 }
 
-/// The probability that `question` is answered by what counts, from the
-/// `answer` a server gave and what it says beside it (`diagnostics`); `None`
-/// when that is no answer.
-fn probability(question: &Wording, answer: &Value, diagnostics: Option<&Value>) -> Option<f32> {
+/// The probability of each answer `question` has, by name (a yes/no question's
+/// "yes" alone), and whether it counts: from the `answer` a server gave and what
+/// it says beside it (`diagnostics`); `None` when that is no answer.
+fn shares(question: &Wording, answer: &Value, diagnostics: Option<&Value>) -> Option<Vec<(String, f64, bool)>> {
     let share = |v: &Value| v.as_f64().filter(|p| (0.0..=1.0).contains(p));
     if diagnostics.and_then(|d| d.get("label_mass")).is_some_and(|mass| !mass.as_f64().is_some_and(|m| m >= LEAST_LABEL_MASS)) {
         return None;
     }
     // Every one the question has: one left out could be the one that counts.
-    let sums = |of: Vec<(String, bool)>| -> Option<f64> {
+    let each = |of: Vec<(String, bool)>| -> Option<Vec<(String, f64, bool)>> {
         let given = answer.get("probabilities")?.as_object()?;
-        let (mut all, mut counted) = (0.0, 0.0);
-        for (name, counts) in of {
-            let p = share(given.get(&name)?)?;
-            all += p;
-            counted += if counts { p } else { 0.0 };
-        }
-        ((all - 1.0_f64).abs() <= SUM_TOLERANCE).then_some(counted.clamp(0.0, 1.0))
+        let all: Vec<_> = of.into_iter().map(|(name, counts)| Some((share(given.get(&name)?)?, name, counts))).collect::<Option<_>>()?;
+        let sum: f64 = all.iter().map(|(p, ..)| p).sum();
+        ((sum - 1.0).abs() <= SUM_TOLERANCE).then(|| all.into_iter().map(|(p, name, counts)| (name, p, counts)).collect())
     };
-    let p = match &question.answers {
-        Answers::Noul => share(answer.get("noul")?),
-        Answers::Choice { options, counts } => sums(options.iter().map(|o| (o.name.clone(), counts.contains(&o.name))).collect()),
+    match &question.answers {
+        Answers::Noul => Some(vec![("yes".to_string(), share(answer.get("noul")?)?, true)]),
+        Answers::Choice { options, counts } => each(options.iter().map(|o| (o.name.clone(), counts.contains(&o.name))).collect()),
         Answers::Score { levels, counts } => {
             let counts = |level: usize| counts.iter().any(|c| usize::try_from(*c) == Ok(level));
-            sums((0..levels.len()).map(|level| (level.to_string(), counts(level))).collect())
+            each((0..levels.len()).map(|level| (level.to_string(), counts(level))).collect())
         }
-    }?;
-    #[allow(clippy::cast_possible_truncation)]
-    Some(p as f32)
+    }
+}
+
+/// The probability that `question` is answered by what counts; `None` when
+/// [`shares`] reads no answer.
+fn probability(question: &Wording, answer: &Value, diagnostics: Option<&Value>) -> Option<f32> {
+    let counted: f64 = shares(question, answer, diagnostics)?.iter().filter(|(.., counts)| *counts).map(|(_, p, _)| p).sum();
+    #[expect(clippy::cast_possible_truncation)]
+    Some(counted.clamp(0.0, 1.0) as f32)
 }
 
 /// Why one question of an answered call has no probability.
@@ -341,6 +345,8 @@ pub(crate) struct Answered {
     /// For each question, in order, the probability that what counts is the
     /// answer, or why there is none.
     pub probabilities: Vec<Result<f32, Unanswered>>,
+    /// The answer as it came.
+    whole: Value,
 }
 
 /// Why a call gave no answer at all.
@@ -354,7 +360,10 @@ pub(crate) enum NoAnswer {
     Refused(u16),
     /// This request, by the status: the server is there, and may answer another.
     Rejected(u16),
-    /// In words that quote no body.
+    /// The server took this request and failed on it: whether it answers another
+    /// is not known. In words that quote no body.
+    Failed(String),
+    /// It could not be asked at all. In words that quote no body.
     Transport(String),
     /// The answer is not one of this protocol; where, never what it says.
     Unreadable(String),
@@ -375,14 +384,19 @@ pub(crate) async fn ask(
     let attempt = async {
         let mut request = client.post(format!("{}/v1/systemone", model.url)).json(&body);
         if let Some(key) = model.key {
-            request = request.bearer_auth(key);
+            request = request.bearer_credential(key);
         }
-        let transport = |e: &reqwest::Error| NoAnswer::Transport(sanitize_reqwest(e));
-        let resp = request.send().await.map_err(|e| transport(&e))?;
+        // Once connected, a lost connection may be this text's doing: a model
+        // server that dies on it closes every one.
+        let lost = |e: &reqwest::Error| {
+            let what = sanitize_reqwest(e);
+            if e.is_connect() { NoAnswer::Transport(what) } else { NoAnswer::Failed(what) }
+        };
+        let resp = request.send().await.map_err(|e| lost(&e))?;
         let status = resp.status().as_u16();
         let bytes = read_body_capped(resp, MAX_ANSWER_BYTES).await.map_err(|e| match e {
-            CappedReadError::Oversized { limit_bytes } => NoAnswer::Transport(format!("the answer exceeds {limit_bytes} bytes")),
-            CappedReadError::Transport(e) => transport(&e),
+            CappedReadError::Oversized { limit_bytes } => NoAnswer::Failed(format!("the answer exceeds {limit_bytes} bytes")),
+            CappedReadError::Transport(e) => lost(&e),
         })?;
         if !(200..300).contains(&status) {
             return Err(refusal(status, &bytes));
@@ -395,19 +409,122 @@ pub(crate) async fn ask(
     Ok(Answered {
         model: answer.get("model").and_then(Value::as_str).map(str::to_string),
         probabilities: answers(&answer, questions.iter().copied()),
+        whole: answer,
     })
 }
 
 /// A non-2xx answer. The body is read only to tell a text that is too long from
 /// any other bad request; it is never logged or returned.
 fn refusal(status: u16, body: &[u8]) -> NoAnswer {
+    let says = |what: &str| String::from_utf8_lossy(body).contains(what);
     match status {
         401 | 403 => NoAnswer::Refused(status),
         413 => NoAnswer::TooLong,
-        400 if String::from_utf8_lossy(body).contains("max_tokens_exceeded") => NoAnswer::TooLong,
+        400 if says("max_tokens_exceeded") => NoAnswer::TooLong,
+        // llama.cpp's server, for an input over its batch.
+        500 if says("is too large to process") => NoAnswer::TooLong,
         400 | 422 => NoAnswer::Rejected(status),
+        // From the server, or from a proxy whose server died or took too long.
+        408 | 500 | 502 | 504 => NoAnswer::Failed(format!("the decision model returned HTTP {status}")),
         _ => NoAnswer::Transport(format!("the decision model returned HTTP {status}")),
     }
+}
+
+/// What a model answered to one question about one whole text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reading {
+    /// The probability of the answers that count.
+    pub probability: f32,
+    /// The probability of each answer, by name: an option's own, a level's place
+    /// from 0, "yes" alone for a yes/no question.
+    pub each: Vec<(String, f32)>,
+    /// The name the model gives itself.
+    pub model: Option<String>,
+    /// As the server counts them: some count the text once for each question.
+    pub input_tokens: Option<i64>,
+}
+
+/// Why one question about one whole text has no answer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NoReading {
+    /// The text is too long for the model.
+    TooLong,
+    /// The server refused this request, by the status.
+    Rejected(u16),
+    /// The server answered, and not this question.
+    Missing,
+    /// Not in time.
+    Late,
+    /// What came back is no answer of the protocol.
+    Unreadable(String),
+    /// The server took the request and failed on it. In words that quote no body.
+    Failed(String),
+    /// The detector cannot be asked now, about any text. In words that quote no
+    /// body.
+    Away(String),
+}
+
+impl From<NoAnswer> for NoReading {
+    fn from(why: NoAnswer) -> Self {
+        match why {
+            NoAnswer::TooLong => Self::TooLong,
+            NoAnswer::Rejected(status) => Self::Rejected(status),
+            NoAnswer::Late => Self::Late,
+            NoAnswer::Unreadable(what) => Self::Unreadable(what),
+            NoAnswer::Failed(what) => Self::Failed(what),
+            NoAnswer::Refused(status) => Self::Away(format!("it refused the credential (HTTP {status})")),
+            NoAnswer::Transport(what) => Self::Away(what),
+        }
+    }
+}
+
+/// Ask `detector` one question about `state`, whole, in one call, for `within`
+/// at most: not the detector's own timeout, which is a request's. `state` is
+/// already no longer than the model reads: it is not cut here.
+pub async fn ask_whole(detector: &Detector, question: &Wording, state: &str, within: std::time::Duration) -> Result<Reading, NoReading> {
+    if !detector.is_readable() || detector.protocol() != ClassifierProtocol::Decision {
+        return Err(NoReading::Away("it is no decision model this version can ask".to_string()));
+    }
+    let key = match detector.credential.get() {
+        Ok(opened) => match &opened.secret {
+            VendorSecret::ApiKey { key, .. } => Some(key.as_str()),
+            VendorSecret::ServiceAccount { .. } => None,
+        },
+        // A server of one's own may ask for none.
+        Err(CredentialMiss::Absent) => None,
+        Err(miss) => return Err(NoReading::Away(format!("its credential cannot be used: {}", miss.as_str()))),
+    };
+    let clients = crate::extension_http::classifier_clients().map_err(NoReading::Away)?;
+    let refused = |e: &dyn std::fmt::Display| NoReading::Away(format!("endpoint refused by the SSRF guard: {e}"));
+    let client = clients.for_https_or_private(&detector.url).map_err(|e| refused(&e))?;
+    let endpoint = url::Url::parse(&detector.url).ok();
+    // One recorded before this call is not this call's.
+    let refusal = || endpoint.as_ref().and_then(|u| clients.take_refusal(u));
+    let _ = refusal();
+    let model = Model { url: &detector.url, name: detector.model.as_deref(), key };
+    let answered = match ask(&client, &model, state, &[question], tokio::time::Instant::now() + within).await {
+        Ok(answered) => answered,
+        // The resolver's refusal reaches the client as a connect error: name it.
+        Err(why @ NoAnswer::Transport(_)) => return Err(refusal().map_or_else(|| why.into(), |e| refused(&e))),
+        Err(why) => return Err(why.into()),
+    };
+    read_whole(question, answered)
+}
+
+/// The one answer of [`ask_whole`]'s call.
+fn read_whole(question: &Wording, answered: Answered) -> Result<Reading, NoReading> {
+    let Answered { model, probabilities, whole } = answered;
+    let probability = match probabilities.into_iter().next() {
+        Some(Ok(p)) => p,
+        Some(Err(Unanswered::TooLong)) => return Err(NoReading::TooLong),
+        Some(Err(Unanswered::Missing)) | None => return Err(NoReading::Missing),
+    };
+    let of = |member: &str| whole.get(member).and_then(|m| m.get(wire_id(0)));
+    let each = of("answers").and_then(|answer| shares(question, answer, of("diagnostics"))).unwrap_or_default();
+    #[expect(clippy::cast_possible_truncation)]
+    let each = each.into_iter().map(|(name, p, _)| (name, p as f32)).collect();
+    let input_tokens = whole.get("usage").and_then(|u| u.get("input_tokens")).and_then(Value::as_i64).filter(|n| *n >= 0);
+    Ok(Reading { probability, each, model, input_tokens })
 }
 
 #[cfg(test)]
@@ -604,6 +721,62 @@ mod tests {
         for good in [json!({ "a": 0.5, "b": 0.485 }), json!({ "a": 0.6, "b": 0.415 }), json!({ "a": 1, "b": 0 })] {
             assert!(probability(&tone, &json!({ "probabilities": good }), None).is_some(), "{good}");
         }
+    }
+
+    /// Each answer's own share is told, not only the sum of those that count.
+    #[test]
+    fn a_whole_reading_names_every_answer() {
+        let question = score(3, &[0, 1]);
+        let read = |whole: Value| {
+            let probabilities = answers(&whole, std::iter::once(&question));
+            read_whole(&question, Answered { model: Some("m".into()), probabilities, whole })
+        };
+        let given = json!({ "probabilities": { "0": 0.1, "1": 0.2, "2": 0.7 } });
+        let reading = read(json!({ "answers": { "q0": given }, "usage": { "input_tokens": 812 } })).unwrap();
+        assert!(close(Some(reading.probability), 0.3));
+        assert_eq!(reading.each, [("0".to_string(), 0.1), ("1".to_string(), 0.2), ("2".to_string(), 0.7)]);
+        assert_eq!(reading.input_tokens, Some(812));
+        assert_eq!(read(json!({ "answers": { "q0": given }, "usage": { "input_tokens": -1 } })).unwrap().input_tokens, None);
+        assert_eq!(read(json!({ "answers": {} })), Err(NoReading::Missing));
+        assert_eq!(read(json!({ "answers": { "q0": { "error": "max_length_exceeded" } } })), Err(NoReading::TooLong));
+    }
+
+    /// What is one text's lets the next be asked; what is the detector's does not.
+    /// A server that failed on one text is told from one that cannot be asked: a
+    /// proxy answers 502 and 504 when the text killed the server, or took it too
+    /// long.
+    #[test]
+    fn a_text_s_failure_is_told_from_the_detector_s() {
+        for status in [408, 500, 502, 504] {
+            let why = format!("the decision model returned HTTP {status}");
+            assert_eq!(NoReading::from(refusal(status, b"")), NoReading::Failed(why));
+        }
+        for status in [404, 429, 501, 503, 529] {
+            assert_eq!(NoReading::from(refusal(status, b"")), NoReading::Away(format!("the decision model returned HTTP {status}")));
+        }
+        assert_eq!(NoReading::from(refusal(401, b"")), NoReading::Away("it refused the credential (HTTP 401)".into()));
+        assert_eq!(NoReading::from(refusal(422, b"")), NoReading::Rejected(422));
+        assert_eq!(NoReading::from(refusal(500, b"input (9 tokens) is too large to process")), NoReading::TooLong);
+    }
+
+    /// No answer after the connection is the text's, and no connection is not.
+    #[tokio::test]
+    async fn a_lost_connection_is_told_from_none() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = async || {
+            let model = Model { url: &url, name: None, key: None };
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            ask(&reqwest::Client::new(), &model, "x", &[&noul("Is it?")], deadline).await.err()
+        };
+        let died = async {
+            use tokio::io::AsyncReadExt;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 64]).await;
+        };
+        assert!(matches!(tokio::join!(asked(), died).0, Some(NoAnswer::Failed(_))));
+        drop(listener);
+        assert!(matches!(asked().await, Some(NoAnswer::Transport(_))));
     }
 
     fn any_json() -> impl Strategy<Value = Value> {

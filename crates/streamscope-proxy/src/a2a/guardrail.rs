@@ -190,7 +190,7 @@ pub async fn screen_reply(
 
 /// The shared body of both hops: what detectors read it for, at once, then the
 /// in-process PII pass, folding both into a single outcome.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn screen(
     read_for: Vec<InjectionCheck>,
     read_surface: GuardrailSurface,

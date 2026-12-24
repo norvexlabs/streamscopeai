@@ -994,7 +994,7 @@ fn run(stream: &GenStream, client: ApiVersion, held: bool) -> (TransformState, S
     emit(end_the_clients_stream(&mut out, None).chunks(), &mut bytes);
     record_emitter_withheld(&mut audit, &mut out);
     fold_accumulator(&mut audit, acc.as_ref());
-    (audit, String::from_utf8_lossy(&bytes).into_owned())
+    (audit, String::from_utf8_lossy_owned(bytes))
 }
 
 // ─── What each client ends with ─────────────────────────────────────────────

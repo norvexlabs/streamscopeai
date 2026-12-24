@@ -600,7 +600,7 @@ pub(super) fn in_project(root: &Path, dir: &Path, rel: &str, key: &str) -> Resul
 
 /// `image` as podman stores it: a `docker://` transport is the registry's own.
 fn registry_reference(image: &str) -> String {
-    image.strip_prefix("docker://").unwrap_or(image).to_string()
+    image.trim_prefix("docker://").to_string()
 }
 
 

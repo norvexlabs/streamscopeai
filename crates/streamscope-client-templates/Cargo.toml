@@ -12,6 +12,9 @@ serde_json = { workspace = true }
 yaml_serde = { workspace = true }
 toml = { workspace = true }
 handlebars = { workspace = true }
+# Never named in the code: turns on the stack check of handlebars' parser, which
+# is off by default on musl, windows-gnu and FreeBSD.
+pest = { workspace = true }
 thiserror = { workspace = true }
 utoipa = { workspace = true, optional = true }
 
@@ -24,6 +27,9 @@ openapi = ["dep:utoipa"]
 [dev-dependencies]
 proptest = "1"
 shlex = { workspace = true }
+
+[package.metadata.cargo-machete]
+ignored = ["pest"]
 
 [lints]
 workspace = true

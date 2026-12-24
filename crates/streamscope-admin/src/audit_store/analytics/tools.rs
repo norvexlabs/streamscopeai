@@ -40,7 +40,7 @@ const MAX_TOOLS: usize = 500;
 /// after aggregation). `summary` and `coverage` always reflect the period as a
 /// whole — narrowing them by the row filter would make headline counts
 /// tautological the moment a Risk filter is picked.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) async fn tool_inventory_impl(
     conn: &mut Scoped,
     tenant_id: Uuid,

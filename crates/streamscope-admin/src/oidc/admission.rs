@@ -446,7 +446,7 @@ pub async fn examine(pool: &Db, tenant: TenantId, app: AppRow, token: &str) -> R
             return Ok(checks);
         }};
     }
-    let token = token.trim().strip_prefix("Bearer ").unwrap_or(token.trim()).trim();
+    let token = token.trim().trim_prefix("Bearer ").trim();
     let proxy_url = try_resolve_public_url(pool, tenant.as_uuid(), PublicUrlKey::Proxy).await?;
     let mut db = pool.tenant(tenant).await.map_err(db_error)?;
     if !app.enabled {

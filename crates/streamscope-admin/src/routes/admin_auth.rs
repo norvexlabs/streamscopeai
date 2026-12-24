@@ -257,7 +257,7 @@ where
     let (kid_tenant, key) = session_verification_key(ring, token)?;
     let data = jsonwebtoken::decode::<T>(
         token,
-        &DecodingKey::from_secret(&key),
+        &DecodingKey::from_secret(&key).ok()?,
         &streamscope_jwt_validation(&kid_tenant),
     )
     .ok()?;
@@ -2260,7 +2260,7 @@ pub(crate) fn session_is_revoked(
 ///
 /// `admitted` proves the caller's address was judged for this tenant; a proof
 /// for the other scope is a fault of the sign-in path, and mints nothing.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn generate_jwt(
     ring: &Keyring,
     admitted: Admitted,
@@ -2294,7 +2294,7 @@ pub(crate) fn generate_jwt(
         exp: (now + chrono::Duration::hours(crate::settings::admin_settings().jwt_expiry_hours)).timestamp() as usize,
     };
 
-    jsonwebtoken::encode(&header, &claims, &EncodingKey::from_secret(&signing_key)).map_err(|e| {
+    EncodingKey::from_secret(&signing_key).and_then(|key| jsonwebtoken::encode(&header, &claims, &key)).map_err(|e| {
         tracing::error!("JWT encode: {e}");
         ApiError::internal("internal error")
     })
@@ -2569,7 +2569,7 @@ mod tests {
     /// with the `kid` a verifier will resolve it by.
     fn sign<T: Serialize>(secret: &str, signing_tenant: &str, claims: &T) -> String {
         let (header, key) = ring(secret).signing_header(signing_tenant);
-        jsonwebtoken::encode(&header, claims, &EncodingKey::from_secret(&key)).unwrap()
+        jsonwebtoken::encode(&header, claims, &EncodingKey::from_secret(&key).unwrap()).unwrap()
     }
 
     /// Decode a token this module just minted, resolving its key the way the
@@ -2579,7 +2579,7 @@ mod tests {
         let (tenant, key) = session_verification_key(&ring, token).expect("kid resolves");
         jsonwebtoken::decode::<AdminClaims>(
             token,
-            &DecodingKey::from_secret(&key),
+            &DecodingKey::from_secret(&key).unwrap(),
             &streamscope_jwt_validation(&tenant),
         )
         .expect("decode")
@@ -2595,7 +2595,7 @@ mod tests {
         };
         jsonwebtoken::decode::<AdminClaims>(
             token,
-            &DecodingKey::from_secret(&key),
+            &DecodingKey::from_secret(&key).unwrap(),
             &streamscope_jwt_validation(&tenant),
         )
         .is_ok()
@@ -2763,7 +2763,7 @@ mod tests {
         let check = |token: &str| {
             jsonwebtoken::decode::<SubsetSessionClaims>(
                 token,
-                &DecodingKey::from_secret(&key),
+                &DecodingKey::from_secret(&key).unwrap(),
                 &streamscope_jwt_validation(TENANT_A),
             )
         };
@@ -2864,7 +2864,7 @@ mod tests {
             jsonwebtoken::encode(
                 &jsonwebtoken::Header::default(),
                 &claims,
-                &EncodingKey::from_secret(&key),
+                &EncodingKey::from_secret(&key).unwrap(),
             )
                 .unwrap();
         assert!(!verify(&token, SECRET));
@@ -2880,7 +2880,7 @@ mod tests {
         let (tenant, key) = session_verification_key(&rotated, &token).expect("resolves");
         assert!(jsonwebtoken::decode::<AdminClaims>(
             &token,
-            &DecodingKey::from_secret(&key),
+            &DecodingKey::from_secret(&key).unwrap(),
             &streamscope_jwt_validation(&tenant),
         )
         .is_ok());

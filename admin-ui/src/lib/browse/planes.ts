@@ -18,6 +18,7 @@ import type { ActivityReach } from '#lib/deeplinks.js';
 import { AUDIT_FILTER_KEYS, CONSOLE_ONLY_AUDIT_KEYS, SESSIONS_FILTER_KEYS } from '#lib/deeplinks.js';
 import { PERIOD_FILTER_DEFAULTS, consoleScope, workspaceIdsQuery } from '#lib/scope.svelte.js';
 
+type SessionAnswer = components['schemas']['SessionAnswer'];
 type WebAuditLogEntry = components['schemas']['WebAuditLogEntry'];
 
 type PortalAuditQuery = NonNullable<paths['/api/v1/portal/audit']['get']['parameters']['query']>;
@@ -89,6 +90,9 @@ export interface BrowsePlane {
    *  the read failed. They name other users' sessions, so the portal never
    *  reads them: always empty there. */
   issues(id: string): Promise<CrossSessionIssue[] | null>;
+  /** What the experts' questions were answered about a session, or `null` when
+   *  the read failed. An administrator's: always empty on the portal. */
+  answers(id: string): Promise<SessionAnswer[] | null>;
   /** The activity explorer: where a read can start, how long a window it
    *  answers, and the read. */
   readonly activity: ActivityPlane;
@@ -216,6 +220,10 @@ export const consolePlane: BrowsePlane = {
     });
     return error ? null : (data?.items ?? []);
   },
+  answers: async (id) => {
+    const { data, error } = await adminApi.GET('/api/v1/admin/session-answers', { params: { query: { session_id: id, limit: 50 } } });
+    return error ? null : (data?.items ?? []);
+  },
   activity: {
     starts: ['user', 'client', 'key', 'model', 'server', 'tool', 'agent'],
     maxWindow: 31 * 24 * HOUR,
@@ -269,6 +277,7 @@ export const portalPlane: BrowsePlane = {
       params: { path: { request_id: requestId }, query: ws(workspaceId) },
     }),
   issues: async () => [],
+  answers: async () => [],
   activity: {
     starts: ['user'],
     maxWindow: 24 * HOUR,

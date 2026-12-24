@@ -885,7 +885,7 @@ fn client_requests_bypass(headers: &axum::http::HeaderMap) -> bool {
 ///
 /// Returns `None` — doing no work at all — when the alias binds no cache preset
 /// or the tenant's master switch is off.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn request_context(
     cache: &ResponseCache,
     config: &crate::config::TenantConfig,

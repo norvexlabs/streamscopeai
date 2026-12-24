@@ -81,82 +81,52 @@
 - id: CVE-2026-155441
   artifact: postgres
   package: krb5-libs
-  reason: "an authenticated attacker against kadmin, MIT krb5's administration server. The postgres image carries krb5-libs only for the GSSAPI client libraries postgres links (libgssapi_krb5, libkrb5, libkrb5support): it has no kadmind, no krb5kdc and no krb5-server package, and no binary in it links libkadm5srv or libkadm5clnt (ldd over every binary and library, checked 2026-12-21), so the vulnerable server code never runs. The shipped database also signs in with passwords only, never GSSAPI. 1.22.5-r0 drops the match and is in Alpine 3.24 and 3.25, but every official postgres 18 Alpine image still carries 1.22.4-r0 (18.7-alpine3.24 35e90594 and 18-alpine 8b91ad9f, checked 2026-12-21). Repin to the first official digest carrying 1.22.5"
+  reason: "an authenticated attacker against kadmin, MIT krb5's administration server. The postgres image carries krb5-libs only for the GSSAPI client libraries postgres links (libgssapi_krb5, libkrb5, libkrb5support): it has no kadmind, no krb5kdc and no krb5-server package. The one file that links libkadm5srv or libkadm5clnt is the KDC's own database plugin (kdb/db2.so), which only a KDC loads, and there is none (ldd over every binary and library, checked 2026-12-24), so the vulnerable server code never runs. The shipped database also signs in with passwords only, never GSSAPI. 1.22.5-r0 drops the match and is in Alpine 3.25, but the official image still carries 1.22.4-r0 (18.7-alpine3.25 8b91ad9f, the newest, checked 2026-12-24). Repin to the first official digest carrying 1.22.5"
   expires: 2027-01-25
-- id: CVE-2026-140044
-  artifact: postgres
-  package: busybox
-  reason: "busybox-extras-openrc's service starting BusyBox httpd as root with / as its document root, serving the filesystem on port 80. The postgres image carries neither busybox-extras nor OpenRC nor any init script, and nothing in it starts httpd: the scanner matches the busybox source package. 1.37.0-r32 drops the match and is out, but the official image still carries r31 (the pinned and newest 18.7-alpine3.24 digest, 35e90594, re-pinned 2026-12-16 for krb5-libs 1.22.4; alpine:3.24 itself, 3.24.4, ships r31) until Alpine's next 3.24 point release (checked 2026-12-16). Without one by this entry's expiry, repin to the alpine3.25 build (1.38.0-r9 drops this match)"
-  expires: 2027-02-08
-- id: CVE-2026-140044
-  artifact: postgres
-  package: busybox-binsh
-  reason: "busybox-extras-openrc's service starting BusyBox httpd as root with / as its document root, serving the filesystem on port 80. The postgres image carries neither busybox-extras nor OpenRC nor any init script, and nothing in it starts httpd: the scanner matches the busybox source package. 1.37.0-r32 drops the match and is out, but the official image still carries r31 (the pinned and newest 18.7-alpine3.24 digest, 35e90594, re-pinned 2026-12-16 for krb5-libs 1.22.4; alpine:3.24 itself, 3.24.4, ships r31) until Alpine's next 3.24 point release (checked 2026-12-16). Without one by this entry's expiry, repin to the alpine3.25 build (1.38.0-r9 drops this match)"
-  expires: 2027-02-08
-- id: CVE-2026-140044
-  artifact: postgres
-  package: ssl_client
-  reason: "busybox-extras-openrc's service starting BusyBox httpd as root with / as its document root, serving the filesystem on port 80. The postgres image carries neither busybox-extras nor OpenRC nor any init script, and nothing in it starts httpd: the scanner matches the busybox source package. 1.37.0-r32 drops the match and is out, but the official image still carries r31 (the pinned and newest 18.7-alpine3.24 digest, 35e90594, re-pinned 2026-12-16 for krb5-libs 1.22.4; alpine:3.24 itself, 3.24.4, ships r31) until Alpine's next 3.24 point release (checked 2026-12-16). Without one by this entry's expiry, repin to the alpine3.25 build (1.38.0-r9 drops this match)"
-  expires: 2027-02-08
 - id: CVE-2026-38753
   artifact: postgres
   package: busybox
-  reason: "a use-after-free in BusyBox awk's sub()/gsub(). In the postgres image awk runs only from the official entrypoint, one fixed program over /proc/self/mountinfo that calls neither sub() nor gsub(); nothing feeds awk a program or input an attacker chooses. 1.37.0-r34 drops the match, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-17), and the alpine3.25 build carries 1.38.0-r9, which Alpine fixes only in r10. Repin to the first official digest carrying the fix"
+  reason: "a use-after-free in BusyBox awk's sub()/gsub(). In the postgres image awk runs only from the official entrypoint, one fixed program over /proc/self/mountinfo that calls neither sub() nor gsub(); nothing feeds awk a program or input an attacker chooses. 1.38.0-r10 drops the match, but the alpine3.25 build of 18.7 the release pins, 8b91ad9f, carries 1.38.0-r9 and is the newest (checked 2026-12-24). Repin to the first official digest carrying the fix"
   expires: 2027-01-31
 - id: CVE-2026-38753
   artifact: postgres
   package: busybox-binsh
-  reason: "a use-after-free in BusyBox awk's sub()/gsub(). In the postgres image awk runs only from the official entrypoint, one fixed program over /proc/self/mountinfo that calls neither sub() nor gsub(); nothing feeds awk a program or input an attacker chooses. 1.37.0-r34 drops the match, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-17), and the alpine3.25 build carries 1.38.0-r9, which Alpine fixes only in r10. Repin to the first official digest carrying the fix"
+  reason: "a use-after-free in BusyBox awk's sub()/gsub(). In the postgres image awk runs only from the official entrypoint, one fixed program over /proc/self/mountinfo that calls neither sub() nor gsub(); nothing feeds awk a program or input an attacker chooses. 1.38.0-r10 drops the match, but the alpine3.25 build of 18.7 the release pins, 8b91ad9f, carries 1.38.0-r9 and is the newest (checked 2026-12-24). Repin to the first official digest carrying the fix"
   expires: 2027-01-31
 - id: CVE-2026-38753
   artifact: postgres
   package: ssl_client
-  reason: "a use-after-free in BusyBox awk's sub()/gsub(). In the postgres image awk runs only from the official entrypoint, one fixed program over /proc/self/mountinfo that calls neither sub() nor gsub(); nothing feeds awk a program or input an attacker chooses. 1.37.0-r34 drops the match, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-17), and the alpine3.25 build carries 1.38.0-r9, which Alpine fixes only in r10. Repin to the first official digest carrying the fix"
-  expires: 2027-01-31
-- id: CVE-2026-38754
-  artifact: postgres
-  package: busybox
-  reason: "a heap overflow in BusyBox ash's field splitting. In the postgres container /bin/sh (ash) runs only what the release and its installer fix, never text an attacker chooses: the Docker and VM shapes' start command (it reads STOWAGE_MEM_LIMIT_MB, an integer the installer writes, then execs the bash entrypoint), the healthcheck (a fixed `pg_isready -U streamscope`) and the installer's restore and swap scripts (fixed text; their arguments are the spec's role and database names; the backup reaches pg_restore on stdin and is never split by the shell). The Kubernetes chart runs pg_isready without a shell. 1.37.0-r33 drops the match, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-17). Repin to the first official digest carrying the fix"
-  expires: 2027-01-31
-- id: CVE-2026-38754
-  artifact: postgres
-  package: busybox-binsh
-  reason: "a heap overflow in BusyBox ash's field splitting. In the postgres container /bin/sh (ash) runs only what the release and its installer fix, never text an attacker chooses: the Docker and VM shapes' start command (it reads STOWAGE_MEM_LIMIT_MB, an integer the installer writes, then execs the bash entrypoint), the healthcheck (a fixed `pg_isready -U streamscope`) and the installer's restore and swap scripts (fixed text; their arguments are the spec's role and database names; the backup reaches pg_restore on stdin and is never split by the shell). The Kubernetes chart runs pg_isready without a shell. 1.37.0-r33 drops the match, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-17). Repin to the first official digest carrying the fix"
-  expires: 2027-01-31
-- id: CVE-2026-38754
-  artifact: postgres
-  package: ssl_client
-  reason: "a heap overflow in BusyBox ash's field splitting. In the postgres container /bin/sh (ash) runs only what the release and its installer fix, never text an attacker chooses: the Docker and VM shapes' start command (it reads STOWAGE_MEM_LIMIT_MB, an integer the installer writes, then execs the bash entrypoint), the healthcheck (a fixed `pg_isready -U streamscope`) and the installer's restore and swap scripts (fixed text; their arguments are the spec's role and database names; the backup reaches pg_restore on stdin and is never split by the shell). The Kubernetes chart runs pg_isready without a shell. 1.37.0-r33 drops the match, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-17). Repin to the first official digest carrying the fix"
+  reason: "a use-after-free in BusyBox awk's sub()/gsub(). In the postgres image awk runs only from the official entrypoint, one fixed program over /proc/self/mountinfo that calls neither sub() nor gsub(); nothing feeds awk a program or input an attacker chooses. 1.38.0-r10 drops the match, but the alpine3.25 build of 18.7 the release pins, 8b91ad9f, carries 1.38.0-r9 and is the newest (checked 2026-12-24). Repin to the first official digest carrying the fix"
   expires: 2027-01-31
 - id: CVE-2026-38755
   artifact: postgres
   package: busybox
-  reason: "a heap overflow in BusyBox ash's command evaluation, reached by crafted shell input. In the postgres container /bin/sh (ash) runs only what the release and its installer fix, never text an attacker chooses: the Docker and VM shapes' start command (it reads STOWAGE_MEM_LIMIT_MB, an integer the installer writes, then execs the bash entrypoint), the healthcheck (a fixed `pg_isready -U streamscope`) and the installer's restore and swap scripts (fixed text; the backup reaches pg_restore on stdin). The Kubernetes chart runs pg_isready without a shell. 1.37.0-r35 drops the match and is out, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-18), and the alpine3.25 build carries 1.38.0-r9. Repin to the first official digest carrying the fix"
+  reason: "a heap overflow in BusyBox ash's command evaluation, reached by crafted shell input. In the postgres container /bin/sh (ash) runs only what the release and its installer fix, never text an attacker chooses: the Docker and VM shapes' start command (it reads STOWAGE_MEM_LIMIT_MB, an integer the installer writes, then execs the bash entrypoint), the healthcheck (a fixed `pg_isready -U streamscope`) and the installer's restore and swap scripts (fixed text; the backup reaches pg_restore on stdin). The Kubernetes chart runs pg_isready without a shell. 1.38.0-r13 drops the match, but the alpine3.25 build of 18.7 the release pins, 8b91ad9f, carries 1.38.0-r9 and is the newest (checked 2026-12-24). Repin to the first official digest carrying the fix"
   expires: 2027-01-31
 - id: CVE-2026-38755
   artifact: postgres
   package: busybox-binsh
-  reason: "a heap overflow in BusyBox ash's command evaluation, reached by crafted shell input. In the postgres container /bin/sh (ash) runs only what the release and its installer fix, never text an attacker chooses: the Docker and VM shapes' start command (it reads STOWAGE_MEM_LIMIT_MB, an integer the installer writes, then execs the bash entrypoint), the healthcheck (a fixed `pg_isready -U streamscope`) and the installer's restore and swap scripts (fixed text; the backup reaches pg_restore on stdin). The Kubernetes chart runs pg_isready without a shell. 1.37.0-r35 drops the match and is out, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-18), and the alpine3.25 build carries 1.38.0-r9. Repin to the first official digest carrying the fix"
+  reason: "a heap overflow in BusyBox ash's command evaluation, reached by crafted shell input. In the postgres container /bin/sh (ash) runs only what the release and its installer fix, never text an attacker chooses: the Docker and VM shapes' start command (it reads STOWAGE_MEM_LIMIT_MB, an integer the installer writes, then execs the bash entrypoint), the healthcheck (a fixed `pg_isready -U streamscope`) and the installer's restore and swap scripts (fixed text; the backup reaches pg_restore on stdin). The Kubernetes chart runs pg_isready without a shell. 1.38.0-r13 drops the match, but the alpine3.25 build of 18.7 the release pins, 8b91ad9f, carries 1.38.0-r9 and is the newest (checked 2026-12-24). Repin to the first official digest carrying the fix"
   expires: 2027-01-31
 - id: CVE-2026-38755
   artifact: postgres
   package: ssl_client
-  reason: "a heap overflow in BusyBox ash's command evaluation, reached by crafted shell input. In the postgres container /bin/sh (ash) runs only what the release and its installer fix, never text an attacker chooses: the Docker and VM shapes' start command (it reads STOWAGE_MEM_LIMIT_MB, an integer the installer writes, then execs the bash entrypoint), the healthcheck (a fixed `pg_isready -U streamscope`) and the installer's restore and swap scripts (fixed text; the backup reaches pg_restore on stdin). The Kubernetes chart runs pg_isready without a shell. 1.37.0-r35 drops the match and is out, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-18), and the alpine3.25 build carries 1.38.0-r9. Repin to the first official digest carrying the fix"
+  reason: "a heap overflow in BusyBox ash's command evaluation, reached by crafted shell input. In the postgres container /bin/sh (ash) runs only what the release and its installer fix, never text an attacker chooses: the Docker and VM shapes' start command (it reads STOWAGE_MEM_LIMIT_MB, an integer the installer writes, then execs the bash entrypoint), the healthcheck (a fixed `pg_isready -U streamscope`) and the installer's restore and swap scripts (fixed text; the backup reaches pg_restore on stdin). The Kubernetes chart runs pg_isready without a shell. 1.38.0-r13 drops the match, but the alpine3.25 build of 18.7 the release pins, 8b91ad9f, carries 1.38.0-r9 and is the newest (checked 2026-12-24). Repin to the first official digest carrying the fix"
   expires: 2027-01-31
 - id: CVE-2026-124747
   artifact: postgres
   package: busybox
-  reason: "a heap overflow in BusyBox wget, resuming an FTP download from a server that lies about the file's size. Nothing in the postgres container runs wget: not the official entrypoint, the start command, the healthcheck (pg_isready), nor the installer's restore and swap scripts. 1.37.0-r35 drops the match and is out, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-18), and the alpine3.25 build carries 1.38.0-r9. Repin to the first official digest carrying the fix"
+  reason: "a heap overflow in BusyBox wget, resuming an FTP download from a server that lies about the file's size. Nothing in the postgres container runs wget: not the official entrypoint, the start command, the healthcheck (pg_isready), nor the installer's restore and swap scripts. 1.38.0-r12 drops the match, but the alpine3.25 build of 18.7 the release pins, 8b91ad9f, carries 1.38.0-r9 and is the newest (checked 2026-12-24). Repin to the first official digest carrying the fix"
   expires: 2027-01-31
 - id: CVE-2026-124747
   artifact: postgres
   package: busybox-binsh
-  reason: "a heap overflow in BusyBox wget, resuming an FTP download from a server that lies about the file's size. Nothing in the postgres container runs wget: not the official entrypoint, the start command, the healthcheck (pg_isready), nor the installer's restore and swap scripts. 1.37.0-r35 drops the match and is out, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-18), and the alpine3.25 build carries 1.38.0-r9. Repin to the first official digest carrying the fix"
+  reason: "a heap overflow in BusyBox wget, resuming an FTP download from a server that lies about the file's size. Nothing in the postgres container runs wget: not the official entrypoint, the start command, the healthcheck (pg_isready), nor the installer's restore and swap scripts. 1.38.0-r12 drops the match, but the alpine3.25 build of 18.7 the release pins, 8b91ad9f, carries 1.38.0-r9 and is the newest (checked 2026-12-24). Repin to the first official digest carrying the fix"
   expires: 2027-01-31
 - id: CVE-2026-124747
   artifact: postgres
   package: ssl_client
-  reason: "a heap overflow in BusyBox wget, resuming an FTP download from a server that lies about the file's size. Nothing in the postgres container runs wget: not the official entrypoint, the start command, the healthcheck (pg_isready), nor the installer's restore and swap scripts. 1.37.0-r35 drops the match and is out, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-18), and the alpine3.25 build carries 1.38.0-r9. Repin to the first official digest carrying the fix"
+  reason: "a heap overflow in BusyBox wget, resuming an FTP download from a server that lies about the file's size. Nothing in the postgres container runs wget: not the official entrypoint, the start command, the healthcheck (pg_isready), nor the installer's restore and swap scripts. 1.38.0-r12 drops the match, but the alpine3.25 build of 18.7 the release pins, 8b91ad9f, carries 1.38.0-r9 and is the newest (checked 2026-12-24). Repin to the first official digest carrying the fix"
   expires: 2027-01-31
 - id: GO-2026-7051
   artifact: os

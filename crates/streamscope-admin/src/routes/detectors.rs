@@ -99,13 +99,19 @@ pub enum DetectorUse {
         #[schema(required)]
         question: Option<String>,
     },
+    /// An expert asks it a question about each finished session.
+    SessionExpert { expert_id: Uuid, expert: String },
 }
 
 impl std::fmt::Display for DetectorUse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self::GuardrailCheck { profile_name, check, question, .. } = self;
-        write!(f, "{profile_name} / {check}")?;
-        question.as_ref().map_or(Ok(()), |name| write!(f, " / {name}"))
+        match self {
+            Self::GuardrailCheck { profile_name, check, question, .. } => {
+                write!(f, "{profile_name} / {check}")?;
+                question.as_ref().map_or(Ok(()), |name| write!(f, " / {name}"))
+            }
+            Self::SessionExpert { expert, .. } => write!(f, "the expert {expert}"),
+        }
     }
 }
 
@@ -315,11 +321,17 @@ async fn load_uses(conn: &mut Scoped, tenant_id: Uuid, ids: &[Uuid]) -> Result<V
     .fetch_all(&mut *conn)
     .await
     .map_err(failed("failed to load the uses of a detector"))?;
+    let experts = super::session_answers::experts_asking(conn, tenant_id)
+        .await
+        .map_err(failed("failed to load the uses of a detector"))?;
     Ok(rows
         .into_iter()
         .map(|(id, profile_id, profile_name, check, question)| {
             (id, DetectorUse::GuardrailCheck { profile_id, profile_name, check, question })
         })
+        .chain(experts.into_iter().filter(|e| ids.contains(&e.detector_id)).map(|e| {
+            (e.detector_id, DetectorUse::SessionExpert { expert_id: e.id, expert: e.axis })
+        }))
         .collect())
 }
 

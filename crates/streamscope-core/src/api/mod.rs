@@ -2168,7 +2168,7 @@ fn hosted_family(kind: &str) -> &str {
         Some(cut) if kind.as_bytes()[cut] == b'_' && is_date(&kind[cut + 1..]) => &kind[..cut],
         _ => kind,
     };
-    undated.strip_suffix("_preview").unwrap_or(undated)
+    undated.trim_suffix("_preview")
 }
 
 /// One tool definition [`ApiRequest::substitute_tools_noting`] replaced.

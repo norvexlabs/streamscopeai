@@ -12,7 +12,9 @@
   import Modal from '#lib/components/Modal.svelte';
   import ExpertCard from '#lib/components/experts/ExpertCard.svelte';
   import JudgeModelSelect from '#lib/components/experts/JudgeModelSelect.svelte';
-  import { EXPERT_INPUT_TYPES, EXPERT_OUTPUT_TYPES, inputTypeInfo, outputTypeInfo, expertTitle } from '#lib/colormaps/experts.js';
+  import SessionQuestionModal from '#lib/components/experts/SessionQuestionModal.svelte';
+  import SessionAnswersModal from '#lib/components/experts/SessionAnswersModal.svelte';
+  import { EXPERT_INPUT_TYPES, EXPERT_OUTPUT_TYPES, PROMPT_INPUT_TYPES, inputTypeInfo, outputTypeInfo, expertTitle } from '#lib/colormaps/experts.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import ProfilesManager from '#lib/components/policy/ProfilesManager.svelte';
 
@@ -40,6 +42,10 @@
   let expertMergeEnabled = $state(true);
   let savingExpert = $state(false);
   let confirmDelete = $state<AgentExpert | null>(null);
+
+  // An expert that asks a question: its form, and what was answered.
+  let asking = $state<{ saved: AgentExpert | null } | null>(null);
+  let answersOf = $state<AgentExpert | null>(null);
 
   // Prompt snippets tab
   let snippets = $state<PromptSnippet[]>([]);
@@ -288,11 +294,17 @@ For each proposed program you MUST explain:
     <div class="flex items-center justify-between gap-4 px-6 py-4 border-b border-(--border)">
       <div>
         <h3 class="text-sm font-semibold text-(--text-primary)">Expert definitions</h3>
-        <p class="text-xs text-(--text-secondary) mt-0.5">Each expert is one angle the analysis agent reviews conversations from: what it reads, what it looks for, and what it may propose. Switching one off stops it in every profile; the Profiles tab chooses which run on which workspaces.</p>
+        <p class="text-xs text-(--text-secondary) mt-0.5">Each expert is one angle the analysis agent reviews conversations from: what it reads, what it looks for, and what it may propose. One that asks a question has a decision model answer it about each finished session. Switching one off stops it in every profile; the Profiles tab chooses which run on which workspaces.</p>
       </div>
-      <button onclick={openCreateExpert} class="btn-primary shrink-0">
-        Create Expert
-      </button>
+      <div class="flex items-center gap-2 shrink-0">
+        <button
+          onclick={() => (asking = { saved: null })}
+          class="px-4 py-2 text-sm border border-(--border) text-(--text-primary) rounded-lg hover:bg-(--bg-elevated) transition-colors"
+        >Ask a question</button>
+        <button onclick={openCreateExpert} class="btn-primary">
+          Create Expert
+        </button>
+      </div>
     </div>
 
     {#if loading && experts.length === 0}
@@ -315,8 +327,13 @@ For each proposed program you MUST explain:
               />
             {/snippet}
             {#snippet actions()}
-              <button onclick={() => openEditExpert(e)} class="text-(--accent) hover:underline">Edit</button>
-              <button onclick={() => openMemory(e)} class="text-(--tag-violet-text) hover:underline">Memory</button>
+              {#if e.session_question}
+                <button onclick={() => (asking = { saved: e })} class="text-(--accent) hover:underline">Edit</button>
+                <button onclick={() => (answersOf = e)} class="text-(--accent) hover:underline">Answers</button>
+              {:else}
+                <button onclick={() => openEditExpert(e)} class="text-(--accent) hover:underline">Edit</button>
+                <button onclick={() => openMemory(e)} class="text-(--tag-violet-text) hover:underline">Memory</button>
+              {/if}
               <button onclick={() => (confirmDelete = e)} class="ml-auto text-(--error) hover:underline">Delete</button>
             {/snippet}
           </ExpertCard>
@@ -481,13 +498,24 @@ For each proposed program you MUST explain:
   open={confirmDelete !== null}
   title="Delete expert"
   message={confirmDelete
-    ? `Delete “${expertTitle(confirmDelete.axis)}”? Its prompt and its memory go with it.${confirmDelete.is_builtin ? ' It is built in and stays deleted: restarts and upgrades do not bring it back.' : ''}`
+    ? `Delete “${expertTitle(confirmDelete.axis)}”? ${confirmDelete.session_question ? 'Its answers go with it. The question stays.' : 'Its prompt and its memory go with it.'}${confirmDelete.is_builtin ? ' It is built in and stays deleted: restarts and upgrades do not bring it back.' : ''}`
     : ''}
   confirmLabel="Delete"
   destructive
   onconfirm={removeExpert}
   oncancel={() => (confirmDelete = null)}
 />
+
+{#if asking}
+  <SessionQuestionModal
+    saved={asking.saved}
+    onclose={() => (asking = null)}
+    onsaved={async () => { asking = null; await loadData(); }}
+  />
+{/if}
+{#if answersOf}
+  <SessionAnswersModal expert={answersOf} onclose={() => (answersOf = null)} />
+{/if}
 
 <!-- Memory Modal -->
 <Modal open={showMemoryModal} title="Expert Memory: {memoryExpertAxis}" onclose={() => showMemoryModal = false}>
@@ -556,7 +584,7 @@ For each proposed program you MUST explain:
       <div>
         <span class="block text-sm text-(--text-secondary) mb-1">Reads</span>
         <div class="space-y-1 px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border)">
-          {#each EXPERT_INPUT_TYPES as t (t)}
+          {#each PROMPT_INPUT_TYPES as t (t)}
             <label class="flex items-center gap-2 text-sm text-(--text-primary)" title={inputTypeInfo(t).hint}>
               <input type="checkbox" checked={expertInputType.includes(t)}
                 onchange={(e) => { expertInputType = (e.target as HTMLInputElement).checked ? [...expertInputType, t] : expertInputType.filter((x) => x !== t); }} />

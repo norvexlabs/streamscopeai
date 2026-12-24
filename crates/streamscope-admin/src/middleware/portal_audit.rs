@@ -183,7 +183,7 @@ pub async fn portal_audit_mw(
     resp
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn write_portal_audit(
     pool: &crate::db::Db,
     user: &PortalUser,

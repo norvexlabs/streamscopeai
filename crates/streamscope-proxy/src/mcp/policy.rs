@@ -544,7 +544,7 @@ fn own_tool_decision(
     PolicyDecision::Allow(classified.or_else(|| tool_id.is_some().then(|| synthetic_unknown(tool_id, profile_id))))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn finish_uri_decision(
     scoped: &[&Rule],
     resolver: &ResourceReadResolver<'_>,

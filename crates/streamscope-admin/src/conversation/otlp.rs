@@ -1268,7 +1268,7 @@ struct ModelCall {
 }
 
 impl ModelCall {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn span(
         self,
         trace: &Trace<'_>,

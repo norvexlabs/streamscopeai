@@ -22,7 +22,7 @@
 # The sandboxed Python that runs transform scripts, compiled ahead of time and embedded in
 # the binary (crates/streamscope-sandbox). The stage is the same, line for line, in both
 # images' Dockerfiles, so BuildKit builds it once.
-FROM rust:1.99-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS sandbox-module
+FROM rust:1.100-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS sandbox-module
 WORKDIR /sandbox
 COPY crates/streamscope-sandbox/build-module.sh ./
 COPY crates/streamscope-sandbox/guest guest
@@ -30,11 +30,11 @@ COPY crates/streamscope-sandbox/builder builder
 COPY crates/streamscope-sandbox/src/engine_config.rs src/
 RUN mkdir module && ./build-module.sh
 
-FROM rust:1.99-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS builder
+FROM rust:1.100-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS builder
 
-RUN rustup component add clippy && cargo install cargo-audit && \
-    cargo install cargo-about --locked --version 0.9.2 --features cli && \
-    cargo install cargo-cyclonedx --locked --version 0.5.9
+RUN rustup component add clippy && cargo install cargo-audit --locked --version 0.23.0 && \
+    cargo install cargo-about --locked --version 0.9.3 --features cli && \
+    cargo install cargo-cyclonedx --locked --version 0.5.10
 
 # musl toolchain for the static admin and `ssai` CLI builds (aws-lc-rs needs
 # cmake + clang to compile for the musl target), and mingw-w64 for the CLI's
@@ -163,29 +163,13 @@ RUN cargo clippy -p streamscope-cli --all-targets --target x86_64-pc-windows-gnu
 RUN cargo clippy -p streamscope-cli --all-targets --target x86_64-unknown-freebsd -- -D warnings
 
 # Vulnerability audit — fail build on known advisories.
-# RUSTSEC-2023-0071: rsa timing sidechannel — transitive via sqlx-mysql (not used, no fix available).
-# RUSTSEC-2026-0097: rand unsoundness with custom logger — pulled by tungstenite + sqlx-postgres,
-#   not exploitable in the gateway's logger setup, no fixed version yet.
+# RUSTSEC-2023-0071: rsa timing sidechannel — private-key operations only, no fix available. It comes
+#   only through openidconnect, which verifies an IdP's signatures with public keys.
 # RUSTSEC-2026-0194 / RUSTSEC-2026-0195: quick-xml 0.26 parsing DoS — transitive via the OPTIONAL
 #   pprof feature's inferno (flamegraph SVG writer), never compiled into release binaries and fed
 #   only self-generated XML. Fix bar is quick-xml >=0.41; no inferno release reaches it yet
 #   (0.12.6 pins ^0.39) — drop the ignores when inferno adopts >=0.41.
-# RUSTSEC-2026-0387: crypto-bigint timing variability — 0.7 is on the fixed release; 0.5.5 comes
-#   only through openidconnect 4.0.1 (latest) → p256/p384 0.13, which verify an IdP's signatures over
-#   public keys and data, never a secret. Drop the ignore when openidconnect moves to p256 0.14.
-# RUSTSEC-2026-0459: bundled SQLite < 3.54 returns uninitialized page-cache memory for a crafted
-#   database + `-wal` pair. Only the proxy links SQLite, and it opens only the outbox files it writes
-#   in its own data directory: planting a pair there already takes the proxy's own write access.
-#   Fix bar is libsqlite3-sys >=0.39; sqlx-sqlite 0.9.0 (latest) pins <0.38 — drop the ignore when
-#   sqlx allows it.
-# RUSTSEC-2026-0620: curve25519-dalek 4.1.3 multiplies scalars wrongly in its AVX-512 IFMA backend,
-#   which its build script compiles only under a nightly rustc (`cfg(nightly)`); every image builds
-#   with stable Rust, so the backend is not in the binary. It comes only through openidconnect 4.0.1
-#   (latest) → ed25519-dalek 2.2 (curve25519-dalek ^4). Fix bar is >=5.1.0 — drop the ignore when
-#   openidconnect reaches it.
-RUN cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0097 \
-    --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0459 \
-    --ignore RUSTSEC-2026-0620 && \
+RUN cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 && \
     cargo audit --file crates/streamscope-sandbox/guest/Cargo.lock
 
 # The gate marker: written only once every check above passed. Its content is
@@ -371,7 +355,7 @@ RUN mkdir /macos /macos-sbom /windows && a=/tmp/streamscope-cli-artifacts && \
             /windows/ssai-windows-x86_64.exe; \
     fi && rm -rf "$a"
 
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 # The gate: this image cannot be produced unless `checks` built — see the top of
 # this file.
@@ -385,14 +369,15 @@ COPY --from=sbom /streamscopeai-admin.cdx.json /streamscopeai-scripts.cdx.json /
 LABEL org.opencontainers.image.title="Streamscope AI control plane" \
       org.opencontainers.image.source="https://github.com/norvexlabs/streamscopeai" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \
-      org.opencontainers.image.base.name="docker.io/library/alpine:3.24.4"
+      org.opencontainers.image.base.name="docker.io/library/alpine:3.25.1"
 
-# zlib 1.4, OpenSSL 3.5.10 and BusyBox 1.37.0-r34: the pinned base carries zlib 1.3.2 (critical
-# CVE-2026-4738), OpenSSL 3.5.9-r0 (high CVE-2026-107493, -107494, -121482, -124709, -84786 and
-# more) and BusyBox 1.37.0-r31 (high CVE-2026-140044, -38753, -38754), which the release audit
-# refuses. A base digest carrying all three makes these requirements a no-op.
+# zlib 1.4, OpenSSL 3.5.10 and BusyBox 1.38.0-r13, whatever the pinned base carries: the release
+# audit refuses older ones (zlib's critical CVE-2026-4738; OpenSSL's high CVE-2026-107493, -107494,
+# -121482, -124709, -84786 and more; BusyBox's high CVE-2026-38753, -38755, -124747). alpine:3.25.1
+# carries BusyBox 1.38.0-r9. A new Alpine release restarts these numbers: a floor of the last one
+# is met by a base that still has the flaw.
 RUN apk add --no-cache ca-certificates curl 'zlib>=1.4' 'libssl3>=3.5.10-r0' 'libcrypto3>=3.5.10-r0' \
-    'busybox>=1.37.0-r34' 'busybox-binsh>=1.37.0-r34' 'ssl_client>=1.37.0-r34'
+    'busybox>=1.38.0-r13' 'busybox-binsh>=1.38.0-r13' 'ssl_client>=1.38.0-r13'
 
 # Fixed uid/gid 65532 so the runtime user is identical and numeric across every
 # deployment target (compose, Kairos VM, Kubernetes runAsUser). Keep it identical

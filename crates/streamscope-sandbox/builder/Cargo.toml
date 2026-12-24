@@ -9,4 +9,4 @@ license = "AGPL-3.0-only"
 [workspace]
 
 [dependencies]
-wasmtime = { version = "=51.0.2", default-features = false, features = ["cranelift", "runtime", "parallel-compilation", "std"] }
+wasmtime = { version = "=52.0.1", default-features = false, features = ["cranelift", "runtime", "parallel-compilation", "std"] }

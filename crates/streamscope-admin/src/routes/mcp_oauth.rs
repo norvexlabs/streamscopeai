@@ -2976,7 +2976,7 @@ async fn token_refresh(
 /// is what lets a replayed refresh token retire everything descended from the
 /// same consent instead of only itself — see
 /// [`super::oauth_common::retire_chain_on_reuse`].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn mint_refresh_token(
     tenant_id: Uuid,
     db: &mut Scoped,

@@ -385,7 +385,7 @@ fn parse_auth_mode(mode: &str) -> Result<McpAuthMode, ApiError> {
 /// and the patch doesn't change it, the OAuth fields are allowed; if the
 /// patch flips to `per_user_oauth`, the operator must supply the missing
 /// fields.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn validate_oauth_client_shape(
     effective_auth_mode: Option<&str>,
     issuer_url: Option<&str>,

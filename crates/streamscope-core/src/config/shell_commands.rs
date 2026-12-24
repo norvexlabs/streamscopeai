@@ -301,7 +301,7 @@ impl Reader {
 
     fn end_word(&mut self) {
         if let Some(word) = self.word.take() {
-            let mut text = String::from_utf8_lossy(&word.text).into_owned();
+            let mut text = String::from_utf8_lossy_owned(word.text);
             if word.quoted && word.spaced {
                 text.insert(0, TEXT);
             }
@@ -421,7 +421,7 @@ fn substitution_end(bytes: &[u8], from: usize, ends: &mut Ends) -> Option<usize>
 /// a shift (`1 << 2`).
 fn heredoc_end(bytes: &[u8], from: usize) -> Option<String> {
     let rest = bytes.get(from..)?;
-    let rest = rest.strip_prefix(b"-").unwrap_or(rest);
+    let rest = rest.trim_prefix(b"-");
     let word: String = rest
         .iter()
         .skip_while(|b| **b == b' ')

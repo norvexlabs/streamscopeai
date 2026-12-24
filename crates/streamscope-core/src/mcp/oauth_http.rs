@@ -45,6 +45,11 @@ pub enum OauthHttpError {
 
 use streamscope_mcp_auth::ssrf::Egress;
 
+/// Without the endpoint's URL, which may hold a credential: the text goes to the log.
+fn transport(e: reqwest::Error) -> OauthHttpError {
+    OauthHttpError::Transport(e.without_url().to_string())
+}
+
 /// An [`AsyncHttpClient`] over a guarded `reqwest` client.
 ///
 /// The client is supplied by the caller rather than built here: the proxy
@@ -91,14 +96,14 @@ impl<'c> AsyncHttpClient<'c> for GuardedOauthHttpClient {
             // somewhere neither layer vetted.
             let mut req: reqwest::Request = request
                 .try_into()
-                .map_err(|e: reqwest::Error| OauthHttpError::Transport(e.to_string()))?;
+                .map_err(transport)?;
             *req.timeout_mut() = self.timeout;
 
             let resp = self
                 .client
                 .execute(req)
                 .await
-                .map_err(|e| OauthHttpError::Transport(e.to_string()))?;
+                .map_err(transport)?;
 
             // The `oauth2` error vocabulary keeps the RFC 6749 error code but
             // not the HTTP status, and an IdP behind a broken load balancer
@@ -125,9 +130,7 @@ impl<'c> AsyncHttpClient<'c> for GuardedOauthHttpClient {
                     crate::http_body::CappedReadError::Oversized { .. } => {
                         OauthHttpError::BodyTooLarge(MAX_TOKEN_RESPONSE_BYTES)
                     }
-                    crate::http_body::CappedReadError::Transport(t) => {
-                        OauthHttpError::Transport(t.to_string())
-                    }
+                    crate::http_body::CappedReadError::Transport(t) => transport(t),
                 })?;
             builder
                 .body(body.to_vec())
@@ -293,6 +296,13 @@ mod tests {
             .uri(uri)
             .body(b"grant_type=refresh_token".to_vec())
             .expect("well-formed request")
+    }
+
+    #[tokio::test]
+    async fn a_failed_connection_is_told_without_the_endpoints_url() {
+        // Port 9 of this machine: nothing listens there.
+        let refused = client(list_every_private_address()).call(post("http://127.0.0.1:9/token?key=s3cret")).await.unwrap_err();
+        assert_matches!(&refused, OauthHttpError::Transport(told) if !told.contains("s3cret"));
     }
 
     /// IP literals never reach the resolver, so layer 1 is the only thing

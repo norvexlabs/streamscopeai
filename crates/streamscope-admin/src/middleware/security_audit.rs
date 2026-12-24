@@ -238,7 +238,7 @@ fn redact_path(template: Option<&str>, raw_path: &str) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn write_security_audit(
     pool: &crate::db::Db,
     tenant_slug: Option<&str>,

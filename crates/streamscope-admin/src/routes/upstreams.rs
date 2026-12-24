@@ -17,6 +17,7 @@ use utoipa::{IntoParams, ToSchema};
 use crate::db::tenant::{Scoped, TenantConn};
 use streamscope_core::config::model_map::Provider;
 use streamscope_core::config::upstream_transport::{SignInBackend, UpstreamTransport};
+use streamscope_core::credential_header::CredentialHeader;
 use streamscope_core::pricing::{Currency, Rate, Rates, Unit};
 use streamscope_core::proxy::adaptive_concurrency::ItlTarget;
 use streamscope_core::proxy::routing::ModelCapabilities as Caps;
@@ -4378,10 +4379,10 @@ pub(super) async fn probe_upstream_liveness(
             transport,
         };
         req = match endpoint.stored_credential_header_classified().await {
-            Ok(Some((name, value))) => req.header(name, value),
+            Ok(Some((name, value))) => req.credential_header(name, &value),
             Ok(None) => {
                 for (name, value) in protocol_credential_headers(k, upstream_api_format) {
-                    req = req.header(name, value);
+                    req = req.credential_header(name, &value);
                 }
                 req
             }
@@ -4631,12 +4632,12 @@ async fn fetch_models_json(
             transport,
         };
         req = match endpoint.stored_credential_header().await {
-            Ok(Some((name, value))) => req.header(name, value),
+            Ok(Some((name, value))) => req.credential_header(name, &value),
             // Anthropic reaches this arm only on a transport that owns its URL
             // (Bedrock/Vertex), which serves a different list under a different
             // credential entirely — its own `fetch_anthropic_models` handles the
             // direct API, headers and pagination included.
-            Ok(None) => req.header("Authorization", format!("Bearer {k}")),
+            Ok(None) => req.bearer_credential(k),
             Err(e) => {
                 return Err(ApiError::bad_gateway(format!(
                     "{} did not issue a token for this server's credential: {}",
@@ -4738,7 +4739,7 @@ async fn fetch_gemini_models(
             .get(url)
             .timeout(streamscope_core::settings::core_settings().upstream_probe_timeout);
         if let Some(k) = key {
-            req = req.header("x-goog-api-key", k);
+            req = req.credential_header("x-goog-api-key", k);
         }
         let resp = req.send().await.map_err(|e| {
             if let Some(refused) = egress_refusal(&e) {
@@ -4836,7 +4837,7 @@ async fn fetch_anthropic_models(
             .timeout(streamscope_core::settings::core_settings().upstream_probe_timeout);
         if let Some(k) = key {
             req = req
-                .header("x-api-key", k)
+                .credential_header("x-api-key", k)
                 .header(
                     "anthropic-version",
                     streamscope_core::proxy::client::ANTHROPIC_API_VERSION,
@@ -4937,7 +4938,7 @@ async fn discover_ollama_native(
     api_key: Option<&str>,
 ) -> Result<Option<Vec<DiscoveredModel>>, ApiError> {
     let base = base_url.trim_end_matches('/');
-    let root = base.strip_suffix("/v1").unwrap_or(base);
+    let root = base.trim_suffix("/v1");
     provider_url_refusal(root)?;
     let client = upstream_probe_client().map_err(|e| {
         tracing::error!("build model-discovery client: {e}");
@@ -4948,7 +4949,7 @@ async fn discover_ollama_native(
             .get(format!("{root}{path}"))
             .timeout(streamscope_core::settings::core_settings().upstream_probe_timeout);
         if let Some(k) = api_key.filter(|k| !k.is_empty()) {
-            req = req.bearer_auth(k);
+            req = req.bearer_credential(k);
         }
         req
     };
@@ -5241,7 +5242,7 @@ fn parse_gemini_models(body: &serde_json::Value) -> Vec<DiscoveredModel> {
             arr.iter()
                 .filter_map(|m| {
                     let raw = m.get("name")?.as_str()?;
-                    let id = raw.strip_prefix("models/").unwrap_or(raw).to_string();
+                    let id = raw.trim_prefix("models/").to_string();
                     if id.is_empty() {
                         return None;
                     }

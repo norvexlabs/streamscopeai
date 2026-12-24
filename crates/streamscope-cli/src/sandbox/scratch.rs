@@ -497,7 +497,7 @@ fn unescape_octal(field: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8_lossy_owned(out)
 }
 
 #[cfg(all(test, unix))]

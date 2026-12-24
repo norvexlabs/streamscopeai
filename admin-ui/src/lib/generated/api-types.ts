@@ -3711,6 +3711,59 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/session-answers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_session_answers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/session-answers/actions/try": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask a question about one session the way an expert asks it: the same text,
+         *     the same request, the same time to answer. It records no answer and raises no
+         *     alert; as a POST it is audited like any other action.
+         */
+        post: operations["try_session_question"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/session-answers/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["summarize_session_answers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/sessions": {
         parameters: {
             query?: never;
@@ -7345,6 +7398,25 @@ export interface components {
             id: string;
             name: string;
         };
+        /**
+         * @description Why there is no answer about a session.
+         * @enum {string}
+         */
+        AnswerCause: "too_long" | "rejected" | "no_answer" | "timeout" | "unreadable" | "failed" | "away" | "session";
+        /** @description The probability of one possible answer. */
+        AnswerShare: {
+            /** @description An option's name, a level's text, or `yes`. */
+            answer: string;
+            /** @description Whether it counts as a finding. */
+            counts: boolean;
+            /** Format: float */
+            probability: number;
+        };
+        /**
+         * @description What an answer says of a session.
+         * @enum {string}
+         */
+        AnswerStatus: "flagged" | "clean" | "partly_read" | "not_judged" | "waiting";
         /**
          * @description How a question is answered, and which answers count as a finding. The
          *     probability used is the sum over those that count.
@@ -11147,8 +11219,10 @@ export interface components {
             merge_enabled?: boolean;
             model_override?: string | null;
             output_types?: string[] | null;
-            prompt: string;
+            /** @description Required, except with `session_question`. */
+            prompt?: string;
             prompt_snippets?: string[] | null;
+            session_question?: components["schemas"]["SessionQuestionSettings"] | null;
         };
         CreateExpertResponse: {
             axis: string;
@@ -12120,6 +12194,12 @@ export interface components {
             question: string | null;
             /** @enum {string} */
             type: "guardrail_check";
+        } | {
+            expert: string;
+            /** Format: uuid */
+            expert_id: string;
+            /** @enum {string} */
+            type: "session_expert";
         };
         DeviceAuthorizationRequest: {
             /** @description Must be [`CLI_CLIENT_ID`]. */
@@ -13683,6 +13763,7 @@ export interface components {
             output_types: string[];
             prompt: string;
             prompt_snippets: string[];
+            session_question: components["schemas"]["SessionQuestionResponse"] | null;
             /** Format: int64 */
             sessions_analyzed: number;
             /** Format: date-time */
@@ -18535,7 +18616,10 @@ export interface components {
                 /** @description What the model is asked, in plain words. */
                 instructions: string;
                 name: string;
-                /** @description What asks it now. A check that is off is not here. */
+                /**
+                 * @description What asks it now. A check that is off is not here; an expert is, on or
+                 *     off.
+                 */
                 used_by: components["schemas"]["QuestionUse"][];
             }[];
             /** Format: int64 */
@@ -18657,6 +18741,69 @@ export interface components {
                 is_builtin: boolean;
                 /** Format: date-time */
                 last_used_at?: string | null;
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
+        OffsetPage_SessionAnswer: {
+            has_more: boolean;
+            items: {
+                cause: components["schemas"]["AnswerCause"] | null;
+                detector_name: string;
+                /** Format: int64 */
+                duration_ms: number | null;
+                expert: string;
+                /** Format: uuid */
+                expert_id: string;
+                /**
+                 * Format: float
+                 * @description The threshold when it was asked.
+                 */
+                flag_from: number;
+                /** Format: int64 */
+                input_tokens: number | null;
+                instructions: string;
+                /** Format: date-time */
+                judged_at: string;
+                /** @description The name the model gave itself. */
+                model: string | null;
+                /**
+                 * Format: float
+                 * @description The probability of the answers that count.
+                 */
+                probability: number | null;
+                /** @description The question as it was asked: it may have been edited since. */
+                question_name: string;
+                /** Format: uuid */
+                session_id: string;
+                /** @description How the session began. */
+                session_title: string | null;
+                /**
+                 * @description The session went on after it was read: it is asked about again once it
+                 *     is finished.
+                 */
+                session_went_on: boolean;
+                /**
+                 * Format: float
+                 * @description The share of the session that was sent, 1 when it was whole.
+                 */
+                share_read: number | null;
+                /** @description Each possible answer's probability, in the question's order. */
+                shares: components["schemas"]["AnswerShare"][];
+                status: components["schemas"]["AnswerStatus"];
             }[];
             /** Format: int64 */
             limit: number;
@@ -21478,6 +21625,11 @@ export interface components {
             gateway_replicas: number;
             max_wait?: components["schemas"]["DeploymentMs"] | null;
         };
+        /**
+         * @description The alert a flagged session raises.
+         * @enum {string}
+         */
+        QuestionAlert: "minor" | "major";
         /** @description A question to try, saved or not. */
         QuestionDraft: {
             answer: components["schemas"]["Answers"];
@@ -21491,7 +21643,10 @@ export interface components {
             /** @description What the model is asked, in plain words. */
             instructions: string;
             name: string;
-            /** @description What asks it now. A check that is off is not here. */
+            /**
+             * @description What asks it now. A check that is off is not here; an expert is, on or
+             *     off.
+             */
             used_by: components["schemas"]["QuestionUse"][];
         };
         /** @description What a decision model answers about one text. */
@@ -21514,6 +21669,12 @@ export interface components {
             profile_name: string;
             /** @enum {string} */
             type: "guardrail_check";
+        } | {
+            expert: string;
+            /** Format: uuid */
+            expert_id: string;
+            /** @enum {string} */
+            type: "session_expert";
         };
         /**
          * @description One existing key the caller can reuse instead of minting a fresh one. The
@@ -23078,6 +23239,60 @@ export interface components {
          * @enum {string}
          */
         SessionAlertFilter: "major" | "minor" | "info" | "major_or_minor";
+        /** @description What an expert's question was answered about a session. */
+        SessionAnswer: {
+            cause: components["schemas"]["AnswerCause"] | null;
+            detector_name: string;
+            /** Format: int64 */
+            duration_ms: number | null;
+            expert: string;
+            /** Format: uuid */
+            expert_id: string;
+            /**
+             * Format: float
+             * @description The threshold when it was asked.
+             */
+            flag_from: number;
+            /** Format: int64 */
+            input_tokens: number | null;
+            instructions: string;
+            /** Format: date-time */
+            judged_at: string;
+            /** @description The name the model gave itself. */
+            model: string | null;
+            /**
+             * Format: float
+             * @description The probability of the answers that count.
+             */
+            probability: number | null;
+            /** @description The question as it was asked: it may have been edited since. */
+            question_name: string;
+            /** Format: uuid */
+            session_id: string;
+            /** @description How the session began. */
+            session_title: string | null;
+            /**
+             * @description The session went on after it was read: it is asked about again once it
+             *     is finished.
+             */
+            session_went_on: boolean;
+            /**
+             * Format: float
+             * @description The share of the session that was sent, 1 when it was whole.
+             */
+            share_read: number | null;
+            /** @description Each possible answer's probability, in the question's order. */
+            shares: components["schemas"]["AnswerShare"][];
+            status: components["schemas"]["AnswerStatus"];
+        };
+        /** @description How many sessions had each result, for one expert. */
+        SessionAnswersSummary: {
+            /**
+             * @description One for each wording of the question asked in that time, the latest
+             *     first: two wordings are two questions.
+             */
+            wordings: components["schemas"]["WordingSummary"][];
+        };
         /** @description The session a session is linked to, and how. */
         SessionLink: {
             evidence: components["schemas"]["SessionLinkEvidence"];
@@ -23105,6 +23320,57 @@ export interface components {
          * @enum {string}
          */
         SessionLinkage: "has_children" | "has_parent" | "unlinked" | "top_level" | "by_run";
+        /** @description What an expert asks about each finished session. */
+        SessionQuestionResponse: {
+            alert: components["schemas"]["QuestionAlert"] | null;
+            /** Format: uuid */
+            detector_id: string;
+            detector_name: string;
+            /** Format: float */
+            flag_from: number;
+            /** Format: int32 */
+            max_bytes: number;
+            /** Format: uuid */
+            question_id: string;
+            question_name: string;
+        };
+        /** @description What an expert asks about each finished session, replaced whole. */
+        SessionQuestionSettings: {
+            alert?: components["schemas"]["QuestionAlert"] | null;
+            /**
+             * Format: uuid
+             * @description A detector of the type `decision`.
+             */
+            detector_id: string;
+            /**
+             * Format: float
+             * @description The probability from which the answer is a finding: over 0, up to 1.
+             */
+            flag_from: number;
+            /**
+             * Format: int32
+             * @description The most of a session that is sent, in bytes: 1,024 to 1,048,576. The
+             *     middle of a longer one is left out. Default 32,768. No more than the model
+             *     reads: some drop the rest and say nothing of it.
+             */
+            max_bytes?: number | null;
+            /** Format: uuid */
+            question_id: string;
+        };
+        /** @description What a trial found. Nothing of it is kept. */
+        SessionQuestionTrial: {
+            cause: components["schemas"]["AnswerCause"] | null;
+            /** Format: int64 */
+            duration_ms: number;
+            /** @description Why there is no answer, sanitized. */
+            error: string | null;
+            /** Format: float */
+            probability: number | null;
+            /** Format: float */
+            share_read: number;
+            shares: components["schemas"]["AnswerShare"][];
+            status: components["schemas"]["AnswerStatus"];
+        };
         /** @description The `ssai run` a session belongs to: the one its latest turn was sent from. */
         SessionRun: {
             attestation?: components["schemas"]["RecordedAttestation"] | null;
@@ -25149,6 +25415,7 @@ export interface components {
                 output_types: string[];
                 prompt: string;
                 prompt_snippets: string[];
+                session_question: components["schemas"]["SessionQuestionResponse"] | null;
                 /** Format: int64 */
                 sessions_analyzed: number;
                 /** Format: date-time */
@@ -26487,6 +26754,13 @@ export interface components {
             /** Format: int64 */
             total_translated: number;
         };
+        /** @description Body for `POST /api/v1/admin/session-answers/actions/try`. */
+        TrySessionQuestionRequest: {
+            /** Format: uuid */
+            session_id: string;
+            /** @description Saved or not. */
+            session_question: components["schemas"]["SessionQuestionSettings"];
+        };
         TurnMetadata: {
             /** @description Typed audit badges for this turn — same shape as `AuditLogEntry::badges`. */
             badges: components["schemas"]["AuditBadge"][];
@@ -26782,6 +27056,7 @@ export interface components {
             output_types?: string[] | null;
             prompt?: string | null;
             prompt_snippets?: string[] | null;
+            session_question?: components["schemas"]["SessionQuestionSettings"] | null;
         };
         /** @description A partial update. An absent field is kept. */
         UpdateExportDestinationRequest: {
@@ -28037,6 +28312,26 @@ export interface components {
         };
         WipeResponse: {
             status: string;
+        };
+        WordingSummary: {
+            /** Format: int64 */
+            clean: number;
+            /** Format: int64 */
+            flagged: number;
+            instructions: string;
+            /** Format: date-time */
+            last_judged_at: string;
+            /** Format: int64 */
+            not_judged: number;
+            /**
+             * Format: int64
+             * @description Not flagged, and read only in part: in no rate.
+             */
+            partly_read: number;
+            question_digest: string;
+            question_name: string;
+            /** Format: int64 */
+            waiting: number;
         };
         Workspace: {
             /**
@@ -34509,7 +34804,7 @@ export interface operations {
                     "application/json": components["schemas"]["StatusMessageResponse"];
                 };
             };
-            /** @description The override is not a model the agent can use */
+            /** @description The override is not a model the agent can use, or a field is not one this kind of expert has */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -41451,7 +41746,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Created. Nothing asks it until a guardrail profile does */
+            /** @description Created. Nothing asks it until a guardrail profile or an expert does */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -41638,7 +41933,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description A check that is on asks it (`question_in_use`); the message names every use */
+            /** @description A check that is on, or an expert, asks it (`question_in_use`); the message names every use */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -41674,7 +41969,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Updated: every check that asks it asks the new wording */
+            /** @description Updated: every check and expert that asks it asks the new wording */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -43597,6 +43892,189 @@ export interface operations {
             };
             /** @description Live key not found for that account */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_session_answers: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return (default 50, max 200). */
+                limit?: number;
+                /** @description Number of items to skip. */
+                offset?: number;
+                /** @description The answers on one session. */
+                session_id?: string;
+                /** @description The answers to one expert's question. */
+                expert_id?: string;
+                status?: components["schemas"]["AnswerStatus"];
+                /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
+                workspace_ids?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What the experts' questions were answered about sessions, the latest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_SessionAnswer"];
+                };
+            };
+            /** @description A filter is not valid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    try_session_question: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrySessionQuestionRequest"];
+            };
+        };
+        responses: {
+            /** @description What the model answered about the session */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionQuestionTrial"];
+                };
+            };
+            /** @description A value is not valid, or no user asked anything in the session */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No such session (`session_not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The body does not parse */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    summarize_session_answers: {
+        parameters: {
+            query: {
+                expert_id: string;
+                /** @description Rolling lookback in days (default 30). Mutually exclusive with `start`/`end`. */
+                days?: number;
+                start?: string;
+                end?: string;
+                /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
+                workspace_ids?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description How many sessions had each result, by wording of the question */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionAnswersSummary"];
+                };
+            };
+            /** @description The time range is not valid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };

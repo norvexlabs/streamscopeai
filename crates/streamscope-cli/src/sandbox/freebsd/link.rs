@@ -275,7 +275,13 @@ mod tests {
 
         let (link, relay_end) = Link::pair().unwrap();
         drop(relay_end);
-        assert!(link.connect(1).is_err());
+        // A program another test starts at this moment holds a copy of the closed
+        // end until its exec closes it.
+        let gone = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while link.connect(1).is_ok() {
+            assert!(std::time::Instant::now() < gone, "the host's channel outlived the relay");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 
     /// A request the relay cannot take whole — no descriptor beside it, or

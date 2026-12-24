@@ -248,7 +248,7 @@ pub async fn store_session_labels(
 /// content link (`origin='content'`) among them — is never overridden. Returns
 /// `Ok(true)` when a new link landed, `Ok(false)` when the child was already
 /// linked. The agent's (`origin='agent'`) writer.
-#[allow(clippy::too_many_arguments)] // one relation row's columns, kept flat
+#[expect(clippy::too_many_arguments)] // one relation row's columns, kept flat
 pub async fn write_linkage_relation(
     conn: &mut Scoped,
     tenant_id: uuid::Uuid,

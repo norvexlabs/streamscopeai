@@ -392,7 +392,7 @@ fn after_name<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let mut rest = text.strip_prefix(words.next()?)?;
     for word in words {
         for _ in 0..2 {
-            rest = rest.strip_prefix(|c: char| !c.is_alphanumeric()).unwrap_or(rest);
+            rest = rest.trim_prefix(|c: char| !c.is_alphanumeric());
         }
         rest = rest.strip_prefix(word)?;
     }

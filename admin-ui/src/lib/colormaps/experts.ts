@@ -22,7 +22,16 @@ const INPUT_TYPES: Record<string, ExpertTypeInfo> = {
     hint: 'Reads the OWASP LLM Top-10, MITRE ATLAS and CWE references its rules may cite.',
   },
   memory: { color: 'violet', label: 'memory', hint: 'Reads the notes it kept from earlier analysis cycles.' },
+  session_question: {
+    color: 'teal',
+    label: 'one session',
+    hint: 'Sends each finished conversation to a decision model, with one question.',
+  },
 };
+
+/** What an expert that runs a prompt can read: a question is chosen in a form
+ *  of its own. */
+export const PROMPT_INPUT_TYPES: readonly string[] = Object.keys(INPUT_TYPES).filter((t) => t !== 'session_question');
 
 const OUTPUT_TYPES: Record<string, ExpertTypeInfo> = {
   alert: { color: 'amber', label: 'alerts', hint: 'Flags a session minor or major for human review.' },

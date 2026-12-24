@@ -18,7 +18,7 @@ pub const MAX_IMAGE_LEN: usize = 512;
 /// behind `docker://` is still one.
 pub fn image_reference(image: &str) -> bool {
     let whole = image.len();
-    let image = image.strip_prefix("docker://").unwrap_or(image);
+    let image = image.trim_prefix("docker://");
     !image.is_empty()
         && whole <= MAX_IMAGE_LEN
         && !image.starts_with('-')
@@ -29,7 +29,7 @@ pub fn image_reference(image: &str) -> bool {
 /// A podman `--memory` size: digits, then at most one unit (`b`, `k`, `m`,
 /// `g`, either case) — `6g`, `512m`.
 pub fn memory(size: &str) -> bool {
-    let digits = size.strip_suffix(['b', 'k', 'm', 'g', 'B', 'K', 'M', 'G']).unwrap_or(size);
+    let digits = size.trim_suffix(['b', 'k', 'm', 'g', 'B', 'K', 'M', 'G']);
     !digits.is_empty() && digits.len() <= 18 && digits.bytes().all(|b| b.is_ascii_digit())
 }
 

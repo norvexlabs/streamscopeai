@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::left_row::{Stop, Why};
-use super::tool_search::{Found, Server, signature};
+use super::tool_search::{Found, Missing, Server, signature};
 
 mod memory;
 pub mod names;
@@ -234,8 +234,8 @@ impl Drop for Counted {
 #[derive(Default)]
 pub(super) struct Tools {
     by_name: HashMap<String, Tool>,
-    /// The servers it names that did not list their tools, and why.
-    unavailable: Vec<String>,
+    /// What the servers it names did not list, and why.
+    missing: Missing,
 }
 
 struct Tool {
@@ -246,7 +246,7 @@ struct Tool {
 }
 
 impl Tools {
-    pub(super) fn new(found: &[Found<'_>], unavailable: Vec<String>) -> Self {
+    pub(super) fn new(found: &[Found<'_>], missing: Missing) -> Self {
         let by_name = python_names(found)
             .into_iter()
             .zip(found)
@@ -255,7 +255,7 @@ impl Tools {
                 (python, Tool { name: tool.name(), renamed })
             })
             .collect();
-        Self { by_name, unavailable }
+        Self { by_name, missing }
     }
 }
 
@@ -312,8 +312,8 @@ struct Journal {
     made: Vec<Made>,
     /// Those it waits for that are not sent yet: only a few are at the same time.
     unsent: usize,
-    /// The servers it names that did not list their tools, and why.
-    unavailable: Vec<String>,
+    /// What the servers it names did not list, and why.
+    missing: Missing,
 }
 
 /// What the row of a call says when its program is stopped while it has no answer.
@@ -406,7 +406,7 @@ where
 {
     let journal = || journal.lock().unwrap_or_else(PoisonError::into_inner);
     let mut tools = tools.await;
-    journal().unavailable = std::mem::take(&mut tools.unavailable);
+    journal().missing = std::mem::take(&mut tools.missing);
     let tools = Arc::new(tools);
     let callable = Arc::clone(&tools);
     let is_tool: program::IsTool = Arc::new(move |name| callable.by_name.contains_key(name));
@@ -483,7 +483,7 @@ where
 }
 
 /// What the model is told of a program.
-fn told(end: &End, Journal { made, unsent, unavailable }: &Journal) -> Result<String, String> {
+fn told(end: &End, Journal { made, unsent, missing }: &Journal) -> Result<String, String> {
     let mut parts: Vec<String> = Vec::new();
     let mut failed = true;
     let mut printed = None;
@@ -530,10 +530,8 @@ fn told(end: &End, Journal { made, unsent, unavailable }: &Journal) -> Result<St
     if *unsent > 0 {
         parts.push(format!("{unsent} more calls were not made: the program was stopped first."));
     }
-    if failed && !unavailable.is_empty() {
-        parts.push(format!("These servers have no tools for you now:\n- {}", unavailable.join("\n- ")));
-    }
     if failed {
+        parts.extend(missing.told("These servers have no tools for you now:"));
         parts.push(go_on(end, !made.is_empty()).into());
     }
     let text = parts.join("\n\n");

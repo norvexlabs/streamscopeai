@@ -19,6 +19,9 @@ use std::str::FromStr;
 pub enum ExpertInput {
     Session,
     SessionCluster,
+    /// One question to a decision model about each session: no prompt, so it is
+    /// an expert's only input (`analysis::session_questions`).
+    SessionQuestion,
     ToolInventory,
     Memory,
     SecurityFrameworks,
@@ -33,6 +36,7 @@ impl ExpertInput {
         match self {
             Self::Session => "session",
             Self::SessionCluster => "session_cluster",
+            Self::SessionQuestion => "session_question",
             Self::ToolInventory => "tool_inventory",
             Self::Memory => "memory",
             Self::SecurityFrameworks => "security_frameworks",
@@ -47,7 +51,7 @@ impl ExpertInput {
             Self::SessionCluster => Some("session_cluster"),
             Self::ToolInventory => Some("tool_inventory"),
             Self::Memory => Some("memory"),
-            Self::SecurityFrameworks => None,
+            Self::SecurityFrameworks | Self::SessionQuestion => None,
         }
     }
 }
@@ -59,6 +63,7 @@ impl FromStr for ExpertInput {
         match s {
             "session" => Ok(Self::Session),
             "session_cluster" => Ok(Self::SessionCluster),
+            "session_question" => Ok(Self::SessionQuestion),
             "tool_inventory" => Ok(Self::ToolInventory),
             "memory" => Ok(Self::Memory),
             "security_frameworks" => Ok(Self::SecurityFrameworks),
@@ -372,6 +377,7 @@ mod tests {
         for variant in [
             ExpertInput::Session,
             ExpertInput::SessionCluster,
+            ExpertInput::SessionQuestion,
             ExpertInput::ToolInventory,
             ExpertInput::Memory,
             ExpertInput::SecurityFrameworks,

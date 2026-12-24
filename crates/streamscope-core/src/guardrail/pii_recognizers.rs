@@ -230,7 +230,7 @@ fn luhn(s: &str) -> bool {
             }
         }
         sum += x;
-        double = !double;
+        double.toggle();
     }
     sum.is_multiple_of(10)
 }
@@ -310,7 +310,7 @@ fn luhn_slice(d: &[u8]) -> bool {
             }
         }
         sum += v;
-        double = !double;
+        double.toggle();
     }
     sum.is_multiple_of(10)
 }
@@ -401,7 +401,7 @@ fn fr_vat(s: &str) -> bool {
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_uppercase())
         .collect();
-    let c = cleaned.strip_prefix("FR").unwrap_or(cleaned.as_str());
+    let c = cleaned.trim_prefix("FR");
     if c.len() != 11 {
         return false;
     }

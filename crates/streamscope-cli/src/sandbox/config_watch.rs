@@ -298,7 +298,7 @@ fn dotenv(text: &str) -> Value {
     let mut vars: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
-        let line = line.strip_prefix("export ").unwrap_or(line);
+        let line = line.trim_prefix("export ");
         if line.starts_with('#') {
             continue;
         }
@@ -458,7 +458,7 @@ fn folder_digest(root: &Path, cap: usize) -> (Option<[u8; 32]>, bool) {
             }
             seen += 1;
             let path = entry.path();
-            let rel = path.strip_prefix(root).unwrap_or(&path);
+            let rel = path.trim_prefix(root);
             h.update(rel.to_string_lossy().as_bytes());
             let Ok(ft) = entry.file_type() else { continue };
             if ft.is_symlink() {

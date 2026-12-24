@@ -40,6 +40,7 @@
   const inputId = $derived(`expert-select-${expert.id}`);
   const title = $derived(expertTitle(expert.axis));
   const inputs = $derived((expert.input_types ?? []).map((t) => ({ t, ...inputTypeInfo(t) })));
+  const asks = $derived(expert.session_question);
   const outputs = $derived((expert.output_types ?? []).map((t) => ({ t, ...outputTypeInfo(t) })));
   // In a profile, dimmed when it will not run there: deselected, or switched
   // off everywhere. The Definitions list keeps its controls at full strength.
@@ -100,12 +101,21 @@
         <TagBadge color={i.color} title={i.hint} class="relative z-10 text-[10px]">{i.label}</TagBadge>
       {/each}
     </dd>
-    <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">Produces</dt>
-    <dd class="flex flex-wrap gap-1">
-      {#each outputs as o, idx (idx)}
-        <TagBadge color={o.color} title={o.hint} class="relative z-10 text-[10px]">{o.label}</TagBadge>
-      {/each}
-    </dd>
+    {#if asks}
+      <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">Asks</dt>
+      <dd class="text-(--text-primary) wrap-break-word">{asks.question_name}</dd>
+      <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">Model</dt>
+      <dd class="text-(--text-primary) wrap-break-word">{asks.detector_name}</dd>
+      <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">Finding</dt>
+      <dd class="text-(--text-primary)">from a probability of {asks.flag_from.toFixed(2)}, {asks.alert ? `with a ${asks.alert} alert` : 'without an alert'}</dd>
+    {:else}
+      <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">Produces</dt>
+      <dd class="flex flex-wrap gap-1">
+        {#each outputs as o, idx (idx)}
+          <TagBadge color={o.color} title={o.hint} class="relative z-10 text-[10px]">{o.label}</TagBadge>
+        {/each}
+      </dd>
+    {/if}
   </dl>
 
   <div class="mt-auto pt-2 border-t border-(--border) flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-(--text-secondary)">
@@ -121,7 +131,7 @@
         model: {expert.model_override}
       </TagBadge>
     {/if}
-    {#if expert.merge_enabled === false}
+    {#if expert.merge_enabled === false && !asks}
       <TagBadge color="amber" class="relative z-10 text-[10px]" title="Pooled analysis off: always runs its own dedicated call">Solo</TagBadge>
     {/if}
     {#if expert.has_memory}

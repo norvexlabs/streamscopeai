@@ -28,6 +28,8 @@
   import { tagClasses } from '#lib/components/TagBadge.svelte';
   import { linkageTag, linkBackLabel, linkEvidenceLabel, linkedSessionLabel } from '#lib/colormaps/linkage.js';
   import ConversationView from '#lib/components/ConversationView.svelte';
+  import SessionAnswers from '#lib/components/experts/SessionAnswers.svelte';
+  import type { SessionAnswer } from '#lib/sessionQuestions.js';
   import SessionAlertBanner from '#lib/components/SessionAlertBanner.svelte';
   import SessionLinkList from '#lib/components/SessionLinkList.svelte';
   import DiffPanel, { type DiffDetail } from '#lib/components/browse/DiffPanel.svelte';
@@ -69,6 +71,7 @@
   // list shows only the rest, so each child appears once.
   let placedInline = $state(new Set<string>());
   let sessionIssues = $state<CrossSessionIssue[]>([]);
+  let answers = $state<SessionAnswer[]>([]);
   let loading = $state(true);
   let error = $state('');
   let renderMode = $state<'rendered' | 'raw'>('rendered');
@@ -171,13 +174,15 @@
       conversation = null;
       linkedData = null;
       sessionIssues = [];
+      answers = [];
     }
     const ws = viewedWorkspace();
     try {
-      const [convRes, linkedRes, issuesRes] = await Promise.all([
+      const [convRes, linkedRes, issuesRes, answersRes] = await Promise.all([
         p.conversation(sessionId, ws),
         p.linked(sessionId, ws).then((r) => r.data ?? null).catch(() => null),
         p.issues(sessionId).catch(() => null),
+        p.answers(sessionId).catch(() => null),
       ]);
       if (gen !== loadGen) return;
       if (convRes.error) {
@@ -193,6 +198,7 @@
       // The side panels: a failed re-read keeps what they showed.
       if (linkedRes || !reload) linkedData = linkedRes;
       if (issuesRes || !reload) sessionIssues = issuesRes ?? [];
+      if (answersRes || !reload) answers = answersRes ?? [];
     } catch (e: unknown) {
       if (gen !== loadGen) return;
       const message = extractError(e, m.browse_session_err_load());
@@ -360,6 +366,8 @@
 
   <!-- The session-level expert signal, stated once. -->
   <SessionAlertBanner level={conversation?.alert_level} note={conversation?.alert_note} />
+
+  <SessionAnswers {answers} />
 
   {#if conversation?.link}
     {const link = $derived(conversation.link)}

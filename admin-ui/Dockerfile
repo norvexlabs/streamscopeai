@@ -1,4 +1,4 @@
-FROM node:24-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS builder
+FROM node:24-alpine3.25@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS builder
 
 WORKDIR /app
 
@@ -51,7 +51,7 @@ RUN APP_VERSION=$(sed -n 's/^## \[\([^]]*\)\].*/\1/p' CHANGELOG.md | head -1) \
 # own licence (with the notices of what it bundles), from the release of the
 # binary the image copies; the node image ships none. The checksum is that
 # release's file: a node bump changes it, and the build says so.
-FROM node:24-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS deps
+FROM node:24-alpine3.25@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS deps
 WORKDIR /app
 COPY admin-ui/package.json admin-ui/package-lock.json ./
 RUN npm ci --omit=dev
@@ -62,14 +62,15 @@ RUN wget -qO /NODEJS_LICENSE "https://raw.githubusercontent.com/nodejs/node/$(no
 
 # Plain Alpine, the base every runtime image shares, with the node binary of the
 # builder's own image (built for this musl) and the two libraries it links.
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
-# zlib 1.4, OpenSSL 3.5.10 and BusyBox 1.37.0-r34: the pinned base carries zlib 1.3.2 (critical
-# CVE-2026-4738), OpenSSL 3.5.9-r0 (high CVE-2026-107493, -107494, -121482, -124709, -84786 and
-# more) and BusyBox 1.37.0-r31 (high CVE-2026-140044, -38753, -38754), which the release audit
-# refuses. A base digest carrying all three makes these requirements a no-op.
+# zlib 1.4, OpenSSL 3.5.10 and BusyBox 1.38.0-r13, whatever the pinned base carries: the release
+# audit refuses older ones (zlib's critical CVE-2026-4738; OpenSSL's high CVE-2026-107493, -107494,
+# -121482, -124709, -84786 and more; BusyBox's high CVE-2026-38753, -38755, -124747). alpine:3.25.1
+# carries BusyBox 1.38.0-r9. A new Alpine release restarts these numbers: a floor of the last one
+# is met by a base that still has the flaw.
 RUN apk add --no-cache libstdc++ libgcc 'zlib>=1.4' 'libssl3>=3.5.10-r0' 'libcrypto3>=3.5.10-r0' \
-    'busybox>=1.37.0-r34' 'busybox-binsh>=1.37.0-r34' 'ssl_client>=1.37.0-r34'
+    'busybox>=1.38.0-r13' 'busybox-binsh>=1.38.0-r13' 'ssl_client>=1.38.0-r13'
 COPY --from=deps /usr/local/bin/node /usr/local/bin/node
 
 # Fixed uid/gid 65532 so the runtime user is identical and numeric across every
@@ -85,7 +86,7 @@ COPY --from=builder /streamscopeai-console.cdx.json /usr/share/sbom/streamscopea
 LABEL org.opencontainers.image.title="Streamscope AI console" \
       org.opencontainers.image.source="https://github.com/norvexlabs/streamscopeai" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \
-      org.opencontainers.image.base.name="docker.io/library/alpine:3.24.4"
+      org.opencontainers.image.base.name="docker.io/library/alpine:3.25.1"
 
 WORKDIR /app
 

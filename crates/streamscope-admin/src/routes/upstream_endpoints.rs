@@ -27,6 +27,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use streamscope_core::config::upstream_transport::UpstreamTransport;
+use streamscope_core::credential_header::CredentialHeader;
 
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
 use crate::db::tenant::{Scoped, TenantConn};
@@ -1739,7 +1740,7 @@ pub async fn probe_engine(
             }
             let mut request = client.get(&metrics_url).timeout(timeout);
             if let Some(c) = credential.as_deref().filter(|c| !c.trim().is_empty()) {
-                request = request.bearer_auth(c);
+                request = request.bearer_credential(c);
             }
             let response = match request.send().await {
                 Ok(r) => r,

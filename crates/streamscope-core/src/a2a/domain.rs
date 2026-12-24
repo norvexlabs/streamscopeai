@@ -1260,15 +1260,9 @@ mod tests {
     fn a_request_of_many_unknown_parts_is_read_in_time() {
         let parts: Vec<Value> = (0..100_000).map(|_| serde_json::json!({"a": "b"})).collect();
         let params = serde_json::json!({"message": {"parts": parts}});
-        // This thread's time on a CPU, in nanoseconds: what it waits for one on
-        // a busy machine says nothing of the work.
-        let on_cpu = || -> u64 {
-            let stat = std::fs::read_to_string("/proc/thread-self/schedstat").expect("Linux counts a thread's time");
-            stat.split(' ').next().and_then(|ns| ns.parse().ok()).expect("nanoseconds first")
-        };
-        let started = on_cpu();
+        let started = crate::test_clock::thread_cpu_time();
         assert_eq!(request_text_slots(&params).len(), 100_000);
-        let spent = std::time::Duration::from_nanos(on_cpu() - started);
+        let spent = crate::test_clock::thread_cpu_time() - started;
         assert!(spent < std::time::Duration::from_secs(10), "{spent:?}");
     }
 

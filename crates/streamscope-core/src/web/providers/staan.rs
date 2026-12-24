@@ -16,6 +16,7 @@ use std::time::Instant;
 use serde::Deserialize;
 use url::Url;
 
+use crate::credential_header::CredentialHeader;
 use crate::web::backend::BackendSearchOutcome;
 use crate::web::types::{SearchHit, SearchRequest, SearchResult, StaanMarket, WebError, WebProvider};
 
@@ -103,7 +104,7 @@ impl StaanBackend {
         let resp = client
             .get(url.clone())
             .header(reqwest::header::ACCEPT, "application/json")
-            .bearer_auth(&self.key)
+            .bearer_credential(&self.key)
             .send()
             .await
             .map_err(|e| match clients.take_refusal(&url) {

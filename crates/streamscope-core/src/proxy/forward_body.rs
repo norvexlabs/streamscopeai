@@ -469,7 +469,7 @@ fn email_param_values(value: &str, param: &str) -> Vec<String> {
             Some(v) => v.to_vec(),
             None => joined,
         };
-        names.push(String::from_utf8_lossy(&value).into_owned());
+        names.push(String::from_utf8_lossy_owned(value));
     }
     names
 }
@@ -478,7 +478,7 @@ fn email_param_values(value: &str, param: &str) -> Vec<String> {
 /// a number (`name*0`) or a number and `*` (`name*0*`). `Some(None)` for the
 /// first, `Some(Some(n))` for the others, `None` for a key that is not one.
 fn continuation_number(rest: &str) -> Option<Option<u64>> {
-    let digits = rest.strip_suffix('*').unwrap_or(rest);
+    let digits = rest.trim_suffix('*');
     if rest.is_empty() {
         return Some(None);
     }

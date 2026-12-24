@@ -39,7 +39,9 @@ use uuid::Uuid;
 use std::collections::HashMap;
 
 use streamscope_core::mcp::header_inputs::{self as hi, InputValues, Remote, ResolveError, UpstreamAuth};
+use streamscope_core::mcp::pages::{self, PageError};
 
+use super::mcp_discovery::host_of;
 use super::mcp_inputs;
 use super::portal_auth::PortalUser;
 use super::{ApiError, ApiErrorCode, ApiErrorResponse};
@@ -418,10 +420,10 @@ pub(crate) async fn probe_upstream(
                 if session_id.is_some() {
                     mcp_notify(&http, upstream_url, auth, &session_id, "notifications/initialized", timeout).await;
                 }
-                let empty = serde_json::json!({});
-                let tools = mcp_rpc(&http, upstream_url, auth, &session_id, "tools/list", empty.clone(), timeout).await.map(|(v, _)| v);
-                let prompts = mcp_rpc(&http, upstream_url, auth, &session_id, "prompts/list", empty.clone(), timeout).await.map(|(v, _)| v);
-                let resources = mcp_rpc(&http, upstream_url, auth, &session_id, "resources/list", empty, timeout).await.map(|(v, _)| v);
+                let list = |method| list_whole(&http, upstream_url, auth, &session_id, method, timeout);
+                let tools = list("tools/list").await;
+                let prompts = list("prompts/list").await;
+                let resources = list("resources/list").await;
                 (tools, prompts, resources)
             }
         },
@@ -495,6 +497,45 @@ impl RpcError {
     }
 }
 
+/// The response to a list method, its pages joined as the gateway joins them for
+/// a client: the test shows the tools a client is offered.
+async fn list_whole(
+    client: &reqwest::Client,
+    upstream_url: &str,
+    auth: &UpstreamAuth,
+    session_id: &Option<String>,
+    method: &str,
+    timeout: Duration,
+) -> Result<Value, RpcError> {
+    let ask = |params| async move { mcp_rpc(client, upstream_url, auth, session_id, method, params, timeout).await.map(|(v, _)| v) };
+    let by = tokio::time::Instant::now() + timeout;
+    let mut response = ask(serde_json::json!({})).await?;
+    let (Some(key), Some(result)) = (pages::list_key(method), response.get_mut("result").map(Value::take)) else {
+        return Ok(response);
+    };
+    let (whole, end) = pages::read_to_end(key, result, by, streamscope_core::mcp::MCP_MAX_RESPONSE_BYTES, |cursor| async move {
+        page_result(ask(serde_json::json!({ "cursor": cursor })).await)
+    })
+    .await;
+    if end != pages::ListEnd::Whole {
+        tracing::info!(upstream = host_of(upstream_url), method, ?end, "portal mcp test: the list was not read to its end");
+    }
+    response["result"] = whole;
+    Ok(response)
+}
+
+/// The `result` of the answer to a request for a page.
+fn page_result(answer: Result<Value, RpcError>) -> Result<Value, PageError> {
+    let mut answer = answer.map_err(|e| match e.kind {
+        RpcErrorKind::JsonRpc => PageError::Refused(e.message),
+        RpcErrorKind::Http | RpcErrorKind::Redirected => PageError::Failed(e.message),
+    })?;
+    match answer.get_mut("result") {
+        Some(result) => Ok(result.take()),
+        None => Err(PageError::Failed("an answer with no result".into())),
+    }
+}
+
 /// POST one JSON-RPC request over MCP streamable HTTP. Returns the parsed
 /// response and any `Mcp-Session-Id` the server assigned. Sends the
 /// spec-mandated `Accept: application/json, text/event-stream`, the upstream's
@@ -536,7 +577,8 @@ async fn mcp_rpc(
         req = req.header("Mcp-Session-Id", sid.as_str());
     }
     let resp = req.send().await.map_err(|e| {
-        tracing::info!(%upstream_url, method, "portal mcp test: request failed: {e}");
+        let e = e.without_url();
+        tracing::info!(upstream = host_of(upstream_url), method, "portal mcp test: request failed: {e}");
         let what = if e.is_timeout() {
             "the server did not answer in time"
         } else {
@@ -896,4 +938,21 @@ fn extract_resources(v: &Value) -> Vec<PortalMcpTestResource> {
             Some(PortalMcpTestResource { uri: uri.to_string(), name, description })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_page_that_is_no_answer_is_a_failed_page() {
+        assert_eq!(page_result(Ok(json!({ "result": { "tools": [] } }))), Ok(json!({ "tools": [] })));
+        for malformed in [json!([]), json!("x"), json!(1), json!(null), json!({ "id": 1 })] {
+            assert!(matches!(page_result(Ok(malformed.clone())), Err(PageError::Failed(_))), "{malformed}");
+        }
+        let refused = RpcError { kind: RpcErrorKind::JsonRpc, message: "no".into() };
+        assert_eq!(page_result(Err(refused)), Err(PageError::Refused("no".into())));
+        assert_eq!(page_result(Err(RpcError::http("tools/list", "down"))), Err(PageError::Failed("tools/list: down".into())));
+    }
 }

@@ -15,8 +15,10 @@ use serde::{Deserialize, Serialize};
 
 use utoipa::{IntoParams, ToSchema};
 
+use super::session_answers::{SessionQuestionResponse, SessionQuestionSettings};
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery, TotalPage};
 use crate::AdminState;
+use crate::agent::analysis::session_questions;
 use crate::agent::experts::{default_snippet_keys, EXPERT_COLORS};
 use crate::db::tenant::{Scoped, TenantConn};
 
@@ -330,6 +332,10 @@ pub struct ExpertResponse {
     /// Whether this expert pools into merged analysis calls with shape-compatible
     /// experts; `false` = always analyzed by its own solo call.
     pub merge_enabled: bool,
+    /// What it asks a decision model about each finished session; `null` for an
+    /// expert that runs a prompt.
+    #[schema(required)]
+    pub session_question: Option<SessionQuestionResponse>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -1988,9 +1994,16 @@ pub async fn list_experts(
         ApiError::internal("internal error")
     })?;
 
+    let tenant_id = db.tenant_uuid();
+    let mut asking = super::session_answers::experts_asking(db.conn(), tenant_id).await.map_err(|e| {
+        tracing::error!("list experts (questions): {e}");
+        ApiError::internal("internal error")
+    })?;
+
     let experts: Vec<ExpertResponse> = rows
         .into_iter()
         .map(|r| ExpertResponse {
+            session_question: asking.iter().position(|a| a.id == r.id).map(|at| asking.swap_remove(at).shown()),
             id: r.id,
             axis: r.axis,
             description: r.description,
@@ -2018,7 +2031,14 @@ pub async fn list_experts(
 pub struct CreateExpertRequest {
     pub axis: String,
     pub description: Option<String>,
+    /// Required, except with `session_question`.
+    #[serde(default)]
     pub prompt: String,
+    /// Ask a decision model one question about each finished session, in place
+    /// of running a prompt. Such an expert has no prompt, input or output types,
+    /// model or snippets.
+    #[serde(default)]
+    pub session_question: Option<SessionQuestionSettings>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub input_types: Option<Vec<String>>,
@@ -2030,6 +2050,19 @@ pub struct CreateExpertRequest {
     /// true); `false` = always a solo call.
     #[serde(default = "default_true")]
     pub merge_enabled: bool,
+}
+
+/// An expert runs a prompt or asks a question, never both, and stays what it
+/// is: a prompt's fields say nothing of a question, and the reverse.
+fn refuse_mixed_expert(asks: bool, input_types: Option<&[String]>, prompt_fields: bool) -> Result<(), ApiError> {
+    let refused = |why| Err(ApiError::bad_request(why).code(ApiErrorCode::ValidationFailed));
+    if asks && (prompt_fields || input_types.is_some()) {
+        return refused("an expert that asks a question has no prompt, input or output types, model or snippets");
+    }
+    if !asks && input_types.is_some_and(|types| types.iter().any(|t| t == session_questions::INPUT_TYPE)) {
+        return refused("input_types: session_question is set by the session_question field alone, when the expert is created");
+    }
+    Ok(())
 }
 
 fn default_true() -> bool {
@@ -2054,12 +2087,18 @@ pub async fn create_expert(
     mut db: TenantConn,
     Json(req): Json<CreateExpertRequest>,
 ) -> Result<(StatusCode, Json<CreateExpertResponse>), ApiError> {
-    if req.axis.is_empty() || req.prompt.is_empty() {
+    let asks = req.session_question.is_some();
+    if req.axis.is_empty() || (req.prompt.is_empty() && !asks) {
         return Err(ApiError::bad_request("axis and prompt are required"));
     }
+    refuse_mixed_expert(
+        asks,
+        req.input_types.as_deref(),
+        !req.prompt.is_empty() || req.output_types.is_some() || req.model_override.is_some() || req.prompt_snippets.is_some(),
+    )?;
 
-    let default_inputs = vec!["session".to_string()];
-    let default_outputs = vec!["transform_suggestion".to_string()];
+    let default_inputs = vec![if asks { session_questions::INPUT_TYPE } else { "session" }.to_string()];
+    let default_outputs = if asks { Vec::new() } else { vec!["transform_suggestion".to_string()] };
     let input_types = req.input_types.as_ref().unwrap_or(&default_inputs);
     let output_types = req.output_types.as_ref().unwrap_or(&default_outputs);
 
@@ -2088,9 +2127,20 @@ pub async fn create_expert(
         crate::routes::refuse_unusable_judge_model(db.conn(), model).await?;
     }
 
+    let failed = |e: sqlx::Error| {
+        tracing::error!("create expert: {e}");
+        ApiError::internal("internal error")
+    };
+    let tenant_id = db.tenant_uuid();
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    let question = match &req.session_question {
+        Some(settings) => Some(super::session_answers::settle(&mut tx, tenant_id, settings).await?),
+        None => None,
+    };
     let row = sqlx::query_as::<_, (uuid::Uuid,)>(
-        "INSERT INTO agent_experts (axis, description, prompt, enabled, is_builtin, input_types, output_types, model_override, prompt_snippets, color, merge_enabled, tenant_id) \
-         VALUES ($1, $2, $3, $4, false, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
+        "INSERT INTO agent_experts (axis, description, prompt, enabled, is_builtin, input_types, output_types, model_override, prompt_snippets, color, merge_enabled, tenant_id, \
+                                    question_id, question_detector_id, question_flag_from, question_max_bytes, question_alert) \
+         VALUES ($1, $2, $3, $4, false, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING id",
     )
     .bind(&req.axis)
     .bind(&req.description)
@@ -2102,17 +2152,22 @@ pub async fn create_expert(
     .bind(&prompt_snippets)
     .bind(&color)
     .bind(req.merge_enabled)
-    .bind(db.tenant_uuid())
-    .fetch_one(db.conn())
+    .bind(tenant_id)
+    .bind(question.as_ref().map(|q| q.question_id))
+    .bind(question.as_ref().map(|q| q.detector_id))
+    .bind(question.as_ref().map(|q| q.flag_from))
+    .bind(question.as_ref().map(|q| q.max_bytes))
+    .bind(question.as_ref().and_then(|q| q.alert))
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
-        tracing::error!("create expert: {e}");
         if super::is_unique_violation(&e) {
-            ApiError::conflict("expert axis already exists", ApiErrorCode::ExpertAxisTaken)
+            ApiError::conflict("an expert has this name already", ApiErrorCode::ExpertAxisTaken)
         } else {
-            ApiError::internal("internal error")
+            failed(e)
         }
     })?;
+    tx.commit().await.map_err(failed)?;
 
     Ok((
         StatusCode::CREATED,
@@ -2144,6 +2199,9 @@ pub struct UpdateExpertRequest {
     /// Pool into merged analysis calls; `false` = always a solo call. Toggling
     /// this alone does NOT detach a builtin from seed-sync.
     pub merge_enabled: Option<bool>,
+    /// What it asks, replaced whole. Only for an expert created with one.
+    #[serde(default)]
+    pub session_question: Option<SessionQuestionSettings>,
 }
 
 #[utoipa::path(
@@ -2154,7 +2212,7 @@ pub struct UpdateExpertRequest {
     request_body = UpdateExpertRequest,
     responses(
         (status = 200, description = "Expert updated", body = StatusMessageResponse),
-        (status = 400, description = "The override is not a model the agent can use", body = ApiErrorResponse),
+        (status = 400, description = "The override is not a model the agent can use, or a field is not one this kind of expert has", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 404, description = "Expert not found", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
@@ -2187,6 +2245,36 @@ pub async fn update_expert(
         }
     }
 
+    let failed = |e: sqlx::Error| {
+        tracing::error!("update expert: {e}");
+        ApiError::internal("internal error")
+    };
+    let tenant_id = db.tenant_uuid();
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    // Before the expert's own row, as every writer of the three.
+    let question = match &req.session_question {
+        Some(settings) => Some(super::session_answers::settle(&mut tx, tenant_id, settings).await?),
+        None => None,
+    };
+    let asks: bool = sqlx::query_scalar(
+        "SELECT question_id IS NOT NULL FROM agent_experts WHERE tenant_id = $1 AND id = $2 AND NOT suppressed FOR UPDATE",
+    )
+    .bind(tenant_id)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(failed)?
+    .ok_or_else(|| ApiError::not_found("expert not found", ApiErrorCode::ExpertNotFound))?;
+    if question.is_some() && !asks {
+        return Err(ApiError::bad_request("session_question: this expert runs a prompt; create another one to ask a question")
+            .code(ApiErrorCode::ValidationFailed));
+    }
+    refuse_mixed_expert(
+        asks,
+        req.input_types.as_deref(),
+        req.prompt.is_some() || req.output_types.is_some() || req.model_override.is_some() || req.prompt_snippets.is_some(),
+    )?;
+
     // A content edit detaches the expert from seed-sync (is_builtin = false);
     // toggling merge_enabled alone doesn't — the flag is already excluded from
     // the sync overwrite, so the builtin keeps receiving prompt updates.
@@ -2211,6 +2299,11 @@ pub async fn update_expert(
          color = CASE WHEN $11::boolean THEN $12 ELSE color END, \
          merge_enabled = COALESCE($13, merge_enabled), \
          is_builtin = CASE WHEN $14::boolean THEN false ELSE is_builtin END, \
+         question_id = CASE WHEN $15::boolean THEN $16 ELSE question_id END, \
+         question_detector_id = CASE WHEN $15::boolean THEN $17 ELSE question_detector_id END, \
+         question_flag_from = CASE WHEN $15::boolean THEN $18 ELSE question_flag_from END, \
+         question_max_bytes = CASE WHEN $15::boolean THEN $19 ELSE question_max_bytes END, \
+         question_alert = CASE WHEN $15::boolean THEN $20 ELSE question_alert END, \
          updated_at = now() \
          WHERE id = $1 AND NOT suppressed",
     )
@@ -2229,16 +2322,20 @@ pub async fn update_expert(
     .bind(&req.color)
     .bind(req.merge_enabled)
     .bind(content_edit)
-    .execute(db.conn())
+    .bind(question.is_some())
+    .bind(question.as_ref().map(|q| q.question_id))
+    .bind(question.as_ref().map(|q| q.detector_id))
+    .bind(question.as_ref().map(|q| q.flag_from))
+    .bind(question.as_ref().map(|q| q.max_bytes))
+    .bind(question.as_ref().and_then(|q| q.alert))
+    .execute(&mut *tx)
     .await
-    .map_err(|e| {
-        tracing::error!("update expert: {e}");
-        ApiError::internal("internal error")
-    })?;
+    .map_err(failed)?;
 
     if result.rows_affected() == 0 {
         return Err(ApiError::not_found("expert not found", ApiErrorCode::ExpertNotFound));
     }
+    tx.commit().await.map_err(failed)?;
 
     Ok(Json(StatusMessageResponse {
         status: "updated".into(),

@@ -6,6 +6,9 @@
 //! context window. Produces [`Finding`]s containing program proposals, alerts,
 //! and memory updates. Uses LLM tool calling (`submit_analysis`) for structured output.
 
+pub(crate) mod session_questions;
+mod session_state;
+
 use std::sync::Arc;
 
 use crate::AdminState;
@@ -279,7 +282,7 @@ impl GroupRun {
 /// successes + deterministic skips, hold below the oldest transient failure
 /// or omitted axis), and retire the group when the backlog is drained, a
 /// transient failure holds it, or no watermark moved.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn run_session_group_turn(
     pool: &crate::db::Db,
     tenant_id: uuid::Uuid,
@@ -582,7 +585,7 @@ async fn run_session_group_turn(
 /// holding would wedge the whole group on one bad cluster); a transient one
 /// holds at the cluster; an unavailable model holds the whole batch; an omitted
 /// axis holds only that member.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn run_cluster_group_turn(
     pool: &crate::db::Db,
     tenant_id: uuid::Uuid,
@@ -1188,6 +1191,16 @@ pub async fn run_analysis_cycle(
         }
     }
 
+    // The experts that ask a question have a position each, and form no group.
+    let questions = session_questions::load(pool, tenant_id).await?;
+    let asking: Vec<(usize, usize)> = profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, profile)| profile.active)
+        .flat_map(|(pidx, profile)| profile.member_idx.iter().map(move |&ei| (pidx, ei)))
+        .filter(|(_, ei)| questions.contains_key(&experts[*ei].id))
+        .collect();
+
     // Watermark map for every live (profile, expert) pair; a missing row seeds
     // at effective-now — a newly-created/assigned profile starts analyzing
     // from now instead of re-scanning history its workspaces already had
@@ -1232,8 +1245,8 @@ pub async fn run_analysis_cycle(
         }
     }
     let mut seed: Option<Pos> = None;
-    for input in &inputs {
-        let key = (profiles[input.profile_idx].id, experts[input.expert_idx].id);
+    for (pidx, ei) in inputs.iter().map(|i| (i.profile_idx, i.expert_idx)).chain(asking.iter().copied()) {
+        let key = (profiles[pidx].id, experts[ei].id);
         if let std::collections::hash_map::Entry::Vacant(entry) = cursors_map.entry(key) {
             let at = match seed {
                 Some(at) => at,
@@ -1248,6 +1261,24 @@ pub async fn run_analysis_cycle(
             });
         }
     }
+
+    // Before the prompts, for a bounded time: these calls are short.
+    let askers = asking
+        .iter()
+        .filter_map(|&(pidx, ei)| {
+            let cursor = cursors_map.get(&(profiles[pidx].id, experts[ei].id))?;
+            Some(session_questions::Asker {
+                expert_id: experts[ei].id,
+                axis: &experts[ei].expert.axis,
+                question: questions.get(&experts[ei].id)?,
+                profile: &profiles[pidx],
+                cursor: cursor.position,
+                starts_after: cursor.starts_after,
+                generation: cursor.generation,
+            })
+        })
+        .collect();
+    session_questions::run(pool, tenant_id, cooldown, askers).await;
 
     for input in &mut inputs {
         let key = (profiles[input.profile_idx].id, experts[input.expert_idx].id);
@@ -1536,7 +1567,7 @@ const AGENT_SKIP_NOTIFY_THRESHOLD: usize = 5;
 
 /// Run analysis for a tool_inventory expert.
 /// Fetches tool inventory via direct DB query and analyzes it in a single LLM call.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn run_tool_inventory_expert_cycle(
     state: &Arc<AdminState>,
     client: &reqwest::Client,
@@ -1961,7 +1992,7 @@ struct ClusterAnalysisResult {
 /// Analyze a cluster of sessions grouped by (key_id, app_id) with one solo
 /// (single-axis) LLM call.
 /// Same key can be used across multiple clients, so app_id distinguishes them.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn analyze_session_cluster(
     pool: &crate::db::Db,
     tenant_id: uuid::Uuid,
@@ -2167,8 +2198,16 @@ async fn render_cluster(
     // the judge sees what the ingest already linked by quote.
     cluster_text.push_str("### Session Details\n");
     for (i, session) in sorted.iter().enumerate() {
-        let conversation =
-            fetch_conversation_via_db(pool, tenant_id, session.session_id).await?;
+        // One deleted meanwhile, or that cannot be read, keeps its place in the
+        // cluster, with nothing to show: the others are still judged.
+        let conversation = match fetch_conversation_via_db(pool, tenant_id, session.session_id).await {
+            Ok(found) => found.unwrap_or_else(|| serde_json::json!({})),
+            Err(e) if is_deterministic_failure(&e) => {
+                tracing::warn!(session_id = %session.session_id, "cluster analysis goes on without a session: {e:#}");
+                serde_json::json!({})
+            }
+            Err(e) => return Err(e),
+        };
         let rendered = render_session(session, &conversation, per_session_budget);
         cluster_text.push_str(&format!("#### S{i}\n"));
         cluster_text.push_str(&rendered);
@@ -2337,7 +2376,7 @@ struct SessionAnalysisResult {
 }
 
 /// Analyze a single session with one dedicated LLM call.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn analyze_single_session(
     pool: &crate::db::Db,
     tenant_id: uuid::Uuid,
@@ -2367,8 +2406,9 @@ async fn analyze_single_session(
     let session_budget = context_budget.saturating_sub(fixed_cost);
 
     // Fetch conversation data via API
-    let conversation =
-        fetch_conversation_via_db(pool, tenant_id, session.session_id).await?;
+    let conversation = fetch_conversation_via_db(pool, tenant_id, session.session_id)
+        .await?
+        .ok_or_else(|| session_gone(session.session_id))?;
 
     // Render session with full available budget
     let rendered = render_session(session, &conversation, session_budget);
@@ -2746,7 +2786,7 @@ async fn fetch_rejected_suggestions(pool: &crate::db::Db, tenant_id: uuid::Uuid,
 /// Invariant: the write applies only while `generation` is still the row's, so
 /// a cycle already running can never undo an admin's restart. Returns `false`
 /// when a restart superseded it; a database failure is logged and is not one.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn update_expert_profile_watermark(
     pool: &crate::db::Db,
     tenant_id: uuid::Uuid,
@@ -3144,7 +3184,7 @@ fn judge_model<'a>(
 
 /// True when the error chain carries a [`DeterministicFailure`] — the batch skips
 /// the session and advances; otherwise the failure is transient (hold + retry).
-fn is_deterministic_failure(err: &anyhow::Error) -> bool {
+pub(crate) fn is_deterministic_failure(err: &anyhow::Error) -> bool {
     err.chain().any(|c| c.is::<DeterministicFailure>())
 }
 
@@ -3568,12 +3608,25 @@ async fn seed_profile_watermark(
     }
 }
 
-/// Fetch conversation data for a session via direct DB query.
+/// [`read_conversation`] as a prompt's renderer reads it.
 async fn fetch_conversation_via_db(
     pool: &crate::db::Db,
     tenant_id: uuid::Uuid,
     session_id: uuid::Uuid,
-) -> anyhow::Result<serde_json::Value> {
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let conversation = read_conversation(pool, tenant_id, session_id).await?;
+    Ok(conversation.map(serde_json::to_value).transpose()?)
+}
+
+/// Read a session's conversation via direct DB query. `None` when the session
+/// was deleted after the scan found it. INVARIANT: a failed read is an error,
+/// never an empty conversation: an empty one is judged, and the position passes
+/// a session nobody read.
+async fn read_conversation(
+    pool: &crate::db::Db,
+    tenant_id: uuid::Uuid,
+    session_id: uuid::Uuid,
+) -> anyhow::Result<Option<crate::routes::audit::ConversationResponse>> {
     let mut db = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await?;
 
     match crate::routes::audit::get_session_conversation_impl(
@@ -3583,12 +3636,31 @@ async fn fetch_conversation_via_db(
         crate::routes::audit::ResponseFormat::Parsed,
         &crate::audit_store::AuditScope::tenant(None, None),
     ).await {
-        Ok(resp) => Ok(serde_json::to_value(resp)?),
-        Err(e) => {
-            tracing::warn!(session_id = %session_id, "conversation query failed: {e}");
-            Ok(serde_json::json!({}))
-        }
+        Ok(resp) => Ok(Some(resp)),
+        Err(e) if e.is::<crate::routes::audit::SessionNotFound>() => Ok(None),
+        Err(e) => Err(read_failure(e)),
     }
+}
+
+/// A failed read of a session: what is stored and does not decode, or is damaged
+/// (SQLSTATE class `22`, `XX001`, `XX002`), fails the same way every cycle, so it
+/// is passed; anything else may be the database's, for every session, and holds.
+fn read_failure(e: anyhow::Error) -> anyhow::Error {
+    let of_the_session = e.chain().any(|c| {
+        c.is::<serde_json::Error>()
+            || c.downcast_ref::<sqlx::Error>().is_some_and(|e| {
+                let code = e.as_database_error().and_then(|d| d.code());
+                matches!(e, sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_))
+                    || code.is_some_and(|c| c.starts_with("22") || matches!(c.as_ref(), "XX001" | "XX002"))
+            })
+    });
+    let e = e.context("the session could not be read");
+    if of_the_session { deterministic(e) } else { e }
+}
+
+/// The error of a session that is gone: nothing is left to read, so it is passed.
+fn session_gone(session_id: uuid::Uuid) -> anyhow::Error {
+    deterministic(anyhow::anyhow!("session {session_id} was deleted before it was read"))
 }
 
 /// Fetch currently active transform programs for LLM context.
@@ -5221,7 +5293,7 @@ fn group_fixed_cost(
 /// axes present in the payload, `Missing` for omitted ones (partial accept —
 /// only the omitted axis's watermark holds). Alerts are written immediately,
 /// per axis, exactly like the solo path.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn analyze_session_merged(
     pool: &crate::db::Db,
     tenant_id: uuid::Uuid,
@@ -5237,7 +5309,9 @@ async fn analyze_session_merged(
     let fixed_cost = group_fixed_cost(system_prompt.len(), members, rejected, active_programs);
     let session_budget = routing.context_budget.saturating_sub(fixed_cost);
 
-    let conversation = fetch_conversation_via_db(pool, tenant_id, session.session_id).await?;
+    let conversation = fetch_conversation_via_db(pool, tenant_id, session.session_id)
+        .await?
+        .ok_or_else(|| session_gone(session.session_id))?;
     let rendered = render_session(session, &conversation, session_budget);
 
     let mut context = format!("Analyze this LLM session:\n\n{rendered}");
@@ -5333,7 +5407,7 @@ async fn analyze_session_merged(
 /// axis. Mirrors [`analyze_session_merged`] on the cluster path: alerts ride
 /// the session-targeted `session_alerts[]` channel, labels are parsed only for
 /// axes that declare them, and an omitted axis returns `Missing`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn analyze_cluster_merged(
     pool: &crate::db::Db,
     tenant_id: uuid::Uuid,
@@ -6878,6 +6952,20 @@ mod tests {
         assert_eq!(routing(Some(65_536)).call_timeout(), base * 3);
         // Capped at 3× no matter how large the budget.
         assert_eq!(routing(Some(1_000_000)).call_timeout(), base * 3);
+    }
+
+    /// A database fault holds the position; only what will never be read is passed.
+    #[test]
+    fn a_failed_read_holds_and_an_unreadable_session_is_passed() {
+        for e in [sqlx::Error::PoolTimedOut, sqlx::Error::PoolClosed, sqlx::Error::Io(std::io::Error::other("reset"))] {
+            assert!(!is_deterministic_failure(&read_failure(e.into())));
+        }
+        assert!(!is_deterministic_failure(&read_failure(anyhow::anyhow!("unknown"))));
+        let decode = sqlx::Error::ColumnDecode { index: "x".into(), source: "bad".into() };
+        assert!(is_deterministic_failure(&read_failure(decode.into())));
+        let json = serde_json::from_str::<i32>("x").unwrap_err();
+        assert!(is_deterministic_failure(&read_failure(anyhow::Error::new(json).context("a body"))));
+        assert!(is_deterministic_failure(&session_gone(uuid::Uuid::nil())));
     }
 
     #[test]

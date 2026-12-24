@@ -261,7 +261,7 @@ fn tasks(account_sid: &str) -> anyhow::Result<String> {
                     let mut user = BSTR::new();
                     let read = task.Definition().and_then(|d| d.Principal()).and_then(|p| p.UserId(&mut user));
                     if read.is_ok()
-                        && is_own_principal(&user.to_string(), sid, qualified)
+                        && is_own_principal(&user.display().to_string(), sid, qualified)
                         && let (Ok(name), Ok(path)) = (task.Name(), task.Path())
                     {
                         own.push((name, path));
@@ -270,8 +270,8 @@ fn tasks(account_sid: &str) -> anyhow::Result<String> {
             }
             for (name, path) in own {
                 match folder.DeleteTask(&name, 0) {
-                    Ok(()) => out.push_str(&format!("ended\ttask {path}\n")),
-                    Err(e) => out.push_str(&format!("left\ttask {path}: {}\n", text(&e))),
+                    Ok(()) => out.push_str(&format!("ended\ttask {}\n", path.display())),
+                    Err(e) => out.push_str(&format!("left\ttask {}: {}\n", path.display(), text(&e))),
                 }
             }
             if let Ok(folders) = folder.GetFolders(0) {

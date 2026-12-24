@@ -236,9 +236,6 @@ pub struct ProxySettings {
     /// Env: `MCP_SESSION_MAX_ENTRIES`.
     /// Default: 65536.
     pub mcp_session_max_entries: usize,
-    /// Legacy-SSE pending-request abandoned-id TTL.
-    /// Env: `MCP_LEGACY_SSE_ABANDONED_TTL_SECS`. Default: 60.
-    pub mcp_legacy_sse_abandoned_ttl_secs: u64,
     /// OAuth refresh expiry safety margin.
     /// Env: `MCP_OAUTH_EXPIRY_SAFETY_MARGIN_SECS`. Default: 30.
     pub mcp_oauth_expiry_safety_margin_secs: i64,
@@ -360,7 +357,6 @@ impl Default for ProxySettings {
             mcp_capability_cache_max_entries: 4096,
             mcp_session_idle_ttl_secs: 30 * 60,
             mcp_session_max_entries: 65_536,
-            mcp_legacy_sse_abandoned_ttl_secs: 60,
             mcp_oauth_expiry_safety_margin_secs: 30,
             mcp_sweep_interval_secs: 60,
             mcp_http_client_timeout_secs: 60,
@@ -548,10 +544,6 @@ impl ProxySettings {
         parse_setting!("MCP_SESSION_IDLE_TTL_SECS", cfg.mcp_session_idle_ttl_secs);
         parse_setting!("MCP_SESSION_MAX_ENTRIES", cfg.mcp_session_max_entries);
         parse_setting!(
-            "MCP_LEGACY_SSE_ABANDONED_TTL_SECS",
-            cfg.mcp_legacy_sse_abandoned_ttl_secs
-        );
-        parse_setting!(
             "MCP_OAUTH_EXPIRY_SAFETY_MARGIN_SECS",
             cfg.mcp_oauth_expiry_safety_margin_secs
         );
@@ -687,10 +679,6 @@ impl ProxySettings {
                 self.mcp_session_idle_ttl_secs.to_string(),
             ),
             ("MCP_SESSION_MAX_ENTRIES".to_string(), self.mcp_session_max_entries.to_string()),
-            (
-                "MCP_LEGACY_SSE_ABANDONED_TTL_SECS".to_string(),
-                self.mcp_legacy_sse_abandoned_ttl_secs.to_string(),
-            ),
             (
                 "MCP_OAUTH_EXPIRY_SAFETY_MARGIN_SECS".to_string(),
                 self.mcp_oauth_expiry_safety_margin_secs.to_string(),

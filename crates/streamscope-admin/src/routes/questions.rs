@@ -4,7 +4,8 @@
 //! looked for and which answers count; where it is asked, of which detector and
 //! from which probability on its answer is a finding is the user's of it: a
 //! guardrail check of the kind `question:<id>`
-//! (`/api/v1/admin/profiles/{id}/guardrail`).
+//! (`/api/v1/admin/profiles/{id}/guardrail`), or an expert that asks it about
+//! each finished session (`session_question` of `/api/v1/admin/experts`).
 //!
 //! Lock order: a deletion takes the guardrail profiles, then the question; a
 //! check that starts to ask one takes them in the same order. Every other write
@@ -48,7 +49,8 @@ pub struct QuestionResponse {
     /// on-error decides, until the question is saved again.
     #[schema(required)]
     pub answer: Option<Answers>,
-    /// What asks it now. A check that is off is not here.
+    /// What asks it now. A check that is off is not here; an expert is, on or
+    /// off.
     pub used_by: Vec<QuestionUse>,
 }
 
@@ -63,12 +65,15 @@ pub enum QuestionUse {
         /// Where the text it is asked about comes from.
         check: String,
     },
+    /// An expert asks it about each finished session.
+    SessionExpert { expert_id: Uuid, expert: String },
 }
 
 impl std::fmt::Display for QuestionUse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::GuardrailCheck { profile_name, check, .. } => write!(f, "the guardrail profile {profile_name} ({check})"),
+            Self::SessionExpert { expert, .. } => write!(f, "the expert {expert}"),
         }
     }
 }
@@ -197,6 +202,11 @@ pub(crate) async fn load_used(conn: &mut Scoped, tenant_id: Uuid) -> Result<Vec<
     Ok(rows.into_iter().map(StoredQuestion::from).collect())
 }
 
+/// One question as it is stored.
+pub(crate) async fn load_stored(conn: &mut Scoped, tenant_id: Uuid, id: Uuid) -> Result<StoredQuestion, ApiError> {
+    load(conn, tenant_id, id).await.map(StoredQuestion::from)
+}
+
 async fn load(conn: &mut Scoped, tenant_id: Uuid, id: Uuid) -> Result<QuestionRow, ApiError> {
     sqlx::query_as(concat!("SELECT ", question_columns!(), " FROM detector_questions WHERE tenant_id = $1 AND id = $2"))
         .bind(tenant_id)
@@ -223,9 +233,15 @@ async fn load_uses(conn: &mut Scoped, tenant_id: Uuid, ids: &[Uuid]) -> Result<V
     .fetch_all(&mut *conn)
     .await
     .map_err(failed("failed to load the uses of a question"))?;
+    let experts = super::session_answers::experts_asking(conn, tenant_id)
+        .await
+        .map_err(failed("failed to load the uses of a question"))?;
     Ok(rows
         .into_iter()
         .map(|(id, profile_id, profile_name, check)| (id, QuestionUse::GuardrailCheck { profile_id, profile_name, check }))
+        .chain(experts.into_iter().filter(|e| ids.contains(&e.question_id)).map(|e| {
+            (e.question_id, QuestionUse::SessionExpert { expert_id: e.id, expert: e.axis })
+        }))
         .collect())
 }
 
@@ -399,7 +415,7 @@ pub async fn get_question(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Js
     tag = "Questions",
     request_body = CreateQuestionRequest,
     responses(
-        (status = 201, description = "Created. Nothing asks it until a guardrail profile does", body = QuestionResponse),
+        (status = 201, description = "Created. Nothing asks it until a guardrail profile or an expert does", body = QuestionResponse),
         (status = 400, description = "A value is not valid, or the organisation has 20 questions", body = ApiErrorResponse),
         (status = 409, description = "The name is taken (`question_name_taken`)", body = ApiErrorResponse),
         (status = 422, description = "The body does not parse", body = ApiErrorResponse),
@@ -459,7 +475,7 @@ pub async fn create_question(
     params(("id" = Uuid, Path, description = "Question id")),
     request_body = UpdateQuestionRequest,
     responses(
-        (status = 200, description = "Updated: every check that asks it asks the new wording", body = QuestionResponse),
+        (status = 200, description = "Updated: every check and expert that asks it asks the new wording", body = QuestionResponse),
         (status = 400, description = "A value is not valid", body = ApiErrorResponse),
         (status = 404, description = "Not found (`question_not_found`)", body = ApiErrorResponse),
         (status = 409, description = "The name is taken (`question_name_taken`)", body = ApiErrorResponse),
@@ -523,7 +539,7 @@ async fn locked(conn: &mut Scoped, tenant_id: Uuid, id: Uuid) -> Result<Question
     responses(
         (status = 200, description = "Deleted, with what the checks that are off stored for it", body = ActionResponse),
         (status = 404, description = "Not found (`question_not_found`)", body = ApiErrorResponse),
-        (status = 409, description = "A check that is on asks it (`question_in_use`); the message names every use", body = ApiErrorResponse),
+        (status = 409, description = "A check that is on, or an expert, asks it (`question_in_use`); the message names every use", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -542,7 +558,7 @@ pub async fn delete_question(
     let uses = load_uses(&mut tx, tenant_id, &[id]).await?;
     if !uses.is_empty() {
         let named: Vec<String> = uses.iter().map(|(_, one)| one.to_string()).collect();
-        return Err(in_use(format!("the question is asked by: {}. Turn it off there first", named.join(", "))));
+        return Err(in_use(format!("the question is asked by: {}. Turn it off, or choose another question, there first", named.join(", "))));
     }
     super::guardrail::forget_question(&mut tx, tenant_id, &profiles, id).await?;
     sqlx::query("DELETE FROM detector_questions WHERE tenant_id = $1 AND id = $2")
@@ -552,7 +568,7 @@ pub async fn delete_question(
         .await
         .map_err(|e| {
             if super::is_still_referenced(&e) {
-                return in_use("the question is asked: turn it off there first");
+                return in_use("the question is asked: choose another one there first");
             }
             failed(what)(e)
         })?;

@@ -1,22 +1,23 @@
 # The provision hook's image: provision.sh and what it calls. The installer runs
 # it on every shape — on Kubernetes as a Job, which needs a non-root user.
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 # curl and jq drive the provisioning calls; bash is what the script is written
 # for. ca-certificates so an HTTPS API can be provisioned too.
-# zlib 1.4, OpenSSL 3.5.10 and BusyBox 1.37.0-r34: the pinned base carries zlib 1.3.2 (critical
-# CVE-2026-4738), OpenSSL 3.5.9-r0 (high CVE-2026-107493, -107494, -121482, -124709, -84786 and
-# more) and BusyBox 1.37.0-r31 (high CVE-2026-140044, -38753, -38754), which the release audit
-# refuses. A base digest carrying all three makes these requirements a no-op.
+# zlib 1.4, OpenSSL 3.5.10 and BusyBox 1.38.0-r13, whatever the pinned base carries: the release
+# audit refuses older ones (zlib's critical CVE-2026-4738; OpenSSL's high CVE-2026-107493, -107494,
+# -121482, -124709, -84786 and more; BusyBox's high CVE-2026-38753, -38755, -124747). alpine:3.25.1
+# carries BusyBox 1.38.0-r9. A new Alpine release restarts these numbers: a floor of the last one
+# is met by a base that still has the flaw.
 RUN apk add --no-cache bash curl jq ca-certificates 'zlib>=1.4' 'libssl3>=3.5.10-r0' 'libcrypto3>=3.5.10-r0' \
-    'busybox>=1.37.0-r34' 'busybox-binsh>=1.37.0-r34' 'ssl_client>=1.37.0-r34'
+    'busybox>=1.38.0-r13' 'busybox-binsh>=1.38.0-r13' 'ssl_client>=1.38.0-r13'
 
 # Built from the repository root, for the licence and the notices.
 COPY LICENSE NOTICE /usr/share/licenses/streamscopeai/
 LABEL org.opencontainers.image.title="Streamscope AI provisioning hook" \
       org.opencontainers.image.source="https://github.com/norvexlabs/streamscopeai" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \
-      org.opencontainers.image.base.name="docker.io/library/alpine:3.24.4"
+      org.opencontainers.image.base.name="docker.io/library/alpine:3.25.1"
 
 COPY deploy/docker/provision.sh /opt/streamscope/provision.sh
 RUN chmod 0755 /opt/streamscope/provision.sh

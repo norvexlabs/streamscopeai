@@ -1566,15 +1566,12 @@ async fn mint_cli_token_pair(
         exp: access_expires.timestamp() as usize,
     };
     let (header, signing_key) = ring.signing_header(&access_claims.tenant_id);
-    let access_token = jsonwebtoken::encode(
-        &header,
-        &access_claims,
-        &jsonwebtoken::EncodingKey::from_secret(&signing_key),
-    )
-    .map_err(|e| {
-        tracing::error!("cli token: encode access: {e}");
-        ApiError::internal("failed to issue token")
-    })?;
+    let access_token = jsonwebtoken::EncodingKey::from_secret(&signing_key)
+        .and_then(|key| jsonwebtoken::encode(&header, &access_claims, &key))
+        .map_err(|e| {
+            tracing::error!("cli token: encode access: {e}");
+            ApiError::internal("failed to issue token")
+        })?;
 
     let refresh_jti = new_jti();
     let refresh_expires = now + Duration::seconds(REFRESH_TOKEN_TTL_SECS);

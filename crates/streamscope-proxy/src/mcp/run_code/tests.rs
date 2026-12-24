@@ -36,7 +36,7 @@ fn tools(names: &[&str]) -> Tools {
     let server = named(&row);
     let schema = json!({"properties": {"from": {"type": "integer"}, "n": {"type": "integer"}}});
     let found: Vec<_> = names.iter().map(|n| Found { server: &server, tool: json!({"name": n, "inputSchema": schema}), built_in: false }).collect();
-    Tools::new(&found, vec!["jira: sign in first".into()])
+    Tools::new(&found, Missing { servers: vec!["jira: sign in first".into()], tools: Vec::new() })
 }
 
 fn cut_text(text: &str) -> Cut {
@@ -54,7 +54,7 @@ fn made(tool: &str, outcome: Option<Result<(), &str>>) -> Made {
 /// What the model is told of a program that made `made`.
 fn told(end: &End, made: &[Made], unavailable: &[String]) -> Result<String, String> {
     let made = made.iter().map(|m| Made { tool: m.tool.clone(), called: m.called.clone(), arguments: m.arguments.clone(), outcome: m.outcome.clone(), stop: Stop::default() });
-    super::told(end, &Journal { made: made.collect(), unsent: 0, unavailable: unavailable.to_vec() })
+    super::told(end, &Journal { made: made.collect(), unsent: 0, missing: Missing { servers: unavailable.to_vec(), tools: Vec::new() } })
 }
 
 /// A program of one person, on a gateway of its own.
@@ -260,7 +260,7 @@ async fn the_arguments_the_guardrail_refused_are_not_shown() {
         Err("no such page".into())
     })
     .await;
-    let journal = Journal { made, unsent: 0, unavailable: Vec::new() };
+    let journal = Journal { made, unsent: 0, missing: Missing::default() };
     let why = super::told(&End::OutOfTime, &journal).unwrap_err();
     assert!(!why.contains("4111"), "{why}");
     assert!(why.contains(&format!("failed: {NOT_SHOWN}; {{\"n\":5500}}")), "{why}");
@@ -272,7 +272,7 @@ async fn the_arguments_the_guardrail_refused_are_not_shown() {
 async fn arguments_nothing_could_read_are_not_shown() {
     let source = "await git_hub__x(card=' '.join(['4111'] * 2), n=10**400)";
     let (ended, made) = run_on(&capacity(), source, &["x"], |_, _| async { panic!("called") }).await;
-    let why = super::told(&End::Ended(ended), &Journal { made, unsent: 0, unavailable: Vec::new() }).unwrap_err();
+    let why = super::told(&End::Ended(ended), &Journal { made, unsent: 0, missing: Missing::default() }).unwrap_err();
     assert!(why.contains("malformed") && why.contains(NOT_SHOWN) && !why.contains("4111 4111"), "{why}");
 }
 
@@ -320,6 +320,12 @@ fn a_failure_says_which_calls_were_made_and_which_servers_are_missing() {
     for stopped in [End::OutOfTime, End::Restarting] {
         assert!(told(&stopped, &calls, &[]).unwrap_err().contains("Calls made: 4. They are not undone."));
     }
+    // A server read in part has tools, and is not said to have none.
+    let missing = Missing { servers: Vec::new(), tools: vec!["github: it has more".into()] };
+    let failed = end(Err(Fault::Raised("TypeError".into())), "", 0);
+    let why = super::told(&failed, &Journal { made: Vec::new(), unsent: 0, missing }).unwrap_err();
+    assert!(why.contains("These servers have more tools than were found here:\n- github: it has more"), "{why}");
+    assert!(!why.contains("have no tools"), "{why}");
     // A program that caught a failure succeeds, and still says it.
     assert!(told(&end(Ok("1"), "", 0), &calls[..2], &[]).unwrap().contains("- b: 1 failed (no such id)"));
 }

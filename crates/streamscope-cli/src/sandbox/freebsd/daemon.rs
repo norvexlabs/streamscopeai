@@ -675,7 +675,7 @@ fn build(rec: &Record, id: &str, uid: libc::uid_t, req: &RunRequest, deadline: s
     let host_mount = |fstype: &str, target: &Path, opts: &[(&str, Option<&[u8]>)], flags: i32| host_mount_if(fstype, target, opts, flags, false);
     host_mount("tmpfs", &root, &[("mode", Some(b"0755")), ("size", Some(ROOT_SIZE.as_bytes()))], 0)?;
     let at = |p: &str| root.join(p.trim_start_matches('/'));
-    let at_path = |p: &Path| root.join(p.strip_prefix("/").unwrap_or(p));
+    let at_path = |p: &Path| root.join(p.trim_prefix("/"));
     for dir in ["dev", "tmp", "var/run", "var/tmp", request::STAGE] {
         std::fs::create_dir_all(at(dir))?;
     }
@@ -1173,7 +1173,7 @@ fn mount_user(rec: &Record, root: &Path, opened: &[Opened], held: &[request::Hel
             // jail's for a file); else, landed elsewhere, the only new one.
             // (Another nullfs mount made meanwhile — `vfs.usermount` — is
             // told apart by its name.)
-            let host_name = root.join(target.strip_prefix("/").unwrap_or(target));
+            let host_name = root.join(target.trim_prefix("/"));
             let named: Vec<&record::MountEntry> =
                 new.iter().filter(|m| Path::new(&m.on) == host_name || Path::new(&m.on) == target).collect();
             let made = match (named.as_slice(), new.as_slice()) {

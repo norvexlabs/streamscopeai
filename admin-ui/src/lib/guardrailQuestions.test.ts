@@ -94,7 +94,9 @@ describe('the list', () => {
 		expect(answerText(question({ answer: null }))).toBe('');
 		expect(whyQuestionStays(question())).toBeNull();
 		const used = question({ used_by: [{ type: 'guardrail_check', profile_id: 'p', profile_name: 'Strict', check: 'mcp_results' }] });
-		expect(whyQuestionStays(used)).toBe('Asked by: Strict / MCP results. Turn it Off there first.');
+		expect(whyQuestionStays(used)).toBe('Asked by: Strict / MCP results. Turn it Off, or choose another question, there first.');
+		const asked = question({ used_by: [{ type: 'session_expert', expert_id: 'e', expert: 'session_outcome' }] });
+		expect(whyQuestionStays(asked)).toContain('the expert Session outcome');
 	});
 
 	it('a_trial_with_no_answer_is_not_a_low_probability', () => {

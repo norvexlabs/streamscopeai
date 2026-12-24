@@ -2171,7 +2171,7 @@ pub(crate) fn local_server_notice_lines(servers: &[crate::api::McpLocalServer], 
 /// - any other program: it must be installed, and in the image.
 pub(crate) fn local_command_notes(command: &str, windows: bool) -> Vec<&'static str> {
     let program = command.rsplit(['/', '\\']).next().unwrap_or(command);
-    let program = program.strip_suffix(".exe").unwrap_or(program);
+    let program = program.trim_suffix(".exe");
     if matches!(program, "docker" | "podman" | "nerdctl") {
         return vec![
             "it is started through a container engine, so `ssai run`'s sandbox does not confine it — the engine runs it, not the client",
@@ -2849,7 +2849,7 @@ pub(crate) fn find_prev_key<'a>(
 /// recorded in EVERY mode (a dry-run/print bundle can still mint a real key —
 /// dropping its plaintext would strand it). `stamp_etag` is false for
 /// dry-run/print AND for partially-failed runs. Shared by `provision`/`sync`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn record_group(
     entry: &mut WorkspaceManifest,
     key: Option<&BundleKey>,

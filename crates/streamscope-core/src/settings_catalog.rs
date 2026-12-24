@@ -272,8 +272,6 @@ pub static SETTINGS_CATALOG: &[SettingMeta] = &[
         "Idle TTL for MCP and legacy-SSE session-map entries, in seconds."),
     meta!("MCP_SESSION_MAX_ENTRIES", Proxy, "MCP gateway", Integer, "65536", true,
         "Entry cap of each MCP session map (sessions, upstream eras, client log levels); the upstream-handshake map holds a quarter of it in 4 KiB units of bytes (an entry weighs what it holds, at least 4 KiB; one past 64 KiB is not kept). One tenant holds at most half of each map. A new entry past a cap is refused until a sweep frees room."),
-    meta!("MCP_LEGACY_SSE_ABANDONED_TTL_SECS", Proxy, "MCP gateway", Integer, "60", true,
-        "Legacy-SSE abandoned pending-request id TTL, in seconds."),
     meta!("MCP_OAUTH_EXPIRY_SAFETY_MARGIN_SECS", Proxy, "MCP gateway", Integer, "30", true,
         "OAuth refresh expiry safety margin, in seconds."),
     meta!("MCP_SWEEP_INTERVAL_SECS", Proxy, "MCP gateway", Integer, "60", true,

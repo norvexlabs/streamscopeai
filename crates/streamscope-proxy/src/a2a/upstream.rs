@@ -4,6 +4,7 @@
 //! platform's `a2a` egress list.
 
 use streamscope_core::config::a2a::{A2aAuthMode, A2aUpstreamAgent};
+use reqwest::header::HeaderValue;
 use streamscope_core::error::{AppError, AuthError};
 
 use streamscope_mcp_auth::egress::Surface;
@@ -133,7 +134,7 @@ pub struct UpstreamReply {
 /// Resolve the agent's upstream credential into an `(header, value)` pair.
 /// `None` for `no_auth`. Decryption failure is a hard error — never fall
 /// back to an unauthenticated call against an agent that expects one.
-fn resolve_credential(agent: &A2aUpstreamAgent) -> Result<Option<(String, String)>, AppError> {
+fn resolve_credential(agent: &A2aUpstreamAgent) -> Result<Option<(String, HeaderValue)>, AppError> {
     match agent.auth_mode {
         A2aAuthMode::NoAuth => Ok(None),
         A2aAuthMode::ServiceAccount => {
@@ -153,12 +154,22 @@ fn resolve_credential(agent: &A2aUpstreamAgent) -> Result<Option<(String, String
                     "upstream agent credential unavailable".into(),
                 ))
             })?;
-            match agent.credential_header.as_deref() {
-                Some(header) => Ok(Some((header.to_string(), plain))),
-                None => Ok(Some(("authorization".to_string(), format!("Bearer {plain}")))),
-            }
+            credential_header(agent, plain).map(Some)
         }
     }
+}
+
+/// The header that carries the agent's credential.
+fn credential_header(agent: &A2aUpstreamAgent, plain: String) -> Result<(String, HeaderValue), AppError> {
+    let (name, value) = match agent.credential_header.as_deref() {
+        Some(header) => (header.to_string(), plain),
+        None => ("authorization".to_string(), format!("Bearer {plain}")),
+    };
+    let value = streamscope_core::credential_header::credential_value(&value).map_err(|_| {
+        tracing::error!(agent = %agent.slug, "a2a upstream credential holds a character no header can carry");
+        AppError::Auth(AuthError::ServiceUnavailable("upstream agent credential unusable".into()))
+    })?;
+    Ok((name, value))
 }
 
 /// What the upstream did with a streaming request.
@@ -288,6 +299,37 @@ pub(crate) async fn forward_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn agent_with(credential_header: Option<&str>) -> A2aUpstreamAgent {
+        A2aUpstreamAgent {
+            id: uuid::Uuid::new_v4(),
+            tenant_id: uuid::Uuid::new_v4(),
+            name: "agent".into(),
+            description: None,
+            slug: "agent".into(),
+            agent_url: "https://agent.example.com/a2a".into(),
+            agent_card: serde_json::json!({}),
+            card_fetched_at: None,
+            auth_mode: A2aAuthMode::ServiceAccount,
+            encrypted_credential: None,
+            credential_header: credential_header.map(str::to_string),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn a_non_ascii_credential_is_sent_as_its_bytes() {
+        let (name, value) = credential_header(&agent_with(Some("x-team")), "Qualité".into()).unwrap();
+        assert_eq!((name.as_str(), value.as_bytes()), ("x-team", "Qualité".as_bytes()));
+        assert!(value.is_sensitive());
+        let (name, value) = credential_header(&agent_with(None), "clé".into()).unwrap();
+        assert_eq!((name.as_str(), value.as_bytes()), ("authorization", "Bearer clé".as_bytes()));
+    }
+
+    #[test]
+    fn a_credential_no_header_can_carry_is_refused() {
+        assert!(credential_header(&agent_with(None), "a\r\nx-other: b".into()).is_err());
+    }
 
     /// One HTTP/1.1 response on a fresh loopback port, written by hand so the
     /// body can be left deliberately unfinished — the shape an agent produces

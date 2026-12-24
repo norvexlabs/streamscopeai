@@ -2136,7 +2136,7 @@ pub fn extract_request_content(api_request: &ApiRequest, body_size: usize) -> Re
 /// recording the hash on the audit row's `tools_effective_hash` column; the
 /// blob itself ships through the edge outbox as content of the record that
 /// references it, populating the central `tool_definitions` side table.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn build_transform_diff(
     original_content: &RequestContent,
     post_transform_request: &ApiRequest,

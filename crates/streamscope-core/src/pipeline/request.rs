@@ -89,7 +89,7 @@ pub struct TransformResult {
 /// 3. Sanitize request (tool names, etc.)
 /// 4. Point the history's `tool_reference`s at the final declarations — last,
 ///    after every step that renames or removes one
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub async fn transform_request(
     request: &mut ApiRequest,
     user: &UserContext,

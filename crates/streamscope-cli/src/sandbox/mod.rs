@@ -1250,7 +1250,7 @@ struct EnginePlan {
 #[cfg(target_os = "freebsd")]
 type ProbeVia = forward::Connector;
 #[cfg(not(target_os = "freebsd"))]
-type ProbeVia = std::convert::Infallible;
+type ProbeVia = !;
 
 impl EnginePlan {
     /// `Some` when `spec`'s client has an engine and this invocation uses it.
@@ -2231,18 +2231,14 @@ fn windows_refresh_copies(copies: &[windows::config_copy::Copied], alone: bool, 
 /// SIGINT), SIGTERM or SIGHUP — rather than a failure. A crash signal (SIGSEGV,
 /// SIGABRT, an OOM kill) is a failure, and keeps the log.
 fn interrupted_by_user(status: &std::process::ExitStatus) -> bool {
-    if status.code() == Some(130) {
-        return true;
-    }
     #[cfg(unix)]
-    {
+    let signalled = {
         use std::os::unix::process::ExitStatusExt;
         matches!(status.signal(), Some(libc::SIGINT | libc::SIGTERM | libc::SIGHUP))
-    }
+    };
     #[cfg(not(unix))]
-    {
-        false
-    }
+    let signalled = false;
+    signalled || status.code() == Some(130)
 }
 
 /// How many failed runs' engine logs are kept.
@@ -2989,7 +2985,7 @@ mod tests {
                 }
             }
             sock.write_all(answer.as_bytes()).await.unwrap();
-            String::from_utf8_lossy(&got).to_string()
+            String::from_utf8_lossy_owned(got)
         });
         (port, served)
     }

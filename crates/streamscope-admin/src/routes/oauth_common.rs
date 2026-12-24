@@ -550,7 +550,7 @@ pub fn encode_refresh_jwt<T: serde::Serialize>(
     jsonwebtoken::encode(
         &header,
         claims,
-        &jsonwebtoken::EncodingKey::from_secret(&key),
+        &jsonwebtoken::EncodingKey::from_secret(&key)?,
     )
 }
 
@@ -578,7 +578,7 @@ pub fn decode_refresh_jwt<T: serde::de::DeserializeOwned + RefreshClaims>(
     validation.validate_nbf = true;
     validation.set_required_spec_claims(&["exp", "iat", "nbf", "iss", "sub"]);
     validation.set_issuer(&[streamscope_mcp_auth::TOKEN_ISSUER]);
-    let data = decode::<T>(token, &DecodingKey::from_secret(&key), &validation)?;
+    let data = decode::<T>(token, &DecodingKey::from_secret(&key)?, &validation)?;
     if data.claims.surface() != expected_surface {
         tracing::debug!(
             presented = %data.claims.surface(),
@@ -1157,7 +1157,7 @@ mod tests {
         let token = jsonwebtoken::encode(
             &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
             &refresh_claims(TENANT, streamscope_mcp_auth::SURFACE_MCP),
-            &jsonwebtoken::EncodingKey::from_secret(&key),
+            &jsonwebtoken::EncodingKey::from_secret(&key).expect("key"),
         )
         .expect("encode");
         assert!(!decode(&token, streamscope_mcp_auth::SURFACE_MCP));

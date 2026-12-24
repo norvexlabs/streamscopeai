@@ -34,7 +34,7 @@ pub async fn read_body_capped(
     resp: reqwest::Response,
     cap: u64,
 ) -> Result<Bytes, CappedReadError> {
-    match read_body_capped_admitted(resp, cap, u64::MAX, |_| Ok::<(), std::convert::Infallible>(())).await {
+    match read_body_capped_admitted(resp, cap, u64::MAX, |_| Ok::<(), !>(())).await {
         Ok(body) => Ok(body),
         Err(MeteredReadError::Capped(e)) => Err(e),
         Err(MeteredReadError::Refused(never)) => match never {},

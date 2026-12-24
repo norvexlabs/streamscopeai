@@ -392,7 +392,7 @@ where
             return Ok(());
         }
     }
-    let head = String::from_utf8_lossy(&buf).into_owned();
+    let head = String::from_utf8_lossy_owned(buf);
     let Some(request) = Request::parse(&head) else {
         let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
         return Ok(());
@@ -884,7 +884,7 @@ mod tests {
             s.write_all(format!("CONNECT {target} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
             let mut out = Vec::new();
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), s.read_to_end(&mut out)).await;
-            String::from_utf8_lossy(&out).into_owned()
+            String::from_utf8_lossy_owned(out)
         };
         let allowed = ask(format!("127.0.0.1:{up_port}")).await;
         assert!(allowed.starts_with("HTTP/1.1 200") && allowed.ends_with("hello"), "{allowed}");
@@ -920,7 +920,7 @@ mod tests {
         s.write_all(format!("CONNECT 127.0.0.1:{up_port} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
         let mut out = Vec::new();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), s.read_to_end(&mut out)).await;
-        String::from_utf8_lossy(&out).into_owned()
+        String::from_utf8_lossy_owned(out)
     }
 
     #[tokio::test]
@@ -1001,7 +1001,7 @@ mod tests {
             s.write_all(format!("CONNECT 127.0.0.1:{up_port} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
             let mut out = Vec::new();
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), s.read_to_end(&mut out)).await;
-            String::from_utf8_lossy(&out).into_owned()
+            String::from_utf8_lossy_owned(out)
         };
 
         let admitted = dir.join("admitted.sock");
@@ -1025,7 +1025,7 @@ mod tests {
         s.write_all(request.as_bytes()).await.unwrap();
         let mut out = Vec::new();
         s.read_to_end(&mut out).await.unwrap();
-        String::from_utf8_lossy(&out).into_owned()
+        String::from_utf8_lossy_owned(out)
     }
 
     #[tokio::test]
