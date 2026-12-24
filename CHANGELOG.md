@@ -5,6 +5,48 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.77]
+
+### Added
+
+- **The route list shows which model each client gets.** A badge such as `*:default` or `codex:fast` marks each alias
+  that a generated config names, and for which setting.
+- **An alert when an audit row is lost.** `streamscope_admin_audit_rows_lost_total` counts the audit rows of the console
+  and the portal that could not be stored, and the alert `StreamscopeAuditRowsLost` is in the published rules, with its
+  section in the Operator Guide.
+
+### Changed
+
+- **A new client setup speaks the protocol that fits its models.** On a provider whose default or plan model is a Claude
+  model, `ssai provision` and the Quickstart write the **Native Anthropic** variant, so extended thinking and prompt
+  caching work. An existing setup keeps its variant.
+- The badge **Outside the sandbox** is now **Sandbox not confirmed**: it also marks a sandboxed run whose tool did not
+  send the key of the run. A session's page shows its run and this badge too.
+- **Model prices and the model list are up to date**, with Claude Opus 5.6 and Sonnet 5.6. Google doubles the prices of
+  Gemini 3.6, 3.7 and 3.8 Flash on 1 January 2027; they are already in the list at the new price.
+
+### Fixed
+
+- **Many requests at once no longer block the console and the portal.** Some requests held one database connection while
+  they waited for a second one. About twenty of them at the same moment stopped everything for five seconds, and then
+  they failed. A request also no longer holds one while it waits for a provider, an MCP server or an agent to answer.
+- **Many sign-ins at once no longer slow every other page.** On a small server, the check of each password stopped all
+  other work of the admin API for a moment.
+- **The limit of failed sign-ins also holds for guesses sent at the same moment.** It was checked before the password only,
+  so many guesses sent together could all be tried.
+- **A change keeps its audit row when the database is slow.** A row that could not start to be written within half a second
+  was lost. Now it is written again until the database answers, for up to one minute.
+- **`ssai run` sees a change of the sandbox setting at the next start**, not up to an hour later. When the tool's
+  configuration is too old to send the key of the run, `ssai run` says so and names the command that repairs it.
+- **`ssai run` no longer goes on with another account.** When the sign-in had expired and the browser was signed in as
+  someone else, the run took that account and lost its workspace. Now it says which account it needs.
+- **`ssai run codex` works on Linux and macOS without extra options.** Codex's own sandbox cannot start inside ours, so
+  it is turned off there, as it was on Windows. Ours confines Codex.
+- `ssai status | head`, and any other command whose reader stops early, no longer ends with an error.
+- **A guardrail finding is marked where it was found**, and no longer in other text of the conversation.
+- **Better IPv6 findings.** A hardware address or a key fingerprint is no longer taken for an IPv6 address, and an
+  address in its short form (`2001:db8::1`) is found.
+
 ## [2026.12.76]
 
 ### Changed

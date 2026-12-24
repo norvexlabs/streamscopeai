@@ -68,9 +68,6 @@ pub struct PortalProvider {
     /// client forwards its own upstream credential). `false` for a normal
     /// gateway provider (`sk-` key + curated routes).
     pub byok: bool,
-    /// The protocol a BYOK pass-through's server speaks — what its default
-    /// template speaks. `None` for a gateway provider.
-    pub upstream_protocol: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +85,18 @@ pub struct QuickstartClientSummary {
 #[derive(Debug, Deserialize)]
 pub struct ClientProfileWire {
     pub templates: Vec<ClientProfileTemplate>,
+    /// The LLM template the gateway starts the client on, for the provider the
+    /// read named.
+    #[serde(default)]
+    pub default_template: Option<DefaultTemplate>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DefaultTemplate {
+    pub index: usize,
+    /// The model whose protocol it speaks, when that is what chose it.
+    #[serde(default)]
+    pub follows_model: Option<String>,
 }
 
 /// One page of a portal list (`OffsetPage` / `TotalPage`); the fields the
@@ -482,6 +491,17 @@ impl ApiClient {
     /// One client's templates, as `workspace_id` is offered it.
     pub async fn client_profile(&self, id: &str, workspace_id: uuid::Uuid) -> Result<ClientProfileWire> {
         self.get_json(&self.portal_url(&clients_path(Some(id), workspace_id))).await
+    }
+
+    /// The template `id` starts on when it is set up with `provider_id`.
+    pub async fn default_template(
+        &self,
+        id: &str,
+        workspace_id: uuid::Uuid,
+        provider_id: uuid::Uuid,
+    ) -> Result<Option<DefaultTemplate>> {
+        let path = format!("{}&provider_id={provider_id}", clients_path(Some(id), workspace_id));
+        Ok(self.get_json::<ClientProfileWire>(&self.portal_url(&path)).await?.default_template)
     }
 
     /// Every item of a paged list, walking `offset` until `has_more` is false.

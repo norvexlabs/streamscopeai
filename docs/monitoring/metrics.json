@@ -1747,6 +1747,28 @@
       "unit": "acquires"
     },
     {
+      "canonical": "Vector: component_discarded_events_total",
+      "category": "database",
+      "dashboard_omitted": null,
+      "help": "Audit rows of the console's own trails that were never stored, by trail (admin, portal, security): the database refused the row, did not take it for a minute, or too many security rows were waiting. The change or the sign-in attempt itself was answered.",
+      "labels": [
+        {
+          "name": "trail",
+          "values": [
+            "admin",
+            "portal",
+            "security"
+          ]
+        }
+      ],
+      "name": "streamscope_admin_audit_rows_lost_total",
+      "presence": "normal_boot",
+      "samples": "every",
+      "service": "admin",
+      "type": "counter",
+      "unit": "rows"
+    },
+    {
       "canonical": "Vector: component_received_events_total / component_errors_total",
       "category": "edge_fleet",
       "dashboard_omitted": null,

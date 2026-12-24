@@ -45,9 +45,9 @@ pub struct AgentProfile {
     /// system when the developer sets one: the end-of-run report reads the
     /// client's settings there ([`super::config_watch`]).
     pub windows_config: &'static [WindowsConfig],
-    /// Windows: arguments put before the client's own.
-    #[cfg_attr(not(windows), allow(dead_code, reason = "the Windows column, for the run as the sandbox account"))]
-    pub windows_args: &'static [&'static str],
+    /// Arguments put before the client's own in every sandbox, on every
+    /// system ([`in_sandbox`]).
+    pub sandbox_args: &'static [&'static str],
     /// Windows: `(file, key)` — a JSON file in the first `windows_config`
     /// folder whose top-level `key` is set to `true` when absent: the
     /// first-run state the client otherwise asks for interactively.
@@ -817,7 +817,7 @@ pub const AGENTS: &[AgentProfile] = &[
         // each with the token that server takes: the developer's, never the
         // account's.
         windows_config: &[WindowsConfig { var: "CLAUDE_CONFIG_DIR", value: "~/.claude", granted: "", copy: None, withheld: &["ide"] }],
-        windows_args: &[],
+        sandbox_args: &[],
         windows_seed: &[(".claude.json", "hasCompletedOnboarding")],
         windows_skills: None,
         runs_commands: &[
@@ -849,11 +849,14 @@ pub const AGENTS: &[AgentProfile] = &[
         config_dir_env: None,
         npm_package: Some("@openai/codex"),
         windows_config: &[WindowsConfig { var: "CODEX_HOME", value: "~/.codex", granted: "", copy: None, withheld: &[] }],
-        // Codex's own Windows sandbox cannot run inside the sandbox
-        // account (it needs an administrator, and its secrets are tied to
-        // one identity): off, the account confines it. Unquoted, so a
-        // `.cmd` launcher can carry it.
-        windows_args: &["-c", "sandbox_mode=danger-full-access"],
+        // Codex's own sandbox cannot start inside ours: on Linux it mounts,
+        // which ours refuses (a learn run, whose files are open, too); macOS applies no Seatbelt profile inside
+        // another; on Windows it needs an administrator. Off, ours confines
+        // it. Given with `-c` and never `--sandbox`: Codex joins a background
+        // server left running outside, out of reach from here, unless a
+        // configuration value is overridden so. Unquoted, so a `.cmd`
+        // launcher can carry it.
+        sandbox_args: &["-c", "sandbox_mode=danger-full-access"],
         windows_seed: &[],
         windows_skills: None,
         runs_commands: &[
@@ -874,7 +877,7 @@ pub const AGENTS: &[AgentProfile] = &[
         npm_package: Some("@google/gemini-cli"),
         // Gemini CLI takes the variable for the home it keeps `.gemini` in.
         windows_config: &[WindowsConfig { var: "GEMINI_CLI_HOME", value: "~", granted: ".gemini", copy: None, withheld: &[] }],
-        windows_args: &[],
+        sandbox_args: &[],
         windows_seed: &[],
         windows_skills: None,
         runs_commands: &[
@@ -897,7 +900,7 @@ pub const AGENTS: &[AgentProfile] = &[
         npm_package: Some("@qwen-code/qwen-code"),
         // Qwen Code takes the variable for its `.qwen` folder itself.
         windows_config: &[WindowsConfig { var: "QWEN_HOME", value: "~/.qwen", granted: "", copy: None, withheld: &[] }],
-        windows_args: &[],
+        sandbox_args: &[],
         windows_seed: &[],
         windows_skills: None,
         runs_commands: &[
@@ -950,7 +953,7 @@ pub const AGENTS: &[AgentProfile] = &[
             }),
             withheld: &[],
         }],
-        windows_args: &[],
+        sandbox_args: &[],
         windows_seed: &[],
         // OpenCode finds `~/.agents/skills` from the account's own home, not
         // from its configuration folder; an inline configuration's skill
@@ -995,7 +998,7 @@ pub const AGENTS: &[AgentProfile] = &[
         // Goose keeps its config, data and state under `<root>/config`,
         // `/data` and `/state`; on Windows the root is `%APPDATA%\Block\goose`.
         windows_config: &[WindowsConfig { var: "GOOSE_PATH_ROOT", value: "%APPDATA%/Block/goose", granted: "", copy: None, withheld: &[] }],
-        windows_args: &[],
+        sandbox_args: &[],
         windows_seed: &[],
         windows_skills: None,
         runs_commands: &[
@@ -1021,7 +1024,7 @@ pub const AGENTS: &[AgentProfile] = &[
         // Open Code Review reads only the home Windows names in `USERPROFILE`:
         // pointed at the developer's profile, `.opencodereview` granted.
         windows_config: &[WindowsConfig { var: "USERPROFILE", value: "~", granted: ".opencodereview", copy: None, withheld: &[] }],
-        windows_args: &[],
+        sandbox_args: &[],
         windows_seed: &[],
         windows_skills: None,
         runs_commands: &[RunsCommands {
@@ -1042,7 +1045,7 @@ pub const AGENTS: &[AgentProfile] = &[
         // `USERPROFILE` (the file is granted as a provisioned file) and keeps its
         // caches in `.aider` there.
         windows_config: &[WindowsConfig { var: "USERPROFILE", value: "~", granted: ".aider", copy: None, withheld: &[] }],
-        windows_args: &[],
+        sandbox_args: &[],
         windows_seed: &[],
         windows_skills: None,
         runs_commands: &[
@@ -1067,7 +1070,7 @@ pub const AGENTS: &[AgentProfile] = &[
         config_dir_env: None,
         npm_package: Some("@continuedev/cli"),
         windows_config: &[WindowsConfig { var: "CONTINUE_GLOBAL_DIR", value: "~/.continue", granted: "", copy: None, withheld: &[] }],
-        windows_args: &[],
+        sandbox_args: &[],
         windows_seed: &[],
         windows_skills: None,
         runs_commands: &[
@@ -1089,7 +1092,7 @@ pub const AGENTS: &[AgentProfile] = &[
         npm_package: Some("@charmland/crush"),
         // Crush's data stays in the account's own `%LOCALAPPDATA%\crush`.
         windows_config: &[WindowsConfig { var: "CRUSH_GLOBAL_CONFIG", value: "~/.config/crush", granted: "", copy: None, withheld: &[] }],
-        windows_args: &[],
+        sandbox_args: &[],
         windows_seed: &[],
         windows_skills: None,
         runs_commands: &[
@@ -1114,7 +1117,7 @@ pub const AGENTS: &[AgentProfile] = &[
         config_dir_env: None,
         npm_package: None,
         windows_config: &[WindowsConfig { var: "FREEHAND_HOME", value: "~/.freehand", granted: "", copy: None, withheld: &[] }],
-        windows_args: &[],
+        sandbox_args: &[],
         windows_seed: &[],
         windows_skills: None,
         runs_commands: &[
@@ -1142,7 +1145,7 @@ pub const AGENTS: &[AgentProfile] = &[
         config_dir_env: None,
         npm_package: Some("@earendil-works/pi-coding-agent"),
         windows_config: &[WindowsConfig { var: "PI_CODING_AGENT_DIR", value: "~/.pi/agent", granted: "", copy: None, withheld: &[] }],
-        windows_args: &[],
+        sandbox_args: &[],
         windows_seed: &[],
         windows_skills: None,
         runs_commands: &[
@@ -1179,7 +1182,7 @@ pub const AGENTS: &[AgentProfile] = &[
         config_dir_env: None,
         npm_package: None,
         windows_config: &[WindowsConfig { var: "VIBE_HOME", value: "~/.vibe", granted: "", copy: None, withheld: &[] }],
-        windows_args: &[],
+        sandbox_args: &[],
         windows_seed: &[],
         windows_skills: None,
         runs_commands: &[
@@ -1452,6 +1455,13 @@ pub fn seatbelt_deny_regex(path: &str) -> String {
         }
     }
     out
+}
+
+/// The arguments a sandboxed run starts client `name` with: the profile's
+/// ([`AgentProfile::sandbox_args`]), then `args`, the developer's, which win.
+pub fn in_sandbox(name: &str, args: Vec<String>) -> Vec<String> {
+    let own = agent_for(name).map_or(&[][..], |a| a.sandbox_args);
+    own.iter().map(ToString::to_string).chain(args).collect()
 }
 
 /// Look up the agent profile for a launch command or client id.
@@ -1736,7 +1746,7 @@ mod tests {
             // A seed lives in the first configuration folder: none, no seed.
             assert!(agent.windows_seed.is_empty() || !agent.windows_config.is_empty(), "{:?}", agent.names);
             // Every npm client is a `.cmd` launcher, which refuses these.
-            for arg in agent.windows_args {
+            for arg in agent.sandbox_args {
                 assert!(!arg.contains(['"', '%', '\r', '\n']), "{arg}");
             }
         }
@@ -1749,6 +1759,17 @@ mod tests {
     fn every_client_finds_its_configuration_under_the_windows_sandbox() {
         let unpointed: Vec<_> = AGENTS.iter().filter(|a| a.windows_config.is_empty()).map(|a| a.names[0]).collect();
         assert!(unpointed.is_empty(), "{unpointed:?}");
+    }
+
+    /// Codex's own sandbox starts inside none of ours, and the override that
+    /// turns it off also keeps it from a background server left outside. What
+    /// the developer gives comes after, so theirs wins.
+    #[test]
+    fn a_sandboxed_codex_runs_without_a_sandbox_of_its_own() {
+        let mine = || vec!["exec".to_string(), "hi".to_string()];
+        assert_eq!(in_sandbox("codex", mine()), ["-c", "sandbox_mode=danger-full-access", "exec", "hi"]);
+        assert_eq!(in_sandbox("claude", mine()), mine());
+        assert_eq!(in_sandbox("unknown", mine()), mine());
     }
 
     /// Every AgentProfile has the `engine` field set explicitly; this lists the

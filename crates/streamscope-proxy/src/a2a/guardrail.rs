@@ -317,6 +317,7 @@ pub fn incomplete_capture(agent_slug: &str) -> GuardrailOutcome {
             error: Some(reason.to_string()),
             entities: None,
             repeat: false,
+            found_at: None,
         }],
         modified: false,
     }

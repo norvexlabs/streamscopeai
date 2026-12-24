@@ -403,6 +403,7 @@ fn step(
         // types — those ride only on `guardrail:pii` steps.
         entities: None,
         repeat: false,
+        found_at: None,
     }
 }
 

@@ -109,6 +109,17 @@ export function guardrailsTone(gs: Pick<GuardrailInfo, 'outcome'>[]): 'error' | 
   return gs.some((g) => g.outcome === 'blocked') ? 'error' : 'warning';
 }
 
+/** The distinct texts a finding is about, cut out of the `shown` one. None
+ *  where it names no place, or names places of another text than this one. */
+export function foundTexts(g: Pick<GuardrailInfo, 'found_at'>, shown: string): string[] {
+  const at = g.found_at;
+  if (!at) return [];
+  // The places count characters, not UTF-16 units.
+  const chars = [...shown];
+  if (chars.length !== at.of) return [];
+  return [...new Set(at.spans.map((s) => chars.slice(s.start, s.end).join('')))];
+}
+
 /** An MCP call's guardrail findings, as a session's timeline carries them: the
  *  row's own `steps`, then those its badges alone tell. */
 export function guardrailsOfCall(
@@ -182,7 +193,7 @@ const ATTENTION_BADGE_CODES: ReadonlySet<AuditBadge['code']> = new Set([
   'unpriced',
   // A cost the gateway estimated: the provider counted nothing it could bill.
   'cost_estimated',
-  // The workspace asks for the sandbox and this request came from outside it.
+  // The workspace asks for the sandbox and this request did not confirm one.
   'unattested',
   // An agent stuck repeating the same tool calls burns turns until something
   // stops it.
@@ -1163,7 +1174,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     iconName: 'alert',
   },
   unattested: {
-    label: 'Outside the sandbox',
+    label: 'Sandbox not confirmed',
     help: () => m.badge_help_unattested(),
     family: 'policy',
     surfaces: ['llm', 'mcp', 'web', 'a2a'],

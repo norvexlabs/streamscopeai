@@ -481,7 +481,8 @@ pub struct ExpertDashboardResponse {
 /// Runs `work` on a blocking thread: compiling or running a script holds its thread up to the
 /// sandbox's wall-clock limit, which no async worker of the control plane may wait out.
 pub(crate) async fn off_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, ApiError> {
-    tokio::task::spawn_blocking(work).await.map_err(|e| {
+    static SCRIPTS: crate::off_runtime::Lane = crate::off_runtime::Lane::new();
+    SCRIPTS.run_off_runtime(work).await.map_err(|e| {
         tracing::error!("a script check did not finish: {e}");
         ApiError::internal("the script could not be checked now; try again")
     })
@@ -518,6 +519,7 @@ fn not_checked(reason: &str) -> ApiError {
     security(("bearer_auth" = []))
 )]
 pub async fn create_program(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Json(req): Json<CreateProgramRequest>,
 ) -> Result<(StatusCode, Json<CreateProgramResponse>), ApiError> {
@@ -539,7 +541,9 @@ pub async fn create_program(
     within_size(&req.source)?;
 
     // Validate script compiles
-    must_compile(&req.source).await?;
+    let (again, compiles) = db.released_for(&state.db, must_compile(&req.source)).await?;
+    db = again;
+    compiles?;
 
     // Normalize empty filter strings to NULL
     let model_filter = req.model_filter.as_deref().filter(|s| !s.is_empty());
@@ -776,6 +780,7 @@ pub struct UpdateProgramRequest {
     security(("bearer_auth" = []))
 )]
 pub async fn update_program(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Path(id): Path<uuid::Uuid>,
     Json(req): Json<UpdateProgramRequest>,
@@ -817,7 +822,9 @@ pub async fn update_program(
     // Validate new source if provided
     if let Some(source) = &req.source {
         within_size(source)?;
-        must_compile(source).await?;
+        let (again, compiles) = db.released_for(&state.db, must_compile(source)).await?;
+        db = again;
+        compiles?;
     }
 
 
@@ -1426,10 +1433,32 @@ pub(super) async fn reject_pending_suggestion(
     security(("bearer_auth" = []))
 )]
 pub async fn approve_suggestion(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Path(id): Path<uuid::Uuid>,
     Json(req): Json<ApproveSuggestionRequest>,
 ) -> Result<Json<ActionResponse>, ApiError> {
+    // The proposed source compiles, checked before the transaction: a compile takes
+    // up to seconds, and holds no connection and no row lock. A row that is not
+    // the reviewed one is not read here: the claim below refuses it.
+    let reviewed: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT proposed_source FROM program_suggestions WHERE id = $1 AND status = 'pending' AND {PROGRAM_SUGGESTION_HASH_SQL} = $2"
+    )))
+        .bind(id)
+        .bind(&req.content_hash)
+        .fetch_optional(db.conn())
+        .await
+        .map_err(|e| {
+            tracing::error!("read suggestion {id}: {e}");
+            ApiError::internal("internal error")
+        })?;
+    if let Some(source) = &reviewed {
+        within_size(source)?;
+        let (again, compiles) = db.released_for(&state.db, must_compile(source)).await?;
+        db = again;
+        compiles?;
+    }
+
     // Claim and read the suggestion in the transaction that creates the
     // program, so the program is built from exactly the row marked implemented.
     let tenant_uuid = db.tenant_uuid();
@@ -1453,10 +1482,14 @@ pub async fn approve_suggestion(
     let trigger_regex = validate_trigger_regex(trigger_raw.as_deref())?;
     let match_mode = validate_match_mode(match_mode_raw.as_deref(), trigger_regex.as_deref())?;
 
-    // Validate the proposed source compiles. Span sources use
-    // `def transform(m)`; the compile check is contract-agnostic.
-    within_size(&source)?;
-    must_compile(&source).await?;
+    // The source claimed is the one compiled above (the same reviewed hash), unless
+    // the row became the reviewed one in between.
+    if reviewed.as_deref() != Some(source.as_str()) {
+        return Err(ApiError::conflict(
+            "the suggestion changed since it was reviewed — reload it and review again",
+            ApiErrorCode::SuggestionChanged,
+        ));
+    }
 
     // Validate phase/scope combination
     let valid_scopes = match phase.as_str() {

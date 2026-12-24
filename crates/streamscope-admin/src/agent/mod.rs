@@ -19,7 +19,7 @@ use chrono::Timelike;
 
 use crate::db::tenant::Scoped;
 use crate::AdminState;
-use crate::db::tenant::for_each_tenant;
+use crate::db::tenant::{for_each_tenant, TenantConn, TenantId};
 
 /// Delay before the agent starts its first analysis cycle after startup.
 const AGENT_STARTUP_DELAY: Duration = Duration::from_secs(30);
@@ -601,6 +601,9 @@ pub fn spawn_agent_task(
                             }
                         }
 
+                        // The cycle waits minutes for the judge model and takes
+                        // connections of its own: none is held meanwhile.
+                        drop(db);
                         tracing::info!(%tenant_id, "starting agent analysis cycle");
 
                         if let Err(e) = analysis::run_analysis_cycle(&state, &client, &config, tenant_id).await {
@@ -608,6 +611,9 @@ pub fn spawn_agent_task(
                         }
 
                         // Record last cycle time
+                        let mut db = TenantConn::acquire_again(&state.db, TenantId::from_row(tenant_id))
+                            .await
+                            .map_err(|e| anyhow::anyhow!("record the cycle: {}", e.message))?;
                         let _ = sqlx::query(
                             "INSERT INTO system_settings (key, value, tenant_id) VALUES ('agent_last_cycle_at', $1, $2) \
                              ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",

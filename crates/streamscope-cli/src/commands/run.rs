@@ -16,8 +16,8 @@ use crate::state::{
 use streamscope_client_templates::destination::Policy;
 use streamscope_client_templates::network_profile::GATEWAY;
 
-/// How old the record of what the workspace offers may be before `ssai run`
-/// asks the gateway again.
+/// How long a recorded "no sandbox asked for" is taken as it is by the key
+/// command, which a client may run for each request ([`enforced_now`]).
 const ACCESS_MAX_AGE_MINUTES: i64 = 60;
 /// How long that question may take: a gateway that does not answer leaves the
 /// run on its record.
@@ -367,7 +367,12 @@ pub async fn run(args: RunArgs) -> Result<()> {
         .filter(|_| own_key)
         .chain(tool_clients.iter().map(|t| KeyReader { agent: t.profile.names[0], files: &t.files }))
         .collect();
-    let run_keys = run_keys(resolved.run_key_parent.take(), &command, &readers, &host_key, access.as_ref(), tier, &mut env).await?;
+    let mut notices = Vec::new();
+    let run_keys =
+        run_keys(resolved.run_key_parent.take(), &command, &readers, &host_key, access.as_ref(), tier, &mut env, &mut notices).await?;
+    for notice in &notices {
+        crate::ui::warn("", notice);
+    }
     let opencode_servers = match (opencode_config, parent) {
         (Some(path), Some(parent)) if run_keys.as_ref().is_some_and(|k| k.minted()) => {
             let read = std::fs::read_to_string(&path).map_err(anyhow::Error::from);
@@ -409,7 +414,10 @@ pub async fn run(args: RunArgs) -> Result<()> {
         opencode_servers,
         forward,
         command,
-        args: client_args,
+        args: match tier {
+            sandbox::Tier::Off => client_args,
+            _ => sandbox::profiles::in_sandbox(&spec_command, client_args),
+        },
         project_root,
         cwd,
         proxy_origins,
@@ -454,6 +462,10 @@ pub async fn run(args: RunArgs) -> Result<()> {
         }
         launched => launched?,
     };
+    // Again: a tool that takes the whole screen covered them at its start.
+    for notice in &notices {
+        crate::ui::warn("", notice);
+    }
     // After the tool has exited: until then the sandbox runs this very file.
     daily_update_check(&host_key).await;
     std::process::exit(code);
@@ -548,8 +560,9 @@ pub(crate) async fn key_outside_a_run(client: &str, workspace: Option<uuid::Uuid
 }
 
 /// Whether the workspace refuses a request from outside the sandbox. Asked of
-/// the gateway unless a fresh record says the mode is off: an administrator may
-/// have changed it either way since. Where it cannot be asked, the record
+/// the gateway unless a fresh record says the mode is off, since a client may
+/// ask for its key at every request: an enforcement started since is then the
+/// gateway's to tell, which refuses the request itself. Where it cannot be asked, the record
 /// decides while it is fresh, then the gateway does, on the request itself.
 async fn enforced_now(source: &AccessSource) -> bool {
     let fresh = source
@@ -583,6 +596,17 @@ struct KeyReader<'a> {
 }
 
 impl KeyReader<'_> {
+    /// Whether the client's models are asked with the run's key: its config
+    /// asks `ssai run-key` or reads the key's variable, or it reads a variable
+    /// that wins over the config. A config written before run keys has none of
+    /// these and sends the key it holds. (`SSAI_MCP_AUTH`, Codex's, is for its
+    /// MCP servers alone.)
+    fn sends_the_run_key(&self) -> bool {
+        !crate::run_keys::model_variables(self.agent, "").is_empty()
+            || self.names(crate::run_keys::COMMAND)
+            || self.names(crate::run_keys::KEY_VAR)
+    }
+
     /// Whether one of its files names `word`.
     fn names(&self, word: &str) -> bool {
         self.files.iter().any(|f| std::fs::read_to_string(f).is_ok_and(|text| text.contains(word)))
@@ -594,7 +618,9 @@ impl KeyReader<'_> {
 ///
 /// Under `observe` a run that cannot have one starts all the same, on the key
 /// in the client's config, and its requests are marked. Under `enforce` the
-/// gateway would refuse every one of them, so the run stops here.
+/// gateway would refuse every one of them, so the run stops here. `notices`
+/// receives what the developer must know of the run's requests.
+#[expect(clippy::too_many_arguments)]
 async fn run_keys(
     parent: Option<ParentKey>,
     command: &str,
@@ -603,6 +629,7 @@ async fn run_keys(
     access: Option<&ClientAccess>,
     tier: sandbox::Tier,
     env: &mut Vec<(String, String)>,
+    notices: &mut Vec<String>,
 ) -> Result<Option<std::sync::Arc<crate::run_keys::RunKeys>>> {
     let requirement = access.map_or(Requirement::Off, |a| a.sandbox.settings.requirement);
     let sandbox = match tier {
@@ -682,20 +709,34 @@ async fn run_keys(
     }
     .await;
     match started {
-        Ok(keys) => Ok(Some(keys)),
+        Ok(keys) => {
+            if parent.own && parent.models && !readers.first().is_none_or(KeyReader::sends_the_run_key) {
+                notices.push(format!(
+                    "{command}'s configuration is from before this workspace asked for a sandboxed run: its requests are \
+                     {}. Set it up again: ssai sync",
+                    marked_or_refused(requirement)
+                ));
+            }
+            Ok(Some(keys))
+        }
         // The client itself would be refused every request. One on the
         // developer's own provider key is not: only its tool is.
         Err(e) if requirement == Requirement::Enforce && parent.own => {
             Err(e.context("this workspace only accepts requests from a sandboxed run, and this run could not get its key"))
         }
         Err(e) => {
-            let then = match requirement {
-                Requirement::Enforce => "the tools it starts are refused by the gateway",
-                _ => "its requests are marked as sent from outside the sandbox",
-            };
-            crate::ui::warn("", format_args!("this run has no key of its own ({e:#}) — {then}"));
+            let whose = if parent.own { "its requests" } else { "the requests of the tools it starts" };
+            notices.push(format!("this run has no key of its own ({e:#}): {whose} are {}", marked_or_refused(requirement)));
             on_parent(env)
         }
+    }
+}
+
+/// What becomes of a request without a run's key, for a sentence to end on.
+fn marked_or_refused(requirement: Requirement) -> &'static str {
+    match requirement {
+        Requirement::Enforce => "refused by the gateway",
+        _ => "recorded without a confirmed sandbox",
     }
 }
 
@@ -719,9 +760,9 @@ async fn sign_in_again(host_key: &str) -> Result<()> {
     let hosts = crate::state::HostsFile::load()?;
     // No entry after a logout: the key itself names the gateway.
     let device = hosts.hosts.get(host_key).and_then(|e| e.device_name.clone());
-    super::login::sign_in(Some(portal_of(host_key)?), false, false, device, super::login::Tell::Stderr)
+    super::login::sign_in(Some(portal_of(host_key)?), false, false, device, super::login::Tell::Stderr, super::login::Account::TheSame)
         .await
-        .context("the sign-in did not complete — run: ssai login")
+        .context("the sign-in did not complete")
 }
 
 /// The portal a host key (`origin#slug`) names.
@@ -1007,23 +1048,19 @@ impl ResolvedClient {
     }
 }
 
-/// What the client's workspace offers: the record, asked again when it is
-/// older than [`ACCESS_MAX_AGE_MINUTES`] (and recorded); the record as it is
+/// What the client's workspace offers, asked of the gateway each time and
+/// recorded: an administrator may have changed it a moment ago, and a run on
+/// the old answer would be marked, or refused, for all it lasts. The record
 /// when the gateway cannot be asked, with a warning. `None`: never recorded
 /// and not answered. An error only for a gateway that answered that this CLI
 /// is too old for it: such a CLI may not know a requirement the workspace now
 /// has, so it updates before it runs anything.
 async fn current_access(resolved: &AccessSource) -> Result<Option<ClientAccess>> {
-    let recorded = resolved.recorded();
-    if let Some(r) = &recorded
-        && record_is_fresh(r.fetched_at, chrono::Utc::now())
-    {
-        return Ok(Some(r.access.clone()));
-    }
     match refresh_access(resolved).await {
         Ok(access) => Ok(Some(access)),
         Err(e) if e.chain().any(|c| c.is::<crate::UpgradeRequired>()) => Err(e),
         Err(e) => {
+            let recorded = resolved.recorded();
             match &recorded {
                 Some(r) => crate::ui::warn("", format_args!(
                     "could not ask the gateway what this workspace offers ({e:#}) — using the answer of {}",
@@ -1474,7 +1511,7 @@ mod tests {
             let parent = ParentKey { named: None, plaintext: "sk-lasting".into(), own: true, models: true };
             let mut env = Vec::new();
             let readers = [KeyReader { agent, files: &files }];
-            let keys = run_keys(Some(parent), agent, &readers, "https://gw.test#t", None, sandbox::Tier::Native, &mut env).await;
+            let keys = run_keys(Some(parent), agent, &readers, "https://gw.test#t", None, sandbox::Tier::Native, &mut env, &mut Vec::new()).await;
             (keys.unwrap().is_some(), env.into_iter().map(|(k, _)| k).collect::<Vec<_>>())
         };
         assert_eq!(run("codex", "key = \"sk-lasting\"").await, (false, vec![]));
@@ -1485,6 +1522,28 @@ mod tests {
         // Windows hands open-code-review its endpoint from the variable.
         let review = run("ocr", "\"api_key_cmd\": \"ssai run-key open-code-review\"").await;
         assert_eq!(review, (true, vec![crate::run_keys::KEY_VAR.into(), crate::run_keys::IN_RUN.into()]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A config from before run keys sends the key it holds: said for it, and
+    /// for no client that gets the run's key some way.
+    #[test]
+    fn a_config_that_ignores_the_runs_key_is_known() {
+        let dir = std::env::temp_dir().join(format!("ssai-old-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sends = |agent: &str, config: &str| {
+            let files = [dir.join(agent)];
+            std::fs::write(&files[0], config).unwrap();
+            KeyReader { agent, files: &files }.sends_the_run_key()
+        };
+        assert!(!sends("opencode", r#"{"options":{"apiKey":"sk-lasting"}}"#));
+        assert!(sends("opencode", r#"{"env":["SSAI_KEY"],"options":{"apiKey":"sk-lasting"}}"#));
+        assert!(!sends("claude", r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-lasting"}}"#));
+        assert!(sends("claude", r#"{"apiKeyHelper":"ssai run-key claude-code"}"#));
+        // The variable of its MCP servers says nothing of its models.
+        assert!(!sends("codex", r#"env = "SSAI_MCP_AUTH""#));
+        // Its own variable wins over the file.
+        assert!(sends("goose", "api_key: sk-lasting"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

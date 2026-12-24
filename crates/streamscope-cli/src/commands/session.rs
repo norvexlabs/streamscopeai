@@ -131,15 +131,15 @@ pub async fn refresh_entry(
     Ok(())
 }
 
-/// Best-effort `email` claim out of a JWT payload (display only — the
-/// gateway is the verifier).
-pub fn jwt_email(token: &str) -> Option<String> {
+/// Best-effort text claim out of a JWT payload (to show it, or to compare two
+/// sign-ins of this computer — the gateway is the verifier).
+pub fn jwt_claim(token: &str, claim: &str) -> Option<String> {
     let payload = token.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
         .ok()?;
     let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    v.get("email")?.as_str().map(str::to_string)
+    v.get(claim)?.as_str().map(str::to_string)
 }
 
 /// One entry of a pick list: what it is, plus an optional dimmed hint

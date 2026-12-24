@@ -19,6 +19,7 @@ use crate::AdminState;
 use crate::agent::metrics::{AGENT_CALLS, Backlog};
 use crate::db::PoolName;
 use crate::leader::{ACQUISITION_RESULTS, Holder, LEADER_METRICS, LeaderMetrics, WorkerLock};
+use crate::middleware::audit_common::Trail;
 use crate::middleware::auth_attempts::{AuthAttempts, AuthMethod, AuthResult};
 
 // The histograms' bounds are defined once, in core.
@@ -148,6 +149,32 @@ impl PoolWaits {
                 ADMIN_DB_POOL_ACQUIRE_TIMEOUTS_TOTAL.name,
                 &[("pool", pool.as_str())],
                 self.timeouts[pool.index()].load(Ordering::Relaxed),
+            );
+        }
+    }
+}
+
+/// The audit rows lost since the process started, per [`Trail`].
+pub struct AuditRowsLost([AtomicU64; Trail::ALL.len()]);
+
+pub static AUDIT_ROWS_LOST: AuditRowsLost = AuditRowsLost::new();
+
+impl AuditRowsLost {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; Trail::ALL.len()])
+    }
+
+    pub fn count(&self, trail: Trail) {
+        self.0[trail.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn render(&self, buf: &mut PromBuf) {
+        buf.family(&catalog::ADMIN_AUDIT_ROWS_LOST_TOTAL);
+        for trail in Trail::ALL {
+            buf.sample_u64(
+                catalog::ADMIN_AUDIT_ROWS_LOST_TOTAL.name,
+                &[("trail", trail.as_str())],
+                self.0[trail.index()].load(Ordering::Relaxed),
             );
         }
     }
@@ -487,6 +514,7 @@ pub async fn metrics_handler(State(state): State<Arc<AdminState>>) -> Response {
     buf.family(&ADMIN_DB_POOL_MAX_CONNECTIONS);
     buf.sample_u64(ADMIN_DB_POOL_MAX_CONNECTIONS.name, &[], u64::from(state.db.max_connections()));
     state.db.pool_waits().render(&mut buf);
+    AUDIT_ROWS_LOST.render(&mut buf);
 
     buf.family(&ADMIN_EDGE_INGEST_SHARES_TOTAL);
     for (i, outcome) in INGEST_SHARE_OUTCOMES.iter().enumerate() {
@@ -633,6 +661,25 @@ mod tests {
         m.record_ingest_outcomes(&[]);
         let counts: Vec<u64> = m.ingest_shares.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         assert_eq!(counts, vec![1, 0, 1, 2], "one count per share answered");
+    }
+
+    #[test]
+    fn a_lost_audit_row_is_counted_under_its_trail() {
+        assert_eq!(Trail::ALL.map(Trail::as_str), catalog::AUDIT_TRAILS);
+        let lost = AuditRowsLost::new();
+        lost.count(Trail::Portal);
+        lost.count(Trail::Portal);
+        let mut buf = PromBuf::new();
+        lost.render(&mut buf);
+        let text = buf.finish();
+        let name = catalog::ADMIN_AUDIT_ROWS_LOST_TOTAL.name;
+        for line in [
+            format!("{name}{{trail=\"admin\"}} 0"),
+            format!("{name}{{trail=\"portal\"}} 2"),
+            format!("{name}{{trail=\"security\"}} 0"),
+        ] {
+            assert!(text.lines().any(|l| l == line), "missing {line:?} in\n{text}");
+        }
     }
 
     /// Each pool's acquire is timed under its own label, a pool timeout is

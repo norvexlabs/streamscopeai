@@ -299,10 +299,14 @@ impl SessionSummaryRow {
             link: self.links.link(),
             links: self.links.links(),
             badge_codes: stored_badge_codes(self.badge_codes),
-            run: self.run_id.map(|run_id| SessionRun { run_id, attestation: self.run_attestation.map(|a| a.0) }),
+            run: session_run(self.run_id, self.run_attestation),
             ..self.summary
         }
     }
+}
+
+fn session_run(run_id: Option<Uuid>, attestation: Option<sqlx::types::Json<RecordedAttestation>>) -> Option<SessionRun> {
+    run_id.map(|run_id| SessionRun { run_id, attestation: attestation.map(|a| a.0) })
 }
 
 /// A session's stored badge codes, typed. A code this release does not know
@@ -467,6 +471,9 @@ pub(crate) struct ConversationSessionRow {
     /// under (`correlation_id`), when it has no turn (its MCP and A2A calls —
     /// the session the Sessions list folds here) and the view admits it.
     pub client_session: Option<Uuid>,
+    /// Its run and its badges, as the Sessions list states them.
+    pub run: Option<SessionRun>,
+    pub badge_codes: Vec<streamscope_core::audit::AuditBadgeCode>,
 }
 
 /// A session's user, key and workspace, as its row names them.
@@ -491,6 +498,9 @@ struct ConversationSessionColumns {
     #[sqlx(flatten)]
     identity: SessionIdentity,
     client_session: Option<Uuid>,
+    run_id: Option<Uuid>,
+    run_attestation: Option<sqlx::types::Json<RecordedAttestation>>,
+    badge_codes: Vec<String>,
 }
 
 /// The conversation's session row; its links name a session only when
@@ -503,10 +513,15 @@ pub(crate) async fn conversation_session(
     let (view_user, view_workspaces) = scope.linked_view();
     let linked = LinkedView::at(2, 3, scope);
     // The key and the workspace the row names are those of its first call: for a
-    // reader of another workspace's calls ($4), that workspace names itself.
+    // reader of another workspace's calls ($4), that workspace names itself, and
+    // the run and the badges, which may be another workspace's turns', are not
+    // stated.
     let (_, workspaces) = scope.calls_view();
     let row = sqlx::query_as::<_, ConversationSessionColumns>(sqlx::AssertSqlSafe(&*format!(
         "SELECT {ALERT_COLUMNS}, {LINKAGE_COLUMNS}, s.app_id, \
+                CASE WHEN $4::uuid[] IS NULL OR s.workspace_id = ANY($4) THEN s.run_id END AS run_id, \
+                CASE WHEN $4::uuid[] IS NULL OR s.workspace_id = ANY($4) THEN s.run_attestation END AS run_attestation, \
+                CASE WHEN $4::uuid[] IS NULL OR s.workspace_id = ANY($4) THEN s.badge_codes ELSE '{{}}' END AS badge_codes, \
                 s.user_id, s.user_email, \
                 CASE WHEN $4::uuid[] IS NULL OR s.workspace_id = ANY($4) THEN COALESCE(ak.name, ic.name) END AS key_name, \
                 CASE WHEN $4::uuid[] IS NULL OR s.workspace_id = ANY($4) THEN ak.key_prefix END AS key_prefix, \
@@ -536,6 +551,8 @@ pub(crate) async fn conversation_session(
         app_id: r.app_id,
         identity: r.identity,
         client_session: r.client_session,
+        run: session_run(r.run_id, r.run_attestation),
+        badge_codes: stored_badge_codes(r.badge_codes),
     }))
 }
 

@@ -4,7 +4,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
+use crate::db::Db;
 
 /// Checks a script an expert proposes: that it compiles, then for the mistakes of weaker
 /// models that are valid Python all the same.
@@ -314,9 +315,10 @@ const LINKAGE_PARENT_SQL: &str =
      VALUES ($1, $2, $3, 'parent', 0)";
 
 /// Store suggestions from an analysis cycle into the database.
-/// Uses a tenant-scoped connection; `tenant_id` is used for INSERT column values.
+/// Takes a connection for each write only: checking a program's source takes up to
+/// seconds, and none is held meanwhile.
 pub async fn store_suggestions(
-    conn: &mut Scoped,
+    pool: &Db,
     tenant_id: uuid::Uuid,
     expert_axis: &str,
     findings: &[Finding],
@@ -454,7 +456,7 @@ pub async fn store_suggestions(
         .bind(&trigger_regex)
         .bind(&match_mode)
         .bind(&source_sessions)
-        .execute(&mut *conn)
+        .execute(TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await?.conn())
         .await?;
 
         stored += 1;

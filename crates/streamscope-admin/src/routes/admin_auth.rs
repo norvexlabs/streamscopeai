@@ -14,6 +14,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use jsonwebtoken::{DecodingKey, EncodingKey, Validation};
+use streamscope_core::middleware::ip_rate_limit::RateLimiter;
 use streamscope_mcp_auth::keys::{self, Keyring};
 use streamscope_mcp_auth::TOKEN_ISSUER;
 
@@ -669,6 +670,7 @@ pub async fn authenticate_admin_key(
     security(("bearer_auth" = []))
 )]
 pub async fn create_admin_account(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Json(mut req): Json<CreateAdminAccountRequest>,
 ) -> Result<(StatusCode, Json<AdminAccountResponse>), ApiError> {
@@ -677,10 +679,11 @@ pub async fn create_admin_account(
     crate::routes::require_address(&req.email)?;
     let tenant_id = db.tenant_uuid();
     let password_hash: Option<String> = match &req.password {
-        Some(pw) if !pw.is_empty() => Some(hash_password(pw).map_err(|e| {
-            tracing::error!("password hashing failed: {e}");
-            ApiError::internal("internal error")
-        })?),
+        Some(pw) if !pw.is_empty() => {
+            let (again, hash) = db.released_for(&state.db, hash_password(pw)).await?;
+            db = again;
+            Some(hash?)
+        }
         // No password supplied: inherit the one already set on a sibling gateway
         // user row for this email, so a console grant added to an existing
         // identity stays password-loginable (NULL otherwise).
@@ -1240,6 +1243,7 @@ pub async fn get_admin_account(
     security(("bearer_auth" = []))
 )]
 pub async fn update_admin_account(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Path(id): Path<Uuid>,
     Json(mut req): Json<UpdateAdminAccountRequest>,
@@ -1251,10 +1255,11 @@ pub async fn update_admin_account(
     }
     let tenant_id = db.tenant_uuid();
     let password_hash = match req.password.as_deref().filter(|p| !p.is_empty()) {
-        Some(pw) => Some(hash_password(pw).map_err(|e| {
-            tracing::error!("password hashing failed: {e}");
-            ApiError::internal("internal error")
-        })?),
+        Some(pw) => {
+            let (again, hash) = db.released_for(&state.db, hash_password(pw)).await?;
+            db = again;
+            Some(hash?)
+        }
         None => None,
     };
 
@@ -1509,6 +1514,8 @@ pub async fn setup_status(
                 ApiError::internal("internal error")
             })?;
 
+    drop(db);
+
     // Reveal a slug only when there is exactly one active organisation — a
     // tenant other than SYSTEM, which every install carries — so the landings
     // can route straight to it instead of prompting for an unknowable
@@ -1572,10 +1579,7 @@ pub async fn setup(
             .code(ApiErrorCode::PasswordTooShort));
     }
 
-    let password_hash = hash_password(&req.password).map_err(|e| {
-        tracing::error!("setup password hash: {e}");
-        ApiError::internal("internal error")
-    })?;
+    let password_hash = hash_password(&req.password).await?;
 
     // SYSTEM-scoped transaction: RLS lets the account read/insert below see the
     // SYSTEM tenant's `admin_accounts` rows.
@@ -1684,7 +1688,7 @@ pub async fn login(
     let rate_key = format!("admin:{}:{}", req.tenant_slug, req.email);
     if state.login_rate_limiter.is_limited(&rate_key) {
         tracing::warn!(email = %req.email, tenant = %req.tenant_slug, "login rate limited");
-        return Err(ApiError::too_many_requests("too many login attempts — try again later"));
+        return Err(too_many_sign_ins());
     }
 
     // Header mode disables password login.
@@ -1701,16 +1705,13 @@ pub async fn login(
     // Resolve tenant from slug (no RLS — tenants table is root).
     // An unknown slug answers as bad credentials (not a directory of tenants);
     // a lookup that failed is a 503 (`?`), never a claim about the password.
-    let (tenant_id, is_active) = lookup_tenant_slug(&state.db, &req.tenant_slug)
-        .await?
-        .ok_or_else(|| {
-            // Answered as an unknown email in a known tenant is: the same
-            // Argon2 verify and the same limiter charge, so neither the
-            // response time nor a 429 says which tenants exist.
-            dummy_password_verify(&req.password);
-            state.login_rate_limiter.record_failure(&rate_key);
-            ApiError::unauthorized("invalid credentials")
-        })?;
+    let Some((tenant_id, is_active)) = lookup_tenant_slug(&state.db, &req.tenant_slug).await? else {
+        // Answered as an unknown email in a known tenant is: the same
+        // Argon2 verify and the same limiter charge, so neither the
+        // response time nor a 429 says which tenants exist.
+        check_password_sign_in(&state.login_rate_limiter, &rate_key, &req.password, None).await?;
+        return Err(ApiError::unauthorized("invalid credentials"));
+    };
 
     // A suspended tenant's credentials stop authenticating immediately.
     if !is_active {
@@ -1764,33 +1765,16 @@ pub async fn login(
             super::db_read_error(&e, "sign-in could not be checked")
         })?;
 
+    // Every failure (unknown email, no password set, wrong password, disabled
+    // account) is one answer after one hash, with no database read behind it.
+    drop(db);
+    let hash = row.as_ref().filter(|r| r.6).and_then(|r| r.3.as_deref());
+    check_password_sign_in(&state.login_rate_limiter, &rate_key, &req.password, hash).await?;
     let Some((id, email, display_name, password_hash, role, is_super_admin, account_active, created_at, sso_linked, last_seen_version)) = row
     else {
-        // Unknown email — still run one Argon2 verify so the response time is
-        // indistinguishable from a wrong-password attempt (no user enumeration).
-        dummy_password_verify(&req.password);
-        state.login_rate_limiter.record_failure(&rate_key);
         return Err(ApiError::unauthorized("invalid credentials"));
     };
-
-    // Verify the password BEFORE the active check, and collapse every failure
-    // mode (unknown email, no password set, wrong password, disabled account)
-    // to one generic error — so neither the message nor the timing reveals
-    // which one it was.
-    let password_ok = match &password_hash {
-        Some(h) => verify_password(&req.password, h),
-        None => {
-            dummy_password_verify(&req.password);
-            false
-        }
-    };
-    if !password_ok || !account_active {
-        state.login_rate_limiter.record_failure(&rate_key);
-        return Err(ApiError::unauthorized("invalid credentials"));
-    }
-
-    // Successful login — reset rate limiter for this account.
-    state.login_rate_limiter.reset(&rate_key);
+    let mut db = TenantConn::acquire_again(&state.db, TenantId::from_row(tenant_id)).await?;
 
     // Generate per-tenant JWT.
     let tenant_str = tenant_id.to_string();
@@ -2431,6 +2415,8 @@ pub async fn oidc_exchange(
         crate::oidc::identity::provision_admin(&mut db, tenant_uuid, &req.tenant_slug, &identity.console())
             .await?;
 
+    drop(db);
+
     let tenant_str = tenant_uuid.to_string();
     let jwt = generate_jwt(&ring, admitted, &account.id, &account.email, &account.role, &tenant_str, account.is_super_admin, signed_in_at)?;
 
@@ -2457,11 +2443,71 @@ pub async fn oidc_exchange(
 // Password helpers (public for use by other modules)
 // ---------------------------------------------------------------------------
 
-pub fn hash_password(password: &str) -> Result<String, argon2::password_hash::Error> {
+/// Password hashes: each takes about 10 ms of one CPU and 19 MB, so a flood of
+/// sign-ins waits here, holding neither a runtime thread nor a database connection.
+static HASHING: crate::off_runtime::Lane = crate::off_runtime::Lane::new();
+
+fn hashing_failed(e: String) -> ApiError {
+    tracing::error!("password hashing failed: {e}");
+    ApiError::internal("internal error")
+}
+
+/// The hash to store for `password`.
+pub async fn hash_password(password: &str) -> Result<String, ApiError> {
+    let password = password.to_owned();
+    HASHING
+        .run_off_runtime(move || hash_now(&password))
+        .await
+        .and_then(|hash| hash.map_err(|e| e.to_string()))
+        .map_err(hashing_failed)
+}
+
+/// Whether `password` signs in to the account behind `key`, whose stored hash is
+/// `hash`: 401 when not, 429 past the failures `failures` allows.
+///
+/// `hash` is `None` for no such account, one without a password, and one that is
+/// disabled: the answer is the same, after the same work, and the caller holds no
+/// connection and asks for none before it, so the response time does not say which.
+/// The limit is asked again, and a failure counted, within the turn: guesses sent
+/// together are each checked against what those before them left.
+pub async fn check_password_sign_in(
+    failures: &RateLimiter,
+    key: &str,
+    password: &str,
+    hash: Option<&str>,
+) -> Result<(), ApiError> {
+    let turn = HASHING.wait_turn().await.map_err(hashing_failed)?;
+    if failures.is_limited(key) {
+        return Err(too_many_sign_ins());
+    }
+    let (password, hash) = (password.to_owned(), hash.map(str::to_owned));
+    let (_turn, ok) = turn
+        .run_in_turn(move || match hash {
+            Some(hash) => verify_now(&password, &hash),
+            None => {
+                verify_now(&password, &DUMMY_PASSWORD_HASH);
+                false
+            }
+        })
+        .await
+        .map_err(hashing_failed)?;
+    if !ok {
+        failures.record_failure(key);
+        return Err(ApiError::unauthorized("invalid credentials"));
+    }
+    failures.reset(key);
+    Ok(())
+}
+
+pub fn too_many_sign_ins() -> ApiError {
+    ApiError::too_many_requests("too many login attempts — try again later")
+}
+
+fn hash_now(password: &str) -> Result<String, argon2::password_hash::Error> {
     Ok(Argon2::default().hash_password(password.as_bytes())?.to_string())
 }
 
-pub fn verify_password(password: &str, hash: &str) -> bool {
+fn verify_now(password: &str, hash: &str) -> bool {
     let Ok(parsed) = PasswordHash::new(hash) else {
         return false;
     };
@@ -2475,17 +2521,47 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 /// verify against this so an attacker can't distinguish "unknown email" from
 /// "wrong password" by response time.
 static DUMMY_PASSWORD_HASH: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| hash_password("streamscope-timing-equalizer").unwrap_or_default());
-
-/// Burn one Argon2 verify and discard the result — keeps failed-lookup login
-/// paths timing-indistinguishable from a wrong-password attempt.
-pub fn dummy_password_verify(password: &str) {
-    let _ = verify_password(password, &DUMMY_PASSWORD_HASH);
-}
+    std::sync::LazyLock::new(|| hash_now("streamscope-timing-equalizer").unwrap_or_default());
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The runtime of this test has one thread, as the service has on a small host:
+    /// a hash made on it would be over at its first turn.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_password_hash_leaves_the_runtime_free() {
+        let hashed = tokio::spawn(async { hash_password("the-password").await.unwrap() });
+        tokio::task::yield_now().await;
+        assert!(!hashed.is_finished(), "the hash ran on the runtime's own thread");
+        assert!(verify_now("the-password", &hashed.await.unwrap()));
+    }
+
+    /// The limit counts guesses sent together as it counts them one by one: those
+    /// waiting for their turn see the failures before them.
+    #[tokio::test]
+    async fn guesses_sent_together_stop_at_the_limit() {
+        let failures = RateLimiter::new(3, 300, 100);
+        let hash = hash_password("the-password").await.unwrap();
+        let guess = |password: &'static str, hash: Option<&str>| {
+            let (failures, hash) = (&failures, hash.map(str::to_owned));
+            async move {
+                check_password_sign_in(failures, "k", password, hash.as_deref()).await.map_err(|e| e.status.as_u16())
+            }
+        };
+        assert_eq!(guess("the-password", Some(&hash)).await, Ok(()));
+        let together = futures::future::join_all((0..40).map(|i| {
+            // An unknown account is counted as a known one is.
+            guess("wrong", (i % 2 == 0).then_some(hash.as_str()))
+        }))
+        .await;
+        let tried = together.iter().filter(|r| **r == Err(401)).count();
+        // One lane runs as many at once as the runtime has threads: each may be the last allowed.
+        let at_once = streamscope_core::runtime::worker_threads(streamscope_core::runtime::Role::ControlPlane);
+        assert!((3..3 + at_once).contains(&tried), "{tried} guesses were tried past a limit of 3");
+        assert_eq!(together.iter().filter(|r| **r == Err(429)).count(), 40 - tried);
+        assert_eq!(guess("the-password", Some(&hash)).await, Err(429), "the account is limited, the right password included");
+    }
 
     /// A stored password hash outlives the library that wrote it: one the
     /// previous Argon2 implementation produced still verifies, and only for
@@ -2493,11 +2569,11 @@ mod tests {
     #[test]
     fn a_password_hash_from_the_previous_library_still_verifies() {
         let stored = "$argon2id$v=19$m=19456,t=2,p=1$7+uqFy+kfxge97hUSwfOoA$5UuRDBzYjr7yzw2500VUZP6dfKkQdbUcXw1/sY2tntg";
-        assert!(verify_password("known-answer-password", stored));
-        assert!(!verify_password("another-password", stored));
-        let fresh = hash_password("known-answer-password").unwrap();
+        assert!(verify_now("known-answer-password", stored));
+        assert!(!verify_now("another-password", stored));
+        let fresh = hash_now("known-answer-password").unwrap();
         assert!(fresh.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"), "{fresh}");
-        assert!(verify_password("known-answer-password", &fresh));
+        assert!(verify_now("known-answer-password", &fresh));
     }
 
     /// In header mode a reverse proxy proves *identity*; the tenant decides

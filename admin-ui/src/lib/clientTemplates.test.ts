@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  defaultLlmTemplateIndex,
   groupIndexFor,
   llmTemplateGroups,
   mcpAuthModeOf,
@@ -159,72 +158,6 @@ describe('offersOpenAiAndAnthropic', () => {
         f('mcp', 'anthropic_messages', 'X · MCP'),
       ])
     ).toBe(false);
-  });
-});
-
-describe('defaultLlmTemplateIndex', () => {
-  it('prefers the OpenAI-compatible config over the profile order', () => {
-    expect(
-      defaultLlmTemplateIndex([
-        f('combined', 'anthropic_messages', 'A'),
-        f('combined', 'chat_completions', 'B'),
-      ])
-    ).toBe(1);
-    expect(defaultLlmTemplateIndex([f('combined', 'anthropic_messages', 'Claude Code')])).toBe(0);
-    // UI-setup notes only when nothing else renders an LLM.
-    expect(
-      defaultLlmTemplateIndex([f('mcp', null, 'Cursor · MCP'), t('instructions', null, 'Cursor · UI')])
-    ).toBe(1);
-    expect(defaultLlmTemplateIndex([f('mcp', null, 'MCP only')])).toBe(-1);
-  });
-
-  it('prefers the static-MCP-key one of an auth-mode pair', () => {
-    const oauthFirst = [
-      { ...f('combined', 'chat_completions', 'X (MCP via OAuth)'), mcp_auth_mode: 'spec_oauth' as const },
-      { ...f('combined', 'chat_completions', 'X (static MCP key)'), mcp_auth_mode: 'static' as const },
-    ];
-    expect(defaultLlmTemplateIndex(oauthFirst)).toBe(1);
-    const anthropicOnly = [
-      { ...f('combined', 'anthropic_messages', 'C (MCP via OAuth)'), mcp_auth_mode: 'spec_oauth' as const },
-      f('combined', 'anthropic_messages', 'C (static MCP key)'),
-    ];
-    expect(defaultLlmTemplateIndex(anthropicOnly)).toBe(1);
-  });
-
-  it("prefers the template speaking a pass-through's protocol, as the server rule does", () => {
-    const profile = [
-      f('combined', 'chat_completions', 'Chat'),
-      { ...f('combined', 'anthropic_messages', 'Native (MCP via OAuth)'), mcp_auth_mode: 'spec_oauth' as const },
-      f('combined', 'anthropic_messages', 'Native (static MCP key)'),
-    ];
-    expect(defaultLlmTemplateIndex(profile, 'anthropic_messages')).toBe(2);
-    // No template speaks it: the ordinary default.
-    expect(defaultLlmTemplateIndex(profile, 'google_gemini')).toBe(0);
-    expect(defaultLlmTemplateIndex(profile, null)).toBe(0);
-    expect(defaultLlmTemplateIndex(profile.slice(0, 2), 'anthropic_messages')).toBe(1);
-  });
-
-
-  it('every multi-protocol seed client starts on its OpenAI-compatible config', () => {
-    // The twin of the crate's `every_multi_protocol_client_defaults_to_chat_completions`.
-    const dir = seedDir();
-    let multi = 0;
-    for (const file of readdirSync(dir).filter((x) => x.endsWith('.json'))) {
-      const profile = JSON.parse(readFileSync(join(dir, file), 'utf8'));
-      const templates: Array<{ kind: string; protocol?: string | null; title: string }> =
-        profile.templates;
-      const protocols = new Set(
-        templates.filter((x) => x.kind === 'combined' || x.kind === 'llm').map((x) => x.protocol)
-      );
-      if (protocols.size < 2) continue;
-      multi += 1;
-      const i = defaultLlmTemplateIndex(templates);
-      expect(templates[i].protocol, `${file} starts on ${templates[i].title}`).toBe(
-        'chat_completions'
-      );
-      expect(llmTemplateGroups(templates)[0].index, `${file} lists another variant first`).toBe(i);
-    }
-    expect(multi).toBeGreaterThanOrEqual(6);
   });
 });
 

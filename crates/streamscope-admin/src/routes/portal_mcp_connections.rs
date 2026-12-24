@@ -670,11 +670,15 @@ pub async fn connect_init(
     // session — the tenant rides the `state` parameter), so the
     // registered redirect URI MUST live on the API origin: on split-vhost
     // deploys the UI origin never routes `/api/v1/*`.
-    let origins = crate::tenant_public_url::resolve_oauth_discovery_origins(
-        &state.db,
-        db.tenant_uuid(),
-    )
-    .await?;
+    // The resolver takes connections of its own, so this one goes back meanwhile.
+    let tenant = db.tenant_id();
+    drop(db);
+    let origins =
+        crate::tenant_public_url::resolve_oauth_discovery_origins(&state.db, tenant.as_uuid()).await?;
+    let mut db = state.db.tenant(tenant).await.map_err(|e| {
+        tracing::error!("portal connect_init connection: {e}");
+        super::db_read_error(&e, "the database did not answer")
+    })?;
     let redirect_uri = oauth_callback_uri(&origins.api);
     let pending_id = Uuid::new_v4();
     let settings = crate::settings::admin_settings();
@@ -844,6 +848,7 @@ pub struct PortalConnectionCompleted {
     security(("bearer_auth" = []))
 )]
 pub async fn complete_connection(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Extension(user): Extension<PortalUser>,
     Json(body): Json<PortalCompleteConnection>,
@@ -977,15 +982,15 @@ pub async fn complete_connection(
     crate::custom_ca::refresh_from_conn(db.conn()).await;
 
     // Token exchange.
-    let exchange = exchange_code_for_tokens(
+    let asked = exchange_code_for_tokens(
         token_url,
         client_id,
         client_secret.as_deref(),
         &body.code,
         &pending.code_verifier,
         &pending.redirect_uri,
-    )
-    .await;
+    );
+    let (mut db, exchange) = db.released_for(&state.db, asked).await?;
     let tokens = match exchange {
         Ok(t) => t,
         Err(detail) => {
@@ -1240,6 +1245,7 @@ async fn exchange_code_for_tokens(
     security(("bearer_auth" = []))
 )]
 pub async fn revoke_connection(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Extension(user): Extension<PortalUser>,
     Path(upstream_id): Path<Uuid>,
@@ -1308,7 +1314,10 @@ pub async fn revoke_connection(
             // Fresh CA read for the same per-replica reason as the exchange.
             crate::custom_ca::refresh_from_conn(db.conn()).await;
             // Best effort: the local credential goes whatever the provider says.
-            if let Err(e) = call_revoke(url, cid, secret.as_deref(), &refresh_token).await {
+            let asked = call_revoke(url, cid, secret.as_deref(), &refresh_token);
+            let (held, revoked) = db.released_for(&state.db, asked).await?;
+            db = held;
+            if let Err(e) = revoked {
                 tracing::warn!(%upstream_id, "the provider did not revoke a disconnected account's token: {e}");
             }
         }

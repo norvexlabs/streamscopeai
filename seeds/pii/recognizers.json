@@ -47,10 +47,10 @@
       "entity_type": "IP_ADDRESS",
       "patterns": [
         { "name": "ipv4", "regex": "\\b(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\b", "score": 0.6 },
-        { "name": "ipv6", "regex": "\\b(?:[A-Fa-f0-9]{1,4}:){7}[A-Fa-f0-9]{1,4}\\b", "score": 0.6 }
+        { "name": "ipv6", "regex": "\\b[A-Fa-f0-9]{4}(?::[A-Fa-f0-9]{0,4}){1,6}:(?:(?:\\d{1,3}\\.){3}\\d{1,3}|[A-Fa-f0-9]{1,4})\\b", "score": 0.6 }
       ],
       "context": ["ip", "address", "ipv4", "ipv6"],
-      "processor": { "kind": "none" }
+      "processor": { "kind": "native", "validator": "ip_address" }
     },
     {
       "entity_type": "CRYPTO",

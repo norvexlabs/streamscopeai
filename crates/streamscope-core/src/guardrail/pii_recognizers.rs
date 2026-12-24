@@ -121,6 +121,7 @@ fn compile_pattern(entity: &str, src: &str) -> Regex {
 fn native_validator(entity: &str, name: &str) -> Processor {
     match name {
         "luhn" => Processor::Native(luhn),
+        "ip_address" => Processor::Native(ip_address),
         "us_ssn_structural" => Processor::Native(us_ssn_structural),
         "iban_mod97" => Processor::Native(iban_mod97),
         // European national-ID / VAT / tax checksums (.317).
@@ -720,6 +721,20 @@ fn uk_utr(s: &str) -> bool {
     const W: [i32; 9] = [6, 7, 8, 9, 10, 5, 4, 3, 2];
     let sum: i32 = (0..9).map(|i| d[i + 1] as i32 * W[i]).sum();
     b"21987654321"[(sum % 11) as usize] == b'0' + d[0]
+}
+
+/// An IP address a machine can have. IPv4 is settled by its pattern. IPv6 must
+/// parse and lie in a range IANA gives to machines: global unicast
+/// (`2000::/3`), unique local (`fc00::/7`), link-local (`fe80::/10`). The range
+/// is what tells one from a hardware address of eight two-digit groups, whose
+/// first group is below `0100`, and from most names in code (`ab::cd`).
+fn ip_address(s: &str) -> bool {
+    if !s.contains(':') {
+        return true;
+    }
+    s.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| {
+        ip.segments()[0] & 0xe000 == 0x2000 || ip.is_unique_local() || ip.is_unicast_link_local()
+    })
 }
 
 /// UK VAT — `GB` + 9 (or 12) digits, mod-97 "9755" algorithm (weights

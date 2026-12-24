@@ -423,6 +423,8 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
     let byok_available = me.downstream_providers.iter().any(|p| p.byok);
 
     let mut plans: Vec<ClientPlan> = Vec::with_capacity(selections.len());
+    // The model each client's template was chosen for, to say so.
+    let mut follows: BTreeMap<String, (usize, String)> = BTreeMap::new();
     for (client_id, idx, template) in &mut selections {
         if !template.kind.needs_llm() {
             // MCP-only client — no provider; its own gateway key carries the MCP bearer.
@@ -458,15 +460,22 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
             .map(String::as_str)
             .or(provider_default.as_deref());
         let provider_id = resolve_provider(sel, mode, &me, args.yes, client_id)?;
-        // A pass-through forwards the client's own credential, which works
-        // on its server's protocol: unless `--template` named one, the client
-        // speaks that protocol when it has a template for it.
-        if mode == Mode::Byok && !overrides.contains_key(client_id.as_str()) {
-            let native = me.downstream_providers.iter().find(|p| p.id == provider_id).and_then(|p| p.upstream_protocol.as_deref());
+        // The gateway says which template the client starts on with this
+        // provider. A client set up before keeps the one it is on
+        // ([`keep_recorded_variants`] for this scope's own record), but on a
+        // pass-through: the credential it forwards works on one protocol.
+        let kept = mode == Mode::Gateway
+            && recorded_before.get(client_id.as_str()).is_some_and(|c| Mode::from_manifest(&c.mode) == mode);
+        if !kept && !overrides.contains_key(client_id.as_str()) {
             let templates = &profiles[client_id.as_str()].templates;
-            if let Some(i) = default_llm_template_index(templates, native) {
-                *idx = i;
-                *template = templates[i].clone();
+            if let Some(start) = api.default_template(client_id, workspace.id, provider_id).await?
+                && let Some(t) = templates.get(start.index)
+            {
+                *idx = start.index;
+                *template = t.clone();
+                if let Some(model) = start.follows_model {
+                    follows.insert(client_id.clone(), (start.index, model));
+                }
             }
         }
         plans.push(ClientPlan {
@@ -669,7 +678,12 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
             let templates = &profiles[plan.client_id.as_str()].templates;
             // stderr: `--print` output on stdout is a config a user redirects.
             if let Some(chosen) = templates.get(plan.template_index)
-                && let Some(hint) = variant_hint(&plan.client_id, templates, chosen)
+                && let Some(hint) = variant_hint(
+                    &plan.client_id,
+                    templates,
+                    chosen,
+                    follows.get(&plan.client_id).filter(|(at, _)| *at == plan.template_index).map(|(_, model)| model.as_str()),
+                )
             {
                 eprintln!("{hint}");
             }
@@ -3101,11 +3115,13 @@ fn parse_template_overrides(raw: &[String]) -> Result<BTreeMap<String, String>> 
 
 /// One line naming the variant picked for a client that ships its config in
 /// several protocols, and how to pick another — `None` when there is no
-/// protocol choice to make (an MCP auth-mode sibling is not one).
+/// protocol choice to make (an MCP auth-mode sibling is not one). `follows` is
+/// the model whose protocol chose it, when one did.
 fn variant_hint(
     client_id: &str,
     templates: &[ClientProfileTemplate],
     chosen: &ClientProfileTemplate,
+    follows: Option<&str>,
 ) -> Option<String> {
     if !chosen.kind.needs_llm() {
         return None;
@@ -3128,8 +3144,9 @@ fn variant_hint(
         return None;
     }
     let switch: Vec<String> = others.iter().map(|n| format!("--template {client_id}={n}")).collect();
+    let why = follows.map(|model| format!(", the protocol of {model}")).unwrap_or_default();
     Some(format!(
-        "  {client_id}: {} variant — for another protocol, provision again with {}",
+        "  {client_id}: {} variant{why} — for another protocol, provision again with {}",
         chosen.title,
         switch.join(" or ")
     ))
@@ -4186,18 +4203,20 @@ mod scope_split_tests {
     #[test]
     fn the_variant_hint_names_the_pick_and_the_others() {
         let t = variants();
-        let hint = variant_hint("x", &t, &t[0]).expect("several LLM variants → a hint");
+        let hint = variant_hint("x", &t, &t[0], None).expect("several LLM variants → a hint");
         assert!(hint.contains(&t[0].title), "{hint}");
         assert!(hint.ends_with("provision again with --template x=anthropic"), "{hint}");
         // From the other side the OpenAI-compatible one is offered, never the
         // chosen protocol's own OAuth sibling.
-        let back = variant_hint("x", &t, &t[2]).expect("a hint");
+        let why = variant_hint("x", &t, &t[2], Some("sonnet")).expect("a hint");
+        assert!(why.contains(" variant, the protocol of sonnet — "), "{why}");
+        let back = variant_hint("x", &t, &t[2], None).expect("a hint");
         assert!(back.ends_with("provision again with --template x=chat"), "{back}");
         // No protocol choice to make → no line: one protocol plus its OAuth
         // sibling (claude-code's shape), a print-only alternative, MCP-only.
-        assert!(variant_hint("x", &t[2..4], &t[2]).is_none());
-        assert!(variant_hint("x", &t[..2], &t[0]).is_none());
-        assert!(variant_hint("x", &t, &t[4]).is_none());
+        assert!(variant_hint("x", &t[2..4], &t[2], None).is_none());
+        assert!(variant_hint("x", &t[..2], &t[0], None).is_none());
+        assert!(variant_hint("x", &t, &t[4], None).is_none());
     }
 
     #[test]

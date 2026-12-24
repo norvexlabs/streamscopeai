@@ -810,6 +810,7 @@ pub(crate) async fn users_keys_dashboard(
         let pool = pool.clone();
         let workspace_ids = workspace_ids.clone();
         async move {
+            // one-connection-ok: runs once `db` is given back.
             let mut conn = TenantConn::acquire(&pool, tenant_kind).await
                 .map_err(|e| {
                     tracing::error!("users-keys audit_totals acquire: {e}");
@@ -840,6 +841,7 @@ pub(crate) async fn users_keys_dashboard(
         let pool = pool.clone();
         let workspace_ids = workspace_ids.clone();
         async move {
+            // one-connection-ok: runs once `db` is given back.
             let mut conn = TenantConn::acquire(&pool, tenant_kind).await
                 .map_err(|e| {
                     tracing::error!("users-keys top_users acquire: {e}");
@@ -889,6 +891,7 @@ pub(crate) async fn users_keys_dashboard(
         let pool = pool.clone();
         let workspace_ids = workspace_ids.clone();
         async move {
+            // one-connection-ok: runs once `db` is given back.
             let mut conn = TenantConn::acquire(&pool, tenant_kind).await
                 .map_err(|e| {
                     tracing::error!("users-keys top_keys acquire: {e}");
@@ -934,6 +937,7 @@ pub(crate) async fn users_keys_dashboard(
         let pool = pool.clone();
         let workspace_ids = workspace_ids.clone();
         async move {
+            // one-connection-ok: runs once `db` is given back.
             let mut conn = TenantConn::acquire(&pool, tenant_kind).await
                 .map_err(|e| {
                     tracing::error!("users-keys dormant acquire: {e}");

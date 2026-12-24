@@ -14,7 +14,7 @@ use streamscope_core::api::domain_request::{
 use streamscope_core::api::sse::ApiVersion;
 use streamscope_core::audit::BlobType;
 use streamscope_core::error::AppError;
-use streamscope_core::proxy::content::{split_volatile_blocks, TransformDiff, VolatileSegment};
+use streamscope_core::proxy::content::{split_volatile_blocks_at, TransformDiff, VolatileSegment};
 
 use super::{ConversationEvent, InterceptionInfo, ToolCallBlock, ToolsChangeKind, TurnMetadata};
 
@@ -193,6 +193,7 @@ pub fn build_events(turn: &TurnRow<'_>) -> Result<BuildEventsResult, AppError> {
         // the client fabricated). Tag them so the UI can flag them.
         let is_from_history = matches!(msg.role, DomainRole::Assistant);
         let before = events.len();
+        let mut prose = ProsePieces::default();
         append_message_events(
             &mut events,
             msg,
@@ -201,13 +202,16 @@ pub fn build_events(turn: &TurnRow<'_>) -> Result<BuildEventsResult, AppError> {
             /* attach_metadata */ false,
             /* is_new */ turn.dedup_filtered,
             is_from_history,
+            &mut prose,
         );
-        // Stamp the inbound-guardrail findings (if any) on the first banner-
-        // bearing event this message produced — a user `Message` (direct
+        // Stamp the inbound-guardrail findings (if any) on the event of this
+        // message that holds what was found, where the finding says where that
+        // is (`found_at`); any other on the first banner-bearing event, as it
+        // is about the message as a whole — a user `Message` (direct
         // injection) or a `ToolResult` (a folded tool-result, indirect
         // injection). One message can split into several events (prose + media);
-        // the banners belong on the first text/result, never a media stub. All
-        // findings for this message land on the same event — but one naming the
+        // the banners belong on a text or a result, never a media stub. One
+        // naming the
         // call a held tool output answers (`call_id`), which lands on that
         // output's result alone: it is about that output, never another one or
         // a message's prose. A finding with no such event (a message holding only
@@ -215,6 +219,14 @@ pub fn build_events(turn: &TurnRow<'_>) -> Result<BuildEventsResult, AppError> {
         // of its own, so the console shows what the row's badge says.
         if let Some(steps) = inbound_guardrail.get(&idx) {
             for step in steps {
+                if let Some(placed) = prose.places(step, &events[before..]) {
+                    for (at, step) in placed {
+                        if let ConversationEvent::Message { guardrails, .. } = &mut events[before + at] {
+                            guardrails.push(step);
+                        }
+                    }
+                    continue;
+                }
                 let at = match &step.call_id {
                     Some(call) => events[before..]
                         .iter()
@@ -357,6 +369,7 @@ pub fn build_events(turn: &TurnRow<'_>) -> Result<BuildEventsResult, AppError> {
             /* attach_metadata */ true,
             /* is_new */ true,
             /* is_from_history */ false,
+            &mut ProsePieces::default(),
         );
     }
     let response_events_end = events.len();
@@ -663,6 +676,88 @@ fn synthesize_assistant_raw(turn: &TurnRow<'_>) -> Value {
     Value::Object(obj)
 }
 
+/// Which piece of a message's scanned text (its text blocks joined, a newline
+/// between two) each of its bubbles shows, in characters: a bubble is made of
+/// one or more pieces of prose, a newline between two, with the framework
+/// blocks left out.
+#[derive(Default)]
+struct ProsePieces {
+    /// Of the text blocks walked so far, the separators after them included.
+    scanned: usize,
+    /// One per bubble with prose, in order.
+    bubbles: Vec<Vec<ProsePiece>>,
+}
+
+struct ProsePiece {
+    /// Where it starts in the scanned text, and in its bubble.
+    scanned: usize,
+    shown: usize,
+    len: usize,
+}
+
+impl ProsePieces {
+    /// `step`, found in a user's message, once for each of its `events` that
+    /// holds a place of it, with those places as that event's. `None` when the
+    /// step names no place here: the finding is about the message as a whole.
+    fn places(
+        &self,
+        step: &streamscope_core::proxy::content::GuardrailStepDiff,
+        events: &[ConversationEvent],
+    ) -> Option<Vec<(usize, streamscope_core::proxy::content::GuardrailStepDiff)>> {
+        use streamscope_core::proxy::content::{FoundAt, FoundSpan};
+        let found = step.found_at.as_ref()?;
+        // The scanned text has no separator after its last block.
+        if self.scanned != found.of + 1 {
+            return None;
+        }
+        let shown = events.iter().enumerate().filter_map(|(at, event)| match event {
+            ConversationEvent::Message { role, content, .. } if role == "user" && !content.is_empty() => {
+                Some((at, content.chars().count()))
+            }
+            _ => None,
+        });
+        let mut placed = Vec::new();
+        for (pieces, (at, of)) in self.bubbles.iter().zip(shown) {
+            let spans: Vec<FoundSpan> = found
+                .spans
+                .iter()
+                .filter_map(|s| {
+                    // A finding across two pieces is shown where it starts.
+                    let piece = pieces.iter().find(|p| (p.scanned..p.scanned + p.len).contains(&s.start))?;
+                    let start = s.start - piece.scanned + piece.shown;
+                    let end = (start + s.end.saturating_sub(s.start)).min(piece.shown + piece.len);
+                    Some(FoundSpan { start, end, entity: s.entity.clone() })
+                })
+                .collect();
+            if !spans.is_empty() {
+                placed.push((at, FoundAt { of, spans }));
+            }
+        }
+        // Several bubbles: each is told what is in it, and the last one also what
+        // no bubble shows a place of (the places a step keeps are bounded).
+        let split = placed.len() > 1;
+        let located: std::collections::HashSet<String> =
+            placed.iter().flat_map(|(_, f)| f.spans.iter().map(|s| s.entity.clone())).collect();
+        let last = placed.len().saturating_sub(1);
+        let placed: Vec<_> = placed
+            .into_iter()
+            .enumerate()
+            .map(|(i, (at, found_at))| {
+                let here = |e: &String| found_at.spans.iter().any(|s| s.entity == *e) || (i == last && !located.contains(e));
+                let entities = if split {
+                    step.entities.as_ref().map(|all| {
+                        all.iter().filter(|e| here(e)).cloned().collect()
+                    })
+                } else {
+                    step.entities.clone()
+                };
+                (at, streamscope_core::proxy::content::GuardrailStepDiff { entities, found_at: Some(found_at), ..step.clone() })
+            })
+            .collect();
+        (!placed.is_empty()).then_some(placed)
+    }
+}
+
 /// Render a `DomainMessage` as one or more `ConversationEvent`s. One domain
 /// message can produce multiple events when it mixes text, tool calls, and
 /// media blocks. The caller passes `is_new` — `true` for current-turn
@@ -670,6 +765,7 @@ fn synthesize_assistant_raw(turn: &TurnRow<'_>) -> Value {
 /// `is_from_history` marks assistant content that came from the client's
 /// request history (vs. proxy-captured response); see
 /// `ConversationEvent::Message::is_from_history`.
+#[expect(clippy::too_many_arguments)]
 fn append_message_events(
     events: &mut Vec<ConversationEvent>,
     msg: &DomainMessage,
@@ -678,6 +774,7 @@ fn append_message_events(
     attach_metadata: bool,
     is_new: bool,
     is_from_history: bool,
+    prose: &mut ProsePieces,
 ) {
     let role_str = match &msg.role {
         DomainRole::User => "user",
@@ -770,7 +867,12 @@ fn append_message_events(
                 // The text's sources go with its first prose, into the bubble
                 // that flushes it — never before a framework block it opens on.
                 let mut cited = Some(citations);
-                for seg in split_volatile_blocks(text) {
+                let block_start = prose.scanned;
+                prose.scanned += text.chars().count() + 1;
+                let (mut walked, mut chars) = (0, block_start);
+                for (at, seg) in split_volatile_blocks_at(text) {
+                    chars += text[walked..at].chars().count();
+                    walked = at;
                     match seg {
                         VolatileSegment::Prose(s) => {
                             // A block begins a line, so the prose before one
@@ -778,8 +880,17 @@ fn append_message_events(
                             if s.trim().is_empty() {
                                 continue;
                             }
-                            if !text_buf.is_empty() {
+                            if text_buf.is_empty() {
+                                prose.bubbles.push(Vec::new());
+                            } else {
                                 text_buf.push('\n');
+                            }
+                            if let Some(bubble) = prose.bubbles.last_mut() {
+                                bubble.push(ProsePiece {
+                                    scanned: chars,
+                                    shown: bubble.last().map_or(0, |p: &ProsePiece| p.shown + p.len + 1),
+                                    len: s.chars().count(),
+                                });
                             }
                             text_buf.push_str(&s);
                             if let Some(c) = cited.take() {
@@ -1886,6 +1997,64 @@ pub(crate) mod tests {
         }
     }
 
+    /// A finding is shown on the bubble that holds it, at its place there; one
+    /// whose text is not the one shown says nothing about where it is.
+    #[test]
+    fn a_finding_is_shown_where_it_is() {
+        let texts = ["This session is being continued: é.", "<system-reminder>R</system-reminder>\nmail a@b.com", "ssn 123-45-6789"];
+        let scanned = texts.join("\n");
+        let span = |what: &str, entity: &str| {
+            let start = scanned[..scanned.find(what).unwrap()].chars().count();
+            json!({"start": start, "end": start + what.len(), "entity": entity})
+        };
+        let shown = |of: usize, spans: Value| {
+            let blocks: Vec<Value> = texts.iter().map(|t| json!({"type": "text", "text": t})).collect();
+            let mut turn = turn_for_messages(json!([{"role": "user", "content": blocks}]));
+            turn.transform_diff = Some(diff_of(json!({"inbound_guardrail_steps": [{
+                "tool_use_id": "0", "name": "guardrail:pii", "phase": "request", "target": "", "category": "pii",
+                "confidence": 0.9, "outcome": "flagged", "entities": ["EMAIL_ADDRESS", "US_SSN"],
+                "found_at": {"of": of, "spans": spans},
+            }]})));
+            build_events(&turn)
+                .unwrap()
+                .events
+                .into_iter()
+                .filter_map(|e| match e {
+                    ConversationEvent::Message { content, guardrails, .. } if !guardrails.is_empty() => {
+                        assert_eq!(guardrails.len(), 1);
+                        let at = guardrails[0].found_at.clone().unwrap();
+                        let chars: Vec<char> = content.chars().collect();
+                        let found = (at.of == chars.len())
+                            .then(|| at.spans.iter().map(|s| chars[s.start..s.end].iter().collect()).collect::<Vec<String>>());
+                        Some((content, guardrails[0].entities.clone().unwrap(), found))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let of = scanned.chars().count();
+        let all = ["EMAIL_ADDRESS".to_string(), "US_SSN".to_string()];
+        let after = "mail a@b.com\nssn 123-45-6789".to_string();
+        // Past the first bubble and the framework block, in one of two pieces.
+        assert_eq!(
+            shown(of, json!([span("123-45-6789", "US_SSN")])),
+            [(after.clone(), all.to_vec(), Some(vec!["123-45-6789".to_string()]))]
+        );
+        // In two bubbles: each is told its own.
+        assert_eq!(
+            shown(of, json!([span("session", "EMAIL_ADDRESS"), span("123-45-6789", "US_SSN")])),
+            [
+                (texts[0].to_string(), vec![all[0].clone()], Some(vec!["session".to_string()])),
+                (after, vec![all[1].clone()], Some(vec!["123-45-6789".to_string()])),
+            ]
+        );
+        // A type whose place was not kept is told on the last bubble, never lost.
+        let cut = shown(of, json!([span("session", "EMAIL_ADDRESS"), span("mail", "EMAIL_ADDRESS")]));
+        assert_eq!(cut.iter().map(|(_, e, _)| e.clone()).collect::<Vec<_>>(), [vec![all[0].clone()], all.to_vec()]);
+        // Another text was scanned: on the message, no place.
+        assert_eq!(shown(of + 1, json!([span("123-45-6789", "US_SSN")])), [(texts[0].to_string(), all.to_vec(), None)]);
+    }
+
     #[test]
     fn build_events_attaches_inbound_guardrail_to_flagged_message() {
         // The inbound-prompt guardrail flagged the user's message (domain index
@@ -1933,6 +2102,7 @@ pub(crate) mod tests {
                 outcome: GuardrailStepOutcome::Flagged,
                 error: None,
                 repeat: false,
+                found_at: None,
                 entities: None,
             }]),
             original_response_content: None,
@@ -2013,6 +2183,7 @@ pub(crate) mod tests {
                 outcome: GuardrailStepOutcome::Blocked,
                 error: None,
                 repeat: false,
+                found_at: None,
                 entities: None,
             }]),
             original_response_content: None,
@@ -2072,6 +2243,7 @@ pub(crate) mod tests {
             outcome: GuardrailStepOutcome::Flagged,
             error: None,
             repeat: false,
+            found_at: None,
             entities: None,
         };
         let diff: &'static TransformDiff = Box::leak(Box::new(TransformDiff {
@@ -2161,6 +2333,7 @@ pub(crate) mod tests {
                 outcome: GuardrailStepOutcome::Blocked,
                 error: None,
                 repeat: false,
+                found_at: None,
                 entities: None,
             }]),
             intercepted_tool_calls: Some(vec![InterceptedToolCall {

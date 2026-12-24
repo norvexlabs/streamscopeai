@@ -1018,6 +1018,7 @@ pub struct CreateEndpointRequest {
     security(("bearer_auth" = []))
 )]
 pub async fn create_endpoint(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Path(server_id): Path<Uuid>,
     Json(req): Json<CreateEndpointRequest>,
@@ -1029,7 +1030,9 @@ pub async fn create_endpoint(
     require_endpoint_at_home(db.conn(), server_id, &url, req.api_key.as_deref()).await?;
     if !req.force {
         crate::custom_ca::refresh_from_conn(db.conn()).await;
-        probe_endpoint(&facts, &url).await?;
+        let (held, answered) = db.released_for(&state.db, probe_endpoint(&facts, &url)).await?;
+        db = held;
+        answered?;
     }
 
     let tenant_id = db.tenant_uuid();
@@ -1060,15 +1063,19 @@ pub async fn create_endpoint(
     if facts.auto_sync_enabled
         && facts.enabled
         && !req.force
-        && let Err(e) = super::model_sync::run_sync(db.conn(), tenant_id, server_id, None).await
     {
-        let reason = e.reason();
-        tracing::warn!(%server_id, "sync after adding an endpoint: {reason}");
-        // Record WHY, or the server's page keeps showing the previous
-        // SUCCESSFUL run and nothing says this one failed. Not an
-        // attempt (`false`): the worker's due window is what picks the
-        // server back up, and stamping it would close that window.
-        let _ = super::model_sync::record_sync_failure(db.conn(), server_id, &reason, false).await;
+        let sync = super::model_sync::run_sync(&state.db, db.tenant_id(), server_id, None);
+        let (held, synced) = db.released_for(&state.db, sync).await?;
+        db = held;
+        if let Err(e) = synced {
+            let reason = e.reason();
+            tracing::warn!(%server_id, "sync after adding an endpoint: {reason}");
+            // Record WHY, or the server's page keeps showing the previous
+            // SUCCESSFUL run and nothing says this one failed. Not an
+            // attempt (`false`): the worker's due window is what picks the
+            // server back up, and stamping it would close that window.
+            let _ = super::model_sync::record_sync_failure(db.conn(), server_id, &reason, false).await;
+        }
     }
 
     let created = endpoint_responses(db.conn(), server_id)
@@ -1137,6 +1144,7 @@ pub struct PatchEndpointRequest {
     security(("bearer_auth" = []))
 )]
 pub async fn patch_endpoint(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Path((server_id, endpoint_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<PatchEndpointRequest>,
@@ -1156,7 +1164,9 @@ pub async fn patch_endpoint(
         && !req.force
     {
         crate::custom_ca::refresh_from_conn(db.conn()).await;
-        probe_endpoint(&facts, url).await?;
+        let (held, answered) = db.released_for(&state.db, probe_endpoint(&facts, url)).await?;
+        db = held;
+        answered?;
     }
 
     let mut tx = db.conn().begin().await.map_err(db_error("failed to update the endpoint"))?;
@@ -1509,6 +1519,8 @@ pub async fn discover_endpoint(
             .into_iter()
             .collect();
     crate::custom_ca::refresh_from_conn(db.conn()).await;
+    // No connection is held while the server answers.
+    drop(db);
     let key = super::upstreams::decrypt_server_key(facts.encrypted_key.clone())?;
     let answer = super::upstreams::call_discover_models(
         &facts.provider,
@@ -1689,6 +1701,9 @@ pub async fn probe_engine(
     .await
     .map_err(db_error("failed to read the server's endpoints"))?;
     crate::custom_ca::refresh_from_conn(db.conn()).await;
+    // No connection is held while the engines answer.
+    let tenant = db.tenant_id();
+    drop(db);
     // Presented the way the gateways present it: the server's own credential,
     // as a bearer token, on the default transport only — a cloud transport
     // signs per request and fronts no engine publishing these gauges.
@@ -1783,7 +1798,9 @@ pub async fn probe_engine(
     }))
     .await;
 
+    let mut db = state.db.tenant(tenant).await.map_err(db_error("failed to read the engines' history"))?;
     let history = observed_queueing_running(&mut db, server_id).await?;
+    drop(db);
     let mut probes = probes;
     for p in &mut probes {
         let now_queueing = p.running.filter(|_| p.waiting.is_some_and(|w| w > 0));

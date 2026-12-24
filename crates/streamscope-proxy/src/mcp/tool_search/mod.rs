@@ -396,7 +396,7 @@ async fn search(
     };
     let query = &query[..query.floor_char_boundary(MAX_QUERY_BYTES)];
     let (tools, missing) = list_tools(cache, auth, servers).await;
-    let chosen = Chosen::of(query, &tools, programs);
+    let chosen = beside_the_others(tools.len(), || Chosen::of(query, &tools, programs));
     let shown = chosen.shown(&tools);
     let print = |shown: &[Shown]| chosen.render(shown, servers, &missing);
     let reader = Reader { tenant: auth.tenant_id, user: auth.user_id };
@@ -407,6 +407,18 @@ async fn search(
         }
         None => (Ok(print(&shown)), Screening::nothing()),
     }
+}
+
+/// Tools past which a ranking is made apart: 2,000 take tens of milliseconds.
+const RANKED_IN_PLACE: usize = 200;
+
+/// Rank `tools` tools, the other requests of this thread handed to another one first
+/// when there are many. The tools are borrowed from the configuration, so the work
+/// stays where it is. A runtime of one thread has nobody to hand them to.
+fn beside_the_others<T>(tools: usize, rank: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    let several = Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread);
+    if tools > RANKED_IN_PLACE && several { tokio::task::block_in_place(rank) } else { rank() }
 }
 
 /// What each server is asked for its tools with.
@@ -789,6 +801,18 @@ mod tests {
                 assert_eq!(text.matches("a notice").count(), described, "{text}");
             }
         }
+    }
+
+    /// The one thread of this runtime has another request to answer while the
+    /// ranking, which never yields, waits for that answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_large_ranking_leaves_its_thread_to_the_others() {
+        let answered = tokio::spawn(async {
+            let (other, waited) = std::sync::mpsc::channel();
+            tokio::spawn(async move { other.send(()) });
+            beside_the_others(RANKED_IN_PLACE + 1, || waited.recv_timeout(std::time::Duration::from_secs(5)).is_ok())
+        });
+        assert!(answered.await.unwrap(), "the other request waited for the ranking");
     }
 
     #[test]

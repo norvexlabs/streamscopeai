@@ -595,7 +595,8 @@ pub struct MintServiceAccountKeyResponse {
 /// API origin to surface in an admin/portal `ak-` key's reveal-once snippet:
 /// those keys are scripted against the admin-API at `api_public_url`. `None`
 /// when unset — the UI falls back to the console origin (co-resident
-/// single-domain installs / e2e serve the API same-origin).
+/// single-domain installs / e2e serve the API same-origin). Takes connections of its own:
+/// the caller gives its own back first.
 async fn admin_key_api_base_url(
     state: &AdminState,
     tenant_uuid: Uuid,
@@ -745,7 +746,9 @@ pub async fn mint_service_account_key(
                 ApiError::internal("failed to mint key")
             })?;
 
-            let api_base_url = admin_key_api_base_url(&state, db.tenant_uuid()).await?;
+            let tenant_uuid = db.tenant_uuid();
+            drop(db);
+            let api_base_url = admin_key_api_base_url(&state, tenant_uuid).await?;
             Ok((
                 StatusCode::CREATED,
                 Json(MintServiceAccountKeyResponse {
@@ -846,6 +849,7 @@ pub async fn mint_service_account_key(
 
             // Every gateway key is exercised against the proxy origin — standard on
             // `/v1/...`, BYOK on `/fwd/{key}/v1/...` — so always carry the origin.
+            drop(db);
             let proxy_base_url = crate::tenant_public_url::try_resolve_public_url(
                 &state.db,
                 tenant_uuid,
@@ -1086,6 +1090,7 @@ pub async fn rotate_service_account_key(
 
         // Both rotated planes here are `ak-` (admin or portal) — scripted
         // against the admin-API.
+        drop(db);
         let api_base_url = admin_key_api_base_url(&state, tenant_uuid).await?;
         return Ok((
             StatusCode::OK,
@@ -1197,6 +1202,7 @@ pub async fn rotate_service_account_key(
 
     // Every gateway key is exercised against the proxy origin — standard on
     // `/v1/...`, BYOK on `/fwd/{key}/v1/...` — so always carry the origin.
+    drop(db);
     let proxy_base_url = crate::tenant_public_url::try_resolve_public_url(
         &state.db,
         tenant_uuid,

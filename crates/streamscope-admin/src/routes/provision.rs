@@ -31,7 +31,7 @@ use crate::db::tenant::TenantConn;
 use super::portal_auth::PortalUser;
 use super::portal_manager::require_workspace_member;
 use super::quickstart::{
-    build_render_context, load_local_selection, load_profiles, populate_template_placeholders, render_template_with,
+    build_render_context, load_local_selection, load_profiles, populate_template_placeholders, render_origin, render_template_with,
     template_needs_key, KeySpec, McpLocalServerSelection, McpSelections, RenderReader, McpServerSelection, McpServerWarning, MintedKey, MintedSecrets, RouteCache,
 };
 use super::{ApiError, ApiErrorCode, ApiErrorResponse};
@@ -143,7 +143,7 @@ pub struct ProvisionBundleResponse {
 )]
 pub async fn bundle(
     State(state): State<Arc<AdminState>>,
-    mut db: TenantConn,
+    db: TenantConn,
     Extension(user): Extension<PortalUser>,
     Json(body): Json<ProvisionBundleRequest>,
 ) -> Result<Json<ProvisionBundleResponse>, ApiError> {
@@ -151,6 +151,7 @@ pub async fn bundle(
         return Err(ApiError::bad_request("select at least one client")
             .code(ApiErrorCode::ValidationFailed));
     }
+    let (public_origin, mut db) = render_origin(&state, db).await?;
     let tenant_uuid = db.tenant_uuid();
 
     let mut tx = db.conn().begin().await.map_err(|e| {
@@ -223,7 +224,7 @@ pub async fn bundle(
 
     let ctx = build_render_context(
         &mut tx,
-        &state,
+        public_origin,
         tenant_uuid,
         &user,
         member,

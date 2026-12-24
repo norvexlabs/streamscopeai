@@ -25,7 +25,7 @@ export type CatalogEntry = components['schemas']['CatalogEntry'];
 
 // ─── Downstream Providers ───
 export type DownstreamProvider = components['schemas']['ProviderResponse'];
-export type DownstreamRoute = components['schemas']['RouteResponse'];
+export type DownstreamRoute = components['schemas']['RouteListItem'];
 
 // ─── Audit ───
 export type AuditLogRow = components['schemas']['AuditLogRow'];

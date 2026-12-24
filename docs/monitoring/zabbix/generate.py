@@ -998,6 +998,7 @@ def admin_sections(t):
                                    (t.gauge("streamscope_admin_db_pool_max_connections"), BAD)]),
         rates_by(t, "Connection waits that timed out", "streamscope_admin_db_pool_acquire_timeouts_total", "pool",
                  bars=True),
+        rates_by(t, "Audit rows lost", "streamscope_admin_audit_rows_lost_total", "trail", bars=True),
         quantiles("Connection wait, tenant pool", t.percentiles(ACQ, by="pool", value="tenant"), w=36),
         quantiles("Connection wait, global pool", t.percentiles(ACQ, by="pool", value="global"), w=36),
     ]
@@ -1297,6 +1298,13 @@ def admin_triggers(t):
     t.trigger("StreamscopeDbPoolExhausted", "Database pool fully checked out for 10 minutes",
               f"min({t.ref(pool_in_use(t))},10m)>=100", priority="WARNING", anchor="streamscopedbpoolacquiretimeouts", scope="capacity",
               description="Every connection of the admin API's pool has been in use for 10 minutes.")
+    lost = "streamscope_admin_audit_rows_lost_total"
+    for trail in t.cat.label_values(t.svc, lost, "trail"):
+        t.trigger("StreamscopeAuditRowsLost", f"Audit rows lost ({trail} trail)",
+                  f"max({t.ref(t.rate(lost, ('trail', '=', trail)))},10m)>0", priority="WARNING",
+                  anchor="streamscopeauditrowslost", scope="security",
+                  description="Changes or sign-in attempts of the last 10 minutes are missing from this audit trail: "
+                              "the database refused their rows, or did not take them for a minute.")
     t.trigger("StreamscopeEdgeIngestRejected", "Audit shares refused",
               f"max({t.ref(t.rate('streamscope_admin_edge_ingest_shares_total', ('outcome', '=', 'rejected')))},15m)>0",
               priority="WARNING", anchor="streamscopeedgeingestrejected",

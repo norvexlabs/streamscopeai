@@ -122,6 +122,19 @@ pub const ADMIN_DB_POOL_ACQUIRE_TIMEOUTS_TOTAL: Family = Family {
     presence: Presence::NormalBoot,
     ..A
 };
+/// The control-plane audit trails (`middleware::audit_common::Trail`'s spellings).
+pub const AUDIT_TRAILS: [&str; 3] = ["admin", "portal", "security"];
+pub const ADMIN_AUDIT_ROWS_LOST_TOTAL: Family = Family {
+    name: "streamscope_admin_audit_rows_lost_total",
+    kind: Kind::Counter,
+    unit: "rows",
+    help: "Audit rows of the console's own trails that were never stored, by trail (admin, portal, security): the database refused the row, did not take it for a minute, or too many security rows were waiting. The change or the sign-in attempt itself was answered.",
+    labels: &[Label { name: "trail", values: &AUDIT_TRAILS }],
+    category: Database,
+    canonical: "Vector: component_discarded_events_total",
+    presence: Presence::NormalBoot,
+    ..A
+};
 
 // ── Gateway fleet ───────────────────────────────────────────────────────────
 
@@ -333,6 +346,7 @@ pub const ADMIN_FAMILIES: &[Family] = &[
     ADMIN_DB_POOL_MAX_CONNECTIONS,
     ADMIN_DB_POOL_ACQUIRE_SECONDS,
     ADMIN_DB_POOL_ACQUIRE_TIMEOUTS_TOTAL,
+    ADMIN_AUDIT_ROWS_LOST_TOTAL,
     ADMIN_EDGE_INGEST_SHARES_TOTAL,
     ADMIN_EDGE_INGEST_DURATION_SECONDS,
     ADMIN_EDGE_INSTANCES,

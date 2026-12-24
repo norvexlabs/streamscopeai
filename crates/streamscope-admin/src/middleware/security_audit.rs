@@ -23,12 +23,11 @@ use axum::extract::{MatchedPath, OriginalUri, Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
 use serde_json::Value;
-use tracing::error;
 use uuid::Uuid;
 
 use crate::middleware::audit_common::{
     PRE_AUTH_BODY_LIMIT, buffer_request_body, capture_error_body, derive_action, first_string_field,
-    is_mutating, AUDIT_WRITE_TIMEOUT, CONTROL_PLANE_ACTION_OVERRIDES,
+    is_mutating, record_attempt, RowStamp, RowWrite, Trail, STATEMENT_LIMIT, CONTROL_PLANE_ACTION_OVERRIDES,
 };
 use crate::middleware::request_id::RequestId;
 use crate::AdminState;
@@ -47,11 +46,6 @@ const SECURITY_PREFIXES: &[&str] = &[
     // token opens has nothing to attribute itself to.
     "/api/v1/internal/oidc",
 ];
-
-/// The security-audit writes in flight, detached from their requests, so
-/// graceful shutdown waits for them.
-pub static AUDIT_WRITES: std::sync::LazyLock<tokio_util::task::TaskTracker> =
-    std::sync::LazyLock::new(tokio_util::task::TaskTracker::new);
 
 pub async fn security_audit_mw(
     State(state): State<Arc<AdminState>>,
@@ -131,38 +125,37 @@ pub async fn security_audit_mw(
         CONTROL_PLANE_ACTION_OVERRIDES,
     );
 
-    // Detach the write: unlike the admin/portal planes, this middleware fronts
-    // UNAUTHENTICATED endpoints, so a login/OAuth flood must not add synchronous
-    // DB latency to the auth path (an attacker-controlled write-amplifier
-    // otherwise). Fire-and-forget on a spawned task, bounded by the same 500ms
-    // timeout; the response returns immediately. Loss only under extreme pool
-    // exhaustion — acceptable for a best-effort security log.
+    // Not waited for: unlike the admin/portal planes, this middleware fronts
+    // UNAUTHENTICATED endpoints, so a login/OAuth flood must not add DB latency to
+    // the auth path ([`record_attempt`]).
     let pool = state.db.clone();
     let method_s = method.as_str().to_string();
     // Redact before the value crosses into the writer, so the raw path — which
     // can carry a live bearer — has no path to the row at all.
     let audit_path = redact_path(route_template.as_deref(), &path);
-    // Tracked, so graceful shutdown waits for it.
-    AUDIT_WRITES.spawn(async move {
-        let write = write_security_audit(
-            &pool,
-            tenant_slug.as_deref(),
-            identity.as_deref(),
-            actor_ip.as_deref(),
-            &method_s,
-            &audit_path,
-            route_template.as_deref(),
-            &action,
-            status,
-            body_json.as_ref(),
-            response_error.as_ref(),
-            request_id,
-        );
-        match tokio::time::timeout(AUDIT_WRITE_TIMEOUT, write).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => error!(%request_id, "security_audit write failed: {e}"),
-            Err(_) => error!(%request_id, "security_audit write timed out"),
-        }
+    let stamp = RowStamp::now();
+    record_attempt(request_id, async move {
+        let mut row = RowWrite::new(Trail::Security, request_id);
+        while !row
+            .settled(
+                write_security_audit(
+                    &pool,
+                    stamp,
+                    tenant_slug.as_deref(),
+                    identity.as_deref(),
+                    actor_ip.as_deref(),
+                    &method_s,
+                    &audit_path,
+                    route_template.as_deref(),
+                    &action,
+                    status,
+                    body_json.as_ref(),
+                    response_error.as_ref(),
+                    request_id,
+                )
+            )
+            .await
+        {}
     });
     resp
 }
@@ -241,6 +234,7 @@ fn redact_path(template: Option<&str>, raw_path: &str) -> String {
 #[expect(clippy::too_many_arguments)]
 async fn write_security_audit(
     pool: &crate::db::Db,
+    stamp: RowStamp,
     tenant_slug: Option<&str>,
     actor_identity: Option<&str>,
     actor_ip: Option<&str>,
@@ -262,13 +256,16 @@ async fn write_security_audit(
     let route_template = route_template.map(storable_str);
     let request_body = request_body.map(storable_json);
     let response_error = response_error.map(storable_json);
+    let mut tx = pool.begin_global(Global::Infra).await?;
+    sqlx::query(STATEMENT_LIMIT).execute(&mut *tx).await?;
     sqlx::query(
         r#"
         INSERT INTO security_audit
           (tenant_id, tenant_slug, actor_identity, actor_ip,
            method, path, route_template, action, succeeded, status_code,
-           request_body, response_error, request_id)
-        VALUES (NULL, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+           request_body, response_error, request_id, id, at)
+        VALUES (NULL, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+        ON CONFLICT DO NOTHING
         "#,
     )
     .bind(tenant_slug.as_deref())
@@ -283,9 +280,11 @@ async fn write_security_audit(
     .bind(request_body.as_deref())
     .bind(response_error.as_deref())
     .bind(request_id)
-    .execute(pool.global(Global::Infra))
-    .await
-    .map(|_| ())
+    .bind(stamp.id)
+    .bind(stamp.at)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 #[cfg(test)]

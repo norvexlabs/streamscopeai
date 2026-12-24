@@ -102,7 +102,7 @@
       "remotes": [
         {
           "type": "streamable-http",
-          "url": "https://mcp.asana.com/mcp"
+          "url": "https://mcp.asana.com/v2/mcp"
         }
       ],
       "_meta": {
@@ -111,10 +111,10 @@
           "featured": true,
           "liveness": "auth_required",
           "oauth": {
-            "issuerUrl": "https://mcp.asana.com",
-            "authorizationUrl": "https://mcp.asana.com/authorize",
-            "tokenUrl": "https://mcp.asana.com/token",
-            "revocationUrl": "https://mcp.asana.com/token",
+            "issuerUrl": "https://app.asana.com",
+            "authorizationUrl": "https://app.asana.com/-/oauth_authorize",
+            "tokenUrl": "https://app.asana.com/-/oauth_token",
+            "revocationUrl": "https://app.asana.com/-/oauth_revoke",
             "defaultScopes": [
               "default"
             ]
@@ -486,6 +486,8 @@
             "authorizationUrl": "https://calendly.com/oauth/authorize",
             "tokenUrl": "https://calendly.com/oauth/token",
             "defaultScopes": [
+              "mcp:contacts:read",
+              "mcp:contacts:write",
               "mcp:notetaker:read",
               "mcp:scheduling:read",
               "mcp:scheduling:write"
@@ -858,7 +860,8 @@
               "offline_access",
               "asset_management",
               "upload",
-              "media_generation"
+              "media_generation",
+              "video"
             ]
           }
         }
@@ -1175,7 +1178,7 @@
             },
             {
               "name": "web_fetch_exa",
-              "description": "Read a webpage's full content as clean markdown. Use after web_search_exa when highlights are insufficient or to read any URL.\n\nBest for: Extracting full content from known URLs. Batch multiple URLs i"
+              "description": "Read a webpage's content as clean markdown. Use after web_search_exa when highlights are insufficient or to read any URL.\n\nBest for: Extracting content from known URLs. Batch multiple URLs in one call"
             }
           ],
           "toolCount": 2,
@@ -1263,11 +1266,15 @@
             },
             {
               "name": "get_disruptions",
-              "description": "Find all ferry travel disruptions, including delays, weather alerts, and strikes for a given date and country."
+              "description": "Find all ferry travel disruptions, including delays, weather alerts, and strikes for a given date and country. Call it only when the user asks about disruptions, delays, strikes or weather; it is not "
             },
             {
               "name": "get_direct_connections_for_ports",
               "description": "Find all direct ferry routes and reachable destination ports from a given origin port without layovers or transfers."
+            },
+            {
+              "name": "get_timetables",
+              "description": "Get the scheduled ferry sailings between two locations over a range of dates, for questions like \"when do ferries run from Piraeus to Naxos next week?\" or \"is there a ferry on Tuesdays?\". Takes human-"
             },
             {
               "name": "search_trips",
@@ -1280,9 +1287,29 @@
             {
               "name": "trip_details",
               "description": "Get full details for a single sailing leg, looked up by the id of one of the options returned by search_ferry_trips (legs[].options[].id). Returns the trip's departure/arrival time, ports, and operati"
+            },
+            {
+              "name": "get_booking_requirements",
+              "description": "Get the passenger and pet details the operating companies require to book a set of sailing legs, and the discounts they offer, looked up by the ids of the options returned by search_ferry_trips (legs["
+            },
+            {
+              "name": "get_quote",
+              "description": "Price a selection of ferry trips before booking. Call it as soon as the user has chosen an accommodation for every passenger (and any discounts, vehicles or pets), and tell them the price before askin"
+            },
+            {
+              "name": "create_booking",
+              "description": "Create a ferry booking for one or more sailing legs. Quote the selection with get_quote first, so the user has seen the price. Each trip is identified by the id of one of the options returned by searc"
+            },
+            {
+              "name": "get_booking_link",
+              "description": "Build the Ferryhopper booking link for the trips the user chose from a search_ferry_trips result. Pass the id of exactly one option per leg (legs[].options[].id), in leg order. Returns one URL that bo"
+            },
+            {
+              "name": "get_booking",
+              "description": "Retrieve a booking already made on Ferryhopper from its booking code and contact email. Returns the booking status and, for an issued booking, each sailing with its ports, local times, ferry company, "
             }
           ],
-          "toolCount": 6
+          "toolCount": 12
         }
       }
     }
@@ -1317,6 +1344,7 @@
             "issuerUrl": "https://api.figma.com",
             "authorizationUrl": "https://www.figma.com/oauth/mcp",
             "tokenUrl": "https://api.figma.com/v1/oauth/token",
+            "revocationUrl": "https://api.figma.com/v1/oauth/revoke",
             "defaultScopes": [
               "mcp:connect"
             ]
@@ -1368,6 +1396,45 @@
   },
   {
     "source": "awesome-remote-mcp-servers",
+    "source_name": "Firecrawl",
+    "server_json": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "dev.firecrawl/firecrawl",
+      "description": "Firecrawl: Web Scraping MCP server",
+      "version": "1.0.0",
+      "title": "Firecrawl",
+      "websiteUrl": "https://www.firecrawl.dev/?utm_source=awesome-remote-mcp-servers&utm_medium=integration",
+      "icons": [
+        {
+          "src": "https://www.google.com/s2/favicons?domain=www.firecrawl.dev&sz=64"
+        }
+      ],
+      "remotes": [
+        {
+          "type": "streamable-http",
+          "url": "https://mcp.firecrawl.dev/v2/mcp-oauth"
+        }
+      ],
+      "_meta": {
+        "ai.streamscope/catalog": {
+          "category": "Web Scraping",
+          "featured": true,
+          "liveness": "auth_required",
+          "oauth": {
+            "issuerUrl": "https://www.firecrawl.dev",
+            "authorizationUrl": "https://www.firecrawl.dev/api/oauth/authorize",
+            "tokenUrl": "https://www.firecrawl.dev/api/oauth/token",
+            "revocationUrl": "https://www.firecrawl.dev/api/oauth/revoke",
+            "defaultScopes": [
+              "firecrawl:global"
+            ]
+          }
+        }
+      }
+    }
+  },
+  {
+    "source": "awesome-remote-mcp-servers",
     "source_name": "Fireflies.ai",
     "server_json": {
       "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
@@ -1400,7 +1467,9 @@
             "defaultScopes": [
               "profile",
               "email",
-              "meetings.upload"
+              "meetings.upload",
+              "askfred.read",
+              "askfred.write"
             ]
           }
         }
@@ -1892,6 +1961,7 @@
             "issuerUrl": "https://mcp-auth.granola.ai",
             "authorizationUrl": "https://mcp-auth.granola.ai/oauth2/authorize",
             "tokenUrl": "https://mcp-auth.granola.ai/oauth2/token",
+            "revocationUrl": "https://mcp-auth.granola.ai/oauth2/revoke",
             "defaultScopes": [
               "mcp"
             ]
@@ -1945,26 +2015,22 @@
             },
             {
               "name": "analyze_wallet",
-              "description": "What a wallet holds and what it has been doing: holdings with USD values by default, plus optional PnL, recent activity, Hyperliquid perps, Polymarket positions, NFTs, a known-malicious check and toke"
+              "description": "What a wallet holds and what it has been doing: holdings with USD values by default, plus optional recent activity, its Hyperliquid perp account (positions, liquidation distance, open orders) and trad"
             },
             {
               "name": "market_positioning",
-              "description": "How a coin's derivatives market is positioned, across venues, now or over a window: funding rates, open interest, liquidations by side, long/short ratios, and optionally predicted funding, basis and v"
+              "description": "How a coin's derivatives market is positioned, across venues, now or over a window: funding rates, open interest, liquidations by side, long/short ratios, the same market on Hyperliquid builder venues"
             },
             {
               "name": "market_overview",
-              "description": "What is moving in crypto: trending coins, top gainers and losers, hot DEX pools, and optionally Fear & Greed, market totals, new pools and headlines, each with its own source. Example: {} or {\"scope\":"
-            },
-            {
-              "name": "defi_yields",
-              "description": "DeFi from DeFiLlama: compare one or two protocols on TVL and fees, or find the best yields with a minimum TVL, a chain and a stablecoin filter, each with its own source. Example: {\"protocols\":[\"aave\","
+              "description": "What is moving in crypto: trending coins, top gainers and losers among the 250 largest coins, hot DEX pools, and optionally Fear & Greed, market totals, new pools and a Hyperliquid perp screen, each w"
             },
             {
               "name": "prediction_markets",
               "description": "Odds from Polymarket and Kalshi: search a topic on both venues, or look up one market, with optional price history and order book. Prices are market-implied probabilities, not ground truth; matching t"
             }
           ],
-          "toolCount": 9,
+          "toolCount": 8,
           "oauth": {
             "issuerUrl": "https://mcp.hiveintelligence.xyz",
             "authorizationUrl": "https://mcp.hiveintelligence.xyz/authorize",
@@ -2056,10 +2122,6 @@
               "description": "Inspect the current Hugging Face authentication context, including the account, visible organization memberships, and credential access details. Read-only and never returns credential values."
             },
             {
-              "name": "hub_repo_search",
-              "description": "Search and list Hugging Face models, datasets and Spaces (sort by downloads, likes, trending) with a shared query interface. You can target models, datasets, spaces, or aggregate across multiple repo "
-            },
-            {
               "name": "hub_repo_details",
               "description": "Get details for one or more Hugging Face repos (model, dataset, or space): card metadata, license, downloads, files, Space hardware/status, dataset configs, splits, columns and preview rows. Auto-dete"
             },
@@ -2068,19 +2130,22 @@
               "description": "When to use: Hugging Face Hub models, datasets, Spaces, collections, papers, daily papers, today's trending models, current paper leaderboard, docs; list and read repository files, model and dataset c"
             }
           ],
-          "toolCount": 4,
+          "toolCount": 3,
           "oauth": {
             "issuerUrl": "https://huggingface.co",
             "authorizationUrl": "https://huggingface.co/oauth/authorize",
             "tokenUrl": "https://huggingface.co/oauth/token",
+            "revocationUrl": "https://huggingface.co/oauth/revoke",
             "defaultScopes": [
               "openid",
               "profile",
               "read-mcp",
               "read-repos",
-              "jobs",
               "contribute-repos",
-              "inference-api"
+              "write-repos",
+              "jobs",
+              "inference-api",
+              "write-endpoints"
             ]
           }
         }
@@ -2336,7 +2401,11 @@
             },
             {
               "name": "list_source_files",
-              "description": "Lists the raw source files (`.java`, `.kt`, and `.scala`) in a Maven Central artifact version's `-sources.jar`. Each returned path can be passed to get_source_file to read the actual source code. Use "
+              "description": "Lists the raw source files (`.java`, `.kt`, and `.scala`) in a Maven Central artifact version's `-sources.jar`. Each entry's `link` can be passed to get_source_file to read the actual source code, and"
+            },
+            {
+              "name": "get_symbol_source",
+              "description": "Reads the source of one definition in a JVM library on Maven Central, by its fully-qualified name: a class, trait, object, interface or enum, a nested type, or a member such as a method (every overloa"
             },
             {
               "name": "search_artifacts",
@@ -2347,7 +2416,7 @@
               "description": "Finds which Maven artifact contains a given Java/Kotlin/Scala class: resolves a class name, nested type (e.g. Outer.Builder), fully-qualified type, or package name to the Maven Central artifacts (grou"
             }
           ],
-          "toolCount": 8
+          "toolCount": 9
         }
       }
     }
@@ -3164,6 +3233,7 @@
             "issuerUrl": "https://login.octagonai.co",
             "authorizationUrl": "https://login.octagonai.co/oauth2/authorize",
             "tokenUrl": "https://login.octagonai.co/oauth2/token",
+            "revocationUrl": "https://login.octagonai.co/oauth2/revoke",
             "defaultScopes": [
               "openid",
               "profile",
@@ -3472,7 +3542,7 @@
             "issuerUrl": "https://otter.ai",
             "authorizationUrl": "https://otter.ai/oauth2/authorize",
             "tokenUrl": "https://otter.ai/oauth/token",
-            "revocationUrl": "https://otter.ai/oauth/revoke_token",
+            "revocationUrl": "https://otter.ai/oauth/revoke",
             "defaultScopes": [
               "profile:read",
               "conversations:read"
@@ -3509,11 +3579,11 @@
           "featured": true,
           "liveness": "auth_required",
           "oauth": {
-            "issuerUrl": "https://platform.parallel.ai",
-            "authorizationUrl": "https://platform.parallel.ai/getKeys/authorize",
-            "tokenUrl": "https://platform.parallel.ai/getKeys/token",
+            "issuerUrl": "https://platform.parallel.ai/getServiceKeys",
+            "authorizationUrl": "https://platform.parallel.ai/getServiceKeys/authorize",
+            "tokenUrl": "https://platform.parallel.ai/getServiceKeys/token",
             "defaultScopes": [
-              "key:read"
+              "*"
             ]
           }
         }
@@ -3547,11 +3617,11 @@
           "featured": true,
           "liveness": "auth_required",
           "oauth": {
-            "issuerUrl": "https://platform.parallel.ai",
-            "authorizationUrl": "https://platform.parallel.ai/getKeys/authorize",
-            "tokenUrl": "https://platform.parallel.ai/getKeys/token",
+            "issuerUrl": "https://platform.parallel.ai/getServiceKeys",
+            "authorizationUrl": "https://platform.parallel.ai/getServiceKeys/authorize",
+            "tokenUrl": "https://platform.parallel.ai/getServiceKeys/token",
             "defaultScopes": [
-              "key:read"
+              "*"
             ]
           }
         }
@@ -3588,7 +3658,16 @@
             "issuerUrl": "https://mcp.paypal.com",
             "authorizationUrl": "https://mcp.paypal.com/authorize",
             "tokenUrl": "https://mcp.paypal.com/token",
-            "revocationUrl": "https://mcp.paypal.com/token"
+            "revocationUrl": "https://mcp.paypal.com/token",
+            "defaultScopes": [
+              "openid",
+              "email",
+              "https://uri.paypal.com/services/invoicing",
+              "https://uri.paypal.com/services/reporting/search/read",
+              "https://uri.paypal.com/services/paypalattributes",
+              "https://uri.paypal.com/services/checkout/payment-resources/readwrite",
+              "https://uri.paypal.com/services/disputes/read"
+            ]
           }
         }
       }
@@ -3669,7 +3748,7 @@
       "remotes": [
         {
           "type": "streamable-http",
-          "url": "https://api.dashboard.plaid.com/mcp/mcp"
+          "url": "https://api.dashboard.plaid.com/mcp/"
         }
       ],
       "_meta": {
@@ -3824,13 +3903,15 @@
           "oauth": {
             "issuerUrl": "https://ramp-mcp-remote.ramp.com",
             "authorizationUrl": "https://ramp-mcp-remote.ramp.com/oauth/authorize?auth_level=auto",
-            "tokenUrl": "https://api.ramp.com/developer/v1/token/pkce",
+            "tokenUrl": "https://api.ramp.com/developer/v1/token",
             "revocationUrl": "https://api.ramp.com/developer/v1/token/revoke",
             "defaultScopes": [
               "accounting:write",
+              "trips:write",
               "cards:write",
               "funds:write",
               "transactions:read",
+              "workflows:write",
               "bills:write",
               "reimbursements:write",
               "approvals:write",
@@ -3838,49 +3919,60 @@
               "receipts:write",
               "sourcing:write",
               "trips:read",
+              "vendors:write",
+              "invoices:write",
+              "purchase_orders:write",
               "applications:write",
               "departments:write",
-              "vendors:write",
-              "trips:write",
+              "budgets:write",
               "comments:write",
               "spend_requests:write",
               "departments:read",
               "reimbursements:read",
               "budgets:read",
+              "vendors:read",
               "spend_requests:read",
               "x402:write",
               "treasury:read",
+              "accounting:read",
               "cards:read_agentic",
               "ai_spend:read",
               "applications:read",
               "approvals:read",
+              "users:read",
+              "workflows:read",
               "tasks:read",
               "business:read",
               "bills:read",
+              "bank_accounts:read",
               "statements:read",
-              "accounting:read",
               "limits:read",
-              "users:read",
-              "workflows:read",
+              "plugins:read",
               "purchase_orders:read",
               "receipts:read",
               "unified_requests:read",
+              "cashbacks:read",
               "sourcing:read",
+              "router:read",
               "memos:read",
-              "vendors:read",
-              "purchase_orders:write",
+              "users:write",
               "limits:write",
+              "invoices:read",
               "entities:read",
               "cards:read",
+              "locations:read",
+              "router:write",
               "merchants:read",
               "x402_provisioning:write",
+              "ramp_data:read",
+              "cashbacks:write",
               "reporting:write",
               "reporting:read",
+              "plugins:write",
               "agent_wallet_policy:read",
               "agent_wallet_policy:write",
               "ask_ramp",
               "audit_logs:read",
-              "bank_accounts:read",
               "bank_accounts:write",
               "banking_drawdown_requests:write",
               "agent_account_numbers:read"
@@ -4220,6 +4312,7 @@
             "issuerUrl": "https://login.semgrep.dev",
             "authorizationUrl": "https://login.semgrep.dev/oauth2/authorize",
             "tokenUrl": "https://login.semgrep.dev/oauth2/token",
+            "revocationUrl": "https://login.semgrep.dev/oauth2/revoke",
             "defaultScopes": [
               "email",
               "offline_access",
@@ -4267,7 +4360,11 @@
               "project:write",
               "team:write",
               "event:write",
-              "alerts:write"
+              "alerts:write",
+              "dashboard:read",
+              "dashboard:write",
+              "saved_query:read",
+              "saved_query:write"
             ]
           }
         }
@@ -4484,6 +4581,8 @@
               "mpim:history",
               "mpim:read",
               "mpim:write",
+              "pins:read",
+              "pins:write",
               "reactions:read",
               "reactions:write",
               "search:read.files",
@@ -4492,6 +4591,8 @@
               "search:read.private",
               "search:read.public",
               "search:read.users",
+              "todos:read",
+              "todos:write",
               "users:read",
               "users:read.email"
             ]
@@ -5274,30 +5375,14 @@
           "tools": [
             {
               "name": "build_website",
-              "description": "Builds a complete, professional website for a small or local business — a plumber, restaurant, salon, contractor, clinic, shop, cleaner, any trade — in about 5 minutes. WebZum has built 3,100+ of them"
+              "description": "Builds a complete, professional website for a small or local business — a plumber, restaurant, salon, contractor, clinic, shop, cleaner, any trade — in about 5 minutes. WebZum has built 3,400+ of them"
             },
             {
               "name": "get_site_status",
               "description": "Reports the progress of a build_website build: stage (initialization, validation, research, strategy, generation, assembly, completion), overallProgress (0-100 across all stages), stageProgress (0-100"
-            },
-            {
-              "name": "host_site",
-              "description": "Creates a hosted site on WebZum for web content made in the conversation (a tool, dashboard, prototype, demo, portfolio, landing page or any HTML/CSS/JS bundle) and returns a businessId and a live URL"
-            },
-            {
-              "name": "host_file",
-              "description": "Add a file to your hosted site. The file goes live immediately at the site's public URL.\nEach upload creates a new version in the site's history.\n\nSupported: HTML, CSS, JS, JSON, images (PNG, JPG, GIF"
-            },
-            {
-              "name": "get_hosted_files",
-              "description": "Lists the files in a hosted site's current version."
-            },
-            {
-              "name": "host_zip",
-              "description": "Upload a zipped bundle of files to a hosted site in a single call.\nUse this when you have a multi-file project (HTML + CSS + JS + images) — one\nhost_zip call is far cheaper than N host_file calls and "
             }
           ],
-          "toolCount": 6
+          "toolCount": 2
         }
       }
     }
@@ -5601,25 +5686,25 @@
             "authorizationUrl": "https://zoom.us/oauth/authorize",
             "tokenUrl": "https://zoom.us/oauth/token",
             "defaultScopes": [
-              "docs:write:collaborator",
-              "my_notes:read:content",
-              "agentic_search:read:search",
-              "docs:update:collaborator",
-              "meeting:read:assets",
-              "docs:read:list_file_collaborators",
-              "meeting:update:in_meeting_controls",
-              "meeting:update:meeting",
-              "docs:delete:collaborator",
-              "docs:read:export",
-              "docs:write:import",
+              "cloud_recording:read:list_user_recordings",
               "meeting:write:meeting",
+              "docs:read:list_file_collaborators",
+              "cloud_recording:read:content",
+              "my_notes:read:content",
+              "meeting:update:in_meeting_controls",
               "hub:write:content",
-              "hub:read:content",
-              "meeting:delete:meeting",
+              "meeting:update:meeting",
+              "meeting:read:assets",
+              "docs:read:export",
+              "agentic_search:read:search",
               "agentic_search:read:ask",
               "meeting:read:search",
-              "cloud_recording:read:list_user_recordings",
-              "cloud_recording:read:content",
+              "meeting:delete:meeting",
+              "docs:update:collaborator",
+              "hub:read:content",
+              "docs:write:import",
+              "docs:write:collaborator",
+              "docs:delete:collaborator",
               "workflow:read:definition",
               "workflow:write:definition",
               "workflow:read:list_definitions"

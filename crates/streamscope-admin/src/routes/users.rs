@@ -7,8 +7,9 @@
 //! from audit records.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use axum::extract::{Path, Query};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,7 @@ use uuid::Uuid;
 use super::analytics::DEFAULT_USAGE_DAYS;
 use super::key_lifecycle::{self, DeletionResponse, DryRunQuery};
 use super::workspaces::WorkspaceRole;
+use crate::AdminState;
 use super::{
     ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery,
     SpendTotal, TotalPage, WindowWorkspacesQuery,
@@ -141,6 +143,7 @@ pub struct UserUsageSummary {
     security(("bearer_auth" = []))
 )]
 pub async fn create_user(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Json(mut req): Json<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<UserResponse>), ApiError> {
@@ -161,12 +164,11 @@ pub async fn create_user(
     // on the console side), so without this inheritance the new user row lands a
     // NULL hash and portal login fails with "invalid credentials".
     let password_hash: Option<String> = match &req.password {
-        Some(pw) if !pw.is_empty() => Some(
-            super::admin_auth::hash_password(pw).map_err(|e| {
-                tracing::error!("hash password: {e}");
-                ApiError::internal("failed to hash password")
-            })?,
-        ),
+        Some(pw) if !pw.is_empty() => {
+            let (again, hash) = db.released_for(&state.db, super::admin_auth::hash_password(pw)).await?;
+            db = again;
+            Some(hash?)
+        }
         _ => super::admin_auth::existing_password_hash_for_email(db.conn(), tenant_id, &req.email).await?,
     };
 
@@ -429,6 +431,7 @@ pub async fn get_user(
     security(("bearer_auth" = []))
 )]
 pub async fn update_user(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Path(id): Path<Uuid>,
     Json(mut req): Json<UpdateUserRequest>,
@@ -440,12 +443,11 @@ pub async fn update_user(
     }
     // Hash password if provided.
     let password_hash: Option<String> = match &req.password {
-        Some(pw) if !pw.is_empty() => Some(
-            super::admin_auth::hash_password(pw).map_err(|e| {
-                tracing::error!("hash password: {e}");
-                ApiError::internal("failed to hash password")
-            })?,
-        ),
+        Some(pw) if !pw.is_empty() => {
+            let (again, hash) = db.released_for(&state.db, super::admin_auth::hash_password(pw)).await?;
+            db = again;
+            Some(hash?)
+        }
         _ => None,
     };
 

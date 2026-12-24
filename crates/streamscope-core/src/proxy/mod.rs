@@ -941,7 +941,16 @@ fn emit_health_transition(
         reason: reason.to_string(),
         episode_epoch,
     };
-    let _ = tx.try_send(health::EdgeHealthEvent::Transition(event));
+    report_health(tx, health::EdgeHealthEvent::Transition(event));
+}
+
+/// Queue `event` for the console. A request never waits for it, so a full queue drops
+/// it, and says so: the console then shows the state before it.
+fn report_health(tx: &tokio::sync::mpsc::Sender<health::EdgeHealthEvent>, event: health::EdgeHealthEvent) {
+    use tokio::sync::mpsc::error::TrySendError;
+    if let Err(TrySendError::Full(event) | TrySendError::Closed(event)) = tx.try_send(event) {
+        tracing::warn!(?event, "an upstream's change of health was not reported to the console");
+    }
 }
 
 /// Report a replica endpoint that answered "model not found" (best-effort,
@@ -958,7 +967,7 @@ pub(crate) fn emit_model_missing(state: &AppState, tenant_id: uuid::Uuid, target
         "replica endpoint does not serve the model it was sent — trying the next endpoint"
     );
     if let Some(tx) = &state.health_event_tx {
-        let _ = tx.try_send(health::EdgeHealthEvent::ModelMissing(health::EndpointModelMissing {
+        report_health(tx, health::EdgeHealthEvent::ModelMissing(health::EndpointModelMissing {
             tenant_id,
             endpoint_id,
             url: target.url.clone(),

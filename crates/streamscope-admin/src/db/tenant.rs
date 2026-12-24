@@ -324,6 +324,31 @@ impl TenantConn {
         Ok(Self { conn, tenant_id })
     }
 
+    /// Give this connection back while `work` waits for something that is not this
+    /// connection (another server's answer, helpers that take one of their own), then
+    /// take another one for the same tenant. Held meanwhile, a few slow servers would
+    /// keep the whole pool from every other request.
+    pub(crate) async fn released_for<T>(
+        self,
+        db: &Db,
+        work: impl std::future::Future<Output = T>,
+    ) -> Result<(Self, T), crate::routes::ApiError> {
+        let tenant_id = self.tenant_id;
+        drop(self);
+        let done = work.await;
+        Ok((Self::acquire_again(db, tenant_id).await?, done))
+    }
+
+    /// A connection for a request that did part of its work: what it did (a sign-in
+    /// code spent, a server's answer) may be impossible to do again, so a busy pool is
+    /// asked for [`PATIENCE`], not for one acquire timeout.
+    pub(crate) async fn acquire_again(db: &Db, tenant_id: TenantId) -> Result<Self, crate::routes::ApiError> {
+        while_busy(|| Self::acquire(db, tenant_id)).await.map_err(|e| {
+            tracing::error!("TenantConn acquire failed (after a wait): {e}");
+            crate::routes::db_read_error(&e, "database unavailable")
+        })
+    }
+
     /// The scoped connection, to run a query on or hand to a repository function.
     pub fn conn(&mut self) -> &mut Scoped {
         Scoped::from_conn(&mut self.conn)
@@ -492,6 +517,20 @@ where
 // for_each_tenant — background task helper
 // ---------------------------------------------------------------------------
 
+/// How long a request that already did part of its work asks a busy pool.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `acquire` again while the pool is full, for [`PATIENCE`]. Any other failure is one at once.
+async fn while_busy<T, F: Future<Output = Result<T, sqlx::Error>>>(acquire: impl Fn() -> F) -> Result<T, sqlx::Error> {
+    let started = tokio::time::Instant::now();
+    loop {
+        match acquire().await {
+            Err(sqlx::Error::PoolTimedOut) if started.elapsed() < PATIENCE => {}
+            answer => return answer,
+        }
+    }
+}
+
 /// Iterate all tenants and run a closure with a tenant-scoped connection.
 ///
 /// The `tenants` table has NO RLS — it is the root table, always readable.
@@ -515,4 +554,33 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    async fn asked(busy: u32, error: fn() -> sqlx::Error) -> (u32, bool) {
+        let tries = Cell::new(0);
+        let answer = while_busy(|| async {
+            tries.set(tries.get() + 1);
+            // What the pool does before it gives up.
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            if tries.get() > busy { Ok(()) } else { Err(error()) }
+        })
+        .await;
+        (tries.get(), answer.is_ok())
+    }
+
+    /// A request that did part of its work asks a full pool again, within a bound; a
+    /// database that fails otherwise is not asked twice.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_is_asked_for_again_only_while_the_pool_is_full() {
+        assert_eq!(asked(0, || sqlx::Error::PoolTimedOut).await, (1, true));
+        assert_eq!(asked(3, || sqlx::Error::PoolTimedOut).await, (4, true));
+        let (tries, answered) = asked(u32::MAX, || sqlx::Error::PoolTimedOut).await;
+        assert!(!answered && (5..=7).contains(&tries), "asked {tries} times");
+        assert_eq!(asked(1, || sqlx::Error::PoolClosed).await, (1, false));
+    }
 }

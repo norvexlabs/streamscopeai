@@ -924,7 +924,7 @@ mod learn_tests {
             config_dir_env: None,
             npm_package: None,
             windows_config: &[],
-            windows_args: &[],
+            sandbox_args: &[],
             windows_seed: &[],
             windows_skills: None,
             runs_commands: &[],

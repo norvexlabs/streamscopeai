@@ -11,7 +11,8 @@ use uuid::Uuid;
 use super::rules::TenantRules;
 use crate::conversation::export::{hmac_sha256, ExportLevel, ExportRedactor, SessionExportHeader};
 use crate::conversation::ConversationEvent;
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantId};
+use crate::db::Db;
 use crate::routes::audit::SessionLinkKind;
 use crate::routes::session_export::{collect, document, off_the_runtime, Admitted, DbSource, ExportSource, Limits, Reader, Told};
 use crate::routes::ApiError;
@@ -110,27 +111,33 @@ impl ExportSource for Source<'_> {
 }
 
 /// The document of `wanted`, and when to send it again: its last question was
-/// still running. The caller releases `conn` before it sends it.
-pub async fn build(conn: &mut Scoped, wanted: Wanted<'_>) -> Result<(ExportTraceServiceRequest, Option<DateTime<Utc>>), ApiError> {
+/// still running. Takes a connection only for its reads: a build waits its turn
+/// behind the others, and none is held meanwhile, nor while the document is made.
+pub async fn build(pool: &Db, wanted: Wanted<'_>) -> Result<(ExportTraceServiceRequest, Option<DateTime<Utc>>), ApiError> {
     let key = pseudonym_key(wanted.destination_id)
         .ok_or_else(|| ApiError::server_misconfigured("ENCRYPTION_KEY not configured"))?;
+    let permit = BUILDING.clone().acquire_owned().await.map_err(|_| ApiError::internal("Failed to export session"))?;
+    let permit = Arc::new(permit);
+    let mut db = pool.tenant(TenantId::from_row(wanted.tenant_id)).await.map_err(|e| {
+        tracing::error!("export: a connection: {e}");
+        crate::routes::db_read_error(&e, "Failed to export session")
+    })?;
     // A destination files a session under its workspace.
     let project: String = sqlx::query_scalar("SELECT name FROM workspaces WHERE id = $1")
         .bind(wanted.workspace_id)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(db.conn())
         .await
         .map_err(|e| {
             tracing::error!("export: read the workspace: {e}");
             ApiError::internal("Failed to export session")
         })?
         .unwrap_or_else(|| "streamscope".to_string());
-    let permit = BUILDING.clone().acquire_owned().await.map_err(|_| ApiError::internal("Failed to export session"))?;
-    let permit = Arc::new(permit);
     let reading = [(wanted.session_id, (wanted.workspace_id, wanted.level))].into();
     let staged = {
-        let mut source = Source { conn, wanted: &wanted, key, reading };
+        let mut source = Source { conn: db.conn(), wanted: &wanted, key, reading };
         collect(&mut source, wanted.session_id, wanted.level, Limits::DEFAULT, &permit).await?
     };
+    drop(db);
     let told = Told {
         about: about(wanted.console, wanted.session_id, wanted.workspace_id),
         reasons: wanted.reasons,

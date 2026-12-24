@@ -398,6 +398,13 @@ def admin_alerts():
             summary="Database pool on {{ $labels.instance }} fully checked out",
             description="Every connection of the admin API's pool has been in use for 10 minutes."),
         rule_alert(
+            "StreamscopeAuditRowsLost",
+            "sum by (job, instance, trail) (increase(streamscope_admin_audit_rows_lost_total[10m])) > 0",
+            severity="warning", anchor="streamscopeauditrowslost",
+            summary="Audit rows lost on {{ $labels.instance }} ({{ $labels.trail }} trail)",
+            description="{{ $value | humanize }} changes or sign-in attempts of the last 10 minutes are missing from "
+                        "this audit trail: the database refused their rows, or did not take them for a minute."),
+        rule_alert(
             "StreamscopeEdgeIngestRejected",
             'sum by (job, instance) (increase(streamscope_admin_edge_ingest_shares_total{outcome="rejected"}[15m])) > 0',
             severity="warning", anchor="streamscopeedgeingestrejected",

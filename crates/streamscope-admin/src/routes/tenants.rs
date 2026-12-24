@@ -483,6 +483,15 @@ pub(crate) async fn create_invite(
     hasher.update(token.as_bytes());
     let token_hash = hex::encode(hasher.finalize());
 
+    // Before a connection is held: the resolver takes its own. An address nobody
+    // configured refuses the invite here, with nothing stored.
+    let origin = crate::tenant_public_url::resolve_public_url(
+        &state.db,
+        tenant_id,
+        crate::tenant_public_url::PublicUrlKey::Admin,
+    )
+    .await?;
+
     let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
         .await
         .map_err(|e| {
@@ -546,12 +555,6 @@ pub(crate) async fn create_invite(
             ApiError::internal("internal error")
         })?;
 
-    let origin = crate::tenant_public_url::resolve_public_url(
-        &state.db,
-        tenant_id,
-        crate::tenant_public_url::PublicUrlKey::Admin,
-    )
-    .await?;
     let invite_url = format!("{origin}/invite/{token}");
 
     tracing::info!(slug = %slug, role, "invite created");
@@ -908,10 +911,7 @@ pub(crate) async fn accept_invite(
             .code(ApiErrorCode::InviteEmailMismatch));
     }
 
-    let password_hash = hash_password(&req.password).map_err(|e| {
-        tracing::error!("accept invite password hash: {e}");
-        ApiError::internal("internal error")
-    })?;
+    let password_hash = hash_password(&req.password).await?;
 
     // One tenant-scoped transaction for atomic invite claim + account creation:
     // concurrent accepts of the same invite cannot leave an orphaned account.

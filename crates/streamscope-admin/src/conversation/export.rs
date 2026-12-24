@@ -175,6 +175,8 @@ impl SessionExportHeader {
             link,
             links,
             client_session_id,
+            run: _,
+            badge_codes: _,
             key_name,
             key_prefix: _,
             workspace_name,
@@ -666,6 +668,7 @@ impl Redactor {
                 entities: _,
                 repeat: _,
                 call_id: _,
+                found_at: _,
             } = step;
         }
         self.content(steps);

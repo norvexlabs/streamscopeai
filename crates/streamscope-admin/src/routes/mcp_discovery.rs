@@ -221,6 +221,8 @@ pub async fn discover_upstream_oauth(
     // that handled the import refreshes it, so an outbound TLS hop on a
     // sibling replica would otherwise use a stale trust set.
     crate::custom_ca::refresh_from_conn(db.conn()).await;
+    // No connection is held while the server answers.
+    drop(db);
 
     let result = tokio::time::timeout(
         OVERALL_DEADLINE,
@@ -313,7 +315,9 @@ pub async fn register_upstream_oauth_client(
     // The redirect URI is server-derived (it rides the tenant's resolved API
     // origin), never taken from the client: it must match the portal OAuth
     // callback, and a split-vhost deploy's API origin differs from the origin
-    // the browser sees.
+    // the browser sees. The connection goes back first: the resolver takes its own, and
+    // the registration then waits on another company's server.
+    drop(db);
     let redirect_uri = super::settings::load_inherited_defaults(&state.db, tenant_id)
         .await?
         .mcp_oauth_redirect_uri()

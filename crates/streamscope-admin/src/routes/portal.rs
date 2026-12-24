@@ -545,9 +545,13 @@ pub async fn create_key(
     // Every gateway key is exercised against the proxy origin — a standard key on
     // `/v1/...`, a BYOK key on `/fwd/{key}/v1/...`. Carry the configured public
     // URL so the reveal-card curl never falls back to the console origin.
+    let tenant_id = db.tenant_uuid();
+    // The connection goes back first: the resolver takes its own, and a request that
+    // held one while it waited for a second could stop the whole pool.
+    drop(db);
     let proxy_base_url = crate::tenant_public_url::try_resolve_public_url(
         &state.db,
-        db.tenant_uuid(),
+        tenant_id,
         crate::tenant_public_url::PublicUrlKey::Proxy,
     )
     .await?;

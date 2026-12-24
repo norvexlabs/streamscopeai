@@ -2,6 +2,7 @@
   import Icon from '#lib/components/Icon.svelte';
   import { m } from '#lib/paraglide/messages.js';
   import {
+    foundTexts,
     severityBucket,
     guardrailIcon,
     guardrailTone,
@@ -15,9 +16,14 @@
     /** The finding is on a call to an MCP server: in the request phase, it is
      *  about the call's arguments. */
     onToolCall?: boolean;
+    /** The text the event shows: what was found is quoted from it. */
+    text?: string;
   }
 
-  let { guardrail, onToolCall = false }: Props = $props();
+  let { guardrail, onToolCall = false, text = '' }: Props = $props();
+
+  const QUOTED = 5;
+  const found = $derived(foundTexts(guardrail, text));
 
   // Localize the Low/Med/High confidence bucket (severityBucket returns the raw
   // English bucket). Called per-render from markup, so the active locale applies.
@@ -102,6 +108,11 @@
     {#if pii}
       {#if entityList}
         <span class="opacity-80">— {entityList}</span>
+      {/if}
+      {#if found.length > 0}
+        <div class="text-[10px] mt-0.5 break-all font-mono" data-testid="guardrail-found">
+          {found.slice(0, QUOTED).join(' · ')}{#if found.length > QUOTED}{' '}+{found.length - QUOTED}{/if}
+        </div>
       {/if}
     {:else if guardrail.outcome !== 'error' && !guardrail.error && guardrail.category != null && guardrail.confidence != null}
       <span class="opacity-80">

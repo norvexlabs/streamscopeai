@@ -32,6 +32,8 @@
   import type { SessionAnswer } from '#lib/sessionQuestions.js';
   import SessionAlertBanner from '#lib/components/SessionAlertBanner.svelte';
   import SessionLinkList from '#lib/components/SessionLinkList.svelte';
+  import SandboxTag from '#lib/components/browse/SandboxTag.svelte';
+  import SessionBadges from '#lib/components/browse/SessionBadges.svelte';
   import DiffPanel, { type DiffDetail } from '#lib/components/browse/DiffPanel.svelte';
   import SessionExportModal from '#lib/components/SessionExportModal.svelte';
   import ExportSendPanel from '#lib/components/export/ExportSendPanel.svelte';
@@ -309,6 +311,8 @@
           {/if}
           <span class="w-1 h-1 rounded-full bg-(--text-secondary) shrink-0"></span>
           <span>{conversation.model || '--'}</span>
+          {#if conversation.run}<SandboxTag run={conversation.run} />{/if}
+          <SessionBadges codes={conversation.badge_codes} />
         </div>
 
         <div class="flex flex-wrap gap-2">

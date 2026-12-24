@@ -1045,9 +1045,7 @@ pub async fn send_request(
     Path(request_id): Path<Uuid>,
     Json(req): Json<SendExportRequest>,
 ) -> Result<Json<ActionResponse>, ApiError> {
-    let what = "failed to load the request";
     let no_session_here = || ApiError::bad_request("the request is of no session, so there is nothing to send").code(ApiErrorCode::ExportRequestHasNoSession);
-    let tenant = db.tenant_id();
     let tenant_id = db.tenant_uuid();
     let session = session_to_send(db.conn(), request_id).await?.ok_or_else(no_session_here)?;
     let rules = rules(db.conn()).await?;
@@ -1058,7 +1056,6 @@ pub async fn send_request(
     let (level, reasons) = by_hand(&rules, &session, req.destination_id)?;
     drop(db);
     let console = worker::console_of(&state.db, tenant_id).await;
-    let mut db = state.db.tenant(tenant).await.map_err(failed(what))?;
     let wanted = Wanted {
         tenant_id,
         session_id: session.session_id,
@@ -1070,8 +1067,7 @@ pub async fn send_request(
         console: &console,
         hold: false,
     };
-    let (document, _) = build(db.conn(), wanted).await?;
-    drop(db);
+    let (document, _) = build(&state.db, wanted).await?;
     let document = crate::conversation::otlp::only_request(document, &request_id.to_string()).ok_or_else(no_session_here)?;
     for batch in send::requests(document, &[], SESSION_EXPORT_MAX_BYTES) {
         send::traces(&target, &batch.request).await.map_err(send_failed)?;

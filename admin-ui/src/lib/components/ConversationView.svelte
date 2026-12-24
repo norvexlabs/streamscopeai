@@ -751,7 +751,7 @@
                     <CitationList citations={event.citations ?? []} />
                   </div>
                   {#each gs as g}
-                    <GuardrailBanner guardrail={g} />
+                    <GuardrailBanner guardrail={g} text={event.content ?? ''} />
                   {/each}
                 </div>
               </div>

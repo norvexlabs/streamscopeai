@@ -10360,6 +10360,17 @@ export interface components {
             presets: components["schemas"]["Preset"][];
             settings: components["schemas"]["SandboxSettings"];
         };
+        /** @description A client whose config names an alias, and as what. */
+        ClientModel: {
+            /** @description The client's tag, or `*` for every client not named for that role. */
+            client: string;
+            role: components["schemas"]["ClientModelRole"];
+        };
+        /**
+         * @description Which of a client's model settings an alias fills.
+         * @enum {string}
+         */
+        ClientModelRole: "default" | "fast" | "plan";
         /**
          * @description Which parameters the client may set — the posture's kind; `listed` names
          *     them in `client_params`.
@@ -11010,6 +11021,8 @@ export interface components {
             alert_expert_axis?: string | null;
             alert_level?: string | null;
             alert_note?: string | null;
+            /** @description The distinct badge codes its LLM turns carried, as in the Sessions list. */
+            badge_codes: components["schemas"]["AuditBadgeCode"][];
             /**
              * @description Forwarded end-client identity for the whole session, present only for Inline AI
              *     traffic where a trusted inline key relayed it (`X-Client-IP` /
@@ -11035,6 +11048,7 @@ export interface components {
             links?: components["schemas"]["LinkedCounts"] | null;
             model: string;
             raw_turns?: components["schemas"]["RawTurn"][] | null;
+            run?: components["schemas"]["SessionRun"] | null;
             /** Format: uuid */
             session_id: string;
             summary: components["schemas"]["ConversationSummary"];
@@ -12040,6 +12054,17 @@ export interface components {
             image: string;
             /** @description The container's memory limit (`8g`); none = podman's default. */
             memory?: string | null;
+        };
+        /** @description The template a client starts on, for the provider the read names. */
+        DefaultTemplate: {
+            /**
+             * @description The model whose protocol the template speaks, when that is what chose
+             *     it. Absent for a pass-through (the provider's own protocol chooses), for
+             *     a client with no template of that protocol, and without a provider.
+             */
+            follows_model?: string | null;
+            /** @description Its place in `templates`. */
+            index: number;
         };
         /**
          * @description Unified response for destructive endpoints.
@@ -14178,6 +14203,26 @@ export interface components {
          */
         Filler: "admin" | "user" | "client";
         /**
+         * @description The places of a finding in the text it was found in, counted in characters.
+         *
+         *     INVARIANT: they hold only in a text of `of` characters. A reader showing
+         *     another one (a script changed it since, a view trims it) has no place to
+         *     show, and must not guess one.
+         */
+        FoundAt: {
+            /** @description How many characters the text has. */
+            of: number;
+            /** @description In order, never overlapping; the first [`FoundAt::MAX_SPANS`] of them. */
+            spans: components["schemas"]["FoundSpan"][];
+        };
+        FoundSpan: {
+            /** @description Exclusive. */
+            end: number;
+            /** @description What it was taken for, one of the step's `entities`. */
+            entity: string;
+            start: number;
+        };
+        /**
          * @description Wire shape for `GET /api/v1/admin/settings`. Bundles the writable per-tenant
          *     `TenantSettings` with the read-only `inherited` block so the UI can show
          *     "Currently inheriting `<X>`" chips without a follow-up call.
@@ -14473,6 +14518,7 @@ export interface components {
              *     `Some`).
              */
             error?: string | null;
+            found_at?: components["schemas"]["FoundAt"] | null;
             /** @description Stable step name shown in the trace (`guardrail:classifier`). */
             name: string;
             /** @description What the guardrail did with the finding. */
@@ -21332,7 +21378,7 @@ export interface components {
             /** Format: uuid */
             id: string;
             name: string;
-            routes: components["schemas"]["RouteResponse"][];
+            routes: components["schemas"]["RouteListItem"][];
             /** Format: uuid */
             tenant_id: string;
             /** Format: uuid */
@@ -21675,6 +21721,10 @@ export interface components {
             expert_id: string;
             /** @enum {string} */
             type: "session_expert";
+        };
+        /** @description One client, and the template it starts on. */
+        QuickstartClient: components["schemas"]["ClientProfile"] & {
+            default_template?: components["schemas"]["DefaultTemplate"] | null;
         };
         /**
          * @description One existing key the caller can reuse instead of minting a fresh one. The
@@ -22130,6 +22180,14 @@ export interface components {
         };
         RouteCollisionsResponse: {
             collisions: components["schemas"]["AliasCollision"][];
+        };
+        /** @description A route in its provider's list. */
+        RouteListItem: components["schemas"]["RouteResponse"] & {
+            /**
+             * @description The clients whose generated config names this alias, and as which of
+             *     their models. The same on every target of an alias.
+             */
+            client_models: components["schemas"]["ClientModel"][];
         };
         RoutePolicyRow: {
             audit_body: boolean;
@@ -26197,6 +26255,26 @@ export interface components {
          * @description Pagination with `total` — opt-in for lists where `COUNT(*)` is index-only
          *     and under 50 ms at p99.
          */
+        TotalPage_RouteListItem: {
+            has_more: boolean;
+            items: (components["schemas"]["RouteResponse"] & {
+                /**
+                 * @description The clients whose generated config names this alias, and as which of
+                 *     their models. The same on every target of an alias.
+                 */
+                client_models: components["schemas"]["ClientModel"][];
+            })[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /** Format: int64 */
+            total: number;
+        };
+        /**
+         * @description Pagination with `total` — opt-in for lists where `COUNT(*)` is index-only
+         *     and under 50 ms at p99.
+         */
         TotalPage_RoutePolicyRow: {
             has_more: boolean;
             items: {
@@ -26214,98 +26292,6 @@ export interface components {
                 path_pattern: string;
                 /** Format: date-time */
                 updated_at: string;
-            }[];
-            /** Format: int64 */
-            limit: number;
-            /** Format: int64 */
-            offset: number;
-            /** Format: int64 */
-            total: number;
-        };
-        /**
-         * @description Pagination with `total` — opt-in for lists where `COUNT(*)` is index-only
-         *     and under 50 ms at p99.
-         */
-        TotalPage_RouteResponse: {
-            has_more: boolean;
-            items: {
-                alias: string;
-                auto_synced: boolean;
-                /**
-                 * Format: uuid
-                 * @description Bound response-cache preset (NULL = the alias is uncached).
-                 */
-                cache_preset_id?: string | null;
-                /** @description Name of the bound cache preset, for display without a second lookup. */
-                cache_preset_name?: string | null;
-                /** Format: int32 */
-                client_context_window?: number | null;
-                /** @description The client model slots this route fills. */
-                client_slots: components["schemas"]["ClientSlot"][];
-                /** Format: date-time */
-                created_at: string;
-                default_for_tags: string[];
-                /**
-                 * @description Why the route is disabled, if it is: `upstream_model_vanished` (soft —
-                 *     model gone from the provider, reinstated if it returns) or
-                 *     `upstream_model_deleted` (orphan — operator deleted the model/server).
-                 */
-                disabled_reason?: string | null;
-                enabled: boolean;
-                /** Format: uuid */
-                id: string;
-                /**
-                 * Format: uuid
-                 * @description Null when the route is **orphaned** — its upstream model (or server) was
-                 *     deleted. The row is kept (disabled, flagged) for cleanup; see `disabled_reason`.
-                 */
-                model_id?: string | null;
-                /** @description Resolved model type (upstream model → 'text'). */
-                model_type?: string | null;
-                /**
-                 * Format: uuid
-                 * @description Bound invocation preset (NULL = the model's default preset).
-                 */
-                preset_id?: string | null;
-                /**
-                 * @description Resolved preset name (the route's preset, else the model's default).
-                 *     NULL when the route is orphaned (no model).
-                 */
-                preset_name?: string | null;
-                /** Format: int32 */
-                priority: number;
-                provider?: string | null;
-                /** Format: uuid */
-                provider_id: string;
-                /** @description Priority classes this target accepts; empty = every class. */
-                qos_class_ids?: string[];
-                /**
-                 * Format: int32
-                 * @description Resolved window/output (COALESCE'd: upstream model → catalog).
-                 *     NULL = the bound model declares no value (unknown). This is the honest
-                 *     real window the proxy/`GET /v1/models` advertise — distinct from
-                 *     `client_context_window` (token-scaling).
-                 */
-                resolved_context_window?: number | null;
-                /** Format: int32 */
-                resolved_max_output_tokens?: number | null;
-                resolved_supports_audio_input: boolean;
-                resolved_supports_audio_output: boolean;
-                resolved_supports_caching: boolean;
-                resolved_supports_function_calling: boolean;
-                resolved_supports_pdf_input: boolean;
-                resolved_supports_reasoning: boolean;
-                resolved_supports_response_schema: boolean;
-                resolved_supports_system_messages: boolean;
-                resolved_supports_video_input: boolean;
-                resolved_supports_vision: boolean;
-                /** Format: uuid */
-                server_id?: string | null;
-                server_name?: string | null;
-                tags: string[];
-                upstream_model?: string | null;
-                /** Format: int32 */
-                weight: number;
             }[];
             /** Format: int64 */
             limit: number;
@@ -33421,7 +33407,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["TotalPage_RouteResponse"];
+                    "application/json": components["schemas"]["TotalPage_RouteListItem"];
                 };
             };
             /** @description Unauthorized */
@@ -52818,13 +52804,13 @@ export interface operations {
     portal_quickstart_get_client: {
         parameters: {
             query?: {
-                /**
-                 * @description The workspace whose clients are read: what it is offered depends on the
-                 *     client-access profile assigned to it. Required for a signed-in member,
-                 *     who must belong to it. An `ak-` key answers for the workspace it is
-                 *     bound to: it may leave this out, and is refused another workspace.
-                 */
+                /** @description The workspace the client is read for, as in the list of clients. */
                 workspace_id?: string;
+                /**
+                 * @description The downstream provider the client is to be set up with, which the
+                 *     workspace must grant: `default_template` then follows its models.
+                 */
+                provider_id?: string;
             };
             header?: never;
             path: {
@@ -52835,13 +52821,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Full client profile with template list */
+            /** @description Full client profile with template list, and the template to start on */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ClientProfile"];
+                    "application/json": components["schemas"]["QuickstartClient"];
                 };
             };
             /** @description No workspace named */
@@ -52862,7 +52848,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Not a member of the workspace, a key bound to another, or a client the workspace is not offered */
+            /** @description Not a member of the workspace, a key bound to another, a client the workspace is not offered, or a provider it does not grant */
             403: {
                 headers: {
                     [name: string]: unknown;

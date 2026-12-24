@@ -23,7 +23,7 @@ use crate::AdminState;
 
 use super::{bearer_token, no_signing_key, rejected_credential, ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse};
 use super::admin_auth::{
-    decode_session_jwt, dummy_password_verify, keyring, lookup_tenant_slug, SessionTenant,
+    check_password_sign_in, decode_session_jwt, keyring, lookup_tenant_slug, SessionTenant,
 };
 
 // ---------------------------------------------------------------------------
@@ -597,7 +597,7 @@ pub async fn portal_login(
     let rate_key = format!("portal:{}:{}", req.tenant_slug, req.email);
     if state.login_rate_limiter.is_limited(&rate_key) {
         tracing::warn!(email = %req.email, tenant = %req.tenant_slug, "portal login rate limited");
-        return Err(ApiError::too_many_requests("too many login attempts — try again later"));
+        return Err(super::admin_auth::too_many_sign_ins());
     }
 
     // Fail before touching the database rather than after — the mint at the end
@@ -618,15 +618,12 @@ pub async fn portal_login(
     // which organisations exist here.
     // A lookup that failed is a 503 (`?`): telling a user their password is
     // wrong during an outage is a claim nothing checked.
-    let (found_tenant_id, tenant_active) = lookup_tenant_slug(&state.db, &req.tenant_slug)
-        .await?
-        .ok_or_else(|| {
-            // Answered as an unknown email in a known tenant is: the same
-            // Argon2 verify and the same limiter charge.
-            dummy_password_verify(&req.password);
-            state.login_rate_limiter.record_failure(&rate_key);
-            ApiError::unauthorized("invalid credentials")
-        })?;
+    let Some((found_tenant_id, tenant_active)) = lookup_tenant_slug(&state.db, &req.tenant_slug).await? else {
+        // Answered as an unknown email in a known tenant is: the same
+        // Argon2 verify and the same limiter charge.
+        check_password_sign_in(&state.login_rate_limiter, &rate_key, &req.password, None).await?;
+        return Err(ApiError::unauthorized("invalid credentials"));
+    };
 
     // A suspended tenant's credentials stop authenticating immediately.
     if !tenant_active {
@@ -682,31 +679,19 @@ pub async fn portal_login(
         super::db_read_error(&e, "sign-in could not be checked")
     })?;
 
+    // Every failure (unknown email, no password set, wrong password, disabled
+    // account) is one answer after one hash, with no database read behind it.
+    drop(db);
+    let hash = row.as_ref().filter(|r| r.4).and_then(|r| r.3.as_deref());
+    check_password_sign_in(&state.login_rate_limiter, &rate_key, &req.password, hash).await?;
     let Some((id, email, display_name, password_hash, is_active)) = row else {
-        // Unknown email — run one Argon2 verify so timing matches a wrong
-        // password (no user enumeration).
-        dummy_password_verify(&req.password);
-        state.login_rate_limiter.record_failure(&rate_key);
         return Err(ApiError::unauthorized("invalid credentials"));
     };
-
-    // Verify the password and collapse every failure mode (no password set,
-    // wrong password, disabled account) to one generic error — no message or
-    // timing leak.
-    let password_ok = match &password_hash {
-        Some(h) => super::admin_auth::verify_password(&req.password, h),
-        None => {
-            dummy_password_verify(&req.password);
-            false
-        }
-    };
-    if !password_ok || !is_active {
-        state.login_rate_limiter.record_failure(&rate_key);
-        return Err(ApiError::unauthorized("invalid credentials"));
-    }
-
-    // Successful login — reset rate limiter.
-    state.login_rate_limiter.reset(&rate_key);
+    let mut db = crate::db::tenant::TenantConn::acquire_again(
+        &state.db,
+        crate::db::tenant::TenantId::from_row(found_tenant_id),
+    )
+    .await?;
 
     // Generate portal JWT (includes tenant_id for efficient middleware lookup).
     let token = generate_portal_jwt(&id, &email, found_tenant_id, signed_in_at)?;

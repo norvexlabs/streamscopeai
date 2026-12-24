@@ -417,6 +417,37 @@ pub struct GuardrailStepDiff {
     /// on every other step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
+    /// Where in the scanned text the finding is. Set only on PII findings: a
+    /// classifier reads a text as a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_at: Option<FoundAt>,
+}
+
+/// The places of a finding in the text it was found in, counted in characters.
+///
+/// INVARIANT: they hold only in a text of `of` characters. A reader showing
+/// another one (a script changed it since, a view trims it) has no place to
+/// show, and must not guess one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct FoundAt {
+    /// How many characters the text has.
+    pub of: usize,
+    /// In order, never overlapping; the first [`FoundAt::MAX_SPANS`] of them.
+    pub spans: Vec<FoundSpan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct FoundSpan {
+    pub start: usize,
+    /// Exclusive.
+    pub end: usize,
+    /// What it was taken for, one of the step's `entities`.
+    pub entity: String,
+}
+
+impl FoundAt {
+    /// A pasted table can hold thousands: a step stays small.
+    pub const MAX_SPANS: usize = 32;
 }
 
 /// Transform diff — what the proxy changed (request + response sides).
@@ -1107,20 +1138,25 @@ fn volatile_blocks(text: &str) -> Vec<VolatileBlock> {
 /// segments are the spans between and outside the blocks, minus a block
 /// line's indent and the whitespace right after each block's close.
 pub fn split_volatile_blocks(text: &str) -> Vec<VolatileSegment> {
+    split_volatile_blocks_at(text).into_iter().map(|(_, segment)| segment).collect()
+}
+
+/// [`split_volatile_blocks`], each segment with the byte it starts at in `text`.
+pub fn split_volatile_blocks_at(text: &str) -> Vec<(usize, VolatileSegment)> {
     let mut segments = Vec::new();
     let mut cursor = 0usize;
     for block in volatile_blocks(text) {
         if block.line > cursor {
-            segments.push(VolatileSegment::Prose(text[cursor..block.line].to_string()));
+            segments.push((cursor, VolatileSegment::Prose(text[cursor..block.line].to_string())));
         }
-        segments.push(VolatileSegment::Volatile {
-            label: block.label,
-            raw: text[block.start..block.end].to_string(),
-        });
+        segments.push((
+            block.start,
+            VolatileSegment::Volatile { label: block.label, raw: text[block.start..block.end].to_string() },
+        ));
         cursor = block.resume;
     }
     if cursor < text.len() {
-        segments.push(VolatileSegment::Prose(text[cursor..].to_string()));
+        segments.push((cursor, VolatileSegment::Prose(text[cursor..].to_string())));
     }
     segments
 }

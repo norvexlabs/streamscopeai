@@ -4,9 +4,10 @@
 //! (so `AdminTenantCtx` is on extensions) and skips non-mutating verbs, except
 //! the `AUDITED_READS` (a session export), recorded with their query.
 //!
-//! Insert path: synchronous after the handler returns, bounded by a 500ms
-//! timeout so a slow DB never blocks the response. On timeout or write error
-//! the request still succeeds — audit is observability, not authorization.
+//! Insert path: after the handler returns, in a task of its own that tries again
+//! while the database does not answer; the response waits a moment for it, not for
+//! as long as it takes ([`record_change`]). The change is already made, so a row
+//! that cannot be stored never fails the request: it is logged and counted.
 //!
 //! Body capture: the inbound request body is read whole up to
 //! `CONSOLE_BODY_LIMIT` (a larger, broken-off or late one is refused here and
@@ -24,14 +25,13 @@ use axum::extract::{MatchedPath, OriginalUri, Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
-use tracing::error;
 use uuid::Uuid;
 
-use crate::db::tenant::{AdminTenantCtx, TenantConn};
+use crate::db::tenant::{AdminTenantCtx, Scoped};
 use crate::middleware::audit_common::{
     CONSOLE_BODY_LIMIT, build_generic_diff, capped_change_diff, buffer_request_body, capture_created_id, capture_error_body, derive_action, recorded_action,
     audited_path, is_audited, AuditedQuery, needs_before_snapshot, resolve_diff_target, snapshot_row,
-    AuditDiffSink, DiffKind, AUDIT_WRITE_TIMEOUT, ADMIN_ACTION_OVERRIDES,
+    AuditDiffSink, DiffKind, ADMIN_ACTION_OVERRIDES, record_change, refused_for_good, RowStamp, RowWrite, Trail, STATEMENT_LIMIT,
 };
 use crate::middleware::request_id::RequestId;
 use crate::AdminState;
@@ -158,38 +158,53 @@ pub async fn admin_audit_mw(
         let action = recorded_action(action, &sink);
         let recorded_path = audited_path(&method, &path, query.as_deref(), stated.as_ref());
         let pool = state.db.clone();
-        let write = write_audit(
-            &pool,
-            &ctx,
-            actor_ip.as_deref(),
-            method.as_str(),
-            &recorded_path,
-            route_template.as_deref(),
-            &action,
-            &resource_kind,
-            resource_id.as_deref(),
-            body_json.as_ref(),
-            change_diff.as_ref(),
-            response_error.as_ref(),
-            status,
-            request_id,
-        );
-        match tokio::time::timeout(AUDIT_WRITE_TIMEOUT, write).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                error!(%request_id, "admin_audit write failed: {e}");
-            }
-            Err(_) => {
-                error!(%request_id, "admin_audit write timed out");
-            }
-        }
+        let stamp = RowStamp::now();
+        record_change(Trail::Admin, async move {
+            let mut row = RowWrite::new(Trail::Admin, request_id);
+            while !row
+                .settled(
+                    write_audit(
+                        &pool,
+                        stamp,
+                        &ctx,
+                        actor_ip.as_deref(),
+                        method.as_str(),
+                        &recorded_path,
+                        route_template.as_deref(),
+                        &action,
+                        &resource_kind,
+                        resource_id.as_deref(),
+                        body_json.as_ref(),
+                        change_diff.as_ref(),
+                        response_error.as_ref(),
+                        status,
+                        request_id,
+                    )
+                )
+                .await
+            {}
+        })
+        .await;
     }
     resp
+}
+
+/// The address of the account that acted. A database that cannot answer now fails the
+/// attempt, which is made again; any other failure leaves the row without an address.
+async fn actor_email(db: &mut Scoped, sql: &'static str, id: Uuid) -> Result<Option<String>, sqlx::Error> {
+    // A savepoint: a refused read must not take the row's transaction with it.
+    let mut read = db.begin().await?;
+    match sqlx::query_scalar::<_, String>(sql).bind(id).fetch_optional(read.conn()).await {
+        Ok(email) => read.commit().await.map(|()| email),
+        Err(e) if refused_for_good(&e) => read.rollback().await.map(|()| None),
+        Err(e) => Err(e),
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
 async fn write_audit(
     pool: &crate::db::Db,
+    stamp: RowStamp,
     ctx: &AdminTenantCtx,
     actor_ip: Option<&str>,
     method: &str,
@@ -216,7 +231,8 @@ async fn write_audit(
     // Acquire a tenant-scoped connection so RLS (both `admin_audit`'s
     // INSERT-time WITH CHECK and `admin_accounts`'s SELECT-time USING) sees
     // the right tenant.
-    let mut db = TenantConn::acquire(pool, ctx.tenant_id).await?;
+    let mut db = pool.begin_tenant(ctx.tenant_id).await?;
+    sqlx::query(STATEMENT_LIMIT).execute(db.conn()).await?;
     // Resolve the actor's email + kind. A human session's `admin_account_id` is an
     // `admin_accounts` row; an `ak-` automation key's is the owning service
     // account's `users` row (there is no `admin_accounts` row for it). `actor_id`
@@ -224,21 +240,11 @@ async fn write_audit(
     let (actor_kind, email): (&str, Option<String>) = match ctx.actor_key_id {
         None => (
             "human",
-            sqlx::query_scalar::<_, String>("SELECT email FROM admin_accounts WHERE id = $1")
-                .bind(ctx.admin_account_id)
-                .fetch_optional(db.conn())
-                .await
-                .ok()
-                .flatten(),
+            actor_email(&mut db, "SELECT email FROM admin_accounts WHERE id = $1", ctx.admin_account_id).await?,
         ),
         Some(_) => (
             "admin_key",
-            sqlx::query_scalar::<_, String>("SELECT email FROM users WHERE id = $1")
-                .bind(ctx.admin_account_id)
-                .fetch_optional(db.conn())
-                .await
-                .ok()
-                .flatten(),
+            actor_email(&mut db, "SELECT email FROM users WHERE id = $1", ctx.admin_account_id).await?,
         ),
     };
     sqlx::query(
@@ -246,8 +252,9 @@ async fn write_audit(
         INSERT INTO admin_audit
           (tenant_id, actor_kind, actor_id, actor_email, actor_key_id, actor_ip, is_super_admin,
            method, path, route_template, action, resource_kind, resource_id,
-           request_body, change_diff, response_error, status_code, request_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+           request_body, change_diff, response_error, status_code, request_id, id, at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+        ON CONFLICT DO NOTHING
         "#,
     )
     .bind(ctx.tenant_id.as_uuid())
@@ -268,7 +275,9 @@ async fn write_audit(
     .bind(response_error.as_deref())
     .bind(status_code as i16)
     .bind(request_id)
+    .bind(stamp.id)
+    .bind(stamp.at)
     .execute(db.conn())
-    .await
-    .map(|_| ())
+    .await?;
+    db.commit().await
 }

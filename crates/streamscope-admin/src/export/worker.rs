@@ -231,8 +231,7 @@ async fn deliver(pool: &Db, tenant: TenantId, console: &Console, row: &Delivery,
     // Read now, not when the row was queued: what it leaves with is what the
     // rules say now.
     let rules = TenantRules::load(db.conn()).await?;
-    let Some(parcel) = prepare(&mut db, &rules, &destination, console, row).await? else { return Ok(true) };
-    drop(db);
+    let Some(parcel) = prepare(pool, db, &rules, &destination, console, row).await? else { return Ok(true) };
 
     let url = destination.url.clone();
     let outcome = match target(destination.url, destination.encrypted_headers.as_deref()) {
@@ -271,12 +270,14 @@ async fn deliver(pool: &Db, tenant: TenantId, console: &Console, row: &Delivery,
 /// What the row sends, or `None` when there is nothing to: no rule asks for
 /// it any more, or it cannot be built (said on the row).
 async fn prepare(
-    db: &mut TenantConn,
+    pool: &Db,
+    mut db: TenantConn,
     rules: &TenantRules,
     destination: &DestinationRow,
     console: &Console,
     row: &Delivery,
 ) -> anyhow::Result<Option<Parcel>> {
+    let tenant = db.tenant_id();
     let tenant_id = db.tenant_uuid();
     // Its row goes with it.
     let Some(session) = exports::session(db.conn(), row.session_id).await? else { return Ok(None) };
@@ -328,14 +329,15 @@ async fn prepare(
         // By hand it goes once, as it stands: nothing would bring the rest.
         hold: !row.manual,
     };
-    match build(db.conn(), wanted).await {
+    drop(db);
+    match build(pool, wanted).await {
         Ok((document, again)) => {
             Ok(Some(Parcel::Session { requests: send::requests(document, &row.sent_spans, MAX_REQUEST_BYTES), level, again }))
         }
         Err(e) => {
             // Too large stays so; anything else may pass.
             let for_good = e.status == axum::http::StatusCode::PAYLOAD_TOO_LARGE;
-            let given_up = queue::failed(db.conn(), row, &destination.url, &e.message, for_good).await?;
+            let given_up = queue::failed(pool.tenant(tenant).await?.conn(), row, &destination.url, &e.message, for_good).await?;
             count(if given_up { GIVEN_UP } else { RETRIED });
             Ok(None)
         }

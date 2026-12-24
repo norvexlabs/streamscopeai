@@ -11,10 +11,25 @@
 //! (run `ssai login`) · 3 partial write (some files written, see
 //! stderr) · 4 the gateway no longer serves this version (run `ssai update`).
 
+/// The standard `print!`, but for a reader that has gone ([`output`]).
+/// Declared before the modules: they then all use these.
+macro_rules! print {
+    ($($t:tt)*) => { $crate::output::stdout(format_args!($($t)*)) };
+}
+macro_rules! println {
+    () => { $crate::output::stdout(format_args!("\n")) };
+    ($($t:tt)*) => { $crate::output::stdout(format_args!("{}\n", format_args!($($t)*))) };
+}
+macro_rules! eprintln {
+    () => { $crate::output::stderr(format_args!("\n")) };
+    ($($t:tt)*) => { $crate::output::stderr(format_args!("{}\n", format_args!($($t)*))) };
+}
+
 mod api;
 mod commands;
 mod oauth;
 mod opencode_global;
+mod output;
 mod places;
 mod program;
 mod progress;
@@ -561,18 +576,13 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Restore(args) => commands::restore::run(args).await,
         Command::Logout { host } => commands::logout::run(host.as_deref()).await,
         Command::Licenses => {
-            use std::io::Write as _;
-            let text = format!(
+            println!(
                 "ssai {VERSION}, part of Streamscope AI: free software under the GNU Affero General \
                  Public License v3.0. Source: {}\n\n{}",
                 env!("CARGO_PKG_REPOSITORY"),
                 include_str!(concat!(env!("OUT_DIR"), "/THIRD_PARTY_LICENSES"))
             );
-            // Read through a pager or `head`, the reader may close the pipe early.
-            match std::io::stdout().write_all(text.as_bytes()) {
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-                result => result.map_err(Into::into),
-            }
+            Ok(())
         }
         Command::Run(args) => commands::run::run(args).await,
         Command::RunKey { client, workspace, header, headers } => {
@@ -631,6 +641,10 @@ fn finish(result: anyhow::Result<()>) -> ! {
             1
         };
         std::process::exit(code);
+    }
+    if let Some(lost) = output::finish() {
+        eprintln!("{} the output could not be written: {lost}", ui::error_mark());
+        std::process::exit(1);
     }
     std::process::exit(0);
 }

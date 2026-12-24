@@ -592,6 +592,8 @@ def admin_sections(cat):
         latency(cat, A, ACQ, "Connection wait, global pool", extra=eq("pool", "global")),
         counter(cat, A, "streamscope_admin_db_pool_acquire_timeouts_total", "Connection waits that timed out",
                 label="pool", unit="ops", bars=True),
+        counter(cat, A, "streamscope_admin_audit_rows_lost_total", "Audit rows lost", label="trail", unit="ops",
+                bars=True),
     ]
     sec["edge_fleet"] = [
         gauge(cat, A, "streamscope_admin_edge_instances", "Gateway replicas live and synced", label="state"),

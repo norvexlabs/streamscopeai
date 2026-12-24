@@ -149,6 +149,7 @@ impl ArgumentsRead {
             error: None,
             entities: None,
             repeat: false,
+            found_at: None,
             call_id: None,
         };
         let finding = self.finding.as_ref().map(|f| GuardrailStepDiff {

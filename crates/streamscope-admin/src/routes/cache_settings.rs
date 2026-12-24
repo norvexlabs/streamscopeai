@@ -11,8 +11,10 @@
 //! top-level key instead of clobbering each other.
 
 
+use axum::extract::State;
 use axum::{Extension, Json};
 use serde::Deserialize;
+use std::sync::Arc;
 use streamscope_core::config::upstream_transport::UpstreamTransport;
 use streamscope_core::credential_header::CredentialHeader;
 use streamscope_core::pricing::{Rates, Unit};
@@ -20,6 +22,7 @@ use streamscope_core::proxy::response_cache::CacheSettings;
 use utoipa::ToSchema;
 
 use super::{ApiError, ApiErrorResponse};
+use crate::AdminState;
 use crate::db::tenant::TenantConn;
 
 const CACHE_SETTINGS_KEY: &str = "cache";
@@ -481,6 +484,7 @@ fn embedding_dimensions(body: &serde_json::Value) -> Option<i32> {
     security(("bearer_auth" = []))
 )]
 pub async fn probe_embedding_alias(
+    State(state): State<Arc<AdminState>>,
     Extension(audit_sink): Extension<crate::middleware::AuditDiffSink>,
     mut db: TenantConn,
     Json(body): Json<ProbeEmbeddingRequest>,
@@ -583,6 +587,9 @@ pub async fn probe_embedding_alias(
     // would pass on an embedder that times out on every real request.
     let settings = load_cache_settings(&mut db).await?;
     let timeout = settings.embedding_timeout();
+    // No connection is held while the models answer.
+    let tenant = db.tenant_id();
+    drop(db);
 
     let mut targets = Vec::with_capacity(candidates.len());
     let mut warnings = Vec::new();
@@ -657,6 +664,10 @@ pub async fn probe_embedding_alias(
         .map(|(row, _)| row.model_id)
         .collect();
     if !to_stamp.is_empty() {
+        let mut db = state.db.tenant(tenant).await.map_err(|e| {
+            tracing::error!("stamp embedding model_type: {e}");
+            ApiError::internal("failed to record model classification")
+        })?;
         let mut tx = db.conn().begin().await.map_err(|e| {
             tracing::error!("stamp embedding model_type: {e}");
             ApiError::internal("failed to record model classification")

@@ -355,6 +355,7 @@ impl AdminSettings {
         parse_env!("PORT", cfg.port);
         parse_env!("METRICS_PORT", cfg.metrics_port);
         parse_env!("DB_MAX_CONNECTIONS", cfg.db_max_connections);
+        cfg.db_max_connections = db_connections_floor(cfg.db_max_connections);
         if let Ok(v) = std::env::var("DB_ACQUIRE_TIMEOUT_SECS")
             && let Ok(n) = v.parse::<u64>() { cfg.db_acquire_timeout = Duration::from_secs(n); }
         if let Ok(v) = std::env::var("DB_MANAGE_APP_ROLE") {
@@ -702,11 +703,26 @@ fn retention_batch_floor(configured: i64) -> i64 {
     configured.max(RETENTION_BATCH_SIZE_MIN)
 }
 
+/// The smallest tenant pool this process can work with. Each running worker holds
+/// one connection for its leader lock and takes another for its work, so with every
+/// worker running at once a smaller pool is held whole by workers that wait for it.
+fn db_connections_floor(configured: u32) -> u32 {
+    configured.max(crate::leader::WorkerLock::ALL.len() as u32 + 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
     use streamscope_core::settings_catalog::{SETTINGS_CATALOG, SettingGroup};
+
+    #[test]
+    fn a_pool_the_workers_could_hold_whole_is_raised_to_the_floor() {
+        let floor = crate::leader::WorkerLock::ALL.len() as u32 + 2;
+        for (configured, honoured) in [(0, floor), (floor - 1, floor), (floor, floor), (floor + 1, floor + 1), (20, 20)] {
+            assert_eq!(db_connections_floor(configured), honoured, "{configured}");
+        }
+    }
 
     #[test]
     fn a_retention_batch_too_small_to_make_progress_is_raised_to_the_floor() {

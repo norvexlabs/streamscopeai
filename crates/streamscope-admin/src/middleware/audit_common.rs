@@ -9,7 +9,9 @@
 //! admin-api throttles key on, which counts the browser tier as a trusted hop
 //! when it proves itself. Never call core `extract_client_ip` directly here.
 
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -17,15 +19,210 @@ use axum::extract::Request;
 use axum::http::request::Parts;
 use axum::http::Method;
 use axum::response::Response;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
+use tokio::sync::Semaphore;
+use tokio_util::task::TaskTracker;
+use uuid::Uuid;
 
 use crate::db::tenant::{TenantConn, TenantId};
 use crate::routes::{ApiError, ApiErrorCode};
 
-/// Bound on the detached audit-row write shared by the admin / portal / security
-/// middlewares — a backpressure guard so a stalled DB write can't hold the
-/// response. Kept here so the three middlewares can't drift apart.
-pub const AUDIT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Every audit-row write in flight, of the three trails. Tracked, so graceful
+/// shutdown waits for it.
+pub static AUDIT_WRITES: LazyLock<TaskTracker> = LazyLock::new(TaskTracker::new);
+
+/// How long an answer waits for its own audit row. Past it the answer goes out
+/// and the write goes on behind it.
+const ANSWER_WAIT: Duration = Duration::from_millis(500);
+
+/// Rows of one trail still being written past which nothing more is left behind:
+/// each holds its request's redacted body in memory.
+const BACKLOG_MAX: usize = 1024;
+
+/// How long a row is written again while the database does not answer.
+const GIVE_UP_AFTER: Duration = Duration::from_secs(60);
+
+/// One attempt, connection included: a statement on a dead connection would
+/// otherwise wait for the kernel to notice.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// What a writer's transaction runs first: Postgres itself ends a statement that
+/// waits for a lock or a disk. INVARIANT: with the pool's acquire timeout, well under
+/// [`ATTEMPT_TIMEOUT`]. A connection given up on from this side stays taken until its
+/// statement ends, and each new attempt would take one more.
+pub(crate) const STATEMENT_LIMIT: &str = "SET LOCAL statement_timeout = '5s'";
+
+/// Rows of one trail being written at once. The others wait here, not in the queue of
+/// the pool: that queue is also the one of the sign-ins and lookups.
+const WRITERS: usize = 3;
+
+/// The control-plane audit trails, each with the rows it is writing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trail {
+    Admin,
+    Portal,
+    Security,
+}
+
+impl Trail {
+    /// Every trail, in [`Trail::index`] order.
+    pub const ALL: [Trail; 3] = [Trail::Admin, Trail::Portal, Trail::Security];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The `trail` label of its metric, and the table's name in a log line.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Trail::Admin => "admin",
+            Trail::Portal => "portal",
+            Trail::Security => "security",
+        }
+    }
+
+    fn backlog(self) -> &'static AtomicUsize {
+        static BACKLOG: [AtomicUsize; Trail::ALL.len()] = [const { AtomicUsize::new(0) }; Trail::ALL.len()];
+        &BACKLOG[self.index()]
+    }
+
+    fn writers(self) -> &'static Semaphore {
+        static OPEN: [Semaphore; Trail::ALL.len()] = [const { Semaphore::const_new(WRITERS) }; Trail::ALL.len()];
+        &OPEN[self.index()]
+    }
+}
+
+/// What makes a row the same row on every attempt: its key and its time, both
+/// fixed when the request ended. An attempt whose answer was lost may have
+/// stored it, and the next one then changes nothing (`ON CONFLICT DO NOTHING`).
+#[derive(Debug, Clone, Copy)]
+pub struct RowStamp {
+    pub id: Uuid,
+    pub at: DateTime<Utc>,
+}
+
+impl RowStamp {
+    pub fn now() -> Self {
+        Self { id: Uuid::new_v4(), at: Utc::now() }
+    }
+}
+
+/// One of a trail's rows being written, for as long as it is held.
+struct InBacklog(Trail);
+
+impl InBacklog {
+    /// Join `trail`'s backlog, and say whether it was full already.
+    fn join(trail: Trail) -> (Self, bool) {
+        let before = trail.backlog().fetch_add(1, Ordering::Relaxed);
+        (Self(trail), before >= BACKLOG_MAX)
+    }
+}
+
+impl Drop for InBacklog {
+    fn drop(&mut self) {
+        self.0.backlog().fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Record a change (`admin_audit`, `portal_audit`): `written` is the row's
+/// [`RowWrite`], which goes on whether or not this waits for it.
+///
+/// A change is never left without its row to answer sooner. The answer waits
+/// [`ANSWER_WAIT`], and with a full backlog until its row is settled, so changes
+/// arrive no faster than their rows are written.
+pub async fn record_change(trail: Trail, written: impl Future<Output = ()> + Send + 'static) {
+    let (held, full) = InBacklog::join(trail);
+    let task = AUDIT_WRITES.spawn(async move {
+        let _held = held;
+        written.await;
+    });
+    if full {
+        let _ = task.await;
+    } else {
+        // Dropping the handle leaves the task running.
+        let _ = tokio::time::timeout(ANSWER_WAIT, task).await;
+    }
+}
+
+/// Record an attempt on a route nobody has signed in to (`security_audit`): never
+/// waited for, and refused past a full backlog. A flood of sign-ins then costs
+/// neither latency nor memory; what it loses is counted.
+pub fn record_attempt(request_id: Uuid, written: impl Future<Output = ()> + Send + 'static) {
+    let (held, full) = InBacklog::join(Trail::Security);
+    if full {
+        lost(Trail::Security, request_id, "too many rows are waiting to be written");
+        return;
+    }
+    AUDIT_WRITES.spawn(async move {
+        let _held = held;
+        written.await;
+    });
+}
+
+/// Whether the database refused the row for what it is, so every try ends the
+/// same: its data, a constraint, a statement or grant that does not fit the
+/// schema (SQLSTATE classes `22`, `23`, `42`), or a value the driver cannot
+/// carry. Anything else says something about the database at that moment: no
+/// answer, a server that went read-only in a failover, a deadlock, no space.
+pub(crate) fn refused_for_good(e: &sqlx::Error) -> bool {
+    use sqlx::Error as E;
+    match e {
+        E::Database(d) => d.code().is_some_and(|c| ["22", "23", "42"].iter().any(|class| c.starts_with(class))),
+        E::PoolTimedOut | E::PoolClosed | E::WorkerCrashed | E::Io(_) | E::Tls(_) | E::Protocol(_) => false,
+        _ => true,
+    }
+}
+
+/// One row's writes, made until it is stored: `while !row.settled(write(…)).await {}`.
+pub struct RowWrite {
+    trail: Trail,
+    request_id: Uuid,
+    started: tokio::time::Instant,
+    pause: Duration,
+}
+
+impl RowWrite {
+    pub fn new(trail: Trail, request_id: Uuid) -> Self {
+        Self { trail, request_id, started: tokio::time::Instant::now(), pause: Duration::from_millis(100) }
+    }
+
+    /// Make one `attempt`, and say whether it was the last: the row is stored, or lost.
+    /// `false`, after a pause, while the database cannot take it. A row it refuses
+    /// ([`refused_for_good`]), or cannot take for [`GIVE_UP_AFTER`], is lost: said at `error!` and counted, never silent.
+    pub async fn settled(&mut self, attempt: impl Future<Output = Result<(), sqlx::Error>>) -> bool {
+        // The turn is waited for within the same bound, and given back before the pause.
+        let left = GIVE_UP_AFTER.saturating_sub(self.started.elapsed());
+        let Ok(writer) = tokio::time::timeout(left, self.trail.writers().acquire()).await else {
+            lost(self.trail, self.request_id, "the rows before it were not written in time");
+            return true;
+        };
+        let ended = tokio::time::timeout(ATTEMPT_TIMEOUT, attempt).await;
+        drop(writer);
+        let error = match ended {
+            Ok(Ok(())) => return true,
+            Ok(Err(e)) if refused_for_good(&e) => {
+                lost(self.trail, self.request_id, &e.to_string());
+                return true;
+            }
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "the write did not end".to_string(),
+        };
+        if self.started.elapsed() + self.pause >= GIVE_UP_AFTER {
+            lost(self.trail, self.request_id, &error);
+            return true;
+        }
+        tracing::warn!(request_id = %self.request_id, trail = self.trail.as_str(), "audit row not written yet, trying again: {error}");
+        tokio::time::sleep(self.pause).await;
+        self.pause = (self.pause * 2).min(Duration::from_secs(5));
+        false
+    }
+}
+
+fn lost(trail: Trail, request_id: Uuid, why: &str) {
+    tracing::error!(%request_id, trail = trail.as_str(), "audit row lost: {why}");
+    crate::metrics::AUDIT_ROWS_LOST.count(trail);
+}
 
 /// Handle for a handler to record a structured before/after change diff that
 /// the audit middleware will persist to the row's `change_diff` column.
@@ -1405,6 +1602,129 @@ pub(crate) async fn capture_error_body(resp: Response, status: u16) -> (Response
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Write a row whose first `failures` attempts end as `failed` says, and count the attempts.
+    async fn attempts(failures: usize, failed: fn() -> Option<sqlx::Error>) -> usize {
+        let mut row = RowWrite::new(Trail::Admin, Uuid::nil());
+        let mut made = 0;
+        loop {
+            made += 1;
+            let failing = made <= failures;
+            let attempt = async move {
+                match failing.then(failed) {
+                    None => Ok(()),
+                    Some(Some(e)) => Err(e),
+                    Some(None) => std::future::pending().await,
+                }
+            };
+            if row.settled(attempt).await {
+                return made;
+            }
+        }
+    }
+
+    const NO_ANSWER: fn() -> Option<sqlx::Error> = || Some(sqlx::Error::PoolTimedOut);
+
+    #[tokio::test(start_paused = true)]
+    async fn an_audit_row_is_written_again_until_the_database_answers() {
+        assert_eq!(attempts(0, NO_ANSWER).await, 1);
+        assert_eq!(attempts(3, NO_ANSWER).await, 4);
+        assert_eq!(attempts(1, || None).await, 2, "a write that never ends is made again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_audit_row_the_database_never_takes_is_given_up_within_its_bound() {
+        let started = tokio::time::Instant::now();
+        let made = attempts(usize::MAX, NO_ANSWER).await;
+        let took = started.elapsed();
+        assert!(made > 5, "tried {made} times only");
+        assert!(took < GIVE_UP_AFTER && took > GIVE_UP_AFTER / 2, "gave up after {took:?}");
+    }
+
+    /// However many rows wait, only [`WRITERS`] of a trail ask the pool at once, and
+    /// each row still ends within its bound when none of them is answered.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_audit_rows_leave_the_pool_to_the_others() {
+        let (asking, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let started = tokio::time::Instant::now();
+        let rows = (0..200).map(|i| {
+            let (asking, most) = (&asking, &most);
+            async move {
+                let mut row = RowWrite::new(Trail::Security, Uuid::nil());
+                let attempt = || async move {
+                    most.fetch_max(asking.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    asking.fetch_sub(1, Ordering::Relaxed);
+                    if i == 0 { Ok(()) } else { Err(sqlx::Error::PoolTimedOut) }
+                };
+                while !row.settled(attempt()).await {}
+            }
+        });
+        futures::future::join_all(rows).await;
+        assert!((1..=WRITERS).contains(&most.load(Ordering::Relaxed)), "{most:?} asked at once");
+        assert!(started.elapsed() <= GIVE_UP_AFTER + ATTEMPT_TIMEOUT, "ended after {:?}", started.elapsed());
+    }
+
+    /// A row the database refuses for what it holds is refused every time: one try.
+    #[tokio::test(start_paused = true)]
+    async fn an_audit_row_the_database_refuses_is_not_tried_again() {
+        use crate::routes::db_unavailable_tests::pg;
+        for refused in [|| Some(sqlx::Error::RowNotFound), || Some(pg("22001")), || Some(pg("23503")), || Some(pg("42501"))] {
+            assert_eq!(attempts(usize::MAX, refused).await, 1, "{:?}", refused());
+        }
+        // Of the moment, not of the row: a read-only server, a deadlock, no memory, a
+        // lost connection.
+        for passing in [|| Some(pg("25006")), || Some(pg("40P01")), || Some(pg("53200")), || Some(sqlx::Error::WorkerCrashed)] {
+            assert_eq!(attempts(1, passing).await, 2, "{:?}", passing());
+        }
+    }
+
+    /// The answer waits a moment for its row; past it the row is still written.
+    /// (The admin trail: the test below fills the two others' process-wide backlogs.)
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_audit_write_outlives_the_answer() {
+        let done = Arc::new(tokio::sync::Notify::new());
+        let written = done.clone();
+        let started = tokio::time::Instant::now();
+        record_change(Trail::Admin, async move {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            written.notify_one();
+        })
+        .await;
+        assert_eq!(started.elapsed().as_millis(), ANSWER_WAIT.as_millis());
+        done.notified().await;
+        assert!(started.elapsed() >= Duration::from_secs(20));
+    }
+
+    /// Up to the bound a row is taken; past it a change waits for its own row, and an
+    /// attempt nobody has signed in for is refused.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_backlog_holds_a_change_and_refuses_an_attempt() {
+        for trail in [Trail::Portal, Trail::Security] {
+            let mut held: Vec<_> = (0..BACKLOG_MAX - 1).map(|_| InBacklog::join(trail).0).collect();
+            let (last, full) = InBacklog::join(trail);
+            assert!(!full, "{trail:?}: the last place is free");
+            held.push(last);
+            assert!(InBacklog::join(trail).1, "{trail:?}: every place is taken");
+
+            let started = tokio::time::Instant::now();
+            let ran = Arc::new(AtomicUsize::new(0));
+            let count = ran.clone();
+            let write = async move {
+                tokio::time::sleep(ANSWER_WAIT * 4).await;
+                count.fetch_add(1, Ordering::Relaxed);
+            };
+            if trail == Trail::Portal {
+                record_change(trail, write).await;
+                assert_eq!(ran.load(Ordering::Relaxed), 1, "the answer waited for its row");
+                assert!(started.elapsed() >= ANSWER_WAIT * 4);
+            } else {
+                record_attempt(Uuid::nil(), write);
+                tokio::time::sleep(ANSWER_WAIT * 8).await;
+                assert_eq!(ran.load(Ordering::Relaxed), 0, "the attempt's row was refused");
+            }
+        }
+    }
 
     /// A session export is audited like a mutation on both planes, with its
     /// level in the recorded path; the conversation read beside it is not.

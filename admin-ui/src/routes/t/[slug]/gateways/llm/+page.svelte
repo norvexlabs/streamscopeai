@@ -252,6 +252,13 @@
     if (!q) return true;
     return model.upstream_model.toLowerCase().includes(q) || (model.model_type ?? '').toLowerCase().includes(q);
   }
+  /** What a `client:role` badge of an alias says. */
+  function clientModelTitle(use: DownstreamRoute['client_models'][number]): string {
+    return use.client === '*'
+      ? `The ${use.role} model in the generated config of every client, except those another alias names.`
+      : `The ${use.role} model in the generated config of ${use.client}.`;
+  }
+
   function routeMatchesDownstreamFilter(route: DownstreamRoute): boolean {
     const q = downstreamFilter.toLowerCase().trim();
     if (!q) return true;
@@ -989,6 +996,8 @@
       });
       if (err) { routeError = extractError(err, 'Failed to toggle route'); return; }
       route.enabled = !route.enabled;
+      // Another alias may be the clients' model now.
+      await loadDownstreamProviders();
     } catch (e) {
       routeError = String(e).replace('Error: ', '');
     }
@@ -2021,7 +2030,7 @@
                               {#if route.resolved_supports_response_schema}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-teal-bg) text-(--tag-teal-text)">schema</span>{/if}
                               {#if !route.resolved_supports_system_messages}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--error-bg) text-(--error)">no-system</span>{/if}
                               {#if route.cache_preset_name}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-violet-bg) text-(--tag-violet-text)" title="Responses on this alias are served from the &quot;{route.cache_preset_name}&quot; cache preset.">cached</span>{/if}
-                              {#each route.client_slots ?? [] as slot (slot)}<span class="ml-1"><TagBadge color="teal" title="Clients use this alias as their {slot} model.">{slot} slot</TagBadge></span>{/each}
+                              {#each route.client_models as use (`${use.client}:${use.role}`)}<span class="ml-1"><TagBadge color="teal" title={clientModelTitle(use)}>{use.client}:{use.role}</TagBadge></span>{/each}
                             </td>
                             <td class="px-5 py-2.5 text-(--text-secondary) font-mono">{route.upstream_model || '--'}</td>
                             <td class="px-5 py-2.5">

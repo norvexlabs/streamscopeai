@@ -139,6 +139,7 @@ mod qos;
 mod metrics;
 mod middleware;
 mod notifications;
+mod off_runtime;
 mod oidc;
 mod retention;
 mod routes;
@@ -1168,6 +1169,11 @@ async fn advance_cors_origins(
         routes::downstream::UpdateRouteRequest,
         routes::downstream::ClientSlot,
         routes::downstream::RouteResponse,
+        routes::downstream::RouteListItem,
+        routes::quickstart::ClientModel,
+        routes::quickstart::ClientModelRole,
+        routes::quickstart::QuickstartClient,
+        routes::quickstart::DefaultTemplate,
         routes::downstream::MirrorSyncResult,
         routes::downstream::RouteCollisionsResponse,
         routes::downstream::AliasCollision,
@@ -2462,10 +2468,11 @@ async fn bring_up() -> anyhow::Result<()> {
                 {
                     let interval_hours =
                         crate::settings::admin_settings().model_autosync_interval_hours as i64;
-                    let res = crate::db::tenant::for_each_tenant(&pool, move |mut db| {
+                    let sync_pool = pool.clone();
+                    let res = crate::db::tenant::for_each_tenant(&pool, move |db| {
+                        let pool = sync_pool.clone();
                         async move {
-                            crate::routes::model_sync::run_tenant_autosync(&mut db, interval_hours)
-                                .await;
+                            crate::routes::model_sync::run_tenant_autosync(&pool, db, interval_hours).await;
                             Ok(())
                         }
                     })
@@ -2680,8 +2687,8 @@ async fn bring_up() -> anyhow::Result<()> {
         tokio::spawn(async {
             middleware::run_to_completion::DETACHED.close();
             middleware::run_to_completion::DETACHED.wait().await;
-            middleware::security_audit::AUDIT_WRITES.close();
-            middleware::security_audit::AUDIT_WRITES.wait().await;
+            middleware::audit_common::AUDIT_WRITES.close();
+            middleware::audit_common::AUDIT_WRITES.wait().await;
         }),
     ));
     let join_all = async move {
@@ -2699,7 +2706,13 @@ async fn bring_up() -> anyhow::Result<()> {
         }
     };
     let drain_timeout = crate::settings::admin_settings().shutdown_drain_timeout;
-    match tokio::time::timeout(drain_timeout, join_all).await {
+    let drained = tokio::time::timeout(drain_timeout, join_all).await;
+    // Only what the bound cut off is left here: said, for these rows exist nowhere else.
+    let unwritten = middleware::audit_common::AUDIT_WRITES.len();
+    if unwritten > 0 {
+        tracing::error!("{unwritten} audit rows not written before the shutdown's time ran out");
+    }
+    match drained {
         Ok(()) => tracing::info!("all background workers stopped cleanly"),
         Err(_) => tracing::warn!(
             timeout_secs = drain_timeout.as_secs(),

@@ -344,6 +344,10 @@ tests:
         values: "0x5 1+1x20"
       - series: "streamscope_admin_db_pool_acquire_timeouts_total{job=\"api\",instance=\"api-2:9464\",pool=\"global\"}"
         values: "0x30"
+      - series: "streamscope_admin_audit_rows_lost_total{job=\"api\",instance=\"api-1:9464\",trail=\"admin\"}"
+        values: "0x5 1+1x20"
+      - series: "streamscope_admin_audit_rows_lost_total{job=\"api\",instance=\"api-2:9464\",trail=\"security\"}"
+        values: "0x30"
       - series: "streamscope_admin_db_pool_connections{job=\"api\",instance=\"api-1:9464\"}"
         values: "50x20"
       - series: "streamscope_admin_db_pool_idle_connections{job=\"api\",instance=\"api-1:9464\"}"
@@ -423,6 +427,21 @@ tests:
               description: "10 requests gave up waiting for a database connection in 10 minutes: every connection was busy, or the database was unreachable."
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopedbpoolacquiretimeouts"
               summary: "Database connection waits timing out on api-1:9464 (tenant pool)"
+      - eval_time: 3m
+        alertname: StreamscopeAuditRowsLost
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: StreamscopeAuditRowsLost
+        exp_alerts:
+          - exp_labels:
+              instance: "api-1:9464"
+              job: "api"
+              trail: "admin"
+              severity: "warning"
+            exp_annotations:
+              description: "10 changes or sign-in attempts of the last 10 minutes are missing from this audit trail: the database refused their rows, or did not take them for a minute."
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditrowslost"
+              summary: "Audit rows lost on api-1:9464 (admin trail)"
       - eval_time: 15m
         alertname: StreamscopeDbPoolExhausted
         exp_alerts:

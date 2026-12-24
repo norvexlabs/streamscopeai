@@ -3857,7 +3857,7 @@ mod address_tests {
 }
 
 #[cfg(test)]
-mod db_unavailable_tests {
+pub(crate) mod db_unavailable_tests {
     use super::db_unavailable;
 
     /// A Postgres error carrying `code`, as the driver would surface it.
@@ -3889,7 +3889,7 @@ mod db_unavailable_tests {
             sqlx::error::ErrorKind::Other
         }
     }
-    fn pg(code: &'static str) -> sqlx::Error {
+    pub(crate) fn pg(code: &'static str) -> sqlx::Error {
         sqlx::Error::Database(Box::new(Pg(code)))
     }
 

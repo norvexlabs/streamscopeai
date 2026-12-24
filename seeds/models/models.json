@@ -42,7 +42,6 @@
     },
     "context_window": 8192,
     "max_output_tokens": 16384,
-    "supports_reasoning": true,
     "supports_audio_output": true
   },
   {
@@ -243,7 +242,7 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.01,
+        "input_token": 0.02,
         "output_token": 0.0
       }
     },
@@ -361,43 +360,6 @@
   },
   {
     "provider": "nvidia",
-    "model": "black-forest-labs/flux.1-dev",
-    "model_type": "image",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.0,
-        "output_token": 0.0
-      }
-    }
-  },
-  {
-    "provider": "nvidia",
-    "model": "black-forest-labs/flux_1-kontext-dev",
-    "model_type": "image",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.0,
-        "output_token": 0.0
-      }
-    },
-    "supports_vision": true
-  },
-  {
-    "provider": "nvidia",
-    "model": "black-forest-labs/flux_1-schnell",
-    "model_type": "image",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.0,
-        "output_token": 0.0
-      }
-    }
-  },
-  {
-    "provider": "nvidia",
     "model": "black-forest-labs/flux_2-klein-4b",
     "model_type": "image",
     "rates": {
@@ -406,8 +368,7 @@
         "input_token": 0.0,
         "output_token": 0.0
       }
-    },
-    "supports_vision": true
+    }
   },
   {
     "provider": "nvidia",
@@ -826,6 +787,33 @@
   },
   {
     "provider": "anthropic",
+    "model": "claude-opus-5-6",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 4.0,
+        "output_token": 20.0,
+        "cache_write_token": 5.0,
+        "cache_read_token": 0.2,
+        "web_search_request": 0.01
+      },
+      "modifiers": {
+        "inference_geo_us": 1.1,
+        "speed_fast": 2.0
+      }
+    },
+    "context_window": 1000000,
+    "max_output_tokens": 128000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_pdf_input": true
+  },
+  {
+    "provider": "anthropic",
     "model": "claude-sonnet-4-6",
     "model_type": "text",
     "rates": {
@@ -879,6 +867,32 @@
   {
     "provider": "anthropic",
     "model": "claude-sonnet-5-5",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 2.0,
+        "output_token": 10.0,
+        "cache_write_token": 2.5,
+        "cache_read_token": 0.1,
+        "web_search_request": 0.01
+      },
+      "modifiers": {
+        "inference_geo_us": 1.1
+      }
+    },
+    "context_window": 1000000,
+    "max_output_tokens": 128000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_pdf_input": true
+  },
+  {
+    "provider": "anthropic",
+    "model": "claude-sonnet-5-6",
     "model_type": "text",
     "rates": {
       "currency": "USD",
@@ -1915,6 +1929,60 @@
   },
   {
     "provider": "aws_bedrock",
+    "model": "in.anthropic.claude-haiku-5-5",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": {
+          "rate": 0.11,
+          "tiers": [
+            {
+              "above": 100000,
+              "rate": 0.55
+            }
+          ]
+        },
+        "output_token": {
+          "rate": 0.55,
+          "tiers": [
+            {
+              "above": 100000,
+              "rate": 2.75
+            }
+          ]
+        },
+        "cache_write_token": {
+          "rate": 0.1375,
+          "tiers": [
+            {
+              "above": 100000,
+              "rate": 0.6875
+            }
+          ]
+        },
+        "cache_read_token": {
+          "rate": 0.011,
+          "tiers": [
+            {
+              "above": 100000,
+              "rate": 0.055
+            }
+          ]
+        }
+      }
+    },
+    "context_window": 1000000,
+    "max_output_tokens": 128000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_pdf_input": true
+  },
+  {
+    "provider": "aws_bedrock",
     "model": "in.anthropic.claude-opus-5",
     "model_type": "text",
     "rates": {
@@ -1952,6 +2020,28 @@
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
+    "supports_vision": true,
+    "supports_pdf_input": true
+  },
+  {
+    "provider": "aws_bedrock",
+    "model": "in.anthropic.claude-sonnet-5-6",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 2.2,
+        "output_token": 11.0,
+        "cache_write_token": 2.75,
+        "cache_read_token": 0.11
+      }
+    },
+    "context_window": 1000000,
+    "max_output_tokens": 128000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
     "supports_vision": true,
     "supports_pdf_input": true
   },
@@ -3586,6 +3676,50 @@
   },
   {
     "provider": "aws_bedrock",
+    "model": "us.anthropic.claude-opus-5-6",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 4.4,
+        "output_token": 22.0,
+        "cache_write_token": 5.5,
+        "cache_read_token": 0.22
+      }
+    },
+    "context_window": 1000000,
+    "max_output_tokens": 128000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_pdf_input": true
+  },
+  {
+    "provider": "aws_bedrock",
+    "model": "us.anthropic.claude-sonnet-5-6",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 2.2,
+        "output_token": 11.0,
+        "cache_write_token": 2.75,
+        "cache_read_token": 0.11
+      }
+    },
+    "context_window": 1000000,
+    "max_output_tokens": 128000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_pdf_input": true
+  },
+  {
+    "provider": "aws_bedrock",
     "model": "us.moonshotai.kimi-k3",
     "model_type": "text",
     "rates": {
@@ -3895,6 +4029,28 @@
   },
   {
     "provider": "azure_openai",
+    "model": "claude-fable-5-2-fast",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 16.0,
+        "output_token": 80.0,
+        "cache_write_token": 20.0,
+        "cache_read_token": 0.4
+      }
+    },
+    "context_window": 1000000,
+    "max_output_tokens": 128000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_pdf_input": true
+  },
+  {
+    "provider": "azure_openai",
     "model": "claude-haiku-4-5",
     "model_type": "text",
     "rates": {
@@ -3998,42 +4154,10 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": {
-          "rate": 5.0,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 10.0
-            }
-          ]
-        },
-        "output_token": {
-          "rate": 25.0,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 37.5
-            }
-          ]
-        },
-        "cache_write_token": {
-          "rate": 6.25,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 12.5
-            }
-          ]
-        },
-        "cache_read_token": {
-          "rate": 0.5,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 1.0
-            }
-          ]
-        }
+        "input_token": 5.0,
+        "output_token": 25.0,
+        "cache_write_token": 6.25,
+        "cache_read_token": 0.5
       }
     },
     "context_window": 1000000,
@@ -4074,42 +4198,10 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": {
-          "rate": 5.0,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 10.0
-            }
-          ]
-        },
-        "output_token": {
-          "rate": 25.0,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 37.5
-            }
-          ]
-        },
-        "cache_write_token": {
-          "rate": 6.25,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 12.5
-            }
-          ]
-        },
-        "cache_read_token": {
-          "rate": 0.5,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 1.0
-            }
-          ]
-        }
+        "input_token": 5.0,
+        "output_token": 25.0,
+        "cache_write_token": 6.25,
+        "cache_read_token": 0.5
       }
     },
     "context_window": 1000000,
@@ -4146,6 +4238,50 @@
   {
     "provider": "azure_openai",
     "model": "claude-opus-5-5",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 4.0,
+        "output_token": 20.0,
+        "cache_write_token": 5.0,
+        "cache_read_token": 0.2
+      }
+    },
+    "context_window": 1000000,
+    "max_output_tokens": 128000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_pdf_input": true
+  },
+  {
+    "provider": "azure_openai",
+    "model": "claude-opus-5-5-fast",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 8.0,
+        "output_token": 40.0,
+        "cache_write_token": 10.0,
+        "cache_read_token": 0.4
+      }
+    },
+    "context_window": 1000000,
+    "max_output_tokens": 128000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_pdf_input": true
+  },
+  {
+    "provider": "azure_openai",
+    "model": "claude-opus-5-6",
     "model_type": "text",
     "rates": {
       "currency": "USD",
@@ -4219,7 +4355,29 @@
         "input_token": 2.0,
         "output_token": 10.0,
         "cache_write_token": 2.5,
-        "cache_read_token": 0.2
+        "cache_read_token": 0.1
+      }
+    },
+    "context_window": 1000000,
+    "max_output_tokens": 128000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_pdf_input": true
+  },
+  {
+    "provider": "azure_openai",
+    "model": "claude-sonnet-5-6",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 2.0,
+        "output_token": 10.0,
+        "cache_write_token": 2.5,
+        "cache_read_token": 0.1
       }
     },
     "context_window": 1000000,
@@ -4314,6 +4472,25 @@
   },
   {
     "provider": "azure_openai",
+    "model": "deepseek-v4-flash-0731",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.44,
+        "output_token": 1.32,
+        "cache_read_token": 0.014
+      }
+    },
+    "context_window": 1000000,
+    "max_output_tokens": 128000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true
+  },
+  {
+    "provider": "azure_openai",
     "model": "deepseek-v4-pro",
     "model_type": "text",
     "rates": {
@@ -4348,8 +4525,26 @@
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
-    "supports_response_schema": true,
-    "supports_vision": true
+    "supports_response_schema": true
+  },
+  {
+    "provider": "azure_openai",
+    "model": "deepseek-v4.1-flash-1017",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.3,
+        "output_token": 1.2,
+        "cache_read_token": 0.006
+      }
+    },
+    "context_window": 1000000,
+    "max_output_tokens": 128000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true
   },
   {
     "provider": "azure_openai",
@@ -5609,6 +5804,60 @@
   },
   {
     "provider": "azure_openai",
+    "model": "gpt-6.3-astra",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": {
+          "rate": 8.0,
+          "tiers": [
+            {
+              "above": 272000,
+              "rate": 16.0
+            }
+          ]
+        },
+        "output_token": {
+          "rate": 40.0,
+          "tiers": [
+            {
+              "above": 272000,
+              "rate": 60.0
+            }
+          ]
+        },
+        "cache_write_token": {
+          "rate": 10.0,
+          "tiers": [
+            {
+              "above": 272000,
+              "rate": 20.0
+            }
+          ]
+        },
+        "cache_read_token": {
+          "rate": 0.4,
+          "tiers": [
+            {
+              "above": 272000,
+              "rate": 0.8
+            }
+          ]
+        }
+      }
+    },
+    "context_window": 1050000,
+    "max_output_tokens": 128000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_pdf_input": true
+  },
+  {
+    "provider": "azure_openai",
     "model": "gpt-chat-latest",
     "model_type": "text",
     "rates": {
@@ -5725,6 +5974,48 @@
     },
     "context_window": 262000,
     "max_output_tokens": 8192,
+    "supports_reasoning": true,
+    "supports_function_calling": true
+  },
+  {
+    "provider": "azure_openai",
+    "model": "grok-4.3",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": {
+          "rate": 1.25,
+          "tiers": [
+            {
+              "above": 200000,
+              "rate": 2.5
+            }
+          ]
+        },
+        "output_token": {
+          "rate": 2.5,
+          "tiers": [
+            {
+              "above": 200000,
+              "rate": 5.0
+            }
+          ]
+        },
+        "cache_read_token": {
+          "rate": 0.2,
+          "tiers": [
+            {
+              "above": 200000,
+              "rate": 0.4
+            }
+          ]
+        }
+      }
+    },
+    "context_window": 200000,
+    "max_output_tokens": 8192,
+    "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true
   },
@@ -5945,6 +6236,60 @@
   },
   {
     "provider": "azure_openai",
+    "model": "mistral-large-3",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.5,
+        "output_token": 1.5
+      }
+    },
+    "context_window": 128000,
+    "max_output_tokens": 4096,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "azure_openai",
+    "model": "mistral-large-4-latest",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.7,
+        "output_token": 2.1,
+        "cache_read_token": 0.07
+      }
+    },
+    "context_window": 128000,
+    "max_output_tokens": 4096,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "azure_openai",
+    "model": "mistral-medium-3-5",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 1.5,
+        "output_token": 7.5
+      }
+    },
+    "context_window": 128000,
+    "max_output_tokens": 4096,
+    "supports_reasoning": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "azure_openai",
     "model": "mistral-small-2503",
     "model_type": "text",
     "rates": {
@@ -5973,6 +6318,60 @@
     "context_window": 200000,
     "max_output_tokens": 16384,
     "supports_function_calling": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "azure_openai",
+    "model": "muse-ember-1.1",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.07,
+        "output_token": 0.35
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 128000,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "azure_openai",
+    "model": "muse-spark-1.3",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 1.25,
+        "output_token": 4.25
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 128000,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "azure_openai",
+    "model": "muse-wonder-1.0",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 4.0,
+        "output_token": 20.0
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 128000,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
     "supports_vision": true
   },
   {
@@ -6082,7 +6481,7 @@
       }
     },
     "context_window": 1048576,
-    "max_output_tokens": 262144,
+    "max_output_tokens": 384000,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -6138,6 +6537,46 @@
         "input_token": 0.6,
         "output_token": 2.4,
         "cache_read_token": 0.014
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 262144,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "baseten",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.25,
+        "output_token": 1.0,
+        "cache_read_token": 0.005
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 262144,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "baseten",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214-Fast",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.5,
+        "output_token": 2.0,
+        "cache_read_token": 0.01
       }
     },
     "context_window": 1048576,
@@ -6282,8 +6721,8 @@
         "cache_read_token": 0.1
       }
     },
-    "context_window": 128072,
-    "max_output_tokens": 128072,
+    "context_window": 131072,
+    "max_output_tokens": 131072,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -6401,7 +6840,7 @@
       }
     },
     "context_window": 1048576,
-    "max_output_tokens": 131072,
+    "max_output_tokens": 524288,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -6451,6 +6890,26 @@
   },
   {
     "provider": "cerebras",
+    "model": "inkling-2-small",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.19,
+        "output_token": 1.5,
+        "cache_read_token": 0.19
+      }
+    },
+    "context_window": 262144,
+    "max_output_tokens": 40960,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "cerebras",
     "model": "qwen-3.8-27b",
     "model_type": "text",
     "rates": {
@@ -6495,9 +6954,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.18,
-        "output_token": 1.5,
-        "cache_read_token": 0.045
+        "input_token": 0.225,
+        "output_token": 1.88,
+        "cache_read_token": 0.0563
       }
     },
     "context_window": 262144,
@@ -6515,9 +6974,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.249,
-        "output_token": 2.43,
-        "cache_read_token": 0.0946
+        "input_token": 0.31,
+        "output_token": 3.04,
+        "cache_read_token": 0.1178
       }
     },
     "context_window": 262144,
@@ -6554,9 +7013,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.06,
-        "output_token": 1.25,
-        "cache_read_token": 0.0163
+        "input_token": 0.075,
+        "output_token": 1.56,
+        "cache_read_token": 0.0204
       }
     },
     "context_window": 262144,
@@ -6595,9 +7054,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.029,
-        "output_token": 0.175,
-        "cache_read_token": 0.0014
+        "input_token": 0.036,
+        "output_token": 0.22,
+        "cache_read_token": 0.0018
       }
     },
     "context_window": 1048576,
@@ -6651,14 +7110,14 @@
   },
   {
     "provider": "chutes",
-    "model": "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE",
+    "model": "dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-TEE",
     "model_type": "text",
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.35,
+        "input_token": 0.55,
         "output_token": 1.4,
-        "cache_read_token": 0.049
+        "cache_read_token": 0.077
       }
     },
     "context_window": 1048576,
@@ -6729,14 +7188,34 @@
   },
   {
     "provider": "chutes",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.55,
+        "output_token": 1.4,
+        "cache_read_token": 0.077
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 393216,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "chutes",
     "model": "google/gemma-4-26B-A4B-it-TEE",
     "model_type": "text",
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.032,
-        "output_token": 0.117,
-        "cache_read_token": 0.0086
+        "input_token": 0.04,
+        "output_token": 0.146,
+        "cache_read_token": 0.0108
       }
     },
     "context_window": 262144,
@@ -6831,14 +7310,34 @@
   },
   {
     "provider": "chutes",
+    "model": "sn120/SN120-I-9B-TEE",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.0306,
+        "output_token": 0.1223,
+        "cache_read_token": 0.0031
+      }
+    },
+    "context_window": 262144,
+    "max_output_tokens": 262144,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "chutes",
     "model": "thinkingmachines/Inkling-2-Mini-TEE",
     "model_type": "text",
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.0241,
-        "output_token": 0.0965,
-        "cache_read_token": 0.0114
+        "input_token": 0.06,
+        "output_token": 0.24,
+        "cache_read_token": 0.0284
       }
     },
     "context_window": 262144,
@@ -6856,9 +7355,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.94,
-        "output_token": 2.95,
-        "cache_read_token": 0.1701
+        "input_token": 1.25,
+        "output_token": 4.0,
+        "cache_read_token": 0.2
       }
     },
     "context_window": 202752,
@@ -7271,7 +7770,7 @@
       }
     },
     "context_window": 524288,
-    "max_output_tokens": 524288,
+    "max_output_tokens": 131072,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -7375,7 +7874,7 @@
       }
     },
     "context_window": 262144,
-    "max_output_tokens": 66536,
+    "max_output_tokens": 65536,
     "supports_caching": true,
     "supports_function_calling": true,
     "supports_response_schema": true
@@ -7544,7 +8043,7 @@
       }
     },
     "context_window": 262144,
-    "max_output_tokens": 81920,
+    "max_output_tokens": 65536,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -7717,9 +8216,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.15,
-        "output_token": 1.875,
-        "cache_read_token": 0.0375
+        "input_token": 0.2,
+        "output_token": 2.5,
+        "cache_read_token": 0.05
       }
     },
     "context_window": 262144,
@@ -7806,7 +8305,7 @@
       }
     },
     "context_window": 163840,
-    "max_output_tokens": 64000,
+    "max_output_tokens": 32768,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -7880,7 +8379,7 @@
       }
     },
     "context_window": 1048576,
-    "max_output_tokens": 16384,
+    "max_output_tokens": 384000,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -7918,7 +8417,7 @@
       }
     },
     "context_window": 1048576,
-    "max_output_tokens": 384000,
+    "max_output_tokens": 262144,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -7938,7 +8437,7 @@
       }
     },
     "context_window": 1048576,
-    "max_output_tokens": 16384,
+    "max_output_tokens": 384000,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -7986,6 +8485,26 @@
   {
     "provider": "deepinfra",
     "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.098,
+        "output_token": 0.294,
+        "cache_read_token": 0.0029
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 384000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "deepinfra",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     "model_type": "text",
     "rates": {
       "currency": "USD",
@@ -8132,46 +8651,6 @@
   },
   {
     "provider": "deepinfra",
-    "model": "inclusionAI/Ling-3.0-flash",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.06,
-        "output_token": 0.18,
-        "cache_read_token": 0.012
-      }
-    },
-    "context_window": 131072,
-    "max_output_tokens": 32768,
-    "supports_caching": true,
-    "supports_reasoning": true,
-    "supports_function_calling": true,
-    "supports_response_schema": true
-  },
-  {
-    "provider": "deepinfra",
-    "model": "inclusionAI/Ling-3.0-flash-VL",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.06,
-        "output_token": 0.18,
-        "cache_read_token": 0.012
-      }
-    },
-    "context_window": 131072,
-    "max_output_tokens": 32768,
-    "supports_caching": true,
-    "supports_reasoning": true,
-    "supports_function_calling": true,
-    "supports_response_schema": true,
-    "supports_vision": true,
-    "supports_video_input": true
-  },
-  {
-    "provider": "deepinfra",
     "model": "inclusionAI/Ling-3.2-flash",
     "model_type": "text",
     "rates": {
@@ -8274,6 +8753,27 @@
     "context_window": 131072,
     "max_output_tokens": 4096,
     "supports_function_calling": true
+  },
+  {
+    "provider": "deepinfra",
+    "model": "meta-models/Muse-Glimmer-1.5-30B",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.3,
+        "output_token": 1.2,
+        "cache_read_token": 0.04
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 1048576,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_video_input": true
   },
   {
     "provider": "deepinfra",
@@ -8470,7 +8970,7 @@
       }
     },
     "context_window": 262144,
-    "max_output_tokens": 262144,
+    "max_output_tokens": 32768,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -8545,7 +9045,7 @@
       }
     },
     "context_window": 131072,
-    "max_output_tokens": 16384,
+    "max_output_tokens": 131072,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -8578,9 +9078,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.07,
-        "output_token": 0.281,
-        "cache_read_token": 0.003
+        "input_token": 0.049,
+        "output_token": 0.1967,
+        "cache_read_token": 0.0021
       }
     },
     "context_window": 1048576,
@@ -8618,9 +9118,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.285,
-        "output_token": 0.95,
-        "cache_read_token": 0.0285
+        "input_token": 0.3,
+        "output_token": 1.0,
+        "cache_read_token": 0.03
       }
     },
     "context_window": 1048576,
@@ -8644,7 +9144,7 @@
       }
     },
     "context_window": 524288,
-    "max_output_tokens": 524288,
+    "max_output_tokens": 262144,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -8684,7 +9184,7 @@
       }
     },
     "context_window": 202752,
-    "max_output_tokens": 16384,
+    "max_output_tokens": 131072,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -8704,7 +9204,7 @@
       }
     },
     "context_window": 1048576,
-    "max_output_tokens": 32768,
+    "max_output_tokens": 131072,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -8872,6 +9372,26 @@
   },
   {
     "provider": "fireworks",
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.15,
+        "output_token": 0.6,
+        "cache_read_token": 0.003
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 384000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "fireworks",
     "model": "accounts/fireworks/models/ember-1",
     "model_type": "text",
     "rates": {
@@ -8927,7 +9447,8 @@
     "supports_reasoning": true,
     "supports_function_calling": true,
     "supports_response_schema": true,
-    "supports_vision": true
+    "supports_vision": true,
+    "supports_video_input": true
   },
   {
     "provider": "fireworks",
@@ -9046,7 +9567,9 @@
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
-    "supports_response_schema": true
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_video_input": true
   },
   {
     "provider": "fireworks",
@@ -9062,6 +9585,27 @@
     },
     "context_window": 1048576,
     "max_output_tokens": 524288,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_video_input": true
+  },
+  {
+    "provider": "fireworks",
+    "model": "accounts/fireworks/models/minimax-m4",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.8,
+        "output_token": 3.1,
+        "cache_read_token": 0.05
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 262144,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -9187,6 +9731,25 @@
   },
   {
     "provider": "fireworks",
+    "model": "accounts/fireworks/models/ultramarine-1-flash",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.15,
+        "output_token": 0.5,
+        "cache_read_token": 0.03
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 131072,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "fireworks",
     "model": "accounts/fireworks/models/ultramarine-1-flash-us",
     "model_type": "text",
     "rates": {
@@ -9216,7 +9779,7 @@
         "cache_read_token": 0.006
       }
     },
-    "context_window": 1000000,
+    "context_window": 1048576,
     "max_output_tokens": 384000,
     "supports_caching": true,
     "supports_reasoning": true,
@@ -9276,7 +9839,7 @@
         "cache_read_token": 0.003
       }
     },
-    "context_window": 1000000,
+    "context_window": 1048576,
     "max_output_tokens": 384000,
     "supports_caching": true,
     "supports_reasoning": true,
@@ -9296,7 +9859,7 @@
         "cache_read_token": 0.024
       }
     },
-    "context_window": 1000000,
+    "context_window": 1048576,
     "max_output_tokens": 384000,
     "supports_caching": true,
     "supports_reasoning": true,
@@ -9346,6 +9909,126 @@
   },
   {
     "provider": "fireworks",
+    "model": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.075,
+        "output_token": 0.6,
+        "cache_read_token": 0.0
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 384000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "fireworks",
+    "model": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex-spot",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.0375,
+        "output_token": 0.3,
+        "cache_read_token": 0.0
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 384000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "fireworks",
+    "model": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-spot",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.075,
+        "output_token": 0.3,
+        "cache_read_token": 0.0015
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 384000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "fireworks",
+    "model": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.375,
+        "output_token": 1.5,
+        "cache_read_token": 0.0075
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 384000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "fireworks",
+    "model": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-us",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.1875,
+        "output_token": 0.75,
+        "cache_read_token": 0.0037
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 384000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "fireworks",
+    "model": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-us-spot",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.0938,
+        "output_token": 0.375,
+        "cache_read_token": 0.0019
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 384000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "fireworks",
     "model": "accounts/fireworks/routers/deepseek-v4p1-flash-spot",
     "model_type": "text",
     "rates": {
@@ -9356,7 +10039,7 @@
         "cache_read_token": 0.003
       }
     },
-    "context_window": 1000000,
+    "context_window": 1048576,
     "max_output_tokens": 384000,
     "supports_caching": true,
     "supports_reasoning": true,
@@ -9461,7 +10144,8 @@
     "supports_reasoning": true,
     "supports_function_calling": true,
     "supports_response_schema": true,
-    "supports_vision": true
+    "supports_vision": true,
+    "supports_video_input": true
   },
   {
     "provider": "fireworks",
@@ -9481,7 +10165,8 @@
     "supports_reasoning": true,
     "supports_function_calling": true,
     "supports_response_schema": true,
-    "supports_vision": true
+    "supports_vision": true,
+    "supports_video_input": true
   },
   {
     "provider": "fireworks",
@@ -9501,7 +10186,29 @@
     "supports_reasoning": true,
     "supports_function_calling": true,
     "supports_response_schema": true,
-    "supports_vision": true
+    "supports_vision": true,
+    "supports_video_input": true
+  },
+  {
+    "provider": "fireworks",
+    "model": "accounts/fireworks/routers/glm-5p3-flash-ultrafast",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.375,
+        "output_token": 1.25,
+        "cache_read_token": 0.075
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 131072,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_video_input": true
   },
   {
     "provider": "fireworks",
@@ -9521,7 +10228,8 @@
     "supports_reasoning": true,
     "supports_function_calling": true,
     "supports_response_schema": true,
-    "supports_vision": true
+    "supports_vision": true,
+    "supports_video_input": true
   },
   {
     "provider": "fireworks",
@@ -9541,7 +10249,8 @@
     "supports_reasoning": true,
     "supports_function_calling": true,
     "supports_response_schema": true,
-    "supports_vision": true
+    "supports_vision": true,
+    "supports_video_input": true
   },
   {
     "provider": "fireworks",
@@ -9675,7 +10384,8 @@
     "supports_reasoning": true,
     "supports_function_calling": true,
     "supports_response_schema": true,
-    "supports_vision": true
+    "supports_vision": true,
+    "supports_video_input": true
   },
   {
     "provider": "fireworks",
@@ -9953,7 +10663,30 @@
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
-    "supports_response_schema": true
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_video_input": true
+  },
+  {
+    "provider": "fireworks",
+    "model": "accounts/fireworks/routers/minimax-m3p1-flash-spot",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.075,
+        "output_token": 0.3,
+        "cache_read_token": 0.0075
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 524288,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_video_input": true
   },
   {
     "provider": "fireworks",
@@ -10215,9 +10948,10 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.75,
-        "output_token": 3.75,
-        "cache_read_token": 0.075
+        "input_token": 1.5,
+        "output_token": 7.5,
+        "cache_read_token": 0.15,
+        "audio_input_token": 1.5
       }
     },
     "context_window": 1048576,
@@ -10327,7 +11061,6 @@
     "context_window": 65536,
     "max_output_tokens": 4096,
     "supports_reasoning": true,
-    "supports_function_calling": true,
     "supports_vision": true,
     "supports_pdf_input": true,
     "supports_video_input": true
@@ -10456,7 +11189,7 @@
       "currency": "USD",
       "units": {
         "input_token": 1.5,
-        "output_token": 9.0,
+        "output_token": 7.5,
         "cache_read_token": 0.15,
         "audio_input_token": 1.5
       }
@@ -10521,10 +11254,10 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.75,
-        "output_token": 3.75,
-        "cache_read_token": 0.075,
-        "audio_input_token": 0.75
+        "input_token": 1.5,
+        "output_token": 7.5,
+        "cache_read_token": 0.15,
+        "audio_input_token": 1.5
       }
     },
     "context_window": 1048576,
@@ -10545,10 +11278,10 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.75,
-        "output_token": 3.75,
-        "cache_read_token": 0.075,
-        "audio_input_token": 0.75
+        "input_token": 1.5,
+        "output_token": 7.5,
+        "cache_read_token": 0.15,
+        "audio_input_token": 1.5
       }
     },
     "context_window": 1048576,
@@ -10569,10 +11302,10 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.75,
-        "output_token": 3.75,
-        "cache_read_token": 0.075,
-        "audio_input_token": 0.75
+        "input_token": 1.5,
+        "output_token": 7.5,
+        "cache_read_token": 0.15,
+        "audio_input_token": 1.5
       }
     },
     "context_window": 1048576,
@@ -10689,10 +11422,10 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.75,
-        "output_token": 3.75,
-        "cache_read_token": 0.075,
-        "audio_input_token": 0.75
+        "input_token": 1.5,
+        "output_token": 7.5,
+        "cache_read_token": 0.15,
+        "audio_input_token": 1.5
       }
     },
     "context_window": 1048576,
@@ -10717,6 +11450,30 @@
         "output_token": 2.5,
         "cache_read_token": 0.03,
         "audio_input_token": 0.3
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 65536,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_pdf_input": true,
+    "supports_audio_input": true,
+    "supports_video_input": true
+  },
+  {
+    "provider": "google_gemini",
+    "model": "gemini-helium",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 1.5,
+        "output_token": 7.5,
+        "cache_read_token": 0.075,
+        "audio_input_token": 1.5
       }
     },
     "context_window": 1048576,
@@ -10975,27 +11732,6 @@
   },
   {
     "provider": "google_vertex",
-    "model": "claude-opus-4-1@20250805",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 15.0,
-        "output_token": 75.0,
-        "cache_write_token": 18.75,
-        "cache_read_token": 1.5
-      }
-    },
-    "context_window": 200000,
-    "max_output_tokens": 32000,
-    "supports_caching": true,
-    "supports_reasoning": true,
-    "supports_function_calling": true,
-    "supports_vision": true,
-    "supports_pdf_input": true
-  },
-  {
-    "provider": "google_vertex",
     "model": "claude-opus-4-5@20251101",
     "model_type": "text",
     "rates": {
@@ -11084,28 +11820,29 @@
   },
   {
     "provider": "google_vertex",
-    "model": "claude-opus-4@20250514",
+    "model": "claude-opus-5-5@default",
     "model_type": "text",
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 15.0,
-        "output_token": 75.0,
-        "cache_write_token": 18.75,
-        "cache_read_token": 1.5
+        "input_token": 4.0,
+        "output_token": 20.0,
+        "cache_write_token": 5.0,
+        "cache_read_token": 0.2
       }
     },
-    "context_window": 200000,
-    "max_output_tokens": 32000,
+    "context_window": 1000000,
+    "max_output_tokens": 128000,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
+    "supports_response_schema": true,
     "supports_vision": true,
     "supports_pdf_input": true
   },
   {
     "provider": "google_vertex",
-    "model": "claude-opus-5-5@default",
+    "model": "claude-opus-5-6@default",
     "model_type": "text",
     "rates": {
       "currency": "USD",
@@ -11171,28 +11908,29 @@
   },
   {
     "provider": "google_vertex",
-    "model": "claude-sonnet-4@20250514",
+    "model": "claude-sonnet-5-5@default",
     "model_type": "text",
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 3.0,
-        "output_token": 15.0,
-        "cache_write_token": 3.75,
-        "cache_read_token": 0.3
+        "input_token": 2.0,
+        "output_token": 10.0,
+        "cache_write_token": 2.5,
+        "cache_read_token": 0.1
       }
     },
-    "context_window": 200000,
-    "max_output_tokens": 64000,
+    "context_window": 1000000,
+    "max_output_tokens": 128000,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
+    "supports_response_schema": true,
     "supports_vision": true,
     "supports_pdf_input": true
   },
   {
     "provider": "google_vertex",
-    "model": "claude-sonnet-5-5@default",
+    "model": "claude-sonnet-5-6@default",
     "model_type": "text",
     "rates": {
       "currency": "USD",
@@ -11301,7 +12039,7 @@
         "output_token": 2.5
       }
     },
-    "context_window": 65536,
+    "context_window": 32768,
     "max_output_tokens": 32768,
     "supports_vision": true,
     "supports_pdf_input": true
@@ -11409,7 +12147,6 @@
     "max_output_tokens": 4096,
     "supports_caching": true,
     "supports_reasoning": true,
-    "supports_function_calling": true,
     "supports_vision": true,
     "supports_pdf_input": true,
     "supports_video_input": true
@@ -11541,7 +12278,8 @@
       "units": {
         "input_token": 0.3,
         "output_token": 2.5,
-        "cache_read_token": 0.03
+        "cache_read_token": 0.03,
+        "audio_input_token": 0.3
       }
     },
     "context_window": 1048576,
@@ -11562,10 +12300,10 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.75,
-        "output_token": 3.75,
-        "cache_read_token": 0.075,
-        "audio_input_token": 0.75
+        "input_token": 1.5,
+        "output_token": 7.5,
+        "cache_read_token": 0.15,
+        "audio_input_token": 1.5
       }
     },
     "context_window": 1048576,
@@ -11586,10 +12324,10 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.75,
-        "output_token": 3.75,
-        "cache_read_token": 0.075,
-        "audio_input_token": 0.75
+        "input_token": 1.5,
+        "output_token": 7.5,
+        "cache_read_token": 0.15,
+        "audio_input_token": 1.5
       }
     },
     "context_window": 1048576,
@@ -11610,10 +12348,10 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.75,
-        "output_token": 3.75,
-        "cache_read_token": 0.075,
-        "audio_input_token": 0.75
+        "input_token": 1.5,
+        "output_token": 7.5,
+        "cache_read_token": 0.15,
+        "audio_input_token": 1.5
       }
     },
     "context_window": 1048576,
@@ -12077,36 +12815,6 @@
   },
   {
     "provider": "groq",
-    "model": "llama-3.1-8b-instant",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.05,
-        "output_token": 0.08
-      }
-    },
-    "context_window": 131072,
-    "max_output_tokens": 131072,
-    "supports_function_calling": true
-  },
-  {
-    "provider": "groq",
-    "model": "llama-3.3-70b-versatile",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.59,
-        "output_token": 0.79
-      }
-    },
-    "context_window": 131072,
-    "max_output_tokens": 32768,
-    "supports_function_calling": true
-  },
-  {
-    "provider": "groq",
     "model": "meta-llama/llama-prompt-guard-2-22m",
     "model_type": "text",
     "rates": {
@@ -12231,9 +12939,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.8,
-        "output_token": 2.4,
-        "cache_read_token": 0.025
+        "input_token": 0.9,
+        "output_token": 2.7,
+        "cache_read_token": 0.0297
       }
     },
     "context_window": 1048576,
@@ -12260,6 +12968,70 @@
     "supports_caching": true,
     "supports_response_schema": true,
     "supports_vision": true
+  },
+  {
+    "provider": "huggingface",
+    "model": "CohereLabs/c4ai-command-a-03-2025",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 2.5,
+        "output_token": 10.0
+      }
+    },
+    "context_window": 256000,
+    "max_output_tokens": 8192,
+    "supports_function_calling": true,
+    "supports_response_schema": true
+  },
+  {
+    "provider": "huggingface",
+    "model": "CohereLabs/c4ai-command-r-08-2024",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.15,
+        "output_token": 0.6
+      }
+    },
+    "context_window": 128000,
+    "max_output_tokens": 4000,
+    "supports_function_calling": true,
+    "supports_response_schema": true
+  },
+  {
+    "provider": "huggingface",
+    "model": "CohereLabs/c4ai-command-r-plus-08-2024",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 2.5,
+        "output_token": 10.0
+      }
+    },
+    "context_window": 128000,
+    "max_output_tokens": 4000,
+    "supports_function_calling": true,
+    "supports_response_schema": true
+  },
+  {
+    "provider": "huggingface",
+    "model": "CohereLabs/c4ai-command-r7b-12-2024",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.0375,
+        "output_token": 0.15
+      }
+    },
+    "context_window": 128000,
+    "max_output_tokens": 4000,
+    "supports_function_calling": true,
+    "supports_response_schema": true
   },
   {
     "provider": "huggingface",
@@ -12350,7 +13122,8 @@
     "max_output_tokens": 65536,
     "supports_caching": true,
     "supports_reasoning": true,
-    "supports_function_calling": true
+    "supports_function_calling": true,
+    "supports_response_schema": true
   },
   {
     "provider": "huggingface",
@@ -12395,9 +13168,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.12,
-        "output_token": 0.52,
-        "cache_read_token": 0.03
+        "input_token": 0.0975,
+        "output_token": 0.39,
+        "cache_read_token": 0.0097
       }
     },
     "context_window": 1048576,
@@ -12405,7 +13178,27 @@
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
+    "supports_response_schema": true,
     "supports_vision": true
+  },
+  {
+    "provider": "huggingface",
+    "model": "Motif-Technologies/Motif-3",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.3,
+        "output_token": 1.2,
+        "cache_read_token": 0.06
+      }
+    },
+    "context_window": 262144,
+    "max_output_tokens": 262144,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true
   },
   {
     "provider": "huggingface",
@@ -12423,6 +13216,25 @@
     "max_output_tokens": 117964,
     "supports_caching": true,
     "supports_reasoning": true,
+    "supports_response_schema": true
+  },
+  {
+    "provider": "huggingface",
+    "model": "PrimeIntellect/INTELLECT-4",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.1,
+        "output_token": 0.4,
+        "cache_read_token": 0.01
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 131072,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
     "supports_response_schema": true
   },
   {
@@ -12606,7 +13418,8 @@
     "context_window": 262144,
     "max_output_tokens": 65536,
     "supports_caching": true,
-    "supports_function_calling": true
+    "supports_function_calling": true,
+    "supports_response_schema": true
   },
   {
     "provider": "huggingface",
@@ -12621,7 +13434,8 @@
     },
     "context_window": 262144,
     "max_output_tokens": 32768,
-    "supports_function_calling": true
+    "supports_function_calling": true,
+    "supports_response_schema": true
   },
   {
     "provider": "huggingface",
@@ -12733,6 +13547,7 @@
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
+    "supports_response_schema": true,
     "supports_vision": true
   },
   {
@@ -12834,33 +13649,13 @@
   },
   {
     "provider": "huggingface",
-    "model": "Qwen/Qwen3.8-Flash-Next",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.15,
-        "output_token": 0.5,
-        "cache_read_token": 0.03
-      }
-    },
-    "context_window": 262144,
-    "max_output_tokens": 131072,
-    "supports_caching": true,
-    "supports_reasoning": true,
-    "supports_function_calling": true,
-    "supports_response_schema": true,
-    "supports_vision": true
-  },
-  {
-    "provider": "huggingface",
     "model": "Qwen/Qwen4-35B-A3B",
     "model_type": "text",
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.04,
-        "output_token": 0.3
+        "input_token": 0.02,
+        "output_token": 0.15
       }
     },
     "context_window": 1048576,
@@ -12877,9 +13672,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.15,
-        "output_token": 1.875,
-        "cache_read_token": 0.0375
+        "input_token": 0.2,
+        "output_token": 2.5,
+        "cache_read_token": 0.05
       }
     },
     "context_window": 262144,
@@ -12938,7 +13733,8 @@
     "max_output_tokens": 131072,
     "supports_caching": true,
     "supports_reasoning": true,
-    "supports_function_calling": true
+    "supports_function_calling": true,
+    "supports_response_schema": true
   },
   {
     "provider": "huggingface",
@@ -12947,9 +13743,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.14,
-        "output_token": 0.28,
-        "cache_read_token": 0.0028
+        "input_token": 0.126,
+        "output_token": 0.252,
+        "cache_read_token": 0.0027
       }
     },
     "context_window": 1048576,
@@ -12967,9 +13763,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.387,
-        "output_token": 0.783,
-        "cache_read_token": 0.0032
+        "input_token": 0.3655,
+        "output_token": 0.7395,
+        "cache_read_token": 0.0031
       }
     },
     "context_window": 1048576,
@@ -12995,7 +13791,8 @@
     "context_window": 163840,
     "max_output_tokens": 32768,
     "supports_caching": true,
-    "supports_reasoning": true
+    "supports_reasoning": true,
+    "supports_response_schema": true
   },
   {
     "provider": "huggingface",
@@ -13020,14 +13817,15 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 1.0,
-        "output_token": 2.625,
-        "cache_read_token": 0.02
+        "input_token": 0.67,
+        "output_token": 1.7588,
+        "cache_read_token": 0.0134
       }
     },
     "context_window": 131072,
     "max_output_tokens": 131072,
-    "supports_caching": true
+    "supports_caching": true,
+    "supports_response_schema": true
   },
   {
     "provider": "huggingface",
@@ -13064,7 +13862,8 @@
     "max_output_tokens": 65536,
     "supports_caching": true,
     "supports_reasoning": true,
-    "supports_function_calling": true
+    "supports_function_calling": true,
+    "supports_response_schema": true
   },
   {
     "provider": "huggingface",
@@ -13132,7 +13931,7 @@
       "currency": "USD",
       "units": {
         "input_token": 0.89,
-        "output_token": 1.5069,
+        "output_token": 1.5016,
         "cache_read_token": 0.2
       }
     },
@@ -13169,9 +13968,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.15,
-        "output_token": 0.2,
-        "cache_read_token": 0.02
+        "input_token": 0.05,
+        "output_token": 0.24,
+        "cache_read_token": 0.018
       }
     },
     "context_window": 1048576,
@@ -13189,9 +13988,29 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.08,
+        "input_token": 0.051,
+        "output_token": 0.25,
+        "cache_read_token": 0.0021
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 384000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "huggingface",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.02,
         "output_token": 0.1,
-        "cache_read_token": 0.006
+        "cache_read_token": 0.018
       }
     },
     "context_window": 1048576,
@@ -13209,8 +14028,8 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.2,
-        "output_token": 0.9
+        "input_token": 0.1,
+        "output_token": 0.45
       }
     },
     "context_window": 128000,
@@ -13290,9 +14109,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.0675,
-        "output_token": 0.2025,
-        "cache_read_token": 0.0338
+        "input_token": 0.0638,
+        "output_token": 0.1913,
+        "cache_read_token": 0.0319
       }
     },
     "context_window": 262144,
@@ -13310,9 +14129,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.34,
-        "output_token": 0.1,
-        "cache_read_token": 0.1
+        "input_token": 0.108,
+        "output_token": 0.324,
+        "cache_read_token": 0.09
       }
     },
     "context_window": 262144,
@@ -13341,44 +14160,6 @@
     "supports_reasoning": true,
     "supports_function_calling": true,
     "supports_response_schema": true
-  },
-  {
-    "provider": "huggingface",
-    "model": "inclusionAI/Ling-3.0-flash",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.06,
-        "output_token": 0.18,
-        "cache_read_token": 0.012
-      }
-    },
-    "context_window": 131072,
-    "max_output_tokens": 32768,
-    "supports_caching": true,
-    "supports_reasoning": true,
-    "supports_function_calling": true
-  },
-  {
-    "provider": "huggingface",
-    "model": "inclusionAI/Ling-3.0-flash-VL",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.06,
-        "output_token": 0.18,
-        "cache_read_token": 0.012
-      }
-    },
-    "context_window": 131072,
-    "max_output_tokens": 32768,
-    "supports_caching": true,
-    "supports_reasoning": true,
-    "supports_function_calling": true,
-    "supports_response_schema": true,
-    "supports_vision": true
   },
   {
     "provider": "huggingface",
@@ -13514,14 +14295,34 @@
   },
   {
     "provider": "huggingface",
+    "model": "meta-models/Muse-Glimmer-1.5-30B",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.3,
+        "output_token": 1.2,
+        "cache_read_token": 0.04
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 1048576,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "huggingface",
     "model": "meta-models/Muse-Glimmer-30B",
     "model_type": "text",
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.25,
-        "output_token": 1.1,
-        "cache_read_token": 0.03
+        "input_token": 0.3,
+        "output_token": 1.2,
+        "cache_read_token": 0.04
       }
     },
     "context_window": 131072,
@@ -13589,21 +14390,63 @@
   },
   {
     "provider": "huggingface",
+    "model": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.105,
+        "output_token": 0.3,
+        "cache_read_token": 0.0125
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 262144,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "huggingface",
+    "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.0525,
+        "output_token": 0.15,
+        "cache_read_token": 0.0063
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 262144,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "huggingface",
     "model": "moonshotai/Kimi-K2.5",
     "model_type": "text",
     "rates": {
       "currency": "USD",
       "units": {
         "input_token": 0.6,
-        "output_token": 3.0
+        "output_token": 3.0,
+        "cache_read_token": 0.1
       }
     },
     "context_window": 262144,
     "max_output_tokens": 262144,
+    "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
-    "supports_vision": true,
-    "supports_video_input": true
+    "supports_response_schema": true,
+    "supports_vision": true
   },
   {
     "provider": "huggingface",
@@ -13622,6 +14465,7 @@
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
+    "supports_response_schema": true,
     "supports_vision": true
   },
   {
@@ -13651,9 +14495,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.45,
-        "output_token": 3.5,
-        "cache_read_token": 0.3
+        "input_token": 1.5,
+        "output_token": 7.5,
+        "cache_read_token": 0.15
       }
     },
     "context_window": 1048576,
@@ -13671,9 +14515,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 1.0,
-        "output_token": 5.0,
-        "cache_read_token": 0.1
+        "input_token": 0.95,
+        "output_token": 4.96,
+        "cache_read_token": 0.082
       }
     },
     "context_window": 1048576,
@@ -13727,9 +14571,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.3,
-        "output_token": 1.2,
-        "cache_read_token": 0.06
+        "input_token": 0.25,
+        "output_token": 2.0,
+        "cache_read_token": 0.1
       }
     },
     "context_window": 262144,
@@ -13751,7 +14595,7 @@
         "cache_read_token": 0.005
       }
     },
-    "context_window": 1048576,
+    "context_window": 262144,
     "max_output_tokens": 262144,
     "supports_caching": true,
     "supports_reasoning": true,
@@ -13840,9 +14684,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.25,
-        "output_token": 1.0,
-        "cache_read_token": 0.05
+        "input_token": 0.125,
+        "output_token": 0.4,
+        "cache_read_token": 0.015
       }
     },
     "context_window": 1048576,
@@ -13985,7 +14829,8 @@
     "context_window": 131072,
     "max_output_tokens": 131072,
     "supports_caching": true,
-    "supports_reasoning": true
+    "supports_reasoning": true,
+    "supports_response_schema": true
   },
   {
     "provider": "huggingface",
@@ -14021,7 +14866,8 @@
     "max_output_tokens": 131072,
     "supports_caching": true,
     "supports_reasoning": true,
-    "supports_function_calling": true
+    "supports_function_calling": true,
+    "supports_response_schema": true
   },
   {
     "provider": "huggingface",
@@ -14037,7 +14883,8 @@
     "context_window": 131072,
     "max_output_tokens": 128000,
     "supports_reasoning": true,
-    "supports_function_calling": true
+    "supports_function_calling": true,
+    "supports_response_schema": true
   },
   {
     "provider": "huggingface",
@@ -14098,9 +14945,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.0356,
-        "output_token": 0.0815,
-        "cache_read_token": 0.03
+        "input_token": 0.042,
+        "output_token": 0.184,
+        "cache_read_token": 0.041
       }
     },
     "context_window": 1048576,
@@ -14110,6 +14957,25 @@
     "supports_function_calling": true,
     "supports_response_schema": true,
     "supports_vision": true
+  },
+  {
+    "provider": "huggingface",
+    "model": "zai-org/GLM-5.4",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 1.2,
+        "output_token": 4.0,
+        "cache_read_token": 0.22
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 131072,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true
   },
   {
     "provider": "mistral",
@@ -14312,6 +15178,48 @@
   },
   {
     "provider": "mistral",
+    "model": "mistral-5-flash",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.21,
+        "output_token": 0.6,
+        "cache_read_token": 0.025
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 256000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_pdf_input": true
+  },
+  {
+    "provider": "mistral",
+    "model": "mistral-5-nano",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.105,
+        "output_token": 0.3,
+        "cache_read_token": 0.0125
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 256000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_pdf_input": true
+  },
+  {
+    "provider": "mistral",
     "model": "mistral-large-2512",
     "model_type": "text",
     "rates": {
@@ -14470,11 +15378,13 @@
       "currency": "USD",
       "units": {
         "input_token": 0.1,
-        "output_token": 0.3
+        "output_token": 0.3,
+        "cache_read_token": 0.01
       }
     },
     "context_window": 32768,
     "max_output_tokens": 32000,
+    "supports_caching": true,
     "supports_function_calling": true,
     "supports_response_schema": true,
     "supports_pdf_input": true,
@@ -14488,11 +15398,13 @@
       "currency": "USD",
       "units": {
         "input_token": 0.1,
-        "output_token": 0.3
+        "output_token": 0.3,
+        "cache_read_token": 0.01
       }
     },
     "context_window": 32768,
     "max_output_tokens": 32000,
+    "supports_caching": true,
     "supports_function_calling": true,
     "supports_response_schema": true,
     "supports_pdf_input": true,
@@ -14547,7 +15459,7 @@
       "units": {
         "input_token": 1.4,
         "output_token": 4.4,
-        "cache_read_token": 0.14
+        "cache_read_token": 0.18
       }
     },
     "context_window": 1048576,
@@ -15329,6 +16241,26 @@
   {
     "provider": "novita",
     "model": "deepseek/deepseek-v4.1-flash-1017",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.3,
+        "output_token": 1.2,
+        "cache_read_token": 0.006
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 393216,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "novita",
+    "model": "deepseek/deepseek-v4.1-flash-1214",
     "model_type": "text",
     "rates": {
       "currency": "USD",
@@ -16700,19 +17632,25 @@
     "supports_video_input": true
   },
   {
-    "provider": "nvidia",
-    "model": "google/google-paligemma",
+    "provider": "novita",
+    "model": "zai-org/glm-5.4",
     "model_type": "text",
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.0,
-        "output_token": 0.0
+        "input_token": 1.4,
+        "output_token": 4.4,
+        "cache_read_token": 0.26
       }
     },
-    "context_window": 8192,
-    "max_output_tokens": 8192,
-    "supports_vision": true
+    "context_window": 1048576,
+    "max_output_tokens": 131072,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_video_input": true
   },
   {
     "provider": "nvidia",
@@ -16732,24 +17670,6 @@
     "supports_response_schema": true,
     "supports_vision": true,
     "supports_video_input": true
-  },
-  {
-    "provider": "nvidia",
-    "model": "mistralai/mistral-large-4-1t-a52b",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.0,
-        "output_token": 0.0
-      }
-    },
-    "context_window": 262144,
-    "max_output_tokens": 262144,
-    "supports_reasoning": true,
-    "supports_function_calling": true,
-    "supports_response_schema": true,
-    "supports_vision": true
   },
   {
     "provider": "nvidia",
@@ -16786,21 +17706,6 @@
   },
   {
     "provider": "nvidia",
-    "model": "nvidia/bevformer",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.0,
-        "output_token": 0.0
-      }
-    },
-    "context_window": 128000,
-    "max_output_tokens": 8192,
-    "supports_video_input": true
-  },
-  {
-    "provider": "nvidia",
     "model": "nvidia/ising-calibration-1.5-31b",
     "model_type": "text",
     "rates": {
@@ -16825,7 +17730,7 @@
         "output_token": 0.0
       }
     },
-    "context_window": 128000,
+    "context_window": 8192,
     "max_output_tokens": 4096
   },
   {
@@ -16884,22 +17789,6 @@
   },
   {
     "provider": "nvidia",
-    "model": "nvidia/nemotron-3.5-content-safety",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.0,
-        "output_token": 0.0
-      }
-    },
-    "context_window": 131072,
-    "max_output_tokens": 8192,
-    "supports_reasoning": true,
-    "supports_vision": true
-  },
-  {
-    "provider": "nvidia",
     "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
     "model_type": "text",
     "rates": {
@@ -16909,8 +17798,8 @@
         "output_token": 0.0
       }
     },
-    "context_window": 262144,
-    "max_output_tokens": 262144,
+    "context_window": 1048576,
+    "max_output_tokens": 1048576,
     "supports_reasoning": true,
     "supports_function_calling": true,
     "supports_response_schema": true
@@ -16927,9 +17816,10 @@
       }
     },
     "context_window": 1048576,
-    "max_output_tokens": 8192,
+    "max_output_tokens": 131072,
     "supports_reasoning": true,
     "supports_function_calling": true,
+    "supports_response_schema": true,
     "supports_vision": true,
     "supports_video_input": true
   },
@@ -16949,36 +17839,6 @@
   },
   {
     "provider": "nvidia",
-    "model": "nvidia/sparsedrive",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.0,
-        "output_token": 0.0
-      }
-    },
-    "context_window": 128000,
-    "max_output_tokens": 8192,
-    "supports_video_input": true
-  },
-  {
-    "provider": "nvidia",
-    "model": "nvidia/streampetr",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.0,
-        "output_token": 0.0
-      }
-    },
-    "context_window": 128000,
-    "max_output_tokens": 8192,
-    "supports_video_input": true
-  },
-  {
-    "provider": "nvidia",
     "model": "nvidia/synthetic-video-detector",
     "model_type": "text",
     "rates": {
@@ -16990,21 +17850,6 @@
     },
     "max_output_tokens": 4096,
     "supports_video_input": true
-  },
-  {
-    "provider": "nvidia",
-    "model": "openai/whisper-large-v3",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.0,
-        "output_token": 0.0
-      }
-    },
-    "context_window": 448,
-    "max_output_tokens": 448,
-    "supports_audio_input": true
   },
   {
     "provider": "nvidia",
@@ -17020,7 +17865,26 @@
     "context_window": 262144,
     "max_output_tokens": 16384,
     "supports_reasoning": true,
-    "supports_function_calling": true
+    "supports_function_calling": true,
+    "supports_response_schema": true
+  },
+  {
+    "provider": "nvidia",
+    "model": "qwen/qwen4-35b-a3b",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.0,
+        "output_token": 0.0
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 1048576,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
   },
   {
     "provider": "nvidia",
@@ -17583,6 +18447,25 @@
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true
+  },
+  {
+    "provider": "ollama",
+    "model": "nemotron-3.5-super",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.19,
+        "output_token": 0.63,
+        "cache_read_token": 0.025
+      }
+    },
+    "context_window": 262144,
+    "max_output_tokens": 8192,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_vision": true
   },
   {
     "provider": "openai",
@@ -19445,42 +20328,10 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": {
-          "rate": 5.0,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 10.0
-            }
-          ]
-        },
-        "output_token": {
-          "rate": 25.0,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 37.5
-            }
-          ]
-        },
-        "cache_write_token": {
-          "rate": 6.25,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 12.5
-            }
-          ]
-        },
-        "cache_read_token": {
-          "rate": 0.5,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 1.0
-            }
-          ]
-        }
+        "input_token": 5.0,
+        "output_token": 25.0,
+        "cache_write_token": 6.25,
+        "cache_read_token": 0.5
       }
     },
     "context_window": 1000000,
@@ -19499,42 +20350,10 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": {
-          "rate": 5.0,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 10.0
-            }
-          ]
-        },
-        "output_token": {
-          "rate": 25.0,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 37.5
-            }
-          ]
-        },
-        "cache_write_token": {
-          "rate": 6.25,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 12.5
-            }
-          ]
-        },
-        "cache_read_token": {
-          "rate": 0.5,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 1.0
-            }
-          ]
-        }
+        "input_token": 5.0,
+        "output_token": 25.0,
+        "cache_write_token": 6.25,
+        "cache_read_token": 0.5
       }
     },
     "context_window": 1000000,
@@ -19614,47 +20433,37 @@
   },
   {
     "provider": "openrouter",
+    "model": "anthropic/claude-opus-5.6",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 4.0,
+        "output_token": 20.0,
+        "cache_write_token": 5.0,
+        "cache_read_token": 0.2
+      }
+    },
+    "context_window": 1000000,
+    "max_output_tokens": 128000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_pdf_input": true
+  },
+  {
+    "provider": "openrouter",
     "model": "anthropic/claude-sonnet-4.5",
     "model_type": "text",
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": {
-          "rate": 3.0,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 6.0
-            }
-          ]
-        },
-        "output_token": {
-          "rate": 15.0,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 22.5
-            }
-          ]
-        },
-        "cache_write_token": {
-          "rate": 3.75,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 7.5
-            }
-          ]
-        },
-        "cache_read_token": {
-          "rate": 0.3,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 0.6
-            }
-          ]
-        }
+        "input_token": 3.0,
+        "output_token": 15.0,
+        "cache_write_token": 3.75,
+        "cache_read_token": 0.3
       }
     },
     "context_window": 1000000,
@@ -19673,42 +20482,10 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": {
-          "rate": 3.0,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 6.0
-            }
-          ]
-        },
-        "output_token": {
-          "rate": 15.0,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 22.5
-            }
-          ]
-        },
-        "cache_write_token": {
-          "rate": 3.75,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 7.5
-            }
-          ]
-        },
-        "cache_read_token": {
-          "rate": 0.3,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 0.6
-            }
-          ]
-        }
+        "input_token": 3.0,
+        "output_token": 15.0,
+        "cache_write_token": 3.75,
+        "cache_read_token": 0.3
       }
     },
     "context_window": 1000000,
@@ -19745,6 +20522,28 @@
   {
     "provider": "openrouter",
     "model": "anthropic/claude-sonnet-5.5",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 2.0,
+        "output_token": 10.0,
+        "cache_write_token": 2.5,
+        "cache_read_token": 0.1
+      }
+    },
+    "context_window": 1000000,
+    "max_output_tokens": 128000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_pdf_input": true
+  },
+  {
+    "provider": "openrouter",
+    "model": "anthropic/claude-sonnet-5.6",
     "model_type": "text",
     "rates": {
       "currency": "USD",
@@ -19916,8 +20715,8 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.2,
-        "output_token": 0.9
+        "input_token": 0.1,
+        "output_token": 0.45
       }
     },
     "context_window": 128000,
@@ -20014,12 +20813,12 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.32,
-        "output_token": 0.89
+        "input_token": 0.2574,
+        "output_token": 1.0287
       }
     },
     "context_window": 163840,
-    "max_output_tokens": 16384,
+    "max_output_tokens": 16000,
     "supports_function_calling": true,
     "supports_response_schema": true
   },
@@ -20101,13 +20900,13 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.28,
-        "output_token": 0.42,
-        "cache_read_token": 0.028
+        "input_token": 0.26,
+        "output_token": 0.38,
+        "cache_read_token": 0.13
       }
     },
     "context_window": 163840,
-    "max_output_tokens": 65536,
+    "max_output_tokens": 64000,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -20196,7 +20995,7 @@
       "currency": "USD",
       "units": {
         "input_token": 0.89,
-        "output_token": 1.5069,
+        "output_token": 1.5016,
         "cache_read_token": 0.2
       }
     },
@@ -20214,9 +21013,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.55,
-        "output_token": 2.0,
-        "cache_read_token": 0.3
+        "input_token": 0.66,
+        "output_token": 1.98,
+        "cache_read_token": 0.022
       }
     },
     "context_window": 1048576,
@@ -20233,13 +21032,13 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.14,
-        "output_token": 0.42,
-        "cache_read_token": 0.0042
+        "input_token": 0.13,
+        "output_token": 0.59,
+        "cache_read_token": 0.002
       }
     },
     "context_window": 1048576,
-    "max_output_tokens": 393216,
+    "max_output_tokens": 384000,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -20253,13 +21052,33 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.15,
-        "output_token": 0.6,
-        "cache_read_token": 0.003
+        "input_token": 0.098,
+        "output_token": 0.294,
+        "cache_read_token": 0.0029
       }
     },
     "context_window": 1048576,
     "max_output_tokens": 393216,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "openrouter",
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.02,
+        "output_token": 0.1,
+        "cache_read_token": 0.018
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 384000,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -20800,7 +21619,6 @@
       "units": {
         "input_token": 4.0,
         "output_token": 20.0,
-        "cache_write_token": 0.375,
         "cache_read_token": 0.2,
         "audio_input_token": 4.0
       }
@@ -20825,7 +21643,6 @@
       "units": {
         "input_token": 4.0,
         "output_token": 20.0,
-        "cache_write_token": 0.375,
         "cache_read_token": 0.2,
         "audio_input_token": 4.0
       }
@@ -20850,7 +21667,6 @@
       "units": {
         "input_token": 1.5,
         "output_token": 7.5,
-        "cache_write_token": 0.0833,
         "cache_read_token": 0.075,
         "audio_input_token": 1.5
       }
@@ -20875,9 +21691,32 @@
       "units": {
         "input_token": 3.0,
         "output_token": 15.0,
-        "cache_write_token": 0.0833,
         "cache_read_token": 0.15,
         "audio_input_token": 3.0
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 65536,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_pdf_input": true,
+    "supports_audio_input": true,
+    "supports_video_input": true
+  },
+  {
+    "provider": "openrouter",
+    "model": "google/gemini-helium",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 1.5,
+        "output_token": 7.5,
+        "cache_read_token": 0.075,
+        "audio_input_token": 1.5
       }
     },
     "context_window": 1048576,
@@ -21032,9 +21871,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.0675,
-        "output_token": 0.2025,
-        "cache_read_token": 0.0338
+        "input_token": 0.075,
+        "output_token": 0.225,
+        "cache_read_token": 0.0375
       }
     },
     "context_window": 262144,
@@ -21099,6 +21938,22 @@
   },
   {
     "provider": "openrouter",
+    "model": "google/lyria-4",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.0,
+        "output_token": 0.0
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 65536,
+    "supports_audio_input": true,
+    "supports_audio_output": true
+  },
+  {
+    "provider": "openrouter",
     "model": "gryphe/mythomax-l2-13b",
     "model_type": "text",
     "rates": {
@@ -21133,54 +21988,14 @@
   },
   {
     "provider": "openrouter",
-    "model": "inclusionai/ling-3.0-flash",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.021,
-        "output_token": 0.063,
-        "cache_read_token": 0.0042
-      }
-    },
-    "context_window": 262144,
-    "max_output_tokens": 32768,
-    "supports_caching": true,
-    "supports_reasoning": true,
-    "supports_function_calling": true,
-    "supports_response_schema": true
-  },
-  {
-    "provider": "openrouter",
-    "model": "inclusionai/ling-3.0-flash-vl",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.06,
-        "output_token": 0.18,
-        "cache_read_token": 0.012
-      }
-    },
-    "context_window": 131072,
-    "max_output_tokens": 32768,
-    "supports_caching": true,
-    "supports_reasoning": true,
-    "supports_function_calling": true,
-    "supports_response_schema": true,
-    "supports_vision": true,
-    "supports_video_input": true
-  },
-  {
-    "provider": "openrouter",
     "model": "inclusionai/ling-3.1-flash",
     "model_type": "text",
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.3,
-        "output_token": 0.9,
-        "cache_read_token": 0.06
+        "input_token": 0.075,
+        "output_token": 0.225,
+        "cache_read_token": 0.015
       }
     },
     "context_window": 1048576,
@@ -21282,6 +22097,21 @@
     "max_output_tokens": 8192,
     "supports_caching": true,
     "supports_response_schema": true
+  },
+  {
+    "provider": "openrouter",
+    "model": "juice/juice-1",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 4.0,
+        "output_token": 22.0
+      }
+    },
+    "context_window": 32000,
+    "max_output_tokens": 32000,
+    "supports_vision": true
   },
   {
     "provider": "openrouter",
@@ -21466,7 +22296,6 @@
       "units": {
         "input_token": 0.1,
         "output_token": 0.5,
-        "cache_write_token": 0.125,
         "cache_read_token": 0.004
       }
     },
@@ -21483,23 +22312,46 @@
   },
   {
     "provider": "openrouter",
-    "model": "meta/muse-ember-1.1:free",
+    "model": "meta/muse-ember-1.1",
     "model_type": "text",
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.0,
-        "output_token": 0.0
+        "input_token": 0.07,
+        "output_token": 0.35,
+        "cache_read_token": 0.002
       }
     },
     "context_window": 1048576,
     "max_output_tokens": 524288,
+    "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
     "supports_response_schema": true,
     "supports_vision": true,
     "supports_pdf_input": true,
     "supports_audio_input": true,
+    "supports_video_input": true
+  },
+  {
+    "provider": "openrouter",
+    "model": "meta/muse-glimmer-1.5",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.3,
+        "output_token": 1.2,
+        "cache_read_token": 0.04
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 1048576,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
     "supports_video_input": true
   },
   {
@@ -21568,28 +22420,6 @@
   },
   {
     "provider": "openrouter",
-    "model": "meta/muse-spark-1.2-contributor",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.1,
-        "output_token": 0.2,
-        "cache_read_token": 0.002
-      }
-    },
-    "context_window": 1048576,
-    "max_output_tokens": 943718,
-    "supports_caching": true,
-    "supports_reasoning": true,
-    "supports_function_calling": true,
-    "supports_response_schema": true,
-    "supports_vision": true,
-    "supports_pdf_input": true,
-    "supports_video_input": true
-  },
-  {
-    "provider": "openrouter",
     "model": "meta/muse-spark-1.3",
     "model_type": "text",
     "rates": {
@@ -21602,28 +22432,6 @@
     },
     "context_window": 1048576,
     "max_output_tokens": 131072,
-    "supports_caching": true,
-    "supports_reasoning": true,
-    "supports_function_calling": true,
-    "supports_response_schema": true,
-    "supports_vision": true,
-    "supports_pdf_input": true,
-    "supports_video_input": true
-  },
-  {
-    "provider": "openrouter",
-    "model": "meta/muse-spark-1.3-contributor",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.1,
-        "output_token": 0.2,
-        "cache_read_token": 0.002
-      }
-    },
-    "context_window": 1048576,
-    "max_output_tokens": 943718,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -21782,11 +22590,12 @@
         "cache_read_token": 0.05
       }
     },
-    "context_window": 1000000,
-    "max_output_tokens": 524288,
+    "context_window": 1048576,
+    "max_output_tokens": 262144,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
+    "supports_response_schema": true,
     "supports_vision": true,
     "supports_video_input": true
   },
@@ -21862,6 +22671,46 @@
     "context_window": 262144,
     "max_output_tokens": 209715,
     "supports_caching": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "openrouter",
+    "model": "mistralai/mistral-5-flash",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.084,
+        "output_token": 0.24,
+        "cache_read_token": 0.01
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 262144,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "openrouter",
+    "model": "mistralai/mistral-5-nano",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.042,
+        "output_token": 0.12,
+        "cache_read_token": 0.005
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 262144,
+    "supports_caching": true,
+    "supports_reasoning": true,
     "supports_function_calling": true,
     "supports_response_schema": true,
     "supports_vision": true
@@ -22052,9 +22901,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.5,
-        "output_token": 2.5,
-        "cache_read_token": 0.15
+        "input_token": 0.6,
+        "output_token": 3.0,
+        "cache_read_token": 0.1
       }
     },
     "context_window": 262144,
@@ -22112,9 +22961,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 1.5,
-        "output_token": 7.5,
-        "cache_read_token": 0.15
+        "input_token": 0.192,
+        "output_token": 15.9,
+        "cache_read_token": 0.182
       }
     },
     "context_window": 1048576,
@@ -22133,13 +22982,13 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.253,
-        "output_token": 8.1,
-        "cache_read_token": 0.18
+        "input_token": 0.3,
+        "output_token": 8.0,
+        "cache_read_token": 0.15
       }
     },
     "context_window": 1048576,
-    "max_output_tokens": 770000,
+    "max_output_tokens": 1048576,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -22198,40 +23047,23 @@
   },
   {
     "provider": "openrouter",
-    "model": "nousresearch/hermes-4-405b",
+    "model": "nex-agi/nex-ic",
     "model_type": "text",
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 1.0,
-        "output_token": 3.0,
-        "cache_read_token": 0.2
-      }
-    },
-    "context_window": 131072,
-    "max_output_tokens": 117964,
-    "supports_caching": true,
-    "supports_reasoning": true,
-    "supports_response_schema": true
-  },
-  {
-    "provider": "openrouter",
-    "model": "nvidia/nemotron-3-nano-30b-a3b",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.06,
-        "output_token": 0.24,
+        "input_token": 0.6,
+        "output_token": 2.4,
         "cache_read_token": 0.012
       }
     },
     "context_window": 262144,
-    "max_output_tokens": 262144,
+    "max_output_tokens": 235929,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
-    "supports_response_schema": true
+    "supports_response_schema": true,
+    "supports_vision": true
   },
   {
     "provider": "openrouter",
@@ -22295,12 +23127,12 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.05,
-        "output_token": 0.16,
-        "cache_read_token": 0.01
+        "input_token": 0.025,
+        "output_token": 0.1,
+        "cache_read_token": 0.005
       }
     },
-    "context_window": 1048576,
+    "context_window": 262144,
     "max_output_tokens": 262144,
     "supports_caching": true,
     "supports_reasoning": true,
@@ -24247,7 +25079,10 @@
     "model": "openrouter/pareto-code",
     "model_type": "text",
     "context_window": 2000000,
-    "max_output_tokens": 200000
+    "max_output_tokens": 200000,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true
   },
   {
     "provider": "openrouter",
@@ -24384,6 +25219,25 @@
     "max_output_tokens": 115200,
     "supports_reasoning": true,
     "supports_vision": true
+  },
+  {
+    "provider": "openrouter",
+    "model": "prime-intellect/intellect-4",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.1,
+        "output_token": 0.4,
+        "cache_read_token": 0.01
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 131072,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true
   },
   {
     "provider": "openrouter",
@@ -24548,12 +25402,14 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.09,
-        "output_token": 0.55
+        "input_token": 0.14,
+        "output_token": 0.8,
+        "cache_read_token": 0.05
       }
     },
     "context_window": 262144,
     "max_output_tokens": 16384,
+    "supports_caching": true,
     "supports_function_calling": true,
     "supports_response_schema": true
   },
@@ -24750,13 +25606,13 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.2,
-        "output_token": 0.88,
-        "cache_read_token": 0.11
+        "input_token": 0.21,
+        "output_token": 1.9,
+        "cache_read_token": 0.1
       }
     },
     "context_window": 262144,
-    "max_output_tokens": 16384,
+    "max_output_tokens": 32768,
     "supports_caching": true,
     "supports_function_calling": true,
     "supports_response_schema": true,
@@ -24864,13 +25720,13 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.6,
-        "output_token": 3.6,
-        "cache_read_token": 0.12
+        "input_token": 0.45,
+        "output_token": 3.0,
+        "cache_read_token": 0.22
       }
     },
     "context_window": 262144,
-    "max_output_tokens": 64000,
+    "max_output_tokens": 81920,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -25005,13 +25861,13 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.249,
-        "output_token": 2.43,
-        "cache_read_token": 0.0946
+        "input_token": 0.45,
+        "output_token": 3.2,
+        "cache_read_token": 0.1
       }
     },
     "context_window": 262144,
-    "max_output_tokens": 65536,
+    "max_output_tokens": 32768,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -25227,38 +26083,38 @@
       "currency": "USD",
       "units": {
         "input_token": {
-          "rate": 0.2208,
+          "rate": 0.32,
           "tiers": [
             {
               "above": 256000,
-              "rate": 0.6608
+              "rate": 0.96
             }
           ]
         },
         "output_token": {
-          "rate": 0.8808,
+          "rate": 1.28,
           "tiers": [
             {
               "above": 256000,
-              "rate": 2.6408
+              "rate": 3.84
             }
           ]
         },
         "cache_write_token": {
-          "rate": 0.2752,
+          "rate": 0.4,
           "tiers": [
             {
               "above": 256000,
-              "rate": 0.8256
+              "rate": 1.2
             }
           ]
         },
         "cache_read_token": {
-          "rate": 0.0448,
+          "rate": 0.064,
           "tiers": [
             {
               "above": 256000,
-              "rate": 0.1328
+              "rate": 0.192
             }
           ]
         }
@@ -25406,14 +26262,12 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.024,
-        "output_token": 0.144,
-        "cache_read_token": 0.0012
+        "input_token": 0.02,
+        "output_token": 0.15
       }
     },
     "context_window": 1048576,
     "max_output_tokens": 65536,
-    "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
     "supports_response_schema": true,
@@ -25449,9 +26303,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.15,
-        "output_token": 1.875,
-        "cache_read_token": 0.0375
+        "input_token": 0.2,
+        "output_token": 2.5,
+        "cache_read_token": 0.05
       }
     },
     "context_window": 262144,
@@ -25485,9 +26339,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.3,
-        "output_token": 1.0,
-        "cache_read_token": 0.04
+        "input_token": 0.125,
+        "output_token": 0.4,
+        "cache_read_token": 0.015
       }
     },
     "context_window": 1048576,
@@ -25758,6 +26612,21 @@
   },
   {
     "provider": "openrouter",
+    "model": "scaledown/toolcall-fast",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.04,
+        "output_token": 0.0
+      }
+    },
+    "context_window": 100000,
+    "max_output_tokens": 90000,
+    "supports_function_calling": true
+  },
+  {
+    "provider": "openrouter",
     "model": "scaledown/toolcall:free",
     "model_type": "text",
     "rates": {
@@ -25812,6 +26681,27 @@
     "supports_response_schema": true,
     "supports_vision": true,
     "supports_video_input": true
+  },
+  {
+    "provider": "openrouter",
+    "model": "subquadratic/subq-savant-1.5",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.05,
+        "output_token": 0.25,
+        "cache_read_token": 0.005
+      }
+    },
+    "context_window": 4194304,
+    "max_output_tokens": 32768,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true,
+    "supports_pdf_input": true
   },
   {
     "provider": "openrouter",
@@ -25884,9 +26774,29 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.07,
-        "output_token": 0.281,
-        "cache_read_token": 0.003
+        "input_token": 0.035,
+        "output_token": 0.1405,
+        "cache_read_token": 0.0015
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 65536,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "openrouter",
+    "model": "tencent/hy4.1-flash",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.035,
+        "output_token": 0.1405,
+        "cache_read_token": 0.0015
       }
     },
     "context_window": 1048576,
@@ -25973,9 +26883,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.06,
-        "output_token": 0.24,
-        "cache_read_token": 0.012
+        "input_token": 0.0248,
+        "output_token": 0.099,
+        "cache_read_token": 0.0118
       }
     },
     "context_window": 1048576,
@@ -25993,8 +26903,8 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.3,
-        "output_token": 1.0,
+        "input_token": 0.15,
+        "output_token": 0.5,
         "cache_read_token": 0.03
       }
     },
@@ -26041,7 +26951,8 @@
     "context_window": 131072,
     "max_output_tokens": 32768,
     "supports_caching": true,
-    "supports_reasoning": true
+    "supports_reasoning": true,
+    "supports_response_schema": true
   },
   {
     "provider": "openrouter",
@@ -26050,9 +26961,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.01,
-        "output_token": 0.04,
-        "cache_read_token": 0.001
+        "input_token": 0.03,
+        "output_token": 0.12,
+        "cache_read_token": 0.003
       }
     },
     "context_window": 524288,
@@ -26422,6 +27333,7 @@
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
+    "supports_response_schema": true,
     "supports_vision": true,
     "supports_audio_input": true,
     "supports_video_input": true
@@ -26472,24 +27384,6 @@
   },
   {
     "provider": "openrouter",
-    "model": "z-ai/glm-4.5",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.6,
-        "output_token": 2.2,
-        "cache_read_token": 0.11
-      }
-    },
-    "context_window": 131072,
-    "max_output_tokens": 98304,
-    "supports_caching": true,
-    "supports_reasoning": true,
-    "supports_function_calling": true
-  },
-  {
-    "provider": "openrouter",
     "model": "z-ai/glm-4.5-air",
     "model_type": "text",
     "rates": {
@@ -26505,25 +27399,6 @@
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true
-  },
-  {
-    "provider": "openrouter",
-    "model": "z-ai/glm-4.5v",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.6,
-        "output_token": 1.8,
-        "cache_read_token": 0.11
-      }
-    },
-    "context_window": 65536,
-    "max_output_tokens": 16384,
-    "supports_caching": true,
-    "supports_reasoning": true,
-    "supports_function_calling": true,
-    "supports_vision": true
   },
   {
     "provider": "openrouter",
@@ -26571,9 +27446,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.6,
-        "output_token": 2.2,
-        "cache_read_token": 0.11
+        "input_token": 0.4,
+        "output_token": 1.75,
+        "cache_read_token": 0.08
       }
     },
     "context_window": 202752,
@@ -26607,35 +27482,17 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 1.0,
-        "output_token": 3.2,
-        "cache_read_token": 0.2
+        "input_token": 0.6,
+        "output_token": 1.92,
+        "cache_read_token": 0.12
       }
     },
     "context_window": 204800,
-    "max_output_tokens": 131072,
+    "max_output_tokens": 128000,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
     "supports_response_schema": true
-  },
-  {
-    "provider": "openrouter",
-    "model": "z-ai/glm-5-turbo",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 1.2,
-        "output_token": 4.0,
-        "cache_read_token": 0.24
-      }
-    },
-    "context_window": 202752,
-    "max_output_tokens": 131072,
-    "supports_caching": true,
-    "supports_reasoning": true,
-    "supports_function_calling": true
   },
   {
     "provider": "openrouter",
@@ -26644,13 +27501,13 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.9394,
-        "output_token": 2.9524,
-        "cache_read_token": 0.1745
+        "input_token": 0.966,
+        "output_token": 3.036,
+        "cache_read_token": 0.1794
       }
     },
     "context_window": 204800,
-    "max_output_tokens": 131072,
+    "max_output_tokens": 128000,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -26682,9 +27539,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.0697,
-        "output_token": 1.4,
-        "cache_read_token": 0.0689
+        "input_token": 0.0774,
+        "output_token": 1.554,
+        "cache_read_token": 0.0765
       }
     },
     "context_window": 1048576,
@@ -26701,9 +27558,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.074,
-        "output_token": 0.24,
-        "cache_read_token": 0.02
+        "input_token": 0.075,
+        "output_token": 0.25,
+        "cache_read_token": 0.015
       }
     },
     "context_window": 1048576,
@@ -26943,13 +27800,13 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.026,
-        "output_token": 0.26,
-        "cache_read_token": 0.0013
+        "input_token": 0.02,
+        "output_token": 0.1,
+        "cache_read_token": 0.018
       }
     },
     "context_window": 1048576,
-    "max_output_tokens": 384000,
+    "max_output_tokens": 943718,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -26963,9 +27820,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.5491,
-        "output_token": 1.6474,
-        "cache_read_token": 0.0175
+        "input_token": 0.66,
+        "output_token": 1.98,
+        "cache_read_token": 0.022
       }
     },
     "context_window": 1048576,
@@ -26982,13 +27839,13 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.0458,
-        "output_token": 0.27,
-        "cache_read_token": 0.035
+        "input_token": 0.06,
+        "output_token": 0.18,
+        "cache_read_token": 0.015
       }
     },
     "context_window": 1048576,
-    "max_output_tokens": 943718,
+    "max_output_tokens": 384000,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -27003,7 +27860,6 @@
       "units": {
         "input_token": 4.0,
         "output_token": 20.0,
-        "cache_write_token": 0.375,
         "cache_read_token": 0.2,
         "audio_input_token": 4.0
       }
@@ -27028,13 +27884,12 @@
       "units": {
         "input_token": 1.5,
         "output_token": 7.5,
-        "cache_write_token": 0.0833,
         "cache_read_token": 0.075,
         "audio_input_token": 1.5
       }
     },
     "context_window": 1048576,
-    "max_output_tokens": 943718,
+    "max_output_tokens": 65536,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -27046,20 +27901,19 @@
   },
   {
     "provider": "openrouter",
-    "model": "~google/gemini-hydrogen-latest",
+    "model": "~google/gemini-helium-latest",
     "model_type": "text",
     "rates": {
       "currency": "USD",
       "units": {
         "input_token": 1.5,
         "output_token": 7.5,
-        "cache_write_token": 0.0833,
         "cache_read_token": 0.075,
         "audio_input_token": 1.5
       }
     },
     "context_window": 1048576,
-    "max_output_tokens": 943718,
+    "max_output_tokens": 65536,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -27078,13 +27932,12 @@
       "units": {
         "input_token": 3.0,
         "output_token": 15.0,
-        "cache_write_token": 0.0833,
         "cache_read_token": 0.15,
         "audio_input_token": 3.0
       }
     },
     "context_window": 1048576,
-    "max_output_tokens": 65536,
+    "max_output_tokens": 943718,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -27101,34 +27954,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": {
-          "rate": 4.0,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 4.0
-            }
-          ]
-        },
-        "output_token": {
-          "rate": 20.0,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 18.0
-            }
-          ]
-        },
-        "cache_write_token": 0.375,
-        "cache_read_token": {
-          "rate": 0.2,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 0.4
-            }
-          ]
-        },
+        "input_token": 4.0,
+        "output_token": 20.0,
+        "cache_read_token": 0.2,
         "audio_input_token": 4.0
       }
     },
@@ -27171,13 +27999,13 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.253,
-        "output_token": 8.1,
-        "cache_read_token": 0.18
+        "input_token": 0.3,
+        "output_token": 8.0,
+        "cache_read_token": 0.15
       }
     },
     "context_window": 1048576,
-    "max_output_tokens": 693000,
+    "max_output_tokens": 943718,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -27448,15 +28276,6 @@
             }
           ]
         },
-        "cache_write_token": {
-          "rate": 0.0,
-          "tiers": [
-            {
-              "above": 200000,
-              "rate": 0.0
-            }
-          ]
-        },
         "cache_read_token": {
           "rate": 0.5,
           "tiers": [
@@ -27484,13 +28303,13 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.0356,
-        "output_token": 0.0815,
-        "cache_read_token": 0.03
+        "input_token": 0.075,
+        "output_token": 0.25,
+        "cache_read_token": 0.015
       }
     },
     "context_window": 1048576,
-    "max_output_tokens": 131072,
+    "max_output_tokens": 943718,
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
@@ -27505,9 +28324,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 1.2,
-        "output_token": 4.0,
-        "cache_read_token": 0.22
+        "input_token": 1.4,
+        "output_token": 4.4,
+        "cache_read_token": 0.26
       }
     },
     "context_window": 1048576,
@@ -28997,100 +29816,6 @@
   },
   {
     "provider": "together",
-    "model": "Qwen/Qwen3.6-Plus",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.5,
-        "output_token": 3.0
-      }
-    },
-    "context_window": 1000000,
-    "max_output_tokens": 65536,
-    "supports_reasoning": true,
-    "supports_function_calling": true,
-    "supports_response_schema": true
-  },
-  {
-    "provider": "together",
-    "model": "Qwen/Qwen3.7-Max",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 2.5,
-        "output_token": 7.5,
-        "cache_read_token": 0.5
-      }
-    },
-    "context_window": 1000000,
-    "max_output_tokens": 131072,
-    "supports_caching": true,
-    "supports_reasoning": true,
-    "supports_function_calling": true,
-    "supports_response_schema": true
-  },
-  {
-    "provider": "together",
-    "model": "Qwen/Qwen3.7-Plus",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.32,
-        "output_token": 1.28
-      }
-    },
-    "context_window": 1000000,
-    "max_output_tokens": 131072,
-    "supports_reasoning": true,
-    "supports_function_calling": true,
-    "supports_response_schema": true
-  },
-  {
-    "provider": "together",
-    "model": "Qwen/Qwen3.8-Flash",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.15,
-        "output_token": 0.47
-      }
-    },
-    "context_window": 1000000,
-    "max_output_tokens": 131072,
-    "supports_reasoning": true,
-    "supports_function_calling": true,
-    "supports_response_schema": true,
-    "supports_vision": true,
-    "supports_video_input": true
-  },
-  {
-    "provider": "together",
-    "model": "Qwen/Qwen4-Max",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 1.5,
-        "output_token": 4.5,
-        "cache_read_token": 0.075
-      }
-    },
-    "context_window": 1000000,
-    "max_output_tokens": 262144,
-    "supports_caching": true,
-    "supports_reasoning": true,
-    "supports_function_calling": true,
-    "supports_response_schema": true,
-    "supports_vision": true,
-    "supports_pdf_input": true,
-    "supports_video_input": true
-  },
-  {
-    "provider": "together",
     "model": "deepseek-ai/DeepSeek-V4.1-Flash",
     "model_type": "text",
     "rates": {
@@ -29159,6 +29884,66 @@
         "input_token": 0.2,
         "output_token": 0.8,
         "cache_read_token": 0.004
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 384000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "together",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.24,
+        "output_token": 0.96,
+        "cache_read_token": 0.0048
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 384000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "together",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214-fast",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.48,
+        "output_token": 1.92,
+        "cache_read_token": 0.0096
+      }
+    },
+    "context_window": 1048576,
+    "max_output_tokens": 384000,
+    "supports_caching": true,
+    "supports_reasoning": true,
+    "supports_function_calling": true,
+    "supports_response_schema": true,
+    "supports_vision": true
+  },
+  {
+    "provider": "together",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214-spot",
+    "model_type": "text",
+    "rates": {
+      "currency": "USD",
+      "units": {
+        "input_token": 0.06,
+        "output_token": 0.24,
+        "cache_read_token": 0.0012
       }
     },
     "context_window": 1048576,
@@ -29291,25 +30076,6 @@
     "supports_response_schema": true,
     "supports_vision": true,
     "supports_video_input": true
-  },
-  {
-    "provider": "together",
-    "model": "reflection/Beam-1.0-501B-A23B",
-    "model_type": "text",
-    "rates": {
-      "currency": "USD",
-      "units": {
-        "input_token": 0.4,
-        "output_token": 1.2,
-        "cache_read_token": 0.04
-      }
-    },
-    "context_window": 1048576,
-    "max_output_tokens": 131072,
-    "supports_caching": true,
-    "supports_reasoning": true,
-    "supports_function_calling": true,
-    "supports_response_schema": true
   },
   {
     "provider": "together",
@@ -29896,7 +30662,7 @@
         }
       }
     },
-    "context_window": 64000,
+    "context_window": 65536,
     "max_output_tokens": 16384,
     "supports_caching": true,
     "supports_reasoning": true,

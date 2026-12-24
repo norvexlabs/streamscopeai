@@ -2366,6 +2366,11 @@ reachability. If the 95th percentile rises while `streamscope_admin_db_pool_conn
 maximum, look for slow queries holding connections. If load is too high, add a replica where
 supported.
 
+**Audit rows lost.** The admin API writes one audit row for each change and each sign-in attempt. If
+the database does not answer, it tries again for one minute.
+`streamscope_admin_audit_rows_lost_total{trail}` counts the rows it could not store. It must stay at
+zero.
+
 **Sign-in attempts.** `streamscope_admin_auth_attempts_total{method, result}` counts each attempt
 without identifying the user, address or organisation.
 
@@ -2573,7 +2578,7 @@ levels share the same instructions.
 | Providers and queues | [UpstreamBreakersOpen](#streamscopeupstreambreakersopen), [DispatchRefusalsRising](#streamscopedispatchrefusalsrising), [DispatchWaitHigh](#streamscopedispatchwaithigh), [GuardrailScansUnread](#streamscopeguardrailscansunread), [EngineQuiet](#streamscopeenginequiet) |
 | Sessions, requests and tools | [McpSessionCapDrops](#streamscopemcpsessioncapdrops), [RequestMemoryRefusals](#streamscoperequestmemoryrefusals), [WebFetchMemoryRefusals](#streamscopewebfetchmemoryrefusals), [ProgramsRefused](#streamscopeprogramsrefused), [VendorChannelUnmatched](#streamscopevendorchannelunmatched) |
 | Resources and monitoring | [MemoryNearLimit](#streamscopememorynearlimit), [ProcessRestarting](#streamscopeprocessrestarting), [MetricsAbsent](#streamscopemetricsabsent) |
-| Control plane and sign-in | [AdminDegraded](#streamscopeadmindegraded), [AdminServerErrors](#streamscopeadminservererrors), [SignInFailuresHigh](#streamscopesigninfailureshigh), [SignInErrors](#streamscopesigninerrors), [DbPoolAcquireTimeouts](#streamscopedbpoolacquiretimeouts) |
+| Control plane and sign-in | [AdminDegraded](#streamscopeadmindegraded), [AdminServerErrors](#streamscopeadminservererrors), [SignInFailuresHigh](#streamscopesigninfailureshigh), [SignInErrors](#streamscopesigninerrors), [DbPoolAcquireTimeouts](#streamscopedbpoolacquiretimeouts), [AuditRowsLost](#streamscopeauditrowslost) |
 | Audit ingestion and gateway sync | [EdgeIngestRejected](#streamscopeedgeingestrejected), [GatewaysNotSynced](#streamscopegatewaysnotsynced) |
 | Workers and notifications | [WorkerStalled](#streamscopeworkerstalled), [AgentCallsFailing](#streamscopeagentcallsfailing), [NotificationsFailing](#streamscopenotificationsfailing), [SessionExportsGivenUp](#streamscopesessionexportsgivenup) |
 
@@ -2767,6 +2772,16 @@ availability](#streamscopedbpoolacquiretimeouts). For `oidc`, check the identity
 Requests timed out waiting for a connection. With `StreamscopeDbPoolExhausted`, every connection has
 been busy for 10 minutes. Check database reachability, queries holding connections and the load per
 replica.
+
+##### StreamscopeAuditRowsLost
+
+Something happened in the console or the portal, and its audit row was not stored. The `trail` label
+says which trail misses it: `admin`, `portal` or `security`. The admin API tries for one minute before
+it gives up.
+
+1. Check [database availability](#streamscopedbpoolacquiretimeouts).
+2. Search the admin API log for `audit row lost`. Each line gives the reason and the request ID.
+3. Find the same request ID in your reverse proxy's log if you need to know who sent the request.
 
 ##### StreamscopeEdgeIngestRejected
 

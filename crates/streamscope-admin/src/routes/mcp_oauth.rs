@@ -1640,12 +1640,6 @@ pub async fn authorize_preview(
         require_tenant_portal_session(&state.db, &tenant_slug, &headers).await?;
     // Resolved before any connection is held — see `resolve_authorize_client`.
     let client = resolve_authorize_client(&state.db, tenant_id, &body.client_id).await?;
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
-        .await
-        .map_err(|e| {
-            tracing::error!("authorize_preview: tdb: {e}");
-            super::db_read_error(&e, "the database did not answer")
-        })?;
     let proxy_origin = crate::tenant_public_url::resolve_public_url(
         &state.db,
         tenant_id,
@@ -1653,6 +1647,12 @@ pub async fn authorize_preview(
     )
     .await?;
     let issuer = surface_issuer(&state.db, tenant_id, &tenant_slug, OauthSurface::Mcp).await?;
+    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+        .await
+        .map_err(|e| {
+            tracing::error!("authorize_preview: tdb: {e}");
+            super::db_read_error(&e, "the database did not answer")
+        })?;
     let (client, vs, granted_scope) =
         match validate_authorize_request(&mut db, &proxy_origin, &body, client).await {
             Ok(resolved) => resolved,
@@ -1733,12 +1733,6 @@ pub async fn authorize_deny(
     let (_portal, tenant_id) =
         require_tenant_portal_session(&state.db, &tenant_slug, &headers).await?;
     let client = resolve_authorize_client(&state.db, tenant_id, &body.client_id).await?;
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
-        .await
-        .map_err(|e| {
-            tracing::error!("authorize_deny: tdb: {e}");
-            super::db_read_error(&e, "the database did not answer")
-        })?;
     let proxy_origin = crate::tenant_public_url::resolve_public_url(
         &state.db,
         tenant_id,
@@ -1746,6 +1740,12 @@ pub async fn authorize_deny(
     )
     .await?;
     let issuer = surface_issuer(&state.db, tenant_id, &tenant_slug, OauthSurface::Mcp).await?;
+    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+        .await
+        .map_err(|e| {
+            tracing::error!("authorize_deny: tdb: {e}");
+            super::db_read_error(&e, "the database did not answer")
+        })?;
 
     // Either outcome of validation proves the redirect URI belongs to this
     // client's registration — a `Redirect` rejection is this server saying
@@ -1802,12 +1802,6 @@ pub async fn authorize_approve(
         require_tenant_portal_session(&state.db, &tenant_slug, &headers).await?;
     // Resolved before any connection is held — see `resolve_authorize_client`.
     let client = resolve_authorize_client(&state.db, tenant_id, &body.client_id).await?;
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
-        .await
-        .map_err(|e| {
-            tracing::error!("authorize_approve: tdb: {e}");
-            super::db_read_error(&e, "the database did not answer")
-        })?;
     let proxy_origin = crate::tenant_public_url::resolve_public_url(
         &state.db,
         tenant_id,
@@ -1820,6 +1814,12 @@ pub async fn authorize_approve(
     // returns a code minted by a different one. Resolved up front because an
     // error redirect has to carry the same `iss` a success would.
     let issuer = surface_issuer(&state.db, tenant_id, &tenant_slug, OauthSurface::Mcp).await?;
+    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+        .await
+        .map_err(|e| {
+            tracing::error!("authorize_approve: tdb: {e}");
+            super::db_read_error(&e, "the database did not answer")
+        })?;
 
     // A request that validated at preview can stop validating before the user
     // clicks Approve — a virtual server flipped out of spec-OAuth, a CIMD
@@ -2154,7 +2154,10 @@ pub async fn register_dynamic_client(
         Some(validated) => {
             // Freshen the trusted-CA cache first, for the same per-replica
             // reason `resolve_authorize_client` does.
-            crate::custom_ca::refresh_from_db(&state.db).await;
+            crate::custom_ca::refresh_from_conn(db.conn()).await;
+            // The document is on another company's server: no connection is held while
+            // it is fetched.
+            drop(db);
             let resolved = resolve_cimd_document(validated.as_str()).await?.redirect_uris;
             if resolved.is_empty() {
                 return Err(OauthError::new(
@@ -2162,6 +2165,10 @@ pub async fn register_dynamic_client(
                     "CIMD document had no redirect_uris",
                 ));
             }
+            db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id)).await.map_err(|e| {
+                tracing::error!("register_dynamic_client: tdb after the document: {e}");
+                super::db_read_error(&e, "the database did not answer")
+            })?;
             Some(validated.to_string())
         }
         None => None,

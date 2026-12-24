@@ -127,7 +127,6 @@ pub fn prepare(spec: &mut LaunchSpec, agent: Option<&AgentProfile>, host: &Host)
                 seed(&first.join(file), key)?;
             }
         }
-        spec.args.splice(0..0, agent.windows_args.iter().map(|a| a.to_string()));
     }
     let tool_files = reach_tools(spec, host, &mut dirs)?;
     trust_in_git(spec)?;
@@ -991,14 +990,13 @@ mod tests {
     }
 
     #[test]
-    fn codex_gets_its_home_and_its_own_sandbox_off_before_the_users_arguments() {
+    fn codex_gets_its_home() {
         let (profile, mut spec) = setup("codex", "codex", &[]);
         let dirs = run(&mut spec, &profile);
         let folder = profile.join(".codex");
         assert!(folder.is_dir());
         assert_eq!(spec.env[0], ("CODEX_HOME".to_string(), folder.to_string_lossy().into_owned()));
         assert_eq!(dirs.state, vec![folder.clone()]);
-        assert_eq!(spec.args, ["-c", "sandbox_mode=danger-full-access", "--resume"]);
         // No seed for Codex.
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&profile);

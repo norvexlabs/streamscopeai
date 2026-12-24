@@ -2521,6 +2521,11 @@ pub struct ConversationResponse {
     /// the caller may see.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_session_id: Option<Uuid>,
+    /// The run it belongs to; absent when its latest turn was sent outside one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<SessionRun>,
+    /// The distinct badge codes its LLM turns carried, as in the Sessions list.
+    pub badge_codes: Vec<streamscope_core::audit::AuditBadgeCode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2805,6 +2810,8 @@ pub async fn get_session_conversation_impl(
         app_id: session_app_id,
         identity: session_identity,
         client_session: client_session_id,
+        run,
+        badge_codes,
     } = session_row.unwrap_or_default();
 
     // 2. Collect all unique message hashes across all turns
@@ -3028,6 +3035,8 @@ pub async fn get_session_conversation_impl(
             link: link.clone(),
             links: links.clone(),
             client_session_id,
+            run,
+            badge_codes,
             key_name: key_name.clone(),
             key_prefix: key_prefix.clone(),
             workspace_name: workspace_name.clone(),
@@ -3589,6 +3598,8 @@ pub async fn get_session_conversation_impl(
             link,
             links,
             client_session_id,
+            run,
+            badge_codes,
             key_name,
             key_prefix,
             workspace_name,
@@ -3615,6 +3626,8 @@ pub async fn get_session_conversation_impl(
         link,
         links,
         client_session_id,
+        run,
+        badge_codes,
         key_name,
         key_prefix,
         workspace_name,
@@ -3848,6 +3861,7 @@ fn badge_guardrail(
             },
             error: None,
             repeat: false,
+            found_at: None,
             entities: None,
         }),
         AuditBadge::GuardrailError { reason, withheld } => Some(GuardrailStepDiff {
@@ -3864,6 +3878,7 @@ fn badge_guardrail(
             outcome: if *withheld { GuardrailStepOutcome::Blocked } else { GuardrailStepOutcome::Error },
             error: Some(reason.clone()),
             repeat: false,
+            found_at: None,
             entities: None,
         }),
         _ => None,

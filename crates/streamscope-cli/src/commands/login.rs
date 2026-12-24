@@ -17,13 +17,34 @@ use crate::api;
 use crate::oauth;
 use crate::state::{host_key, HostEntry, HostsFile};
 
-use super::session::{ask_text, jwt_email};
+use super::session::{ask_text, jwt_claim};
 
 /// Where a sign-in tells the person what to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tell {
     Stdout,
     Stderr,
+}
+
+/// Which account a sign-in may be of, where this computer has one already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Account {
+    /// `ssai login`: any, and a change of account is said.
+    Any,
+    /// A run renewing the sign-in of its own account: another one has no use
+    /// of the key the run's tool was set up with.
+    TheSame,
+}
+
+/// The accounts, `(of now, new)`, when the sign-in `token` is of another
+/// account than the one held. Told by the id: an address may change.
+fn other_account(held: &HostEntry, token: &str) -> Option<(String, String)> {
+    let (now, new) = (jwt_claim(&held.access_token, "sub"), jwt_claim(token, "sub"));
+    if now.is_some() && now == new {
+        return None;
+    }
+    let email = |claim: Option<String>| claim.unwrap_or_else(|| "an unknown account".to_string());
+    Some((email(held.user_email.clone()), email(jwt_claim(token, "email"))))
 }
 
 macro_rules! tell {
@@ -41,7 +62,7 @@ pub async fn run(
     device: bool,
     device_name: Option<String>,
 ) -> Result<()> {
-    sign_in(portal_url, no_browser, device, device_name, Tell::Stdout).await?;
+    sign_in(portal_url, no_browser, device, device_name, Tell::Stdout, Account::Any).await?;
     println!("{} {}", crate::ui::muted("Next:"), crate::ui::accent("ssai provision"));
     Ok(())
 }
@@ -52,6 +73,7 @@ pub async fn sign_in(
     device: bool,
     device_name: Option<String>,
     to: Tell,
+    account: Account,
 ) -> Result<()> {
     // No URL on the command line: ask for it (an empty stdin is an error).
     let portal_url = match portal_url {
@@ -86,9 +108,23 @@ pub async fn sign_in(
         loopback_login(&metadata, &device_name, no_browser, to).await?
     };
 
-    let email = jwt_email(&pair.access_token);
+    let email = jwt_claim(&pair.access_token, "email");
     let held = crate::state::lock_beside(&HostsFile::path()?)?;
     let mut hosts = HostsFile::load()?;
+    let changed = hosts.hosts.get(&host_key(&origin, &slug)).and_then(|now| other_account(now, &pair.access_token));
+    if let Some((now, new)) = &changed
+        && account == Account::TheSame
+    {
+        drop(held);
+        // The sign-in of now is kept, and this one ends unused.
+        if let Err(e) = api::revoke(&metadata.api_origin, &slug, &pair.refresh_token).await {
+            crate::ui::warn("", format_args!("the sign-in of {new} could not be ended ({e:#}); it ends by itself after 30 days"));
+        }
+        bail!(
+            "you signed in as {new}, but this computer is signed in as {now} and this tool was set up with that account. \
+             Sign in as {now} in your browser and try again, or change accounts: ssai login, then ssai provision"
+        );
+    }
     let replaced = hosts.hosts.insert(
         host_key(&origin, &slug),
         HostEntry {
@@ -119,6 +155,11 @@ pub async fn sign_in(
             crate::ui::accent(&origin)
         ),
         None => tell!(to, "{} Logged in to {} (organization {slug}).", crate::ui::check(), crate::ui::accent(&origin)),
+    }
+    if let Some((now, _)) = changed {
+        crate::ui::note("", format_args!(
+            "this replaces the sign-in of {now}: the tools set up with that account need a new setup. Run: ssai provision"
+        ));
     }
     Ok(())
 }
@@ -228,7 +269,29 @@ fn default_device_name() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_device_name, validate_portal_url};
+    use super::{default_device_name, other_account, validate_portal_url};
+
+    /// A renewal is refused for another account alone: the same one whose
+    /// address changed is no other, and a token that names nobody is.
+    #[test]
+    fn another_account_is_told_by_its_id() {
+        use base64::Engine as _;
+        let token = |claims: serde_json::Value| {
+            format!("h.{}.s", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string()))
+        };
+        let of = |id: &str, email: &str| token(serde_json::json!({ "sub": id, "email": email }));
+        let held: crate::state::HostEntry = serde_json::from_value(serde_json::json!({
+            "origin": "https://ai.example.com", "api_origin": "https://api.example.com", "tenant_slug": "acme",
+            "access_token": of("1", "dana@example.com"), "refresh_token": "r",
+            "access_expires_at": "2026-01-01T00:00:00Z", "user_email": "dana@example.com", "device_name": null,
+        }))
+        .unwrap();
+        assert_eq!(other_account(&held, &of("1", "dana@example.com")), None);
+        assert_eq!(other_account(&held, &of("1", "dana.new@example.com")), None);
+        let (now, new) = other_account(&held, &of("2", "lee@example.com")).unwrap();
+        assert_eq!((now.as_str(), new.as_str()), ("dana@example.com", "lee@example.com"));
+        assert!(other_account(&held, &token(serde_json::json!({}))).is_some());
+    }
 
     /// The device a login names is the machine's own name, on every OS the
     /// CLI ships for — the OS always reports one where the tests run.

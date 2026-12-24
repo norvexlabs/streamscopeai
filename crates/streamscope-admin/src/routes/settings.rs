@@ -472,6 +472,7 @@ pub async fn get_settings(
 ) -> Result<Json<GetSettingsResponse>, ApiError> {
     let tenant_id = db.tenant_uuid();
     let settings = load_merged_settings(db.conn(), tenant_id).await?;
+    drop(db);
     let inherited = load_inherited_defaults(&state.db, tenant_id).await?;
     let mcp_oauth_redirect_uri = inherited.mcp_oauth_redirect_uri();
     Ok(Json(GetSettingsResponse { settings, inherited, mcp_oauth_redirect_uri }))
@@ -852,6 +853,7 @@ pub async fn update_settings(
     // need a follow-up GET. Inherited values resolve through the layered public-URL reader; merged
     // settings use the RLS-scoped tenant connection.
     let settings = load_merged_settings(db.conn(), tenant_id).await?;
+    drop(db);
     let inherited = load_inherited_defaults(&state.db, tenant_id).await?;
 
     audit_sink.record(before_settings.as_ref(), Some(&settings));
@@ -905,13 +907,15 @@ pub struct PurgeResponse {
 )]
 pub async fn get_db_stats(
     State(state): State<Arc<AdminState>>,
-    mut db: TenantConn,
+    db: TenantConn,
 ) -> Result<Json<DbStatsResponse>, ApiError> {
-    let platform = if sees_platform_storage(db.tenant_id()) {
-        Some(platform_storage(&state).await?)
-    } else {
-        None
-    };
+    let sees_platform = sees_platform_storage(db.tenant_id());
+    let (mut db, platform) = db
+        .released_for(&state.db, async {
+            if sees_platform { platform_storage(&state).await.map(Some) } else { Ok(None) }
+        })
+        .await?;
+    let platform = platform?;
 
     // Content dedup stats: queries tenant-scoped tables — use RLS connection.
     // Every turn records its history's length and stored size, so the logical

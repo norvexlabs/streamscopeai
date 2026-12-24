@@ -6,14 +6,17 @@
 //! config sync to push updated model mappings to edge proxies.
 
 
-use axum::extract::{Path, Query};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use uuid::Uuid;
 
 use utoipa::{IntoParams, ToSchema};
 
+use crate::AdminState;
+use crate::db::Db;
 use crate::db::tenant::{Scoped, TenantConn};
 use streamscope_core::config::model_map::Provider;
 use streamscope_core::config::upstream_transport::{SignInBackend, UpstreamTransport};
@@ -957,6 +960,7 @@ pub async fn list_provider_defaults() -> Json<TotalPage<ProviderMeta>> {
     security(("bearer_auth" = []))
 )]
 pub async fn create_server(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Json(req): Json<CreateServerRequest>,
 ) -> Result<(StatusCode, Json<ServerResponse>), ApiError> {
@@ -1043,7 +1047,11 @@ pub async fn create_server(
         // with no model-listing endpoint (the probe target) are also skipped — else
         // a correct base URL would surface a spurious 404.
         if !byok && probe_is_worth_making(&req.provider, resolved_transport) {
-            probe_upstream_liveness(&upstream_url, &upstream_api_format, req.api_key.as_deref(), chat_endpoint_path.as_deref(), resolved_transport).await?;
+            let asked =
+                probe_upstream_liveness(&upstream_url, &upstream_api_format, req.api_key.as_deref(), chat_endpoint_path.as_deref(), resolved_transport);
+            let (held, answered) = db.released_for(&state.db, asked).await?;
+            db = held;
+            answered?;
         }
     }
 
@@ -1127,6 +1135,9 @@ pub async fn create_server(
         tracing::error!("create server commit: {e}");
         ApiError::internal("failed to create server")
     })?;
+    // The server exists: what follows takes connections of its own.
+    let tenant = db.tenant_id();
+    drop(db);
     // Auto-create the downstream mirror right away by running an add-only first
     // sync, so the operator doesn't have to click "Sync now". Best-effort: a
     // discovery failure (unreachable provider, empty list) leaves the server
@@ -1137,7 +1148,8 @@ pub async fn create_server(
     if !byok
         && !req.force
         && auto_sync
-        && let Err(e) = first_sync_new_server(db.conn(), tenant_id, row.id).await
+        && let Err(e) =
+            super::model_sync::run_sync(&state.db, tenant, row.id, Some(super::model_sync::SyncMode::AutoFirstSync)).await
     {
         let reason = e.reason();
         tracing::warn!(server_id = %row.id, "inline first sync for new server failed: {reason}");
@@ -1150,7 +1162,15 @@ pub async fn create_server(
         // The response body was built from the INSERT, which predates this
         // write, so an API caller reading it would be told the server is clean.
         // Carry back exactly what the row now holds rather than rebuilding it.
-        first_sync_failure = super::model_sync::record_sync_failure(db.conn(), row.id, &reason, false).await.and_then(AutoSyncStatus::from_stored);
+        first_sync_failure = match state.db.tenant(tenant).await {
+            Ok(mut db) => super::model_sync::record_sync_failure(db.conn(), row.id, &reason, false)
+                .await
+                .and_then(AutoSyncStatus::from_stored),
+            Err(e) => {
+                tracing::error!(server_id = %row.id, "first sync failure-status write: {e}");
+                None
+            }
+        };
     }
 
     let mut resp = ServerResponse::from(row).into_created();
@@ -1160,20 +1180,6 @@ pub async fn create_server(
         resp.last_auto_sync_status = first_sync_failure;
     }
     Ok((StatusCode::CREATED, Json(resp)))
-}
-
-/// Run an add-only first sync for a freshly-created server: discover its models
-/// and create the mirror downstream provider + auto routes immediately, so the
-/// operator doesn't have to click "Sync now". `AutoFirstSync` is add-only — it
-/// never disables a route the operator just hand-configured.
-async fn first_sync_new_server(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
-    server_id: Uuid,
-) -> Result<(), super::model_sync::SyncError> {
-    super::model_sync::run_sync(conn, tenant_id, server_id, Some(super::model_sync::SyncMode::AutoFirstSync))
-        .await
-        .map(|_| ())
 }
 
 #[utoipa::path(
@@ -1311,8 +1317,12 @@ pub async fn get_server(
 /// columns the patch actually named; the rest are left to the row's own value
 /// inside the `UPDATE`, so a value read here and superseded by a concurrent
 /// edit is never written back.
+///
+/// It takes the caller's connection and gives one back: the server is asked
+/// whether it answers with none held.
 async fn apply_server_update(
-    db: &mut TenantConn,
+    mut db: TenantConn,
+    pool: &Db,
     id: Uuid,
     req: CreateServerRequest,
     mask: WriteMask,
@@ -1320,7 +1330,7 @@ async fn apply_server_update(
     // transaction when a provider change would otherwise reset it, so the
     // provider change and the caller's choice land together.
     engine_metrics: Option<bool>,
-) -> Result<Json<ServerResponse>, ApiError> {
+) -> Result<(TenantConn, Json<ServerResponse>), ApiError> {
     if let Some(fmt) = &req.upstream_api_format
         && !VALID_API_FORMATS.contains(&fmt.as_str())
     {
@@ -1504,7 +1514,11 @@ async fn apply_server_update(
             }),
         };
         let probe_key = rotated.or(carried.as_deref());
-        probe_upstream_liveness(&upstream_url, &upstream_api_format, probe_key, chat_endpoint_path.as_deref(), resolved_transport).await?;
+        let asked =
+            probe_upstream_liveness(&upstream_url, &upstream_api_format, probe_key, chat_endpoint_path.as_deref(), resolved_transport);
+        let (held, answered) = db.released_for(pool, asked).await?;
+        db = held;
+        answered?;
     }
 
     // What cannot be discovered must not be left switched on. Create clamps this
@@ -1678,7 +1692,8 @@ async fn apply_server_update(
         ApiError::internal("failed to update server")
     })?;
 
-    Ok(Json(with_endpoint_summary(db.conn(), row.into()).await?))
+    let updated = with_endpoint_summary(db.conn(), row.into()).await?;
+    Ok((db, Json(updated)))
 }
 
 /// The replaceable columns of a stored server, read so a partial update can
@@ -1930,6 +1945,7 @@ pub struct PatchServerRequest {
     security(("bearer_auth" = []))
 )]
 pub async fn patch_server(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Path(id): Path<Uuid>,
     Json(patch): Json<PatchServerRequest>,
@@ -2075,7 +2091,7 @@ pub async fn patch_server(
         }
     }
 
-    let mut updated = apply_server_update(&mut db, id, merged, mask, engine_metrics).await?;
+    let (mut db, mut updated) = apply_server_update(db, &state.db, id, merged, mask, engine_metrics).await?;
     if !scheduling && patch.enabled.is_none() {
         return Ok(updated);
     }
@@ -3465,6 +3481,7 @@ pub struct ModelSyncResponse {
     security(("bearer_auth" = []))
 )]
 pub async fn sync_server_models(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
     Path(server_id): Path<Uuid>,
@@ -3485,7 +3502,7 @@ pub async fn sync_server_models(
     // worker's diff (real removed-route counts included) but judges no
     // answer's length, so it also offers removals the worker refuses as
     // implausible — `unattended_refuses` says when.
-    let answers = discover_all(&server).await;
+    let (mut db, answers) = db.released_for(&state.db, discover_all(&server)).await?;
     if let Some(e) = nobody_answered(&answers) {
         // Deliberately records NOTHING. This path previews a diff and applies
         // none of it, so it has no success to record either — and a surface
@@ -3579,16 +3596,18 @@ pub struct SyncNowResponse {
     security(("bearer_auth" = []))
 )]
 pub async fn sync_now(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
     Path(server_id): Path<Uuid>,
 ) -> Result<Json<SyncNowResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant = db.tenant_id();
     // Refresh the trusted-CA cache so a just-imported custom CA applies here.
     crate::custom_ca::refresh_from_conn(db.conn()).await;
+    drop(db);
     let outcome = match super::model_sync::run_sync(
-        db.conn(),
-        tenant_id,
+        &state.db,
+        tenant,
         server_id,
         Some(super::model_sync::SyncMode::Explicit),
     )
@@ -3603,7 +3622,12 @@ pub async fn sync_now(
             // was revoked. Not an attempt: the operator asking has not
             // consumed the worker's turn.
             let reason = e.reason();
-            let _ = super::model_sync::record_sync_failure(db.conn(), server_id, &reason, false).await;
+            match state.db.tenant(tenant).await {
+                Ok(mut db) => {
+                    let _ = super::model_sync::record_sync_failure(db.conn(), server_id, &reason, false).await;
+                }
+                Err(e) => tracing::error!(%server_id, "sync failure-status write: {e}"),
+            }
             return Err(super::model_sync::sync_error_to_api(e));
         }
     };

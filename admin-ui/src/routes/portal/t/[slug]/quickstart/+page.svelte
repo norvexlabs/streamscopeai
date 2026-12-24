@@ -19,7 +19,6 @@
   import { pthref, thref } from '#lib/tenant.js';
   import { m } from '#lib/paraglide/messages.js';
   import {
-    defaultLlmTemplateIndex,
     groupIndexFor,
     llmTemplateGroups as groupLlmTemplates,
     mcpAuthModeOf,
@@ -49,7 +48,7 @@
   );
 
   type ClientProfileSummary = components['schemas']['ClientProfileSummary'];
-  type ClientProfile = components['schemas']['ClientProfile'];
+  type QuickstartClient = components['schemas']['QuickstartClient'];
   type ClientProfileTemplate = components['schemas']['ClientProfileTemplate'];
   type PortalRoute = components['schemas']['PortalRoute'];
   type RenderResponse = components['schemas']['RenderResponse'];
@@ -137,7 +136,7 @@
   // (no routes: provisioned host-only).
   let virtualServers = $state<PortalMcpVirtualServer[]>([]);
   let grantedProviderIds = $state<Set<string>>(new Set());
-  let byokProviders = $state<{ id: string; name: string; upstreamProtocol: string | null }[]>([]);
+  let byokProviders = $state<{ id: string; name: string }[]>([]);
   let loading = $state(true);
   let loadError = $state('');
 
@@ -154,7 +153,7 @@
   let renderedLocalFill = $state<string[]>([]);
 
   // Selected client + template
-  let selectedClient = $state<ClientProfile | null>(null);
+  let selectedClient = $state<QuickstartClient | null>(null);
   let selectedTemplateIndex = $state<number>(0);
   // Whether the user picked the snippet variant themselves — then a provider
   // change never moves it.
@@ -195,19 +194,34 @@
   // passed through.
   const selectedIsByok = $derived(byokProviders.some((p) => p.id === llmProviderId));
 
-  // A pass-through forwards the user's own credential, which works on its
-  // server's protocol: the variant follows the provider to the template
-  // speaking it, as `ssai provision` does, until the user picks one.
+  // The variant follows the provider: the gateway says which one speaks the
+  // protocol of its models, as it does to `ssai provision`, until the user
+  // picks one. The answer being read, so Next waits for it: why it did not
+  // come, or null.
+  let variantRead: Promise<string | null> = Promise.resolve(null);
   $effect(() => {
-    if (step !== 'llm' || !selectedClient || variantPicked) return;
-    const native = byokProviders.find((p) => p.id === llmProviderId)?.upstreamProtocol ?? null;
+    if (step !== 'llm' || !selectedClient || variantPicked || !llmProviderId) return;
+    variantRead = followProvider(selectedClient.id, llmProviderId);
+  });
+
+  async function followProvider(client: string, provider: string): Promise<string | null> {
+    const mine = entry;
+    const { data, error: err } = await portalApi.GET('/api/v1/portal/quickstart/clients/{id}', {
+      params: { path: { id: client }, query: { workspace_id: wizardWorkspaceId, provider_id: provider } },
+    });
+    // The member moved on meanwhile: this answer is not the wizard's.
+    if (mine !== entry || step !== 'llm' || variantPicked) return null;
+    if (selectedClient?.id !== client || llmProviderId !== provider) return null;
+    if (err) return extractError(err, m.portal_qs_err_load_client_profile());
+    const i = data.default_template?.index;
+    if (i === undefined) return null;
     const templates = selectedClient.templates;
-    const i = defaultLlmTemplateIndex(templates, native);
-    // Only across protocols: the MCP step's auth-mode sibling stays.
-    if (i >= 0 && groupIndexFor(templates, i) !== groupIndexFor(templates, selectedTemplateIndex)) {
+    // Only across variants: the MCP step's auth-mode sibling stays.
+    if (groupIndexFor(templates, i) !== groupIndexFor(templates, selectedTemplateIndex)) {
       selectedTemplateIndex = i;
     }
-  });
+    return null;
+  }
 
   // A BYOK provider requires a BYOK (vk-) key — keep the key mode in lockstep
   // with the provider so the user never lands a gateway key on a BYOK provider
@@ -374,7 +388,7 @@
     grantedProviderIds = new Set(providers.map((p) => p.id));
     byokProviders = providers
       .filter((p) => p.byok)
-      .map((p) => ({ id: p.id, name: p.name, upstreamProtocol: p.upstream_protocol ?? null }));
+      .map((p) => ({ id: p.id, name: p.name }));
     virtualServers = servers;
     mcpSelected = Object.fromEntries(servers.map((v) => [v.id, false]));
     localServers = locals;
@@ -592,7 +606,7 @@
       // Default the index to a valid template so `chosenTemplate()` (and the
       // step indicator) resolve while on the `config` step; the user's
       // choice re-selects authoritatively in `pickConfigType()`.
-      selectedTemplateIndex = defaultLlmTemplateIndex(data.templates);
+      selectedTemplateIndex = firstLlmTemplate(data);
       step = 'config';
     } else if (clientHasFull()) {
       enterFull();
@@ -601,13 +615,17 @@
     }
   }
 
-  /** Enter the full-config path: select the default LLM template (the
-   *  OpenAI-compatible one when the client ships several) and open the LLM
-   *  step. */
+  /** The LLM template a client opens on before a provider is chosen: the
+   *  gateway's, else its UI-setup notes. */
+  function firstLlmTemplate(client: QuickstartClient): number {
+    return client.default_template?.index ?? Math.max(client.templates.findIndex(templateNeedsLlm), 0);
+  }
+
+  /** Enter the full-config path: select the client's first LLM template and
+   *  open the LLM step, where it follows the provider. */
   function enterFull() {
     if (!selectedClient) return;
-    const llm = defaultLlmTemplateIndex(selectedClient.templates);
-    selectedTemplateIndex = llm >= 0 ? llm : 0;
+    selectedTemplateIndex = firstLlmTemplate(selectedClient);
     variantPicked = false;
     step = 'llm';
   }
@@ -664,6 +682,22 @@
     const keyErr = validateKey();
     if (keyErr) {
       renderError = keyErr;
+      return;
+    }
+    const mine = entry;
+    const client = selectedClient?.id;
+    const provider = llmProviderId;
+    let unread = await variantRead;
+    // Asked again: without the answer a pass-through could get a variant its
+    // server does not speak.
+    if (unread && !variantPicked && client) {
+      variantRead = followProvider(client, provider);
+      unread = await variantRead;
+    }
+    // The member moved on while this waited.
+    if (mine !== entry || step !== 'llm' || selectedClient?.id !== client || llmProviderId !== provider) return;
+    if (unread && !variantPicked) {
+      renderError = unread;
       return;
     }
     if (templateNeedsMcp(chosenTemplate())) {

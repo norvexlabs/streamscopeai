@@ -1171,6 +1171,7 @@ mod tests {
             outcome: crate::proxy::content::GuardrailStepOutcome::Flagged,
             error: None,
             repeat: false,
+            found_at: None,
             entities: None,
         }
     }

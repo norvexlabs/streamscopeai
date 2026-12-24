@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use crate::audit::badge::{AuditBadge, GuardrailAction};
 use crate::guardrail::checks::PiiRules;
 use crate::guardrail::{GuardrailCategory, GuardrailInput, GuardrailSurface, PiiCheck};
-use crate::proxy::content::{GuardrailStepDiff, GuardrailStepOutcome};
+use crate::proxy::content::{FoundAt, FoundSpan, GuardrailStepDiff, GuardrailStepOutcome};
 
 use super::pii_recognizers::{engine, Processor};
 
@@ -285,14 +285,15 @@ fn max_score(findings: &[PiiFinding]) -> f32 {
 }
 
 /// One PII trace step — `guardrail:pii`, category [`GuardrailCategory::Pii`],
-/// the distinct entity types as data, anchored by the input `id`.
+/// the distinct entity types and where they are as data, anchored by the input `id`.
 fn pii_step(
     inp: &GuardrailInput,
     surface: GuardrailSurface,
     entities: Vec<String>,
-    confidence: f32,
+    findings: &[PiiFinding],
     outcome: GuardrailStepOutcome,
 ) -> GuardrailStepDiff {
+    let spans = findings.iter().take(FoundAt::MAX_SPANS);
     GuardrailStepDiff {
         call_id: None,
         detector: None,
@@ -302,11 +303,15 @@ fn pii_step(
         phase: surface.phase(),
         target: inp.target.clone(),
         category: Some(GuardrailCategory::Pii),
-        confidence: Some(confidence),
+        confidence: Some(max_score(findings)),
         outcome,
         error: None,
         repeat: false,
         entities: Some(entities),
+        found_at: Some(FoundAt {
+            of: inp.classifiable.chars().count(),
+            spans: spans.map(|f| FoundSpan { start: f.start, end: f.end, entity: f.entity_type.to_string() }).collect(),
+        }),
     }
 }
 
@@ -340,8 +345,7 @@ pub fn run_pii(check: &PiiCheck, inputs: &[GuardrailInput], surface: GuardrailSu
         if findings.is_empty() {
             continue;
         }
-        let conf = max_score(&findings);
-        overall = overall.max(conf);
+        overall = overall.max(max_score(&findings));
         let ents = distinct_entities(&findings);
         for e in &ents {
             if !entities.contains(e) {
@@ -351,7 +355,7 @@ pub fn run_pii(check: &PiiCheck, inputs: &[GuardrailInput], surface: GuardrailSu
         if check.enforces() {
             redactions.insert(inp.id.clone(), redact(&inp.classifiable, &findings, &rules.redaction_placeholder));
         }
-        steps.push(pii_step(inp, surface, ents, conf, outcome.clone()));
+        steps.push(pii_step(inp, surface, ents, &findings, outcome.clone()));
     }
     if steps.is_empty() {
         return None;
@@ -438,6 +442,66 @@ mod tests {
             "card 2026-12-04 2026-12-05",
             // No separator says where the card would end.
             "card 411111111111111112",
+        ] {
+            assert_eq!(masked(clean), clean);
+        }
+    }
+
+    /// A step says where, in characters of the text it read.
+    #[test]
+    fn a_step_says_where_its_findings_are() {
+        let input = |text: &str| GuardrailInput { id: "0".into(), classifiable: text.into(), target: String::new() };
+        let text = "é <b> ssn 123-45-6789, mail a@b.com";
+        let step = &observed(&[input(text)], GuardrailSurface::Inbound).unwrap().steps[0];
+        let at = step.found_at.as_ref().unwrap();
+        assert_eq!(at.of, text.chars().count());
+        let found: Vec<(String, &str)> = at
+            .spans
+            .iter()
+            .map(|s| (text.chars().skip(s.start).take(s.end - s.start).collect(), s.entity.as_str()))
+            .collect();
+        assert_eq!(found, [("123-45-6789".to_string(), "US_SSN"), ("a@b.com".to_string(), "EMAIL_ADDRESS")]);
+        // At the cap, and past it: the entities stay whole.
+        for (count, kept) in [(FoundAt::MAX_SPANS, FoundAt::MAX_SPANS), (FoundAt::MAX_SPANS + 1, FoundAt::MAX_SPANS)] {
+            let mails: String = (0..count).map(|i| format!("u{i}@b.com ")).collect();
+            let out = observed(&[input(&format!("{mails} ssn 123-45-6789"))], GuardrailSurface::Inbound).unwrap();
+            assert_eq!(out.steps[0].found_at.as_ref().unwrap().spans.len(), kept.min(count + 1));
+            assert_eq!(out.steps[0].entities.as_ref().unwrap().len(), 2);
+        }
+    }
+
+    /// An address a machine can have is found however it is written, whole; a
+    /// hardware address and a name in code are none.
+    #[test]
+    fn an_ipv6_address_is_told_from_what_looks_like_one() {
+        let masked = |text: &str| redact(text, &detect_pii(text, &rules()), "[{entity}]");
+        for (text, want) in [
+            ("from 2001:0db8:85a3:0000:0000:8a2e:0370:7334 today", "from [IP_ADDRESS] today"),
+            ("from 2001:db8::8a2e:370:7334, today", "from [IP_ADDRESS], today"),
+            ("http://[2001:db8::1]:443/", "http://[[IP_ADDRESS]]:443/"),
+            ("2001:db8::1: refused", "[IP_ADDRESS]: refused"),
+            ("inet6 fe80::1ff:fe23:4567:890a%eth0", "inet6 [IP_ADDRESS]%eth0"),
+            ("inet6 fd12:3456:789a::1/64", "inet6 [IP_ADDRESS]/64"),
+            ("ip 192.168.1.20", "ip [IP_ADDRESS]"),
+            // One that ends in an IPv4 address, whole; a sentence's end is no part of it.
+            ("ip 2001:db8:122:344::192.0.2.33 up", "ip [IP_ADDRESS] up"),
+            ("ip 2001:db8::12.", "ip [IP_ADDRESS]."),
+        ] {
+            assert_eq!(masked(text), want);
+        }
+        for clean in [
+            // A Zigbee device, and a network card.
+            "ieee address 00:15:8d:00:02:7a:3b:4c",
+            "ieee address a4:c1:38:9f:12:34:56:78",
+            "mac address a4:c1:38:9f:12:34",
+            "key address md5 16:27:ac:a5:76:28:2d:36:63:1b:56:4d:eb:df:a6:48",
+            // Paths in code, times.
+            "ip std::fs::read and cafe::bad::add, ab::cd, dead::beef",
+            "address 2026:12",
+            // Of no machine: loopback, unspecified, multicast.
+            "address ::1 or :: or ff02::1",
+            // Two shortenings are no address.
+            "address 2001::db8::1",
         ] {
             assert_eq!(masked(clean), clean);
         }

@@ -82,6 +82,40 @@ pub struct QuickstartClientsQuery {
     pub workspace_id: Option<Uuid>,
 }
 
+/// Query of [`get_client`].
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct QuickstartClientQuery {
+    /// The workspace the client is read for, as in the list of clients.
+    pub workspace_id: Option<Uuid>,
+    /// The downstream provider the client is to be set up with, which the
+    /// workspace must grant: `default_template` then follows its models.
+    pub provider_id: Option<Uuid>,
+}
+
+/// One client, and the template it starts on.
+#[derive(Serialize, ToSchema)]
+pub struct QuickstartClient {
+    #[serde(flatten)]
+    pub profile: ClientProfile,
+    /// The LLM template to set the client up with unless the user names
+    /// another. Absent for a client that has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_template: Option<DefaultTemplate>,
+}
+
+/// The template a client starts on, for the provider the read names.
+#[derive(Debug, PartialEq, Eq, Serialize, ToSchema)]
+pub struct DefaultTemplate {
+    /// Its place in `templates`.
+    pub index: usize,
+    /// The model whose protocol the template speaks, when that is what chose
+    /// it. Absent for a pass-through (the provider's own protocol chooses), for
+    /// a client with no template of that protocol, and without a provider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follows_model: Option<String>,
+}
+
 /// The workspace a client read is for: the one named, else the one an `ak-`
 /// key is bound to. A signed-in member who names none is refused — no answer
 /// stands for "across my workspaces", since each may be offered different
@@ -97,9 +131,9 @@ fn named_workspace(asked: Option<Uuid>, key_workspace_id: Option<Uuid>) -> Resul
 async fn clients_workspace(
     conn: &mut Scoped,
     user: &PortalUser,
-    q: &QuickstartClientsQuery,
+    asked: Option<Uuid>,
 ) -> Result<MemberOf, ApiError> {
-    let workspace_id = named_workspace(q.workspace_id, user.key_workspace_id)?;
+    let workspace_id = named_workspace(asked, user.key_workspace_id)?;
     require_workspace_member(conn, user, workspace_id).await
 }
 
@@ -124,7 +158,7 @@ pub async fn list_clients(
     axum::extract::Query(q): axum::extract::Query<QuickstartClientsQuery>,
 ) -> Result<Json<ListClientsResponse>, ApiError> {
     let cli = user.is_cli(provision.as_ref().map(|p| &p.0));
-    let member = clients_workspace(db.conn(), &user, &q).await?;
+    let member = clients_workspace(db.conn(), &user, q.workspace_id).await?;
     let workspace_id = member.workspace_id();
     let profiles = load_offered_profiles(db.conn(), member).await?;
 
@@ -263,11 +297,11 @@ pub async fn list_clients(
     path = "/api/v1/portal/quickstart/clients/{id}",
     tag = "Portal Quickstart",
     operation_id = "portal_quickstart_get_client",
-    params(("id" = String, Path, description = "Client profile id (e.g. 'claude-code')"), QuickstartClientsQuery),
+    params(("id" = String, Path, description = "Client profile id (e.g. 'claude-code')"), QuickstartClientQuery),
     responses(
-        (status = 200, description = "Full client profile with template list", body = ClientProfile),
+        (status = 200, description = "Full client profile with template list, and the template to start on", body = QuickstartClient),
         (status = 400, description = "No workspace named", body = ApiErrorResponse),
-        (status = 403, description = "Not a member of the workspace, a key bound to another, or a client the workspace is not offered", body = ApiErrorResponse),
+        (status = 403, description = "Not a member of the workspace, a key bound to another, a client the workspace is not offered, or a provider it does not grant", body = ApiErrorResponse),
         (status = 404, description = "Not found", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),
@@ -277,9 +311,10 @@ pub async fn get_client(
     mut db: TenantConn,
     Extension(user): Extension<PortalUser>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    axum::extract::Query(q): axum::extract::Query<QuickstartClientsQuery>,
-) -> Result<Json<ClientProfile>, ApiError> {
-    let member = clients_workspace(db.conn(), &user, &q).await?;
+    axum::extract::Query(q): axum::extract::Query<QuickstartClientQuery>,
+) -> Result<Json<QuickstartClient>, ApiError> {
+    let member = clients_workspace(db.conn(), &user, q.workspace_id).await?;
+    let workspace_id = member.workspace_id();
     let profiles = load_profiles(db.conn()).await?;
     let profile = profiles.into_iter().find(|p| p.id == id).ok_or_else(|| {
         ApiError::not_found("client profile not found", ApiErrorCode::ClientProfileNotFound)
@@ -288,7 +323,83 @@ pub async fn get_client(
     if !offered.contains(&profile.id) {
         return Err(super::client_access_profiles::client_disabled(&profile.id));
     }
-    Ok(Json(profile))
+    let starts_on = match q.provider_id {
+        Some(provider_id) => {
+            require_provider_granted(db.conn(), workspace_id, provider_id).await?;
+            protocol_to_speak(db.conn(), provider_id, client_route_tag(&profile)).await?
+        }
+        None => None,
+    };
+    let default_template = default_template(&profile.templates, starts_on);
+    Ok(Json(QuickstartClient { profile, default_template }))
+}
+
+/// The tag a client's LLM templates pick their routes by.
+fn client_route_tag(profile: &ClientProfile) -> Option<&str> {
+    profile.templates.iter().filter(|t| t.kind.needs_llm()).find_map(|t| t.route_tag.as_deref())
+}
+
+/// A protocol a client had best speak, and the model that wants it (`None` for
+/// a pass-through, whose server does).
+type ToSpeak = (ApiVersion, Option<String>);
+
+fn default_template(
+    templates: &[streamscope_client_templates::ClientProfileTemplate],
+    starts_on: Option<ToSpeak>,
+) -> Option<DefaultTemplate> {
+    let (protocol, model) = starts_on.unzip();
+    let protocol = protocol.map(|p| p.as_str());
+    let index = streamscope_client_templates::default_llm_template_index(templates, protocol)?;
+    let follows_model = model.flatten().filter(|_| templates[index].protocol.as_deref() == protocol);
+    Some(DefaultTemplate { index, follows_model })
+}
+
+/// The protocol a client set up with `provider_id` had best speak: its models'
+/// ([`models_protocol`]), or for a pass-through its server's — the client's own
+/// credential is forwarded, and one a vendor issues for its own wire works on
+/// nothing else. `None` when the provider serves nothing.
+async fn protocol_to_speak(conn: &mut Scoped, provider_id: Uuid, route_tag: Option<&str>) -> Result<Option<ToSpeak>, ApiError> {
+    let row: Option<(bool, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT dp.byok, s.provider, s.upstream_api_format FROM downstream_providers dp \
+         LEFT JOIN upstream_servers s ON s.id = dp.upstream_server_id WHERE dp.id = $1",
+    )
+    .bind(provider_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| {
+        tracing::error!("quickstart provider protocol: {e}");
+        ApiError::internal("internal error")
+    })?;
+    match row {
+        Some((true, server, format)) => {
+            Ok(server.map(|provider| (upstream_api_version_for_provider(&provider, format.as_deref()), None)))
+        }
+        Some((false, ..)) => {
+            let all = resolve_provider_routes_all(conn, provider_id).await?;
+            Ok(models_protocol(&filter_routes_by_tag(&all, route_tag), route_tag))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The protocol of the models a client's main work runs on, its default and its
+/// plan model (the fast one does side work, which the gateway translates): the
+/// default's, but Anthropic's as soon as either speaks it. Prompt caching and
+/// thinking are asked for and answered in fields only that protocol has, so a
+/// translated Claude model loses both, where another model loses nothing by
+/// being asked in Anthropic's form. An alias with several targets speaks its
+/// first one's.
+fn models_protocol(routes: &[ResolvedRoute], route_tag: Option<&str>) -> Option<ToSpeak> {
+    if routes.is_empty() {
+        return None;
+    }
+    let default = select_default_route(routes, route_tag);
+    let speaks = |r: &ResolvedRoute| upstream_api_version_for_provider(&r.provider, r.upstream_api_format.as_deref());
+    let chosen = [default, slot_route(routes, default, ClientSlot::Plan)]
+        .into_iter()
+        .find(|r| speaks(r) == ApiVersion::AnthropicMessages)
+        .unwrap_or(default);
+    Some((speaks(chosen), Some(chosen.alias.clone())))
 }
 
 // ---------------------------------------------------------------------------
@@ -986,10 +1097,11 @@ pub struct RenderResponse {
 )]
 pub async fn render_endpoint(
     State(state): State<Arc<AdminState>>,
-    mut db: TenantConn,
+    db: TenantConn,
     Extension(user): Extension<PortalUser>,
     Json(body): Json<RenderRequest>,
 ) -> Result<Json<RenderResponse>, ApiError> {
+    let (public_origin, mut db) = render_origin(&state, db).await?;
     let tenant_uuid = db.tenant_uuid();
 
     // Every key this render mints is written inside one transaction and
@@ -1031,7 +1143,7 @@ pub async fn render_endpoint(
     let needs_key = template_needs_key(&template, !body.mcp_servers.is_empty());
     let ctx = build_render_context(
         &mut tx,
-        &state,
+        public_origin,
         tenant_uuid,
         &user,
         member,
@@ -1131,6 +1243,26 @@ pub(crate) struct RenderContext {
     pub key_id: Option<Uuid>,
 }
 
+/// The proxy's public address, and the request's connection. The resolver takes connections
+/// of its own, so `db` goes back to the pool meanwhile and a new one is taken: called before
+/// the render's transaction opens. An address nobody configured is `ProxyPublicUrlUnset`,
+/// which the UI shows as a prompt to set it.
+pub(crate) async fn render_origin(state: &AdminState, db: TenantConn) -> Result<(String, TenantConn), ApiError> {
+    let tenant = db.tenant_id();
+    drop(db);
+    let origin = crate::tenant_public_url::resolve_public_url(
+        &state.db,
+        tenant.as_uuid(),
+        crate::tenant_public_url::PublicUrlKey::Proxy,
+    )
+    .await?;
+    let db = state.db.tenant(tenant).await.map_err(|e| {
+        tracing::error!("quickstart render connection: {e}");
+        super::db_read_error(&e, "the database did not answer")
+    })?;
+    Ok((origin, db))
+}
+
 /// Build the shared render context: tenant placeholders, public origin, and
 /// the unified gateway key (mint or reuse) inside the caller's transaction.
 ///
@@ -1140,7 +1272,8 @@ pub(crate) struct RenderContext {
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn build_render_context(
     tx: &mut Scoped,
-    state: &AdminState,
+    // From [`render_origin`]: {{base_url}} / {{mcp_url}} are built on it.
+    public_origin: String,
     tenant_uuid: Uuid,
     user: &PortalUser,
     member: MemberOf,
@@ -1168,16 +1301,6 @@ pub(crate) async fn build_render_context(
             })?;
     base_placeholders.insert("tenant_slug".into(), Value::String(tenant_slug.clone()));
     base_placeholders.insert("tenant_name".into(), Value::String(tenant_name));
-
-    // Resolve the public origin used to build {{base_url}} / {{mcp_url}}.
-    // Errors with ProxyPublicUrlUnset if neither tenant override nor SYSTEM
-    // default is configured — the UI surfaces that as a CTA banner.
-    let public_origin = crate::tenant_public_url::resolve_public_url(
-        &state.db,
-        tenant_uuid,
-        crate::tenant_public_url::PublicUrlKey::Proxy,
-    )
-    .await?;
 
     // The key is bound to the member's workspace; every provider / MCP server
     // the snippet wires is verified against that workspace's access tables
@@ -1435,6 +1558,29 @@ fn client_provider_key(
         .join("_")
 }
 
+/// Refuse a provider the workspace does not grant.
+async fn require_provider_granted(conn: &mut Scoped, workspace_id: Uuid, provider_id: Uuid) -> Result<(), ApiError> {
+    static GRANTED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        crate::routes::with_live_provider_grants(
+            "SELECT EXISTS(SELECT 1 FROM (\n--{live_provider_grants}\n) wda \
+             WHERE wda.workspace_id = $1 AND wda.downstream_provider_id = $2)",
+        )
+    });
+    let granted: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(GRANTED.as_str()))
+        .bind(workspace_id)
+        .bind(provider_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| {
+            tracing::error!("quickstart provider access check: {e}");
+            ApiError::internal("internal error")
+        })?;
+    if granted {
+        return Ok(());
+    }
+    Err(ApiError::forbidden("this workspace does not grant access to that provider").code(ApiErrorCode::PermissionDenied))
+}
+
 /// Build one template's full placeholder map on top of the shared context:
 /// validates the template's LLM / MCP requirements against the request and
 /// the workspace's grants, then runs the provider and MCP branches. Returns
@@ -1475,27 +1621,7 @@ pub(crate) async fn populate_template_placeholders(
         // The KEY's bound workspace must grant the chosen provider — gate on
         // `workspace_id` specifically, not a user-wide predicate, since the
         // request-time proxy gate keys off the bound workspace's allowlist.
-        static GRANTED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            crate::routes::with_live_provider_grants(
-                "SELECT EXISTS(SELECT 1 FROM (\n--{live_provider_grants}\n) wda \
-                 WHERE wda.workspace_id = $1 AND wda.downstream_provider_id = $2)",
-            )
-        });
-        let granted: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(GRANTED.as_str()))
-        .bind(workspace_id)
-        .bind(provider_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| {
-            tracing::error!("quickstart provider access check: {e}");
-            ApiError::internal("internal error")
-        })?;
-        if !granted {
-            return Err(
-                ApiError::forbidden("this workspace does not grant access to that provider")
-                    .code(ApiErrorCode::PermissionDenied),
-            );
-        }
+        require_provider_granted(tx, workspace_id, provider_id).await?;
 
         // A BYOK downstream is empty by default (pure pass-through). Provisioning
         // it produces a HOST-ONLY config: the `vk-` key in the base URL; native
@@ -2359,7 +2485,8 @@ fn filter_routes_by_tag(all: &[ResolvedRoute], tag_filter: Option<&str>) -> Vec<
 /// Resolution is by specificity: a route whose `default_for_tags` contains the
 /// client's exact `route_tag` wins; else the operator's **global default** (a
 /// route whose `default_for_tags` contains the wildcard `"*"`); else the first
-/// route. So one route tagged `default_for_tags: ["*"]` is the default for every
+/// route of a chat model, which is what the client sends its default (the first
+/// route when there is none). So one route tagged `default_for_tags: ["*"]` is the default for every
 /// client, while a client-specific tag still overrides it. `routes` is never
 /// empty here (the caller errors on an empty set first).
 fn select_default_route<'a>(
@@ -2377,9 +2504,9 @@ fn select_default_route<'a>(
                 .iter()
                 .find(|r| r.default_for_tags.iter().any(|t| t == WILDCARD_TAG))
         })
+        .or_else(|| routes.iter().find(|r| r.chat))
         .unwrap_or(&routes[0])
 }
-
 
 /// The route filling client model `slot` among `routes` (the template's
 /// tag-filtered set), else the default route. A holder whose targets are not
@@ -2390,6 +2517,99 @@ fn slot_route<'a>(routes: &'a [ResolvedRoute], default_route: &'a ResolvedRoute,
         .iter()
         .find(|r| r.chat && r.client_slots.contains(&slot))
         .unwrap_or(default_route)
+}
+
+/// Which of a client's model settings an alias fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientModelRole {
+    Default,
+    Fast,
+    Plan,
+}
+
+/// A client whose config names an alias, and as what.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ClientModel {
+    /// The client's tag (its profile's id where it has none), or `*` for every
+    /// client not named for that role.
+    pub client: String,
+    pub role: ClientModelRole,
+}
+
+/// The clients each alias of a provider is the model of, as the generated
+/// configs name them: what every client gets, and each client that gets
+/// something else. A fast or plan model that is only the default again is not
+/// stated. Empty for a pass-through, whose clients keep their own models.
+pub(crate) async fn client_models(conn: &mut Scoped, provider_id: Uuid) -> Result<BTreeMap<String, Vec<ClientModel>>, ApiError> {
+    let byok: Option<bool> = sqlx::query_scalar("SELECT byok FROM downstream_providers WHERE id = $1")
+        .bind(provider_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| {
+            tracing::error!("client models provider: {e}");
+            ApiError::internal("internal error")
+        })?;
+    if byok != Some(false) {
+        return Ok(BTreeMap::new());
+    }
+    let routes = resolve_provider_routes_all(conn, provider_id).await?;
+    let profiles = load_profiles(conn).await?;
+    let clients: ClientTags<'_> = profiles
+        .iter()
+        .filter(|p| p.templates.iter().any(|t| t.kind.needs_llm()))
+        .map(|p| client_route_tag(p).map_or((p.id.as_str(), None), |tag| (tag, Some(tag))))
+        .collect();
+    Ok(client_models_of(&routes, &clients))
+}
+
+/// Each client by the name a badge gives it, with the tag its templates pick
+/// their routes by. One without a tag (its profile's id names it) is offered
+/// every route, those tagged for another client included.
+type ClientTags<'a> = BTreeMap<&'a str, Option<&'a str>>;
+
+fn client_models_of(routes: &[ResolvedRoute], clients: &ClientTags<'_>) -> BTreeMap<String, Vec<ClientModel>> {
+    let mut models: BTreeMap<String, Vec<ClientModel>> = BTreeMap::new();
+    if routes.is_empty() {
+        return models;
+    }
+    // The aliases one client's config names: its default, then a slot's where
+    // it is another model.
+    let named = |client: Option<&str>| {
+        let offered = filter_routes_by_tag(routes, client);
+        let default = select_default_route(&offered, client);
+        let slot = |slot| Some(slot_route(&offered, default, slot).alias.clone()).filter(|a| *a != default.alias);
+        [
+            (ClientModelRole::Default, Some(default.alias.clone())),
+            (ClientModelRole::Fast, slot(ClientSlot::Fast)),
+            (ClientModelRole::Plan, slot(ClientSlot::Plan)),
+        ]
+    };
+    // What a client is given that no route names: the routes open to every client.
+    let every = named(Some(WILDCARD_TAG));
+    let mut state = |client: &str, role, alias: String| {
+        models.entry(alias).or_default().push(ClientModel { client: client.to_string(), role });
+    };
+    for (role, alias) in every.clone() {
+        if let Some(alias) = alias {
+            state(WILDCARD_TAG, role, alias);
+        }
+    }
+    for (client, tag) in clients {
+        let own = named(*tag);
+        let own_default = own[0].1.clone();
+        for ((role, alias), (_, common)) in own.into_iter().zip(&every) {
+            if alias == *common {
+                continue;
+            }
+            // Its default stands in for a slot others have filled: said, since
+            // `*` would name another model for it.
+            if let Some(alias) = alias.or_else(|| own_default.clone()) {
+                state(client, role, alias);
+            }
+        }
+    }
+    models
 }
 
 /// One slot's input to [`slots_limits`]: its scope, its route's real window
@@ -3200,6 +3420,100 @@ mod tests {
         let routes = vec![tagged("first", &[], &[]), tagged("cc", &["claude-code"], &["claude-code"])];
         // No wildcard default + no matching tag → the first route (legacy fallback).
         assert_eq!(select_default_route(&routes, Some("opencode")).alias, "first");
+    }
+
+    /// With no default set, a model the client cannot chat with is not its
+    /// default because its name sorts first; one an administrator set is.
+    #[test]
+    fn a_default_nobody_set_is_a_chat_model() {
+        let embed = |default_for: &[&str]| ResolvedRoute { chat: false, ..tagged("embed", &[], default_for) };
+        let chat = || tagged("writer", &[], &[]);
+        assert_eq!(select_default_route(&[embed(&[]), chat()], None).alias, "writer");
+        assert_eq!(select_default_route(&[embed(&[WILDCARD_TAG]), chat()], None).alias, "embed");
+        assert_eq!(select_default_route(&[embed(&[])], None).alias, "embed");
+    }
+
+    #[test]
+    fn each_alias_names_the_clients_it_is_the_model_of() {
+        let slotted = |alias: &str, tags: &[&str], slots: &[ClientSlot]| ResolvedRoute {
+            client_slots: slots.to_vec(),
+            ..tagged(alias, tags, &[])
+        };
+        let of = |routes: &[ResolvedRoute]| -> Vec<String> {
+            client_models_of(routes, &[("aider", None), ("codex", Some("codex")), ("opencode", Some("opencode"))].into())
+                .into_iter()
+                .flat_map(|(alias, models)| {
+                    models.into_iter().map(move |m| format!("{alias} {}:{:?}", m.client, m.role).to_lowercase())
+                })
+                .collect()
+        };
+        // Nothing set: the first route is every client's default, and says so.
+        assert_eq!(of(&[tagged("a", &[], &[]), tagged("b", &[], &[])]), ["a *:default"]);
+        // One client has its own default.
+        let own = [tagged("a", &[], &[WILDCARD_TAG]), tagged("b", &["*", "codex"], &["codex"])];
+        assert_eq!(of(&own), ["a *:default", "b codex:default"]);
+        // The slots: a fast model for all, and a plan model that is the default.
+        let slots = [slotted("a", &[], &[ClientSlot::Plan]), slotted("b", &[], &[ClientSlot::Fast])];
+        assert_eq!(of(&slots), ["a *:default", "b *:fast"]);
+        // A fast model one client is not offered: that client's is its default.
+        let hidden = [tagged("a", &["*"], &[WILDCARD_TAG]), slotted("b", &["codex"], &[ClientSlot::Fast])];
+        // One without a tag is offered every route.
+        assert_eq!(of(&hidden), ["a *:default", "b aider:fast", "b codex:fast"]);
+        // A route only one client is offered is never every client's default.
+        assert_eq!(of(&[tagged("a", &["codex"], &[]), tagged("b", &["*"], &[])]), ["a aider:default", "a codex:default", "b *:default"]);
+        assert!(of(&[]).is_empty());
+    }
+
+    /// The protocol follows the default and the plan model, never the fast one.
+    #[test]
+    fn a_client_speaks_the_protocol_of_its_models() {
+        let speaking = |alias: &str, format: &str, default: bool, slots: &[ClientSlot]| ResolvedRoute {
+            provider: "custom".into(),
+            upstream_api_format: Some(format.into()),
+            client_slots: slots.to_vec(),
+            ..tagged(alias, &[], if default { &[WILDCARD_TAG] } else { &[] })
+        };
+        let (claude, chat, responses) = ("anthropic_messages", "chat_completions", "responses");
+        let of = |routes: &[ResolvedRoute]| {
+            models_protocol(routes, None).map(|(p, m)| (p.as_str().to_string(), m.unwrap()))
+        };
+        let is = |protocol: &str, model: &str| Some((protocol.to_string(), model.to_string()));
+        assert_eq!(of(&[speaking("a", claude, true, &[])]), is(claude, "a"));
+        assert_eq!(of(&[speaking("a", responses, true, &[])]), is(responses, "a"));
+        // They differ: Anthropic's, whichever of the two speaks it.
+        assert_eq!(of(&[speaking("a", chat, true, &[]), speaking("b", claude, false, &[ClientSlot::Plan])]), is(claude, "b"));
+        assert_eq!(of(&[speaking("a", claude, true, &[]), speaking("b", chat, false, &[ClientSlot::Plan])]), is(claude, "a"));
+        // They differ and neither is: the default's.
+        assert_eq!(of(&[speaking("a", chat, true, &[]), speaking("b", responses, false, &[ClientSlot::Plan])]), is(chat, "a"));
+        // The fast model and a model of no role have no say.
+        let side = [speaking("a", chat, true, &[]), speaking("b", claude, false, &[ClientSlot::Fast]), speaking("c", claude, false, &[])];
+        assert_eq!(of(&side), is(chat, "a"));
+        // A plan slot that is no chat model is not the plan model.
+        let vectors = ResolvedRoute { chat: false, ..speaking("b", claude, false, &[ClientSlot::Plan]) };
+        assert_eq!(of(&[speaking("a", chat, true, &[]), vectors]), is(chat, "a"));
+        // An alias with several targets speaks its first one's.
+        let folded = fold_failover_targets(vec![speaking("a", chat, true, &[]), speaking("a", claude, true, &[])]);
+        assert_eq!(of(&folded), is(chat, "a"));
+        assert_eq!(of(&[]), None);
+    }
+
+    #[test]
+    fn the_default_template_says_which_model_it_follows_only_when_it_does() {
+        let profile = |id: &str| -> ClientProfile {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../seeds/client_profiles/{id}.json"));
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        };
+        let starts = |id: &str, on: Option<ToSpeak>| {
+            let p = profile(id);
+            default_template(&p.templates, on).map(|d| (p.templates[d.index].protocol.clone().unwrap(), d.follows_model))
+        };
+        let claude = || Some((ApiVersion::AnthropicMessages, Some("sonnet".to_string())));
+        assert_eq!(starts("opencode", claude()), Some(("anthropic_messages".into(), Some("sonnet".into()))));
+        assert_eq!(starts("opencode", Some((ApiVersion::AnthropicMessages, None))), Some(("anthropic_messages".into(), None)));
+        assert_eq!(starts("opencode", None), Some(("chat_completions".into(), None)));
+        // Goose writes one form: it follows no model.
+        assert_eq!(starts("goose", claude()), Some(("chat_completions".into(), None)));
+        assert_eq!(starts("claude-desktop", claude()), None);
     }
 
     // A self-hosted route resolves no max_output_tokens — crush sends max_tokens:0

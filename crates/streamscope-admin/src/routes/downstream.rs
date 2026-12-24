@@ -150,7 +150,7 @@ pub struct ProviderDetailResponse {
     pub description: Option<String>,
     pub icon: Option<String>,
     pub upstream_server_id: Option<Uuid>,
-    pub routes: Vec<RouteResponse>,
+    pub routes: Vec<RouteListItem>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -338,6 +338,30 @@ pub struct RouteResponse {
     /// `upstream_model_deleted` (orphan — operator deleted the model/server).
     pub disabled_reason: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// A route in its provider's list.
+#[derive(Serialize, ToSchema)]
+pub struct RouteListItem {
+    #[serde(flatten)]
+    pub route: RouteResponse,
+    /// The clients whose generated config names this alias, and as which of
+    /// their models. The same on every target of an alias.
+    pub client_models: Vec<super::quickstart::ClientModel>,
+}
+
+/// The rows of one provider's routes, each with the clients its alias serves.
+async fn route_list_items(db: &mut TenantConn, provider_id: Uuid, rows: Vec<RouteRow>) -> Result<Vec<RouteListItem>, ApiError> {
+    let models = super::quickstart::client_models(db.conn(), provider_id).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let route = RouteResponse::from(row);
+            // A disabled target serves nobody, whatever its alias is.
+            let client_models = models.get(&route.alias).filter(|_| route.enabled).cloned().unwrap_or_default();
+            RouteListItem { route, client_models }
+        })
+        .collect())
 }
 
 #[derive(sqlx::FromRow)]
@@ -814,6 +838,7 @@ pub async fn get_provider(
         ApiError::internal("Failed to fetch downstream routes")
     })?;
 
+    let routes = route_list_items(&mut db, provider.id, routes).await?;
     Ok(Json(ProviderDetailResponse {
         id: provider.id,
         tenant_id: provider.tenant_id,
@@ -821,7 +846,7 @@ pub async fn get_provider(
         description: provider.description,
         icon: provider.icon,
         upstream_server_id: provider.upstream_server_id,
-        routes: routes.into_iter().map(Into::into).collect(),
+        routes,
         created_at: provider.created_at,
     }))
 }
@@ -1064,7 +1089,7 @@ pub async fn delete_provider(
     tag = "Routes",
     params(("id" = Uuid, Path, description = "Provider ID"), PageQuery),
     responses(
-        (status = 200, description = "Paginated list of routes for provider", body = TotalPage<RouteResponse>),
+        (status = 200, description = "Paginated list of routes for provider", body = TotalPage<RouteListItem>),
         (status = 404, description = "Provider not found", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),
@@ -1074,7 +1099,7 @@ pub async fn list_routes(
     mut db: TenantConn,
     Path(provider_id): Path<Uuid>,
     Query(page): Query<PageQuery>,
-) -> Result<Json<TotalPage<RouteResponse>>, ApiError> {
+) -> Result<Json<TotalPage<RouteListItem>>, ApiError> {
     // Verify provider belongs to tenant.
     let provider_exists: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM downstream_providers WHERE id = $1 AND tenant_id = $2)")
@@ -1114,7 +1139,7 @@ pub async fn list_routes(
         ApiError::internal("Failed to list routes")
     })?;
 
-    let items: Vec<RouteResponse> = routes.into_iter().map(Into::into).collect();
+    let items = route_list_items(&mut db, provider_id, routes).await?;
     Ok(Json(TotalPage::new(items, limit, offset, total)))
 }
 

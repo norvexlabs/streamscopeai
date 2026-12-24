@@ -3,9 +3,8 @@
 //! Records WHO (which portal end-user) performed WHAT mutating portal call on
 //! `/api/v1/portal/*`. Runs *after* `portal_auth` (so [`PortalUser`] is on
 //! extensions) and skips non-mutating verbs, except the `AUDITED_READS` (a
-//! session export), recorded with their query. Same insert discipline as
-//! `admin_audit_mw`: synchronous, 500ms-bounded, fail-open (audit is
-//! observability, not authorization).
+//! session export), recorded with their query. The row is written as
+//! `admin_audit_mw` writes its own: [`record_change`].
 //!
 //! Mechanics (body buffering, redaction, action derivation, IP resolution) are
 //! shared with the admin/security middlewares via [`crate::middleware::audit_common`].
@@ -16,15 +15,14 @@ use axum::extract::{MatchedPath, OriginalUri, Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
-use tracing::error;
 use uuid::Uuid;
 
-use crate::db::tenant::{TenantConn, TenantId};
+use crate::db::tenant::TenantId;
 use crate::middleware::audit_common::{
     CONSOLE_BODY_LIMIT, build_generic_diff, capped_change_diff, buffer_request_body, capture_created_id, capture_error_body, derive_action,
     first_string_field, recorded_action, audited_path, is_audited, AuditedQuery, needs_before_snapshot, resolve_diff_target,
     snapshot_row, workspace_id_from_path, AuditDiffSink, DiffKind, PortalAuditTarget,
-    AUDIT_WRITE_TIMEOUT, CONTROL_PLANE_ACTION_OVERRIDES,
+    record_change, RowStamp, RowWrite, Trail, STATEMENT_LIMIT, CONTROL_PLANE_ACTION_OVERRIDES,
 };
 use crate::middleware::request_id::RequestId;
 use crate::routes::portal_auth::PortalUser;
@@ -156,29 +154,35 @@ pub async fn portal_audit_mw(
         let action = recorded_action(action, &sink);
         let recorded_path = audited_path(&method, &path, query.as_deref(), stated.as_ref());
         let pool = state.db.clone();
-        let write = write_portal_audit(
-            &pool,
-            &user,
-            workspace_id,
-            target_user_id,
-            actor_ip.as_deref(),
-            method.as_str(),
-            &recorded_path,
-            route_template.as_deref(),
-            &action,
-            &resource_kind,
-            resource_id.as_deref(),
-            body_json.as_ref(),
-            change_diff.as_ref(),
-            response_error.as_ref(),
-            status,
-            request_id,
-        );
-        match tokio::time::timeout(AUDIT_WRITE_TIMEOUT, write).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => error!(%request_id, "portal_audit write failed: {e}"),
-            Err(_) => error!(%request_id, "portal_audit write timed out"),
-        }
+        let stamp = RowStamp::now();
+        record_change(Trail::Portal, async move {
+            let mut row = RowWrite::new(Trail::Portal, request_id);
+            while !row
+                .settled(
+                    write_portal_audit(
+                        &pool,
+                        stamp,
+                        &user,
+                        workspace_id,
+                        target_user_id,
+                        actor_ip.as_deref(),
+                        method.as_str(),
+                        &recorded_path,
+                        route_template.as_deref(),
+                        &action,
+                        &resource_kind,
+                        resource_id.as_deref(),
+                        body_json.as_ref(),
+                        change_diff.as_ref(),
+                        response_error.as_ref(),
+                        status,
+                        request_id,
+                    )
+                )
+                .await
+            {}
+        })
+        .await;
     }
     resp
 }
@@ -186,6 +190,7 @@ pub async fn portal_audit_mw(
 #[expect(clippy::too_many_arguments)]
 async fn write_portal_audit(
     pool: &crate::db::Db,
+    stamp: RowStamp,
     user: &PortalUser,
     workspace_id: Option<Uuid>,
     target_user_id: Option<Uuid>,
@@ -212,7 +217,8 @@ async fn write_portal_audit(
     let change_diff = change_diff.as_deref().map(storable_json);
     let response_error = response_error.map(storable_json);
     // Tenant-scoped connection so the `portal_audit` RLS WITH CHECK passes.
-    let mut db = TenantConn::acquire(pool, TenantId::from_credential(user.tenant_id)).await?;
+    let mut db = pool.begin_tenant(TenantId::from_credential(user.tenant_id)).await?;
+    sqlx::query(STATEMENT_LIMIT).execute(db.conn()).await?;
     // An `ak-` portal key actor → 'portal_key' + the key id; actor_id/email are
     // already the owning service account. A human session → 'human', NULL key.
     let (actor_kind, actor_key_id) = match user.key_id {
@@ -225,8 +231,9 @@ async fn write_portal_audit(
           (tenant_id, actor_id, actor_email, actor_ip, actor_kind, actor_key_id,
            workspace_id, target_user_id,
            method, path, route_template, action, resource_kind, resource_id,
-           request_body, change_diff, response_error, status_code, request_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+           request_body, change_diff, response_error, status_code, request_id, id, at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+        ON CONFLICT DO NOTHING
         "#,
     )
     .bind(user.tenant_id)
@@ -248,7 +255,9 @@ async fn write_portal_audit(
     .bind(response_error.as_deref())
     .bind(status_code as i16)
     .bind(request_id)
+    .bind(stamp.id)
+    .bind(stamp.at)
     .execute(db.conn())
-    .await
-    .map(|_| ())
+    .await?;
+    db.commit().await
 }

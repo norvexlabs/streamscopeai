@@ -17,6 +17,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(feature = "dhat-heap")]
 #[global_allocator]
 static GLOBAL: dhat::Alloc = dhat::Alloc;
+// Declared for every build, replaced in this one.
+#[cfg(feature = "dhat-heap")]
+use mimalloc as _;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

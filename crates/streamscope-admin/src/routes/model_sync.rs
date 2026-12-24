@@ -31,7 +31,8 @@ use utoipa::ToSchema;
 
 use super::upstream_endpoints::{load_endpoints, EndpointRow, ReportedFacts};
 use super::upstreams::{call_discover_models, DiscoveredModel, RemovedModelInfo};
-use crate::db::tenant::Scoped;
+use crate::db::Db;
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 
 #[derive(sqlx::FromRow)]
 struct ExistingModel {
@@ -951,24 +952,27 @@ pub(crate) async fn refold_server(conn: &mut Scoped, server_id: Uuid) -> Result<
 /// the shared body of "Sync now", a new server's first sync, the autosync
 /// worker, and an added endpoint's first look. `mode` `None` = the worker's
 /// rule ([`SyncMode::for_worker`]). On error nothing is written — the caller
-/// decides whether to record the failure.
+/// decides whether to record the failure. It takes its own connections from
+/// `pool`, none while the endpoints answer: the caller holds none either.
 pub(crate) async fn run_sync(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
+    pool: &Db,
+    tenant: TenantId,
     server_id: Uuid,
     mode: Option<SyncMode>,
 ) -> Result<SyncOutcome, SyncError> {
-    let server = load_sync_server(conn, server_id).await?.ok_or(SyncError::ServerNotFound)?;
+    let mut db = pool.tenant(tenant).await.map_err(SyncError::Db)?;
+    let server = load_sync_server(db.conn(), server_id).await?.ok_or(SyncError::ServerNotFound)?;
+    drop(db);
     let mode = mode.unwrap_or_else(|| SyncMode::for_worker(server.has_synced_ok));
-    // Discover OUTSIDE the transaction so the HTTP calls do not hold it open.
     let answers = discover_all(&server).await;
-    record_unanswered(conn, &answers).await?;
+    let mut db = pool.tenant(tenant).await.map_err(SyncError::Db)?;
+    record_unanswered(db.conn(), &answers).await?;
     if let Some(e) = nobody_answered(&answers) {
         return Err(e);
     }
-    let mut tx = conn.begin().await.map_err(SyncError::Db)?;
+    let mut tx = db.conn().begin().await.map_err(SyncError::Db)?;
     let answers = revalidate_answers(&mut tx, server_id, answers).await?;
-    let outcome = apply_sync(&mut tx, tenant_id, &server, &answers, mode).await?;
+    let outcome = apply_sync(&mut tx, tenant.as_uuid(), &server, &answers, mode).await?;
     sqlx::query(
         "UPDATE upstream_servers SET last_auto_sync_at = NOW(), last_auto_sync_status = $2 WHERE id = $1",
     )
@@ -987,10 +991,8 @@ pub(crate) async fn run_sync(
 /// another's progress. On success the status row is updated; on
 /// failure the transaction is rolled back and a failure status is recorded
 /// OUTSIDE the rolled-back transaction (otherwise the record would vanish too).
-pub async fn run_tenant_autosync(
-    db: &mut crate::db::tenant::TenantConn,
-    interval_hours: i64,
-) {
+pub async fn run_tenant_autosync(pool: &Db, mut db: TenantConn, interval_hours: i64) {
+    let tenant = db.tenant_id();
     let tenant_id = db.tenant_uuid();
     // A provider with no models-listing endpoint is excluded: discovery cannot
     // succeed, so selecting it would log a perpetual failure status no operator
@@ -1024,6 +1026,7 @@ pub async fn run_tenant_autosync(
     // either — the same reason the provider exclusion above exists. Filtered here
     // rather than in the query so the rule stays the transport's own.
     due.retain(|s| UpstreamTransport::from_str_relaxed(&s.transport).publishes_model_list());
+    drop(db);
 
     for DueServer { id: server_id, name, .. } in due {
         // Until the server has had a SUCCESSFUL autosync, every pass is add-only
@@ -1031,7 +1034,7 @@ pub async fn run_tenant_autosync(
         // against an unestablished discovery baseline (first contact, or a server
         // whose discovery has only ever failed). Full reconciliation resumes once
         // a sync succeeds.
-        match run_sync(db.conn(), tenant_id, server_id, None).await {
+        match run_sync(pool, tenant, server_id, None).await {
             Ok(outcome) => {
                 tracing::info!(
                     server = %name, added = outcome.added, refreshed = outcome.refreshed,
@@ -1041,7 +1044,12 @@ pub async fn run_tenant_autosync(
             Err(e) => {
                 let reason = e.reason();
                 // The failure status MUST be written outside the rolled-back tx.
-                let _ = record_sync_failure(db.conn(), server_id, &reason, true).await;
+                match pool.tenant(tenant).await {
+                    Ok(mut db) => {
+                        let _ = record_sync_failure(db.conn(), server_id, &reason, true).await;
+                    }
+                    Err(e) => tracing::error!(%server_id, "sync failure-status write: {e}"),
+                }
                 tracing::warn!(server = %name, "autosync skipped: {reason}");
             }
         }

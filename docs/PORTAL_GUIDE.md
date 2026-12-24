@@ -141,7 +141,7 @@ writes the gateway settings into each one. Here it sets up Claude Code and OpenC
 
 ```console
 $ ssai provision --client claude-code --client opencode
-  opencode: OpenCode (OpenAI-compatible) variant — for another protocol, provision again with --template opencode=anthropic
+  opencode: OpenCode (OpenAI-compatible) variant, the protocol of team-model — for another protocol, provision again with --template opencode=anthropic
 
 ✓ Claude Code provisioned → ~/.claude/settings.json
   Run:       claude
@@ -344,18 +344,23 @@ default) or for one project only (**project**, with `--local` or `--dir <path>`)
 **What it is.** Some tools can speak more than one protocol to the gateway. A *variant* is one way of
 writing the tool's configuration: for one protocol, or for MCP servers only.
 
-A tool that speaks both the OpenAI and the Anthropic protocol (OpenCode, Crush, Continue, Cline,
-Aider, Open Code Review, FreeHand, Pi) gets its **OpenAI-compatible** variant. It works with every
-model. `provision` says which variant it wrote, and how to choose another:
+Some tools speak both the OpenAI and the Anthropic protocol (OpenCode, Crush, Continue, Cline,
+Aider, Open Code Review, FreeHand, Pi). The gateway chooses the variant for you. It looks at the
+models the tool will use on the provider you picked: its default model and its plan model.
+
+| Your provider | The variant you get |
+|---|---|
+| the default or the plan model is a Claude model | **Native Anthropic**: extended thinking and prompt caching work |
+| other models | the variant that speaks the protocol of the default model |
+| a BYOK provider | the variant that speaks that provider's own protocol. A key a vendor gives you for its own protocol works nowhere else |
+| the tool has no variant for that protocol | **OpenAI-compatible** |
+
+Every variant works with every model of a gateway provider: the gateway translates. `provision` says
+which variant it wrote, which model decided, and how to choose another:
 
 ```console
-  opencode: OpenCode (OpenAI-compatible) variant — for another protocol, provision again with --template opencode=anthropic
+  opencode: OpenCode (OpenAI-compatible) variant, the protocol of team-model — for another protocol, provision again with --template opencode=anthropic
 ```
-
-- **For Claude models** on a gateway provider, choose `anthropic`: extended thinking and prompt
-  caching then work without change.
-- **On a BYOK provider**, the tool gets the variant that speaks that provider's own protocol, when
-  it has one. A key a vendor gives you for its own protocol works nowhere else.
 
 Choose with `--template <tool>=<variant>`: `chat`, `responses`, `anthropic` or `gemini` for the
 protocol; `mcp` for MCP servers only; `instructions` for setup notes; and `-oauth` at the end for
@@ -1110,8 +1115,8 @@ Good to know:
 
 - The wizard works in the workspace chosen in the portal header. It starts again when that changes
   (a configuration already on screen stays, with a notice, until you start again).
-- A tool that speaks both protocols gets its **OpenAI-compatible** variant by default. Choose
-  **Native Anthropic** for Claude models ([Picking a variant](#picking-a-variant)).
+- A tool that speaks several protocols gets the variant that fits the models of the provider you
+  choose, for example **Native Anthropic** for Claude models ([Picking a variant](#picking-a-variant)).
 - A tool that reads its key from a second file (a secrets file, an environment file) gets that file
   too, with the key filled in.
 - Claude Code's MCP servers come as commands to run once (`claude mcp add-json --scope user …`, in a
@@ -1713,7 +1718,8 @@ run, run `ssai login` in another terminal: the tool goes on.
 
 | What you did | Your administrator only observes | Your administrator enforces |
 |---|---|---|
-| you started the tool directly | it works, and your administrator sees that it was outside the sandbox | refused: start it with `ssai run` |
+| you started the tool directly | it works, and its requests are marked **Sandbox not confirmed** | refused: start it with `ssai run` |
+| you set the tool up before your administrator asked for the sandbox | the tool sends your normal key: its requests are marked **Sandbox not confirmed**, and `ssai run` tells you to run `ssai sync` | refused: run `ssai sync`, then `ssai run` again |
 | `ssai run` cannot reach the gateway for the key | the tool starts with your normal key, and `ssai` says so | `ssai run` stops and says why |
 
 Goose and Qwen Code read their key from `OPENAI_API_KEY`. In a run, the commands they start see the
@@ -2387,8 +2393,6 @@ The folder directly under the drive's root that holds the project is made privat
 - Aider's and Open Code Review's `USERPROFILE` reaches every program the agent starts: one reading
   its home (`gh`, git's global settings) looks in your profile, which it may not read, rather than in
   the sandbox account's.
-- Codex's own sandbox is turned off (it cannot run under another account); the sandbox account
-  confines Codex instead.
 - Mistral Vibe changes the access settings of the folders it creates, which the sandbox never allows,
   so it stops at its first session.
 - Files the agent creates in the project are given back to you when a run ends with no other run of
@@ -3372,6 +3376,8 @@ $ ssai provision --client opencode --template opencode=chat
 
 - When the CLI can write another variant, `provision` names the one it picked with the flag that
   switches it. The Quickstart page picks the same, until you choose a variant yourself.
+- The variant is chosen when you set a tool up for the first time. When your administrator changes the
+  provider's models later, your tool keeps its variant and still works. To change it, use `--template`.
 - An installation keeps the variant it was provisioned with — through `sync`, and when you run
   `provision` for it again in the same mode (on a BYOK provider, the same provider) — until you pass
   `--template`.
@@ -3572,7 +3578,7 @@ is special about each of the others.
 | Gemini CLI | Trust the project folder in Gemini (or pass it `--skip-trust`) so it reads the project's `.gemini/.env`. Node.js 22.21 or newer. |
 | Qwen Code | Home-directory configuration only. Node.js 22.21 or newer. |
 | Continue | Home-directory configuration only (its editor extension and its CLI read one file). Node.js 22.21 or newer, or the CLI stops with "MCP server(s) failed to load". Its YAML configuration keeps your settings but not your comments. |
-| Codex | Home-directory configuration only. On a BYOK provider for ChatGPT, Codex runs on your own ChatGPT sign-in through the gateway: sign in to Codex with ChatGPT as usual, there is nothing to paste ([What the configs turn off](#what-the-configs-turn-off) says what Codex then sends where). Under the Windows sandbox its own sandbox is turned off; the sandbox account confines it instead. |
+| Codex | Home-directory configuration only. On a BYOK provider for ChatGPT, Codex runs on your own ChatGPT sign-in through the gateway: sign in to Codex with ChatGPT as usual, there is nothing to paste ([What the configs turn off](#what-the-configs-turn-off) says what Codex then sends where). Under `ssai run`, on every system, its own sandbox is turned off: it cannot start inside ours, which confines Codex instead. An argument you give after `--` wins. |
 | Crush | Home-directory configuration only. |
 | Aider | Its YAML configuration keeps your settings but not your comments. Under the Windows sandbox it needs a git identity, global or the project's own (or `--no-git`). In the container sandbox it must already be in the image, and it needs a git identity, yours (which the sandbox gives it) or the project's own (or `--no-git`). No MCP servers. |
 | Goose | Home-directory configuration only; its YAML keeps your settings but not your comments. In the container sandbox it must already be in the image. |

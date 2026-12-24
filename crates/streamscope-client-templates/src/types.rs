@@ -512,13 +512,12 @@ impl ClientProfileTemplate {
     }
 }
 
-/// The LLM template a client is provisioned with by default — on the CLI and
-/// in the web quickstart alike. Against a BYOK pass-through, `native` is the
-/// protocol its server speaks, and the template speaking it comes first: the
-/// client's own credential is forwarded, and one a vendor issues for its own
-/// wire (a subscription token) works on nothing else. Otherwise its first
-/// OpenAI-compatible (`chat_completions`) one, which works on every upstream
-/// whatever a provider load-balances across, else its first LLM template — the
+/// The LLM template a client is provisioned with by default. The gateway
+/// decides it, for the CLI and the web quickstart alike, with `native` the
+/// protocol the client had best speak on the provider it is set up with: the
+/// template speaking it comes first. Without one, or where the client has none
+/// speaking it, its first OpenAI-compatible (`chat_completions`) one, which
+/// works on every upstream, else its first LLM template — the
 /// static-MCP-key one of an MCP auth-mode pair every time. A preference over
 /// the profile's order, never a reorder: an installation records its template
 /// by position.

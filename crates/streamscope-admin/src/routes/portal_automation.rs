@@ -395,9 +395,13 @@ pub async fn mint_automation_key(
         ApiError::internal("failed to mint key")
     })?;
 
+    let tenant_id = db.tenant_uuid();
+    // The connection goes back first: the resolver takes its own, and a request that
+    // held one while it waited for a second could stop the whole pool.
+    drop(db);
     let api_base_url = crate::tenant_public_url::try_resolve_public_url(
         &state.db,
-        db.tenant_uuid(),
+        tenant_id,
         crate::tenant_public_url::PublicUrlKey::Api,
     )
     .await?;

@@ -113,7 +113,7 @@ async fn ingest(state: &Arc<AdminState>, remote: SocketAddr, request: axum::extr
         Ok(parts) => parts,
         Err(refused) => return refused,
     };
-    let req = match parse_request(&body) {
+    let req = match parse_off_runtime(body).await {
         Ok((req, dropped)) => {
             for (part, e) in dropped {
                 tracing::warn!(%node_id, "edge ingest: unreadable {part} dropped ({e}); its shares are written");
@@ -243,6 +243,20 @@ async fn observe_epoch(
         Some((epoch_started_at,)) => EpochVerdict::Current { epoch_started_at },
         None => EpochVerdict::Stale,
     })
+}
+
+/// A body past this is parsed on a blocking thread: at the largest it takes
+/// hundreds of milliseconds, and the runtime may have one thread for every request.
+const PARSED_IN_PLACE_BYTES: usize = 256 * 1024;
+
+async fn parse_off_runtime(body: axum::body::Bytes) -> Result<(IngestRequest, Vec<DroppedPart>), String> {
+    if body.len() <= PARSED_IN_PLACE_BYTES {
+        return parse_request(&body);
+    }
+    // Parsed, a body takes several times its size in memory: after an outage every
+    // edge sends its backlog at once.
+    static PARSING: crate::off_runtime::Lane = crate::off_runtime::Lane::new();
+    PARSING.run_off_runtime(move || parse_request(&body)).await?
 }
 
 /// Parse the body under the edge link's depth bound, with every NUL character

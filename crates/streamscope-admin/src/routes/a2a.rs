@@ -11,10 +11,11 @@
 use streamscope_mcp_auth::ssrf::Egress;
 use streamscope_mcp_auth::egress::Surface;
 use axum::Json;
-use axum::extract::{Path, Query};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use super::appliance::OptionalJson;
 use utoipa::{IntoParams, ToSchema};
@@ -27,7 +28,9 @@ use streamscope_core::guardrail::{
 
 use super::mcp::{encrypt_mcp_credential, is_valid_slug};
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery, TotalPage};
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::AdminState;
+use crate::db::Db;
+use crate::db::tenant::TenantConn;
 
 const VALID_AUTH_MODES: &[&str] = &["no_auth", "service_account"];
 
@@ -206,38 +209,37 @@ async fn fetch_and_validate_card(card_url: &str) -> Result<FetchedCard, ApiError
 /// content Off ⇒ the card passes unscreened, the same posture every other
 /// surface has. A classifier error honors that check's `on_error` (open →
 /// accept + warn, closed → reject).
-async fn screen_card(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
-    card: &serde_json::Value,
-) -> Result<(), ApiError> {
-    let settings = super::guardrail::load_default_resolved(conn, tenant_id).await?;
+///
+/// Takes the caller's connection and gives one back: the classifier is asked
+/// with none held.
+async fn screen_card(mut db: TenantConn, pool: &Db, card: &serde_json::Value) -> Result<TenantConn, ApiError> {
+    let tenant_id = db.tenant_uuid();
+    let settings = super::guardrail::load_default_resolved(db.conn(), tenant_id).await?;
     let Some(check) = settings.injection(Checkpoint::AgentContent) else {
-        return Ok(());
+        return Ok(db);
     };
     let slots = card_text_slots(card);
     let prose: Vec<&TextSlot> = slots.iter().filter(|s| s.prose).collect();
     if prose.is_empty() {
-        return Ok(());
+        return Ok(db);
     }
     let texts: Vec<&str> = prose.iter().map(|s| s.text.as_str()).collect();
     // The classifier may sit behind a CA a super-admin uploaded: read it fresh
     // on this replica, as every user-triggered outbound call here does.
-    crate::custom_ca::refresh_from_conn(conn).await;
+    crate::custom_ca::refresh_from_conn(db.conn()).await;
     // A failure mid-round is the classifier's, as one before it: the fail mode
     // decides — unless a slot read before it was flagged, which rejects anyway.
-    let outcome = classify_with_shared_client(check.classifier(), &texts, GuardrailSurface::A2aAgent, None)
-        .await
-        .and_then(|round| card_round_outcome(round, &prose));
-    match outcome {
-        Ok((results, cut_short)) => card_screen_decision(&prose, &results, &cut_short),
+    let asked = classify_with_shared_client(check.classifier(), &texts, GuardrailSurface::A2aAgent, None);
+    let (db, round) = db.released_for(pool, asked).await?;
+    match round.and_then(|round| card_round_outcome(round, &prose)) {
+        Ok((results, cut_short)) => card_screen_decision(&prose, &results, &cut_short).map(|()| db),
         Err(e) => match check.on_error() {
             GuardrailFailMode::Open => {
                 tracing::warn!(
                     error = %e,
                     "agent-card guardrail classifier error (fail-open — card accepted unscreened)"
                 );
-                Ok(())
+                Ok(db)
             }
             GuardrailFailMode::Closed => Err(ApiError::bad_request(
                 "agent card could not be screened (guardrail classifier unavailable) \
@@ -482,7 +484,8 @@ async fn fetch_agent(db: &mut TenantConn, id: Uuid) -> Result<A2aAgentRow, ApiEr
     security(("bearer_auth" = []))
 )]
 pub async fn create_a2a_agent(
-    mut db: TenantConn,
+    State(state): State<Arc<AdminState>>,
+    db: TenantConn,
     Json(body): Json<CreateA2aAgent>,
 ) -> Result<(StatusCode, Json<A2aAgentRow>), ApiError> {
     if !is_valid_slug(&body.slug) {
@@ -491,9 +494,9 @@ pub async fn create_a2a_agent(
     let auth_mode = body.auth_mode.as_deref().unwrap_or("no_auth");
     validate_auth_mode(auth_mode)?;
     validate_credential_shape(auth_mode, body.credential.as_deref(), true)?;
-    let fetched = fetch_and_validate_card(&body.card_url).await?;
-    let tenant_id = db.tenant_uuid();
-    screen_card(db.conn(), tenant_id, &fetched.card).await?;
+    let (db, fetched) = db.released_for(&state.db, fetch_and_validate_card(&body.card_url)).await?;
+    let fetched = fetched?;
+    let mut db = screen_card(db, &state.db, &fetched.card).await?;
     let encrypted_credential = encrypt_mcp_credential(body.credential.as_deref())?;
     let description = body
         .description
@@ -546,6 +549,7 @@ pub async fn create_a2a_agent(
     security(("bearer_auth" = []))
 )]
 pub async fn update_a2a_agent(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateA2aAgent>,
@@ -575,13 +579,14 @@ pub async fn update_a2a_agent(
     // cached card move together (never a URL pointing at one agent with a
     // card cached from another).
     let refreshed = match body.card_url.as_deref().filter(|u| **u != current.card_url) {
-        Some(new_url) => Some((new_url.to_string(), fetch_and_validate_card(new_url).await?)),
+        Some(new_url) => {
+            let (held, fetched) = db.released_for(&state.db, fetch_and_validate_card(new_url)).await?;
+            let fetched = fetched?;
+            db = screen_card(held, &state.db, &fetched.card).await?;
+            Some((new_url.to_string(), fetched))
+        }
         None => None,
     };
-    if let Some((_, fetched)) = &refreshed {
-        let tenant_id = db.tenant_uuid();
-        screen_card(db.conn(), tenant_id, &fetched.card).await?;
-    }
     // Switching to no_auth clears the stored credential (it is meaningless
     // there and keeping it would silently re-arm on a later mode flip).
     let clear_credential = auth_mode == "no_auth" && current.auth_mode != "no_auth";
@@ -705,12 +710,14 @@ fn agent_changed() -> ApiError {
     security(("bearer_auth" = []))
 )]
 pub async fn refresh_a2a_agent_card(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Path(id): Path<Uuid>,
     OptionalJson(body): OptionalJson<RefreshA2aCard>,
 ) -> Result<Json<A2aAgentRow>, ApiError> {
     let current = fetch_agent(&mut db, id).await?;
-    let fetched = fetch_and_validate_card(&current.card_url).await?;
+    let (db, fetched) = db.released_for(&state.db, fetch_and_validate_card(&current.card_url)).await?;
+    let fetched = fetched?;
     // The card is the agent's own text: it must not choose where the stored
     // credential goes. The address is named, so whoever enters the credential
     // again sees where it will go.
@@ -729,8 +736,7 @@ pub async fn refresh_a2a_agent_card(
         .code(e.code)
     })?;
     let encrypted_credential = encrypt_mcp_credential(credential.as_deref())?;
-    let tenant_id = db.tenant_uuid();
-    screen_card(db.conn(), tenant_id, &fetched.card).await?;
+    let mut db = screen_card(db, &state.db, &fetched.card).await?;
     let row = sqlx::query_as::<_, A2aAgentRow>(sqlx::AssertSqlSafe(format!(
         r#"UPDATE a2a_upstream_agents
            SET agent_card = $2, agent_url = $3, card_fetched_at = NOW(), updated_at = NOW(),

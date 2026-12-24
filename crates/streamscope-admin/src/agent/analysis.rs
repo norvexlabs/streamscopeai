@@ -972,30 +972,24 @@ async fn finalize_group_run(
 
         // Store program suggestions (attributed to all sessions that produced them)
         if !acc.programs.is_empty() {
-            match TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await {
-                Ok(mut tdb) => match super::suggestion::store_suggestions(
-                    tdb.conn(),
-                    tenant_id,
-                    &ewp.expert.axis,
-                    &acc.findings,
-                    &acc.programs,
-                    &acc.session_ids,
-                )
-                .await
-                {
-                    Ok(stored) => tracing::info!(
-                        axis = %ewp.expert.axis,
-                        processed = stored,
-                        "processed program suggestions (insert-or-bump)"
-                    ),
-                    Err(e) => tracing::error!(
-                        axis = %ewp.expert.axis,
-                        "failed to store program suggestions: {e}"
-                    ),
-                },
+            match super::suggestion::store_suggestions(
+                pool,
+                tenant_id,
+                &ewp.expert.axis,
+                &acc.findings,
+                &acc.programs,
+                &acc.session_ids,
+            )
+            .await
+            {
+                Ok(stored) => tracing::info!(
+                    axis = %ewp.expert.axis,
+                    processed = stored,
+                    "processed program suggestions (insert-or-bump)"
+                ),
                 Err(e) => tracing::error!(
                     axis = %ewp.expert.axis,
-                    "failed to acquire tenant db for program suggestions: {e}"
+                    "failed to store program suggestions: {e}"
                 ),
             }
         }
@@ -1867,9 +1861,8 @@ async fn run_tool_inventory_expert_cycle(
             })
             .unwrap_or_default();
 
-        let mut tdb = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await?;
         let stored = super::suggestion::store_suggestions(
-            tdb.conn(),
+            pool,
             tenant_id,
             &expert.axis,
             &findings,

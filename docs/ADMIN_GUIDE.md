@@ -1269,8 +1269,25 @@ held it, which the form names — and one route may fill both. Pair a slot with 
 model two ways: a `-fast` alias with thinking off and a `-think` alias with reasoning high.
 
 The preset applies to every request on that alias — except on a pass-through (BYOK) downstream,
-which never applies a preset. The route list marks a slotted route with a `fast slot` / `plan slot`
-chip.
+which never applies a preset.
+
+**See which model each client gets.** In the route list, a badge `client:model setting` marks each
+alias that a generated config names:
+
+| Badge | What it means |
+|---|---|
+| `*:default` | the default model of every client, unless another badge names that client |
+| `opencode:default` | OpenCode's own default model |
+| `*:fast`, `*:plan` | the fast or the plan model of every client |
+| `codex:fast` | Codex's fast model, when it is not the common one |
+
+Some clients have no tag of their own (Aider, Cline, Continue, cURL, Cursor). They are offered every
+route, also one you tagged for another client, so they can have a badge of their own.
+
+An alias without a badge is offered to the clients, but no model setting names it. When no route has a
+default, the badge shows the alias the gateway chooses: the first one that serves a chat model. When a
+client has no `fast` or `plan` badge, it uses its default model there. A pass-through (BYOK) downstream
+shows no badge: its clients keep their own models.
 
 A disabled route keeps its slots: while its alias is still offered through another of its targets
 the slot stays with the alias, and once no enabled route offers the alias the slot uses the default
@@ -5366,7 +5383,7 @@ Click one to replay it.
   sandbox: **Observe** or **Enforce** in [Ask for the sandbox](#ask-for-the-sandbox). With **Off**,
   requests do not say which run they come from.
 - **Requests from outside the sandbox belong to no run.** To list them, open **Badges** in the filters
-  of **Audit Log** or **Sessions** and tick **Outside the sandbox**.
+  of **Audit Log** or **Sessions** and tick **Sandbox not confirmed**.
 - Conversations from before version 2026.12.63 show without the tag until their next turn.
 
 ### Explore activity
@@ -5998,7 +6015,7 @@ Set it in the profile's **Sandbox** tab:
 | Mode | A request from a sandboxed run | A person's request from outside |
 |---|---|---|
 | **Off** (the default) | accepted | accepted |
-| **Observe** | accepted | accepted, and marked **Outside the sandbox** |
+| **Observe** | accepted | accepted, and marked **Sandbox not confirmed** |
 | **Enforce** | accepted | refused (403) with a message that names `ssai run` |
 
 **Example.** You want the Finance team to use its tools only in the sandbox.
@@ -6006,7 +6023,7 @@ Set it in the profile's **Sandbox** tab:
 1. Open the **Finance** profile, then **Sandbox**, and choose **Observe**.
 2. Ask each developer to run `ssai update`, then `ssai sync`, once. Their tools' files then take the
    key of each run. They start their tools with `ssai run`, as before.
-3. In **Audit Log**, open **Badges** in the filters and tick **Outside the sandbox**. Each request names the person and
+3. In **Audit Log**, open **Badges** in the filters and tick **Sandbox not confirmed**. Each request names the person and
    the tool. Open one: **Run** says where it came from.
 4. When no new request is marked, choose **Enforce**.
 
@@ -6098,7 +6115,7 @@ between the two: a person can work outside the sandbox, but without the tools yo
 | Where the request comes from | The rule |
 |---|---|
 | a run of `ssai run` in a sandbox, with the run's key | does nothing |
-| a request marked **Outside the sandbox** | blocks |
+| a request marked **Sandbox not confirmed** | blocks |
 | a workspace whose **Sandbox** setting is **Off** | does nothing: no request is marked |
 | a service account, or an app where a person signs in to your MCP servers | does nothing: they are not asked |
 
@@ -6150,7 +6167,7 @@ barrier against the owner of the computer.
   the normal key. Under Enforce its tool is refused. Reset the profile, or add `run_keys` to it as the
   shipped template does; the editor lists `run_keys` with the other placeholders.
 - A refused model or MCP request is listed in **Requests** with the person, status 403 and the badge
-  **Outside the sandbox**. Still, find out who is affected with Observe, before you choose Enforce.
+  **Sandbox not confirmed**. Still, find out who is affected with Observe, before you choose Enforce.
 
 ### What a client sees when a request is refused
 

@@ -24,7 +24,7 @@
 
 use std::time::Duration;
 
-use axum::extract::Path;
+use axum::extract::{Path, State};
 use axum::{Extension, Json};
 use serde::Serialize;
 use serde_json::Value;
@@ -37,6 +37,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use streamscope_core::mcp::header_inputs::{self as hi, InputValues, Remote, ResolveError, UpstreamAuth};
 use streamscope_core::mcp::pages::{self, PageError};
@@ -45,6 +46,7 @@ use super::mcp_discovery::host_of;
 use super::mcp_inputs;
 use super::portal_auth::PortalUser;
 use super::{ApiError, ApiErrorCode, ApiErrorResponse};
+use crate::AdminState;
 use crate::db::tenant::{Scoped, TenantConn};
 
 #[derive(Serialize, ToSchema)]
@@ -172,6 +174,7 @@ const TEST_UPSTREAM_TIMEOUT_CAP_MS: u64 = 15_000;
     security(("bearer_auth" = []))
 )]
 pub async fn test_virtual_server(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Extension(user): Extension<PortalUser>,
     Path(virtual_server_id): Path<Uuid>,
@@ -324,7 +327,9 @@ pub async fn test_virtual_server(
             }
         };
 
-        let mut probe = probe_upstream(&route.upstream_url, &auth, route.request_timeout_ms, &route.prefix).await;
+        let asked = probe_upstream(&route.upstream_url, &auth, route.request_timeout_ms, &route.prefix);
+        let (held, mut probe) = db.released_for(&state.db, asked).await?;
+        db = held;
         routable(&mut probe.tools, &route.prefix);
         routable(&mut probe.prompts, &route.prefix);
         total_tools += probe.tools.len();

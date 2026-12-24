@@ -13,6 +13,7 @@ import {
 	turnScopedBadges,
 	type AuditBadge,
 	type BadgeCode,
+	foundTexts,
 } from '#lib/badges.js';
 
 /**
@@ -337,5 +338,20 @@ describe("the guardrail findings of an MCP call", () => {
 	it('are none for other badges, or none at all', () => {
 		expect(guardrailsOfCall(null, [{ code: 'modified' }], 't')).toEqual([]);
 		expect(guardrailsOfCall(null, null, 't')).toEqual([]);
+	});
+});
+
+describe('foundTexts', () => {
+	const at = (of: number, ...spans: [number, number][]) => ({
+		found_at: { of, spans: spans.map(([start, end]) => ({ start, end, entity: 'US_SSN' })) },
+	});
+
+	it('cuts the places out by character, each text once', () => {
+		expect(foundTexts(at(9, [2, 5], [6, 9]), '😀 abc abc')).toEqual(['abc']);
+	});
+
+	it('quotes nothing from another text, or without a place', () => {
+		expect(foundTexts(at(8, [0, 3]), 'abc abc')).toEqual([]);
+		expect(foundTexts({}, 'abc')).toEqual([]);
 	});
 });

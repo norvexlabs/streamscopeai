@@ -1040,6 +1040,8 @@ def admin_sections(cat):
                       kql=kql_eq("pool", "global")),
         counter_chart(cat, A, "streamscope_admin_db_pool_acquire_timeouts_total", "Connection waits that timed out",
                       label="pool", series="bar_stacked", w=16),
+        counter_chart(cat, A, "streamscope_admin_audit_rows_lost_total", "Audit rows lost", label="trail",
+                      series="bar_stacked", w=16),
     ]
     s["edge_fleet"] = [
         gauge_chart(cat, A, "streamscope_admin_edge_instances", "Gateway replicas live and synced", label="state",

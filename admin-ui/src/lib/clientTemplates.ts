@@ -55,42 +55,6 @@ function isLlmConfig(t: { kind: string }): boolean {
   return t.kind === 'combined' || t.kind === 'llm';
 }
 
-/**
- * The LLM template a client starts on. Against a BYOK pass-through, `native`
- * is the protocol its server speaks and the config speaking it comes first —
- * the client's own credential is forwarded, and a vendor's token for its own
- * wire works on nothing else. Otherwise its first OpenAI-compatible config,
- * which works on every upstream, else its first LLM config — the static-MCP-key
- * one of an auth-mode pair every time. The same rule as
- * the server crate's `default_llm_template_index` (both locked by a seed
- * test), plus a last fallback to UI-setup notes for a client with no config
- * template — the CLI reaches those through its own fallback. A preference over
- * the profile's order, never a reorder: an installation records its template
- * by position.
- */
-export function defaultLlmTemplateIndex<T extends TemplateChoice>(
-  templates: readonly T[],
-  native: string | null = null,
-): number {
-  const chat = (t: TemplateChoice) => t.protocol === 'chat_completions';
-  const fixedKey = (t: TemplateChoice) => mcpAuthModeOf(t) === 'static';
-  const speaksNative = (t: TemplateChoice) => native !== null && t.protocol === native;
-  const preferences: Array<(t: TemplateChoice) => boolean> = [
-    (t) => isLlmConfig(t) && speaksNative(t) && fixedKey(t),
-    (t) => isLlmConfig(t) && speaksNative(t),
-    (t) => isLlmConfig(t) && chat(t) && fixedKey(t),
-    (t) => isLlmConfig(t) && chat(t),
-    (t) => isLlmConfig(t) && fixedKey(t),
-    isLlmConfig,
-    templateNeedsLlm,
-  ];
-  for (const wanted of preferences) {
-    const i = templates.findIndex(wanted);
-    if (i >= 0) return i;
-  }
-  return -1;
-}
-
 /** An LLM-bearing template kind — one that needs a provider to render. */
 export function templateNeedsLlm(t: { kind: string } | null | undefined): boolean {
   return !!t && (t.kind === 'llm' || t.kind === 'combined' || t.kind === 'instructions');
@@ -145,9 +109,9 @@ export function groupIndexFor<T extends TemplateChoice>(
 /**
  * Whether the client writes both an OpenAI-compatible and a native Anthropic
  * config (print-only snippets don't count — their picker entries aren't
- * named as variants) — the one choice the wizard explains (the OpenAI-compatible one,
- * listed first, works with every model; the Anthropic one keeps Claude's
- * extended thinking and prompt caching intact).
+ * named as variants) — the one choice the wizard explains (it follows the
+ * provider's models; the Anthropic one keeps Claude's extended thinking and
+ * prompt caching intact).
  */
 export function offersOpenAiAndAnthropic<T extends TemplateChoice>(templates: readonly T[]): boolean {
   const protocols = new Set(

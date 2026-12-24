@@ -1323,14 +1323,73 @@
       "type": "timeseries"
     },
     {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Audit rows of the console's own trails that were never stored, by trail (admin, portal, security): the database refused the row, did not take it for a minute, or too many security rows were waiting. The change or the sign-in attempt itself was answered.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 60,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            }
+          },
+          "min": 0,
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 46
+      },
+      "id": 18,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (trail) (rate(streamscope_admin_audit_rows_lost_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+          "instant": false,
+          "legendFormat": "{{trail}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Audit rows lost",
+      "type": "timeseries"
+    },
+    {
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 46
+        "y": 54
       },
-      "id": 18,
+      "id": 19,
       "panels": [],
       "title": "Gateway fleet",
       "type": "row"
@@ -1340,9 +1399,9 @@
         "h": 2,
         "w": 24,
         "x": 0,
-        "y": 47
+        "y": 55
       },
-      "id": 19,
+      "id": 20,
       "options": {
         "content": "Audit shares the gateways sent and what became of them, and how many gateways are live and hold the current configuration.",
         "mode": "markdown"
@@ -1410,9 +1469,9 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 49
+        "y": 57
       },
-      "id": 20,
+      "id": 21,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -1530,9 +1589,9 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 49
+        "y": 57
       },
-      "id": 21,
+      "id": 22,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -1635,9 +1694,9 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 49
+        "y": 57
       },
-      "id": 22,
+      "id": 23,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -1696,9 +1755,9 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 57
+        "y": 65
       },
-      "id": 23,
+      "id": 24,
       "panels": [],
       "title": "Background workers",
       "type": "row"
@@ -1708,9 +1767,9 @@
         "h": 2,
         "w": 24,
         "x": 0,
-        "y": 58
+        "y": 66
       },
-      "id": 24,
+      "id": 25,
       "options": {
         "content": "Background work one admin replica runs at a time (retention, the agent, alerts, model sync, …): who runs each now and when it last released its lock after a run, the analysis agent's backlog and model calls, and the notifications dispatched.",
         "mode": "markdown"
@@ -1747,9 +1806,9 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 60
+        "y": 68
       },
-      "id": 25,
+      "id": 26,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -1806,9 +1865,9 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 60
+        "y": 68
       },
-      "id": 26,
+      "id": 27,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -1865,9 +1924,9 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 69
+        "y": 77
       },
-      "id": 27,
+      "id": 28,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -1941,9 +2000,9 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 69
+        "y": 77
       },
-      "id": 28,
+      "id": 29,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -2045,9 +2104,9 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 69
+        "y": 77
       },
-      "id": 29,
+      "id": 30,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -2104,9 +2163,9 @@
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 78
+        "y": 86
       },
-      "id": 30,
+      "id": 31,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -2179,9 +2238,9 @@
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 78
+        "y": 86
       },
-      "id": 31,
+      "id": 32,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -2299,9 +2358,9 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 78
+        "y": 86
       },
-      "id": 32,
+      "id": 33,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -2389,9 +2448,9 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 78
+        "y": 86
       },
-      "id": 33,
+      "id": 34,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -2448,9 +2507,9 @@
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 86
+        "y": 94
       },
-      "id": 34,
+      "id": 35,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -2485,9 +2544,9 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 94
+        "y": 102
       },
-      "id": 35,
+      "id": 36,
       "panels": [],
       "title": "Process resources",
       "type": "row"
@@ -2497,9 +2556,9 @@
         "h": 2,
         "w": 24,
         "x": 0,
-        "y": 95
+        "y": 103
       },
-      "id": 36,
+      "id": 37,
       "options": {
         "content": "CPU, memory against the container limit, and restarts of each process.",
         "mode": "markdown"
@@ -2536,9 +2595,9 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 97
+        "y": 105
       },
-      "id": 37,
+      "id": 38,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -2615,9 +2674,9 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 97
+        "y": 105
       },
-      "id": 38,
+      "id": 39,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -2674,9 +2733,9 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 97
+        "y": 105
       },
-      "id": 39,
+      "id": 40,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -2734,9 +2793,9 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 105
+        "y": 113
       },
-      "id": 40,
+      "id": 41,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -2793,9 +2852,9 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 105
+        "y": 113
       },
-      "id": 41,
+      "id": 42,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -2840,9 +2899,9 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 105
+        "y": 113
       },
-      "id": 42,
+      "id": 43,
       "options": {
         "cellHeight": "sm",
         "showHeader": true

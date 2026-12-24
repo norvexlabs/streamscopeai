@@ -10,6 +10,7 @@
 //! grants.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use super::is_unique_violation;
 
@@ -23,10 +24,11 @@ use uuid::Uuid;
 use super::mcp_inputs;
 use super::mcp_local;
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery, TotalPage};
+use crate::AdminState;
 use crate::db::tenant::{Scoped, TenantConn};
 use crate::routes::mcp::{encrypt_mcp_credential, is_valid_slug};
 
-use axum::extract::{Path, Query};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 
@@ -478,6 +480,7 @@ struct OauthEndpoints {
 // records the local server it stored — its launch included, which the request
 // may leave to the derivation — through the diff sink.
 pub async fn adopt_mcp_catalog_entry(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Path(id): Path<Uuid>,
     axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
@@ -576,7 +579,10 @@ pub async fn adopt_mcp_catalog_entry(
             })
         } else {
             crate::custom_ca::refresh_from_conn(db.conn()).await;
-            let found = super::mcp_discovery::discover_oauth_endpoints(&upstream_url).await?;
+            let asked = super::mcp_discovery::discover_oauth_endpoints(&upstream_url);
+            let (held, found) = db.released_for(&state.db, asked).await?;
+            db = held;
+            let found = found?;
             Some(OauthEndpoints {
                 issuer_url: Some(found.issuer_url),
                 authorization_url: Some(found.authorization_url),
