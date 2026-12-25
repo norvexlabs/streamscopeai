@@ -159,14 +159,15 @@ pub struct KeyListItem {
     pub qos_class_elevated: Option<bool>,
     /// Who made the key: `owner` | `manager` | `admin`. A key made by a manager
     /// or an administrator never uses its user's connected accounts. `null` when
-    /// not recorded (made before this was). An automation key's is `manager` or
-    /// `admin`.
+    /// not recorded (made before this was). An automation key's is `manager`,
+    /// `admin`, or `member`: the person who asked for it and took it.
     pub minted_by: Option<String>,
-    /// The manager or administrator who made the key: their address at the time.
+    /// The manager, administrator or member who made the key: their address at the time.
     /// `null` when not recorded, or when an automation key made it.
     pub minted_by_email: Option<String>,
     /// The key still works, and the person who made it (and saw its value) is no
-    /// longer a manager of its workspace, or an administrator. Rotate or revoke it.
+    /// longer a manager of its workspace, or an administrator (a member, where a
+    /// member asked for it). Rotate or revoke it.
     pub maker_left: bool,
     /// The device whose CLI sign-in made the key, as that device named itself.
     pub cli_device_name: Option<String>,

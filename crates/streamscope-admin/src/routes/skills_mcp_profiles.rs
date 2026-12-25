@@ -110,6 +110,25 @@ pub(crate) async fn effective_trust(conn: &mut Scoped, member: MemberOf) -> Resu
     Ok((skills, local_mcp))
 }
 
+/// The approved skills and local MCP servers that start, by name: a block wins
+/// over an approval.
+pub(super) fn approved_names(skills: &SkillTrust, local_mcp: &LocalMcpTrust) -> (Vec<String>, Vec<String>) {
+    let blocked = |s: &ApprovedSkill| {
+        skills.blocked.iter().any(|b| match b {
+            BlockedSkill::Name(name) => name.eq_ignore_ascii_case(&s.name),
+            BlockedSkill::Hash(hash) => *hash == s.hash,
+        })
+    };
+    let names_server = |s: &ApprovedServer| {
+        let words: Vec<&str> = std::iter::once(&s.launch.command).chain(&s.launch.args).map(String::as_str).collect();
+        local_mcp.blocked.iter().any(|b| streamscope_client_templates::blocked::names(b, &words))
+    };
+    (
+        skills.approved.iter().filter(|s| !blocked(s)).map(|s| s.name.clone()).collect(),
+        local_mcp.approved.iter().filter(|s| !names_server(s)).map(|s| s.slug.clone()).collect(),
+    )
+}
+
 async fn blocked_servers(conn: &mut Scoped) -> Result<Vec<BlockedServer>, ApiError> {
     let rows: Vec<(Option<String>, Option<StoredCommand>)> =
         sqlx::query_as("SELECT package, command FROM mcp_local_blocks ORDER BY package, command")
@@ -309,7 +328,7 @@ pub struct UpdateSkillsMcpContent {
     pub revision: Option<String>,
 }
 
-async fn modes(conn: &mut Scoped, profile: Option<Uuid>, what: &'static str) -> Result<(TrustMode, TrustMode), ApiError> {
+pub(super) async fn modes(conn: &mut Scoped, profile: Option<Uuid>, what: &'static str) -> Result<(TrustMode, TrustMode), ApiError> {
     let stored: Option<(String, String)> =
         sqlx::query_as("SELECT skills_mode, local_mcp_mode FROM skills_mcp_settings WHERE profile_id = $1")
             .bind(profile)
@@ -433,18 +452,9 @@ pub async fn update_content(
         ));
     }
     if body.skills_mode.is_some() || body.local_mcp_mode.is_some() {
-        sqlx::query(
-            "INSERT INTO skills_mcp_settings (tenant_id, profile_id, skills_mode, local_mcp_mode) VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (tenant_id, profile_id) DO UPDATE SET \
-               skills_mode = EXCLUDED.skills_mode, local_mcp_mode = EXCLUDED.local_mcp_mode, updated_at = now()",
-        )
-        .bind(tenant_id)
-        .bind(id)
-        .bind(body.skills_mode.unwrap_or(before.skills_mode).as_str())
-        .bind(body.local_mcp_mode.unwrap_or(before.local_mcp_mode).as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(write_failed(what))?;
+        let skills = body.skills_mode.unwrap_or(before.skills_mode);
+        let local_mcp = body.local_mcp_mode.unwrap_or(before.local_mcp_mode);
+        write_modes(&mut tx, tenant_id, id, skills, local_mcp).await?;
     }
     if let Some(choices) = &body.skills {
         write_skills(&mut tx, tenant_id, id, choices).await?;
@@ -568,10 +578,33 @@ pub(super) async fn approve_in(
     Ok((before, after))
 }
 
+/// Write both modes. The caller holds [`lock_profile`].
+pub(super) async fn write_modes(
+    conn: &mut Scoped,
+    tenant_id: Uuid,
+    profile: Uuid,
+    skills: TrustMode,
+    local_mcp: TrustMode,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "INSERT INTO skills_mcp_settings (tenant_id, profile_id, skills_mode, local_mcp_mode) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (tenant_id, profile_id) DO UPDATE SET \
+           skills_mode = EXCLUDED.skills_mode, local_mcp_mode = EXCLUDED.local_mcp_mode, updated_at = now()",
+    )
+    .bind(tenant_id)
+    .bind(profile)
+    .bind(skills.as_str())
+    .bind(local_mcp.as_str())
+    .execute(&mut *conn)
+    .await
+    .map(drop)
+    .map_err(write_failed("failed to save the profile"))
+}
+
 /// Take the profile's row before reading what a write replaces: two writes of
 /// one profile go one after the other, so each one's audited "before" is what
 /// the other left.
-async fn lock_profile(conn: &mut Scoped, id: Uuid) -> Result<(), ApiError> {
+pub(super) async fn lock_profile(conn: &mut Scoped, id: Uuid) -> Result<(), ApiError> {
     sqlx::query("SELECT 1 FROM profiles WHERE id = $1 FOR NO KEY UPDATE")
         .bind(id)
         .execute(&mut *conn)

@@ -42,6 +42,7 @@ use streamscope_client_templates::{
     TemplateKind, Value, API_KEY_PLACEHOLDER, MCP_ITEM_ENABLED, UPSTREAM_API_KEY_PLACEHOLDER,
 };
 
+use super::personal_keys::{refuse_personal_key, KeyMaker};
 use super::portal_auth::PortalUser;
 use super::portal_manager::{confine_to_key_workspace, require_workspace_member, MemberOf};
 use super::{ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
@@ -1091,7 +1092,7 @@ pub struct RenderResponse {
     responses(
         (status = 200, description = "Rendered snippet plus any minted plaintext keys", body = RenderResponse),
         (status = 400, description = "Bad request", body = ApiErrorResponse),
-        (status = 403, description = "No access to provider or virtual server", body = ApiErrorResponse),
+        (status = 403, description = "No access to provider or virtual server, or a config with a key where the workspace has no personal keys (`no_personal_keys`)", body = ApiErrorResponse),
         (status = 404, description = "client_id not found", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),
@@ -1342,6 +1343,31 @@ pub(crate) async fn build_render_context(
             .code(ApiErrorCode::ValidationFailed));
         }
 
+        // Held before anything else is: a key the CLI makes or reuses is
+        // written under it.
+        if let Some(login) = &user.cli_login {
+            super::cli_oauth::hold_live_login(tx, login).await?;
+        }
+        // A config around a key is refused as the key itself is: the web page
+        // in every mode, since the config would carry a personal key.
+        if let Some(maker) = KeyMaker::of(user) {
+            let forward_auth = match key.reuse_key_id {
+                // Its own mode wins; one that is no key of the caller is refused below.
+                Some(id) => sqlx::query_scalar("SELECT forward_auth FROM api_keys WHERE id = $1 AND user_id = $2")
+                    .bind(id)
+                    .bind(user.user_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        tracing::error!("quickstart read the key to reuse: {e}");
+                        ApiError::internal("internal error")
+                    })?
+                    .unwrap_or(false),
+                None => key.forward_auth,
+            };
+            refuse_personal_key(tx, workspace_id, maker, forward_auth).await?;
+        }
+
         if key.external {
             // The caller splices its own key locally — render with the
             // sentinel only. `forward_auth` must be stated: it decides
@@ -1451,9 +1477,6 @@ pub(crate) async fn build_render_context(
                 principal,
             )
             .await?;
-            if let Some(login) = &user.cli_login {
-                super::cli_oauth::hold_live_login(tx, login).await?;
-            }
             sqlx::query(
                 r#"INSERT INTO api_keys
                     (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name,

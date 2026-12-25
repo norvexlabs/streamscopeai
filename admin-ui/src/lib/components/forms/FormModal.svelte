@@ -10,6 +10,7 @@
   // is passed in so navigation away from the page is also guarded.
   import FormError from '#lib/components/forms/FormError.svelte';
   import type { Snippet } from 'svelte';
+  import { m } from '#lib/paraglide/messages.js';
   import Modal from '#lib/components/Modal.svelte';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
 
@@ -76,7 +77,7 @@
         type="button"
         onclick={cancel}
         class="px-4 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors"
-      >Cancel</button>
+      >{m.form_cancel()}</button>
       <!-- Not `disabled` while it saves: that takes the focus out of the dialog,
            and Escape no longer reaches it. -->
       <button
@@ -87,7 +88,7 @@
         title={saveDisabled ? saveDisabledHint : ''}
         class="px-4 py-2 bg-(--accent) text-(--accent-fg) text-sm rounded-lg hover:bg-(--accent-hover) disabled:opacity-50 aria-disabled:opacity-50 transition-colors"
       >
-        {saving ? 'Saving…' : saveLabel}
+        {saving ? m.form_saving() : saveLabel}
       </button>
     </div>
   {/snippet}
@@ -95,10 +96,10 @@
 
 <ConfirmDialog
   open={form.confirmOpen}
-  title="Discard changes?"
-  message="You have unsaved edits. Discard them?"
-  confirmLabel="Discard"
-  cancelLabel="Keep editing"
+  title={m.form_discard_title()}
+  message={m.form_discard_body()}
+  confirmLabel={m.form_discard()}
+  cancelLabel={m.form_keep_editing()}
   destructive
   onconfirm={form.acceptDiscard}
   oncancel={form.rejectDiscard}

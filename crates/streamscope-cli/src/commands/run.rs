@@ -106,7 +106,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
         && !a.clients.contains(&resolved.client_id)
     {
         bail!(
-            "{} is disabled by your administrator — it is not offered to this workspace",
+            "{0} is disabled by your administrator — it is not offered to this workspace. To ask for it: ssai request client {0}",
             resolved.client_id
         );
     }
@@ -186,6 +186,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
              widen it — drop `--network`"
         );
     }
+    let mut own_profile = None;
     let (mut destinations, network_label, local_profile) = run_destinations(choice, || {
         // Every tier reads the project's sandbox.json for a name, once —
         // unless `--network` names the profile, which a broken file then
@@ -213,6 +214,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
         for w in &choice.warnings {
             crate::ui::warn("", format_args!("{w}"));
         }
+        own_profile = super::network::to_report(access, &choice);
         let local = (choice.resolved.kind == streamscope_client_templates::network_profile::Kind::Local)
             .then(|| choice.resolved.name.clone());
         Ok((choice.policy(), choice.label(), local))
@@ -477,16 +479,34 @@ pub async fn run(args: RunArgs) -> Result<()> {
     // Last before the tool starts, and said to the gateway beside it: the tool
     // waits for neither.
     let told = access.as_ref().map(|a| super::request::tell(&a.requests)).unwrap_or_default();
-    let marked = source
-        .session
-        .into_inner()
-        .filter(|_| !told.is_empty())
-        .map(|api| tokio::spawn(async move { super::request::mark_seen(&api, &told).await }));
+    let own = own_profile
+        .zip(source.workspace_id)
+        .and_then(|((name, opens), workspace_id)| {
+            super::own_profile::changed(super::own_profile::OwnProfile { host_key: source.host_key.clone(), workspace_id, name, opens })
+        })
+        // No session: the gateway did not answer, so there is nobody to tell.
+        .filter(|_| source.session.get().is_some());
+    if let Some(own) = &own {
+        crate::ui::note("", super::own_profile::told(own));
+    }
+    let marked = source.session.into_inner().filter(|_| !told.is_empty() || own.is_some()).map(|api| {
+        tokio::spawn(async move {
+            if !told.is_empty() {
+                super::request::mark_seen(&api, &told).await;
+            }
+            match &own {
+                Some(own) => super::own_profile::report(&api, own).await,
+                None => Ok(()),
+            }
+        })
+    });
 
     let launched = sandbox::launch(spec, tier, crate::ui::verbose(), args.ui).await;
     // Done long ago, but for a tool that stopped at once; bounded by itself.
-    if let Some(marked) = marked {
-        let _ = marked.await;
+    if let Some(marked) = marked
+        && let Ok(Err(e)) = marked.await
+    {
+        crate::ui::warn("", format_args!("your administrator could not be told of your network profile ({e:#}) — the next run tells it again"));
     }
     // A docker sandbox `auto` picked that refuses (its image changed since
     // the last prepare, say) says how it was picked and the way past it.

@@ -29,6 +29,7 @@ use crate::agent::AGENT_EMAIL;
 // A manager op's target must be on this workspace's roster (404 otherwise).
 use crate::routes::workspaces::require_member;
 
+use super::personal_keys::{refuse_personal_key, KeyMaker};
 use super::portal::{CreatePortalKeyResponse, PortalKeyInfo, StatsQuery};
 use super::portal_auth::PortalUser;
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
@@ -413,7 +414,7 @@ pub struct MintForMemberRequest {
     responses(
         (status = 201, description = "Key minted for the member (plaintext once)", body = CreatePortalKeyResponse),
         (status = 400, description = "Bad request", body = ApiErrorResponse),
-        (status = 403, description = "Not a manager of this workspace, or the member is a service account", body = ApiErrorResponse),
+        (status = 403, description = "Not a manager of this workspace, the member is a service account, or the workspace has no personal keys (`no_personal_keys`)", body = ApiErrorResponse),
         (status = 404, description = "User is not a member of this workspace", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),
@@ -510,6 +511,13 @@ pub async fn mint_member_key(
         }
     };
 
+    let tenant_id = db.tenant_uuid();
+    let mut tx = db.conn().begin().await.map_err(|e| {
+        tracing::error!("manager mint member key begin: {e}");
+        ApiError::internal("internal error")
+    })?;
+    // A key for a person, whoever makes it: an automation key's as well.
+    refuse_personal_key(&mut tx, workspace_id, KeyMaker::Manager, forward_auth).await?;
     sqlx::query(
         r#"INSERT INTO api_keys
                (id, tenant_id, workspace_id, user_id, minted_by, minted_by_user_id,
@@ -519,7 +527,7 @@ pub async fn mint_member_key(
            VALUES ($1, $2, $3, $4, CASE WHEN $4 = $5 THEN 'owner' ELSE 'manager' END, $5, $17, $18, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)"#,
     )
     .bind(id)
-    .bind(db.tenant_uuid())
+    .bind(tenant_id)
     .bind(workspace_id)
     .bind(member_id)
     .bind(user.user_id)
@@ -537,13 +545,17 @@ pub async fn mint_member_key(
     // The person who sees the value; an automation key is none.
     .bind(user.key_id.is_none().then_some(user.user_id))
     .bind(user.key_id.is_none().then_some(&user.email))
-    .execute(db.conn())
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         if crate::routes::bound_passthrough_gone(&e) {
             return crate::routes::byok_binding_refused();
         }
         tracing::error!("manager mint member key: {e}");
+        ApiError::internal("internal error")
+    })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!("manager mint member key commit: {e}");
         ApiError::internal("internal error")
     })?;
 
@@ -839,12 +851,17 @@ async fn refuse_manager_target(
     workspace_id: Uuid,
     member_id: Uuid,
 ) -> Result<(), ApiError> {
+    let role = crate::routes::workspaces::member_role(db, workspace_id, member_id).await?;
+    manager_may_change(user, member_id, role.as_deref())
+}
+
+/// [`refuse_manager_target`], on the member's role as the caller read it.
+pub(super) fn manager_may_change(user: &PortalUser, member_id: Uuid, role: Option<&str>) -> Result<(), ApiError> {
     if user.user_id == member_id {
         return Err(ApiError::forbidden("your own limit can only be changed by an administrator")
             .code(ApiErrorCode::MemberLimitSelfEditForbidden));
     }
-    let role = crate::routes::workspaces::member_role(db, workspace_id, member_id).await?;
-    if role.as_deref() == Some("manager") {
+    if role == Some("manager") {
         return Err(ApiError::forbidden("a manager's limit can only be changed by an administrator")
             .code(ApiErrorCode::MemberLimitManagerEditForbidden));
     }

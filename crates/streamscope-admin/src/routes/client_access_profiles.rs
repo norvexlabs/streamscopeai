@@ -99,6 +99,14 @@ pub struct SandboxSettings {
     /// Let developers add network profiles of their own (`network.json`),
     /// beside the workspace profile and the presets. Default `true`.
     pub local_profiles: bool,
+    /// Show the administrator the network profiles developers make for
+    /// themselves: `ssai run` states one when it changes, and says so. Default
+    /// `true`; without a meaning while `local_profiles` is off.
+    pub own_profiles_shown: bool,
+    /// A person makes no API key of their own, here or through a manager;
+    /// `ssai` still obtains each run's. Default `false`. Only with
+    /// `requirement` at `enforce` (`personal_keys_need_enforce`).
+    pub no_personal_keys: bool,
     /// The container sandbox's image for a project without its own
     /// `.streamscopeai/sandbox.json`, with its engine and limits; a project's
     /// file replaces it whole. Unset: such a project is refused.
@@ -114,6 +122,8 @@ impl Default for SandboxSettings {
             sign_in_hours: 24,
             docker_tier: true,
             local_profiles: true,
+            own_profiles_shown: true,
+            no_personal_keys: false,
             default_image: None,
         }
     }
@@ -161,6 +171,10 @@ pub struct ClientAccessResponse {
     /// without a question. On for a member only when every workspace they act
     /// in turns it on. Off by default.
     pub cli_auto_update: bool,
+    /// Whether My access names the models, MCP servers and clients a workspace
+    /// on this profile does not have, so its members ask for them by name. Off:
+    /// it says neither which nor how many. Off by default.
+    pub names_shown: bool,
 }
 
 /// `PATCH /api/v1/admin/profiles/{id}/client-access`. Each section absent =
@@ -196,12 +210,15 @@ pub struct UpdateClientAccessRequest {
     /// Whether the `ssai` CLI of the profile's members updates itself unasked.
     #[serde(default)]
     pub cli_auto_update: Option<bool>,
+    /// Whether My access names what the profile's workspaces do not have.
+    #[serde(default)]
+    pub names_shown: Option<bool>,
 }
 
 /// The sandbox settings to change; a field absent is unchanged. An unknown
 /// field is refused, so a setting this release no longer has is never
 /// silently ignored.
-#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxSettingsPatch {
     #[serde(default)]
@@ -218,6 +235,12 @@ pub struct SandboxSettingsPatch {
     pub docker_tier: Option<bool>,
     #[serde(default)]
     pub local_profiles: Option<bool>,
+    #[serde(default)]
+    pub own_profiles_shown: Option<bool>,
+    /// Refused below `enforce`; and `requirement` cannot leave `enforce` while
+    /// this is on.
+    #[serde(default)]
+    pub no_personal_keys: Option<bool>,
     /// The default container image, set whole; `null` removes it.
     #[serde(default, deserialize_with = "super::double_option::deserialize")]
     #[schema(value_type = Option<DefaultImage>)]
@@ -317,7 +340,7 @@ pub async fn get_profile_client_access(
     responses(
         (status = 200, description = "The updated content", body = ClientAccessResponse),
         (status = 400, description = "Unknown client or list, a list attached twice, or a preset refused (`network_preset_invalid`)", body = ApiErrorResponse),
-        (status = 409, description = "Two presets share a name (`network_preset_name_taken`); nothing is written", body = ApiErrorResponse),
+        (status = 409, description = "Two presets share a name (`network_preset_name_taken`), or no personal keys without the sandbox at `enforce` (`personal_keys_need_enforce`); nothing is written", body = ApiErrorResponse),
         (status = 404, description = "Profile not found / not a client-access profile", body = ApiErrorResponse),
         (status = 422, description = "The body does not parse — a `hidden_pages` key that is not a portal page, or an unknown `settings` field, among them (`validation_failed`); nothing is written", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
@@ -401,66 +424,8 @@ pub async fn update_profile_client_access(
     if let (Some(presets), Some(groups)) = (&body.presets, &preset_groups) {
         write_presets(&mut tx, tenant_id, id, groups, presets).await?;
     }
-    // A field absent leaves its column as it is (a new row: NULL, the
-    // default); the default image's four columns are written together, all
-    // NULL when it is removed.
-    if let Some(settings) = &body.settings
-        && (settings.require_sandbox.is_some()
-            || settings.requirement.is_some()
-            || settings.run_key_hours.is_some()
-            || settings.sign_in_hours.is_some()
-            || settings.docker_tier.is_some()
-            || settings.local_profiles.is_some()
-            || settings.default_image.is_some())
-    {
-        for (name, value, range) in
-            [("run_key_hours", settings.run_key_hours, 1..=12), ("sign_in_hours", settings.sign_in_hours, 1..=720)]
-        {
-            if value.is_some_and(|v| !range.contains(&v)) {
-                return Err(ApiError::bad_request(format!("{name}: {} to {}", range.start(), range.end())));
-            }
-        }
-        let image = settings.default_image.as_ref().map(Option::as_ref);
-        if let Some(Some(image)) = image {
-            image.validate().map_err(|e| {
-                ApiError::bad_request(format!("default_image: {e}")).code(ApiErrorCode::SandboxDefaultImageInvalid)
-            })?;
-        }
-        let set = image.flatten();
-        sqlx::query(
-            "INSERT INTO client_access_sandbox (tenant_id, profile_id, require_sandbox, docker_tier, local_profiles, \
-               default_image, default_docker, default_memory, default_cpus, requirement, run_key_hours, sign_in_hours) \
-             VALUES ($1, $2, $3, $4, $5, $7, $8, $9, $10, $11, $12, $13) \
-             ON CONFLICT (tenant_id, profile_id) DO UPDATE SET \
-               require_sandbox = CASE WHEN $3::boolean IS NULL THEN client_access_sandbox.require_sandbox \
-                                      ELSE $3 END, \
-               docker_tier = CASE WHEN $4::boolean IS NULL THEN client_access_sandbox.docker_tier ELSE $4 END, \
-               local_profiles = CASE WHEN $5::boolean IS NULL THEN client_access_sandbox.local_profiles ELSE $5 END, \
-               default_image = CASE WHEN $6 THEN $7 ELSE client_access_sandbox.default_image END, \
-               default_docker = CASE WHEN $6 THEN $8 ELSE client_access_sandbox.default_docker END, \
-               default_memory = CASE WHEN $6 THEN $9 ELSE client_access_sandbox.default_memory END, \
-               default_cpus = CASE WHEN $6 THEN $10 ELSE client_access_sandbox.default_cpus END, \
-               requirement = CASE WHEN $11::text IS NULL THEN client_access_sandbox.requirement ELSE $11 END, \
-               run_key_hours = CASE WHEN $12::integer IS NULL THEN client_access_sandbox.run_key_hours ELSE $12 END, \
-               sign_in_hours = CASE WHEN $13::integer IS NULL THEN client_access_sandbox.sign_in_hours ELSE $13 END, \
-               updated_at = now()",
-        )
-        .bind(tenant_id)
-        .bind(id)
-        .bind(settings.require_sandbox)
-        .bind(settings.docker_tier)
-        .bind(settings.local_profiles)
-        .bind(image.is_some())
-        .bind(set.map(|d| d.image.trim()))
-        .bind(set.map(|d| d.docker))
-        .bind(set.and_then(|d| d.memory.as_deref()))
-        .bind(set.and_then(|d| d.cpus))
-        .bind(settings.requirement.map(SandboxRequirement::as_str))
-        .bind(settings.run_key_hours)
-        .bind(settings.sign_in_hours)
-        .execute(&mut *tx)
-        .await
-        .map_err(write_failed("write sandbox settings"))?;
+    if let Some(settings) = &body.settings {
+        write_settings(&mut tx, tenant_id, id, &before.settings, settings).await?;
     }
     // One row, written whole by one statement: of two concurrent saves the
     // later one stands — never a mix of the two.
@@ -522,6 +487,18 @@ pub async fn update_profile_client_access(
         .execute(&mut *tx)
         .await
         .map_err(write_failed("write CLI auto-update"))?;
+    }
+    if let Some(shown) = body.names_shown {
+        sqlx::query(
+            "INSERT INTO client_access_portal (tenant_id, profile_id, names_shown) VALUES ($1, $2, $3) \
+             ON CONFLICT (tenant_id, profile_id) DO UPDATE SET names_shown = EXCLUDED.names_shown, updated_at = now()",
+        )
+        .bind(tenant_id)
+        .bind(id)
+        .bind(shown)
+        .execute(&mut *tx)
+        .await
+        .map_err(write_failed("write the names shown"))?;
     }
     // Read before the commit: the audited "after" is what this request wrote,
     // not what a later writer left.
@@ -726,6 +703,14 @@ pub(crate) async fn hidden_pages(conn: &mut Scoped, user: &PortalUser) -> Result
         .with_cli_auto_update(cli_auto_update))
 }
 
+/// Whether My access names what the member's workspace does not have.
+pub(crate) async fn names_shown(conn: &mut Scoped, member: MemberOf) -> Result<bool, ApiError> {
+    match resolve_profile(conn, member.workspace_id()).await? {
+        Some(profile) => Ok(load_portal(conn, profile).await?.names_shown),
+        None => Ok(false),
+    }
+}
+
 /// The one resolution behind [`offered_clients`] and
 /// [`effective_client_access`]; `None` for a tenant without a Default.
 async fn resolve_profile(conn: &mut Scoped, workspace_id: Uuid) -> Result<Option<Uuid>, ApiError> {
@@ -852,6 +837,20 @@ pub(super) async fn workspaces_on(
     .map_err(read_failed("load the profile's workspaces"))
 }
 
+/// The workspaces where people make no API key of their own
+/// (`SandboxSettings::no_personal_keys`), as [`load_settings`] reads the rule:
+/// only at Enforce.
+pub(super) async fn workspaces_without_personal_keys(conn: &mut Scoped) -> Result<Vec<Uuid>, ApiError> {
+    sqlx::query_scalar(concat!(
+        "SELECT ws.id FROM workspaces ws JOIN client_access_sandbox s ON s.profile_id = ",
+        resolved_profile_sql!("ws.id"),
+        " WHERE ws.role NOT IN ('agent', 'inline') AND s.no_personal_keys AND s.requirement = 'enforce'"
+    ))
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(read_failed("load the workspaces without personal keys"))
+}
+
 /// What an approval changed: the list it used, and both sides for the audit.
 pub(super) struct Applied {
     pub list_id: Option<Uuid>,
@@ -950,26 +949,75 @@ async fn attach_allowed(conn: &mut Scoped, tenant_id: Uuid, profile_id: Uuid, li
     }
 }
 
-/// Offer `entries` as a preset named `name`, on top of the workspace profile.
+/// A profile that allows `entries` on top of the workspace's.
+pub(super) fn on_top_of_the_workspace(entries: &[String]) -> ProfileDocument {
+    ProfileDocument {
+        extends: Some(streamscope_client_templates::network_profile::WORKSPACE.to_string()),
+        allow: entries.to_vec(),
+        ..Default::default()
+    }
+}
+
+/// Offer `document` as a preset named `name`.
 pub(super) async fn offer_preset(
     tx: &mut crate::db::tenant::TenantTx<'_>,
     tenant_id: Uuid,
     profile_id: Uuid,
     name: &str,
-    entries: &[String],
+    document: ProfileDocument,
 ) -> Result<Applied, ApiError> {
     let groups = lock_for_write(tx, profile_id).await?;
     let before = load_presets(tx, profile_id).await?;
     let mut after = before.clone();
-    after.push(Preset {
-        name: name.to_string(),
-        document: ProfileDocument {
-            extends: Some(streamscope_client_templates::network_profile::WORKSPACE.to_string()),
-            allow: entries.to_vec(),
-            ..Default::default()
-        },
-    });
+    after.push(Preset { name: name.to_string(), document });
     write_presets(tx, tenant_id, profile_id, &groups, &after).await?;
+    Ok(Applied { list_id: None, before: serde_json::json!(before), after: serde_json::json!(after) })
+}
+
+/// Whether a preset of the profile has the name `name`, and why `document`
+/// could not be one under a free name.
+pub(super) async fn judge_preset(
+    conn: &mut Scoped,
+    profile_id: Uuid,
+    name: &str,
+    document: &ProfileDocument,
+) -> Result<(bool, Option<String>), ApiError> {
+    let groups = load_groups(conn, false).await?;
+    let workspace = workspace_lists(conn, profile_id).await?;
+    let mut presets = load_presets(conn, profile_id).await?;
+    let taken = presets.iter().any(|p| p.name == name);
+    presets.retain(|p| p.name != name);
+    presets.push(Preset { name: name.to_string(), document: document.clone() });
+    Ok((taken, check_presets(&groups, &workspace, &presets).err().map(|e| e.message)))
+}
+
+/// Offer one more client in the profile, the others kept.
+pub(super) async fn offer_client(
+    tx: &mut crate::db::tenant::TenantTx<'_>,
+    tenant_id: Uuid,
+    profile_id: Uuid,
+    client_id: Uuid,
+) -> Result<Applied, ApiError> {
+    lock_for_write(tx, profile_id).await?;
+    let before = profile_clients(tx, profile_id).await?;
+    let there: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM client_profiles WHERE id = $1 AND NOT suppressed)")
+        .bind(client_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(write_failed("validate the client"))?;
+    if !there {
+        return Err(ApiError::not_found("client not found", ApiErrorCode::ClientProfileNotFound));
+    }
+    sqlx::query(
+        "INSERT INTO client_access_members (tenant_id, profile_id, client_profile_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+    )
+    .bind(tenant_id)
+    .bind(profile_id)
+    .bind(client_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(write_failed("write clients"))?;
+    let after = profile_clients(tx, profile_id).await?;
     Ok(Applied { list_id: None, before: serde_json::json!(before), after: serde_json::json!(after) })
 }
 
@@ -1047,7 +1095,7 @@ async fn load_presets(conn: &mut Scoped, profile_id: Uuid) -> Result<Vec<Preset>
 /// locks in the same order. The console's save, the developer-defaults action
 /// and seeding (a reset to the seed, a profile made from the seed) take it,
 /// before they read the profile. Returns those lists.
-async fn lock_for_write(conn: &mut Scoped, profile_id: Uuid) -> Result<Vec<Group>, ApiError> {
+pub(super) async fn lock_for_write(conn: &mut Scoped, profile_id: Uuid) -> Result<Vec<Group>, ApiError> {
     lock_profile(conn, profile_id).await?;
     load_groups(conn, true).await
 }
@@ -1061,6 +1109,88 @@ async fn lock_profile(conn: &mut Scoped, profile_id: Uuid) -> Result<(), ApiErro
         .await
         .map(drop)
         .map_err(write_failed("lock the profile for its write"))
+}
+
+/// Write the settings `patch` sends. The caller holds [`lock_for_write`] and
+/// read `before` under it. A field absent leaves its column as it is (a new row:
+/// NULL, the default); the default image's four columns are written together,
+/// all NULL when it is removed.
+pub(super) async fn write_settings(
+    conn: &mut Scoped,
+    tenant_id: Uuid,
+    id: Uuid,
+    before: &SandboxSettings,
+    settings: &SandboxSettingsPatch,
+) -> Result<(), ApiError> {
+    if *settings == SandboxSettingsPatch::default() {
+        return Ok(());
+    }
+    // At Observe a request from outside the sandbox passes, so a key taken from
+    // `ssai` would be the personal key this setting says nobody has.
+    if settings.no_personal_keys.unwrap_or(before.no_personal_keys)
+        && settings.requirement.unwrap_or(before.requirement) != SandboxRequirement::Enforce
+    {
+        return Err(ApiError::conflict(
+            "\"No personal keys\" needs the sandbox at Enforce: turn it off first, or keep Enforce",
+            ApiErrorCode::PersonalKeysNeedEnforce,
+        ));
+    }
+    for (name, value, range) in
+        [("run_key_hours", settings.run_key_hours, 1..=12), ("sign_in_hours", settings.sign_in_hours, 1..=720)]
+    {
+        if value.is_some_and(|v| !range.contains(&v)) {
+            return Err(ApiError::bad_request(format!("{name}: {} to {}", range.start(), range.end())));
+        }
+    }
+    let image = settings.default_image.as_ref().map(Option::as_ref);
+    if let Some(Some(image)) = image {
+        image.validate().map_err(|e| {
+            ApiError::bad_request(format!("default_image: {e}")).code(ApiErrorCode::SandboxDefaultImageInvalid)
+        })?;
+    }
+    let set = image.flatten();
+    sqlx::query(
+        "INSERT INTO client_access_sandbox (tenant_id, profile_id, require_sandbox, docker_tier, local_profiles, \
+           default_image, default_docker, default_memory, default_cpus, requirement, run_key_hours, sign_in_hours, \
+           no_personal_keys, own_profiles_shown) \
+         VALUES ($1, $2, $3, $4, $5, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+         ON CONFLICT (tenant_id, profile_id) DO UPDATE SET \
+           require_sandbox = CASE WHEN $3::boolean IS NULL THEN client_access_sandbox.require_sandbox \
+                                  ELSE $3 END, \
+           docker_tier = CASE WHEN $4::boolean IS NULL THEN client_access_sandbox.docker_tier ELSE $4 END, \
+           local_profiles = CASE WHEN $5::boolean IS NULL THEN client_access_sandbox.local_profiles ELSE $5 END, \
+           default_image = CASE WHEN $6 THEN $7 ELSE client_access_sandbox.default_image END, \
+           default_docker = CASE WHEN $6 THEN $8 ELSE client_access_sandbox.default_docker END, \
+           default_memory = CASE WHEN $6 THEN $9 ELSE client_access_sandbox.default_memory END, \
+           default_cpus = CASE WHEN $6 THEN $10 ELSE client_access_sandbox.default_cpus END, \
+           requirement = CASE WHEN $11::text IS NULL THEN client_access_sandbox.requirement ELSE $11 END, \
+           run_key_hours = CASE WHEN $12::integer IS NULL THEN client_access_sandbox.run_key_hours ELSE $12 END, \
+           sign_in_hours = CASE WHEN $13::integer IS NULL THEN client_access_sandbox.sign_in_hours ELSE $13 END, \
+           no_personal_keys = CASE WHEN $14::boolean IS NULL THEN client_access_sandbox.no_personal_keys ELSE $14 END, \
+           own_profiles_shown = CASE WHEN $15::boolean IS NULL THEN client_access_sandbox.own_profiles_shown ELSE $15 END, \
+           updated_at = now()",
+    )
+    .bind(tenant_id)
+    .bind(id)
+    .bind(settings.require_sandbox)
+    .bind(settings.docker_tier)
+    .bind(settings.local_profiles)
+    .bind(image.is_some())
+    .bind(set.map(|d| d.image.trim()))
+    .bind(set.map(|d| d.docker))
+    .bind(set.and_then(|d| d.memory.as_deref()))
+    .bind(set.and_then(|d| d.cpus))
+    .bind(settings.requirement.map(SandboxRequirement::as_str))
+    .bind(settings.run_key_hours)
+    .bind(settings.sign_in_hours)
+    // As it is read, always: one stored without Enforce does not come back
+    // with a later Enforce.
+    .bind(settings.no_personal_keys.unwrap_or(before.no_personal_keys))
+    .bind(settings.own_profiles_shown)
+    .execute(&mut *conn)
+    .await
+    .map(drop)
+    .map_err(write_failed("write sandbox settings"))
 }
 
 /// Check `presets` — names, count, and each one against `groups` (the live
@@ -1135,7 +1265,7 @@ fn check_presets(groups: &[Group], workspace: &WorkspaceLists, presets: &[Preset
 
 /// Validate that `id` is a client-access profile of the current tenant;
 /// returns whether it is the Default.
-async fn ensure_client_access_profile(conn: &mut Scoped, id: Uuid) -> Result<bool, ApiError> {
+pub(super) async fn ensure_client_access_profile(conn: &mut Scoped, id: Uuid) -> Result<bool, ApiError> {
     let row: Option<(String, bool)> = sqlx::query_as("SELECT kind, is_default FROM profiles WHERE id = $1")
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -1155,16 +1285,18 @@ struct SettingsRow {
     sign_in_hours: Option<i32>,
     docker_tier: Option<bool>,
     local_profiles: Option<bool>,
+    own_profiles_shown: Option<bool>,
+    no_personal_keys: Option<bool>,
     default_image: Option<String>,
     default_docker: Option<bool>,
     default_memory: Option<String>,
     default_cpus: Option<f64>,
 }
 
-async fn load_settings(conn: &mut Scoped, profile_id: Uuid) -> Result<SandboxSettings, ApiError> {
+pub(super) async fn load_settings(conn: &mut Scoped, profile_id: Uuid) -> Result<SandboxSettings, ApiError> {
     let row: Option<SettingsRow> = sqlx::query_as(
         "SELECT require_sandbox, requirement, run_key_hours, sign_in_hours, docker_tier, local_profiles, \
-                default_image, default_docker, default_memory, default_cpus \
+                own_profiles_shown, no_personal_keys, default_image, default_docker, default_memory, default_cpus \
          FROM client_access_sandbox WHERE profile_id = $1",
     )
     .bind(profile_id)
@@ -1188,6 +1320,11 @@ impl SandboxSettings {
             sign_in_hours: row.sign_in_hours.unwrap_or(default.sign_in_hours),
             docker_tier: row.docker_tier.unwrap_or(default.docker_tier),
             local_profiles: row.local_profiles.unwrap_or(default.local_profiles),
+            own_profiles_shown: row.own_profiles_shown.unwrap_or(default.own_profiles_shown),
+            // Stored without Enforce, by a release that does not know it: no
+            // rule, for a key taken from `ssai` would then work anywhere.
+            no_personal_keys: row.no_personal_keys.unwrap_or(default.no_personal_keys)
+                && requirement == SandboxRequirement::Enforce,
             default_image: row.default_image.map(|image| DefaultImage {
                 image,
                 docker: row.default_docker.unwrap_or(false),
@@ -1295,6 +1432,7 @@ async fn load_content(conn: &mut Scoped, id: Uuid, is_default: bool) -> Result<C
         alerts_shown: portal.alerts_shown,
         allow_session_export: portal.allow_session_export,
         cli_auto_update: portal.cli_auto_update,
+        names_shown: portal.names_shown,
     })
 }
 
@@ -1303,20 +1441,21 @@ async fn load_content(conn: &mut Scoped, id: Uuid, is_default: bool) -> Result<C
 /// whether the CLI updates itself. A profile without a row hides nothing,
 /// allows no export and leaves the update to the developer.
 async fn load_portal(conn: &mut Scoped, profile_id: Uuid) -> Result<PortalSwitches, ApiError> {
-    let row: Option<(bool, bool, bool, bool, bool, bool)> = sqlx::query_as(
-        "SELECT hide_sessions, hide_requests, hide_activity, hide_alerts, allow_session_export, cli_auto_update \
+    let row: Option<(bool, bool, bool, bool, bool, bool, bool)> = sqlx::query_as(
+        "SELECT hide_sessions, hide_requests, hide_activity, hide_alerts, allow_session_export, cli_auto_update, names_shown \
          FROM client_access_portal WHERE profile_id = $1",
     )
     .bind(profile_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(read_failed("load hidden portal pages"))?;
-    let (sessions, requests, activity, hide_alerts, allow_session_export, cli_auto_update) = row.unwrap_or_default();
+    let (sessions, requests, activity, hide_alerts, allow_session_export, cli_auto_update, names_shown) = row.unwrap_or_default();
     Ok(PortalSwitches {
         hidden_pages: HiddenPages::new(sessions, requests).with_activity_hidden(activity).switches(),
         alerts_shown: !hide_alerts,
         allow_session_export,
         cli_auto_update,
+        names_shown,
     })
 }
 
@@ -1326,6 +1465,7 @@ struct PortalSwitches {
     alerts_shown: bool,
     allow_session_export: bool,
     cli_auto_update: bool,
+    names_shown: bool,
 }
 
 /// Seed a profile's content: every live client offered, the sandbox allowing
@@ -1518,8 +1658,8 @@ pub(crate) async fn copy_content(
            WHERE d.tenant_id = $1 AND d.profile_id = $2), \
          hidden AS ( \
            INSERT INTO client_access_portal (tenant_id, profile_id, hide_sessions, hide_requests, hide_activity, hide_alerts, \
-             allow_session_export, cli_auto_update) \
-           SELECT $1, $3, hide_sessions, hide_requests, hide_activity, hide_alerts, allow_session_export, cli_auto_update \
+             allow_session_export, cli_auto_update, names_shown) \
+           SELECT $1, $3, hide_sessions, hide_requests, hide_activity, hide_alerts, allow_session_export, cli_auto_update, names_shown \
            FROM client_access_portal \
            WHERE tenant_id = $1 AND profile_id = $2), \
          presets AS ( \
@@ -1527,9 +1667,11 @@ pub(crate) async fn copy_content(
            SELECT $1, $3, name, document FROM client_access_presets \
            WHERE tenant_id = $1 AND profile_id = $2) \
          INSERT INTO client_access_sandbox (tenant_id, profile_id, require_sandbox, docker_tier, local_profiles, \
-           default_image, default_docker, default_memory, default_cpus, requirement, run_key_hours, sign_in_hours) \
+           default_image, default_docker, default_memory, default_cpus, requirement, run_key_hours, sign_in_hours, \
+           no_personal_keys, own_profiles_shown) \
          SELECT $1, $3, require_sandbox, docker_tier, local_profiles, \
-           default_image, default_docker, default_memory, default_cpus, requirement, run_key_hours, sign_in_hours \
+           default_image, default_docker, default_memory, default_cpus, requirement, run_key_hours, sign_in_hours, \
+           no_personal_keys, own_profiles_shown \
          FROM client_access_sandbox \
          WHERE tenant_id = $1 AND profile_id = $2",
     )

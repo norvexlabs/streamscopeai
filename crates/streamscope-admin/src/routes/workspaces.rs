@@ -25,6 +25,7 @@ use super::mcp_merged::McpAccessMode;
 use crate::db::tenant::{Scoped, TenantConn};
 use crate::middleware::AuditDiffSink;
 use streamscope_core::config::loop_guard::LoopGuardSettings;
+use streamscope_core::middleware::rate_limit::to_budget_units;
 use crate::AdminState;
 
 /// The exception columns every read and `RETURNING` of an exception names, in
@@ -1664,14 +1665,32 @@ pub async fn add_provider(
         }
     };
     let mut tx = db.conn().begin().await.map_err(failed("begin"))?;
+    grant_provider(&mut tx, tenant_id, id, req.provider_id).await?;
+    tx.commit().await.map_err(failed("commit"))?;
+    audit_sink.set(
+        serde_json::Value::Null,
+        serde_json::json!({ "workspace_id": id, "downstream_provider_id": req.provider_id }),
+    );
+    Ok(Json(ActionResponse::ok().with_message("provider allowlisted")))
+}
+
+/// Let the workspace `id` use a provider, in the caller's transaction. Returns
+/// whether it could already.
+pub(super) async fn grant_provider(conn: &mut Scoped, tenant_id: Uuid, id: Uuid, provider_id: Uuid) -> Result<bool, ApiError> {
+    let failed = |what: &'static str| {
+        move |e: sqlx::Error| {
+            tracing::error!("grant provider ({what}): {e}");
+            ApiError::internal("failed to allowlist provider")
+        }
+    };
     // FK validation bypasses RLS, so a cross-tenant provider_id would otherwise
     // insert silently. Confirm the provider belongs to this tenant first (this
     // SELECT is RLS-scoped) and 404 if not. Its server row is held (FOR SHARE)
     // until the grant commits, so a server turned off meanwhile waits and finds
     // the grant made — kept, and inert while the server is off.
     let provider: Option<Option<Uuid>> = sqlx::query_scalar("SELECT upstream_server_id FROM downstream_providers WHERE id = $1")
-        .bind(req.provider_id)
-        .fetch_optional(&mut *tx)
+        .bind(provider_id)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(failed("provider"))?;
     let Some(server_id) = provider else {
@@ -1680,7 +1699,7 @@ pub async fn add_provider(
     if let Some(server_id) = server_id {
         sqlx::query("SELECT 1 FROM upstream_servers WHERE id = $1 FOR SHARE")
             .bind(server_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await
             .map_err(failed("lock server"))?;
     }
@@ -1695,8 +1714,8 @@ pub async fn add_provider(
           WHERE workspace_id = $1 AND downstream_provider_id = $2 FOR UPDATE",
     )
     .bind(id)
-    .bind(req.provider_id)
-    .fetch_optional(&mut *tx)
+    .bind(provider_id)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(failed("grant"))?
     .is_some();
@@ -1707,8 +1726,8 @@ pub async fn add_provider(
          LEFT JOIN upstream_servers s ON s.id = dp.upstream_server_id \
          WHERE dp.id = $1",
     ))
-    .bind(req.provider_id)
-    .fetch_one(&mut *tx)
+    .bind(provider_id)
+    .fetch_one(&mut *conn)
     .await
     .map_err(failed("live"))?;
     if !granted && !live {
@@ -1720,17 +1739,12 @@ pub async fn add_provider(
          VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
     )
     .bind(id)
-    .bind(req.provider_id)
+    .bind(provider_id)
     .bind(tenant_id)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await
     .map_err(failed("insert"))?;
-    tx.commit().await.map_err(failed("commit"))?;
-    audit_sink.set(
-        serde_json::Value::Null,
-        serde_json::json!({ "workspace_id": id, "downstream_provider_id": req.provider_id }),
-    );
-    Ok(Json(ActionResponse::ok().with_message("provider allowlisted")))
+    Ok(granted)
 }
 
 #[utoipa::path(
@@ -1842,11 +1856,27 @@ pub async fn add_mcp_server(
 ) -> Result<Json<ActionResponse>, ApiError> {
     workspace_role(&mut db, id).await?;
     let tenant_id = db.tenant_uuid();
+    grant_mcp_server(db.conn(), tenant_id, id, req.virtual_server_id).await?;
+    audit_sink.set(
+        serde_json::Value::Null,
+        serde_json::json!({ "workspace_id": id, "virtual_server_id": req.virtual_server_id }),
+    );
+    Ok(Json(ActionResponse::ok().with_message("MCP server allowlisted")))
+}
+
+/// Let the workspace `id` use an MCP server of the gateway. Returns whether it
+/// could already.
+pub(super) async fn grant_mcp_server(
+    conn: &mut Scoped,
+    tenant_id: Uuid,
+    id: Uuid,
+    virtual_server_id: Uuid,
+) -> Result<bool, ApiError> {
     // FK validation bypasses RLS — confirm the virtual server is in this tenant
     // (RLS-scoped SELECT) before inserting, else a cross-tenant id would take.
     let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM mcp_virtual_servers WHERE id = $1 AND workspace_id IS NULL")
-        .bind(req.virtual_server_id)
-        .fetch_optional(db.conn())
+        .bind(virtual_server_id)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| {
             tracing::error!("check mcp server: {e}");
@@ -1857,25 +1887,21 @@ pub async fn add_mcp_server(
     }
     // An endpoint routing an incomplete per_user_oauth upstream fails every
     // portal connect — refuse to allowlist it until its OAuth client is set.
-    super::mcp::ensure_endpoint_oauth_grantable(&mut db, req.virtual_server_id).await?;
+    super::mcp::ensure_endpoint_oauth_grantable(conn, virtual_server_id).await?;
     sqlx::query(
         "INSERT INTO workspace_mcp_access (workspace_id, virtual_server_id, tenant_id) \
          VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
     )
     .bind(id)
-    .bind(req.virtual_server_id)
+    .bind(virtual_server_id)
     .bind(tenant_id)
-    .execute(db.conn())
+    .execute(&mut *conn)
     .await
+    .map(|done| done.rows_affected() == 0)
     .map_err(|e| {
         tracing::error!("add mcp server: {e}");
         ApiError::internal("failed to allowlist MCP server")
-    })?;
-    audit_sink.set(
-        serde_json::Value::Null,
-        serde_json::json!({ "workspace_id": id, "virtual_server_id": req.virtual_server_id }),
-    );
-    Ok(Json(ActionResponse::ok().with_message("MCP server allowlisted")))
+    })
 }
 
 #[utoipa::path(
@@ -2307,22 +2333,26 @@ pub async fn put_rate_limit_override(
     Json(req): Json<PutRateLimitOverrideRequest>,
 ) -> Result<Json<UserRateLimitOverride>, ApiError> {
     workspace_role(&mut db, id).await?;
-    // The console actor: an admin account, or the service account behind an
-    // `ak-` key.
-    let email: Option<String> = sqlx::query_scalar(
-        "SELECT COALESCE((SELECT email FROM admin_accounts WHERE id = $1), (SELECT email FROM users WHERE id = $1))",
-    )
-    .bind(ctx.admin_account_id)
-    .fetch_one(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("put override load actor: {e}");
-        ApiError::internal("failed to set override")
-    })?;
+    let email = actor_email(db.conn(), &ctx).await?;
     let setter = ExceptionSetter { via: "admin", email };
     let (before, row) = upsert_member_exception(&mut db, id, user_id, &req, setter).await?;
     audit_sink.record(before.as_ref(), Some(&row));
     Ok(Json(row))
+}
+
+/// The address of who acts in the console: an administrator's account, or the
+/// service account behind an `ak-` key.
+pub(super) async fn actor_email(conn: &mut Scoped, ctx: &crate::db::tenant::AdminTenantCtx) -> Result<Option<String>, ApiError> {
+    sqlx::query_scalar(
+        "SELECT COALESCE((SELECT email FROM admin_accounts WHERE id = $1), (SELECT email FROM users WHERE id = $1))",
+    )
+    .bind(ctx.admin_account_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| {
+        tracing::error!("put override load actor: {e}");
+        ApiError::internal("failed to set override")
+    })
 }
 
 /// Who is setting a member exception, recorded on the row.
@@ -2343,27 +2373,165 @@ pub(crate) async fn upsert_member_exception(
     req: &PutRateLimitOverrideRequest,
     setter: ExceptionSetter,
 ) -> Result<(Option<UserRateLimitOverride>, UserRateLimitOverride), ApiError> {
+    let tenant_id = db.tenant_uuid();
+    let failed = |e: sqlx::Error| {
+        tracing::error!("put override: {e}");
+        ApiError::internal("failed to set override")
+    };
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    let written = write_member_exception(&mut tx, tenant_id, id, user_id, req, setter).await?;
+    tx.commit().await.map_err(failed)?;
+    Ok(written)
+}
+
+/// Set one field of a member's exception, the others kept.
+pub(super) async fn set_member_metric(
+    tx: &mut Scoped,
+    tenant_id: Uuid,
+    id: Uuid,
+    user_id: Uuid,
+    metric: LimitMetric,
+    amount: f64,
+    setter: ExceptionSetter,
+) -> Result<(Option<UserRateLimitOverride>, UserRateLimitOverride), ApiError> {
+    let failed = |e: sqlx::Error| {
+        tracing::error!("set member metric: {e}");
+        ApiError::internal("failed to set override")
+    };
+    // Locked before it is read, so what is kept is what stands.
+    lock_member_limits(tx, id).await.map_err(failed)?;
+    let now: Option<UserRateLimitOverride> = sqlx::query_as(concat!(
+        "SELECT ", exception_columns!(), " FROM workspace_user_rate_limit_overrides WHERE workspace_id = $1 AND user_id = $2"
+    ))
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(failed)?;
+    let default_mode: Option<String> =
+        sqlx::query_scalar("SELECT member_budget_mode FROM workspace_rate_limits WHERE workspace_id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(failed)?
+            .flatten();
+    let req = with_metric(now.as_ref(), default_mode, metric, amount)?;
+    write_member_exception(tx, tenant_id, id, user_id, &req, setter).await
+}
+
+/// The exception `now` with `metric` at `amount`. An exception's budget mode
+/// counts once it has a budget: the first one keeps the mode the member has
+/// from the default.
+fn with_metric(
+    now: Option<&UserRateLimitOverride>,
+    default_mode: Option<String>,
+    metric: LimitMetric,
+    amount: f64,
+) -> Result<PutRateLimitOverrideRequest, ApiError> {
+    let caps = |o: &UserRateLimitOverride| [o.daily_budget, o.monthly_budget].iter().flatten().any(|b| *b > 0.0);
+    let budget_mode = match now {
+        Some(o) if caps(o) => o.budget_mode.clone(),
+        _ => default_mode.unwrap_or_else(default_budget_mode),
+    };
+    let mut req = PutRateLimitOverrideRequest {
+        requests_per_minute: now.and_then(|o| o.requests_per_minute),
+        requests_per_minute_mcp: now.and_then(|o| o.requests_per_minute_mcp),
+        requests_per_minute_a2a: now.and_then(|o| o.requests_per_minute_a2a),
+        tokens_per_minute: now.and_then(|o| o.tokens_per_minute),
+        daily_budget: now.and_then(|o| o.daily_budget),
+        monthly_budget: now.and_then(|o| o.monthly_budget),
+        budget_mode,
+    };
+    let whole = || metric.whole(amount).map(Some);
+    match metric {
+        LimitMetric::RequestsPerMinute => req.requests_per_minute = whole()?,
+        LimitMetric::RequestsPerMinuteMcp => req.requests_per_minute_mcp = whole()?,
+        LimitMetric::RequestsPerMinuteA2a => req.requests_per_minute_a2a = whole()?,
+        LimitMetric::TokensPerMinute => req.tokens_per_minute = whole()?,
+        LimitMetric::DailyBudget => req.daily_budget = Some(amount),
+        LimitMetric::MonthlyBudget => req.monthly_budget = Some(amount),
+    }
+    Ok(req)
+}
+
+/// One of the limits of a member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitMetric {
+    /// LLM requests per minute.
+    RequestsPerMinute,
+    RequestsPerMinuteMcp,
+    RequestsPerMinuteA2a,
+    TokensPerMinute,
+    /// In the organisation's accounting currency, as `monthly_budget`.
+    DailyBudget,
+    MonthlyBudget,
+}
+
+impl LimitMetric {
+    /// A rate as it is stored: a whole number, never 0, which is "unlimited".
+    fn whole(self, amount: f64) -> Result<i32, ApiError> {
+        if amount.fract() != 0.0 || !(1.0..=f64::from(i32::MAX)).contains(&amount) {
+            return Err(ApiError::bad_request("a limit per minute is a whole number, 1 or more").code(ApiErrorCode::ValidationFailed));
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "a whole number in range")]
+        Ok(amount as i32)
+    }
+
+    /// Whether `amount` is a value the limit can take: never one the gateway
+    /// counts as 0, which is no limit.
+    pub(super) fn takes(self, amount: f64) -> bool {
+        match self {
+            Self::DailyBudget | Self::MonthlyBudget => (0.0..=MAX_BUDGET_ASKED).contains(&amount) && to_budget_units(amount) > 0,
+            _ => self.whole(amount).is_ok(),
+        }
+    }
+
+    /// The meter of a layer that shows it.
+    pub(super) fn of(self, layer: &crate::limits::LimitLayer) -> Option<f64> {
+        match self {
+            Self::RequestsPerMinute => &layer.requests_per_minute,
+            Self::RequestsPerMinuteMcp => &layer.requests_per_minute_mcp,
+            Self::RequestsPerMinuteA2a => &layer.requests_per_minute_a2a,
+            Self::TokensPerMinute => &layer.tokens_per_minute,
+            Self::DailyBudget => &layer.daily_budget,
+            Self::MonthlyBudget => &layer.monthly_budget,
+        }
+        .cap
+    }
+}
+
+/// The largest budget one request asks for.
+const MAX_BUDGET_ASKED: f64 = 1_000_000_000.0;
+
+/// [`upsert_member_exception`], in the caller's transaction.
+pub(super) async fn write_member_exception(
+    tx: &mut Scoped,
+    tenant_id: Uuid,
+    id: Uuid,
+    user_id: Uuid,
+    req: &PutRateLimitOverrideRequest,
+    setter: ExceptionSetter,
+) -> Result<(Option<UserRateLimitOverride>, UserRateLimitOverride), ApiError> {
     validate_limit_values(
         &[req.requests_per_minute, req.requests_per_minute_mcp, req.requests_per_minute_a2a, req.tokens_per_minute],
         req.daily_budget,
         req.monthly_budget,
     )?;
-    let tenant_id = db.tenant_uuid();
     let failed = |what: &'static str| {
         move |e: sqlx::Error| {
             tracing::error!("put override ({what}): {e}");
             ApiError::internal("failed to set override")
         }
     };
-    let mut tx = db.conn().begin().await.map_err(failed("begin"))?;
-    lock_member_limits(&mut tx, id).await.map_err(failed("lock"))?;
+    lock_member_limits(tx, id).await.map_err(failed("lock"))?;
     // Only an exception that leaves the member a budget — its own, or the
     // default's it inherits — can newly cap one; the default is read under the
     // lock, so a concurrent default write is either seen or seeds the member
     // itself (crate::budget_seed).
-    let members_before = match crate::budget_seed::read_member_default_budget(&mut tx, tenant_id, id).await {
+    let members_before = match crate::budget_seed::read_member_default_budget(tx, tenant_id, id).await {
         Some(default) if crate::budget_seed::could_cap_a_member(default, Some((req.daily_budget, req.monthly_budget))) => {
-            crate::budget_seed::read_member_buckets(&mut tx, tenant_id, id, Some(user_id)).await
+            crate::budget_seed::read_member_buckets(tx, tenant_id, id, Some(user_id)).await
         }
         _ => None,
     };
@@ -2422,9 +2590,8 @@ pub(crate) async fn upsert_member_exception(
     .await
     .map_err(failed("write"))?;
     if let Some(members_before) = &members_before {
-        crate::budget_seed::seed_members(&mut tx, tenant_id, id, Some(user_id), members_before).await;
+        crate::budget_seed::seed_members(tx, tenant_id, id, Some(user_id), members_before).await;
     }
-    tx.commit().await.map_err(failed("commit"))?;
     Ok((before, row))
 }
 
@@ -2435,7 +2602,7 @@ pub(crate) async fn upsert_member_exception(
 /// cannot together newly cap a member without either seeding them. It orders
 /// the write itself, so unlike the seed's reads it is not best-effort: if it
 /// cannot be taken, the write fails.
-async fn lock_member_limits(tx: &mut Scoped, id: Uuid) -> Result<(), sqlx::Error> {
+pub(super) async fn lock_member_limits(tx: &mut Scoped, id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT 1 FROM workspaces WHERE id = $1 FOR NO KEY UPDATE")
         .bind(id)
         .execute(&mut *tx)
@@ -2943,6 +3110,7 @@ pub fn workspaces_router() -> axum::Router<Arc<AdminState>> {
         .route("/{id}/rate-limits", get(get_rate_limits).put(put_rate_limits))
         .route("/{id}/member-defaults", get(get_member_defaults).put(put_member_defaults))
         .route("/{id}/limits", get(get_limits_overview))
+        .route("/{id}/access-level", get(super::access_level::get_level).put(super::access_level::set_level))
         // A sub-resource, as `/member-defaults` is: `/rate-limits` is a full
         // replace whose absent field means "no limit", so a field there would
         // be cleared by every rate-limit save.

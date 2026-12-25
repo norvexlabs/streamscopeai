@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.79]
+
+### Added
+
+- **An access level for each workspace.** It says how much developers do without you: **By the user**, **Balanced** or
+  **By request**. Choose it at the top of the workspace's **Access** tab. The dialog shows each setting that changes, what
+  stops working, and the other workspaces that get the same change. Nothing changes until you choose: your workspaces keep
+  their settings, and the card reads the level from them.
+- **A workspace without personal API keys.** A new switch of the **Portal & clients** profile, part of **By request**:
+  nobody makes an API key in the portal, and `ssai` obtains the keys that the tools need. It needs **Ask for the sandbox**
+  at **Enforce**. The keys that people made before are listed, and you can revoke them together.
+- **Developers can ask for more things.** A model, an MCP server of the gateway, an AI client, a network profile for the
+  whole team, another limit, or a key for a program. They ask in the portal, or with `ssai request model`, `server`,
+  `client`, `network-profile`, `limit` and `key`. You answer under **Governance → Access requests**.
+- **A manager can answer for limits.** The members' requests for a limit are on **Members & limits** in the portal. A
+  manager gives at most what the whole workspace has, and never answers for themselves or another manager.
+- **A key for a program, without sending it to anyone.** Your approval makes the service account. The developer takes its
+  key in the portal, once. You never see it.
+- **My access, a new page of the portal, and `ssai access`.** They show what a developer has in a workspace, what they do
+  alone, and how to ask for the rest. What the workspace does not have is named only if you turn on **Name what members
+  can ask for**.
+- **You see the network profiles that developers make.** When a run uses one that opens more than the workspace's, `ssai`
+  sends its name and the destinations it opens to the audit trail, and tells the developer. It is on at the start: turn it
+  off with **Show me the network profiles developers make**.
+
+### Changed
+
+- **A refusal says how to ask.** A model or an MCP server that the workspace does not have, and a member's own limit, now
+  end their message with the `ssai request` command. Status and error codes do not change.
+- **The portal's menu is in a new order**: Home, Access, Set up, Activity, Team.
+- **`ssai` 2026.12.78 keeps working.** The new commands, and the report of network profiles, need this version.
+
 ## [2026.12.78]
 
 ### Added

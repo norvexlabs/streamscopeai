@@ -5,6 +5,8 @@ pub mod logout;
 pub mod network;
 pub mod project_network;
 pub mod provision;
+pub mod access;
+pub mod own_profile;
 pub mod request;
 pub mod restore;
 pub mod run;

@@ -20,7 +20,7 @@ use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use super::audit::{SessionListQuery, SessionSummary};
-use super::portal::PortalDataScope;
+use super::portal::{PortalDataScope, listed_key_sql, workspaces_with_keys_left_out};
 use super::portal_view::MemberView;
 use super::portal_auth::PortalUser;
 use super::portal_manager::confine_to_key_workspace;
@@ -152,6 +152,8 @@ pub struct PortalHomeTeam {
     /// caps (`null` = no cap).
     pub daily: LimitMeter,
     pub monthly: LimitMeter,
+    /// How many of its members' requests for a limit wait for the caller.
+    pub waiting_requests: i64,
     /// The accounting currency the pool figures are in.
     pub currency: String,
 }
@@ -210,17 +212,21 @@ pub async fn home(
     .await
     .map_err(internal("keys"))?;
     // An expiry notice, ended at most 7 days ago: a key that stopped working
-    // last week is still something to renew; older ones are left alone.
+    // last week is still something to renew; older ones are left alone, and so
+    // are the ones the keys page leaves out.
+    let left_out = workspaces_with_keys_left_out(&mut db, &user).await?;
     let expiring_keys: Vec<PortalExpiringKey> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT id, name, COALESCE(key_prefix, LEFT(key_hash, 8)) AS key_prefix, expires_at FROM api_keys \
-          WHERE user_id = $1 AND {} AND expires_at > NOW() - INTERVAL '7 days' \
+        "SELECT id, name, COALESCE(key_prefix, LEFT(key_hash, 8)) AS key_prefix, expires_at FROM api_keys k \
+          WHERE user_id = $1 AND {} AND {} AND expires_at > NOW() - INTERVAL '7 days' \
             AND ($2::uuid IS NULL OR workspace_id = $2) \
           ORDER BY expires_at <= NOW(), expires_at LIMIT $3",
-        super::keys::KEY_EXPIRY_NOTICE
+        super::keys::KEY_EXPIRY_NOTICE,
+        listed_key_sql!("$4")
     )))
     .bind(user.user_id)
     .bind(user.key_workspace_id)
     .bind(MAX_ITEMS)
+    .bind(&left_out)
     .fetch_all(db.conn())
     .await
     .map_err(internal("expiring keys"))?;
@@ -305,7 +311,17 @@ pub async fn home(
             .fetch_one(db.conn())
             .await
             .map_err(internal("team"))?;
+            // A hint, as `unseen_answers`; an automation key answers none.
+            let waiting_requests = if user.key_id.is_some() {
+                0
+            } else {
+                super::access_requests::waiting_for_manager(db.conn(), *ws).await.unwrap_or_else(|e| {
+                    tracing::warn!("portal home: waiting requests: {e}");
+                    0
+                })
+            };
             team = Some(PortalHomeTeam {
+                waiting_requests,
                 workspace_id: *ws,
                 name,
                 members,

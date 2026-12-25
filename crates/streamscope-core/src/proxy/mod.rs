@@ -1775,7 +1775,7 @@ async fn proxy_request(
             // No capable target: the head's own refusal when routing produced a
             // chain, `ModelNotFound` when it produced none.
             let e = primary_refusal
-                .unwrap_or_else(|| AppError::ModelNotFound("no upstream target available".into()));
+                .unwrap_or_else(|| AppError::ModelNotFound { model: "no upstream target available".into(), ask: false });
             send_error_audit(&state, &err_ctx, &e).await;
             state.proxy_stats.inc_errors();
             return Err(e);
@@ -3296,7 +3296,7 @@ pub async fn gemini_model_get_handler(
     let entry = resolved_entries(&ctx.user, &[ApiVersion::GoogleGemini], &headers)?
         .into_iter()
         .find(|e| e.alias == alias)
-        .ok_or_else(|| AppError::ModelNotFound(alias.to_string()))?;
+        .ok_or_else(|| AppError::ModelNotFound { model: alias.to_string(), ask: ctx.user.asks() })?;
 
     Ok((StatusCode::OK, axum::Json(entry.to_gemini())).into_response())
 }

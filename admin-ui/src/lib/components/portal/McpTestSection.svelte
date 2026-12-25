@@ -9,6 +9,8 @@
    * surfaces "needs_connection", one waiting for a header only the client
    * sends "needs_client_header", and a redirect is reported, never followed.
    */
+  import AccessNote from '#lib/components/portal/AccessNote.svelte';
+  import { portalScope } from '#lib/scope.svelte.js';
   import FormError from '#lib/components/forms/FormError.svelte';
   import { portalApi } from '#lib/portal-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
@@ -94,7 +96,8 @@
     <div class="text-sm text-(--text-secondary)">{m.portal_comp_loading()}</div>
   {:else if virtualServers.length === 0}
     <div class="text-sm text-(--text-secondary) py-12 text-center">
-      {m.portal_comp_no_vs_access()}
+      <p class="mb-2">{m.portal_comp_no_vs_access()}</p>
+      <AccessNote text={m.portal_note_servers()} kind="mcp_server" workspaceId={portalScope.activeWorkspace} />
     </div>
   {:else}
     <div class="bg-(--bg-card) border border-(--border) rounded-lg p-4 mb-4 flex items-end gap-3">

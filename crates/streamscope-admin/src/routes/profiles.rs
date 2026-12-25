@@ -1392,6 +1392,11 @@ pub fn profiles_router() -> axum::Router<Arc<AdminState>> {
             get(super::client_access_profiles::get_profile_client_access)
                 .patch(super::client_access_profiles::update_profile_client_access),
         )
+        .route("/{id}/client-access/personal-keys", get(super::personal_keys::list))
+        .route(
+            "/{id}/client-access/actions/revoke-personal-keys",
+            post(super::personal_keys::revoke_all),
+        )
         // Per-profile export rules (content owned by the export module).
         .route(
             "/{id}/export",

@@ -106,6 +106,14 @@ describe('portal nav', () => {
 		expect(member).toEqual(hrefs(true).filter((h) => h !== '/portal/team'));
 	});
 
+	it('is in the order of use: what a member has, sets up, then did', () => {
+		expect(hrefs(true)).toEqual([
+			'/portal/home', '/portal/access', '/portal/access-requests',
+			'/portal/quickstart', '/portal/mcp/connections', '/portal/mcp/test', '/portal/keys',
+			'/portal/sessions', '/portal/audit', '/portal/team',
+		]);
+	});
+
 	const shown = (hiddenPages: ('sessions' | 'requests')[]) =>
 		filterNavForViewer(buildPortalNav(), { isSystemTenant: false, isSuperAdmin: false, hiddenPages });
 
@@ -114,6 +122,16 @@ describe('portal nav', () => {
 		expect(paths([])).toEqual(hrefs(false));
 		expect(paths(['sessions'])).toEqual(hrefs(false).filter((h) => h !== '/portal/sessions'));
 		expect(paths(['requests'])).toEqual(hrefs(false).filter((h) => h !== '/portal/audit'));
+	});
+
+	it('leaves out API Keys, and nothing else, where no key can be made and none is left', () => {
+		const paths = (hasLiveKeys: boolean) =>
+			filterNavForViewer(buildPortalNav(), { isSystemTenant: false, isSuperAdmin: false, noPersonalKeys: true, hasLiveKeys })
+				.flatMap((c) => c.items)
+				.map((i) => i.href);
+		expect(paths(true)).toEqual(hrefs(false));
+		expect(paths(false)).toEqual(hrefs(false).filter((h) => h !== '/portal/keys'));
+		expect(hrefs(false)).toContain('/portal/keys');
 	});
 
 	it('drops_the_activity_cluster_when_both_its_pages_are_hidden', () => {

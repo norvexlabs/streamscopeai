@@ -21,6 +21,7 @@
 //! tenant's configuration of the same version. The `forward_auth` flag keeps
 //! `sk-*` keys on `/v1/*` + `/mcp/<slug>` and `vk-*` keys on `/fwd/{key}/...`.
 
+pub mod ask;
 pub mod email_assurance;
 pub mod apps;
 pub mod member_limits;
@@ -166,6 +167,12 @@ impl UserContext {
             Some(key) if self.made_by_other => key,
             _ => self.user_id,
         }
+    }
+
+    /// A person uses this key, so a refusal tells them how to ask
+    /// ([`ask`]). A program is not told.
+    pub fn asks(&self) -> bool {
+        !self.service_principal && !self.inline_ai
     }
 
     /// Whether this key's workspace may reach MCP virtual server `vs_id` — its

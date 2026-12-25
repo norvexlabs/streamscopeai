@@ -504,6 +504,42 @@ pub(crate) fn oauth_client_missing_fields(
     missing
 }
 
+/// An endpoint, and one OAuth client it routes to: its id, whether its secret is
+/// stored, its authorization URL and its token URL.
+type RoutedOauthClient = (Uuid, Option<String>, bool, Option<String>, Option<String>);
+
+/// The endpoints the organisation offers that a workspace can be granted: on,
+/// not a workspace's own merged one, and with every OAuth client complete
+/// ([`ensure_endpoint_oauth_grantable`]).
+pub(super) async fn grantable_endpoints(conn: &mut crate::db::tenant::Scoped) -> Result<Vec<Uuid>, ApiError> {
+    let failed = |e: sqlx::Error| {
+        tracing::error!("grantable endpoints: {e}");
+        ApiError::internal("failed to load the MCP servers")
+    };
+    let offered: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM mcp_virtual_servers WHERE workspace_id IS NULL AND enabled ORDER BY id")
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(failed)?;
+    let routed: Vec<RoutedOauthClient> = sqlx::query_as(
+        "SELECT r.virtual_server_id, u.oauth_client_id, u.encrypted_oauth_client_secret IS NOT NULL, \
+                u.oauth_authorization_url, u.oauth_token_url \
+           FROM mcp_virtual_routes r JOIN mcp_upstream_servers u ON u.id = r.upstream_server_id \
+          WHERE u.auth_mode = 'per_user_oauth'",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(failed)?;
+    let incomplete: std::collections::HashSet<Uuid> = routed
+        .into_iter()
+        .filter(|(_, id, secret, auth, token)| {
+            !oauth_client_missing_fields(id.as_deref(), *secret, auth.as_deref(), token.as_deref()).is_empty()
+        })
+        .map(|(server, ..)| server)
+        .collect();
+    Ok(offered.into_iter().filter(|id| !incomplete.contains(id)).collect())
+}
+
 /// Ensure every `per_user_oauth` upstream routed by a virtual server carries a
 /// complete OAuth client before the endpoint is exposed to a workspace. The
 /// Client ID / Secret are a single tenant-wide OAuth-App credential that
@@ -512,7 +548,7 @@ pub(crate) fn oauth_client_missing_fields(
 /// that fails every connect. Non-`per_user_oauth` upstreams pass through
 /// untouched.
 pub(crate) async fn ensure_endpoint_oauth_grantable(
-    db: &mut TenantConn,
+    conn: &mut crate::db::tenant::Scoped,
     virtual_server_id: Uuid,
 ) -> Result<(), ApiError> {
     let routed = sqlx::query_as::<_, (String, Option<String>, bool, Option<String>, Option<String>)>(
@@ -524,7 +560,7 @@ pub(crate) async fn ensure_endpoint_oauth_grantable(
            WHERE r.virtual_server_id = $1 AND u.auth_mode = 'per_user_oauth'"#,
     )
     .bind(virtual_server_id)
-    .fetch_all(db.conn())
+    .fetch_all(&mut *conn)
     .await
     .map_err(|e| {
         tracing::error!("grant gate: resolve routed oauth upstreams: {e}");

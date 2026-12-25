@@ -39,6 +39,8 @@ export const load: LayoutServerLoad = async ({ locals }) => {
   return {
     portalUser,
     portalWorkspaces: me?.workspaces ?? [],
+    // Keeps the keys page in the sidebar where no key can be made any more.
+    portalHasLiveKeys: me?.has_live_keys ?? false,
     // What the portal hides for the viewer's workspaces, as the gateway
     // answered when this loaded: the sidebar, the pages and the links follow
     // it, and it is re-read (`invalidateAll`) when a refusal or a refresh

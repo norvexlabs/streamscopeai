@@ -33,6 +33,7 @@
   import type { components } from '#lib/generated/api-types.js';
   import TagBadge from '#lib/components/TagBadge.svelte';
   import EffectiveLimitStack from '#lib/components/limits/EffectiveLimitStack.svelte';
+  import LimitRequestsCard from '#lib/components/portal/LimitRequestsCard.svelte';
   import MemberExceptionModal from '#lib/components/limits/MemberExceptionModal.svelte';
   import { decodeLimit, effectiveCap, exceptionDirections } from '#lib/limits.js';
   import { formatAmount } from '#lib/formatters.js';
@@ -544,6 +545,8 @@
                     <span class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">{msg.portal_team_keys_in({ ws: activeMembership.name })}</span>
                     {#if m.is_service_account}
                       <span class="text-xs text-(--text-secondary)">{msg.portal_team_service_account_keys()}</span>
+                    {:else if !activeMembership.personal_keys}
+                      <span class="text-xs text-(--text-secondary)">{msg.portal_team_no_personal_keys()}</span>
                     {:else}
                       <button
                         onclick={() => showMint = true}
@@ -592,6 +595,24 @@
       </table>
     {/if}
   </div>
+
+  {#if limits && activeWsId}
+    <LimitRequestsCard
+      workspaceId={activeWsId}
+      pool={{
+        requests_per_minute: poolCaps.rpm,
+        requests_per_minute_mcp: poolCaps.rpmMcp,
+        requests_per_minute_a2a: poolCaps.rpmA2a,
+        tokens_per_minute: poolCaps.tpm,
+        daily_budget: poolCaps.daily,
+        monthly_budget: poolCaps.monthly,
+      }}
+      onapproved={() => {
+        void loadLimits();
+        if (selectedMemberId) void loadMemberStack(selectedMemberId, true);
+      }}
+    />
+  {/if}
 
   {#if limits}
     {const l = $derived(limits)}

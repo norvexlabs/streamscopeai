@@ -45,6 +45,9 @@ pub const MAX_NAME_LEN: usize = 63;
 pub const MAX_DESCRIPTION_LEN: usize = 500;
 /// The most lists one profile names, in `allow_lists` and `block_lists`.
 pub const MAX_LISTS: usize = 128;
+/// The most destinations a report of a developer's own profile names; it counts
+/// the others. So many of the longest fit in one row of the audit trail.
+pub const MAX_REPORTED: usize = 100;
 
 /// The workspace profile's name.
 pub const WORKSPACE: &str = "workspace";

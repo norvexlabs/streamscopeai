@@ -57,6 +57,7 @@ export function keyOriginLabel(
     case 'owner': return 'Made by its user';
     case 'manager': return makerEmail ? `Made by ${makerEmail} (manager)` : 'Made by a manager';
     case 'admin': return makerEmail ? `Made by ${makerEmail} (administrator)` : 'Made by an administrator';
+    case 'member': return makerEmail ? `Asked for and taken by ${makerEmail}` : 'Asked for and taken by a member';
     default: return 'Maker not recorded';
   }
 }

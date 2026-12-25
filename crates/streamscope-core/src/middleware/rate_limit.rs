@@ -136,6 +136,15 @@ impl RateSurface {
         }
     }
 
+    /// The limit's name in `ssai request limit`.
+    fn asked_as(self) -> &'static str {
+        match self {
+            Self::Llm => "requests-per-minute",
+            Self::Mcp => "requests-per-minute-mcp",
+            Self::A2a => "requests-per-minute-a2a",
+        }
+    }
+
     /// How the refusal message names the surface's requests.
     fn label(self) -> &'static str {
         match self {
@@ -144,6 +153,12 @@ impl RateSurface {
             Self::A2a => "A2A",
         }
     }
+}
+
+/// How to ask for more of `limit`, said to a person at their own member limit:
+/// the one a request can change.
+fn ask_for_more(user: &UserContext, bucket: LimitBucket, limit: &'static str) -> String {
+    if bucket == LimitBucket::Member && user.asks() { crate::auth::ask::limit(limit) } else { String::new() }
 }
 
 /// The rate-limit buckets that apply to this request, as fleet-counter scopes.
@@ -268,7 +283,12 @@ fn rate_limited_scopes(
         if usage.estimate(scope, UsageWindowKind::Minute, now_ms) >= cap as u64 {
             let bucket = LimitBucket::of(scope_kind);
             return Err(AppError::RateLimited {
-                message: format!("{} {} requests-per-minute limit reached", bucket.owner(), surface.label()),
+                message: format!(
+                    "{} {} requests-per-minute limit reached{}",
+                    bucket.owner(),
+                    surface.label(),
+                    ask_for_more(user, bucket, surface.asked_as())
+                ),
                 bucket: Some(bucket),
                 surface: Some(surface),
                 resets_at_ms: Some(minute_ends_at(now_ms)),
@@ -297,7 +317,11 @@ pub fn check_tpm_limit(user: &UserContext, usage: &UsageTracker) -> Result<(), A
         if usage.estimate(scope, UsageWindowKind::Minute, now_ms) >= cfg.tokens_per_minute as u64 {
             let bucket = LimitBucket::of(scope_kind);
             return Err(AppError::RateLimited {
-                message: format!("{} tokens-per-minute limit reached", bucket.owner()),
+                message: format!(
+                    "{} tokens-per-minute limit reached{}",
+                    bucket.owner(),
+                    ask_for_more(user, bucket, "tokens-per-minute")
+                ),
                 bucket: Some(bucket),
                 surface: None,
                 resets_at_ms: Some(minute_ends_at(now_ms)),
@@ -339,9 +363,9 @@ pub fn check_budget(
         // in too. Both are in the tenant's accounting currency by the time they
         // meet here. A cap of 0 (or one below one millionth of a unit, which
         // rounds to 0) is no cap: `spent >= 0` would block every request.
-        for (window, budget, label, per) in [
-            (UsageWindowKind::Daily, cfg.daily_budget, "daily", "day"),
-            (UsageWindowKind::Monthly, cfg.monthly_budget, "monthly", "month"),
+        for (window, budget, label, per, asked_as) in [
+            (UsageWindowKind::Daily, cfg.daily_budget, "daily", "day", "daily-budget"),
+            (UsageWindowKind::Monthly, cfg.monthly_budget, "monthly", "month", "monthly-budget"),
         ] {
             let limit_units = to_budget_units(budget);
             if limit_units == 0 {
@@ -354,7 +378,11 @@ pub fn check_budget(
             if usage.estimate(scope, window, now_ms) >= limit_units {
                 let bucket = LimitBucket::of(scope_kind);
                 return Err(AppError::BudgetExceeded {
-                    message: format!("{} {label} budget reached ({budget:.2} {currency}/{per})", bucket.owner()),
+                    message: format!(
+                        "{} {label} budget reached ({budget:.2} {currency}/{per}){}",
+                        bucket.owner(),
+                        ask_for_more(user, bucket, asked_as)
+                    ),
                     bucket,
                 });
             }
@@ -633,6 +661,23 @@ mod tests {
         assert!(check_budget(&u, &usage, crate::pricing::Currency::USD).is_ok());
         update_budget_usage(Uuid::nil(), false, ws, user, true, None, 0.000_001, &usage);
         assert_matches!(check_budget(&u, &usage, crate::pricing::Currency::USD), Err(AppError::BudgetExceeded { .. }));
+    }
+
+    /// Only a person is told how to ask, and only at their own limit: a
+    /// request changes no other.
+    #[test]
+    fn a_person_at_their_own_limit_is_told_how_to_ask() {
+        let refusal = |pool, own, program| {
+            let usage = UsageTracker::new();
+            let mut u = ctx(Uuid::from_u128(60), Uuid::from_u128(61), pool, own);
+            u.service_principal = program;
+            assert!(check_rate_limit(&u, &usage, RateSurface::Llm).is_ok());
+            check_rate_limit(&u, &usage, RateSurface::Llm).unwrap_err().to_string()
+        };
+        let own = refusal(RateLimitConfig::unlimited(), Some(rpm(1)), false);
+        assert!(own.contains("`ssai request limit requests-per-minute <value>`"), "{own}");
+        assert!(!refusal(RateLimitConfig::unlimited(), Some(rpm(1)), true).contains("ssai request"));
+        assert!(!refusal(rpm(1), None, false).contains("ssai request"));
     }
 
     #[test]

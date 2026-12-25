@@ -59,6 +59,7 @@ If you need to install or maintain the service, see the [Operator Guide](OPERATO
   - [Search and call: many MCP tools in one connection](#search-and-call-many-mcp-tools-in-one-connection)
   - [Run code: one program for many tool calls](#run-code-one-program-for-many-tool-calls)
   - [Skills and local servers you trust](#skills-and-local-servers-you-trust)
+  - [How much developers do alone](#how-much-developers-do-alone)
   - [Access requests](#access-requests)
   - [Local MCP servers](#local-mcp-servers)
   - [5b. A2A gateway — Gateways → A2A page](#5b-a2a-gateway--gateways--a2a-page)
@@ -421,6 +422,10 @@ provider is what you grant to a workspace.
    ([why and how](#search-and-call-many-mcp-tools-in-one-connection)). For work that needs many
    tool calls, you can also let models
    [run code with these tools](#run-code-one-program-for-many-tool-calls).
+
+   At the top of **Access**, **Access level** says in one word how much the developers of this workspace do
+   without you: **By the user**, **Balanced** or **By request**. See
+   [How much developers do alone](#how-much-developers-do-alone).
 3. Check each grant before you use **Remove**. Existing keys lose access after the next update,
    usually within two seconds. The keys remain valid for other grants. For a pass-through provider,
    the confirmation shows how many keys will stop working until you restore the grant.
@@ -494,6 +499,7 @@ Open **Configuration → Gateways**. Choose the kind of work your team needs.
 | Call tools on a remote server | In **MCP**, adopt a catalog entry or connect a server and create a virtual endpoint. [Configure remote tools](#remote-mcp-servers). |
 | Run a tool on a developer's computer | Review the command before offering a [local MCP server](#local-mcp-servers). |
 | Decide which skills and local servers developers may use | Approve them in a profile. See [Skills and local servers you trust](#skills-and-local-servers-you-trust). |
+| Decide how much developers choose alone | Set the workspace's access level. See [How much developers do alone](#how-much-developers-do-alone). |
 | Answer what developers ask for | Open **Governance → Access requests**. See [Access requests](#access-requests). |
 | Delegate a task to another agent | Register its card under **A2A**. See [Remote agents](#5b-a2a-gateway--gateways--a2a-page). |
 
@@ -1832,7 +1838,9 @@ JSON-RPC error — and the request's audit entry records the same, shown in the 
 member's **My Requests**.
 
 A request-rate refusal also carries `surface` (`llm`, `mcp` or `a2a`; `error.data.surface` on an MCP
-call), and its message names the surface ("your member MCP requests-per-minute limit reached").
+call), and its message names the surface ("your member MCP requests-per-minute limit reached"). When a
+person reaches their own member limit, the message ends with the command that asks you for more:
+"To ask for more: `ssai request limit requests-per-minute-mcp <value>`, or My access in the portal".
 
 A rate-limit refusal also carries a `Retry-After`: the seconds until the per-minute counts start again.
 
@@ -3323,9 +3331,71 @@ On **Blocked**, choose **Block something**. Block a skill by its name, or one ve
 - Python keeps compiled files (`__pycache__`) beside a skill's scripts. They are not part of what you approve, so `ssai run` deletes them from approved skills before a tool starts. Python makes them again.
 - An approval says that you accept these files. It does not prove that they are safe: a text can ask an agent to do harm.
 
+### How much developers do alone
+
+**The idea.** Some teams let developers choose their models, skills and servers. Other teams approve each one first. The **access level** of a workspace says which of the two it is. You choose one of three levels, and Streamscope writes the settings behind it. You can still change each setting alone.
+
+**Example.** The team `payments` handles card data. You set its access level to **By request**: its developers use what you approved, and ask you for anything else. The team `research` stays on **Balanced**.
+
+Open **Governance → Workspaces**, then the workspace, then **Access**. The card **Access level** is at the top.
+
+| What | By the user | Balanced (at the start) | By request |
+|---|---|---|---|
+| Skills and local MCP servers | anything that you did not block | what you approved, or what the developer trusts | only what you approved |
+| Network profiles of the sandbox | developers make their own | developers make their own, and you see them | only the ones you offer |
+| LLM providers, remote MCP servers, AI clients | everything your organization offers | what you granted | what you granted |
+| Personal API keys | developers make their own | developers make their own | none: only `ssai` gets keys |
+| Budgets and limits | always asked for | always asked for | always asked for |
+
+At every level, a developer can never ask for a change of the sandbox, tool or guardrail rules.
+
+The level is read from the settings: it is the one that fits them best. A line that you changed by hand shows **Changed from Balanced** (or the level you are on).
+
+#### Change the level
+
+1. Choose the level on the card. A dialog opens, and nothing is changed yet.
+2. Read what changes, line by line. For **By request**, the dialog also says **What stops working**.
+3. Read the other workspaces. The level is written in the workspace's two profiles, **Portal & clients** and **Skills & local MCP**. Every workspace on these profiles gets the same change. To change one workspace alone, first give it profiles of its own.
+4. Choose **Set this level**, or **Change 3 workspaces** when others share the profiles.
+
+**By the user** grants the providers and servers that exist on that day. One that you add later is not granted by itself. No level removes a grant.
+
+#### No personal API keys
+
+At **By request**, a person makes no API key in the portal, and a manager makes none for a member. `ssai` still obtains the keys that the tools need: a developer has nothing to copy, and nothing to lose. This rule needs the sandbox at **Enforce** ([Ask for the sandbox](#ask-for-the-sandbox)), so the level turns Enforce on.
+
+| What | Under this rule |
+|---|---|
+| Tools started with `ssai run` | work |
+| Tools started without it, and extensions of an editor | refused, because of Enforce |
+| A provider key of the developer's own, set up by `ssai` (`vk-`) | not made any more |
+| Service accounts and automation accounts | do not change |
+| Keys that people made before | keep working, until you revoke them |
+
+The card then says how many personal keys are left. **Review and revoke** lists them, with their owner and last use, and **Revoke these keys** ends all of them.
+
+Two limits of this rule:
+
+- An MCP client that signs in to an MCP server by itself (OAuth) does not use an API key. It keeps working outside the sandbox.
+- You can still make a key for a person in **Governance → Keys**. The form warns you.
+
+#### See the network profiles that developers make
+
+At **Balanced**, `ssai run` tells you when a developer uses a network profile of their own that opens more than the workspace's. You see its name and the destinations it opens: those that the workspace's profile does not allow, and those that it blocks and theirs does not. At most 100 are named, with the number of the others. It is sent once, and again when it changes. `ssai` tells the developer each time, and the run does not wait.
+
+On the card, choose **See the ones used**. The list is in **Configuration → Audit**, tab **Portal**, with the action `portal_network_profile.use`. To stop it, turn off **Show me the network profiles developers make** in the **Portal & clients** profile.
+
+#### Let developers see what they can ask for
+
+In the portal, **My access** shows each developer what they have, what they do alone, and what they ask for. At the start it does not say what the workspace does **not** have, because a name can reveal a project. It gives no number either: developers ask by name.
+
+This is about the page. A developer who tries the address of an MCP server can still learn that it exists: the gateway answers `403` for one that the workspace does not have, and `401` for an address that nobody has.
+
+To show the names, turn on **Name what members can ask for** in the **Portal & clients** profile. **My access** then lists the models, MCP servers and AI clients that the workspace does not have, with an **Ask** link beside each.
+
 ### Access requests
 
-**The idea.** A developer who needs a website, a skill or a local server asks from the terminal. You answer in the console, and your answer changes the workspace's profile at once.
+**The idea.** A developer who needs something that the workspace does not have asks for it, from the terminal or in the portal. You answer in the console, and your answer changes the workspace at once.
 
 **Example.** Dana's build needs a download server. She runs `ssai request network downloads.example.com --reason "the build downloads its tools there"`. You approve it for the workspace. Her next `ssai run` reaches it.
 
@@ -3336,8 +3406,20 @@ Open **Governance → Access requests**: **Pending** shows the requests that wai
 | **Network** | the destinations for every run of the workspace, only in a network profile that the developer chooses, or in a destination list you have |
 | **Skill** | the exact files that were sent; choose **Read its files** first |
 | **Local MCP server** | the command that was sent; the values of its variables are never sent |
+| **Model** | a provider for the workspace. A provider is given whole: the request names the other models it opens |
+| **MCP server** | a remote MCP server for the workspace |
+| **AI client** | the client, offered to the workspace |
+| **Network profile** | the developer's own network profile, offered to the workspace as it was written |
+| **Limit** | the new value, for this person alone. Their other limits stay |
+| **Automation key** | a service account of that name, and one key for it |
 
-An approval changes the profile of the workspace. The request tells you which other workspaces use the same profile, because they get it too. **Decline** needs no change: the developer reads your message in `ssai request`, and a declined skill's files are deleted.
+A developer can ask for a name that does not exist here: nobody tells them. The request then says so to you. Choose what fits, or decline and say what to use.
+
+**Limits.** The request shows what the person has now, and what the whole workspace has. A manager of the workspace can answer it too, on **Members & limits**, but never for themselves or another manager, and never above the workspace's own limit.
+
+**Automation keys.** An approval makes the service account, not the key. The developer takes the key in the portal, under **Access requests**. It is shown to them once, and you never see it. Its days start at that moment. The account is a plain member of the workspace. It stays under **Service accounts** until you remove it.
+
+An approval of a model, an MCP server, a limit or an automation key concerns this workspace alone. An approval of the others changes the profile of the workspace. The request tells you which other workspaces use the same profile, because they get it too. **Decline** needs no change: the developer reads your message in `ssai request`, and a declined skill's files are deleted.
 
 An automation key cannot ask, and cannot read the requests.
 
@@ -5977,6 +6059,9 @@ Open a profile to edit it:
     developer's runs apply only once that developer has approved them. On, every developer's
     `ssai` receives every destination list (with its entries), so their profiles can name any.
 
+    **Show me the network profiles developers make** (on by default) tells you when a run uses one of them that
+    opens more than the workspace's: see [How much developers do alone](#how-much-developers-do-alone).
+
     Off, neither their own file nor a project's is read, naming one of their profiles refuses the
     run, and `ssai` receives only the lists the workspace's profile and the presets name.
 
@@ -6376,7 +6461,7 @@ Portal pages use `/portal/t/acme/`.
 | Governance | Portal & clients | `/client-access` | Per workspace: the clients the portal and CLI offer; what the developers' sandbox may reach |
 | Governance | Destinations | `/destinations` | Destination lists the sandbox and the Web tool attach as allow or block |
 | Governance | Skills & local MCP | `/skills` | Per workspace: the skills and local MCP servers developers' tools may run with; the skill library; what is blocked |
-| Governance | Access requests | `/access-requests` | What developers ask for from the terminal, and your answers |
+| Governance | Access requests | `/access-requests` | What developers ask for from the terminal or the portal, and your answers |
 | Governance | Session export | `/export` | Which sessions are sent to another product, where, and what was sent |
 | Configuration | Clients | `/clients` | Detect AI apps hitting the gateway; per-application quickstart profiles |
 | Configuration | Gateways → LLM | `/gateways/llm` | Upstream servers, model sync, downstream routes, pricing, aliases |

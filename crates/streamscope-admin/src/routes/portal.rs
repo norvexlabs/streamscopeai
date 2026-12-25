@@ -21,6 +21,7 @@ use crate::AdminState;
 use crate::db::tenant::{Scoped, TenantConn};
 
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery, TotalPage};
+use super::personal_keys::{refuse_personal_key, KeyMaker};
 use super::portal_auth::PortalUser;
 use super::portal_manager::confine_to_key_workspace;
 
@@ -56,6 +57,29 @@ pub struct PortalMeResponse {
     /// gateway ships a newer one: every workspace they act in is on a profile
     /// that turns it on. Read by the CLI.
     pub cli_auto_update: bool,
+    /// The caller has a key that works and that the portal lists, in any
+    /// workspace: the portal keeps its keys page while there is one, even
+    /// where no key can be made.
+    pub has_live_keys: bool,
+}
+
+/// Whether the portal lists the key `k`, as a SQL condition; `$without` binds
+/// the workspaces with no personal keys, or none for a caller who sees them all.
+/// Where nobody makes a key of their own, the ones `ssai` holds are not theirs to
+/// manage. A `vk-` one stays, for it works outside a run as well.
+macro_rules! listed_key_sql {
+    ($without:literal) => {
+        concat!("NOT (k.workspace_id = ANY(", $without, ") AND k.cli_login_chain IS NOT NULL AND NOT k.forward_auth)")
+    };
+}
+pub(super) use listed_key_sql;
+
+/// The workspaces whose keys of `ssai` the portal leaves out of `user`'s own.
+pub(super) async fn workspaces_with_keys_left_out(db: &mut TenantConn, user: &PortalUser) -> Result<Vec<Uuid>, ApiError> {
+    match KeyMaker::of(user) {
+        Some(KeyMaker::Person) => super::client_access_profiles::workspaces_without_personal_keys(db.conn()).await,
+        _ => Ok(Vec::new()),
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -75,6 +99,10 @@ pub struct PortalWorkspaceInfo {
     /// server refuses to widen elsewhere regardless, so this is what the client
     /// shows, not what enforces it.
     pub shares_with_members: bool,
+    /// False where nobody makes an API key of their own: `ssai` obtains the
+    /// ones a tool needs. The portal hides what makes one; the server refuses
+    /// it regardless.
+    pub personal_keys: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -283,6 +311,23 @@ pub async fn me(
         ApiError::internal("internal error")
     })?;
 
+    let without_keys = super::client_access_profiles::workspaces_without_personal_keys(db.conn()).await?;
+    let has_live_keys = sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM api_keys k WHERE k.user_id = $1 AND ($2::uuid IS NULL OR k.workspace_id = $2) \
+            AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now()) AND ",
+        listed_key_sql!("$3"),
+        ")"
+    ))
+    .bind(user_id)
+    .bind(user.key_workspace_id)
+    .bind(&without_keys)
+    .fetch_one(db.conn())
+    .await
+    .map_err(|e| {
+        tracing::error!("portal me keys: {e}");
+        ApiError::internal("internal error")
+    })?;
+
     // A workspace-bound `ak-` key's binding is authoritative; otherwise the
     // optional query param scopes the provider list to the selected workspace.
     let provider_scope = user.key_workspace_id.or(q.workspace_id);
@@ -294,6 +339,7 @@ pub async fn me(
 
     Ok(Json(PortalMeResponse {
         accounting_currency,
+        has_live_keys,
         hidden_pages,
         session_export_allowed,
         cli_auto_update,
@@ -309,6 +355,7 @@ pub async fn me(
                 name,
                 role,
                 shares_with_members: member_visibility == "members",
+                personal_keys: !without_keys.contains(&id),
             })
             .collect(),
         downstream_providers: providers,
@@ -339,13 +386,19 @@ pub async fn list_keys(
     Query(page): Query<PageQuery>,
 ) -> Result<Json<TotalPage<PortalKeyInfo>>, ApiError> {
     let (limit, offset) = page.resolve();
+    // `ssai` reads its own.
+    let without_keys = workspaces_with_keys_left_out(&mut db, &user).await?;
     // A portal `ak-` key (`key_workspace_id` Some) lists only keys in its bound
     // workspace; a human session (None) lists all of its own keys.
     let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM api_keys WHERE user_id = $1 AND ($2::uuid IS NULL OR workspace_id = $2)",
+        concat!(
+            "SELECT COUNT(*) FROM api_keys k WHERE k.user_id = $1 AND ($2::uuid IS NULL OR k.workspace_id = $2) AND ",
+            listed_key_sql!("$3"),
+        ),
     )
     .bind(user.user_id)
     .bind(user.key_workspace_id)
+    .bind(&without_keys)
     .fetch_one(db.conn())
     .await
     .map_err(|e| {
@@ -354,20 +407,24 @@ pub async fn list_keys(
     })?;
 
     let mut keys = sqlx::query_as::<_, PortalKeyInfo>(
-        r#"SELECT k.id, k.name,
+        concat!(
+            r#"SELECT k.id, k.name,
                   COALESCE(k.key_prefix, LEFT(k.key_hash, 8)) as key_prefix,
                   k.workspace_id, w.name as workspace_name, k.forward_auth,
                   k.created_at, k.expires_at, k.revoked_at,
                   k.daily_budget, k.monthly_budget, k.budget_mode, k.qos_class_id
            FROM api_keys k
            JOIN workspaces w ON w.id = k.workspace_id
-           WHERE k.user_id = $1 AND ($4::uuid IS NULL OR k.workspace_id = $4)
-           ORDER BY k.created_at DESC LIMIT $2 OFFSET $3"#,
+           WHERE k.user_id = $1 AND ($4::uuid IS NULL OR k.workspace_id = $4) AND "#,
+            listed_key_sql!("$5"),
+            " ORDER BY k.created_at DESC LIMIT $2 OFFSET $3"
+        ),
     )
     .bind(user.user_id)
     .bind(limit)
     .bind(offset)
     .bind(user.key_workspace_id)
+    .bind(&without_keys)
     .fetch_all(db.conn())
     .await
     .map_err(|e| {
@@ -404,7 +461,7 @@ pub async fn list_keys(
     responses(
         (status = 201, description = "API key created (plaintext returned once)", body = CreatePortalKeyResponse),
         (status = 400, description = "Bad request", body = ApiErrorResponse),
-        (status = 403, description = "Not a member of the workspace", body = ApiErrorResponse),
+        (status = 403, description = "Not a member of the workspace, or it has no personal keys (`no_personal_keys`)", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -502,6 +559,9 @@ pub async fn create_key(
     })?;
     if let Some(login) = &user.cli_login {
         super::cli_oauth::hold_live_login(&mut tx, login).await?;
+    }
+    if let Some(maker) = KeyMaker::of(&user) {
+        refuse_personal_key(&mut tx, body.workspace_id, maker, forward_auth).await?;
     }
     sqlx::query(
         r#"INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name, forward_auth, expires_at, created_at, downstream_provider_id, qos_class_id, minted_by, cli_login_chain, cli_device_name)

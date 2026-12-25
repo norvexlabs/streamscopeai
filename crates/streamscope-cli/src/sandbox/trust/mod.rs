@@ -578,7 +578,7 @@ impl Item {
             };
         }
         let ask = match self.why {
-            Why::Remote => format!("ask your administrator to add it to the gateway, or {remove}"),
+            Why::Remote => format!("ask your administrator to add it to the gateway: {}\n    or {remove}", command(&["request", "server", &self.name])),
             _ => format!("ask your administrator: {}", command(&["request", noun, &self.name])),
         };
         let trust = if self.kind == Kind::Skill { "skills" } else { "mcp" };

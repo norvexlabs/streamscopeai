@@ -10,6 +10,7 @@
   import { formatAmount } from '#lib/formatters.js';
   import { accountingCurrency } from '#lib/currency.svelte.js';
   import WorkspaceProfilePicker from '#lib/components/workspaces/WorkspaceProfilePicker.svelte';
+  import AccessLevelCard from '#lib/components/workspaces/AccessLevelCard.svelte';
   import WorkspaceApps from '#lib/components/workspaces/WorkspaceApps.svelte';
   import { comesBack, type OidcApp } from '#lib/oidcApps.js';
   import type {
@@ -959,6 +960,10 @@
         </div>
       {:else if active === 'access'}
         <div class="space-y-8">
+          <!-- The Agent and Inline AI workspaces have no developers. -->
+          {#if !isAgent && !isInlineAi}
+            <AccessLevelCard {slug} workspaceId={id} version={detail} onchanged={loadDetail} />
+          {/if}
           <GrantList
             title="LLM providers"
             testid="grants-providers"

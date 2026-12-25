@@ -32,6 +32,9 @@ export type NavLeaf = {
 	/** Portal: the page an administrator can hide for the viewer's workspaces
 	 *  (a Portal & clients profile) — left out while it is hidden. */
 	portalPage?: PortalPage;
+	/** Portal: only for a viewer who can make an API key in some workspace, or
+	 *  still has one. */
+	personalKeys?: boolean;
 };
 
 export type NavSubtree = {
@@ -52,8 +55,9 @@ export type NavCluster = {
 };
 
 // Portal sidebar — same `<SidebarNav>` component as admin. Home is the landing
-// page and stands alone at the top; then what a member reads most (activity),
-// what they set up once, their MCP tools, and the team page a manager runs.
+// page and stands alone at the top; then the order of use: what a member may
+// do and asks for, what they set up once, what they did, and the team page a
+// manager runs.
 // Every leaf is bookmarkable; no tabs anywhere in the portal.
 //
 // Built lazily (not a module-level const) because the labels are localized via
@@ -68,10 +72,10 @@ export function buildPortalNav(): NavCluster[] {
 		},
 		{
 			kind: 'cluster',
-			label: m.nav_portal_cluster_activity(),
+			label: m.nav_portal_cluster_access(),
 			items: [
-				{ kind: 'leaf', href: '/portal/sessions', label: m.nav_portal_sessions(), icon: 'chat', portalPage: 'sessions' },
-				{ kind: 'leaf', href: '/portal/audit', label: m.nav_portal_requests(), icon: 'requests', portalPage: 'requests' },
+				{ kind: 'leaf', href: '/portal/access', label: m.nav_portal_my_access(), icon: 'clipboardCheck' },
+				{ kind: 'leaf', href: '/portal/access-requests', label: m.nav_portal_access_requests(), icon: 'bell' },
 			],
 		},
 		{
@@ -79,16 +83,17 @@ export function buildPortalNav(): NavCluster[] {
 			label: m.nav_portal_cluster_set_up(),
 			items: [
 				{ kind: 'leaf', href: '/portal/quickstart', label: m.nav_portal_quickstart(), icon: 'compass' },
-				{ kind: 'leaf', href: '/portal/keys', label: m.nav_portal_api_keys(), icon: 'key' },
-				{ kind: 'leaf', href: '/portal/access-requests', label: m.nav_portal_access_requests(), icon: 'bell' },
+				{ kind: 'leaf', href: '/portal/mcp/connections', label: m.nav_portal_sign_ins(), icon: 'lock' },
+				{ kind: 'leaf', href: '/portal/mcp/test', label: m.nav_portal_try_server(), icon: 'wrench' },
+				{ kind: 'leaf', href: '/portal/keys', label: m.nav_portal_api_keys(), icon: 'key', personalKeys: true },
 			],
 		},
 		{
 			kind: 'cluster',
-			label: m.nav_portal_cluster_mcp_tools(),
+			label: m.nav_portal_cluster_activity(),
 			items: [
-				{ kind: 'leaf', href: '/portal/mcp/connections', label: m.nav_portal_sign_ins(), icon: 'lock' },
-				{ kind: 'leaf', href: '/portal/mcp/test', label: m.nav_portal_try_server(), icon: 'wrench' },
+				{ kind: 'leaf', href: '/portal/sessions', label: m.nav_portal_sessions(), icon: 'chat', portalPage: 'sessions' },
+				{ kind: 'leaf', href: '/portal/audit', label: m.nav_portal_requests(), icon: 'requests', portalPage: 'requests' },
 			],
 		},
 		{
@@ -207,11 +212,16 @@ export function filterNavForViewer(
 		isManager?: boolean;
 		/** Portal: the pages hidden for the viewer's workspaces. */
 		hiddenPages?: readonly PortalPage[];
+		/** Portal: no workspace of the viewer has personal API keys. */
+		noPersonalKeys?: boolean;
+		/** Portal: the viewer still has a key that works and that the portal lists. */
+		hasLiveKeys?: boolean;
 	},
 ): NavCluster[] {
 	const visible = (item: NavLeaf | NavSubtree): boolean => {
 		if ('managerOnly' in item && item.managerOnly && !ctx.isManager) return false;
 		if ('portalPage' in item && item.portalPage && ctx.hiddenPages?.includes(item.portalPage)) return false;
+		if ('personalKeys' in item && item.personalKeys && ctx.noPersonalKeys && !ctx.hasLiveKeys) return false;
 		if (item.superAdminOnly && !ctx.isSuperAdmin) return false;
 		if (item.hideForSystem && ctx.isSystemTenant) return false;
 		if (item.applianceOnly && !ctx.isAppliance) return false;

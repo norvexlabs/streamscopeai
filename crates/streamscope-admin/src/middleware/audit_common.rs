@@ -1024,8 +1024,12 @@ pub(crate) const CONTROL_PLANE_ACTION_OVERRIDES: &[(Method, &str, &str)] = &[
     // --- Portal plane (mounted under /api/v1/portal) ---
     (Method::POST, "/keys/{id}/actions/revoke", "portal_key.revoke"),
     (Method::POST, "/keys", "portal_key.create"),
+    (Method::POST, "/access/actions/report-network-profile", "portal_network_profile.use"),
     (Method::POST, "/access-requests", "portal_access_request.create"),
     (Method::POST, "/access-requests/{id}/actions/withdraw", "portal_access_request.withdraw"),
+    (Method::POST, "/access-requests/{id}/actions/collect-key", "portal_access_request.collect_key"),
+    (Method::POST, "/workspaces/{id}/access-requests/{rid}/actions/approve", "portal_access_request.approve"),
+    (Method::POST, "/workspaces/{id}/access-requests/{rid}/actions/decline", "portal_access_request.decline"),
     (Method::POST, "/access-requests/actions/mark-seen", "portal_access_request.mark_seen"),
     (Method::GET, "/sessions/{id}/export", "portal_session.export"),
     (Method::POST, "/mcp/connections/{upstream_id}/actions/connect", "portal_mcp.connect"),

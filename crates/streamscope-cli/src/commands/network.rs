@@ -227,15 +227,19 @@ fn resolve_named(
         let is_project = name.starts_with(PROJECT_PREFIX);
         if not_found && is_project && !allowed {
             anyhow::anyhow!(
-                "{} names '{name}', a project network profile, and your administrator turns local and project profiles off for this workspace",
-                source.label()
+                "{} names '{name}', a project network profile, and your administrator turns local and project profiles off for this workspace. \
+                 To ask that it is offered: ssai request network-profile {}",
+                source.label(),
+                crate::sandbox::trust::plain(name)
             )
         } else if not_found && is_project && let Some(why) = &parts.project_error {
             anyhow::anyhow!("{} names '{name}': {why}", source.label())
         } else if not_found && !allowed && local.is_some_and(|l| l.profiles.contains_key(name)) {
             anyhow::anyhow!(
-                "{} names '{name}', a local network profile, and your administrator turns them off for this workspace",
-                source.label()
+                "{} names '{name}', a local network profile, and your administrator turns them off for this workspace. \
+                 To ask that it is offered: ssai request network-profile {}",
+                source.label(),
+                crate::sandbox::trust::plain(name)
             )
         } else {
             anyhow::anyhow!("{}: {e}", source.label())
@@ -328,19 +332,59 @@ pub fn beyond_the_workspace(access: &ClientAccess, host_key: &str, name: &str) -
     beyond(access, local.as_ref(), project.as_ref(), name)
 }
 
+/// The name of the chosen profile, as a run selects it, and what it opens
+/// beyond the workspace's: what only it allows, and what the workspace blocks
+/// and it does not. `None` unless it is one of the developer's own or of the
+/// project, and the administrator is shown those.
+pub fn to_report(access: &ClientAccess, choice: &Choice) -> Option<(String, Vec<String>)> {
+    if !access.sandbox.settings.own_profiles_shown || !matches!(choice.resolved.kind, Kind::Local | Kind::Project) {
+        return None;
+    }
+    let mut unread = Vec::new();
+    let workspace = Parts::new(access, None, None, &mut unread).catalog(access).resolve(WORKSPACE).ok()?.policy();
+    let opens = choice.policy().opens_beyond(&workspace);
+    (!opens.is_empty()).then(|| (choice.resolved.address(), opens))
+}
+
 fn beyond(access: &ClientAccess, local: Option<&GatewayProfiles>, project: Option<&Project>, name: &str) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
     let parts = Parts::new(access, local, project, &mut warnings);
     for w in &warnings {
         crate::ui::warn("", format_args!("{w}"));
     }
-    let of = |n: &str| Ok::<_, anyhow::Error>(resolve_named(access, local, &parts, n, Source::Flag)?.policy().allow.canonical());
-    let workspace = of(WORKSPACE)?;
-    let entries: Vec<String> = of(name)?.into_iter().filter(|e| !workspace.contains(e)).collect();
+    let of = |n: &str| Ok::<_, anyhow::Error>(resolve_named(access, local, &parts, n, Source::Flag)?.policy());
+    let entries = of(name)?.allows_beyond(&of(WORKSPACE)?);
     if entries.is_empty() {
         bail!("'{name}' allows nothing the workspace's network profile does not");
     }
     Ok(entries)
+}
+
+/// The profile `name` as its file has it, to offer to the whole workspace, and
+/// the name it is asked under. Read whether or not own profiles may be used: a
+/// developer who may not use theirs asks for it. One that builds on another
+/// profile of the developer's is refused, for nobody else has that one.
+pub fn to_share(access: &ClientAccess, host_key: &str, name: &str) -> Result<(String, ProfileDocument)> {
+    let (profiles, file) = match name.strip_prefix(PROJECT_PREFIX) {
+        Some(_) => {
+            let project = project_here_without_choice(host_key)?;
+            (project.profiles.map_err(anyhow::Error::msg)?, "this project")
+        }
+        None => (load_for(host_key)?.map(|l| l.profiles).unwrap_or_default(), FILE),
+    };
+    shareable(access, &profiles, name).with_context(|| format!("the profile {name:?} of {file} cannot be asked for"))
+}
+
+fn shareable(access: &ClientAccess, own: &BTreeMap<String, ProfileDocument>, name: &str) -> Result<(String, ProfileDocument)> {
+    let short = name.strip_prefix(PROJECT_PREFIX).unwrap_or(name);
+    let document = own.get(short).context("there is none of this name")?;
+    if let Some(base) = &document.extends
+        && !RESERVED.contains(&base.as_str())
+        && !access.sandbox.presets.iter().any(|p| p.name == *base)
+    {
+        bail!("it builds on {base:?}, which your workspace does not offer: write what that one allows in this one");
+    }
+    Ok((short.to_string(), document.clone()))
 }
 
 /// What `ssai network trust` approves: the profile `name` names (the one the
@@ -1127,6 +1171,40 @@ mod tests {
         assert_eq!((c.resolved.kind, c.source), (Kind::Workspace, Source::Workspace));
         assert_eq!(pick(Some("gateway"), None).resolved.kind, Kind::Gateway);
         assert_eq!(pick(Some("policy"), None).resolved.kind, Kind::Workspace, "policy is the workspace's");
+    }
+
+    #[test]
+    fn a_profile_is_reported_by_its_address_with_what_it_opens() {
+        let mut a = access(true);
+        a.sandbox.settings.own_profiles_shown = true;
+        let m = local(serde_json::json!({ "profiles": {
+            "dev": {"extends": "workspace", "allow": ["my-box.example.org"]},
+            "same": {"extends": "workspace", "allow": ["8.8.8.8"]},
+            // It allows what the workspace does, without its blocks.
+            "wide": {"allow_lists": ["internet"]},
+        }}));
+        let of = |name| to_report(&a, &choose(&a, Some(&m), Some(name), None).unwrap());
+        assert_eq!(of("dev"), Some(("dev".into(), vec!["my-box.example.org".into()])));
+        assert_eq!(of("same"), None);
+        assert_eq!(of("wide"), Some(("wide".into(), vec!["pastebin.com:1-65535".into()])));
+        assert_eq!((of(WORKSPACE), of("corp-dev")), (None, None), "not the developer's own");
+        let mut p = project(None, serde_json::json!({"dev": {"extends": "workspace", "allow": ["b.example"]}}), &[]);
+        let approved = approval(&a, Some(&m), &p, "project:dev");
+        p.approvals = Ok([("project:dev".to_string(), approved)].into());
+        let chosen = choose(&a, Some(&m), Some("project:dev"), Some(&p)).unwrap();
+        assert_eq!(to_report(&a, &chosen), Some(("project:dev".into(), vec!["b.example".into()])));
+        a.sandbox.settings.own_profiles_shown = false;
+        assert_eq!(to_report(&a, &chosen), None);
+    }
+
+    #[test]
+    fn a_profile_is_shared_as_written_unless_it_builds_on_one_nobody_else_has() {
+        let a = access(false);
+        let own = mine().profiles;
+        assert_eq!(shareable(&a, &own, "dev").unwrap(), ("dev".to_string(), own["dev"].clone()));
+        assert_eq!(shareable(&a, &own, "project:solo").unwrap().0, "solo");
+        assert!(shareable(&a, &own, "gone").unwrap_err().to_string().contains("withdrawn"));
+        assert!(shareable(&a, &own, "nobody").is_err());
     }
 
     #[test]

@@ -46,6 +46,9 @@
     /** The tenant's priority classes, when the caller may choose one. Absent =
      *  no picker, and the key takes the class its minter's principal implies. */
     qosClasses?: QosClassOption[];
+    /** What to know before a key is made in the selected workspace; empty for
+     *  nothing. Asked again when the workspace changes. */
+    warningFor?: (workspaceId: string) => Promise<string>;
     onSubmit: (body: {
       name: string;
       workspace_id: string;
@@ -58,7 +61,7 @@
     onDone: () => void;
   }
 
-  let { workspaces, defaultWorkspaceId, allowBudget = false, loadByokProviders, qosClasses = [], onSubmit, onDone }: Props = $props();
+  let { workspaces, defaultWorkspaceId, allowBudget = false, loadByokProviders, qosClasses = [], warningFor, onSubmit, onDone }: Props = $props();
 
   let name = $state('');
   let workspaceId = $state('');
@@ -115,6 +118,21 @@
       cancelled = true;
     };
   });
+
+  let warning = $state('');
+  $effect(() => {
+    const ws = workspaceId;
+    warning = '';
+    if (!ws || !warningFor) return;
+    let cancelled = false;
+    void warningFor(ws).then((text) => {
+      if (!cancelled) warning = text;
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
   let expiresAt = $state<'never' | '30d' | '90d' | '1y' | 'custom'>('never');
   let customExpiry = $state('');
   let creating = $state(false);
@@ -268,6 +286,7 @@
       <KeyBudgetFields bind:daily={dailyBudget} bind:monthly={monthlyBudget} bind:mode={budgetMode} />
     {/if}
 
+    <FormError message={warning} severity="warning" data-testid="create-warning" />
     {#if error}
       <div data-testid="create-error"><FormError message={error} /></div>
     {/if}

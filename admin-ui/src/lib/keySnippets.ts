@@ -32,6 +32,11 @@ export function portalKeySnippet(
   );
 }
 
+/** How a program uses its `ak-` key: `ssai` in a pipeline. */
+export function automationKeySnippet(key: string, slug: string): string {
+  return `export STREAMSCOPE_URL=${consoleOrigin()}/portal/t/${slug}\nexport STREAMSCOPE_AK=${key}\nssai provision`;
+}
+
 export function gatewayKeySnippet(key: string, proxyBaseUrl?: string | null): string {
   const base = proxyBaseUrl || consoleOrigin();
   return (

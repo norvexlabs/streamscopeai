@@ -188,8 +188,9 @@
     <div>
       <h2 class="text-sm font-semibold text-(--text-primary)">Automation</h2>
       <p class="text-xs text-(--text-secondary) mt-0.5">
-        Long-lived <code class="font-mono">ak-</code> keys for scripts &amp; agents. Each acts with this
-        workspace's manager authority, and keeps working after the person who made it leaves.
+        Long-lived <code class="font-mono">ak-</code> keys for scripts &amp; agents. An account you make here acts
+        as a manager of this workspace; one made from a member's request acts as a plain member. Both keep
+        working after the person who made the key leaves.
       </p>
     </div>
     <button
@@ -321,7 +322,7 @@
 <ConfirmDialog
   open={confirmRevokeAccount !== null}
   title="Revoke automation account"
-  message="Revoke this account's workspace access? Its keys here are revoked and it loses manager authority. This cannot be undone."
+  message="Revoke this account's workspace access? Its keys here are revoked and it leaves the workspace. This cannot be undone."
   confirmLabel="Revoke"
   destructive
   onconfirm={doRevokeAccount}

@@ -499,6 +499,8 @@ const PROVISION_ALLOWED: &[(&str, &str)] = &[
     ("GET", "/client-access"),
     ("POST", "/run-keys/actions/issue"),
     ("GET", "/skills/approved-files"),
+    ("GET", "/access"),
+    ("POST", "/access/actions/report-network-profile"),
     ("GET", "/access-requests"),
     ("POST", "/access-requests"),
     ("POST", "/access-requests/actions/request-skill"),

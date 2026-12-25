@@ -59,6 +59,31 @@ enum Target {
     Internet,
 }
 
+/// True when every port of `ports` is in one of `spans`.
+fn within(ports: &[Span], spans: &[Span]) -> bool {
+    ports.iter().all(|p| spans.iter().any(|s| s.first <= p.first && p.last <= s.last))
+}
+
+impl Target {
+    fn is_address(&self) -> bool {
+        matches!(self, Target::Net(_) | Target::Internet)
+    }
+
+    /// See [`Destination::covers`].
+    fn covers(&self, other: &Target) -> bool {
+        let under = |name: &str, suffix: &str| name.strip_suffix(suffix).is_some_and(|rest| rest.len() > 1 && rest.ends_with('.'));
+        match (self, other) {
+            (Target::Exact(a), Target::Exact(b)) => a == b,
+            (Target::Suffix(s), Target::Exact(name)) => under(name, s),
+            (Target::Suffix(s), Target::Suffix(t)) => s == t || under(t, s),
+            (Target::Net(a), Target::Net(b)) => a.covers(*b),
+            (Target::Internet, Target::Net(net)) => !net.holds_private(),
+            (Target::Internet, Target::Internet) => true,
+            _ => false,
+        }
+    }
+}
+
 /// The spelling of the [`Target::Internet`] class.
 pub const INTERNET: &str = "@internet";
 
@@ -195,7 +220,7 @@ impl Destination {
     /// True for an address, prefix or class entry, which only a resolved or
     /// literal address can match.
     pub fn is_address(&self) -> bool {
-        matches!(self.target, Target::Net(_) | Target::Internet)
+        self.target.is_address()
     }
 
     /// The kind of place this entry names. A prefix is [`Reach::Private`] when
@@ -211,11 +236,7 @@ impl Destination {
         if net.is_one() && is_imds_ip(net.addr) {
             return Reach::Metadata;
         }
-        // No private range is wider than the prefix that holds it: `10.0.0.0/8`
-        // is the shortest of IPv4, `fc00::/7` of IPv6.
-        let holds_private = net.len < if net.addr.is_ipv4() { 8 } else { 7 }
-            || PRIVATE_STARTS.iter().any(|start| net.contains(*start));
-        if holds_private || is_internal_ip(net.addr) { Reach::Private } else { Reach::Address }
+        if net.holds_private() { Reach::Private } else { Reach::Address }
     }
 
     /// The one host and the first port this entry names, as an allow entry;
@@ -228,6 +249,68 @@ impl Destination {
         };
         let port = self.ports.as_ref().and_then(|p| p.first()).map_or(DEFAULT_PORT, |s| s.first);
         Some((host, port))
+    }
+
+    /// The ports it names, attached as `mode`.
+    fn spans(&self, mode: Mode) -> Vec<Span> {
+        match (&self.ports, mode) {
+            (Some(spans), _) => spans.clone(),
+            (None, Mode::Allow) => vec![Span { first: DEFAULT_PORT, last: DEFAULT_PORT }],
+            (None, Mode::Block) => vec![Span { first: 1, last: u16::MAX }],
+        }
+    }
+
+    /// True when every destination of `other` is one of this entry's, both
+    /// attached as `mode`. A name is never inside an address entry, the
+    /// Internet included: it may lead to an internal address, which an allowed
+    /// name opens and that entry does not.
+    pub fn covers(&self, other: &Destination, mode: Mode) -> bool {
+        self.target.covers(&other.target) && within(&other.spans(mode), &self.spans(mode))
+    }
+
+    /// True when this block entry refuses all that the allow entry `allowed`
+    /// opens, by what it names.
+    fn refuses(&self, allowed: &Destination) -> bool {
+        self.target.covers(&allowed.target) && within(&allowed.spans(Mode::Allow), &self.spans(Mode::Block))
+    }
+
+    /// The part of the allow entry `allowed` that this block entry refuses, or
+    /// may, as an allow entry. A blocked name is behind the Internet; that one
+    /// is behind a few addresses is too unlikely to say. What an allowed name
+    /// leads to is not known here: that name is the answer to an address block.
+    fn refused_of(&self, allowed: &Destination) -> Option<Destination> {
+        use Target::{Exact, Internet, Net, Suffix};
+        let (blocked, open) = (&self.target, &allowed.target);
+        let target = match (blocked, open) {
+            (Net(net), Internet) => net.holds_public().then_some(blocked),
+            (Internet, Net(net)) => net.holds_public().then_some(open),
+            (Exact(_) | Suffix(_), Internet) => Some(blocked),
+            (Exact(_) | Suffix(_), Net(net)) => net.is_wide().then_some(blocked),
+            (Net(_) | Internet, Exact(_) | Suffix(_)) => Some(open),
+            (a, b) if a.covers(b) => Some(open),
+            (a, b) => b.covers(a).then_some(blocked),
+        }?;
+        let blocks = self.spans(Mode::Block);
+        let ports: Vec<Span> = allowed
+            .spans(Mode::Allow)
+            .iter()
+            .flat_map(|a| blocks.iter().map(|b| Span { first: a.first.max(b.first), last: a.last.min(b.last) }))
+            .filter(|s| s.first <= s.last)
+            .collect();
+        let default = [Span { first: DEFAULT_PORT, last: DEFAULT_PORT }];
+        (!ports.is_empty()).then(|| Destination { target: target.clone(), ports: (ports != default).then_some(ports) })
+    }
+
+    /// The entry, or where its text is too long to parse (the longest name with
+    /// a long list of ports), the same target on the one range around its ports.
+    fn sayable(mut self) -> Destination {
+        if self.to_string().len() > MAX_ENTRY_LEN
+            && let Some(ports) = &mut self.ports
+            && let (Some(first), Some(last)) = (ports.iter().map(|s| s.first).min(), ports.iter().map(|s| s.last).max())
+        {
+            *ports = vec![Span { first, last }];
+        }
+        self
     }
 
     fn has_port(&self, port: u16, mode: Mode) -> bool {
@@ -559,6 +642,31 @@ impl Policy {
         }
     }
 
+    /// The allowed entries that `base` does not allow, in canonical form.
+    pub fn allows_beyond(&self, base: &Policy) -> Vec<String> {
+        let beyond = |a: &&Destination| !base.allow.entries.iter().any(|b| b.covers(a, Mode::Allow));
+        DestinationSet { entries: self.allow.entries.iter().filter(beyond).cloned().collect() }.canonical()
+    }
+
+    /// What this policy opens and `base` does not, in canonical form: what
+    /// only it allows, and the part of what it allows that only `base` blocks.
+    /// What its own blocks refuse is not open.
+    pub fn opens_beyond(&self, base: &Policy) -> Vec<String> {
+        let allowed: Vec<&Destination> =
+            self.allow.entries.iter().filter(|a| !self.block.entries.iter().any(|own| own.refuses(a))).collect();
+        let new = |a: &&&Destination| !base.allow.entries.iter().any(|b| b.covers(a, Mode::Allow));
+        let only_here = allowed.iter().filter(new).map(|a| (*a).clone());
+        // No policy opens the metadata address, blocked or not.
+        let lifted = base.block.entries.iter().filter(|b| b.reach() != Reach::Metadata && !self.block.entries.iter().any(|own| own.covers(b, Mode::Block)));
+        // Each is said even inside another: a wide entry does not say that a
+        // block is gone.
+        let unblocked = lifted
+            .flat_map(|block| allowed.iter().filter_map(|a| block.refused_of(a)))
+            .filter(|part| !self.block.entries.iter().any(|own| own.refuses(part)))
+            .map(Destination::sayable);
+        DestinationSet { entries: only_here.chain(unblocked).collect() }.canonical()
+    }
+
     /// True when the policy permits nothing besides the gateway.
     pub fn is_empty(&self) -> bool {
         self.allow.is_empty()
@@ -585,6 +693,27 @@ impl Prefix {
         self.len == if self.addr.is_ipv4() { 32 } else { 128 }
     }
 
+    /// Shorter than every private range: `10.0.0.0/8` is the shortest of IPv4,
+    /// `fc00::/7` of IPv6. It holds private addresses and public ones.
+    fn is_wide(self) -> bool {
+        self.len < if self.addr.is_ipv4() { 8 } else { 7 }
+    }
+
+    /// True when an address of it is not public.
+    fn holds_private(self) -> bool {
+        self.is_wide() || is_internal_ip(self.addr) || INTERNAL_RANGES.iter().any(|range| self.contains(range.addr))
+    }
+
+    /// True when an address of it can be public.
+    fn holds_public(self) -> bool {
+        !INTERNAL_RANGES.iter().any(|range| range.covers(self)) && !(self.is_one() && is_internal_ip(self.addr))
+    }
+
+    /// True when every address of `other` is one of this prefix's.
+    fn covers(self, other: Prefix) -> bool {
+        self.len <= other.len && self.contains(other.addr)
+    }
+
     fn contains(self, ip: IpAddr) -> bool {
         match (self.addr, canonical_ip(ip)) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {
@@ -600,34 +729,34 @@ impl Prefix {
     }
 }
 
-/// The first address of each range [`is_internal_ip`] calls internal: a prefix
-/// wider than such a range holds its first address.
-const PRIVATE_STARTS: [IpAddr; 18] = {
-    const fn v4(a: u8, b: u8, c: u8) -> IpAddr {
-        IpAddr::V4(Ipv4Addr::new(a, b, c, 0))
+/// The ranges [`is_internal_ip`] calls internal. Of the forms that embed an
+/// IPv4 address, `::` and the 6to4 one of `10.0.0.0/8`.
+const INTERNAL_RANGES: [Prefix; 18] = {
+    const fn v4(a: u8, b: u8, c: u8, len: u8) -> Prefix {
+        Prefix { addr: IpAddr::V4(Ipv4Addr::new(a, b, c, 0)), len }
     }
-    const fn v6(a: u16, b: u16, c: u16) -> IpAddr {
-        IpAddr::V6(Ipv6Addr::new(a, b, c, 0, 0, 0, 0, 0))
+    const fn v6(a: u16, b: u16, c: u16, len: u8) -> Prefix {
+        Prefix { addr: IpAddr::V6(Ipv6Addr::new(a, b, c, 0, 0, 0, 0, 0)), len }
     }
     [
-        v4(0, 0, 0),
-        v4(10, 0, 0),
-        v4(100, 64, 0),
-        v4(127, 0, 0),
-        v4(169, 254, 0),
-        v4(172, 16, 0),
-        v4(192, 0, 0),
-        v4(192, 168, 0),
-        v4(198, 18, 0),
-        v4(224, 0, 0),
-        v4(240, 0, 0),
-        v6(0, 0, 0),
-        v6(0x64, 0xff9b, 1),
-        v6(0x2002, 0x0a00, 0),
-        v6(0xfc00, 0, 0),
-        v6(0xfe80, 0, 0),
-        v6(0xfec0, 0, 0),
-        v6(0xff00, 0, 0),
+        v4(0, 0, 0, 8),
+        v4(10, 0, 0, 8),
+        v4(100, 64, 0, 10),
+        v4(127, 0, 0, 8),
+        v4(169, 254, 0, 16),
+        v4(172, 16, 0, 12),
+        v4(192, 0, 0, 24),
+        v4(192, 168, 0, 16),
+        v4(198, 18, 0, 15),
+        v4(224, 0, 0, 4),
+        v4(240, 0, 0, 4),
+        v6(0, 0, 0, 128),
+        v6(0x64, 0xff9b, 1, 48),
+        v6(0x2002, 0x0a00, 0, 24),
+        v6(0xfc00, 0, 0, 7),
+        v6(0xfe80, 0, 0, 10),
+        v6(0xfec0, 0, 0, 10),
+        v6(0xff00, 0, 0, 8),
     ]
 };
 
@@ -1340,5 +1469,95 @@ mod tests {
         for wide in ["*.a.example", "10.0.0.0/31", "@internet"] {
             assert_eq!(one(wide), None, "{wide}");
         }
+    }
+
+    #[test]
+    fn an_entry_covers_what_is_certainly_inside_it() {
+        let of = |a: &str, b: &str, mode| Destination::parse(a).unwrap().covers(&Destination::parse(b).unwrap(), mode);
+        for (wide, narrow) in [
+            ("a.example", "a.example"),
+            ("a.example:1-100", "a.example:22,80"),
+            ("a.example:443", "a.example"),
+            ("*.example.com", "git.example.com"),
+            ("*.example.com", "*.eu.example.com"),
+            ("10.0.0.0/8", "10.1.0.0/16"),
+            ("@internet:1-65535", "8.8.8.8:53"),
+            ("@internet:1-65535", "@internet"),
+        ] {
+            assert!(of(wide, narrow, Mode::Allow), "{wide} covers {narrow}");
+        }
+        for (one, other) in [
+            ("a.example", "b.example"),
+            ("a.example", "a.example:22"),
+            ("*.example.com", "example.com"),
+            ("*.example.com", "badexample.com"),
+            ("git.example.com", "*.example.com"),
+            ("10.1.0.0/16", "10.0.0.0/8"),
+            ("@internet", "10.0.0.1"),
+            ("@internet:1-65535", "8.0.0.0/5"),
+            // It may lead to an address inside the network.
+            ("@internet:1-65535", "github.com:22"),
+            ("10.0.0.0/8", "@internet"),
+        ] {
+            assert!(!of(one, other, Mode::Allow), "{one} does not cover {other}");
+        }
+        assert!(of("a.example", "a.example:22", Mode::Block), "a block without ports is of every port");
+        assert!(!of("a.example:22", "a.example", Mode::Block));
+    }
+
+    #[test]
+    fn a_policy_opens_what_another_does_not_allow_or_blocks() {
+        let policy = |allow: &[&str], block: &[&str]| Policy {
+            allow: DestinationSet::parse(allow).unwrap(),
+            block: DestinationSet::parse(block).unwrap(),
+        };
+        let base = policy(&["@internet:1-65535", "*.corp.example"], &["paste.site.example", "203.0.113.0/24", "10.0.0.0/8"]);
+        let opens = |allow: &[&str], block: &[&str]| policy(allow, block).opens_beyond(&base);
+        // The same blocks: only what is allowed counts.
+        let same = ["paste.site.example", "203.0.113.0/24", "10.0.0.0/8"];
+        assert!(opens(&["@internet", "8.8.8.8", "git.corp.example"], &same).is_empty());
+        assert_eq!(opens(&["@internet", "db.example:5432"], &same), ["db.example:5432"]);
+        // A wider block holds the narrower one.
+        assert!(opens(&["@internet"], &["*.site.example", "203.0.0.0/16"]).is_empty());
+        // Without them, the ones the allowed entries reach: not the private
+        // network, which the Internet does not hold.
+        assert_eq!(opens(&["@internet"], &[]), ["paste.site.example", "203.0.113.0/24"]);
+        // An allowed name may lead to a blocked address: the name is said.
+        assert_eq!(opens(&["git.corp.example"], &["paste.site.example"]), ["git.corp.example"]);
+        // A blocked name is behind the Internet, however it is written.
+        assert_eq!(opens(&["8.8.8.8"], &["203.0.113.0/24"]), Vec::<String>::new());
+        assert!(opens(&["128.0.0.0/1"], &["203.0.113.0/24"]).contains(&"paste.site.example".to_string()));
+        // Only the part that the profile opens is said, on the ports it opens.
+        assert_eq!(opens(&["203.0.113.9"], &["*.site.example"]), ["203.0.113.9"]);
+        assert_eq!(opens(&["@internet:1-65535"], &["paste.site.example:1-1000", "203.0.113.0/24"]), ["paste.site.example:1-65535"]);
+        // An entry that is new hides no block that is gone.
+        let narrow = policy(&["@internet"], &["203.0.113.0/24", "paste.site.example"]);
+        let bare = |allow: &[&str]| policy(allow, &[]).opens_beyond(&narrow);
+        assert_eq!(bare(&["@internet:1-65535"]), ["@internet:1-65535", "203.0.113.0/24:1-65535", "paste.site.example:1-65535"]);
+        assert_eq!(bare(&["*.site.example"]), ["*.site.example", "paste.site.example"]);
+        // Whatever is said reads back, a long name with many ports too.
+        let ports: Vec<String> = (0..45).map(|i| (10_000 + 2 * i).to_string()).collect();
+        let name = format!("{}.site.example", "a".repeat(60));
+        let said = policy(&[&format!("@internet:{}", ports.join(","))], &[]).opens_beyond(&policy(&["@internet:1-65535"], &[&name]));
+        assert_eq!(said, [format!("{name}:10000-10088")]);
+        assert!(DestinationSet::parse(&said).is_ok());
+        // Judged on its own ports, not on the range that is said.
+        let many = ports.join(",");
+        let own = policy(&[&format!("@internet:{many}")], &[&format!("*.site.example:{many}")]);
+        assert!(own.opens_beyond(&policy(&["@internet:1-65535"], &[&name])).is_empty());
+        // The metadata address is never open.
+        let metadata = policy(&["@internet", "*.corp.example"], &["169.254.169.254"]);
+        assert_eq!(policy(&["169.254.0.0/16"], &[]).opens_beyond(&metadata), ["169.254.0.0/16"]);
+        assert!(policy(&["git.corp.example"], &[]).opens_beyond(&metadata).is_empty());
+        // What the profile blocks itself is not open, whatever it allows.
+        assert!(opens(&["@internet", "paste.site.example"], &same).is_empty());
+        assert!(opens(&["paste.site.example"], &["*.site.example", "203.0.113.0/24"]).is_empty());
+        // Ranges with no public address are not behind the Internet; one that
+        // holds some is.
+        let wide = policy(&["@internet"], &["224.0.0.0/4", "240.0.0.0/4", "100.64.0.0/10", "fc00::/7", "::1", "192.0.0.0/8", "b.example:22"]);
+        assert_eq!(policy(&["@internet"], &[]).opens_beyond(&wide), ["192.0.0.0/8"]);
+        // Nothing allowed, nothing opened.
+        assert!(opens(&[], &[]).is_empty());
+        assert!(policy(&["@internet"], &[]).allows_beyond(&base).is_empty());
     }
 }

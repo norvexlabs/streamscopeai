@@ -14,6 +14,7 @@
   import Tabs from '#lib/components/Tabs.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
+  import PersonalKeys from '#lib/components/clients/PersonalKeys.svelte';
   import SandboxRequirementEditor from '#lib/components/clients/SandboxRequirementEditor.svelte';
   import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
   import AttachmentsEditor from '#lib/components/destinations/AttachmentsEditor.svelte';
@@ -159,6 +160,15 @@
     );
   }
 
+  /** Name in My access what this profile's workspaces do not have, or not. */
+  function setNamesShown(on: boolean): Promise<boolean> {
+    if (!content) return Promise.resolve(false);
+    return update(
+      { names_shown: on },
+      on ? 'My access names what members can ask for' : 'My access no longer names what members can ask for',
+    );
+  }
+
   /** Offer every client, or none, in one save. */
   function setAll(on: boolean) {
     if (!content) return;
@@ -299,6 +309,15 @@
           save={(v) => setCliAutoUpdate(v)}
         />
       </div>
+      <div class="px-5 border-t border-(--border)" data-testid="client-access-names-shown">
+        <ToggleSetting
+          label="Name what members can ask for"
+          description="My access in the portal names the models, MCP servers and AI clients a member's workspace does not have, with an Ask link beside each. Off: it names none of them and gives no number, and members ask by name."
+          value={content.names_shown}
+          disabled={saving}
+          save={(v) => setNamesShown(v)}
+        />
+      </div>
     </div>
   {:else}
     <div class="rounded-lg border border-(--border) bg-(--bg-card) p-5 space-y-3">
@@ -350,6 +369,13 @@
         save={(v) => update({ settings: { local_profiles: v } }, 'Sandbox setting saved')}
       />
       <ToggleSetting
+        label="Show me the network profiles developers make"
+        description="When a run uses one that opens more than the workspace's, `ssai` sends its name and destinations to the audit trail, once and again when it changes, and tells the developer."
+        value={content.settings.own_profiles_shown}
+        disabled={saving || !content.settings.local_profiles}
+        save={(v) => update({ settings: { own_profiles_shown: v } }, 'Sandbox setting saved')}
+      />
+      <ToggleSetting
         label="Refuse `ssai run --sandbox off`"
         description="`ssai run` starts a tool only in a sandbox in the workspaces on this profile; always on while the mode above is Enforce. On Windows a developer first runs `ssai sandbox setup` once. A guard against mistakes on a developer's machine, not against its owner."
         value={content.settings.require_sandbox}
@@ -363,6 +389,20 @@
         disabled={saving}
         save={(v) => update({ settings: { docker_tier: v } }, 'Sandbox setting saved')}
       />
+    </div>
+    <div class="rounded-lg border border-(--border) bg-(--bg-card) px-5 divide-y divide-(--border)">
+      <ToggleSetting
+        label="No personal API keys"
+        description={content.settings.requirement === 'enforce'
+          ? 'Nobody makes an API key in the portal, and no manager makes one for a member. `ssai` obtains the keys tools need. Service accounts do not change.'
+          : 'Needs “Ask for the sandbox” at Enforce, above: below it, a key taken from `ssai` would work anywhere.'}
+        value={content.settings.no_personal_keys}
+        disabled={saving || content.settings.requirement !== 'enforce'}
+        save={(v) => update({ settings: { no_personal_keys: v } }, 'API key setting saved')}
+      />
+      {#if content.settings.no_personal_keys && shown.key}
+        <div class="py-3"><PersonalKeys profileId={shown.key} version={content} /></div>
+      {/if}
     </div>
     {#if content.settings.docker_tier}
       {#key `${shown.key}:${JSON.stringify(content.settings.default_image ?? null)}`}

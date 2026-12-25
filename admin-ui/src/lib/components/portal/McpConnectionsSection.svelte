@@ -11,6 +11,8 @@
    * page completes as the signed-in user; the settings button opens
    * a form generated from the declared inputs. Disconnect deletes both.
    */
+  import AccessNote from '#lib/components/portal/AccessNote.svelte';
+  import { portalScope } from '#lib/scope.svelte.js';
   import FormError from '#lib/components/forms/FormError.svelte';
   import { portalApi } from '#lib/portal-client.js';
   import { extractError } from '#lib/api-helpers.js';
@@ -146,7 +148,8 @@
     <div class="text-sm text-(--text-secondary)">{m.portal_comp_loading()}</div>
   {:else if items.length === 0}
     <div class="text-sm text-(--text-secondary) py-12 text-center">
-      {m.portal_comp_no_oauth_upstreams()}
+      <p class="mb-2">{m.portal_comp_no_oauth_upstreams()}</p>
+      <AccessNote text={m.portal_note_servers()} kind="mcp_server" workspaceId={portalScope.activeWorkspace} />
     </div>
   {:else}
     <div class="space-y-2" data-testid="connections-list">

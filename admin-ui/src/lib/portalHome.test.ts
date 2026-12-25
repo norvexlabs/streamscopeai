@@ -37,6 +37,12 @@ describe('homeTodos', () => {
     expect(homeTodos(home({ has_active_key: true }), NOW)).toEqual([]);
   });
 
+  it('never asks for a key where the workspace has no personal keys', () => {
+    const none = home({ has_active_key: false });
+    expect(homeTodos(none, NOW, false)).toEqual([]);
+    expect(homeTodos(none, NOW, true)).toEqual([{ kind: 'no_key' }]);
+  });
+
   it('puts an expired key before an expiring one, each group in the server order', () => {
     const key = (id: string, at: string) => ({ id, name: id, key_prefix: 'sk-' + id, expires_at: at });
     const todos = homeTodos(
@@ -138,4 +144,12 @@ describe('highestDay', () => {
 		expect(highestDay([bar('a', 0), bar('b', 0)])).toBeNull();
 		expect(highestDay([])).toBeNull();
 	});
+});
+
+describe('what the members of a managed workspace ask for', () => {
+  const team = (waiting_requests: number) => ({ team: { name: 'dev', waiting_requests } }) as unknown as Partial<PortalHome>;
+  it('is one line while something waits, and none after', () => {
+    expect(homeTodos(home(team(2)), NOW)).toEqual([{ kind: 'member_requests', workspace: 'dev', count: 2 }]);
+    expect(homeTodos(home(team(0)), NOW)).toEqual([]);
+  });
 });

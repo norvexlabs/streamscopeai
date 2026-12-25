@@ -207,7 +207,7 @@ impl Reason {
             AppError::BadRequest(_) | AppError::PayloadTooLarge { .. } | AppError::UnsupportedFeature { .. } => Self::BadRequest,
             AppError::GuardrailRefused { reason: crate::guardrail::Withheld::Unavailable } => Self::GuardrailUnavailable,
             AppError::GuardrailRefused { .. } => Self::PolicyBlock,
-            AppError::ModelNotFound(_) => Self::ModelNotFound,
+            AppError::ModelNotFound { .. } => Self::ModelNotFound,
             AppError::Upstream { .. } | AppError::UpstreamUnreadable { .. } => Self::UpstreamError,
             AppError::UpstreamUnreachable { kind: "timeout", .. } => Self::UpstreamTimeout,
             AppError::UpstreamUnreachable { .. } => Self::UpstreamUnreachable,

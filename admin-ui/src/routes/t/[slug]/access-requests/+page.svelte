@@ -5,7 +5,8 @@
   import { page } from '$app/state';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
-  import { REACH_LABELS, REQUEST_STATUS, askedFor, requestedSkill } from '#lib/accessRequests.js';
+  import { accountingCurrency } from '#lib/currency.svelte.js';
+  import { REACH_LABELS, REQUEST_STATUS, alsoOpens, askedFor, offeredFor, proposed, requestedSkill } from '#lib/accessRequests.js';
   import { formatDate, formatTimeAgo } from '#lib/formatters.js';
   import { useDirtyForm, usePagination, useTabState } from '#lib/hooks.svelte.js';
   import { isSingleFile } from '#lib/skills.js';
@@ -82,15 +83,35 @@
   let saveError = $state<string | null>(null);
 
   let installed = $state(false);
+  /** What is given for a request by name. */
+  let choice = $state('');
   let reviewing = $state(false);
 
   const review = $derived(detail?.review);
   const blocked = $derived(
-    review?.kind === 'network' ? review.destinations.some((d) => d.blocked_by.length > 0) : review?.kind !== undefined && review.blocked,
+    review !== undefined && ('destinations' in review ? review.destinations.some((d) => d.blocked_by.length > 0) : 'blocked' in review && review.blocked),
   );
+  const offered = $derived(review ? offeredFor(review) : null);
+  /** It is for the person who asks alone. */
+  const personal = $derived(review?.kind === 'limit' || review?.kind === 'automation_key');
+  const chosen = $derived(offered?.find((o) => o.id === choice));
+  const GIVES = {
+    model: { label: 'LLM provider', none: 'You have no LLM provider yet: add one under LLM providers.', unknown: 'No provider has a model of this name.' },
+    mcp_server: { label: 'MCP server', none: 'You have no MCP server yet: add one under MCP servers.', unknown: 'No MCP server has this name or address.' },
+    client: { label: 'AI client', none: 'You have no AI client.', unknown: 'No client has this name.' },
+  };
+  const gives = $derived(review && review.kind in GIVES ? GIVES[review.kind as keyof typeof GIVES] : null);
   const missing = $derived(
-    decision === 'approve' && review?.kind === 'network' && ((how === 'preset' && !presetName.trim()) || (how === 'list' && !list)),
+    decision === 'approve' &&
+      ((review?.kind === 'network' && ((how === 'preset' && !presetName.trim()) || (how === 'list' && !list))) ||
+        (review?.kind === 'network_profile' && (!presetName.trim() || review.refusal !== null)) ||
+        (offered !== null && !chosen)),
   );
+  const missingHint = $derived.by(() => {
+    if (review?.kind === 'network_profile' && review.refusal) return 'This profile cannot be offered as it is';
+    if (gives) return `Choose the ${gives.label}`;
+    return review?.kind === 'network' && how === 'list' ? 'Choose a list' : 'Give the network profile a name';
+  });
 
   async function open(r: Request) {
     opened = r;
@@ -102,6 +123,7 @@
     list = null;
     answer = '';
     installed = false;
+    choice = '';
     saveError = null;
     form.markClean();
     const { data, error } = await adminApi.GET('/api/v1/admin/access-requests/{id}', { params: { path: { id: r.id } } });
@@ -110,7 +132,9 @@
     else {
       detail = data;
       // As the profile has it now, so an approval of a new version keeps it.
-      if (data.review.kind !== 'network') installed = data.review.installed;
+      if ('installed' in data.review) installed = data.review.installed;
+      choice = proposed(offeredFor(data.review) ?? []);
+      if (data.content.kind === 'network_profile') presetName = data.content.name;
     }
   }
 
@@ -124,7 +148,12 @@
 
   function approval(): AccessApproval {
     if (review?.kind === 'network') return { kind: 'network', how: networkApproval() };
-    return { kind: review?.kind ?? 'skill', installed };
+    if (review?.kind === 'model') return { kind: 'model', provider_id: choice };
+    if (review?.kind === 'mcp_server') return { kind: 'mcp_server', server_id: choice };
+    if (review?.kind === 'client') return { kind: 'client', client_id: choice };
+    if (review?.kind === 'network_profile') return { kind: 'network_profile', name: presetName.trim() };
+    if (review?.kind === 'limit' || review?.kind === 'automation_key') return { kind: review.kind };
+    return { kind: review?.kind === 'local_server' ? 'local_server' : 'skill', installed };
   }
 
   function networkApproval(): Approval {
@@ -156,7 +185,7 @@
 
 <TabbedPage
   title="Access requests"
-  subtitle="What developers ask for with ssai request. An approval changes their workspace's profile at once; they get it at their next ssai run."
+  subtitle="What developers ask for, in the terminal or in the portal. An approval applies at once."
   tabs={[...TABS]}
   activeTab={tab.current}
   onTabChange={show}
@@ -172,19 +201,19 @@
       {:else if requests.length === 0}
         <EmptyState
           title={tab.current === 'open' ? 'No pending request' : 'No request yet'}
-          body="A developer sends one with ssai request: a destination the sandbox refuses, a skill or a local MCP server."
+          body="A developer sends one with ssai request: a destination the sandbox refuses, a skill, a model, an MCP server, a higher limit."
         />
       {:else}
         <div class="divide-y divide-(--border)">
           {#each requests as r (r.id)}
             <div class="px-4 py-3 flex items-center justify-between gap-4" data-testid="access-request-row">
               <div class="min-w-0">
-                <p class="text-sm font-medium text-(--text-primary) break-all">{askedFor(r.content)}</p>
+                <p class="text-sm font-medium text-(--text-primary) break-all">{askedFor(r.content, accountingCurrency())}</p>
                 <p class="text-xs text-(--text-secondary) mt-0.5">
                   {r.user_email} · {r.workspace_name} · <span title={formatDate(r.created_at)}>{formatTimeAgo(r.created_at)}</span>
                   {#if r.also_asked > 0}· {r.also_asked} other{r.also_asked === 1 ? '' : 's'} asked the same{/if}
                 </p>
-                <p class="text-xs text-(--text-primary) mt-0.5 wrap-break-word">“{r.reason}”</p>
+                {#if r.reason}<p class="text-xs text-(--text-primary) mt-0.5 wrap-break-word">“{r.reason}”</p>{/if}
                 {#if r.answer}<p class="text-xs text-(--text-secondary) mt-0.5 wrap-break-word">Answer: {r.answer}</p>{/if}
               </div>
               <div class="flex items-center gap-3 shrink-0">
@@ -211,7 +240,7 @@
   error={saveError ?? detailError}
   saveLabel={decision === 'approve' ? 'Approve' : 'Decline'}
   saveDisabled={!detail || missing}
-  saveDisabledHint={how === 'preset' ? 'Give the network profile a name' : 'Choose a list'}
+  saveDisabledHint={missingHint}
   onclose={() => (opened = null)}
   onsave={send}
 >
@@ -220,7 +249,21 @@
   {:else}
     <div class="space-y-4">
       {#if detail.reason}<p class="text-sm text-(--text-primary) wrap-break-word">“{detail.reason}”</p>{/if}
-      {#if detail.review.kind === 'network'}
+      {#if gives || personal}
+        <p class="text-sm text-(--text-primary) font-medium break-all">{askedFor(detail.content, accountingCurrency())}</p>
+      {/if}
+      {#if detail.content.kind === 'network_profile'}
+        {const doc = $derived(detail.content.document)}
+        <div class="text-xs text-(--text-secondary) space-y-1">
+          <p class="text-sm text-(--text-primary) font-medium">{askedFor(detail.content, accountingCurrency())}</p>
+          {#if doc.description}<p class="wrap-break-word">{doc.description}</p>{/if}
+          <p>{doc.extends ? `Builds on ${doc.extends}, and adds:` : 'Builds on no other profile. It allows only:'}</p>
+          {#if doc.allow_lists?.length}<p>Allows the lists <span class="font-mono text-(--text-primary)">{doc.allow_lists.join(', ')}</span></p>{/if}
+          {#if doc.block_lists?.length}<p>Blocks the lists <span class="font-mono text-(--text-primary)">{doc.block_lists.join(', ')}</span></p>{/if}
+          {#if doc.block?.length}<p class="break-all">Blocks <span class="font-mono text-(--text-primary)">{doc.block.join(', ')}</span></p>{/if}
+        </div>
+      {/if}
+      {#if 'destinations' in detail.review && detail.review.destinations.length > 0}
         <ul class="divide-y divide-(--border) border border-(--border) rounded-lg">
           {#each detail.review.destinations as d (d.entry)}
             <li class="px-3 py-2 text-xs">
@@ -277,7 +320,22 @@
       </FormField>
 
       {#if decision === 'approve'}
-        {#if detail.review.kind === 'network'}
+        {#if detail.review.kind === 'limit' && detail.content.kind === 'limit'}
+          {const { current, pool } = $derived(detail.review)}
+          <p class="text-xs text-(--text-secondary)" data-testid="limit-now">
+            They have {current?.toLocaleString('en') ?? 'no limit'} now. The whole workspace has {pool?.toLocaleString('en') ?? 'no limit'}. Their other limits stay as they are.
+          </p>
+          {#if pool != null && detail.content.amount > pool}
+            <FormError severity="warning" message="This is more than the whole workspace has, which still applies: raise the workspace's limit too, or they get at most that." />
+          {/if}
+          {#if current == null}
+            <FormError severity="warning" message="An approval sets a limit where they have none." />
+          {/if}
+        {:else if detail.review.kind === 'automation_key'}
+          <p class="text-xs text-(--text-secondary)">
+            An approval makes a service account of this name in the workspace, as a plain member. {detail.user_email} takes its key once, in the portal, and it stops working after the days asked. You never see it. The account stays under Service accounts until you remove it.
+          </p>
+        {:else if detail.review.kind === 'network'}
         <FormField label="Allow it" for="request-how">
           <SelectInput id="request-how" bind:value={how} onchange={form.markDirty}>
             <option value="workspace">For every run of the workspace</option>
@@ -294,13 +352,45 @@
             <EntityPicker label="Destination list" search={searchLists} bind:value={list} onselect={form.markDirty} />
           </FormField>
         {/if}
+        {:else if gives && offered}
+          {#if offered.length === 0}
+            <FormError severity="warning" message={gives.none} />
+          {:else}
+            <FormField label={gives.label} for="request-choice" help={offered.some((o) => o.asked) ? undefined : `${gives.unknown} Choose what fits, or decline and say what to use.`}>
+              <SelectInput id="request-choice" bind:value={choice} onchange={form.markDirty}>
+                <option value="" disabled>Choose</option>
+                {#each offered as o (o.id)}
+                  <option value={o.id}>{o.name}{o.asked ? ' (asked for)' : ''}{o.granted ? ' (they have it)' : ''}</option>
+                {/each}
+              </SelectInput>
+            </FormField>
+          {/if}
+          {#if chosen?.granted}
+            <FormError severity="warning" message="The workspace has it already: an approval changes nothing. Tell the developer how to use it." />
+          {:else if chosen && detail.content.kind === 'model' && alsoOpens(chosen, detail.content.name)}
+            <p class="text-xs text-(--text-secondary) wrap-break-word" data-testid="also-opens">A provider is given whole. It also opens {alsoOpens(chosen, detail.content.name)}.</p>
+          {/if}
+        {:else if detail.review.kind === 'network_profile'}
+          {#if detail.review.refusal}
+            <FormError message="It cannot be offered as it is: {detail.review.refusal}" />
+          {:else}
+            <FormField label="Name of the network profile" for="request-profile" help={detail.review.name_taken ? 'This name is taken: give it another one.' : 'The developer starts with ssai run --network and this name.'}>
+              <TextInput id="request-profile" bind:value={presetName} oninput={form.markDirty} mono />
+            </FormField>
+          {/if}
         {:else if detail.content.kind === 'skill' && isSingleFile(detail.content.name)}
           <p class="text-xs text-(--text-secondary)">It is one file, not a folder: it is approved where a project has it, and is not installed for everyone.</p>
         {:else}
           <ToggleSetting bind:value={installed} onValueChange={form.markDirty} label="Install it for everyone" description="Written on each developer's machine by ssai sync. Otherwise each one chooses it." />
         {/if}
         <p class="text-xs text-(--text-secondary)">
-          This changes the profile <a href={thref(slug, `/${detail.review.kind === 'network' ? 'client-access' : 'skills'}/profiles/${detail.profile_id}`)} class="text-(--accent) hover:underline">{detail.profile_name}</a>.
+          {#if personal}
+            Only {detail.user_email} gets it.
+          {:else if detail.profile_id}
+            This changes the profile <a href={thref(slug, `/${'installed' in detail.review ? 'skills' : 'client-access'}/profiles/${detail.profile_id}`)} class="text-(--accent) hover:underline">{detail.profile_name}</a>.
+          {:else}
+            Everyone in the workspace {detail.workspace_name} gets it.
+          {/if}
           {#if detail.other_workspaces.length > 0}
             It is also used by {firstNames(detail.other_workspaces.map((w) => w.name))}: they get it too.
           {/if}

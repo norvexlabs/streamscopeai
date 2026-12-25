@@ -220,6 +220,102 @@ pub struct RequestedVariable {
     pub name: String,
 }
 
+/// What the developer has in a workspace (`GET /portal/access`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct PortalAccess {
+    pub workspace_name: String,
+    pub models: AccessItems,
+    pub mcp_servers: AccessItems,
+    pub clients: AccessItems,
+    pub skills: TrustedItems,
+    pub local_mcp: TrustedItems,
+    pub network: NetworkAccess,
+    pub personal_keys: bool,
+    pub limits: LimitStack,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AccessItems {
+    pub granted: Vec<AccessItem>,
+    /// `None`: the gateway does not name what is missing.
+    pub missing: Option<Vec<AccessItem>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AccessItem {
+    pub name: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub model_count: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TrustedItems {
+    pub mode: streamscope_client_templates::trust::TrustMode,
+    pub approved: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NetworkAccess {
+    pub offered: Vec<String>,
+    pub own_profiles: bool,
+    pub own_profiles_shown: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LimitStack {
+    pub layers: Vec<LimitLayer>,
+    pub currency: String,
+}
+
+/// One layer of limits; the developer's own is `member`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LimitLayer {
+    pub bucket: String,
+    pub requests_per_minute: LimitMeter,
+    pub requests_per_minute_mcp: LimitMeter,
+    pub requests_per_minute_a2a: LimitMeter,
+    pub tokens_per_minute: LimitMeter,
+    pub daily_budget: LimitMeter,
+    pub monthly_budget: LimitMeter,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LimitMeter {
+    /// `None`: no limit.
+    pub cap: Option<f64>,
+}
+
+/// One of the limits of a person in a workspace.
+#[derive(Debug, Clone, Copy, Deserialize, serde::Serialize, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitMetric {
+    /// LLM requests per minute.
+    RequestsPerMinute,
+    /// MCP requests per minute.
+    RequestsPerMinuteMcp,
+    /// Requests per minute to other agents.
+    RequestsPerMinuteA2a,
+    TokensPerMinute,
+    /// In the currency of your organisation, as `monthly-budget`.
+    DailyBudget,
+    MonthlyBudget,
+}
+
+impl LimitMetric {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RequestsPerMinute => "LLM requests per minute",
+            Self::RequestsPerMinuteMcp => "MCP requests per minute",
+            Self::RequestsPerMinuteA2a => "A2A requests per minute",
+            Self::TokensPerMinute => "tokens per minute",
+            Self::DailyBudget => "daily budget",
+            Self::MonthlyBudget => "monthly budget",
+        }
+    }
+}
+
 /// What a developer asks the administrator for.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -236,6 +332,30 @@ pub enum AccessRequestContent {
         name: String,
         #[serde(default)]
         launch: RequestedLaunch,
+    },
+    Model {
+        name: String,
+    },
+    /// A remote server, on the gateway; a local one is a `LocalServer`.
+    McpServer {
+        name: String,
+    },
+    Client {
+        name: String,
+    },
+    NetworkProfile {
+        name: String,
+        #[serde(default)]
+        document: streamscope_client_templates::network_profile::ProfileDocument,
+    },
+    Limit {
+        metric: LimitMetric,
+        amount: f64,
+    },
+    /// An account and a key for a program. The key is taken in the portal.
+    AutomationKey {
+        name: String,
+        days: u16,
     },
     /// A kind a later gateway knows: listed, never sent.
     #[serde(other)]
@@ -274,6 +394,9 @@ pub struct AccessRequest {
     /// It is answered, and the developer was not shown the answer yet.
     #[serde(default)]
     pub unseen: bool,
+    /// Its automation key waits in the portal.
+    #[serde(default)]
+    pub key_ready: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -334,6 +457,10 @@ pub struct SandboxSettings {
     pub docker_tier: bool,
     /// The developer's own network profiles (`network.json`) are read.
     pub local_profiles: bool,
+    /// The administrator is shown the ones a run uses. A gateway of an
+    /// earlier release does not take them.
+    #[serde(default)]
+    pub own_profiles_shown: bool,
     /// The container sandbox's image for a project without a
     /// `.streamscopeai/sandbox.json`; none = such a project is refused.
     #[serde(default)]
@@ -343,7 +470,7 @@ pub struct SandboxSettings {
 impl Default for SandboxSettings {
     /// The server's default: the container sandbox is allowed.
     fn default() -> Self {
-        Self { require_sandbox: false, requirement: Requirement::Off, docker_tier: true, local_profiles: true, default_image: None }
+        Self { require_sandbox: false, requirement: Requirement::Off, docker_tier: true, local_profiles: true, own_profiles_shown: false, default_image: None }
     }
 }
 
@@ -643,6 +770,19 @@ impl ApiClient {
     /// What `workspace_id` is offered now.
     pub async fn client_access(&self, workspace_id: uuid::Uuid) -> Result<ClientAccess> {
         self.get_json(&self.portal_url(&format!("/client-access?workspace_id={workspace_id}"))).await
+    }
+
+    pub async fn access(&self, workspace_id: uuid::Uuid) -> Result<PortalAccess> {
+        self.get_json(&self.portal_url(&format!("/access?workspace_id={workspace_id}"))).await
+    }
+
+    /// Say which network profile of the developer's own a run uses, and what it
+    /// opens: `destinations`, and how many `more`.
+    pub async fn report_network_profile(&self, workspace_id: uuid::Uuid, name: &str, destinations: &[String], more: usize) -> Result<()> {
+        let url = self.portal_url("/access/actions/report-network-profile");
+        let body = serde_json::json!({ "workspace_id": workspace_id, "name": name, "destinations": destinations, "more": more });
+        let resp = self.http.post(&url).bearer_auth(&self.bearer).json(&body).send().await.with_context(|| format!("POST {url}"))?;
+        decode_response::<serde_json::Value>(resp).await.map(|_| ())
     }
 
     /// The files of a skill `workspace` approves, as a ZIP.

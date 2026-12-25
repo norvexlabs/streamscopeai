@@ -373,6 +373,8 @@ export type PortalWorkspaceMembership = {
     role: string;
     /** Workspace shares members' usage/sessions/audit with one another. */
     shares_with_members: boolean;
+    /** People make API keys of their own here; else only `ssai` obtains them. */
+    personal_keys: boolean;
 };
 
 /** The portal's workspace context. Values are replaced whole. */

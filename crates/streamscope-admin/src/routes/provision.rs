@@ -135,7 +135,7 @@ pub struct ProvisionBundleResponse {
     responses(
         (status = 200, description = "Raw templates + typed placeholders + rendered bodies sharing one gateway key", body = ProvisionBundleResponse),
         (status = 400, description = "Bad request", body = ApiErrorResponse),
-        (status = 403, description = "No access to workspace, provider, or virtual server", body = ApiErrorResponse),
+        (status = 403, description = "No access to workspace, provider, or virtual server, or a pass-through key where the workspace has no personal keys (`no_personal_keys`)", body = ApiErrorResponse),
         (status = 404, description = "client_id not found", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),

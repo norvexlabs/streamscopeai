@@ -102,19 +102,21 @@ pub(crate) fn gateway_maker_left() -> String {
 }
 
 /// Whether an automation key (`automation_keys k`) works while the person who
-/// made it could no longer make it: a manager of its workspace, or an
-/// administrator whose role covers the key's scope.
+/// made it could no longer make it: a manager of its workspace, the member who
+/// asked for it, or an administrator whose role covers the key's scope.
 pub(crate) fn automation_maker_left() -> String {
     format!(
         "(k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > NOW()) \
           AND EXISTS (SELECT 1 FROM users o WHERE o.tenant_id = k.tenant_id AND o.id = k.service_account_id AND o.is_active) \
           AND CASE k.minted_by \
               WHEN 'manager' THEN NOT EXISTS ({manager}) \
+              WHEN 'member' THEN NOT EXISTS ({member}) \
               WHEN 'admin' THEN k.minted_by_id IS NOT NULL AND NOT EXISTS ({ADMIN_IS_LIVE} \
                    AND a.role = 'admin' \
                    AND (k.admin_scope IS DISTINCT FROM 'super_admin' OR a.is_super_admin)) \
               ELSE false END)",
         manager = live_manager("k.minted_by_id"),
+        member = live_member("k.minted_by_id"),
     )
 }
 
@@ -132,10 +134,15 @@ pub(crate) fn gateway_maker_email() -> String {
 
 /// A person who manages the key's workspace now.
 fn live_manager(maker_id: &'static str) -> String {
+    format!("{} AND m.role = 'manager'", live_member(maker_id))
+}
+
+/// A person who is in the key's workspace now.
+fn live_member(maker_id: &'static str) -> String {
     format!(
         "SELECT 1 FROM workspace_members m JOIN users u2 ON u2.tenant_id = m.tenant_id AND u2.id = m.user_id \
           WHERE m.tenant_id = k.tenant_id AND m.workspace_id = k.workspace_id AND m.user_id = {maker_id} \
-            AND m.role = 'manager' AND u2.is_active"
+            AND u2.is_active"
     )
 }
 

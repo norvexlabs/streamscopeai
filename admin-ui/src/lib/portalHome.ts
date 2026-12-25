@@ -10,19 +10,22 @@ export type HomeTodo =
   | { kind: 'key'; id: string; name: string | null; prefix: string; expiresAt: string; expired: boolean }
   | { kind: 'mcp'; names: string[]; count: number }
   | { kind: 'answers'; count: number }
+  | { kind: 'member_requests'; workspace: string; count: number }
   | { kind: 'cli'; host: string; os: string; version: string; latest: string };
 
 /** The To do lines, most urgent first: no key yet, then the keys (expired
  *  before expiring), the MCP servers waiting on the caller (one line), the
- *  answers to their access requests they have not seen (one line), then each
+ *  answers to their access requests they have not seen (one line), what the
+ *  members of the workspace they manage ask them for (one line), then each
  *  out-of-date CLI host. Empty = the card is hidden. A limit near its cap
  *  is not a line: it shows on its meter.
  *
  *  A caller reaching the gateway without a key (an OAuth sign-in) has traffic
- *  and is set up, so "no key yet" needs no key AND no traffic in 7 days. */
-export function homeTodos(home: PortalHome, now: number): HomeTodo[] {
+ *  and is set up, so "no key yet" needs no key AND no traffic in 7 days. Where
+ *  the workspace has no personal keys (`personalKeys` false) it is never asked. */
+export function homeTodos(home: PortalHome, now: number, personalKeys = true): HomeTodo[] {
   const todos: HomeTodo[] = [];
-  if (!home.has_active_key && home.last_7_days.requests === 0) todos.push({ kind: 'no_key' });
+  if (personalKeys && !home.has_active_key && home.last_7_days.requests === 0) todos.push({ kind: 'no_key' });
   const keys = home.expiring_keys.map((k) => ({
     kind: 'key' as const,
     id: k.id,
@@ -41,6 +44,9 @@ export function homeTodos(home: PortalHome, now: number): HomeTodo[] {
     });
   }
   if (home.unseen_answers > 0) todos.push({ kind: 'answers', count: home.unseen_answers });
+  if (home.team && home.team.waiting_requests > 0) {
+    todos.push({ kind: 'member_requests', workspace: home.team.name, count: home.team.waiting_requests });
+  }
   for (const h of home.cli_updates) {
     todos.push({ kind: 'cli', host: h.host, os: h.os, version: h.version, latest: home.cli_version });
   }

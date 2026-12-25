@@ -23,6 +23,7 @@
   import Panel from '#lib/components/dashboard/Panel.svelte';
   import LimitMeter from '#lib/components/limits/LimitMeter.svelte';
   import EffectiveLimitStack from '#lib/components/limits/EffectiveLimitStack.svelte';
+  import AccessNote from '#lib/components/portal/AccessNote.svelte';
   import HomeTodoCard from '#lib/components/portal/HomeTodoCard.svelte';
   import SpendStripCard from '#lib/components/portal/SpendStripCard.svelte';
   import SessionRow from '#lib/components/SessionRow.svelte';
@@ -59,6 +60,8 @@
   });
   const workspaceId = $derived(resolvePortalWorkspace(memberships, portalScope.activeWorkspace));
   const membership = $derived(memberships.find((w) => w.id === workspaceId) ?? null);
+  // Where the header workspace has no personal keys, nothing offers to make one.
+  const personalKeys = $derived(membership?.personal_keys ?? true);
   // No figures yet (loading, or the load failed) reads "--", never "mixed".
   const spendOf = (w: PortalHome['today'] | undefined) => (w ? formatSpend(w.spend) : formatCost(null));
   const requestsOf = (w: PortalHome['today'] | undefined) => (w ? m.portal_home_requests_count({ count: w.requests }) : undefined);
@@ -104,7 +107,7 @@
   // window it counted them in.
   const last7Days = $derived(drillLink(home?.last_7_days_drill_down));
 
-  const todos = $derived(home ? homeTodos(home, Date.now()) : []);
+  const todos = $derived(home ? homeTodos(home, Date.now(), personalKeys) : []);
   // The right column renders only what applies; with none of it the
   // sessions take the full width.
   const hasSide = $derived(!!home && (todos.length > 0 || !!home.limits || !!home.team));
@@ -122,10 +125,12 @@
     : undefined}>
   {#snippet actions()}
     <nav class="flex flex-wrap items-center gap-2" aria-label={m.portal_home_actions()}>
-      <a href={pthref(params.slug, '/portal/keys')} data-testid="home-action-new-key"
-        class="{actionClass} bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover)">
-        <Icon name="plus" size="sm" color="currentColor" />{m.portal_home_action_new_key()}
-      </a>
+      {#if personalKeys}
+        <a href={pthref(params.slug, '/portal/keys')} data-testid="home-action-new-key"
+          class="{actionClass} bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover)">
+          <Icon name="plus" size="sm" color="currentColor" />{m.portal_home_action_new_key()}
+        </a>
+      {/if}
       <a href={pthref(params.slug, '/portal/quickstart')} data-testid="home-action-set-up"
         class="{actionClass} border border-(--border) text-(--text-primary) hover:bg-(--bg-hover)">
         <Icon name="compass" size="sm" color="currentColor" />{m.portal_home_action_set_up_tool()}
@@ -181,6 +186,7 @@
           <div data-testid="home-my-limits">
             <Panel title={membership ? m.portal_home_my_limits_in({ workspace: membership.name }) : m.portal_home_my_limits()}>
               <EffectiveLimitStack stack={home.limits} compact />
+              <div class="mt-3"><AccessNote text={m.portal_note_limits()} kind="limit" {workspaceId} /></div>
             </Panel>
           </div>
         {/if}

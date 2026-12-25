@@ -3131,6 +3131,46 @@ export interface paths {
         patch: operations["update_profile_client_access"];
         trace?: never;
     };
+    "/api/v1/admin/profiles/{id}/client-access/actions/revoke-personal-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke every key the list names, in every workspace on the profile. Only
+         *     while "No personal keys" is on, so that none is made meanwhile.
+         */
+        post: operations["revoke_profile_personal_keys"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/profiles/{id}/client-access/personal-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The keys "No personal keys" leaves working until they are revoked: every
+         *     live `vk-` key of a person, and every other one `ssai` does not hold.
+         */
+        get: operations["list_profile_personal_keys"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/profiles/{id}/expert": {
         parameters: {
             query?: never;
@@ -5052,6 +5092,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/workspaces/{id}/access-level": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Who decides what the workspace's developers use, line by line. */
+        get: operations["get_workspace_access_level"];
+        /**
+         * Set every line to what a level says, in the workspace's two profiles. By the
+         *     user also grants this workspace all the organisation offers now. No level
+         *     takes a grant away, and none lowers what is asked of the sandbox.
+         */
+        put: operations["set_workspace_access_level"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/workspaces/{id}/limits": {
         parameters: {
             query?: never;
@@ -5916,6 +5978,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/portal/access": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What the caller has in a workspace, what they do alone and what they ask for. */
+        get: operations["portal_access"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/portal/access-requests": {
         parameters: {
             query?: never;
@@ -5971,6 +6050,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/portal/access-requests/{id}/actions/collect-key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Take the key of an approved request. It is made at that moment, once. */
+        post: operations["portal_collect_access_request_key"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/portal/access-requests/{id}/actions/withdraw": {
         parameters: {
             query?: never;
@@ -5982,6 +6078,26 @@ export interface paths {
         put?: never;
         /** Take back an open request of the caller's own. */
         post: operations["portal_withdraw_access_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/portal/access/actions/report-network-profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Report a network profile of the caller's own. The audit row this request
+         *     leaves is the record: nothing else is stored.
+         */
+        post: operations["portal_report_network_profile"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6644,6 +6760,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/portal/workspaces/{id}/access-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What the members of a workspace ask its manager for: their limits. */
+        get: operations["portal_manager_list_access_requests"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/portal/workspaces/{id}/access-requests/{rid}/actions/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Give a member the limit they ask for. */
+        post: operations["portal_manager_approve_access_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/portal/workspaces/{id}/access-requests/{rid}/actions/decline": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Refuse the limit a member asks for. */
+        post: operations["portal_manager_decline_access_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/portal/workspaces/{id}/automation-accounts": {
         parameters: {
             query?: never;
@@ -7240,7 +7407,75 @@ export interface components {
             installed?: boolean | null;
             /** @enum {string} */
             kind: "local_server";
+        } | {
+            /** @enum {string} */
+            kind: "model";
+            /** Format: uuid */
+            provider_id: string;
+        } | {
+            /** @enum {string} */
+            kind: "mcp_server";
+            /** Format: uuid */
+            server_id: string;
+        } | {
+            /** Format: uuid */
+            client_id: string;
+            /** @enum {string} */
+            kind: "client";
+        } | {
+            /** @enum {string} */
+            kind: "network_profile";
+            name: string;
+        } | {
+            /** @enum {string} */
+            kind: "limit";
+        } | {
+            /** @enum {string} */
+            kind: "automation_key";
         };
+        /** @description Something the organisation offers, by the name a request uses. */
+        AccessItem: {
+            description: string;
+            /**
+             * Format: int64
+             * @description Of a provider: how many models it has.
+             */
+            model_count: number;
+            /** @description Of a provider: its first models by name. */
+            models: string[];
+            name: string;
+        };
+        AccessItems: {
+            /** @description What the workspace has, by name. */
+            granted: components["schemas"]["AccessItem"][];
+            /** @description What it has not, by name; `null` where names are not shown. */
+            missing?: components["schemas"]["AccessItem"][] | null;
+        };
+        /**
+         * @description Who decides what a workspace's developers use.
+         * @enum {string}
+         */
+        AccessLevel: "by_user" | "balanced" | "by_request";
+        AccessLine: {
+            /** @description Not what the workspace's level sets. */
+            changed: boolean;
+            line: components["schemas"]["AccessLineKind"];
+            /**
+             * @description Models, MCP servers, clients: the organisation offers none yet, so
+             *     there is nothing to grant.
+             */
+            none_offered: boolean;
+            /**
+             * Format: int64
+             * @description Models, MCP servers, clients: how many the organisation offers that
+             *     this workspace is not granted; 0 for the other lines.
+             */
+            not_granted: number;
+            targets: components["schemas"]["AccessTargets"];
+            value: components["schemas"]["AccessValue"];
+        };
+        /** @enum {string} */
+        AccessLineKind: "skills" | "local_mcp" | "network_profiles" | "models" | "mcp_servers" | "clients" | "personal_keys";
         /** @description A request, as the person who made it sees it. */
         AccessRequest: {
             /** @description The administrator's line, with their decision. Empty when there is none. */
@@ -7252,6 +7487,11 @@ export interface components {
             decided_at?: string | null;
             /** Format: uuid */
             id: string;
+            /**
+             * @description Its automation key waits for the person who asked: they take it once
+             *     (`actions/collect-key`).
+             */
+            key_ready: boolean;
             reason: string;
             status: components["schemas"]["AccessRequestStatus"];
             /** @description It is answered, and the person who asked was not shown the answer yet. */
@@ -7288,6 +7528,35 @@ export interface components {
             name: string;
         } | {
             /** @enum {string} */
+            kind: "model";
+            name: string;
+        } | {
+            /** @enum {string} */
+            kind: "mcp_server";
+            name: string;
+        } | {
+            /** @enum {string} */
+            kind: "client";
+            name: string;
+        } | {
+            document: components["schemas"]["ProfileDocument"];
+            /** @enum {string} */
+            kind: "network_profile";
+            name: string;
+        } | {
+            /** Format: double */
+            amount: number;
+            /** @enum {string} */
+            kind: "limit";
+            metric: components["schemas"]["LimitMetric"];
+        } | {
+            /** Format: int32 */
+            days: number;
+            /** @enum {string} */
+            kind: "automation_key";
+            name: string;
+        } | {
+            /** @enum {string} */
             kind: "other";
         };
         /** @description One request, with what is needed to decide on it. */
@@ -7296,10 +7565,11 @@ export interface components {
             other_workspaces: components["schemas"]["ReachedWorkspace"][];
             /**
              * Format: uuid
-             * @description The profile an answer changes.
+             * @description The profile an answer changes. None for a model or a remote MCP server:
+             *     it is granted to the workspace alone.
              */
-            profile_id: string;
-            profile_name: string;
+            profile_id?: string | null;
+            profile_name?: string | null;
             review: components["schemas"]["AccessRequestReview"];
         };
         /** @description What an administrator needs to decide on, by what is asked for. */
@@ -7349,12 +7619,60 @@ export interface components {
              *     it does not switch it on.
              */
             switched_off: boolean;
+        } | {
+            /** @enum {string} */
+            kind: "model";
+            providers: components["schemas"]["OfferedProvider"][];
+        } | {
+            /** @enum {string} */
+            kind: "mcp_server";
+            servers: components["schemas"]["Offered"][];
+        } | {
+            clients: components["schemas"]["Offered"][];
+            /** @enum {string} */
+            kind: "client";
+        } | {
+            /** @description What it allows by itself, beside the lists it names. */
+            destinations: components["schemas"]["RequestedDestination"][];
+            /** @enum {string} */
+            kind: "network_profile";
+            /** @description The profile offers another one of this name. */
+            name_taken: boolean;
+            /** @description Why it cannot be offered as it is, under any name. */
+            refusal?: string | null;
+        } | {
+            /**
+             * Format: double
+             * @description The value that holds the person now; none: no limit.
+             */
+            current?: number | null;
+            /** @enum {string} */
+            kind: "limit";
+            /**
+             * Format: double
+             * @description What the whole workspace has; none: no limit.
+             */
+            pool?: number | null;
+        } | {
+            /** @enum {string} */
+            kind: "automation_key";
         };
         /**
          * @description Where a request stands.
          * @enum {string}
          */
         AccessRequestStatus: "open" | "approved" | "declined" | "withdrawn";
+        /** @description What each level sets a line to. */
+        AccessTargets: {
+            balanced: components["schemas"]["AccessValue"];
+            by_request: components["schemas"]["AccessValue"];
+            by_user: components["schemas"]["AccessValue"];
+        };
+        /**
+         * @description What a line is set to.
+         * @enum {string}
+         */
+        AccessValue: "open" | "guided" | "locked" | "own" | "own_shown" | "shared_only" | "everything" | "granted" | "allowed" | "refused";
         /**
          * @description What a side-effecting action did, reported in [`ActionResponse::impact`].
          *     One type for every action, so the spec states the shape; an action sets
@@ -7887,6 +8205,11 @@ export interface components {
          * @enum {string}
          */
         AnswerCause: "too_long" | "rejected" | "no_answer" | "timeout" | "unreadable" | "failed" | "away" | "session";
+        /** @description The manager's answer. */
+        AnswerLimitRequest: {
+            /** @description A line the member reads. */
+            answer?: string;
+        };
         /** @description The probability of one possible answer. */
         AnswerShare: {
             /** @description An option's name, a level's text, or `yes`. */
@@ -7941,7 +8264,7 @@ export interface components {
          *     never on the message.
          * @enum {string}
          */
-        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "sign_in_too_old" | "run_key_parent_refused" | "run_key_sandbox_refused" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "export_destination_not_found" | "export_destination_name_taken" | "export_rule_invalid" | "export_not_offered" | "export_send_failed" | "export_request_has_no_session" | "export_delivery_not_found" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_sandbox_required" | "idp_connection_changed" | "stored_secret_reentry_required" | "a2a_agent_changed" | "oidc_app_not_found" | "admin_address_refused" | "mcp_search_not_supported" | "guardrail_check_locked" | "detector_not_found" | "detector_name_taken" | "detector_in_use" | "question_not_found" | "question_name_taken" | "question_in_use" | "access_request_not_found" | "access_request_invalid" | "access_request_exists" | "access_request_limit" | "access_request_decided" | "access_request_needs_person" | "access_request_list_blocks" | "skill_not_found" | "skill_invalid" | "skill_not_fetched" | "profile_changed" | "skill_source_changed" | "skill_source_unreachable" | "skill_block_exists" | "mcp_local_block_exists";
+        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "sign_in_too_old" | "run_key_parent_refused" | "run_key_sandbox_refused" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "export_destination_not_found" | "export_destination_name_taken" | "export_rule_invalid" | "export_not_offered" | "export_send_failed" | "export_request_has_no_session" | "export_delivery_not_found" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_sandbox_required" | "idp_connection_changed" | "stored_secret_reentry_required" | "a2a_agent_changed" | "oidc_app_not_found" | "admin_address_refused" | "mcp_search_not_supported" | "guardrail_check_locked" | "detector_not_found" | "detector_name_taken" | "detector_in_use" | "question_not_found" | "question_name_taken" | "question_in_use" | "access_request_not_found" | "access_request_invalid" | "access_request_exists" | "access_request_limit" | "access_request_decided" | "access_request_needs_person" | "access_request_list_blocks" | "skill_not_found" | "skill_invalid" | "skill_not_fetched" | "profile_changed" | "skill_source_changed" | "skill_source_unreachable" | "skill_block_exists" | "mcp_local_block_exists" | "personal_keys_need_enforce" | "no_personal_keys" | "personal_keys_allowed" | "access_request_key_collected" | "access_request_above_pool";
         /** @description Structured error response body matching the proxy's `ErrorResponse` format. */
         ApiErrorResponse: {
             error: components["schemas"]["ApiErrorBody"];
@@ -8332,7 +8655,7 @@ export interface components {
              *     workspace is on another one by now, nothing is written: the approval
              *     would reach workspaces nobody reviewed.
              */
-            profile_id: string;
+            profile_id?: string | null;
         };
         /**
          * @description The content a reviewer approves: the suggestion's `content_hash` as the
@@ -8408,6 +8731,49 @@ export interface components {
              */
             launch: components["schemas"]["LocalLaunch"];
             /** @description What the developer's configuration calls it. */
+            name: string;
+        } | {
+            /** @enum {string} */
+            kind: "model";
+            /** @description The model or its provider, as the developer knows it. */
+            name: string;
+        } | {
+            /** @enum {string} */
+            kind: "mcp_server";
+            /** @description Its name, or its address. */
+            name: string;
+        } | {
+            /** @enum {string} */
+            kind: "client";
+            name: string;
+        } | {
+            /**
+             * @description It builds on the workspace's profile, on one the workspace offers,
+             *     or on none.
+             */
+            document: components["schemas"]["ProfileDocument"];
+            /** @enum {string} */
+            kind: "network_profile";
+            /** @description The name every developer chooses it by. */
+            name: string;
+        } | {
+            /**
+             * Format: double
+             * @description More than 0: no request asks for "unlimited".
+             */
+            amount: number;
+            /** @enum {string} */
+            kind: "limit";
+            metric: components["schemas"]["LimitMetric"];
+        } | {
+            /**
+             * Format: int32
+             * @description How long its key works, 1 to 365 days.
+             */
+            days: number;
+            /** @enum {string} */
+            kind: "automation_key";
+            /** @description What the program is called. */
             name: string;
         };
         /**
@@ -10960,6 +11326,12 @@ export interface components {
             hidden_pages: components["schemas"]["PortalPage"][];
             is_default: boolean;
             /**
+             * @description Whether My access names the models, MCP servers and clients a workspace
+             *     on this profile does not have, so its members ask for them by name. Off:
+             *     it says neither which nor how many. Off by default.
+             */
+            names_shown: boolean;
+            /**
              * @description The named network profiles offered beside the workspace profile, by
              *     name.
              */
@@ -11161,6 +11533,18 @@ export interface components {
          * @enum {string}
          */
         ClientSlot: "fast" | "plan";
+        /** @description The key of an approved request, shown this once. */
+        CollectedKey: {
+            /** @description Where the key is used, when the gateway has an address of its own for it. */
+            api_base_url?: string | null;
+            /** Format: date-time */
+            expires_at: string;
+            /** @description It is kept nowhere: a lost one needs a new request. */
+            key: string;
+            name: string;
+            /** Format: uuid */
+            workspace_id: string;
+        };
         /** @description One upstream target an alias resolves to within a colliding alias group. */
         CollisionTarget: {
             /** Format: uuid */
@@ -11730,7 +12114,10 @@ export interface components {
         };
         CreateAccessRequest: {
             content: components["schemas"]["AskedFor"];
-            /** @description Why, in one line. Required for the network. */
+            /**
+             * @description Why, in one line. Required for a destination, a network
+             *     profile and a remote MCP server.
+             */
             reason?: string;
             /**
              * Format: uuid
@@ -15667,18 +16054,19 @@ export interface components {
             last_used_at?: string | null;
             /**
              * @description The key still works, and the person who made it (and saw its value) is no
-             *     longer a manager of its workspace, or an administrator. Rotate or revoke it.
+             *     longer a manager of its workspace, or an administrator (a member, where a
+             *     member asked for it). Rotate or revoke it.
              */
             maker_left: boolean;
             /**
              * @description Who made the key: `owner` | `manager` | `admin`. A key made by a manager
              *     or an administrator never uses its user's connected accounts. `null` when
-             *     not recorded (made before this was). An automation key's is `manager` or
-             *     `admin`.
+             *     not recorded (made before this was). An automation key's is `manager`,
+             *     `admin`, or `member`: the person who asked for it and took it.
              */
             minted_by?: string | null;
             /**
-             * @description The manager or administrator who made the key: their address at the time.
+             * @description The manager, administrator or member who made the key: their address at the time.
              *     `null` when not recorded, or when an automation key made it.
              */
             minted_by_email?: string | null;
@@ -15835,6 +16223,12 @@ export interface components {
         KnownServerToolTypesResponse: {
             server_types: components["schemas"]["KnownServerToolType"][];
         };
+        /** @description A profile a level is written to. */
+        LevelProfile: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+        };
         /** @description A skill of the library. */
         LibrarySkill: {
             approved_in: components["schemas"]["SkillApproval"][];
@@ -15939,6 +16333,11 @@ export interface components {
              */
             used?: number | null;
         };
+        /**
+         * @description One of the limits of a member.
+         * @enum {string}
+         */
+        LimitMetric: "requests_per_minute" | "requests_per_minute_mcp" | "requests_per_minute_a2a" | "tokens_per_minute" | "daily_budget" | "monthly_budget";
         /** @description The sessions linked to a session, by kind. */
         LinkedCounts: {
             /**
@@ -17065,6 +17464,12 @@ export interface components {
             /** Format: int32 */
             tokens_per_minute?: number | null;
         };
+        /** @description A member's request for a limit, as their manager answers it. */
+        MemberLimitRequest: components["schemas"]["AccessRequest"] & {
+            user_email: string;
+            /** Format: uuid */
+            user_id: string;
+        };
         MemberRow: {
             /** Format: date-time */
             created_at: string;
@@ -17348,6 +17753,14 @@ export interface components {
             digest: components["schemas"]["Digest"];
             resource: components["schemas"]["ResourceName"];
         };
+        NetworkAccess: {
+            /** @description The network profiles offered beside the workspace's own. */
+            offered: string[];
+            /** @description The person may use profiles of their own. */
+            own_profiles: boolean;
+            /** @description The administrator is shown the ones they use. */
+            own_profiles_shown: boolean;
+        };
         /** @description What an approval of a network request does. */
         NetworkApproval: {
             /** @enum {string} */
@@ -17502,6 +17915,23 @@ export interface components {
         OauthProviderRecipesResponse: {
             recipes: components["schemas"]["OauthProviderRecipe"][];
         };
+        /** @description Something an approval can give. */
+        Offered: {
+            /** @description It is what the developer named. */
+            asked: boolean;
+            /** @description The workspace has it already. */
+            granted: boolean;
+            /** Format: uuid */
+            id: string;
+            name: string;
+        };
+        /** @description A provider an approval can give, with the models that come with it. */
+        OfferedProvider: components["schemas"]["Offered"] & {
+            /** Format: int64 */
+            model_count: number;
+            /** @description Some of its models, by name. */
+            models: string[];
+        };
         /**
          * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
          *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
@@ -17518,6 +17948,11 @@ export interface components {
                 decided_at?: string | null;
                 /** Format: uuid */
                 id: string;
+                /**
+                 * @description Its automation key waits for the person who asked: they take it once
+                 *     (`actions/collect-key`).
+                 */
+                key_ready: boolean;
                 reason: string;
                 status: components["schemas"]["AccessRequestStatus"];
                 /** @description It is answered, and the person who asked was not shown the answer yet. */
@@ -19044,6 +19479,29 @@ export interface components {
          * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
          *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
          */
+        OffsetPage_MemberLimitRequest: {
+            has_more: boolean;
+            items: (components["schemas"]["AccessRequest"] & {
+                user_email: string;
+                /** Format: uuid */
+                user_id: string;
+            })[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
         OffsetPage_MemberRow: {
             has_more: boolean;
             items: {
@@ -19189,6 +19647,45 @@ export interface components {
                  * Format: uuid
                  * @description The workspace whose models, MCP servers and limits the app's requests get.
                  */
+                workspace_id: string;
+                workspace_name: string;
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
+        OffsetPage_PersonalKey: {
+            has_more: boolean;
+            items: {
+                /** Format: date-time */
+                created_at: string;
+                email: string;
+                /**
+                 * @description A `vk-` key, which passes the person's own provider key through. It
+                 *     works outside the sandbox even at `enforce`.
+                 */
+                forward_auth: boolean;
+                /** Format: uuid */
+                id: string;
+                key_prefix: string;
+                /** Format: date-time */
+                last_used_at?: string | null;
+                name?: string | null;
+                /** Format: uuid */
+                user_id: string;
+                /** Format: uuid */
                 workspace_id: string;
                 workspace_name: string;
             }[];
@@ -20740,11 +21237,11 @@ export interface components {
                 last_used_at?: string | null;
                 /**
                  * @description The key still works and the person who made it is no longer a manager of
-                 *     this workspace, or an administrator: make a new one and revoke it.
+                 *     this workspace, or an administrator (a member, where a member asked for it): make a new one and revoke it.
                  */
                 maker_left: boolean;
                 /**
-                 * @description The manager who made the key: their address at the time. `null` when not
+                 * @description The manager who made the key, or the member who asked for it: their address at the time. `null` when not
                  *     recorded, and when an administrator made it: an administrator's address
                  *     belongs to the console, not the portal.
                  */
@@ -20887,6 +21384,20 @@ export interface components {
             /** Format: double */
             p99_ms: number;
         };
+        /** @description A network profile of the caller's own, as a run used it. */
+        OwnNetworkProfile: {
+            /** @description What it opens and the workspace's network profile does not: at most 100. */
+            destinations: string[];
+            /**
+             * Format: int32
+             * @description How many others it opens.
+             */
+            more?: number;
+            /** @description `dev`, or `project:dev` for one of a project's files. */
+            name: string;
+            /** Format: uuid */
+            workspace_id: string;
+        };
         /**
          * @description What `ssai run` and `ssai sync` tell the caller about their own requests
          *     for one workspace.
@@ -21023,6 +21534,28 @@ export interface components {
              */
             tokens: number;
         };
+        /** @description A person's key that works outside `ssai`. */
+        PersonalKey: {
+            /** Format: date-time */
+            created_at: string;
+            email: string;
+            /**
+             * @description A `vk-` key, which passes the person's own provider key through. It
+             *     works outside the sandbox even at `enforce`.
+             */
+            forward_auth: boolean;
+            /** Format: uuid */
+            id: string;
+            key_prefix: string;
+            /** Format: date-time */
+            last_used_at?: string | null;
+            name?: string | null;
+            /** Format: uuid */
+            user_id: string;
+            /** Format: uuid */
+            workspace_id: string;
+            workspace_name: string;
+        };
         /** @enum {string} */
         Phase: "request" | "response";
         /** @description How personal information is found and masked. */
@@ -21101,6 +21634,25 @@ export interface components {
             tables: components["schemas"]["TableStats"][];
             /** Format: int64 */
             total_db_size_bytes: number;
+        };
+        /** @description `GET /api/v1/portal/access`. */
+        PortalAccess: {
+            clients: components["schemas"]["AccessItems"];
+            /** @description The limits that hold the person here. */
+            limits: components["schemas"]["EffectiveLimitStack"];
+            local_mcp: components["schemas"]["TrustedItems"];
+            mcp_servers: components["schemas"]["AccessItems"];
+            /** @description LLM providers, each with its models. */
+            models: components["schemas"]["AccessItems"];
+            /** @description Whether `missing` names what the workspace does not have. */
+            names_shown: boolean;
+            network: components["schemas"]["NetworkAccess"];
+            /** @description The person makes API keys of their own. Otherwise `ssai` obtains them. */
+            personal_keys: boolean;
+            skills: components["schemas"]["TrustedItems"];
+            /** Format: uuid */
+            workspace_id: string;
+            workspace_name: string;
         };
         /**
          * @description The audit filter options a member may pick from: configuration only, never
@@ -21374,6 +21926,11 @@ export interface components {
             members: number;
             monthly: components["schemas"]["LimitMeter"];
             name: string;
+            /**
+             * Format: int64
+             * @description How many of its members' requests for a limit wait for the caller.
+             */
+            waiting_requests: number;
             /** Format: uuid */
             workspace_id: string;
         };
@@ -21622,6 +22179,12 @@ export interface components {
             cli_auto_update: boolean;
             downstream_providers: components["schemas"]["PortalProviderInfo"][];
             /**
+             * @description The caller has a key that works and that the portal lists, in any
+             *     workspace: the portal keeps its keys page while there is one, even
+             *     where no key can be made.
+             */
+            has_live_keys: boolean;
+            /**
              * @description What the portal hides for the caller — what every workspace they
              *     belong to hides (a member of none: the Default profile's). `sessions`:
              *     the Sessions page and every conversation's content (its routes answer
@@ -21747,6 +22310,12 @@ export interface components {
             /** Format: uuid */
             id: string;
             name: string;
+            /**
+             * @description False where nobody makes an API key of their own: `ssai` obtains the
+             *     ones a tool needs. The portal hides what makes one; the server refuses
+             *     it regardless.
+             */
+            personal_keys: boolean;
             role: string;
             /**
              * @description True when this workspace shares members' usage, sessions and audit with
@@ -23443,6 +24012,18 @@ export interface components {
              */
             local_profiles: boolean;
             /**
+             * @description A person makes no API key of their own, here or through a manager;
+             *     `ssai` still obtains each run's. Default `false`. Only with
+             *     `requirement` at `enforce` (`personal_keys_need_enforce`).
+             */
+            no_personal_keys: boolean;
+            /**
+             * @description Show the administrator the network profiles developers make for
+             *     themselves: `ssai run` states one when it changes, and says so. Default
+             *     `true`; without a meaning while `local_profiles` is off.
+             */
+            own_profiles_shown: boolean;
+            /**
              * @description `ssai run` refuses `--sandbox off` (and `learn`). Default `false`;
              *     read as `true` while `requirement` is `enforce`.
              */
@@ -23476,6 +24057,12 @@ export interface components {
             default_image?: components["schemas"]["DefaultImage"] | null;
             docker_tier?: boolean | null;
             local_profiles?: boolean | null;
+            /**
+             * @description Refused below `enforce`; and `requirement` cannot leave `enforce` while
+             *     this is on.
+             */
+            no_personal_keys?: boolean | null;
+            own_profiles_shown?: boolean | null;
             require_sandbox?: boolean | null;
             requirement?: components["schemas"]["SandboxRequirement"] | null;
             /** Format: int32 */
@@ -24472,6 +25059,12 @@ export interface components {
             user_email?: string | null;
             /** Format: uuid */
             user_id?: string | null;
+        };
+        /** @description `PUT /api/v1/admin/workspaces/{id}/access-level`. */
+        SetAccessLevel: {
+            level: components["schemas"]["AccessLevel"];
+            /** @description The `revision` that was read: refused when anything it covers changed. */
+            revision: string;
         };
         /** @description Body for `POST /api/v1/admin/profiles/{id}/actions/set-analysis-start`. */
         SetAnalysisStartRequest: {
@@ -26585,18 +27178,19 @@ export interface components {
                 last_used_at?: string | null;
                 /**
                  * @description The key still works, and the person who made it (and saw its value) is no
-                 *     longer a manager of its workspace, or an administrator. Rotate or revoke it.
+                 *     longer a manager of its workspace, or an administrator (a member, where a
+                 *     member asked for it). Rotate or revoke it.
                  */
                 maker_left: boolean;
                 /**
                  * @description Who made the key: `owner` | `manager` | `admin`. A key made by a manager
                  *     or an administrator never uses its user's connected accounts. `null` when
-                 *     not recorded (made before this was). An automation key's is `manager` or
-                 *     `admin`.
+                 *     not recorded (made before this was). An automation key's is `manager`,
+                 *     `admin`, or `member`: the person who asked for it and took it.
                  */
                 minted_by?: string | null;
                 /**
-                 * @description The manager or administrator who made the key: their address at the time.
+                 * @description The manager, administrator or member who made the key: their address at the time.
                  *     `null` when not recorded, or when an automation key made it.
                  */
                 minted_by_email?: string | null;
@@ -27786,6 +28380,16 @@ export interface components {
              */
             value?: string | null;
         };
+        /** @description Skills, or local MCP servers. */
+        TrustedItems: {
+            /** @description What is approved and starts: one that a block names does not. */
+            approved: string[];
+            /**
+             * @description `open`: anything not blocked starts. `guided`: what is approved, or what
+             *     the person trusts. `locked`: only what is approved.
+             */
+            mode: components["schemas"]["TrustMode"];
+        };
         /**
          * @description How an approved local MCP server starts. A client's entry is compared to
          *     this, never by its name.
@@ -28010,6 +28614,8 @@ export interface components {
              *     (422) and nothing is written.
              */
             hidden_pages?: components["schemas"]["PortalPage"][] | null;
+            /** @description Whether My access names what the profile's workspaces do not have. */
+            names_shown?: boolean | null;
             /**
              * @description The named network profiles offered beside the workspace profile, the
              *     whole set: a preset left out is removed. Each is checked against the
@@ -29444,6 +30050,28 @@ export interface components {
             name: string;
             slug: string;
         };
+        /** @description `GET /api/v1/admin/workspaces/{id}/access-level`. */
+        WorkspaceAccessLevel: {
+            /** @description The Portal & clients profile the workspace is on. */
+            client_access: components["schemas"]["LevelProfile"];
+            /** @description The level fewest lines differ from; Balanced when two are as near. */
+            level: components["schemas"]["AccessLevel"];
+            lines: components["schemas"]["AccessLine"][];
+            /**
+             * @description The other workspaces on one of these two profiles: a level changes them
+             *     too, except for the models and MCP servers they are granted.
+             */
+            other_workspaces: components["schemas"]["ReachedWorkspace"][];
+            /**
+             * @description What the gateway asks of where requests come from. By request sets it
+             *     to `enforce`; no level lowers it.
+             */
+            requirement: components["schemas"]["SandboxRequirement"];
+            /** @description Changes when anything above does. Send it with a change. */
+            revision: string;
+            /** @description The Skills & local MCP profile the workspace is on. */
+            skills_mcp: components["schemas"]["LevelProfile"];
+        };
         /**
          * @description What a workspace is offered, as the provision bundle and the portal's
          *     `client-access` answer carry it.
@@ -29792,11 +30420,11 @@ export interface components {
             last_used_at?: string | null;
             /**
              * @description The key still works and the person who made it is no longer a manager of
-             *     this workspace, or an administrator: make a new one and revoke it.
+             *     this workspace, or an administrator (a member, where a member asked for it): make a new one and revoke it.
              */
             maker_left: boolean;
             /**
-             * @description The manager who made the key: their address at the time. `null` when not
+             * @description The manager who made the key, or the member who asked for it: their address at the time. `null` when not
              *     recorded, and when an administrator made it: an administrator's address
              *     belongs to the console, not the portal.
              */
@@ -30481,7 +31109,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description No such request, or no such list */
+            /** @description No such request, or no such list, provider, server or client */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -42339,7 +42967,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Two presets share a name (`network_preset_name_taken`); nothing is written */
+            /** @description Two presets share a name (`network_preset_name_taken`), or no personal keys without the sandbox at `enforce` (`personal_keys_need_enforce`); nothing is written */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -42350,6 +42978,102 @@ export interface operations {
             };
             /** @description The body does not parse — a `hidden_pages` key that is not a portal page, or an unknown `settings` field, among them (`validation_failed`); nothing is written */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    revoke_profile_personal_keys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Client-access profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revoked; `impact.keys_revoked` says how many */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Profile not found / not a client-access profile */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The profile lets people make personal keys: a new one could follow at once (`personal_keys_allowed`). Nothing is revoked */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_profile_personal_keys: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Client-access profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The keys people hold themselves in the workspaces on this profile, by person */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_PersonalKey"];
+                };
+            };
+            /** @description Profile not found / not a client-access profile */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -50668,6 +51392,110 @@ export interface operations {
             };
         };
     };
+    get_workspace_access_level: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Workspace id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The level, each line of it, and the other workspaces on the same profiles */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceAccessLevel"];
+                };
+            };
+            /** @description No such workspace */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The Agent or the Inline AI workspace, which has no developers */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    set_workspace_access_level: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Workspace id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetAccessLevel"];
+            };
+        };
+        responses: {
+            /** @description The workspace as it now is */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceAccessLevel"];
+                };
+            };
+            /** @description No such workspace */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Something `revision` covers changed, the other workspaces reached among it (`profile_changed`); or the Agent or the Inline AI workspace. Nothing is written */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     get_limits_overview: {
         parameters: {
             query?: never;
@@ -53235,6 +54063,56 @@ export interface operations {
             };
         };
     };
+    portal_access: {
+        parameters: {
+            query: {
+                /** @description The workspace the project is bound to. */
+                workspace_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What the caller has in the workspace, and who decides the rest */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PortalAccess"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not a member of the workspace */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     portal_list_access_requests: {
         parameters: {
             query?: {
@@ -53501,6 +54379,83 @@ export interface operations {
             };
         };
     };
+    portal_collect_access_request_key: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The approved request */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The key, made now and never shown again */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CollectedKey"];
+                };
+            };
+            /** @description The request gives no key, or not yet (`access_request_invalid`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description An automation key, or not in the workspace any more */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No such request of the caller's, or its account is gone (`user_not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description It was taken already (`access_request_key_collected`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     portal_withdraw_access_request: {
         parameters: {
             query?: never;
@@ -53551,6 +54506,66 @@ export interface operations {
             };
             /** @description It was answered already (`access_request_decided`) */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    portal_report_network_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OwnNetworkProfile"];
+            };
+        };
+        responses: {
+            /** @description Recorded in the audit trail */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description No name, no destination or more than 100, one that does not read, or a workspace that does not show own network profiles */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not a member of the workspace */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -54428,7 +55443,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Not a member of the workspace */
+            /** @description Not a member of the workspace, or it has no personal keys (`no_personal_keys`) */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -54929,7 +55944,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description No access to workspace, provider, or virtual server */
+            /** @description No access to workspace, provider, or virtual server, or a pass-through key where the workspace has no personal keys (`no_personal_keys`) */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -54989,7 +56004,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description No access to provider or virtual server */
+            /** @description No access to provider or virtual server, or a config with a key where the workspace has no personal keys (`no_personal_keys`) */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -55676,6 +56691,227 @@ export interface operations {
             };
         };
     };
+    portal_manager_list_access_requests: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Workspace id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The members' open requests for a limit, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_MemberLimitRequest"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not a manager of this workspace, or an automation key */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    portal_manager_approve_access_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Workspace id */
+                id: string;
+                /** @description The request */
+                rid: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AnswerLimitRequest"];
+            };
+        };
+        responses: {
+            /** @description Approved: that limit of the member is set, their others stay */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemberLimitRequest"];
+                };
+            };
+            /** @description The answer is too long */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not a manager of this workspace, an automation key, the caller's own request or another manager's, or more than the workspace has (`access_request_above_pool`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No such request in this workspace, or the member left it */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Answered already (`access_request_decided`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    portal_manager_decline_access_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Workspace id */
+                id: string;
+                /** @description The request */
+                rid: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AnswerLimitRequest"];
+            };
+        };
+        responses: {
+            /** @description Declined */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemberLimitRequest"];
+                };
+            };
+            /** @description The answer is too long */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not a manager of this workspace, an automation key, the caller's own request or another manager's */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No such request in this workspace, or the member left it */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Answered already (`access_request_decided`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     portal_list_automation_accounts: {
         parameters: {
             query?: {
@@ -56248,7 +57484,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Not a manager of this workspace, or the member is a service account */
+            /** @description Not a manager of this workspace, the member is a service account, or the workspace has no personal keys (`no_personal_keys`) */
             403: {
                 headers: {
                     [name: string]: unknown;

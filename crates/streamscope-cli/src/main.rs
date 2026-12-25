@@ -241,7 +241,14 @@ enum Command {
     /// a destination against one.
     #[command(subcommand)]
     Network(commands::network::NetworkCommand),
-    /// Ask your administrator for what the sandbox refuses, and see the
+    /// What you have in your workspace, what you do there on your own, and what
+    /// you ask your administrator for.
+    Access {
+        /// Gateway, when several are provisioned (origin or origin#slug).
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Ask your administrator for what you do not have, and see the
     /// answers. Alone, it lists your requests.
     #[command(args_conflicts_with_subcommands = true)]
     Request {
@@ -627,6 +634,7 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
             run_keys::print_key(&client, workspace, form).await
         }
         Command::Network(command) => commands::network::run(command).await,
+        Command::Access { host } => commands::access::run(host).await,
         Command::Request { command, host } => commands::request::run(command, host).await,
         Command::Skills { command } => commands::trusted::skills(command).await,
         Command::Mcp { command } => commands::trusted::mcp(command).await,

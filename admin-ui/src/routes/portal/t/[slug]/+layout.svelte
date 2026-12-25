@@ -55,6 +55,8 @@
         isSystemTenant: false,
         isSuperAdmin: false,
         isManager: (data?.portalWorkspaces ?? []).some((w) => w.role === 'manager'),
+        noPersonalKeys: (data?.portalWorkspaces ?? []).length > 0 && data.portalWorkspaces.every((w) => !w.personal_keys),
+        hasLiveKeys: data?.portalHasLiveKeys ?? false,
         hiddenPages: PAGES.filter((p) => pageHidden(p, data ?? {})),
       }),
       (href) => pthref(slug, href)

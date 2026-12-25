@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { fromAction } from 'svelte/attachments';
   import { focusTrap } from '#lib/actions/focusTrap.js';
 
@@ -7,7 +8,7 @@
     title = 'Confirm',
     message,
     confirmLabel = 'Confirm',
-    cancelLabel = 'Cancel',
+    cancelLabel = m.form_cancel(),
     destructive = false,
     /** If set, the user must type this exact string before the confirm button
      * becomes enabled. Use for high-blast-radius operations (delete tenant,

@@ -115,8 +115,14 @@ pub enum AppError {
     #[error("no upstream to send to: {reason}")]
     Unroutable { reason: &'static str, model: Option<String> },
 
-    #[error("model not found: {0}")]
-    ModelNotFound(String),
+    #[error("model not found: {model}{}", if *ask { crate::auth::ask::model(model) } else { String::new() })]
+    ModelNotFound {
+        model: String,
+        /// The caller is a person, who is told how to ask for it
+        /// ([`crate::auth::UserContext::asks`]). It never says whether the
+        /// model exists.
+        ask: bool,
+    },
 
     /// The request to an upstream could not be BUILT — a stored credential
     /// with a character no header may carry, a malformed URL. It never left
@@ -195,6 +201,9 @@ pub enum AuthError {
     WorkspaceMcpAccessDenied {
         workspace_id: uuid::Uuid,
         virtual_server_id: uuid::Uuid,
+        /// The server's address name, when the caller is a person, who is told
+        /// how to ask for it.
+        ask: Option<String>,
     },
 
     /// The key's workspace does not allow the resolved A2A upstream agent.
@@ -322,8 +331,7 @@ impl AppError {
             // is right for the log line and wrong for the wire: the caller
             // presented a key and learns from the refusal both which workspace
             // it belongs to and the id of a resource it was told it cannot
-            // reach. The MCP surface already answers a bare "forbidden"; this
-            // matches it. The detail is not lost — the variant is logged with
+            // reach. The MCP surface names neither as well. The detail is not lost — the variant is logged with
             // its full `Display` where the decision is made.
             AppError::Auth(
                 AuthError::WorkspaceMcpAccessDenied { .. }
@@ -418,7 +426,7 @@ impl AppError {
                     None => (*reason).to_string(),
                 },
             ),
-            AppError::ModelNotFound(_) => {
+            AppError::ModelNotFound { .. } => {
                 (StatusCode::NOT_FOUND, "model_not_found", self.to_string())
             }
             AppError::EgressRefused(_) => (
@@ -681,7 +689,7 @@ impl AppError {
                 truncate_error_detail(&format!("upstream unreachable ({kind}): {detail}"), 500),
             ),
             AppError::Unroutable { reason, .. } => (502, ErrorCategory::Upstream, (*reason).to_string()),
-            AppError::ModelNotFound(msg) => (404, ErrorCategory::ModelNotFound, msg.clone()),
+            AppError::ModelNotFound { model, .. } => (404, ErrorCategory::ModelNotFound, model.clone()),
             AppError::Internal(msg) => (500, ErrorCategory::Internal, truncate_error_detail(msg, 500)),
             AppError::UpstreamUnbuildable(msg) => (
                 500,
@@ -831,7 +839,7 @@ mod tests {
 
     #[test]
     fn model_not_found_returns_404() {
-        let err = AppError::ModelNotFound("gpt-5".into());
+        let err = AppError::ModelNotFound { model: "gpt-5".into(), ask: false };
         let response = err.into_response();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
@@ -1084,8 +1092,20 @@ mod tests {
     }
 
     #[test]
+    fn a_person_is_told_how_to_ask_for_a_model_and_the_row_keeps_its_name() {
+        let of = |model: &str, ask| AppError::ModelNotFound { model: model.into(), ask };
+        assert_eq!(of("gpt-5", false).to_string(), "model not found: gpt-5");
+        let told = of("gpt-5", true).client_error().message;
+        assert!(told.starts_with("model not found: gpt-5") && told.contains("`ssai request model gpt-5`"), "{told}");
+        assert_eq!(of("gpt-5", true).audit_error_info().2, "gpt-5");
+        // What a shell would read otherwise is not put in a command.
+        let odd = of("x; rm -rf ~", true).to_string();
+        assert!(odd.contains("`ssai request model <name>`"), "{odd}");
+    }
+
+    #[test]
     fn audit_info_model_not_found() {
-        let err = AppError::ModelNotFound("gpt-5".into());
+        let err = AppError::ModelNotFound { model: "gpt-5".into(), ask: false };
         let (status, cat, _) = err.audit_error_info();
         assert_eq!(status, 404);
         assert_eq!(cat.as_str(), "model_not_found");

@@ -223,8 +223,8 @@ describe('the workspace query', () => {
 
 describe('the portal workspace', () => {
 	const MEMBERS = [
-		{ id: W1, name: 'one', role: 'member', shares_with_members: false },
-		{ id: W2, name: 'two', role: 'manager', shares_with_members: true },
+		{ id: W1, name: 'one', role: 'member', shares_with_members: false, personal_keys: true },
+		{ id: W2, name: 'two', role: 'manager', shares_with_members: true, personal_keys: true },
 	];
 
 	it('a_remembered_membership_is_kept_else_the_first_one_is_taken', () => {

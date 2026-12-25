@@ -214,7 +214,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
     let catalog = api.quickstart_clients(workspace.id).await?;
     if catalog.clients.is_empty() {
         bail!(
-            "the workspace {:?} is offered no client — ask your administrator to offer one on its Portal & clients profile",
+            "the workspace {:?} is offered no client — ask your administrator for one: ssai request client <name>",
             workspace.name
         );
     }
@@ -273,9 +273,10 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
         for c in &args.clients {
             let Some(summary) = catalog.clients.iter().find(|x| &x.id == c) else {
                 bail!(
-                    "the workspace {:?} is offered no client {c:?} — available: {}",
+                    "the workspace {:?} is offered no client {c:?} — available: {}. To ask for it: ssai request client {}",
                     workspace.name,
-                    catalog.clients.iter().map(|x| x.id.clone()).collect::<Vec<_>>().join(", ")
+                    catalog.clients.iter().map(|x| x.id.clone()).collect::<Vec<_>>().join(", "),
+                    crate::sandbox::trust::plain(c)
                 );
             };
             if !summary.compatible {
@@ -2222,7 +2223,7 @@ pub(crate) fn local_command_notes(command: &str, windows: bool) -> Vec<&'static 
 /// any other error as it came.
 pub(crate) fn disabled_by_admin(e: anyhow::Error, client: &str) -> anyhow::Error {
     if crate::api::error_code(&e) == Some(crate::api::CLIENT_DISABLED) {
-        anyhow::anyhow!("{client} is disabled by your administrator — it is not offered to this workspace")
+        anyhow::anyhow!("{client} is disabled by your administrator — it is not offered to this workspace. To ask for it: ssai request client {client}")
     } else {
         e
     }
@@ -2819,10 +2820,10 @@ fn resolve_provider(
     }
     match candidates.len() {
         0 if want_byok => bail!(
-            "no BYOK provider is granted to your workspace — ask your admin to grant one \
-             (e.g. \"Anthropic Pass-through\"), or use --mode {client_id}=gateway"
+            "no BYOK provider is granted to your workspace — ask your administrator for one by its name \
+             (ssai request model \"Anthropic Pass-through\"), or use --mode {client_id}=gateway"
         ),
-        0 => bail!("no LLM provider is granted to your workspaces — ask your admin"),
+        0 => bail!("no LLM provider is granted to your workspaces — ask your administrator for the model you need: ssai request model <name>"),
         1 => Ok(candidates[0].id),
         _ if yes => bail!(
             "several {kind} providers are granted — pick one with --provider {client_id}=<provider>: {}",

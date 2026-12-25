@@ -6,6 +6,7 @@
 //! - **edge nodes**: the edge node registry (the edge protocol itself is `edge_v2`)
 
 pub mod a2a;
+pub mod access_level;
 pub mod access_requests;
 pub mod activity;
 pub mod admin_audit;
@@ -42,7 +43,9 @@ pub mod oauth_common;
 pub mod oauth_error;
 pub mod oidc_rp;
 pub mod notifications_feed;
+pub mod personal_keys;
 pub mod portal;
+pub mod portal_access;
 pub mod portal_auth;
 pub mod portal_home;
 pub mod portal_view;
@@ -1122,6 +1125,17 @@ pub enum ApiErrorCode {
     SkillBlockExists,
     /// The local MCP server is blocked already. Append-only.
     McpLocalBlockExists,
+    /// "No personal keys" without the sandbox at `enforce`. Append-only.
+    PersonalKeysNeedEnforce,
+    /// A person's key where the workspace has none. Append-only.
+    NoPersonalKeys,
+    /// Personal keys are revoked together only where none can be made.
+    /// Append-only.
+    PersonalKeysAllowed,
+    /// The key of the request was taken: it is shown once. Append-only.
+    AccessRequestKeyCollected,
+    /// A manager gives no more than the whole workspace has. Append-only.
+    AccessRequestAbovePool,
 }
 
 /// Structured error response body matching the proxy's `ErrorResponse` format.
@@ -3378,6 +3392,8 @@ pub fn portal_router() -> Router<Arc<AdminState>> {
         // --- CLI client provisioning (bundle = raw templates + typed placeholders) ---
         .route("/provision/actions/bundle", post(provision::bundle))
         .route("/client-access", get(provision::client_access))
+        .route("/access", get(portal_access::my_access))
+        .route("/access/actions/report-network-profile", post(portal_access::report_network_profile))
         .route("/run-keys/actions/issue", post(run_keys::create_run_key))
         .route("/skills/approved-files", get(skills_mcp_profiles::approved_files))
         // --- What the caller asks their administrators for ---
@@ -3385,6 +3401,7 @@ pub fn portal_router() -> Router<Arc<AdminState>> {
         .route("/access-requests/actions/request-skill", post(access_requests::request_skill))
         .route("/access-requests/actions/mark-seen", post(access_requests::mark_seen))
         .route("/access-requests/{id}/actions/withdraw", post(access_requests::withdraw))
+        .route("/access-requests/{id}/actions/collect-key", post(access_requests::collect_key))
         // --- Workspace manager (elevated workspace role) ---
         .route(
             "/workspaces/{id}/members",
@@ -3412,6 +3429,9 @@ pub fn portal_router() -> Router<Arc<AdminState>> {
                 .delete(portal_manager::remove_member_exception),
         )
         .route("/workspaces/{id}/my-limits", get(portal::my_limits))
+        .route("/workspaces/{id}/access-requests", get(access_requests::list_for_manager))
+        .route("/workspaces/{id}/access-requests/{rid}/actions/approve", post(access_requests::approve_as_manager))
+        .route("/workspaces/{id}/access-requests/{rid}/actions/decline", post(access_requests::decline_as_manager))
         // --- Workspace automation accounts + portal `ak-` keys (manager only) ---
         .route(
             "/workspaces/{id}/automation-accounts",

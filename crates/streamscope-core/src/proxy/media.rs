@@ -1582,7 +1582,7 @@ async fn media_handler_inner(
     let upstream_target = match all_targets.first() {
         Some(t) => t.clone(),
         None => {
-            let e = AppError::ModelNotFound("no upstream target available for media".into());
+            let e = AppError::ModelNotFound { model: "no upstream target available for media".into(), ask: false };
             send_media_error_audit(&state, &err_ctx, &e).await;
             state.proxy_stats.inc_errors();
             return Err(e);
@@ -2459,7 +2459,7 @@ async fn catchall_handler_inner(
                 ?refusal,
                 "forwarded path refused"
             );
-            let e = AppError::ModelNotFound(format!("{reason}: {canonical_path}"));
+            let e = AppError::ModelNotFound { model: format!("{reason}: {canonical_path}"), ask: false };
             send_catchall_error_audit(&state, &err_ctx, &e).await;
             state.proxy_stats.inc_errors();
             return Err(e);

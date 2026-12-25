@@ -5,6 +5,7 @@
   import { extractError, extractErrorCode, fetchAllPages } from '#lib/api-helpers.js';
   import { portalScope, resolvePortalWorkspace } from '#lib/scope.svelte.js';
   import CodeSnippet from '#lib/components/CodeSnippet.svelte';
+  import AccessNote from '#lib/components/portal/AccessNote.svelte';
   import Callout from '#lib/components/Callout.svelte';
   import McpConnectBanner from '#lib/components/portal/McpConnectBanner.svelte';
   import SandboxRunHelp from '#lib/components/portal/SandboxRunHelp.svelte';
@@ -303,6 +304,9 @@
   }
 
   /** A configuration is on screen for a workspace the header has since left. */
+  // The web wizard writes a config around a personal key: where the header
+  // workspace has none, only the CLI sets a tool up.
+  const wizardOffered = $derived(workspaces.find((w) => w.id === headerWorkspaceId)?.personal_keys !== false);
   const switchedAway = $derived(!!rendered && membershipsLoaded && headerWorkspaceId !== wizardWorkspaceId);
 
   /** Move the wizard to the header's workspace, unless a render is in flight
@@ -908,26 +912,28 @@
 <div class="space-y-1">
   <h1 class="text-2xl font-bold text-(--text-primary)">{m.portal_qs_heading()}</h1>
   <p class="text-sm text-(--text-secondary)">
-    {m.portal_qs_intro()}
+    {wizardOffered ? m.portal_qs_intro() : m.portal_qs_intro_cli()}
   </p>
 </div>
 
-<Tabs
-  class="mt-4"
-  tabs={[
-    { id: 'cli', label: m.portal_qs_tab_cli() },
-    { id: 'wizard', label: m.portal_qs_tab_wizard() },
-  ]}
-  active={setupTab}
-  onchange={(t) => (setupTab = t as SetupTab)}
-/>
+{#if wizardOffered}
+  <Tabs
+    class="mt-4"
+    tabs={[
+      { id: 'cli', label: m.portal_qs_tab_cli() },
+      { id: 'wizard', label: m.portal_qs_tab_wizard() },
+    ]}
+    active={setupTab}
+    onchange={(t) => (setupTab = t as SetupTab)}
+  />
+{/if}
 
 <!-- Both setups write the same MCP servers, so the banner is above both. -->
 {#if !loading && !loadError && serversNeedingConnection(allVirtualServers).length > 0}
   <div class="mt-6"><McpConnectBanner {slug} servers={serversNeedingConnection(allVirtualServers)} /></div>
 {/if}
 
-{#if setupTab === 'cli'}
+{#if setupTab === 'cli' || !wizardOffered}
   <div class="mt-6 space-y-6 max-w-3xl" data-testid="cli-setup-panel">
     <p class="text-sm text-(--text-secondary)">
       {m.portal_qs_cli_intro_pre()} <span class="font-mono text-(--text-primary)">ssai</span> {m.portal_qs_cli_intro_post()}<!-- i18n-ok: CLI command name -->
@@ -1029,7 +1035,7 @@
   {#if step === 'client' && clientsLoading}
     <div class="text-sm text-(--text-secondary)">{m.portal_qs_loading()}</div>
   {:else if step === 'client' && clients.length === 0}
-    <div class="text-sm text-(--text-secondary)" data-testid="qs-no-clients">{m.portal_qs_no_clients()}</div>
+    <div data-testid="qs-no-clients"><AccessNote text={m.portal_note_clients()} kind="client" workspaceId={portalScope.activeWorkspace} /></div>
   {:else if step === 'client'}
     <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3" data-testid="qs-client-grid">
       {#each clients as c (c.id)}

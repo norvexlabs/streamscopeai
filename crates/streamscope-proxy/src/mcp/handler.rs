@@ -688,6 +688,7 @@ fn resolve_addressed_vs(
         return Err(AppError::Auth(AuthError::WorkspaceMcpAccessDenied {
             workspace_id: ctx.workspace_id,
             virtual_server_id: vs.id,
+            ask: (!foreign && ctx.asks()).then(|| slug.to_string()),
         }));
     }
     Ok(vs.id)
@@ -1337,7 +1338,7 @@ async fn serve_get_channel(
         Ok(id) => id,
         Err(e) => {
             let (status, wire_message, audit_detail) = auth_error_for_response(&e);
-            let mut resp = error_response(status, RpcId::Null, AUTH_REQUIRED, wire_message);
+            let mut resp = error_response(status, RpcId::Null, AUTH_REQUIRED, &wire_message);
             if path_key.is_none()
                 && status == StatusCode::UNAUTHORIZED
                 && super::spec_oauth::slug_has_oauth_enabled(&state.app, &slug)
@@ -1711,7 +1712,7 @@ pub async fn mcp_handler(
         Ok(id) => id,
         Err(e) => {
             let (status, wire_message, audit_detail) = auth_error_for_response(&e);
-            let mut resp = error_response(status, RpcId::Null, AUTH_REQUIRED, wire_message);
+            let mut resp = error_response(status, RpcId::Null, AUTH_REQUIRED, &wire_message);
             // When the addressed VS has spec-OAuth enabled, attach RFC 9728
             // `WWW-Authenticate` so the client can discover our authorization
             // server. Otherwise keep the plain JSON-RPC body.
@@ -1808,7 +1809,7 @@ pub async fn mcp_fwd_handler(
         Ok(id) => id,
         Err(e) => {
             let (status, wire_message, audit_detail) = auth_error_for_response(&e);
-            let resp = error_response(status, RpcId::Null, AUTH_REQUIRED, wire_message);
+            let resp = error_response(status, RpcId::Null, AUTH_REQUIRED, &wire_message);
             emit_unauthenticated_audit(
                 &state,
                 request_id,
@@ -10551,14 +10552,16 @@ fn fwd_mount_required_message(slug: &str) -> String {
 /// distinguish "key exists but wrong family" from "invalid key" /
 /// "revoked" / "expired" / "missing header"; the fine-grained reason is
 /// captured separately on the audit row.
-fn auth_error_for_response(e: &AppError) -> (StatusCode, &'static str, String) {
+fn auth_error_for_response(e: &AppError) -> (StatusCode, String, String) {
     // Workspace-allowlist denials are a genuine 403 (the server exists, this
     // workspace just can't reach it); everything else stays a generic 401 so a
     // probing client can't distinguish a wrong/non-existent key.
+    if let AppError::Auth(AuthError::WorkspaceMcpAccessDenied { ask, .. }) = e {
+        let ask = ask.as_deref().map(streamscope_core::auth::ask::mcp_server).unwrap_or_default();
+        let told = format!("this key's workspace does not have this MCP server{ask}");
+        return (StatusCode::FORBIDDEN, told, "workspace access denied".to_string());
+    }
     let (status, wire_message, audit_detail) = match e {
-        AppError::Auth(AuthError::WorkspaceMcpAccessDenied { .. }) => {
-            (StatusCode::FORBIDDEN, "forbidden", "workspace access denied")
-        }
         AppError::Auth(AuthError::AttestationRequired(_)) => (
             StatusCode::FORBIDDEN,
             "this workspace only accepts requests from a sandboxed run: start your client with `ssai run`",
@@ -10595,7 +10598,7 @@ fn auth_error_for_response(e: &AppError) -> (StatusCode, &'static str, String) {
         ),
         _ => (StatusCode::UNAUTHORIZED, "unauthorized", "unauthorized"),
     };
-    (status, wire_message, audit_detail.to_string())
+    (status, wire_message.to_string(), audit_detail.to_string())
 }
 
 /// What an MCP request whose final answer carries the recorded error (its

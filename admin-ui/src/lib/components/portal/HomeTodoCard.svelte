@@ -21,6 +21,7 @@
       case 'key': return { icon: 'key', tone: t.expired ? 'error' : 'warning' };
       case 'mcp': return { icon: 'lock', tone: 'warning' };
       case 'answers': return { icon: 'bell', tone: 'info' };
+      case 'member_requests': return { icon: 'users', tone: 'info' };
       case 'cli': return { icon: 'desktop', tone: 'warning' };
     }
   }
@@ -58,6 +59,9 @@
           {:else if t.kind === 'answers'}
             <span class="flex-1 min-w-0 text-(--text-primary)">{m.portal_home_todo_answers({ count: t.count })}</span>
             <a href={pthref(slug, '/portal/access-requests')} class={linkClass} data-testid="home-todo-answers-link">{m.portal_home_todo_answers_action()}</a>
+          {:else if t.kind === 'member_requests'}
+            <span class="flex-1 min-w-0 text-(--text-primary)">{m.portal_home_todo_member_requests({ workspace: t.workspace, count: t.count })}</span>
+            <a href={pthref(slug, '/portal/team')} class={linkClass} data-testid="home-todo-member-requests-link">{m.portal_home_todo_member_requests_action()}</a>
           {:else}
             <span class="flex-1 min-w-0 text-(--text-primary)" data-host={t.host}>
               {m.portal_home_todo_cli({ host: t.host, version: t.version, latest: t.latest })}

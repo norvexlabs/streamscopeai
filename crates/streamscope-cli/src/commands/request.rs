@@ -10,11 +10,12 @@ use std::io::IsTerminal;
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use streamscope_client_templates::destination::{Destination, DestinationSet, Reach};
+use streamscope_client_templates::network_profile::ProfileDocument;
 use streamscope_client_templates::skill;
 
 use crate::api::{
-    AccessRequest, AccessRequestContent, AccessRequestStatus, ApiClient, CreateAccessRequest, OwnRequests, RequestedLaunch,
-    RequestedVariable,
+    AccessRequest, AccessRequestContent, AccessRequestStatus, ApiClient, CreateAccessRequest, LimitMetric, OwnRequests,
+    RequestedLaunch, RequestedVariable,
 };
 use crate::commands::session::{ask_text, confirm_no, pick_many_ticked, Choice};
 use crate::commands::trusted;
@@ -65,6 +66,52 @@ pub enum RequestCommand {
         #[command(flatten)]
         how: How,
     },
+    /// Ask for a model, or for the provider that has it.
+    Model {
+        /// As you know it. `ssai` cannot tell you whether it exists here.
+        name: String,
+        #[command(flatten)]
+        how: How,
+    },
+    /// Ask for a remote MCP server (a local one: `ssai request mcp`).
+    Server {
+        /// Its name, or its address.
+        name: String,
+        #[command(flatten)]
+        how: How,
+    },
+    /// Ask for an AI client your workspace does not offer.
+    Client {
+        name: String,
+        #[command(flatten)]
+        how: How,
+    },
+    /// Ask to offer a network profile of yours to everyone in your workspace.
+    NetworkProfile {
+        /// A profile of your `network.json`, or `project:<name>`.
+        name: String,
+        #[command(flatten)]
+        how: How,
+    },
+    /// Ask for another value of one of your limits in this workspace.
+    Limit {
+        #[arg(value_enum)]
+        limit: LimitMetric,
+        /// The value you ask for.
+        amount: f64,
+        #[command(flatten)]
+        how: How,
+    },
+    /// Ask for an account and a key for a program: a pipeline, a nightly job.
+    Key {
+        /// What the program is called.
+        name: String,
+        /// How many days the key works, from when you take it.
+        #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u16).range(1..=365))]
+        days: u16,
+        #[command(flatten)]
+        how: How,
+    },
     /// Take back a request that has no answer yet.
     Withdraw {
         /// Its number in `ssai request`, or its id.
@@ -88,11 +135,17 @@ pub struct How {
 }
 
 impl How {
-    /// The reason and the developer's word, after they saw what is sent.
-    fn settle(&self) -> Result<String> {
-        let reason = self.reason.as_deref().unwrap_or_default().trim().to_string();
+    /// The reason and the developer's word, after they saw what is sent. With
+    /// `why`, the reason is asked for when it is not given.
+    fn settle(&self, why: bool) -> Result<String> {
+        let mut reason = self.reason.as_deref().unwrap_or_default().trim().to_string();
         if !reason.is_empty() {
             valid_reason(&reason).map_err(anyhow::Error::msg)?;
+        } else if why {
+            if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+                bail!("say why with --reason \"...\": your administrator reads it");
+            }
+            reason = ask_text("Why do you need it?", "clone the shared library", valid_reason)?;
         }
         if !self.yes {
             if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
@@ -137,7 +190,7 @@ pub async fn run(command: Option<RequestCommand>, host: Option<String>) -> Resul
             for (path, bytes) in &files {
                 println!("  {}  {} bytes", plain(path), bytes.len());
             }
-            let reason = how.settle()?;
+            let reason = how.settle(false)?;
             api.request_skill(target.workspace_id, &reason, zip).await?;
             sent();
             Ok(())
@@ -165,11 +218,38 @@ pub async fn run(command: Option<RequestCommand>, host: Option<String>) -> Resul
                 println!("  with the variables {} (their values are not sent)", names.join(", "));
             }
             println!("Your administrator reads this line: it must hold no password or token.");
-            let reason = how.settle()?;
-            let content = AccessRequestContent::LocalServer { name, launch };
-            api.create_access_request(&CreateAccessRequest { workspace_id: target.workspace_id, content, reason }).await?;
-            sent();
-            Ok(())
+            send(&target, &api, AccessRequestContent::LocalServer { name, launch }, how.settle(false)?).await
+        }
+        Some(RequestCommand::Model { name, how }) => {
+            by_name(host, how, false, format!("You ask for the model {}.", plain(&name)), AccessRequestContent::Model { name }).await
+        }
+        Some(RequestCommand::Server { name, how }) => {
+            let shown = format!(
+                "You ask for the remote MCP server {}.\nYour administrator reads this line: it must hold no password or token.",
+                plain(&name)
+            );
+            by_name(host, how, true, shown, AccessRequestContent::McpServer { name }).await
+        }
+        Some(RequestCommand::Client { name, how }) => {
+            by_name(host, how, false, format!("You ask for the client {}.", plain(&name)), AccessRequestContent::Client { name }).await
+        }
+        Some(RequestCommand::Limit { limit, amount, how }) => {
+            let content = AccessRequestContent::Limit { metric: limit, amount };
+            by_name(host, how, false, format!("You ask for {}, for yourself.", in_short(&content)), content).await
+        }
+        Some(RequestCommand::Key { name, days, how }) => {
+            let shown = format!(
+                "You ask for an account for {}, with a key that works for {}.\nOnce approved, you take the key in the portal, under Access requests: it is shown once.",
+                plain(&name),
+                in_days(days)
+            );
+            by_name(host, how, true, shown, AccessRequestContent::AutomationKey { name, days }).await
+        }
+        Some(RequestCommand::NetworkProfile { name, how }) => {
+            let (target, api) = open(how.host.as_deref().or(host.as_deref())).await?;
+            let (name, document) = super::network::to_share(&target.access, &target.host_key, &name)?;
+            print!("{}", profile_text(&name, &document));
+            send(&target, &api, AccessRequestContent::NetworkProfile { name, document }, how.settle(true)?).await
         }
         Some(RequestCommand::Network { destinations, last, profile, reason, yes, host: at }) => {
             let (target, api) = open(at.or(host).as_deref()).await?;
@@ -182,33 +262,42 @@ pub async fn run(command: Option<RequestCommand>, host: Option<String>) -> Resul
             };
             let entries = canonical(&entries)?;
             print!("{}", shown(&entries));
-            let attended = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-            let reason = match reason {
-                Some(r) => {
-                    valid_reason(r.trim()).map_err(anyhow::Error::msg)?;
-                    r.trim().to_string()
-                }
-                None if attended => ask_text("Why do you need it?", "clone the shared library", valid_reason)?,
-                None => bail!("say why with --reason \"...\": your administrator reads it"),
-            };
-            if !yes {
-                if !attended {
-                    bail!("not at a terminal: add --yes to send it");
-                }
-                if !confirm_no("Send this request to your administrator?")? {
-                    bail!("not sent");
-                }
-            }
-            let body = CreateAccessRequest {
-                workspace_id: target.workspace_id,
-                content: AccessRequestContent::Network { entries, network_profile },
-                reason,
-            };
-            api.create_access_request(&body).await?;
-            sent();
-            Ok(())
+            let reason = How { reason, yes, host: None }.settle(true)?;
+            send(&target, &api, AccessRequestContent::Network { entries, network_profile }, reason).await
         }
     }
+}
+
+/// Ask for something by its name alone. Whether it exists is not said: the
+/// gateway takes any name.
+async fn by_name(host: Option<String>, how: How, why: bool, shown: String, content: AccessRequestContent) -> Result<()> {
+    let (target, api) = open(how.host.as_deref().or(host.as_deref())).await?;
+    println!("{shown}");
+    send(&target, &api, content, how.settle(why)?).await
+}
+
+async fn send(target: &super::run::WorkspaceTarget, api: &ApiClient, content: AccessRequestContent, reason: String) -> Result<()> {
+    api.create_access_request(&CreateAccessRequest { workspace_id: target.workspace_id, content, reason }).await?;
+    sent();
+    Ok(())
+}
+
+/// A network profile, as the developer sees what they send of it.
+fn profile_text(name: &str, document: &ProfileDocument) -> String {
+    let mut out = format!("You ask to offer this network profile to everyone in your workspace, as {}:\n", plain(name));
+    let base = document.extends.as_deref();
+    out += &format!("  builds on {}\n", base.map_or("no other profile".to_string(), plain));
+    for (what, names) in [
+        ("allows the list", &document.allow_lists),
+        ("blocks the list", &document.block_lists),
+        ("allows", &document.allow),
+        ("blocks", &document.block),
+    ] {
+        for n in names {
+            out += &format!("  {what} {}{}\n", plain(n), if what == "allows" { reach_note(n) } else { "" });
+        }
+    }
+    out
 }
 
 fn sent() {
@@ -267,9 +356,20 @@ fn in_short(content: &AccessRequestContent) -> String {
             }
         }
         AccessRequestContent::Skill { name } => format!("the skill {}", plain(name)),
-        AccessRequestContent::LocalServer { name, .. } => format!("the MCP server {}", plain(name)),
+        AccessRequestContent::LocalServer { name, .. } | AccessRequestContent::McpServer { name } => {
+            format!("the MCP server {}", plain(name))
+        }
+        AccessRequestContent::Model { name } => format!("the model {}", plain(name)),
+        AccessRequestContent::Client { name } => format!("the client {}", plain(name)),
+        AccessRequestContent::NetworkProfile { name, .. } => format!("the network profile {}", plain(name)),
+        AccessRequestContent::Limit { metric, amount } => format!("{amount} as your {}", metric.label()),
+        AccessRequestContent::AutomationKey { name, .. } => format!("an automation key for {}", plain(name)),
         AccessRequestContent::Other => "something this ssai does not know".to_string(),
     }
+}
+
+fn in_days(days: u16) -> String {
+    format!("{days} day{}", if days == 1 { "" } else { "s" })
 }
 
 fn may_ask(item: &Item) -> Result<()> {
@@ -294,7 +394,11 @@ fn launch_of(server: &FoundServer) -> Result<RequestedLaunch> {
             args: l.args.clone(),
             env: l.variables().map(|name| RequestedVariable { name: name.to_string() }).collect(),
         }),
-        Starts::Remote { .. } => bail!("{} runs on another computer: ask your administrator to add it to the gateway", plain(&server.name)),
+        Starts::Remote { .. } => bail!(
+            "{} runs on another computer: ask for it on the gateway with `ssai request server {}`",
+            plain(&server.name),
+            plain(&server.name)
+        ),
         Starts::Script(_) => bail!("{} is a script, which cannot be approved: put its settings in crush.json", plain(&server.name)),
         Starts::Unread(why) => bail!("{} cannot be read: {}", plain(&server.name), plain(why)),
     }
@@ -413,6 +517,12 @@ fn asked_for(content: &AccessRequestContent) -> String {
         AccessRequestContent::LocalServer { name, launch } => {
             format!("MCP server {}: {}", plain(name), trusted::whole_line(&launch.command, &launch.args))
         }
+        AccessRequestContent::Model { name } => format!("model {}", plain(name)),
+        AccessRequestContent::McpServer { name } => format!("remote MCP server {}", plain(name)),
+        AccessRequestContent::Client { name } => format!("client {}", plain(name)),
+        AccessRequestContent::NetworkProfile { name, .. } => format!("network profile {}", plain(name)),
+        AccessRequestContent::Limit { metric, amount } => format!("{}: {amount}", metric.label()),
+        AccessRequestContent::AutomationKey { name, days } => format!("automation key for {}, {}", plain(name), in_days(*days)),
         AccessRequestContent::Other => "something this ssai does not know (update it: ssai update)".to_string(),
     }
 }
@@ -421,7 +531,9 @@ fn list_text(all: &[AccessRequest]) -> String {
     if all.is_empty() {
         return "You asked for nothing in this workspace yet.\n\
                 `ssai request network <host>` asks for a destination the sandbox refuses,\n\
-                `ssai request skill <name>` for a skill, `ssai request mcp <name>` for a local MCP server.\n"
+                `ssai request skill <name>` for a skill, `ssai request mcp <name>` for a local MCP server,\n\
+                `ssai request model <name>` for a model, `ssai request server <name>` for a remote MCP server.\n\
+                `ssai request --help` lists the others.\n"
             .to_string();
     }
     let mut out = String::new();
@@ -435,6 +547,9 @@ fn list_text(all: &[AccessRequest]) -> String {
         ));
         if !r.answer.is_empty() {
             out.push_str(&format!("     answer: {}\n", plain(&r.answer)));
+        }
+        if r.key_ready {
+            out.push_str("     its key waits for you in the portal, under Access requests\n");
         }
     }
     if all.iter().any(|r| r.status == AccessRequestStatus::Approved) {
@@ -489,6 +604,19 @@ mod tests {
         assert_eq!(of(serde_json::json!({"kind": "network", "entries": ["a.x", "b.x", "c.x", "d.x"]})), "a.x, b.x, c.x and 1 more");
         assert_eq!(of(serde_json::json!({"kind": "skill", "name": "p\u{7}df"})), "the skill p\\u{7}df");
         assert_eq!(of(serde_json::json!({"kind": "local_server", "name": "db"})), "the MCP server db");
+        for (kind, said) in [
+            ("model", "the model x"),
+            ("mcp_server", "the MCP server x"),
+            ("client", "the client x"),
+            ("network_profile", "the network profile x"),
+        ] {
+            assert_eq!(of(serde_json::json!({"kind": kind, "name": "x"})), said);
+        }
+        assert_eq!(
+            of(serde_json::json!({"kind": "limit", "metric": "tokens_per_minute", "amount": 200000.0})),
+            "200000 as your tokens per minute"
+        );
+        assert_eq!(of(serde_json::json!({"kind": "automation_key", "name": "x", "days": 9})), "an automation key for x");
     }
 
     #[test]
@@ -497,6 +625,30 @@ mod tests {
         let ids = |reads| news(&all, reads).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
         assert_eq!(ids(true), [all[0].id, all[3].id]);
         assert!(ids(false).is_empty());
+    }
+
+    #[test]
+    fn a_shared_profile_is_shown_whole_before_it_is_sent() {
+        let document = serde_json::from_value(serde_json::json!({
+            "extends": "workspace", "allow_lists": ["company-git"], "block_lists": ["paste-sites"],
+            "allow": ["*.example.com"], "block": ["bad.example"],
+        }))
+        .unwrap();
+        let text = profile_text("deploy", &document);
+        for line in ["as deploy:", "builds on workspace", "allows the list company-git", "blocks the list paste-sites", "blocks bad.example"] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+        assert!(text.contains("allows *.example.com  (every name under it)"), "{text}");
+    }
+
+    #[test]
+    fn a_key_that_waits_is_said_until_it_is_taken() {
+        let mut r = request("approved", "");
+        r.content = AccessRequestContent::AutomationKey { name: "nightly".into(), days: 1 };
+        assert!(!list_text(std::slice::from_ref(&r)).contains("waits for you"));
+        r.key_ready = true;
+        let text = list_text(&[r]);
+        assert!(text.contains("automation key for nightly, 1 day\n") && text.contains("waits for you in the portal"), "{text}");
     }
 
     #[test]

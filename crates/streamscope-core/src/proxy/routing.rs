@@ -859,7 +859,7 @@ pub fn resolve_all_upstreams(
         if let Some(pt) = select_byok_passthrough(&user.byok_passthrough, protocol, origin_host) {
             return settle_sign_in(vec![build_passthrough_target(pt, model)], Some(protocol));
         }
-        return Err(AppError::ModelNotFound(model.to_string()));
+        return Err(AppError::ModelNotFound { model: model.to_string(), ask: user.asks() });
     }
 
     settle_sign_in(collect_targets(models, user, credentials, endpoints, lb_counters, affinity)?, Some(protocol))
@@ -1085,7 +1085,7 @@ pub fn resolve_all_upstreams_by_model(
         if let Some(pt) = select_byok_passthrough(&user.byok_passthrough, protocol, origin_host) {
             return settle_sign_in(vec![build_passthrough_target(pt, model)], None);
         }
-        return Err(AppError::ModelNotFound(model.to_string()));
+        return Err(AppError::ModelNotFound { model: model.to_string(), ask: user.asks() });
     }
 
     settle_sign_in(collect_targets(models, user, credentials, endpoints, lb_counters, affinity)?, None)
@@ -1873,7 +1873,7 @@ mod tests {
         // credential the client sent is unknown, so neither the override nor a
         // pass-through receives it.
         let err = resolve(None).unwrap_err();
-        assert_matches!(err, AppError::ModelNotFound(_));
+        assert_matches!(err, AppError::ModelNotFound { .. });
         // The shape the snapshot builds: a `vk-` key bound to ONE pass-through,
         // carrying its override. No doubt without a host, so the override
         // serves; a host naming another provider is refused outright — the
@@ -1885,11 +1885,11 @@ mod tests {
         assert_eq!(t[0].url, "http://on-prem:8000");
         let err = resolve_all_upstreams(&request, &single, &cache, &lb, None, crate::api::sse::ApiVersion::ChatCompletions, Some("api.deepseek.com"), &table)
             .unwrap_err();
-        assert_matches!(err, AppError::ModelNotFound(_));
+        assert_matches!(err, AppError::ModelNotFound { .. });
 
         // A host the key holds no pass-through for reaches nothing.
         let err = resolve(Some("api.example.com")).unwrap_err();
-        assert_matches!(err, AppError::ModelNotFound(_));
+        assert_matches!(err, AppError::ModelNotFound { .. });
 
         // A key that forwards no client credential (`sk-`) has nothing at risk:
         // the origin host does not take its keyless route away.
@@ -2222,7 +2222,7 @@ mod tests {
         let lb = make_lb_counters();
 
         let err = resolve_upstream(&request, &user, &cache, &lb, None, crate::api::sse::ApiVersion::ChatCompletions, None, &served(&[UPSTREAM])).unwrap_err();
-        assert_matches!(err, AppError::ModelNotFound(_));
+        assert_matches!(err, AppError::ModelNotFound { .. });
     }
 
     #[tokio::test]
@@ -2337,7 +2337,7 @@ mod tests {
         let lb = make_lb_counters();
 
         let err = resolve_all_upstreams(&request, &user, &cache, &lb, None, crate::api::sse::ApiVersion::ChatCompletions, None, &crate::config::endpoints::EndpointTable::default()).unwrap_err();
-        assert_matches!(err, AppError::ModelNotFound(_));
+        assert_matches!(err, AppError::ModelNotFound { .. });
     }
 
     #[tokio::test]

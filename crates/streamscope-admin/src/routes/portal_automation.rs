@@ -163,70 +163,61 @@ pub async fn create_automation_account(
         return Err(ApiError::bad_request("name is required").code(ApiErrorCode::ValidationFailed));
     }
 
-    // The address is always derived, never the manager's to choose: it shares
+    let tenant_uuid = db.tenant_uuid();
+    let failed = |e: sqlx::Error| {
+        tracing::error!("create automation account: {e}");
+        ApiError::internal("failed to create automation account")
+    };
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    let made = make_account(&mut tx, tenant_uuid, workspace_id, &name, "manager").await?;
+    tx.commit().await.map_err(failed)?;
+    Ok((StatusCode::CREATED, Json(made)))
+}
+
+/// Make an automation account of the workspace with `role` in it, in the
+/// caller's transaction.
+pub(super) async fn make_account(
+    tx: &mut crate::db::tenant::Scoped,
+    tenant_id: Uuid,
+    workspace_id: Uuid,
+    name: &str,
+    role: &'static str,
+) -> Result<ServiceAccountResponse, ApiError> {
+    let failed = |e: sqlx::Error| {
+        tracing::error!("create automation account: {e}");
+        ApiError::internal("failed to create automation account")
+    };
+    // The address is always derived, never the caller's to choose: it shares
     // the people's unique key, and one equal to a colleague's would refuse that
     // person's first sign-in.
     let slug: String = sqlx::query_scalar("SELECT slug FROM tenants WHERE id = $1")
-        .bind(db.tenant_uuid())
-        .fetch_optional(db.conn())
+        .bind(tenant_id)
+        .fetch_one(&mut *tx)
         .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "tenant".to_string());
-    let local = slugify(&name);
+        .map_err(failed)?;
+    let local = slugify(name);
     let local = if local.is_empty() { "account".to_string() } else { local };
     let ws_short = workspace_id.simple().to_string();
     let base = format!("svc-{local}-{}", &ws_short[..8]);
     let email = format!("{base}@{slug}.service");
     // A name whose address is taken gets another one: two names can share their
     // ASCII form, and a removed account keeps its row and so its address.
-    let taken: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE email = $1 AND tenant_id = $2)")
-            .bind(&email)
-            .bind(db.tenant_uuid())
-            .fetch_one(db.conn())
-            .await
-            .map_err(|e| {
-                tracing::error!("create automation account email check: {e}");
-                ApiError::internal("failed to validate email")
-            })?;
-    let email = if taken {
-        format!("{base}-{}@{slug}.service", &Uuid::new_v4().simple().to_string()[..8])
-    } else {
-        email
-    };
-
-    // Create the principal and make it a MANAGER of this workspace, atomically.
-    let tenant_uuid = db.tenant_uuid();
-    let mut tx = db.conn().begin().await.map_err(|e| {
-        tracing::error!("create automation account begin tx: {e}");
-        ApiError::internal("failed to create automation account")
-    })?;
-    let user_id = create_service_account(&mut tx, tenant_uuid, &email, &name, Some(workspace_id))
+    let taken: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE email = $1 AND tenant_id = $2)")
+        .bind(&email)
+        .bind(tenant_id)
+        .fetch_one(&mut *tx)
         .await
-        .map_err(|e| {
-            // A concurrent create can pass the check above and lose here.
-            if super::is_unique_violation(&e) {
-                return ApiError::conflict("an account with that address was just created: try again", ApiErrorCode::UserEmailTaken);
-            }
-            tracing::error!("create automation account: {e}");
-            ApiError::internal("failed to create automation account")
-        })?;
-    ensure_workspace_membership_role(&mut tx, tenant_uuid, user_id, workspace_id, "manager")
-        .await
-        .map_err(|e| {
-            tracing::error!("create automation account membership: {e}");
-            ApiError::internal("failed to grant workspace authority")
-        })?;
-    tx.commit().await.map_err(|e| {
-        tracing::error!("create automation account commit: {e}");
-        ApiError::internal("failed to create automation account")
+        .map_err(failed)?;
+    let email = if taken { format!("{base}-{}@{slug}.service", &Uuid::new_v4().simple().to_string()[..8]) } else { email };
+    let id = create_service_account(tx, tenant_id, &email, name, Some(workspace_id)).await.map_err(|e| {
+        // A concurrent create can pass the check above and lose here.
+        if super::is_unique_violation(&e) {
+            return ApiError::conflict("an account with that address was just created: try again", ApiErrorCode::UserEmailTaken);
+        }
+        failed(e)
     })?;
-
-    Ok((
-        StatusCode::CREATED,
-        Json(ServiceAccountResponse { id: user_id, email, name }),
-    ))
+    ensure_workspace_membership_role(tx, tenant_id, id, workspace_id, role).await.map_err(failed)?;
+    Ok(ServiceAccountResponse { id, email, name: name.to_string() })
 }
 
 // ---------------------------------------------------------------------------
@@ -242,12 +233,12 @@ pub struct WsAutomationKeyItem {
     pub expires_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
     pub last_used_at: Option<DateTime<Utc>>,
-    /// The manager who made the key: their address at the time. `null` when not
+    /// The manager who made the key, or the member who asked for it: their address at the time. `null` when not
     /// recorded, and when an administrator made it: an administrator's address
     /// belongs to the console, not the portal.
     pub minted_by_email: Option<String>,
     /// The key still works and the person who made it is no longer a manager of
-    /// this workspace, or an administrator: make a new one and revoke it.
+    /// this workspace, or an administrator (a member, where a member asked for it): make a new one and revoke it.
     pub maker_left: bool,
 }
 
@@ -284,7 +275,7 @@ pub async fn list_automation_keys(
     let (limit, offset) = page.resolve();
     let rows = sqlx::query_as::<_, WsAutomationKeyItem>(sqlx::AssertSqlSafe(format!(
         "SELECT k.id, k.name, k.key_prefix, k.created_at, k.expires_at, k.revoked_at, k.last_used_at, \
-                CASE WHEN k.minted_by = 'manager' THEN k.minted_by_email END AS minted_by_email, \
+                CASE WHEN k.minted_by IN ('manager', 'member') THEN k.minted_by_email END AS minted_by_email, \
                 {} AS maker_left \
          FROM automation_keys k \
          WHERE k.plane = 'portal' AND k.service_account_id = $1 AND k.workspace_id = $2 \
@@ -363,59 +354,81 @@ pub async fn mint_automation_key(
         return Err(ApiError::bad_request("key name is required").code(ApiErrorCode::ValidationFailed));
     }
 
-    let now = Utc::now();
-    let key_id = Uuid::new_v4();
-    let plaintext = generate_admin_key();
-    let key_hash = hash_key(&plaintext);
-    let key_prefix = &plaintext[..plaintext.len().min(12)];
+    let tenant_id = db.tenant_uuid();
+    let new = NewKey { account: sa_id, workspace: workspace_id, name: &name, expires_at: req.expires_at, maker: ("manager", &user) };
+    let made = insert_key(db.conn(), tenant_id, new).await?;
+    // The connection goes back first: the resolver takes its own, and a request that
+    // held one while it waited for a second could stop the whole pool.
+    drop(db);
+    let api_base_url = api_origin(&state, tenant_id).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(MintWsAutomationKeyResponse {
+            id: made.id,
+            key: made.plaintext,
+            name: Some(name),
+            created_at: made.created_at,
+            api_base_url,
+        }),
+    ))
+}
 
-    // Portal keys are CONTROL-plane only — never in the proxy config snapshot, so
-    // no config-dirty mark.
+/// Where an automation key is used. The caller holds no connection.
+pub(super) async fn api_origin(state: &AdminState, tenant_id: Uuid) -> Result<Option<String>, ApiError> {
+    crate::tenant_public_url::try_resolve_public_url(&state.db, tenant_id, crate::tenant_public_url::PublicUrlKey::Api).await
+}
+
+/// An `ak-` key to make, for an account of the workspace it is bound to.
+pub(super) struct NewKey<'a> {
+    pub account: Uuid,
+    pub workspace: Uuid,
+    pub name: &'a str,
+    pub expires_at: Option<DateTime<Utc>>,
+    /// The person who sees its value, and as what: `manager`, or `member` for
+    /// the one who asked for it.
+    pub maker: (&'static str, &'a PortalUser),
+}
+
+/// A key just made: the only time its value is known.
+pub(super) struct MadeKey {
+    pub id: Uuid,
+    pub plaintext: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Portal keys are of the control plane only: never in the proxy's
+/// configuration, so nothing marks it changed.
+pub(super) async fn insert_key(
+    conn: &mut crate::db::tenant::Scoped,
+    tenant_id: Uuid,
+    new: NewKey<'_>,
+) -> Result<MadeKey, ApiError> {
+    let made = MadeKey { id: Uuid::new_v4(), plaintext: generate_admin_key(), created_at: Utc::now() };
     sqlx::query(
         "INSERT INTO automation_keys \
             (id, tenant_id, plane, workspace_id, service_account_id, key_hash, key_prefix, name, expires_at, created_at, \
              minted_by, minted_by_id, minted_by_email) \
-         VALUES ($1, $2, 'portal', $3, $4, $5, $6, $7, $8, $9, 'manager', $10, $11)",
+         VALUES ($1, $2, 'portal', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
-    .bind(key_id)
-    .bind(db.tenant_uuid())
-    .bind(workspace_id)
-    .bind(sa_id)
-    .bind(&key_hash)
-    .bind(key_prefix)
-    .bind(&name)
-    .bind(req.expires_at)
-    .bind(now)
-    .bind(user.user_id)
-    .bind(&user.email)
-    .execute(db.conn())
+    .bind(made.id)
+    .bind(tenant_id)
+    .bind(new.workspace)
+    .bind(new.account)
+    .bind(hash_key(&made.plaintext))
+    .bind(&made.plaintext[..made.plaintext.len().min(12)])
+    .bind(new.name)
+    .bind(new.expires_at)
+    .bind(made.created_at)
+    .bind(new.maker.0)
+    .bind(new.maker.1.user_id)
+    .bind(&new.maker.1.email)
+    .execute(&mut *conn)
     .await
     .map_err(|e| {
         tracing::error!("mint automation key: {e}");
         ApiError::internal("failed to mint key")
     })?;
-
-    let tenant_id = db.tenant_uuid();
-    // The connection goes back first: the resolver takes its own, and a request that
-    // held one while it waited for a second could stop the whole pool.
-    drop(db);
-    let api_base_url = crate::tenant_public_url::try_resolve_public_url(
-        &state.db,
-        tenant_id,
-        crate::tenant_public_url::PublicUrlKey::Api,
-    )
-    .await?;
-
-    Ok((
-        StatusCode::CREATED,
-        Json(MintWsAutomationKeyResponse {
-            id: key_id,
-            key: plaintext,
-            name: Some(name),
-            created_at: now,
-            api_base_url,
-        }),
-    ))
+    Ok(made)
 }
 
 #[utoipa::path(

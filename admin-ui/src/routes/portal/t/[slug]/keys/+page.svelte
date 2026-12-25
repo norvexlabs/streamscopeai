@@ -14,6 +14,7 @@
   import { extractError } from '#lib/api-helpers.js';
   import { portalScope } from '#lib/scope.svelte.js';
   import Icon from '#lib/components/Icon.svelte';
+  import AccessNote from '#lib/components/portal/AccessNote.svelte';
   import Page from '#lib/components/page/Page.svelte';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import Modal from '#lib/components/Modal.svelte';
@@ -25,13 +26,19 @@
   import { formatCount, formatKeyLabel, formatSpend, formatTimeAgo, formatTokens } from '#lib/formatters.js';
   import { keyUsageStart, type KeyUsagePeriod } from '#lib/portalKeyUsage.js';
   import { toast } from '#lib/toast.svelte.js';
+  import { pthref } from '#lib/tenant.js';
   import { m } from '#lib/paraglide/messages.js';
+  import type { PageProps } from './$types';
+
+  let { params }: PageProps = $props();
 
   let me = $state<PortalMe | null>(null);
   let keys = $state<PortalKey[]>([]);
   let loading = $state(true);
   let showCreate = $state(false);
   const workspaces = $derived(me?.workspaces ?? []);
+  // Where a key can be made: elsewhere `ssai` obtains them, and none is offered.
+  const keyWorkspaces = $derived(workspaces.filter((w) => w.personal_keys));
   // BYOK pass-through downstreams a vk- key can bind to, scoped to the SELECTED
   // workspace (the binding is validated against it, so the caller's whole union
   // would offer providers that then 400).
@@ -49,6 +56,9 @@
   // membership the selector self-hides and this is simply that workspace.
   const activeWsId = $derived(portalScope.activeWorkspace);
   const activeWsName = $derived(portalScope.activeMembership?.name ?? null);
+  const keysMadeHere = $derived(
+    activeWsId ? workspaces.find((w) => w.id === activeWsId)?.personal_keys !== false : keyWorkspaces.length > 0 || workspaces.length === 0,
+  );
   const visibleKeys = $derived(
     activeWsId ? keys.filter((k) => k.workspace_id === activeWsId) : keys
   );
@@ -211,14 +221,23 @@
   <div class="card mb-6">
     <div class="flex items-center justify-between px-6 py-4 border-b border-(--border)">
       <h2 class="text-sm font-semibold text-(--text-primary)">{m.portal_keys_my_keys()}</h2>
-      <button
-        onclick={() => showCreate = true}
-        disabled={workspaces.length === 0}
-        class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors disabled:opacity-50"
-      >
-        {m.portal_keys_create_button()}
-      </button>
+      {#if keysMadeHere}
+        <button
+          onclick={() => showCreate = true}
+          disabled={workspaces.length === 0}
+          class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors disabled:opacity-50"
+        >
+          {m.portal_keys_create_button()}
+        </button>
+      {/if}
     </div>
+    {#if !keysMadeHere}
+      <p class="px-6 py-4 text-sm text-(--text-secondary) border-b border-(--border)" data-testid="no-personal-keys">
+        {m.portal_keys_not_made_here()}
+        <a href={pthref(params.slug, '/portal/quickstart')} class="text-(--accent) hover:underline">{m.portal_keys_set_up_ssai()}</a>
+      </p>
+      <div class="px-6 py-3 border-b border-(--border)"><AccessNote text={m.portal_note_keys()} kind="automation_key" workspaceId={activeWsId} /></div>
+    {/if}
 
     {#if visibleKeys.length > 0}
       <table class="w-full text-sm">
@@ -279,7 +298,7 @@
           {/each}
         </tbody>
       </table>
-    {:else}
+    {:else if keysMadeHere}
       <div class="px-6 py-8 text-center text-sm text-(--text-secondary)">
         {m.portal_keys_empty({ ws: activeWsName ?? m.portal_keys_this_workspace() })}
       </div>
@@ -356,7 +375,7 @@
 
   <Modal open={showCreate} title={m.portal_keys_modal_create()} onclose={() => showCreate = false} maxWidth="max-w-lg">
     <CreateKeyForm
-      {workspaces}
+      workspaces={keyWorkspaces}
       {loadByokProviders}
       defaultWorkspaceId={activeWsId ?? undefined}
       onSubmit={handleCreateKeySubmit}

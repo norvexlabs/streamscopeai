@@ -49,7 +49,7 @@ shown comes from real runs, with those names put in.
   [private certificate](#a-gateway-with-a-private-certificate), [OpenCode's web UI](#opencodes-web-ui-in-the-sandbox),
   [a tool that asks you first](#a-tool-that-asks-you-first),
   [skills and local servers](#skills-and-local-servers-your-workspace-trusts),
-  [ask for access](#ask-your-administrator-for-access), [per-client notes](#per-client-notes),
+  [what you have](#what-you-have-and-what-you-ask-for), [ask for access](#ask-your-administrator-for-access), [per-client notes](#per-client-notes),
   [the container sandbox](#the-container-sandbox-linux)
 
 ## How Streamscope works
@@ -991,7 +991,8 @@ to find a problem). When you are logged in to several gateways, `--host <origin>
 | `ssai network list\|lists\|show\|check\|trust` | the sandbox's network profiles: which ones a run may use, the administrator's destination lists to reuse in your own, what one allows, the decision on one destination, approving the project's choice ([Network sandboxing](#network-sandboxing)) | `--host`; `show [<name>]`, `show --project`; `check <host[:port]> [--network <name>]`; `trust [<name>] [--digest <digest>]` |
 | `ssai skills` · `add` · `remove` · `trust` | the skills your tools can load here and how each one stands; adding an approved one; trusting one yourself ([Skills and local servers](#skills-and-local-servers-your-workspace-trusts)) | `--host`; `trust --yes` |
 | `ssai mcp` · `trust` | the same for local MCP servers | `--host`; `trust --yes` |
-| `ssai request` · `network` · `skill` · `mcp` · `withdraw` | your requests and their answers; asking for a site, a skill or a local server ([Ask your administrator for access](#ask-your-administrator-for-access)) | `--reason`, `--yes`, `--host`; `network --last`, `network --profile <name>` |
+| `ssai access` | what you have in your workspace, what you do alone, what you ask for ([What you have, and what you ask for](#what-you-have-and-what-you-ask-for)) | `--host` |
+| `ssai request` · `network` · `skill` · `mcp` · `model` · `server` · `client` · `network-profile` · `limit` · `key` · `withdraw` | your requests and their answers; asking for what your workspace does not give you ([Ask your administrator for access](#ask-your-administrator-for-access)) | `--reason`, `--yes`, `--host`; `network --last`, `network --profile <name>` |
 | `ssai sandbox setup` · `revoke` · `uninstall` | the Windows sandbox account ([The Windows sandbox](#the-windows-sandbox)); on FreeBSD, the service that builds each run's jail, as root ([The FreeBSD sandbox](#the-freebsd-sandbox)) | `setup --check`, `revoke [<folder>]`, `revoke --all` |
 | `ssai sandbox doctor` | checks what the sandbox needs on this computer and in a project, and repairs it ([When the agent cannot open a file](#when-the-agent-cannot-open-a-file)) | `[<folder>]`, `--all`, `--fix`, `--yes`, `--verbose` |
 | `ssai sandbox prepare <tool>` · `status` · `prune` | the container sandbox's images; `prepare` also updates the tool to its latest release ([The container sandbox](#the-container-sandbox-linux)) | `prune --project [<folder>]`, `--home`, `--engine`, `--state`, `--client <tool>` |
@@ -1014,6 +1015,7 @@ for each of those 7 days, and your 5 latest sessions. Next to them, only what ap
   - a key that expires within 7 days, or expired in the last 7 days (a key made to live 7 days or
     less, such as the CLI's keys for one CI run, is not listed);
   - the MCP servers that wait for your sign-in or your values ([section 8](#8-connect-your-accounts-to-mcp-servers));
+  - when you manage a workspace: the limits its members ask for;
   - the new answers to your access requests, in all your workspaces. The line goes away when you open
     **Access requests** ([Ask your administrator for access](#ask-your-administrator-for-access));
   - each computer whose `ssai` is older than the one the gateway serves, named by its host name, with
@@ -1032,16 +1034,17 @@ for each of those 7 days, and your 5 latest sessions. Next to them, only what ap
 | Menu | Page | Section |
 |---|---|---|
 | — | **Home** | [7](#7-home--your-dashboard) |
-| Activity | **Sessions**, **Requests** | [10](#10-review-your-activity) |
+| Access | **My access** | [What you have, and what you ask for](#what-you-have-and-what-you-ask-for) |
+| Access | **Access requests** | [Ask your administrator for access](#ask-your-administrator-for-access) |
 | Set up | **Quickstart** | [2](#2-install-the-ssai-cli) to [4](#4-provision-your-tools) (CLI), [9](#the-web-wizard) (Web wizard) |
-| Set up | **API keys** | [9](#api-keys) |
-| Set up | **Access requests** | [Ask your administrator for access](#ask-your-administrator-for-access) |
-| MCP tools | **Sign-ins**, **Try a server** | [8](#8-connect-your-accounts-to-mcp-servers) |
+| Set up | **Sign-ins**, **Try a server** | [8](#8-connect-your-accounts-to-mcp-servers) |
+| Set up | **API Keys** | [9](#api-keys) |
+| Activity | **Sessions**, **Requests** | [10](#10-review-your-activity) |
 | Team | **Members & limits** | [11](#11-run-your-team-workspace-managers) |
 
 - The menu shows only what applies to you. **Members & limits** is shown only to a workspace's
   managers. **Sessions** or **Requests** is not shown when your administrator hides that page for
-  your team.
+  your team. **API Keys** is not shown when your workspaces have no personal keys and you hold none.
 - Every page has its own address, so you can bookmark any of them.
 - The button with the product's logo at the top of the menu makes the menu smaller (icons only).
   At the bottom of the full menu are the portal's version, a link to its **source code** and its
@@ -1121,6 +1124,10 @@ last 7 days or over the last 30 (UTC days, today included).
   models the gateway does not configure go to that provider with your own key. Leave it on **None**
   for a key used only with MCP servers;
 - an **expiry** — never, 30 days, 90 days, a year, or a date you choose.
+
+**A workspace can have no personal keys.** You then make none: `ssai` obtains the keys that your tools
+need, and the page says so. The keys you made before stay in the list until they are revoked. For a
+pipeline or another program, [ask for a key](#ask-your-administrator-for-access).
 
 The key is then shown once, with an example of how to use it. **Revoke** ends a key, and you cannot
 undo it. Only a manager or an administrator can set a budget on a key, never on a key you make
@@ -1347,11 +1354,12 @@ them.
 
 **Who to ask:**
 
-- **your manager** — a key with a budget, an exception to your limit, or an automation key for a
-  pipeline ([section 12](#12-ci-and-pipelines));
-- **your administrator** — to join a workspace, a provider or MCP server your workspace does not
-  reach, the pool or the member default, or to become a manager. For a destination the sandbox
-  refuses, use `ssai request network` ([Ask your administrator for access](#ask-your-administrator-for-access)).
+- **open My access first** — it shows what you have in the workspace, and an **Ask** button for the
+  rest: a model, an MCP server, an AI client, a destination, another limit, a key for a program
+  ([What you have, and what you ask for](#what-you-have-and-what-you-ask-for));
+- **your manager** — a key with a budget. A manager can also answer a request for another limit;
+- **your administrator** — to join a workspace, the pool or the member default, or to become a
+  manager.
 
 ### What a manager is
 
@@ -1379,6 +1387,9 @@ portal sign-in. Managers cannot make themselves or others managers.
   monthly budget), field by field, inside the pool and the member default your administrator set. A
   manager cannot change a **manager's** exception (their own or another manager's). A value above the
   workspace pool changes nothing: the pool still applies.
+- **Answer the limits that members ask for** — on **Members & limits**, under **Limits asked for**, with
+  what the member has now. You cannot give more than the workspace pool: decline, or let your
+  administrator answer. You cannot answer your own request, or another manager's.
 - **Run automation accounts** for the workspace (below).
 
 **What a manager cannot do:**
@@ -1966,6 +1977,16 @@ refuses the run. A `network.json` that does not read refuses every run that woul
 gateway` and `--network workspace` run without it, said. Your administrator can turn your own profiles
 off for a workspace: the file is then not read, and naming one of its profiles refuses the run — and
 neither is the project's (below).
+
+**Your administrator can see the ones you use.** When a run uses a profile of your own, or of the project, that opens more than the workspace's, `ssai` sends its name and the destinations it opens, and tells you:
+
+```
+! note: your administrator is told that you use your network profile 'deploy', which opens more than the workspace's: deploy.example.com:443
+```
+
+A profile opens more when it allows a destination that the workspace's does not. A name counts even when the workspace's allows the whole Internet: a name can lead to a private address, and the Internet entry never does. It also opens more when it leaves out a destination that the workspace's blocks: a profile without `extends` does not take the workspace's blocks. At most 100 destinations are sent, with the number of the others.
+
+It does so once, and again when the profile changes. The run does not wait for it. With the setting off, nothing is sent.
 
 #### The project's profiles
 
@@ -3598,9 +3619,72 @@ What your administrator blocked never starts, in every mode.
 
 **When it is checked.** `ssai run` checks at the start, in every sandbox and with `--sandbox off`. If something new appears while your tool runs, `ssai` names it when the tool stops. The skills that Codex brings with its own program need no approval: `ssai run` deletes them before each start (`~/.codex/skills/.system`), and Codex writes them again, so a change an agent made there is gone. If your administrator blocked one of them, Codex does not start. On a new computer, the first run writes them: `ssai` then names the blocked one after that run, and refuses the next.
 
+### What you have, and what you ask for
+
+**The idea.** One page answers three questions about your workspace: what you have, what you do there on your own, and what you ask your administrator for. It is **My access** in the portal, and `ssai access` in the terminal prints the same.
+
+**Example.**
+
+```
+Your access in the workspace Payments
+
+Models
+  you have     Anthropic (claude-opus-5-6, claude-sonnet-5-6), Mistral (devstral)
+  to ask       ssai request model <name>
+
+MCP servers on the gateway
+  you have     GitHub, Jira
+  to ask       ssai request server <name>
+
+AI clients
+  you have     Claude Code, OpenCode
+  to ask       ssai request client <name>
+
+Skills
+  approved     nothing yet
+  on your own  trust another one yourself: ssai skills trust <name>
+  to ask       ssai request skill <name>
+
+Local MCP servers
+  approved     nothing yet
+  on your own  trust another one yourself: ssai mcp trust <name>
+  to ask       ssai request mcp <name>
+
+Network of the sandbox
+  you have     the workspace's profile
+  on your own  network profiles of your own, in network.json (your administrator is told when a run uses one that opens more than the workspace's)
+  to ask       ssai request network <host>
+
+API keys
+  on your own  make them in the portal, or let ssai obtain one for each tool
+  to ask       ssai request key <program>, for a pipeline or another program
+
+Your limits
+  you have     no limit of your own
+  to ask       ssai request limit <limit> <value>
+```
+
+| Line | What it says |
+|---|---|
+| **You have** (`you have`, `approved`) | what your workspace gives you |
+| **On your own** (`on your own`) | what you may do without asking |
+| **Ask** (`to ask`) | how to ask for more |
+
+- By default, the page does not say what your workspace does **not** have. If something is missing, ask for it by name. The page cannot tell you whether the name exists. Your administrator can turn on a list of what is missing (**Not yet**).
+- A skill or a local server is asked for from the terminal, because `ssai` sends its files or its command.
+- Your limits are the ones for you alone. **Home** shows every limit that applies to you.
+
+**When something is refused, the message ends with the command to type.** For example, a model that your workspace does not have:
+
+```
+model not found: gpt-5. To ask your administrator for it: `ssai request model gpt-5`, or My access in the portal
+```
+
+The message is the same for a model that nobody has. An MCP server that your workspace does not have, and your own limit, also end with a command. An MCP address that nobody has is answered `unauthorized`. A limit of the whole workspace names no command: a request cannot change it.
+
 ### Ask your administrator for access
 
-**The idea.** When a site, a skill or a local server is missing, ask for it from the terminal. Your administrator sees exactly what you ask for, and the answer changes your workspace.
+**The idea.** When something is missing, ask for it from the terminal, or with **Ask** on the portal's **My access** page. Your administrator sees exactly what you ask for, and the answer changes your workspace.
 
 **Example.** Your last run was refused a site, and your work needs it:
 
@@ -3614,10 +3698,24 @@ ssai request network downloads.example.com --reason "the build downloads its too
 | a skill you have here, or a command of your project (`.claude/commands/ship.md`) | `ssai request skill <name>` |
 | a local server your tool is set up with | `ssai request mcp <name>` |
 | a local server you do not have yet | `ssai request mcp <name> -- npx -y <package>@<version>` |
+| a model | `ssai request model <name>` |
+| an MCP server of the gateway | `ssai request server <name or address> --reason "..."` |
+| an AI client that your workspace does not offer | `ssai request client <name>` |
+| to offer a network profile of yours to your team | `ssai request network-profile <name> --reason "..."` |
+| another value of one of your limits | `ssai request limit <limit> <value>`, for example `ssai request limit daily-budget 20` |
+| a key for a pipeline or another program | `ssai request key <program> --days 90 --reason "..."` |
 
 `ssai` shows what it sends and asks you first. For a skill, its files are sent: a file that can hold passwords, such as `.env`, stops the request. For a server, the names of its variables are sent, never their values. In a script, add `--yes`.
 
 `ssai request` lists your requests in the current workspace, and the answers. `ssai request withdraw <number>` takes one back. The portal's **Access requests** page lists your requests in all your workspaces. An automation key cannot ask.
+
+**A limit** can also be answered by a manager of your workspace. The limits are `requests-per-minute`, `requests-per-minute-mcp`, `requests-per-minute-a2a`, `tokens-per-minute`, `daily-budget` and `monthly-budget`.
+
+**A key for a program.** An approval makes an account for the program. You then take its key in the portal, under **Access requests**, with **Take the key**:
+
+- the key is shown **once**. Copy it to your pipeline's secrets before you close the window;
+- nobody else can take it, and your administrator does not see it;
+- the days you asked for start when you take it. For another key, ask again.
 
 **You are told the answer once.** When your administrator approves or declines, your next `ssai run` or `ssai sync` in that workspace says it, with their message if they wrote one:
 
