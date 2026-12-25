@@ -35,7 +35,7 @@ use streamscope_core::decision::{ask_whole, NoReading, Reading, StoredQuestion, 
 use streamscope_core::guardrail::Detector;
 use uuid::Uuid;
 
-use super::session_state::{render, SessionState};
+use super::session_reading::{self, Reader, SessionText};
 use super::{
     fetch_sessions_via_db, update_expert_profile_watermark, write_session_alert, CursorKind, ExpertProfileScope, Pos, SessionMeta,
 };
@@ -514,13 +514,14 @@ fn is_asked_about(session: &SessionMeta) -> bool {
 
 /// The session as the model reads it; `None` when it is gone, or nobody asked
 /// anything in it.
-async fn read_state(pool: &crate::db::Db, tenant_id: Uuid, session_id: Uuid, max_bytes: usize) -> anyhow::Result<Option<SessionState>> {
+async fn read_state(pool: &crate::db::Db, tenant_id: Uuid, session_id: Uuid, max_bytes: usize) -> anyhow::Result<Option<SessionText>> {
     let Some(conversation) = super::read_conversation(pool, tenant_id, session_id).await? else { return Ok(None) };
     // Without those parts, the model would be asked about another session.
     if conversation.gaps > 0 {
         return Err(super::deterministic(anyhow::anyhow!("{} parts of the session cannot be read", conversation.gaps)));
     }
-    Ok(render(conversation.events.as_deref().unwrap_or_default(), max_bytes))
+    let events = conversation.events.as_deref().unwrap_or_default();
+    Ok(session_reading::read(events, conversation.gaps, &Reader::Decision { limit: max_bytes }))
 }
 
 /// A trial of a question on one session, recorded nowhere.

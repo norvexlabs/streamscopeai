@@ -4852,6 +4852,12 @@ analysis and choose how often it runs. Track the results in **Dashboard → Expe
 | Standalone | Uses its own list. As with Layered, **Inherit** uses the Default judge model. |
 | Off | Stops conversation analysis for this workspace. The organization-wide tool inventory review continues. To stop an expert everywhere, disable the expert itself. |
 
+**When a session is longer than the judge model can read**, the expert reads a selection. It starts with what
+tells most: the last answer, the user's requests, the tool calls a rule refused and the errors the client reported. The
+rest of the space goes to other events, spread over the whole session. A long output keeps its start and its end, and the
+expert is told how much it does not see. A judge model with a larger context window reads more of the session, and costs
+more for each long session.
+
 An individual expert's model override takes precedence across all profiles. For **quality**, choose
 a different model from the one under review to reduce bias. This expert checks relevance,
 instructions, format, use of context, consistency across turns and use of tools.

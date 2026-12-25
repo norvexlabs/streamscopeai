@@ -128,6 +128,31 @@ impl BuiltinOutput {
         Some(Self { builtin, call_id, read })
     }
 
+    /// Whether `item`, a built-in tool's output, says that the tool failed: a
+    /// patch by its `status`, a shell by the outcome of each of its commands.
+    /// `None` when it does not say.
+    pub fn failed(item: &Value) -> Option<bool> {
+        match item.get("type").and_then(Value::as_str)? {
+            "apply_patch_call_output" => match item.get("status").and_then(Value::as_str)? {
+                "failed" => Some(true),
+                "completed" => Some(false),
+                _ => None,
+            },
+            "shell_call_output" => {
+                let outcomes = item.get("output")?.as_array()?.iter().filter_map(|chunk| {
+                    let outcome = chunk.get("outcome")?;
+                    match outcome.get("type").and_then(Value::as_str)? {
+                        "timeout" => Some(true),
+                        "exit" => Some(outcome.get("exit_code")?.as_i64()? != 0),
+                        _ => None,
+                    }
+                });
+                outcomes.reduce(|a, b| a || b)
+            }
+            _ => None,
+        }
+    }
+
     /// `item`'s output text when the item is exactly its spec form
     /// ([`canonical_builtin_output`]); `None` when it is not.
     fn spec_text(item: &Value) -> Option<String> {

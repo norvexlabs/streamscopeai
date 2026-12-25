@@ -2712,7 +2712,7 @@ fn unrendered_turn_marker(
     raw: Option<serde_json::Value>,
 ) -> ConversationEvent {
     tracing::warn!(turn, "turn not rendered: {error}");
-    let content = format!("[corrupt turn {turn}: {error}]");
+    let content = format!("{}{turn}: {error}]", crate::conversation::UNRENDERED_TURN);
     ConversationEvent::Message {
         citations: Vec::new(),
         role: "assistant".to_string(),

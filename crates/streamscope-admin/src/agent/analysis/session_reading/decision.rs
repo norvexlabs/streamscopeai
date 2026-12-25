@@ -11,6 +11,7 @@
 //! written with one space more. It does not stop a text from arguing with the
 //! model, and an imitation in look-alike characters is not recognised.
 
+use super::{share, SessionText};
 use crate::conversation::ConversationEvent;
 
 const OPENING: &str = "Evaluate the entire chronological session below.\n<session>\n";
@@ -20,14 +21,7 @@ const CLOSING: &str = "</session>";
 const MARKER_ROOM: usize = 64;
 
 /// The least a session is cut to: under it, the form leaves no room for one.
-pub(super) const LEAST_BYTES: usize = 1024;
-
-#[derive(Debug, PartialEq)]
-pub(super) struct SessionState {
-    pub text: String,
-    /// The share of the session's bytes that `text` holds, 1 when it is whole.
-    pub share_read: f32,
-}
+const LEAST_BYTES: usize = 1024;
 
 /// The session `events` tell, in at most `limit` bytes (at least
 /// [`LEAST_BYTES`]). `None` when no user asked anything in it.
@@ -35,7 +29,7 @@ pub(super) struct SessionState {
 /// Left out on purpose: system instructions, thinking, what a client's framework
 /// puts in the prompt, and the gateway's own record of MCP and web calls, which
 /// the conversation tells already.
-pub(super) fn render(events: &[ConversationEvent], limit: usize) -> Option<SessionState> {
+pub(super) fn render(events: &[ConversationEvent], limit: usize) -> Option<SessionText> {
     let mut asked = false;
     let mut messages: Vec<String> = Vec::new();
     for event in events {
@@ -77,20 +71,19 @@ pub(super) fn render(events: &[ConversationEvent], limit: usize) -> Option<Sessi
 
 /// `messages` in the form, their middle left out when they are too long: the
 /// first request and the end tell most about how a session went.
-fn framed(messages: &[String], limit: usize) -> SessionState {
+fn framed(messages: &[String], limit: usize) -> SessionText {
     let body = messages.concat();
     let room = limit - OPENING.len() - CLOSING.len();
     if body.len() <= room {
-        return SessionState { text: format!("{OPENING}{body}{CLOSING}"), share_read: 1.0 };
+        return SessionText { text: format!("{OPENING}{body}{CLOSING}"), share_read: 1.0 };
     }
     let room = room - MARKER_ROOM;
     let (tail, joint) = tail_from(messages, &body, room / 2);
     let head = &body[..body.floor_char_boundary(room - (body.len() - tail))];
     let omitted = tail - head.len();
-    #[expect(clippy::cast_precision_loss)]
-    let share_read = (((body.len() - omitted) as f64 / body.len() as f64) as f32).min(1.0 - f32::EPSILON);
+    let share_read = share(body.len() - omitted, body.len());
     let text = format!("{OPENING}{head}\n[... {omitted} bytes omitted ...]{joint}{}{CLOSING}", &body[tail..]);
-    SessionState { text, share_read }
+    SessionText { text, share_read }
 }
 
 /// Where the last `most` bytes of `body` begin, and what parts them from the
@@ -216,6 +209,7 @@ mod tests {
         ConversationEvent::ToolResult {
             tool_call_id: "c1".into(),
             content: content.into(),
+            is_error: None,
             turn: 1,
             is_new: true,
             raw: None,

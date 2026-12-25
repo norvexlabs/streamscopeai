@@ -761,7 +761,7 @@ impl Redactor {
                 self.raw(raw);
                 self.content_opt(modifications);
             }
-            ConversationEvent::ToolResult { tool_call_id: _, content, turn: _, is_new: _, raw, redacted, guardrails } => {
+            ConversationEvent::ToolResult { tool_call_id: _, content, is_error: _, turn: _, is_new: _, raw, redacted, guardrails } => {
                 self.text(content);
                 self.raw(raw);
                 self.content_opt(redacted);

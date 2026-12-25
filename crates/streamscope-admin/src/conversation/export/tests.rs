@@ -107,6 +107,7 @@ pub(crate) fn events() -> Vec<ConversationEvent> {
         ConversationEvent::ToolResult {
             tool_call_id: "call-1".into(),
             content: said(),
+            is_error: None,
             turn: 1,
             is_new: true,
             raw: Some(json!({ "content": said() })),
@@ -408,7 +409,7 @@ proptest::proptest! {
                 intercepted: None, modifications: None,
             },
             ConversationEvent::ToolResult {
-                tool_call_id: "c".into(), content: format!("used {tb}"), turn: 1, is_new: true, raw: None,
+                tool_call_id: "c".into(), content: format!("used {tb}"), is_error: None, turn: 1, is_new: true, raw: None,
                 redacted: None, guardrails: Vec::new(),
             },
         ];
@@ -544,6 +545,7 @@ fn a_secret_named_key_is_masked_wherever_a_payload_carries_it() {
             ConversationEvent::ToolResult {
                 tool_call_id: "c".into(),
                 content: "{\"password\":\"PW-10\"}".into(),
+                is_error: None,
                 turn: 1,
                 is_new: true,
                 raw: None,
@@ -988,7 +990,7 @@ fn only_a_whole_data_url_is_named() {
     assert_eq!(v["u"], marker(Some("image/png"), &[0, 0, 0]), "parameters and case as RFC 2397 has them");
     // A full export of an SSE transcript keeps it as it was.
     let full = plain_doc(ExportLevel::Full, vec![ConversationEvent::ToolResult {
-        tool_call_id: "c".into(), content: sse.into(), turn: 1, is_new: true, raw: None, redacted: None, guardrails: Vec::new(),
+        tool_call_id: "c".into(), content: sse.into(), is_error: None, turn: 1, is_new: true, raw: None, redacted: None, guardrails: Vec::new(),
     }]);
     let doc: Value = serde_json::from_str(&full).expect("json");
     assert_eq!(doc["events"][0]["content"], sse);

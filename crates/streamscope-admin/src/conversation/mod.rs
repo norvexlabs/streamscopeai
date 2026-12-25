@@ -279,6 +279,10 @@ pub enum ConversationEvent {
     ToolResult {
         tool_call_id: String,
         content: String,
+        /// Whether the client said that the tool failed; `None` when it did not
+        /// say, or its protocol has no word for it. For a reader in this process.
+        #[serde(skip)]
+        is_error: Option<bool>,
         turn: i32,
         is_new: bool,
         /// The message this event renders, in its client protocol's wire shape (raw view only).
@@ -648,6 +652,9 @@ pub enum ConversationEvent {
         turn: i32,
     },
 }
+
+/// How the message that stands for a turn that did not build begins.
+pub(crate) const UNRENDERED_TURN: &str = "[corrupt turn ";
 
 /// One artifact an A2A agent produced, projected into canonical blocks.
 #[derive(Debug, Clone, Serialize, ToSchema)]

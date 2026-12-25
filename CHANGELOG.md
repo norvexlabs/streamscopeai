@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.80]
+
+### Changed
+
+- **The conversation experts read long sessions better.** When a session is longer than the judge model can read, an
+  expert now starts with what tells most: the last answer, the user's requests, the tool calls a rule refused and the
+  errors the client reported. The rest of the space goes to other events, spread over the whole session. Before, the
+  choice did not look at what an event said, so a deployment that failed in the middle of a long session could be missed.
+- **The expert is told what it does not see.** A long output keeps its start and its end, and the expert is told how much
+  was left out. An expert reads about as much of a long session as before, so its cost stays about the same.
+
 ## [2026.12.79]
 
 ### Added

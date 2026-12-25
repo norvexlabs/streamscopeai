@@ -793,7 +793,7 @@ fn append_message_events(
     // a document) follow it as the events the loop below emits for them.
     let tool_result = matches!(msg.role, DomainRole::Tool { .. });
     let mut raw = raw;
-    if let DomainRole::Tool { tool_call_id, .. } = &msg.role {
+    if let DomainRole::Tool { tool_call_id, is_error, .. } = &msg.role {
         // Its text blocks joined, as the walks send a text-only result.
         let content_text: String = msg
             .content
@@ -805,6 +805,7 @@ fn append_message_events(
             .collect();
         events.push(ConversationEvent::ToolResult {
             tool_call_id: tool_call_id.clone(),
+            is_error: is_error.or_else(|| gemini_error(turn.protocol, &content_text)),
             content: content_text,
             turn: turn.turn_number,
             is_new,
@@ -964,13 +965,14 @@ fn append_message_events(
             DomainContentBlock::ToolResult {
                 tool_use_id,
                 content,
-                ..
+                is_error,
             } => {
                 flush_text(events, role_str, &mut text_buf, &mut thinking_buf, &mut cite_buf, turn, &mut raw_slot, &mut meta_slot, is_new, is_from_history);
                 let text = concat_text(content);
                 events.push(ConversationEvent::ToolResult {
                     tool_call_id: tool_use_id.clone(),
                     content: text,
+                    is_error: *is_error,
                     turn: turn.turn_number,
                     is_new,
                     raw: raw_slot.take(),
@@ -1175,6 +1177,7 @@ fn append_message_events(
                     ProgramItem::Output { call_id, result } => events.push(ConversationEvent::ToolResult {
                         tool_call_id: call_id.to_string(),
                         content: result.to_string(),
+                        is_error: None,
                         turn: turn.turn_number,
                         is_new,
                         raw: raw_slot.take(),
@@ -1207,6 +1210,7 @@ fn append_message_events(
                 events.push(ConversationEvent::ToolResult {
                     tool_call_id: output.call_id,
                     content,
+                    is_error: streamscope_core::api::BuiltinOutput::failed(value),
                     turn: turn.turn_number,
                     is_new,
                     raw: raw_slot.take(),
@@ -1385,6 +1389,24 @@ fn media_type_to_category(mt: &str) -> String {
     } else {
         "document".into()
     }
+}
+
+/// `Some(true)` when a Gemini function response carries an `error` that says
+/// something, the key its protocol reserves for a call that failed; it has no
+/// word for one that did not.
+fn gemini_error(protocol: ApiVersion, response: &str) -> Option<bool> {
+    if protocol != ApiVersion::GoogleGemini {
+        return None;
+    }
+    let response: serde_json::Map<String, Value> = serde_json::from_str(response).ok()?;
+    let says_something = match response.get("error")? {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+        Value::Bool(true) | Value::Number(_) => true,
+    };
+    says_something.then_some(true)
 }
 
 #[cfg(test)]
