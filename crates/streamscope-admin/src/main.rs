@@ -1342,7 +1342,6 @@ async fn advance_cors_origins(
         routes::portal_home::PortalExpiringKey,
         routes::portal_home::PortalSpendWindow,
         routes::portal_home::PortalSpendDay,
-        routes::portal_home::PortalCliHost,
         routes::portal_home::PortalHomeTeam,
         routes::portal_mcp::PortalMcpSignInNeeded,
         routes::portal::PortalKeyStats,

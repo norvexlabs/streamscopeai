@@ -14,7 +14,7 @@ use streamscope_core::api::domain_request::{
 use streamscope_core::api::sse::ApiVersion;
 use streamscope_core::audit::BlobType;
 use streamscope_core::error::AppError;
-use streamscope_core::proxy::content::{split_volatile_blocks_at, TransformDiff, VolatileSegment};
+use streamscope_core::proxy::content::{client_text_label, split_volatile_blocks_at, TransformDiff, VolatileLabel, VolatileSegment};
 
 use super::{ConversationEvent, InterceptionInfo, ToolCallBlock, ToolsChangeKind, TurnMetadata};
 
@@ -170,6 +170,7 @@ pub fn build_events(turn: &TurnRow<'_>) -> Result<BuildEventsResult, AppError> {
         events.push(ConversationEvent::Message {
             role: "user".to_string(),
             content: String::new(),
+            client_text: None,
             thinking: None,
             turn: turn.turn_number,
             is_new: turn.dedup_filtered,
@@ -248,6 +249,7 @@ pub fn build_events(turn: &TurnRow<'_>) -> Result<BuildEventsResult, AppError> {
                         // side is the one the console shows a finding on.
                         role: "user".to_string(),
                         content: String::new(),
+                        client_text: None,
                         thinking: None,
                         turn: turn.turn_number,
                         is_new: turn.dedup_filtered,
@@ -839,6 +841,7 @@ fn append_message_events(
                     citations: Vec::new(),
                     role: role_str.to_string(),
                     content: String::new(),
+                    client_text: None,
                     thinking: None,
                     turn: turn.turn_number,
                     is_new,
@@ -870,6 +873,27 @@ fn append_message_events(
                 let mut cited = Some(citations);
                 let block_start = prose.scanned;
                 prose.scanned += text.chars().count() + 1;
+                // A whole text the client wrote is a message of its own.
+                if role_str == "user" && let Some(label) = client_text_label(text) {
+                    flush_text(events, role_str, &mut text_buf, &mut thinking_buf, &mut cite_buf, turn, &mut raw_slot, &mut meta_slot, is_new, is_from_history);
+                    if label == VolatileLabel::CompactionRequest {
+                        events.push(ConversationEvent::Compaction {
+                            turn: turn.turn_number,
+                            messages_before: None,
+                            messages_after: None,
+                            summary: None,
+                            requested: true,
+                        });
+                    }
+                    prose.bubbles.push(vec![ProsePiece { scanned: block_start, shown: 0, len: text.chars().count() }]);
+                    text_buf.push_str(text);
+                    cite_buf.extend(citations.iter().filter_map(super::Citation::from_wire));
+                    flush_text(events, role_str, &mut text_buf, &mut thinking_buf, &mut cite_buf, turn, &mut raw_slot, &mut meta_slot, is_new, is_from_history);
+                    if let Some(ConversationEvent::Message { client_text, .. }) = events.last_mut() {
+                        *client_text = Some(label);
+                    }
+                    continue;
+                }
                 let (mut walked, mut chars) = (0, block_start);
                 for (at, seg) in split_volatile_blocks_at(text) {
                     chars += text[walked..at].chars().count();
@@ -1260,6 +1284,7 @@ fn append_message_events(
                         citations: Vec::new(),
                         role: role_str.to_string(),
                         content: String::new(),
+                        client_text: None,
                         thinking: None,
                         turn: turn.turn_number,
                         is_new,
@@ -1301,6 +1326,7 @@ fn append_message_events(
             citations: Vec::new(),
             role: role_str.to_string(),
             content: String::new(),
+            client_text: None,
             thinking: None,
             turn: turn.turn_number,
             is_new,
@@ -1334,6 +1360,7 @@ fn flush_text(
         citations: std::mem::take(cite_buf),
         role: role.to_string(),
         content: std::mem::take(text_buf),
+        client_text: None,
         thinking: if thinking_buf.is_empty() {
             None
         } else {
@@ -2077,6 +2104,28 @@ pub(crate) mod tests {
         assert_eq!(shown(of + 1, json!([span("123-45-6789", "US_SSN")])), [(texts[0].to_string(), all.to_vec(), None)]);
     }
 
+    /// What is found in a text the client wrote is shown on that text, at its
+    /// place, and not on the person's prompt beside it.
+    #[test]
+    fn a_finding_in_a_clients_text_is_shown_on_it() {
+        let memory = "## Relevant memory\n\nUse the following memories only when they are directly relevant to the current request.\nssn 123-45-6789";
+        let start = memory.find("123").unwrap();
+        let mut turn = turn_for_messages(json!([{"role": "user", "content": [
+            {"type": "text", "text": memory}, {"type": "text", "text": "fix the parser"},
+        ]}]));
+        turn.transform_diff = Some(diff_of(json!({"inbound_guardrail_steps": [{
+            "tool_use_id": "0", "name": "guardrail:pii", "phase": "request", "target": "", "category": "pii",
+            "confidence": 0.9, "outcome": "flagged", "entities": ["US_SSN"],
+            "found_at": {"of": memory.len() + 1 + "fix the parser".len(), "spans": [{"start": start, "end": start + 11, "entity": "US_SSN"}]},
+        }]})));
+        let events = build_events(&turn).unwrap().events;
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_matches!(&events[0], ConversationEvent::Message { content, client_text: Some(VolatileLabel::Memory), guardrails, .. }
+            if content == memory && guardrails[0].found_at.as_ref().is_some_and(|f| f.of == memory.len() && f.spans[0].start == start));
+        assert_matches!(&events[1], ConversationEvent::Message { content, client_text: None, guardrails, .. }
+            if content == "fix the parser" && guardrails.is_empty());
+    }
+
     #[test]
     fn build_events_attaches_inbound_guardrail_to_flagged_message() {
         // The inbound-prompt guardrail flagged the user's message (domain index
@@ -2525,6 +2574,34 @@ pub(crate) mod tests {
             &result.events[0],
             ConversationEvent::FrameworkReminder { label: VolatileLabel::SystemReminder, .. }
         );
+    }
+
+    /// What a client writes as the user's message is one, whole and labelled,
+    /// and a compaction it asks for is marked; the person's own message beside
+    /// it, and an answer in the same words, have no label.
+    #[test]
+    fn build_events_labels_what_the_client_wrote() {
+        let environment = "<environment_context>\n  <cwd>/src</cwd>\n</environment_context>";
+        let ask = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary";
+        let turn = turn_for_messages(json!([
+            {"role": "user", "content": environment},
+            {"role": "user", "content": "fix the parser"},
+            {"role": "user", "content": ask}
+        ]));
+        let events = build_events(&turn).unwrap().events;
+        assert_eq!(events.len(), 4, "{events:?}");
+        let label_of = |e: &ConversationEvent, text: &str| match e {
+            ConversationEvent::Message { role, content, client_text, .. } if role == "user" && content == text => *client_text,
+            other => panic!("expected the user message {text:?}, got {other:?}"),
+        };
+        assert_eq!(label_of(&events[0], environment), Some(VolatileLabel::Environment));
+        assert_eq!(label_of(&events[1], "fix the parser"), None);
+        assert_matches!(&events[2], ConversationEvent::Compaction { requested: true, .. });
+        assert_eq!(label_of(&events[3], ask), Some(VolatileLabel::CompactionRequest));
+
+        let turn = turn_for_messages(json!([{"role": "user", "content": "hi"}, {"role": "assistant", "content": ask}]));
+        let events = build_events(&turn).unwrap().events;
+        assert!(events.iter().all(|e| matches!(e, ConversationEvent::Message { client_text: None, .. })), "{events:?}");
     }
 
     /// Blank lines before a block make no empty bubble.

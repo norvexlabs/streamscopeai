@@ -71,6 +71,7 @@ pub(crate) fn events() -> Vec<ConversationEvent> {
         ConversationEvent::Message {
             role: "user".into(),
             content: said(),
+            client_text: None,
             thinking: Some(said()),
             turn: 1,
             is_new: true,
@@ -400,7 +401,7 @@ proptest::proptest! {
         let prose = format!("use {ta} then {tb} then {ta} again, mail {user}");
         let evs = vec![
             ConversationEvent::Message {
-                role: "user".into(), content: prose.clone(), thinking: None, turn: 1, is_new: true,
+                role: "user".into(), content: prose.clone(), client_text: None, thinking: None, turn: 1, is_new: true,
                 is_from_history: false, metadata: None, raw: None, guardrails: Vec::new(), citations: Vec::new(),
             },
             ConversationEvent::ToolCall {

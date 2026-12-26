@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { AuditLogRow, ConversationResponse } from '#lib/api-types.js';
-import { activityHref, activityOfRow, activityOfSession, drillTargetHref, type ActivityReach, type DrillDown } from './deeplinks.js';
+import type { AuditLogRow, SessionSummary } from '#lib/api-types.js';
+import { activityHref, activityOfRow, activityOfSummary, drillTargetHref, type ActivityReach, type DrillDown } from './deeplinks.js';
 
 const WINDOW = { start: '2026-12-01T00:00:00Z', end: '2026-12-08T00:00:00Z' };
 
@@ -91,29 +91,21 @@ describe('activityOfRow', () => {
   });
 });
 
-describe('activityOfSession', () => {
-  const session = (over: Record<string, unknown>) =>
-    ({ user_id: 'u1', session_id: 's1', summary: { started_at: '2026-12-01T10:00:00Z', ended_at: '2026-12-01T11:00:00Z' }, events: [], ...over }) as unknown as ConversationResponse;
+describe('activityOfSummary', () => {
+  const session = (over: Record<string, unknown> = {}) =>
+    ({ user_id: 'u1', session_id: 's1', first_timestamp: '2026-12-01T10:00:00Z', last_timestamp: '2026-12-01T11:00:00Z', ...over }) as SessionSummary;
 
   it('covers the whole session centred on its end, and that end where it is longer than the plane answers', () => {
-    expect(query(activityOfSession(session({}), PORTAL) ?? '')).toEqual({
-      by: 'user', id: 'u1', session: 's1', start: '2026-12-01T09:45:00.000Z', end: '2026-12-01T11:15:00.000Z', at: '2026-12-01T11:00:00.000Z',
+    expect(query(activityOfSummary(session(), PORTAL, 'w1') ?? '')).toEqual({
+      by: 'user', id: 'u1', session: 's1', start: '2026-12-01T09:45:00.000Z', end: '2026-12-01T11:15:00.000Z', at: '2026-12-01T11:00:00.000Z', workspace_id: 'w1',
     });
-    const long = session({ summary: { started_at: '2026-11-20T10:00:00Z', ended_at: '2026-12-01T11:00:00Z' } });
-    expect(query(activityOfSession(long, PORTAL) ?? '')).toMatchObject({ start: '2026-11-30T11:15:00.000Z', end: '2026-12-01T11:15:00.000Z' });
-    expect(query(activityOfSession(long, CONSOLE) ?? '').start).toBe('2026-11-20T09:45:00.000Z');
+    const long = session({ first_timestamp: '2026-11-20T10:00:00Z' });
+    expect(query(activityOfSummary(long, PORTAL) ?? '')).toMatchObject({ start: '2026-11-30T11:15:00.000Z', end: '2026-12-01T11:15:00.000Z' });
+    expect(query(activityOfSummary(long, CONSOLE) ?? '').start).toBe('2026-11-20T09:45:00.000Z');
   });
 
-  it('takes its time from its calls when it has no turn', () => {
-    const calls = session({ summary: {}, events: [{ timestamp: '2026-12-01T10:30:00Z' }, { timestamp: null }] });
-    expect(query(activityOfSession(calls, CONSOLE) ?? '').start).toBe('2026-12-01T10:15:00.000Z');
-    expect(activityOfSession(session({ summary: {} }), CONSOLE)).toBeNull();
-  });
-
-  it('centres on one request, and has no link without a user or a time', () => {
-    const one = activityOfSession(session({}), PORTAL, { workspaceId: 'w1', request: { id: 'r9', at: '2026-12-01T10:20:00Z' } });
-    expect(query(one ?? '')).toMatchObject({ request: 'r9', at: '2026-12-01T10:20:00.000Z', workspace_id: 'w1' });
-    expect(activityOfSession(session({}), PORTAL, { request: { id: 'r9', at: null } })).toBeNull();
-    expect(activityOfSession(session({ user_id: null }), CONSOLE)).toBeNull();
+  it('has no link without a user or a time', () => {
+    expect(activityOfSummary(session({ user_id: null }), CONSOLE)).toBeNull();
+    expect(activityOfSummary(session({ last_timestamp: '' }), CONSOLE)).toBeNull();
   });
 });

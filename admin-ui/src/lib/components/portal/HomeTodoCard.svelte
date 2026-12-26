@@ -1,13 +1,12 @@
 <script lang="ts">
   /**
    * Portal Home — the To do card: one short line per thing waiting on the
-   * caller, each with the way to fix it (a link, or the command to copy).
+   * caller, each with a link to the page that fixes it.
    * The lines come from `homeTodos` (`#lib/portalHome.js`); with none the
    * card is not rendered.
    */
   import type { HomeTodo } from '#lib/portalHome.js';
   import Icon from '#lib/components/Icon.svelte';
-  import CopyTextButton from '#lib/components/CopyTextButton.svelte';
   import { formatDate, formatKeyLabel } from '#lib/formatters.js';
   import { pthref } from '#lib/tenant.js';
   import type { IconName, Tone } from '#lib/icons.js';
@@ -22,7 +21,6 @@
       case 'mcp': return { icon: 'lock', tone: 'warning' };
       case 'answers': return { icon: 'bell', tone: 'info' };
       case 'member_requests': return { icon: 'users', tone: 'info' };
-      case 'cli': return { icon: 'desktop', tone: 'warning' };
     }
   }
 
@@ -58,15 +56,10 @@
             <a href={pthref(slug, '/portal/mcp/connections')} class={linkClass} data-testid="home-todo-mcp-link">{m.portal_home_todo_mcp_action()}</a>
           {:else if t.kind === 'answers'}
             <span class="flex-1 min-w-0 text-(--text-primary)">{m.portal_home_todo_answers({ count: t.count })}</span>
-            <a href={pthref(slug, '/portal/access-requests')} class={linkClass} data-testid="home-todo-answers-link">{m.portal_home_todo_answers_action()}</a>
-          {:else if t.kind === 'member_requests'}
+            <a href={pthref(slug, '/portal/access')} class={linkClass} data-testid="home-todo-answers-link">{m.portal_home_todo_answers_action()}</a>
+          {:else}
             <span class="flex-1 min-w-0 text-(--text-primary)">{m.portal_home_todo_member_requests({ workspace: t.workspace, count: t.count })}</span>
             <a href={pthref(slug, '/portal/team')} class={linkClass} data-testid="home-todo-member-requests-link">{m.portal_home_todo_member_requests_action()}</a>
-          {:else}
-            <span class="flex-1 min-w-0 text-(--text-primary)" data-host={t.host}>
-              {m.portal_home_todo_cli({ host: t.host, version: t.version, latest: t.latest })}
-            </span>
-            <CopyTextButton value="ssai update" label={m.portal_home_todo_cli_copy()} copiedLabel={m.portal_home_todo_cli_copied()} size="sm" />
           {/if}
         </li>
       {/each}

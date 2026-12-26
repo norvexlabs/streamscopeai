@@ -722,6 +722,7 @@ impl Redactor {
             ConversationEvent::Message {
                 role: _,
                 content,
+                client_text: _,
                 thinking,
                 turn: _,
                 is_new: _,

@@ -67,9 +67,11 @@ pub struct RequestContent {
     /// or its history is held elsewhere (a Responses `previous_response_id`):
     /// nothing in it can tell its thread.
     pub thread_root: Option<LinkHash>,
-    /// Where that message is among the messages (`messages_json`): what the
-    /// ingest reads a new history's quote from
-    /// ([`crate::proxy::fingerprint`]). Set exactly when `thread_root` is.
+    /// Where the ingest reads a new history's quote from, among the messages
+    /// (`messages_json`; [`crate::proxy::fingerprint`]): that message, or the
+    /// summary a compacted conversation is handed on with
+    /// ([`crate::proxy::fingerprint::handoff_of`]). Set exactly when
+    /// `thread_root` is.
     pub opening: Option<usize>,
     pub request_size_bytes: usize,
     /// First meaningful user prompt text (max 200 chars), extracted protocol-aware.
@@ -1026,6 +1028,16 @@ pub enum VolatileLabel {
     /// `<session_context>…</session_context>` — Gemini CLI's per-session
     /// environment context (date, OS, workspace dirs, directory tree).
     SessionContext,
+    /// A whole text ([`client_text_label`]): where the client runs.
+    Environment,
+    /// A whole text: the project's instructions file.
+    ProjectInstructions,
+    /// A whole text: what the client remembers of earlier conversations.
+    Memory,
+    /// A whole text: the client asks for a summary to compact with.
+    CompactionRequest,
+    /// A whole text: the summary a compacted conversation continues with.
+    CompactionSummary,
 }
 
 /// One segment of a text that has been scanned for volatile framework
@@ -1200,7 +1212,7 @@ fn strip_volatile_inline(text: &str) -> String {
 /// reminders) is no quote of another conversation.
 pub fn own_prose(text: &str) -> Option<String> {
     let lead = text.trim_start();
-    if INJECTED_CONTEXT_PREFIXES.iter().any(|p| lead.starts_with(p))
+    if INJECTED_CONTEXT_PREFIXES.iter().any(|(p, _)| lead.starts_with(p))
         || BRACKET_PREFIXES.iter().any(|p| lead.starts_with(p))
     {
         return None;
@@ -1329,28 +1341,70 @@ fn canonicalize_message_value(mut v: serde_json::Value) -> (serde_json::Value, b
 fn is_injected_content(text: &str) -> bool {
     text.is_empty()
         || starts_with_volatile_tag(text)
-        || INJECTED_CONTEXT_PREFIXES.iter().any(|p| text.starts_with(p))
+        || INJECTED_CONTEXT_PREFIXES.iter().any(|(p, _)| text.starts_with(p))
 }
 
 /// Context a client injects as a user message that is not the user's prompt,
 /// yet is NOT volatile: it holds still within a session, so it stays in the
 /// session hashes (unlike [`VOLATILE_TAG_PREFIXES`]) and is only kept out of
 /// the prompt a session is titled by and its opening ([`own_prose`]).
-const INJECTED_CONTEXT_PREFIXES: &[&str] = &[
-    "<environment_context>",    // Codex: working directory, shell, date
-    "# AGENTS.md instructions", // Codex: the repository's AGENTS.md, as a user message
+///
+/// Each with the family the session view shows it under ([`client_text_label`]);
+/// `None` for an opening a person can type too, which stays a message there.
+const INJECTED_CONTEXT_PREFIXES: &[(&str, Option<VolatileLabel>)] = &[
+    ("<environment_context>", Some(VolatileLabel::Environment)),    // Codex: working directory, shell, date
+    ("# AGENTS.md instructions", Some(VolatileLabel::ProjectInstructions)), // Codex: the repository's AGENTS.md, as a user message
     // Qwen Code: its memory index, a part before the prompt (its header line, then the block).
-    "Current memory catalog (full snapshot; supersedes all earlier memory catalogs):\n<system-reminder>",
+    // Its body is a framework block, which the session view shows as one.
+    ("Current memory catalog (full snapshot; supersedes all earlier memory catalogs):\n<system-reminder>", None),
     // Qwen Code: the memories it recalls for this request, a part before the prompt — the text of
     // earlier answers, so no quote of them. One header per recall mode (legacy, then tree).
-    "## Relevant memory\n\nUse the following memories only when they are directly relevant to the current request.",
-    "## Complete memory tree\n\nThis is the latest ",
-    "## Memory focus for this turn\n\nThe paths below are the query-relevant subtree for this turn.",
+    ("## Relevant memory\n\nUse the following memories only when they are directly relevant to the current request.", Some(VolatileLabel::Memory)),
+    ("## Complete memory tree\n\nThis is the latest ", Some(VolatileLabel::Memory)),
+    ("## Memory focus for this turn\n\nThe paths below are the query-relevant subtree for this turn.", Some(VolatileLabel::Memory)),
     // FreeHand: its notes to the model (the per-turn status line among them), a message of their own.
-    "[harness] ",
+    ("[harness] ", None),
     // FreeHand: the call that names a conversation, quoting its prompt and the start of its answer.
-    "The person wrote:\n",
+    ("The person wrote:\n", None),
 ];
+
+/// How Codex asks the model for the summary a compaction continues with (its
+/// `prompts/templates/compact/prompt.md`). Not claimed: a prompt the developer
+/// configured instead.
+const COMPACTION_REQUEST: &str = "You are performing a CONTEXT CHECKPOINT COMPACTION.";
+
+/// What Codex writes before that summary in the message it hands to the next
+/// model, after the user's earlier messages (`summary_prefix.md`).
+pub(crate) const COMPACTION_HANDOFF: &str =
+    "Another language model started to solve this problem and produced a summary of its thinking process.";
+
+/// The family of a whole text of a `user` message that its client wrote, not
+/// the person: context it injects ([`INJECTED_CONTEXT_PREFIXES`]), or its own
+/// compaction. For the session view alone — such a text stays in the session
+/// hashes, and the summary is what a continued conversation is linked by.
+///
+/// A block that closes with a tag must end the text: words after it, or a
+/// message that only begins like one, are the person's, and the text stays theirs.
+/// Nor is a text that holds a framework block ([`split_volatile_blocks_at`])
+/// labelled: it is shown split, the block apart.
+pub fn client_text_label(text: &str) -> Option<VolatileLabel> {
+    let lead = text.trim();
+    let whole = |label: &VolatileLabel| match label {
+        VolatileLabel::Environment => lead.ends_with("</environment_context>"),
+        VolatileLabel::ProjectInstructions => lead.ends_with("</INSTRUCTIONS>"),
+        _ => true,
+    };
+    INJECTED_CONTEXT_PREFIXES
+        .iter()
+        .copied()
+        .chain([
+            (COMPACTION_REQUEST, Some(VolatileLabel::CompactionRequest)),
+            (COMPACTION_HANDOFF, Some(VolatileLabel::CompactionSummary)),
+        ])
+        .find_map(|(prefix, label)| label.filter(|_| lead.starts_with(prefix)))
+        .filter(whole)
+        .filter(|_| !split_volatile_blocks_at(text).iter().any(|(_, s)| matches!(s, VolatileSegment::Volatile { .. })))
+}
 
 /// Context a client puts before or after the user's own text, or sends as a
 /// text of its own, as a block that opens at the start of a line and closes
@@ -1969,9 +2023,14 @@ pub fn extract_request_content(api_request: &ApiRequest, body_size: usize) -> Re
                         .map(|(i, _)| i)
                         .collect(),
                 };
-                fingerprint::opening_of(&messages_json, candidates.into_iter().filter(|&i| i < session_hashes.len()))
+                let candidates: Vec<usize> = candidates.into_iter().filter(|&i| i < session_hashes.len()).collect();
+                fingerprint::opening_of(&messages_json, candidates.iter().copied())
+                    .map(|root| (root, fingerprint::handoff_of(&messages_json, &candidates).unwrap_or(root)))
             };
-            let thread_root = opening.map(|i| session_hashes[i]);
+            // The thread is named by its first message; what it quotes is in
+            // the hand-off, which Codex puts after the messages it sends again.
+            let thread_root = opening.map(|(root, _)| session_hashes[root]);
+            let opening = opening.map(|(_, quoting)| quoting);
 
             RequestContent {
                 messages_json,
@@ -4311,6 +4370,57 @@ mod tests {
             let text = format!("x{}", "\n<turn-context>".repeat(n));
             proptest::prop_assert_eq!(strip_context_blocks(&text).into_owned(), text);
         }
+    }
+
+    #[test]
+    fn a_text_its_client_wrote_is_labelled_and_a_persons_is_not() {
+        for (text, label) in [
+            ("<environment_context>\n  <cwd>/src</cwd>\n</environment_context>", VolatileLabel::Environment),
+            ("# AGENTS.md instructions for /src\n\n<INSTRUCTIONS>\nrun the tests\n</INSTRUCTIONS>", VolatileLabel::ProjectInstructions),
+            ("## Complete memory tree\n\nThis is the latest state.", VolatileLabel::Memory),
+            ("You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary", VolatileLabel::CompactionRequest),
+            (&format!("{COMPACTION_HANDOFF} You also have access\nThe parser is done."), VolatileLabel::CompactionSummary),
+        ] {
+            assert_eq!(client_text_label(text), Some(label), "{text}");
+        }
+        for text in ["", "fix the parser", "What does <environment_context> hold?", "Why did it say: Another language model started to solve this problem?",
+            "# AGENTS.md instructions are out of date, rewrite them",
+            "<environment_context>\n  <cwd>/src</cwd>\n</environment_context>\n\nfix the parser",
+            "[harness] tests fail on CI, fix them", "The person wrote:\nHi, my order is late.\n\nDraft a reply",
+            "Current memory catalog (full snapshot; supersedes all earlier memory catalogs):\n<system-reminder>\nnone yet\n</system-reminder>",
+            "# AGENTS.md instructions for /src\n\n<INSTRUCTIONS>\n<system-reminder>\nnow\n</system-reminder>\n</INSTRUCTIONS>"] {
+            assert_eq!(client_text_label(text), None, "{text}");
+        }
+        // The summary is still what a continued conversation quotes by.
+        assert!(own_prose(&format!("{COMPACTION_HANDOFF}\nThe parser is done.")).is_some());
+    }
+
+    /// Codex's history after a compaction: the person's messages again, then
+    /// the summary. The thread keeps its name; the quote is read in the summary.
+    #[test]
+    fn a_codex_continuation_is_named_by_its_first_message_and_quotes_its_summary() {
+        let user = |text: &str| serde_json::json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]});
+        let of = |input: Vec<serde_json::Value>| {
+            let body = serde_json::json!({"model": "m", "input": input});
+            let req: crate::api::responses::ResponsesRequest = serde_json::from_value(body).unwrap();
+            extract_request_content(&ApiRequest::Responses(req), 0)
+        };
+        let handoff = format!("{COMPACTION_HANDOFF} Here is the summary:\nThe parser is done.");
+        let messages = || vec![user("hello"), user("fix it"), user("and the tests"), user("again"), user("go on")];
+        let plain = of(messages());
+        assert_eq!(plain.opening, Some(0));
+        let mut compacted = messages();
+        compacted.push(user(&handoff));
+        compacted.push(user("now the docs"));
+        let compacted = of(compacted);
+        assert_eq!((compacted.opening, compacted.thread_root), (Some(5), plain.thread_root));
+
+        // Answered since, as in a fork of it: the hand-off is history, no quote.
+        let mut forked = messages();
+        forked.push(user(&handoff));
+        forked.push(serde_json::json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "On it."}]}));
+        forked.push(user("now the docs"));
+        assert_eq!(of(forked).opening, Some(0));
     }
 
     /// The opening a quote is matched on leaves out a trailing context block,

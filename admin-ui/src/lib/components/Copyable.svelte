@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { onDestroy } from 'svelte';
   import { toast } from '#lib/toast.svelte.js';
   import Icon from '#lib/components/Icon.svelte';
@@ -36,7 +37,7 @@
     try {
       await navigator.clipboard.writeText(value);
       copied = true;
-      toast.info('Copied');
+      toast.info(m.copy_done());
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => (copied = false), 1500);
     } catch {

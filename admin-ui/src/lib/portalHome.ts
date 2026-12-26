@@ -1,6 +1,6 @@
 // Portal Home: what its To do card lists and how its daily strip is drawn.
-// The server decides every input (which keys expire, which MCP servers wait,
-// which CLI hosts are out of date); this only orders and shapes them.
+// The server decides every input (which keys expire, which MCP servers wait);
+// this only orders and shapes them.
 
 import type { PortalHome } from './api-types.js';
 
@@ -10,14 +10,12 @@ export type HomeTodo =
   | { kind: 'key'; id: string; name: string | null; prefix: string; expiresAt: string; expired: boolean }
   | { kind: 'mcp'; names: string[]; count: number }
   | { kind: 'answers'; count: number }
-  | { kind: 'member_requests'; workspace: string; count: number }
-  | { kind: 'cli'; host: string; os: string; version: string; latest: string };
+  | { kind: 'member_requests'; workspace: string; count: number };
 
 /** The To do lines, most urgent first: no key yet, then the keys (expired
  *  before expiring), the MCP servers waiting on the caller (one line), the
- *  answers to their access requests they have not seen (one line), what the
- *  members of the workspace they manage ask them for (one line), then each
- *  out-of-date CLI host. Empty = the card is hidden. A limit near its cap
+ *  answers to their access requests they have not seen (one line), then what
+ *  the members of the workspace they manage ask them for (one line). Empty = the card is hidden. A limit near its cap
  *  is not a line: it shows on its meter.
  *
  *  A caller reaching the gateway without a key (an OAuth sign-in) has traffic
@@ -46,9 +44,6 @@ export function homeTodos(home: PortalHome, now: number, personalKeys = true): H
   if (home.unseen_answers > 0) todos.push({ kind: 'answers', count: home.unseen_answers });
   if (home.team && home.team.waiting_requests > 0) {
     todos.push({ kind: 'member_requests', workspace: home.team.name, count: home.team.waiting_requests });
-  }
-  for (const h of home.cli_updates) {
-    todos.push({ kind: 'cli', host: h.host, os: h.os, version: h.version, latest: home.cli_version });
   }
   return todos;
 }

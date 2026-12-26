@@ -5,6 +5,107 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.83]
+
+### Changed
+
+- **`ssai` trusts a gateway's private certificate authority for that gateway only.** Before, the authority of one
+  gateway was trusted for every gateway you use. If `ssai` now says that a gateway's certificate is not trusted, run that
+  gateway's installer again, from the address you sign in at. This can happen when you installed from the gateway's API
+  address and sign in at its portal address (check your CI jobs), or when you copied the certificate into `gateway-ca.d`
+  by hand under another name.
+
+- **Explore activity shows the content of a request as soon as you open it.** The "View Content" and "View Session"
+  buttons are gone from that page. The content starts with what this request added; what was sent before it is folded in
+  one line. **Conversation**, at the top of the same pane, shows the session: it now opens at the
+  turn of the request you selected, marks it, and follows you when you select another request.
+- **Explore activity points out what matters.** Small marks show the requests where a guardrail or a rule did something,
+  and the sessions with an alert. Buttons with a count (Failed for good, Guardrail, Policy & tools, Alert) keep only those
+  requests, with the rest of the timeline faded around them, and two arrows go from one to the next. They replace "Only
+  failed for good". Members see an alert only where their workspace shows alerts.
+- **Explore activity opens from the Sessions list:** a small compass at the end of each session, so you do not have to
+  open the session first. It replaces the links inside a session, at the top and on every turn. An open request in the
+  audit log keeps its own.
+- Built with Stowage 0.76.0 (was 0.75.0).
+
+### Fixed
+
+- **A change in one organization no longer waits for another one that keeps changing.** On an install with many large
+  organizations, a revoked key or a new rule could reach the gateways late, for as long as the other one was busy.
+- **The console no longer reads its workspace and profile lists again** each time a page changes its own address, such as
+  when you choose a filter or open a request in Explore activity.
+- **Two `ssai sync` at the same time no longer leave a tool with a key that `ssai` does not know.** The second one waits,
+  then asks you to run it again.
+- **The sandbox keeps keys unreadable when they are reached through a link.** On macOS, a run in the folder that
+  `~/.ssh` links to can no longer rename the keys to read them. On Linux and FreeBSD, a `~/.ssh/config` or
+  `~/.ssh/known_hosts` that links to a key is not given to the tool. On macOS, a run inside a Node version manager's
+  folder can no longer rename a folder to read the registry token in it.
+- **The response cache can answer a conversation that holds Gemini tool calls.** The gateway gives such a call an id when
+  Gemini sends none, and that id made each conversation look different, so a stored answer was never used again.
+- **Screen readers now read the options of a drop-down list** as you move in it with the keyboard, in the console and the
+  portal.
+- **Windows: `ssai sandbox revoke` leaves a shared folder only the access that your other projects need.** Before, all
+  the access of the revoked project stayed there.
+- **Windows: a folder that a tool closed in the sandbox's copy of your OpenCode configuration is opened again** by the
+  next run, by `ssai sandbox revoke` and by `ssai sandbox uninstall`.
+- **Windows: `ssai run opencode` refuses to keep that copy outside your profile,** where other people could read it. This
+  happens when `XDG_CONFIG_HOME` names such a folder. The message says what to do, in order: revoke first, then move.
+- **Kubernetes: the PostgreSQL that the chart can install for an evaluation is protected like the other pods.** Its root
+  file system is read-only and it gets no Kubernetes token. The pod restarts once when you upgrade.
+- **Zabbix: the alert for an old configuration now also opens for a gateway that restarts again and again** and never gets
+  its configuration. Import the template again to get this change.
+
+## [2026.12.82]
+
+### Changed
+
+- **A learned folder is writable only if the tool changed it.** `ssai run --sandbox learn` (Linux) now lets later runs
+  only read what the tool only read. A list that an older `ssai` made stays as it is: to correct it, delete
+  `~/.config/streamscopeai/sandbox-profile.json` and learn again.
+- **Console accounts follow a change of provider, as portal accounts do.** After you change the **Issuer URL** or the
+  **Client ID**, an administrator's next sign-in links the account again by its verified address, if the person is in
+  your **Admin Group** or **Read-only Group**. Before such a change, remove the accounts of people who left.
+
+### Fixed
+
+- **A new Client ID no longer locks administrators of your Admin Group out of the console** at a provider that gives
+  each person a new identifier for each client, such as Microsoft Entra ID.
+- **A tool's first run in the Linux sandbox can save its data** when its folder, such as `~/.claude`, does not exist yet.
+- **Learning works in a home folder that is reached through a link** (Linux). `ssai run --sandbox learn` missed files that
+  a tool named from inside such a folder.
+- **Windows: when one `ssai run` is killed, another one no longer stops with it.**
+- **Windows: `curl.exe` works in the sandbox with every site that your workspace allows.** It failed on some of them
+  with `CRYPT_E_REVOCATION_OFFLINE`.
+- **The portal in French: the Automation card, the dialog that shows a new key, the Copy buttons and a repeated access
+  request are no longer in English.**
+
+## [2026.12.81]
+
+### Changed
+
+- **One page for your access.** In the portal, **My access** now holds everything: what you have in the workspace, one
+  **Ask for access** button, and the answers to your requests. The form asks what you need, then which one. The
+  **Access requests** page of the portal is gone, and its address leads to **My access**.
+- **Members see the names of what they can ask for.** **My access** names the models, MCP servers and AI clients that
+  the workspace does not have, and members choose from a list. This is now on in every **Portal & clients** profile,
+  existing ones included. If a name must stay private, turn off **Name what members can ask for** in the profile.
+- **The portal's menu has a new order**: **Activity**, then **Set up**, which begins with **My access**.
+- **Codex's own texts are shown as cards in a session.** Its environment, the project's instructions and its compaction
+  no longer look like messages that the user typed.
+- **Crush is set up with its current settings.** Crush no longer rewrites the file that `ssai` writes, and it offers the
+  choice of thinking only where the gateway leaves that choice to the client. Run `ssai sync` to get the new file.
+
+### Removed
+
+- **The portal's Home no longer says that an `ssai` is out of date.** The line could name a computer that was already
+  updated. `ssai` updates itself, or tells you when it must be updated.
+
+### Fixed
+
+- **An MCP server added from the catalog shows at once** on the other tabs of the page. Before, you had to reload it.
+- **The settings of a Portal & clients profile have space between them.**
+- **A Codex conversation that goes on after a compaction is linked to the one before it.**
+
 ## [2026.12.80]
 
 ### Changed

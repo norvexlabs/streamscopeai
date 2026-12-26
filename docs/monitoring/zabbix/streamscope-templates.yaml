@@ -16122,10 +16122,10 @@ zabbix_export:
         - tag: "scope"
           value: "availability"
     - uuid: "a6076048b2f643df8e9b922f90acc526"
-      expression: "min(/Streamscope AI Gateway by HTTP/streamscope.proxy.calc.config_sync_age,5m)>300"
+      expression: "min(/Streamscope AI Gateway by HTTP/streamscope.proxy.calc.config_sync_age,5m)>300 or (max(/Streamscope AI Gateway by HTTP/streamscope.proxy.config_synced_timestamp_seconds,420s)=0 and count(/Streamscope AI Gateway by HTTP/streamscope.proxy.config_synced_timestamp_seconds,120s:now-300s)>0)"
       name: "Streamscope: Gateway has not held current configuration for 5 minutes"
       priority: "HIGH"
-      description: "Throughout the last 5 minutes, the gateway's configuration has been over 5 minutes old (counted from its start when it has not synced since it started): it has not been told it holds everything the control plane has for it, so revoked keys and removed providers may still be served."
+      description: "Throughout the last 5 minutes, the gateway's configuration has been over 5 minutes old, or the gateway has not synced once in over 5 minutes, restarts included: it has not been told it holds everything the control plane has for it, so revoked keys and removed providers may still be served."
       url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeconfigsyncstale"
       tags:
         - tag: "alert"

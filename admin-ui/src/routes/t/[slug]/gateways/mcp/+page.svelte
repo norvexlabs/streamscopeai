@@ -193,12 +193,15 @@
     editingUpstream = row;
     showUpstreamModal = true;
   }
-  // After adopting a per_user_oauth server without its OAuth client, land the
-  // operator on that upstream's edit form to finish setup.
-  async function configureAdoptedOauth(upstreamId: string) {
-    tab.current = 'upstream-servers';
+  // An adoption wrote an upstream, an endpoint and their route: every list the
+  // other tabs show. `configureOauth` is the upstream of a per_user_oauth server
+  // adopted without its OAuth client: land the operator on its edit form.
+  async function onAdopted(configureOauth: string | null) {
+    void loadVirtualServers();
+    void loadRoutes();
+    if (configureOauth) tab.current = 'upstream-servers';
     await loadUpstreams();
-    const row = upstreams.find((u) => u.id === upstreamId);
+    const row = configureOauth ? upstreams.find((u) => u.id === configureOauth) : undefined;
     if (row) {
       editingUpstream = row;
       showUpstreamModal = true;
@@ -412,7 +415,7 @@
         onToggleEnabled={toggleUpstreamEnabled}
       />
     {:else if active === 'catalog'}
-      <CatalogTab onConfigureOauth={configureAdoptedOauth} />
+      <CatalogTab {onAdopted} />
     {:else if active === 'tokens'}
       <TokensView {virtualServers} {oauthClients} />
     {:else if active === 'web'}

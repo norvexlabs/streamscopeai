@@ -322,19 +322,17 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
         let (gateway, workspace) = (s.entry_key.clone(), s.workspace_id);
         // Before a key is created: the answer to the question above, or another
         // sync, may have left time for a record this one would write over.
-        match s.manifest.is_still_saved(&s.place.paths) {
-            Ok(true) => {}
-            Ok(false) => {
-                failed.push((label, anyhow::anyhow!("another ssai command changed this setup meanwhile — run ssai sync again")));
-                continue;
-            }
+        // Held until this place's record is saved.
+        let held = match s.manifest.hold(&s.place.paths) {
+            Ok(held) => held,
             Err(e) => {
                 failed.push((label, e));
                 continue;
             }
-        }
+        };
         let skills_of = s.place.paths.manifest();
         let wrote = write(s, session, &mut keys, &run_stamp).await;
+        drop(held);
         // The tools' own files failing leaves the skills to be brought up to
         // date all the same.
         if !wrote.as_ref().is_err_and(refused) {
@@ -817,6 +815,18 @@ fn withdraw(
 ) -> Withdrawn {
     let others = manifest.files_of_other_hosts(entry_key);
     let mut out = Withdrawn::default();
+    // Each synced client is listed, most with nothing to take back.
+    if gone_from.iter().all(|(_, gone)| gone.is_empty()) {
+        return out;
+    }
+    // Held until the record is saved.
+    let _held = match before.hold(&place.paths) {
+        Ok(held) => held,
+        Err(e) => {
+            out.unsaved = Some(e);
+            return out;
+        }
+    };
     for (client_id, gone) in gone_from {
         let Some(client) = manifest
             .hosts
@@ -1315,7 +1325,7 @@ pub(crate) async fn update_notice(
     if !checks(checked_today, auto) {
         return Ok(());
     }
-    let checked = super::update::keep_current(origin, session_key, auto, &mut stamps).await.then_some(now);
+    let checked = super::update::keep_current(origin, &api.portal, session_key, auto, &mut stamps).await.then_some(now);
     let _ = super::update::save_own(&stamps, origin, session_key, ci, checked);
     Ok(())
 }

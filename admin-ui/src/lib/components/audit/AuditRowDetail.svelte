@@ -15,17 +15,19 @@
     ondiff: (d: DiffDetail) => void;
     /** Filter the list by the row's user; absent where no list does. */
     onfilteruser?: (email: string) => void;
+    /** Shown beside its session's conversation: see `LlmAuditDetail`. */
+    besideSession?: boolean;
   }
 
-  let { row, apps, qosClassNames, ondiff, onfilteruser }: Props = $props();
+  let { row, apps, qosClassNames, ondiff, onfilteruser, besideSession }: Props = $props();
 </script>
 
 {#if row.kind === 'mcp'}
   <McpAuditDetail {row} {onfilteruser} />
 {:else if row.kind === 'a2a'}
-  <A2aAuditDetail {row} {onfilteruser} />
+  <A2aAuditDetail {row} {onfilteruser} {besideSession} />
 {:else if row.kind === 'web'}
   <WebAuditDetail {row} {onfilteruser} />
 {:else}
-  <LlmAuditDetail {row} appRegistry={apps} {qosClassNames} {ondiff} />
+  <LlmAuditDetail {row} appRegistry={apps} {qosClassNames} {ondiff} {besideSession} />
 {/if}

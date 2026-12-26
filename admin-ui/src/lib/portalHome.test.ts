@@ -11,8 +11,6 @@ function home(over: Partial<PortalHome> = {}): PortalHome {
     expiring_keys: [],
     mcp_sign_in: [],
     mcp_sign_in_total: 0,
-    cli_version: '2026.11.29',
-    cli_updates: [],
     unseen_answers: 0,
     today: { requests: 0, spend: usd(0) },
     last_7_days: { requests: 0, spend: usd(0) },
@@ -70,11 +68,9 @@ describe('homeTodos', () => {
     expect(next).toMatchObject({ kind: 'key', expired: false });
   });
 
-  it('says the unseen answers in one line, before the out-of-date CLI hosts, and nothing without any', () => {
-    const cli = [{ host: 'laptop', os: 'linux', version: '2026.1.1', last_seen_at: '2026-11-11T00:00:00Z' }];
+  it('says the unseen answers in one line, and nothing without any', () => {
     expect(homeTodos(home({ unseen_answers: 1 }), NOW)).toEqual([{ kind: 'answers', count: 1 }]);
-    expect(homeTodos(home({ unseen_answers: 2, cli_updates: cli }), NOW).map((t) => t.kind)).toEqual(['answers', 'cli']);
-    expect(homeTodos(home({ unseen_answers: 0, cli_updates: cli }), NOW).map((t) => t.kind)).toEqual(['cli']);
+    expect(homeTodos(home({ unseen_answers: 0 }), NOW)).toEqual([]);
   });
 
   it('lists the waiting MCP servers as one line counting every one of them', () => {
@@ -88,19 +84,6 @@ describe('homeTodos', () => {
     // A total below the listed names never undercounts them.
     expect(homeTodos(home({ mcp_sign_in: servers, mcp_sign_in_total: 0 }), NOW)).toEqual([
       { kind: 'mcp', names: ['Alpha', 'Beta'], count: 2 },
-    ]);
-  });
-
-  it('names each out-of-date CLI host with the version to update to, last', () => {
-    const cli = [
-      { host: 'laptop', os: 'macos', version: '2026.11.9', last_seen_at: '2026-11-11T10:00:00Z' },
-      { host: 'ci-01', os: 'linux', version: '2026.10.80', last_seen_at: '2026-11-10T10:00:00Z' },
-    ];
-    const todos = homeTodos(home({ has_active_key: false, cli_updates: cli }), NOW);
-    expect(todos).toEqual([
-      { kind: 'no_key' },
-      { kind: 'cli', host: 'laptop', os: 'macos', version: '2026.11.9', latest: '2026.11.29' },
-      { kind: 'cli', host: 'ci-01', os: 'linux', version: '2026.10.80', latest: '2026.11.29' },
     ]);
   });
 });

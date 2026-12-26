@@ -41,6 +41,7 @@ ENV CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO} \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS}
 
 # Copy workspace manifests first for layer caching.
+COPY .cargo/ .cargo/
 COPY Cargo.toml Cargo.toml
 COPY Cargo.lock Cargo.lock
 COPY crates/streamscope-core/Cargo.toml crates/streamscope-core/Cargo.toml

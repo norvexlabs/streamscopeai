@@ -13,6 +13,12 @@ pub struct AgentProfile {
     /// Config/cache/state dirs the client reads AND writes (`~/`-relative).
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows, target_os = "freebsd")), allow(dead_code, reason = "no native sandbox backend on this system"))]
     pub state_dirs: &'static [&'static str],
+    /// The entries of `state_dirs` right under the home that are folders the
+    /// client makes on its first run: `run` makes them before confining it,
+    /// which could not (`state_dirs::create_state_dirs`). An entry's name does
+    /// not say whether it is a folder or a file.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")), allow(dead_code, reason = "no backend here makes them"))]
+    pub home_folders: &'static [&'static str],
     /// Extra env to set for the child (e.g. keyring/home overrides).
     pub env: &'static [(&'static str, &'static str)],
     /// The client is a front end to a separate server process (its "engine")
@@ -1016,6 +1022,7 @@ pub const AGENTS: &[AgentProfile] = &[
             "~/.local/state/claude",
             "~/.mcp.json",
         ],
+        home_folders: &["~/.claude"],
         env: &[],
         engine: None,
         ui: None,
@@ -1054,6 +1061,7 @@ pub const AGENTS: &[AgentProfile] = &[
     AgentProfile {
         names: &["codex"],
         state_dirs: &["~/.codex", "~/.cache/codex"],
+        home_folders: &["~/.codex"],
         env: &[],
         engine: None,
         ui: None,
@@ -1082,6 +1090,7 @@ pub const AGENTS: &[AgentProfile] = &[
     AgentProfile {
         names: &["gemini", "gemini-cli"],
         state_dirs: &["~/.gemini", "~/.cache/gemini"],
+        home_folders: &["~/.gemini"],
         env: &[],
         engine: None,
         ui: None,
@@ -1106,6 +1115,7 @@ pub const AGENTS: &[AgentProfile] = &[
     AgentProfile {
         names: &["qwen", "qwen-code"],
         state_dirs: &["~/.qwen", "~/.cache/qwen"],
+        home_folders: &["~/.qwen"],
         env: &[("QWEN_CODE_SUPPRESS_YOLO_WARNING", "1")],
         engine: None,
         ui: None,
@@ -1137,6 +1147,7 @@ pub const AGENTS: &[AgentProfile] = &[
             "~/.local/share/opentui",
             "~/.local/state/opencode",
         ],
+        home_folders: &[],
         env: &[],
         engine: Some(&OPENCODE_ENGINE),
         ui: Some(&OPENCODE_UI),
@@ -1205,6 +1216,7 @@ pub const AGENTS: &[AgentProfile] = &[
             "~/.local/share/goose",
             "~/.local/state/goose",
         ],
+        home_folders: &[],
         env: &[("GOOSE_DISABLE_KEYRING", "true")],
         engine: None,
         ui: None,
@@ -1232,6 +1244,7 @@ pub const AGENTS: &[AgentProfile] = &[
         // newer release in the background unless told not to.
         names: &["ocr", "open-code-review"],
         state_dirs: &["~/.opencodereview"],
+        home_folders: &["~/.opencodereview"],
         env: &[("OCR_NO_UPDATE", "1")],
         engine: None,
         ui: None,
@@ -1253,6 +1266,7 @@ pub const AGENTS: &[AgentProfile] = &[
     AgentProfile {
         names: &["aider"],
         state_dirs: &["~/.aider", "~/.aider.conf.yml", "~/.aider.model.metadata.json", "~/.aider.model.settings.yml", "~/.config/aider", "~/.cache/aider"],
+        home_folders: &["~/.aider"],
         env: &[],
         engine: None,
         ui: None,
@@ -1282,6 +1296,7 @@ pub const AGENTS: &[AgentProfile] = &[
         // `NODE_USE_ENV_PROXY` (see `sandbox_env_with`).
         names: &["cn", "continue"],
         state_dirs: &["~/.continue", "~/.config/continue", "~/.cache/continue"],
+        home_folders: &["~/.continue"],
         env: &[],
         engine: None,
         ui: None,
@@ -1304,6 +1319,7 @@ pub const AGENTS: &[AgentProfile] = &[
     AgentProfile {
         names: &["crush"],
         state_dirs: &["~/.config/crush", "~/.cache/crush", "~/.local/share/crush"],
+        home_folders: &[],
         env: &[],
         engine: None,
         ui: None,
@@ -1335,6 +1351,7 @@ pub const AGENTS: &[AgentProfile] = &[
         // through WSL), and the variable is where it reads its config.
         names: &["freehand"],
         state_dirs: &["~/.freehand"],
+        home_folders: &["~/.freehand"],
         env: &[],
         engine: None,
         ui: None,
@@ -1364,6 +1381,7 @@ pub const AGENTS: &[AgentProfile] = &[
         // developer trusts the project.
         names: &["pi"],
         state_dirs: &["~/.pi/agent"],
+        home_folders: &["~/.pi/agent"],
         env: &[],
         engine: None,
         ui: None,
@@ -1402,6 +1420,7 @@ pub const AGENTS: &[AgentProfile] = &[
     AgentProfile {
         names: &["vibe"],
         state_dirs: &["~/.vibe", "~/.config/vibe", "~/.cache/vibe"],
+        home_folders: &["~/.vibe"],
         env: &[],
         engine: None,
         ui: None,

@@ -483,7 +483,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       return `${phase}-phase tool policy blocked ${b.count} tool call(s)${list}`;
     },
     classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
-    iconName: 'shield',
+    iconName: 'policy',
   },
   tool_block_not_applied: {
     label: 'Would block',
@@ -497,7 +497,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       return `${phase}-phase tool policy would have blocked ${b.count} tool call(s)${list}, and they were not stopped: the tool policy observes, the submitting enforcement point is verdict-only, or the analyzed answer had already reached the client`;
     },
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
-    iconName: 'shield',
+    iconName: 'policy',
   },
   tool_blocked_overflow: {
     label: 'Tool Block Overflow',
@@ -753,7 +753,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     tooltip: () =>
       'Web-search request was blocked by tool policy before reaching the upstream search engine',
     classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
-    iconName: 'shield',
+    iconName: 'policy',
   },
   web_url_filtered: {
     label: 'URL Filtered',

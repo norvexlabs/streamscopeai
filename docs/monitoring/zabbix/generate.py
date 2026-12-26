@@ -1166,12 +1166,19 @@ def proxy_triggers(t):
               anchor="streamscopeauditoutboxnotdraining",
               description="Audit records have waited in the gateway's buffer for 20 minutes while the control plane "
                           "answered for none: the gateway cannot reach the admin API, or every share is refused.")
+    # The age counts from the process start, so restarts keep it low. The second term reads the
+    # timestamp itself, 0 until a process first syncs: every read of the window is 0, and one of them
+    # is over CONFIG_AGE_CRIT old. Without that older read, the first read after a long silence, taken
+    # before the gateway had time to sync, would be the whole window and open the problem.
     stale, hold = PROM.duration_words(f"{CONFIG_AGE_CRIT // 60}m"), "5m"
+    synced = t.ref(t.gauge("streamscope_proxy_config_synced_timestamp_seconds"))
     t.trigger("StreamscopeConfigSyncStale", f"Gateway has not held current configuration for {stale}",
-              f"min({t.ref(sync_age(t))},{hold})>{CONFIG_AGE_CRIT}", priority="HIGH", anchor="streamscopeconfigsyncstale",
+              f"min({t.ref(sync_age(t))},{hold})>{CONFIG_AGE_CRIT} or "
+              f"(max({synced},{CONFIG_AGE_CRIT + 120}s)=0 and count({synced},120s:now-{CONFIG_AGE_CRIT}s)>0)",
+              priority="HIGH", anchor="streamscopeconfigsyncstale",
               description=f"Throughout the last {PROM.duration_words(hold)}, the gateway's configuration has been over "
-                          f"{stale} old (counted from its start when it has not synced since it started): it has not "
-                          "been told it holds everything the control plane has for it, so revoked keys and removed "
+                          f"{stale} old, or the gateway has not synced once in over {stale}, restarts included: it has "
+                          "not been told it holds everything the control plane has for it, so revoked keys and removed "
                           "providers may still be served.")
     t.trigger("StreamscopeConfigRefused", "Gateway refused configuration it could not read",
               f"max({t.ref(t.rate('streamscope_proxy_config_refused_bodies_total'))},15m)>0", priority="WARNING",

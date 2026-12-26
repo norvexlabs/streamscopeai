@@ -28,9 +28,9 @@ registry:
   delete: { provider: github }
 
 signing:
-  provider: cosign-key
-  keys: [env://STREAMSCOPE_SIGNING_KEY]
-  public_keys: [keys/release-2027-p384.pub]
+  - provider: cosign-key
+    keys: [env://STREAMSCOPE_SIGNING_KEY]
+    public_keys: [keys/release-2027-p384.pub]
 
 images:
   proxy:      { context: ., dockerfile: docker/Dockerfile.proxy }

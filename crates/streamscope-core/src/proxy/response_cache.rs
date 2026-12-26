@@ -13,7 +13,8 @@
 //!   or swapping the model therefore self-invalidates every entry it produced.
 //! - **content** — the client's own request: its protocol and its body as a
 //!   same-protocol forward sends it, without the members that change nothing
-//!   the model answers ([`UNKEYED`]). What the gateway models of a request is
+//!   the model answers ([`UNKEYED`]), nor which request a gateway's call id
+//!   names. What the gateway models of a request is
 //!   lossy, so a key built from that reading would let two requests the model
 //!   reads differently share an answer; the cost is that the same conversation
 //!   sent on two protocols is two entries.
@@ -460,7 +461,8 @@ const UNKEYED: &[&str] = &[
 /// upstream is sent that decide what it does with the request
 /// (`client::anthropic_model_headers` — the revision and every beta, the
 /// forward's own derivation; none for any other upstream), and its body as a
-/// same-protocol forward sends it, without [`UNKEYED`].
+/// same-protocol forward sends it, without [`UNKEYED`] and with each id the
+/// gateway gave a call as that call's place (`call_ids::place_call_ids`).
 /// What the gateway models of a request is lossy — a member it does not model,
 /// where a message's text parts break — so the key reads the client's own
 /// request, and a difference anywhere in it is another request. The same
@@ -493,6 +495,11 @@ fn keyed(request: &ApiRequest, sent_headers: Vec<(&'static str, axum::http::Head
         {
             caller.insert((*key).to_string(), value);
         }
+    }
+    // A gateway id names the request that gave it, which the model answers
+    // nothing about: two conversations with the same calls are one entry.
+    if let Some(items) = body.get_mut(request.conversation_keys().0).and_then(serde_json::Value::as_array_mut) {
+        crate::api::call_ids::place_call_ids(items);
     }
     Some(Keyed { protocol, sent_headers, body, caller })
 }
@@ -1888,6 +1895,46 @@ pub(crate) mod tests {
         // The stored entry keeps the producer's values for the next requester.
         let again = cache.get(&k, Duration::from_secs(60)).expect("still stored");
         assert_eq!(again.body["safety_identifier"], "user-a");
+    }
+
+    /// Two users' same loops are one entry although the gateway gave their
+    /// calls different ids, on every protocol a client may bring them back in;
+    /// any other difference between two calls' ids is another request.
+    #[test]
+    fn the_same_loop_under_other_gateway_ids_is_one_entry() {
+        use crate::api::call_ids::gateway_call_id;
+        use serde_json::json;
+        let loops = |a: &str, b: &str, first: &str| {
+            [
+                (ApiVersion::ChatCompletions, json!({"model": "m", "messages": [{"role": "user", "content": "go"},
+                    {"role": "assistant", "tool_calls": [{"id": a, "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                        {"id": b, "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": first, "content": "one"}]})),
+                (ApiVersion::Responses, json!({"model": "m", "input": [{"role": "user", "content": "go"},
+                    {"type": "function_call", "call_id": a, "name": "f", "arguments": "{}"},
+                    {"type": "function_call", "call_id": b, "name": "f", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": first, "output": "one"}]})),
+                (ApiVersion::AnthropicMessages, json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "go"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": a, "name": "f", "input": {}},
+                        {"type": "tool_use", "id": b, "name": "f", "input": {}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": first, "content": "one"}]}]})),
+                (ApiVersion::GoogleGemini, json!({"contents": [{"role": "user", "parts": [{"text": "go"}]},
+                    {"role": "model", "parts": [{"functionCall": {"id": a, "name": "f", "args": {}}}, {"functionCall": {"id": b, "name": "f", "args": {}}}]},
+                    {"role": "user", "parts": [{"functionResponse": {"id": first, "name": "f", "response": {"r": "one"}}}]}]})),
+            ]
+        };
+        let ids = |request: u128| (gateway_call_id(Uuid::from_u128(request), 0), gateway_call_id(Uuid::from_u128(request), 1));
+        let ((a, b), (c, d)) = (ids(1), ids(2));
+        let hashes = |a: &str, b: &str, first: &str| {
+            loops(a, b, first).map(|(v, body)| content_hash(&domain_request(v, body)).expect("keyed"))
+        };
+        assert_eq!(hashes(&a, &b, &a), hashes(&c, &d, &c));
+        for (n, (one, two)) in hashes(&a, &b, &a).into_iter().zip(hashes(&a, &b, &b)).enumerate() {
+            assert_ne!(one, two, "the result of the other call (protocol {n})");
+        }
+        for (n, (one, two)) in hashes("call_a", "call_b", "call_a").into_iter().zip(hashes("call_c", "call_d", "call_c")).enumerate() {
+            assert_ne!(one, two, "an upstream's own ids stay keyed (protocol {n})");
+        }
     }
 
     #[test]

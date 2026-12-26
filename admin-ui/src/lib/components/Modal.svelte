@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import type { Snippet } from 'svelte';
   import { fromAction } from 'svelte/attachments';
   import { focusTrap } from '#lib/actions/focusTrap.js';
@@ -73,7 +74,7 @@
     >
       <div class="flex items-center justify-between p-6 pb-4 shrink-0">
         <h3 class="text-lg font-semibold text-(--text-primary)">{title}</h3>
-        <button onclick={requestClose} aria-label="Close" class="text-(--text-secondary) hover:text-(--text-primary)">
+        <button onclick={requestClose} aria-label={m.dialog_close()} class="text-(--text-secondary) hover:text-(--text-primary)">
           <Icon name="close" tone="neutral" />
         </button>
       </div>

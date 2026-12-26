@@ -173,7 +173,7 @@ pub struct ClientAccessResponse {
     pub cli_auto_update: bool,
     /// Whether My access names the models, MCP servers and clients a workspace
     /// on this profile does not have, so its members ask for them by name. Off:
-    /// it says neither which nor how many. Off by default.
+    /// it says neither which nor how many. On by default.
     pub names_shown: bool,
 }
 
@@ -1439,7 +1439,8 @@ async fn load_content(conn: &mut Scoped, id: Uuid, is_default: bool) -> Result<C
 /// What `profile_id` hides in the portal, `sessions` before `requests`,
 /// whether it shows the experts' alerts, whether it allows session export and
 /// whether the CLI updates itself. A profile without a row hides nothing,
-/// allows no export and leaves the update to the developer.
+/// allows no export, leaves the update to the developer and names what can be
+/// asked for.
 async fn load_portal(conn: &mut Scoped, profile_id: Uuid) -> Result<PortalSwitches, ApiError> {
     let row: Option<(bool, bool, bool, bool, bool, bool, bool)> = sqlx::query_as(
         "SELECT hide_sessions, hide_requests, hide_activity, hide_alerts, allow_session_export, cli_auto_update, names_shown \
@@ -1449,7 +1450,8 @@ async fn load_portal(conn: &mut Scoped, profile_id: Uuid) -> Result<PortalSwitch
     .fetch_optional(&mut *conn)
     .await
     .map_err(read_failed("load hidden portal pages"))?;
-    let (sessions, requests, activity, hide_alerts, allow_session_export, cli_auto_update, names_shown) = row.unwrap_or_default();
+    let (sessions, requests, activity, hide_alerts, allow_session_export, cli_auto_update, names_shown) =
+        row.unwrap_or((false, false, false, false, false, false, true));
     Ok(PortalSwitches {
         hidden_pages: HiddenPages::new(sessions, requests).with_activity_hidden(activity).switches(),
         alerts_shown: !hide_alerts,

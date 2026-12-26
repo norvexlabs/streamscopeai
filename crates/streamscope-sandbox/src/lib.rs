@@ -292,7 +292,11 @@ impl Sandbox {
         let gate = (keep == Keep::Yes)
             .then(|| Arc::clone(self.compiling.lock().unwrap_or_else(PoisonError::into_inner).entry(key).or_default()));
         let _turn = gate.as_deref().map(|g| g.lock().unwrap_or_else(PoisonError::into_inner));
+        // Every way out takes the turn away: a caller that missed the program just before it was
+        // kept makes a new turn after the compile took its own away.
+        let done = || self.compiling.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
         if let Some(found) = kept() {
+            done();
             return found;
         }
         let program = self.compile_now(&source);
@@ -302,7 +306,7 @@ impl Sandbox {
             if matches!(program, Ok(_) | Err(Error::Compile(_))) {
                 self.compiled.lock().unwrap_or_else(PoisonError::into_inner).insert(key, program.clone(), MAX_COMPILED_BYTES);
             }
-            self.compiling.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+            done();
         }
         program
     }

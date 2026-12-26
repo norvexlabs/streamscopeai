@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use super::protect::{Guard, ProjectGrants};
+use super::state_dirs::{real_path, real_paths};
 use super::{profiles, LaunchSpec};
 use crate::state::expand_tilde;
 
@@ -155,6 +156,7 @@ fn profile_with_ttys(
         p.push_str(&format!("(allow file-write-data (literal \"{device}\"))\n"));
     }
     p.push_str("(allow file-write-data (regex #\"^/dev/fd/[0-9]+$\"))\n");
+    let mut secrets: Vec<PathBuf> = Vec::new();
     for s in profiles::SECRET_DENY.iter().chain(profiles::SEATBELT_ONLY_DENY) {
         let path = expand_tilde(s).with_context(|| {
             format!(
@@ -162,12 +164,12 @@ fn profile_with_ttys(
                  set HOME, or pass `--sandbox off` to launch unconfined"
             )
         })?;
-        let path_str = path.to_string_lossy();
-        push_deny_read(&mut p, &path_str);
         // Seatbelt matches the path a read reaches: a secret folder that is a
         // link (`~/.ssh` → a dotfiles folder) is denied where it really is too.
-        if let Some(real) = real_path(&path) {
-            push_deny_read(&mut p, &real.to_string_lossy());
+        let real = real_paths(&path);
+        for at in std::iter::once(path).chain(real) {
+            push_deny_read(&mut p, &at.to_string_lossy());
+            secrets.push(at);
         }
     }
     // The shared read list's files inside a Seatbelt-only deny (`~/.ssh`'s
@@ -228,15 +230,24 @@ fn profile_with_ttys(
     for w in &writes {
         push_allow_write(&mut p, w);
     }
+    // Nor a secret that lies in one of them (`~/.ssh` a link into the project):
+    // renamed, itself or a folder above it, it would be read under a name no
+    // deny above holds.
+    for secret in secrets.iter().filter(|s| writes.iter().any(|w| lies_in(s, w))) {
+        let at = secret.to_string_lossy();
+        // A folder alone: a project's own file may begin with its name.
+        if secret.is_dir() {
+            p.push_str(&format!("(deny file-write* (subpath \"{}\"))\n", sbpl_escape(&at)));
+        } else {
+            p.push_str(&format!("(deny file-write* (regex #\"^{}\"))\n", profiles::seatbelt_deny_regex(&at)));
+        }
+        push_deny_rename_above(&mut p, secret, &writes);
+    }
     // Never the CLI's own folder, which a run started in the home (or with
     // `XDG_CONFIG_HOME` in the project) would hold among its writes.
     for dir in &own {
         p.push_str(&format!("(deny file-write* (subpath \"{}\"))\n", sbpl_escape(&dir.to_string_lossy())));
-        // Nor a folder above it renamed: under another name, nothing here
-        // would hold it. What those folders hold beside it stays writable.
-        for above in dir.ancestors().skip(1).filter(|a| writes.iter().any(|w| a.starts_with(w))) {
-            p.push_str(&format!("(deny file-write* (literal \"{}\"))\n", sbpl_escape(&above.to_string_lossy())));
-        }
+        push_deny_rename_above(&mut p, dir, &writes);
     }
     // What the agent must not change inside the writable project (`protect`):
     // after every write allow, since the last match wins.
@@ -365,31 +376,33 @@ fn push_allow_file_in_denied(p: &mut String, path: &Path) {
     }
 }
 
-/// `path` where a read really reaches it, when that differs: its longest
-/// existing ancestor with every link resolved, the rest appended as written
-/// (a name prefix such as `~/.ssh/id_`, or a `*` level, is never resolved).
-/// `None` when nothing on the way is a link, or nothing of it exists.
-fn real_path(path: &Path) -> Option<PathBuf> {
-    let mut base = path;
-    let mut rest = Vec::new();
-    loop {
-        if !base.to_string_lossy().contains('*')
-            && let Ok(real) = std::fs::canonicalize(base)
-        {
-            let real = rest.iter().rev().fold(real, |acc: PathBuf, c: &&std::ffi::OsStr| acc.join(c));
-            return (real != path).then_some(real);
-        }
-        rest.push(base.file_name()?);
-        base = base.parent()?;
-    }
-}
-
 /// Emit `(allow file-write* …)` clauses covering both an exact file and a
 /// directory subtree at the given path.
 fn push_allow_write(p: &mut String, path: &str) {
     let esc = sbpl_escape(path);
     p.push_str(&format!("(allow file-write* (literal \"{esc}\"))\n"));
     p.push_str(&format!("(allow file-write* (subpath \"{esc}\"))\n"));
+}
+
+/// Deny writing each folder above `held` that lies in `writes`, the node alone:
+/// renamed, nothing would hold `held` under its new path. What those folders
+/// hold beside it stays writable.
+fn push_deny_rename_above(p: &mut String, held: &Path, writes: &[String]) {
+    for above in held.ancestors().skip(1).filter(|a| writes.iter().any(|w| lies_in(a, w))) {
+        let above = above.to_string_lossy();
+        if above.contains('*') {
+            p.push_str(&format!("(deny file-write* (regex #\"^{}$\"))\n", profiles::seatbelt_deny_regex(&above)));
+        } else {
+            p.push_str(&format!("(deny file-write* (literal \"{}\"))\n", sbpl_escape(&above)));
+        }
+    }
+}
+
+/// Whether `path` is `folder` or below it, a `*` in `path` standing for any
+/// one name (an installed version's).
+fn lies_in(path: &Path, folder: &str) -> bool {
+    let mut parts = path.components();
+    Path::new(folder).components().all(|f| parts.next().is_some_and(|p| p == f || p.as_os_str() == "*"))
 }
 
 /// Escape `"` and `\` for embedding inside a Seatbelt SBPL string literal.
@@ -758,6 +771,90 @@ mod tests {
         }
         assert!(!prof.contains(&format!("(allow file-read* (subpath \"{real_s}")), "{prof}");
         assert!(!prof.contains("deploy_key"), "a link's target is never re-allowed:\n{prof}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A run in the folder `~/.ssh` really lies in: the keys can be neither
+    /// written nor renamed, nor a folder above them, after every write allow;
+    /// the project's other files stay writable.
+    #[test]
+    fn a_secret_inside_the_project_is_not_renamed_out_of_its_deny() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let base = linked_ssh_home("ren");
+        let home = base.join("home");
+        // SAFETY: serialized via ENV_LOCK.
+        unsafe { std::env::set_var("HOME", &home); }
+        let mut spec = sample_spec();
+        spec.project_root = home.clone();
+        let build = |spec: &LaunchSpec| profile(spec, &[12345], Path::new(SCRATCH), &ProjectGrants::default()).expect("profile builds");
+        let prof = build(&spec);
+        let last_allow = prof.rfind("(allow file-write*").unwrap();
+        for deny in [
+            format!("(deny file-write* (subpath \"{}\"))", home.join("dot/ssh").display()),
+            format!("(deny file-write* (literal \"{}\"))", home.join("dot").display()),
+        ] {
+            assert!(prof.rfind(&deny).is_some_and(|at| at > last_allow), "{deny} missing or too early:\n{prof}");
+        }
+        assert!(!prof.contains(&format!("(deny file-write* (subpath \"{}\"))", home.join("dot").display())), "{prof}");
+        // The control: a run elsewhere holds no write there to take back. In a
+        // home outside the temporary folder, which every run may write.
+        // SAFETY: serialized via ENV_LOCK.
+        unsafe { std::env::set_var("HOME", "/Users/dev"); }
+        let deny = "(deny file-write* (regex #\"^/Users/dev/\\.ssh/id_";
+        let prof = build(&sample_spec());
+        assert!(!prof.contains(deny), "{prof}");
+        spec.project_root = "/Users/dev".into();
+        let prof = build(&spec);
+        assert!(prof.contains(deny), "{prof}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A token under a version manager's Node, `*` for the version: neither the
+    /// file nor a folder above it is renamed, in a run on the whole tree or in
+    /// one version's folder.
+    #[test]
+    fn a_secret_under_any_version_is_not_renamed_out_of_its_deny() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        // SAFETY: serialized via ENV_LOCK.
+        unsafe { std::env::set_var("HOME", "/Users/dev"); }
+        let node = "/Users/dev/.nvm/versions/node";
+        let etc = "(deny file-write* (regex #\"^/Users/dev/\\.nvm/versions/node/[^/]+/etc$\"))";
+        let version = "(deny file-write* (regex #\"^/Users/dev/\\.nvm/versions/node/[^/]+$\"))";
+        let build = |root: &str| {
+            let mut spec = sample_spec();
+            spec.project_root = root.into();
+            profile(&spec, &[12345], Path::new(SCRATCH), &ProjectGrants::default()).expect("profile builds")
+        };
+        for root in ["/Users/dev/.nvm".to_string(), node.to_string(), format!("{node}/v20")] {
+            let prof = build(&root);
+            let last_allow = prof.rfind("(allow file-write*").unwrap();
+            for deny in [etc, version] {
+                assert!(prof.rfind(deny).is_some_and(|at| at > last_allow), "{root}: {deny} missing or too early:\n{prof}");
+            }
+        }
+        // Not above the run's own folder, nor in a run elsewhere.
+        assert!(!build(&format!("{node}/v20/etc")).contains(version));
+        assert!(!build("/Users/dev/app").contains(etc));
+    }
+
+    /// `~/.vagrant.d` a link and its key a link too: the newer keys' folder
+    /// beside that key is denied where it really is.
+    #[test]
+    fn the_names_beside_a_linked_key_are_denied_in_the_real_folder() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let base = linked_ssh_home("vag");
+        let home = base.join("home");
+        std::fs::create_dir_all(home.join("dot/vagrant")).unwrap();
+        std::fs::write(home.join("dot/key"), "k").unwrap();
+        std::os::unix::fs::symlink("dot/vagrant", home.join(".vagrant.d")).unwrap();
+        std::os::unix::fs::symlink("../key", home.join("dot/vagrant/insecure_private_key")).unwrap();
+        // SAFETY: serialized via ENV_LOCK.
+        unsafe { std::env::set_var("HOME", &home); }
+        let prof = profile(&sample_spec(), &[12345], Path::new(SCRATCH), &ProjectGrants::default()).expect("profile builds");
+        for at in ["dot/vagrant/insecure_private_key", "dot/key"] {
+            let deny = format!("(deny file-read* (regex #\"^{}\"))", profiles::seatbelt_deny_regex(&home.join(at).to_string_lossy()));
+            assert!(prof.contains(&deny), "{deny} missing:\n{prof}");
+        }
         std::fs::remove_dir_all(&base).unwrap();
     }
 

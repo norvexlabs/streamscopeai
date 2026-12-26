@@ -4,6 +4,8 @@
   // receives an `ondiff` callback when the operator clicks "Show diff",
   // since the diff side-sheet is a viewport-scoped overlay anchored to the
   // page.
+  import { onMount } from 'svelte';
+  import { sentBefore } from '#lib/traceEvents.js';
   import { formatErrorCategory } from '#lib/failures.js';
   import type { components } from '#lib/generated/api-types.js';
   import { adminApi } from '#lib/api-client.js';
@@ -63,9 +65,13 @@
      *  the row must never hold a class back from being changed. */
     qosClassNames?: Map<string, string>;
     ondiff?: (detail: DiffDetail) => void;
+    /** Beside its session's conversation (the activity explorer): the content
+     *  is open from the start, at what this request added (what was sent before
+     *  is folded), and no link leaves for the session. */
+    besideSession?: boolean;
   }
 
-  let { row, appRegistry, qosClassNames, ondiff }: Props = $props();
+  let { row, appRegistry, qosClassNames, ondiff, besideSession = false }: Props = $props();
 
   /** The class's name, when this reader knows it. */
   const className = $derived(
@@ -89,6 +95,7 @@
   let loadingTrace = $state(false);
   let showTrace = $state(false);
   let traceJsonMode = $state(false);
+  let showBefore = $state(false);
   let traceViewMode = $state<'effective' | 'original'>('effective');
 
   let viewingBlob = $state(false);
@@ -114,7 +121,9 @@
     }
     loadingTrace = false;
   }
-
+  onMount(() => {
+    if (besideSession) void viewTrace();
+  });
 
 
   // Per-unit decomposition of the row's total, in the order the units were
@@ -155,9 +164,30 @@
   }
 </script>
 
+{#snippet refusal()}
+  <!-- ─── Limit refusal: which limit stopped it ───────────────────── -->
+  {#if refusedBy}
+    <div class="flex items-center gap-2 px-3 py-2 rounded-lg border border-(--error-border) bg-(--error-bg) text-sm text-(--error-text)" data-testid="limit-refusal">
+      <Icon name="blocked" size="sm" tone="error" />
+      <span>{REFUSED_BY[refusedBy]()}</span>
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet failure()}
+  <!-- ─── Error Detail (multi-line) ───────────────────────────────── -->
+  {#if row.error_detail}
+    <div class="space-y-1">
+      <span class="block text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.audit_detail_error_detail()}</span>
+      <pre class="text-xs font-mono text-(--error) whitespace-pre-wrap p-2 rounded-sm bg-(--error)/5 border border-(--error) max-h-32 overflow-y-auto">{row.error_detail}</pre>
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet facts()}
 <div class="space-y-4">
   <!-- ─── Identity & Context ──────────────────────────────────────── -->
-  <div class="grid grid-cols-1 md:grid-cols-3 gap-x-6 gap-y-2 text-xs">
+  <div class="grid grid-cols-1 {besideSession ? 'xl:grid-cols-2' : 'md:grid-cols-3'} gap-x-6 gap-y-2 text-xs">
     <DetailField label={m.audit_detail_request()} flex>
       <code class="font-mono text-[11px] text-(--text-primary) truncate" title={row.request_id}>
         {row.request_id ? row.request_id.slice(-8) : '--'}
@@ -386,13 +416,7 @@
     </div>
   {/if}
 
-  <!-- ─── Limit refusal: which limit stopped it ───────────────────── -->
-  {#if refusedBy}
-    <div class="flex items-center gap-2 px-3 py-2 rounded-lg border border-(--error-border) bg-(--error-bg) text-sm text-(--error-text)" data-testid="limit-refusal">
-      <Icon name="blocked" size="sm" tone="error" />
-      <span>{REFUSED_BY[refusedBy]()}</span>
-    </div>
-  {/if}
+  {#if !besideSession}{@render refusal()}{/if}
 
   {#if row.endpoint_url}
     <div class="flex items-center gap-2 text-xs text-(--text-secondary)" data-testid="answered-by">
@@ -422,15 +446,10 @@
     </div>
   {/if}
 
-  <!-- ─── Error Detail (multi-line) ───────────────────────────────── -->
-  {#if row.error_detail}
-    <div class="space-y-1">
-      <span class="block text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.audit_detail_error_detail()}</span>
-      <pre class="text-xs font-mono text-(--error) whitespace-pre-wrap p-2 rounded-sm bg-(--error)/5 border border-(--error) max-h-32 overflow-y-auto">{row.error_detail}</pre>
-    </div>
-  {/if}
+  {#if !besideSession}{@render failure()}{/if}
 
   <!-- ─── Actions ─────────────────────────────────────────────────── -->
+  {#if !besideSession}
   <div class="flex flex-wrap gap-2 pt-2 border-t border-(--border)">
     <button
       onclick={(e) => { e.stopPropagation(); viewTrace(); }}
@@ -449,8 +468,11 @@
       </a>
     {/if}
   </div>
+  {/if}
 </div>
+{/snippet}
 
+{#snippet badges()}
 <!-- Bottom: typed audit badges (one chip per AuditBadge variant) -->
 {#if row.badges && row.badges.length > 0}
   {const td = $derived(row.transform_diff as { injection_blocks?: { transform: string }[]; messages_original_count?: number; messages_after_count?: number } | null | undefined)}
@@ -459,8 +481,8 @@
     ? { before: td.messages_original_count, after: td.messages_after_count } : undefined)}
   {const catchall = $derived((row.catchall_path || row.catchall_method)
     ? { method: row.catchall_method, path: row.catchall_path } : undefined)}
-  <div class="mt-4 pt-3 border-t border-(--border)">
-    <h4 class="text-xs uppercase tracking-wider text-(--text-secondary) font-medium mb-2.5">{m.audit_detail_badges()}</h4>
+  <div class={{ 'mt-4 pt-3 border-t border-(--border)': !besideSession }}>
+    {#if !besideSession}<h4 class="text-xs uppercase tracking-wider text-(--text-secondary) font-medium mb-2.5">{m.audit_detail_badges()}</h4>{/if}
     <div class="flex flex-wrap gap-1.5">
       {#each dedupeBadgesByCode(row.badges) as badge (badge.code)}
         <Badge {badge} context={{ modifyingTransforms, messageCount, catchall }} />
@@ -468,10 +490,12 @@
     </div>
   </div>
 {/if}
+{/snippet}
 
+{#snippet content()}
 <!-- Trace Viewer Panel -->
 {#if showTrace}
-  <div class="mt-4 pt-4 border-t border-(--border)">
+  <div class={{ 'mt-4 pt-4 border-t border-(--border)': !besideSession }}>
     {#if loadingTrace}
       <div class="flex items-center gap-2 text-xs text-(--text-secondary) py-4 justify-center">
         <div class="w-3 h-3 border border-(--accent) border-t-transparent rounded-full animate-spin"></div>
@@ -521,8 +545,10 @@
         {/if}
         <div class="flex items-center gap-2 mb-3">
           {#if trace.session_id}
-            <span class="text-xs text-(--text-secondary)">{m.audit_detail_session_label()}</span>
-            {#if pageHidden('sessions', page.data)}
+            {#if !besideSession}<span class="text-xs text-(--text-secondary)">{m.audit_detail_session_label()}</span>{/if}
+            {#if besideSession}
+              <!-- Its conversation is beside this. -->
+            {:else if pageHidden('sessions', page.data)}
               <span class="text-xs font-mono text-(--text-secondary)">{trace.session_id.substring(0, 8)}...</span>
             {:else}
               <a href={sessionHref(slug, page.url.pathname, trace.session_id, viewedWorkspace())} class="text-xs font-mono text-(--accent) hover:underline">{trace.session_id.substring(0, 8)}...</a>
@@ -573,8 +599,22 @@
             {const sysBlocks = $derived((trace.transform_diff?.injection_blocks ?? []).filter((b: InjectionBlock) => b.field === 'system_prompt'))}
             {const injectedSP = $derived(trace.transform_diff?.injected_system_prompt)}
             {const callsByProgram = $derived(programCalls(trace.events))}
-            {#each trace.events as ev}
-              {#if ev.type === 'system_prompt'}
+            {const before = $derived(besideSession ? sentBefore(trace.events) : new Set<number>())}
+            {#if before.size > 0}
+              <button
+                type="button"
+                class="flex w-full items-center gap-1.5 rounded-lg border border-dashed border-(--border) px-3 py-1.5 text-left text-xs text-(--text-secondary) hover:text-(--text-primary)"
+                aria-expanded={showBefore}
+                onclick={() => (showBefore = !showBefore)}
+                data-testid="trace-before"
+              >
+                <Icon name={showBefore ? 'chevronDown' : 'chevronRight'} size="xs" tone="neutral" />{m.audit_detail_sent_before({ count: before.size })}
+              </button>
+            {/if}
+            {#each trace.events as ev, i}
+              {#if before.has(i) && !showBefore}
+                <!-- Folded in the line above. -->
+              {:else if ev.type === 'system_prompt'}
                 {const isModified = $derived(vMode === 'effective' && (sysBlocks.length > 0 || !!injectedSP))}
                 <div class="rounded-lg px-3 py-2 border-l-2" style="background: {isModified ? 'var(--tag-teal-bg)' : 'var(--tag-violet-bg)'}; border-color: {tagMarkColor(isModified ? 'teal' : 'violet')}">
                   <div class="flex items-center gap-2">
@@ -601,7 +641,9 @@
                   {/if}
                 </div>
               {:else if ev.type === 'framework_reminder'}
-                <FrameworkReminderEvent event={ev} />
+                <FrameworkReminderEvent label={ev.label} content={ev.content} />
+              {:else if ev.type === 'message' && ev.client_text}
+                <FrameworkReminderEvent label={ev.client_text} content={ev.content} guardrails={ev.guardrails} />
               {:else if ev.type === 'message'}
                 {const gs = $derived(ev.guardrails ?? [])}
                 <div
@@ -879,4 +921,20 @@
       </div>
     {/if}
   </div>
+{/if}
+{/snippet}
+
+{#if besideSession}
+  <!-- What was asked and answered comes first: the pane is small. -->
+  <div class="space-y-4">
+    {@render refusal()}
+    {@render failure()}
+    {@render badges()}
+    {@render content()}
+    <div class="border-t border-(--border) pt-4">{@render facts()}</div>
+  </div>
+{:else}
+  {@render facts()}
+  {@render badges()}
+  {@render content()}
 {/if}

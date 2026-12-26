@@ -99,11 +99,21 @@ pub struct AdminAccountResponse {
     pub sso_linked: bool,
 }
 
-/// The columns [`AdminAccountResponse`] is read from.
+/// The columns [`AdminAccountResponse`] is read from. A link the next sign-in
+/// makes anew (`identity::console_link_is_stale_sql`, which takes a console group)
+/// is none; without a group, or where a SID still holds the account at an AD FS that
+/// was renamed, it is one, which **Unlink** frees.
 macro_rules! admin_account_columns {
     () => {
         "id, email, display_name, role, is_super_admin, is_active, created_at, last_login, \
-         COALESCE(oidc_sub, '') <> '' AS sso_linked"
+         COALESCE(oidc_sub, '') <> '' AND NOT EXISTS ( \
+             SELECT 1 FROM tenant_auth_configs c WHERE c.tenant_id = admin_accounts.tenant_id \
+             AND COALESCE(c.admin_group, '') || COALESCE(c.readonly_group, '') <> '' \
+             AND CASE WHEN admin_accounts.oidc_sid IS NULL \
+                      THEN rtrim(admin_accounts.oidc_issuer, '/') <> rtrim(c.oidc_issuer_url, '/') \
+                           OR admin_accounts.oidc_client_id <> c.oidc_client_id \
+                      ELSE rtrim(admin_accounts.oidc_issuer, '/') <> rtrim(c.oidc_issuer_url, '/') \
+                           AND lower(rtrim(c.oidc_issuer_url, '/')) NOT LIKE '%/adfs' END) AS sso_linked"
     };
 }
 pub(crate) use admin_account_columns;
@@ -892,14 +902,15 @@ pub(crate) async fn end_sign_ins(conn: &mut Scoped, tenant_id: Uuid, email: &str
 ///
 /// Refused for the last active administrator of an organisation on single sign-on,
 /// under the caller's [`lock_tenant_admins`]: the way back is the stored address,
-/// which the provider may no longer state.
+/// which the provider may no longer state. Any stored link counts, one shown as none
+/// too: its owner may still sign in by it.
 pub(crate) async fn unlink_identity(conn: &mut Scoped, tenant_id: Uuid, email: &str) -> Result<(), ApiError> {
     let failed = |e: sqlx::Error| {
         tracing::error!("unlink identity: {e}");
         super::db_read_error(&e, "account could not be updated")
     };
     let admin = sqlx::query_as::<_, AdminAccountResponse>(concat!(
-        "SELECT ", admin_account_columns!(), " FROM admin_accounts WHERE tenant_id = $1 AND email = $2 \
+        "SELECT ", admin_account_columns!(), " FROM admin_accounts WHERE tenant_id = $1 AND email = $2 AND oidc_sub <> '' \
          AND EXISTS (SELECT 1 FROM tenant_auth_configs c WHERE c.tenant_id = $1 AND c.auth_mode = 'oidc')"
     ))
     .bind(tenant_id)
@@ -907,14 +918,14 @@ pub(crate) async fn unlink_identity(conn: &mut Scoped, tenant_id: Uuid, email: &
     .fetch_optional(&mut *conn)
     .await
     .map_err(failed)?;
-    if let Some(admin) = admin.filter(|a| a.sso_linked && counts_as_console_admin(a, tenant_id))
+    if let Some(admin) = admin.filter(|a| counts_as_console_admin(a, tenant_id))
         && other_active_admins(conn, tenant_id, admin.id).await? == 0
     {
         return Err(ApiError::bad_request("cannot unlink the last active admin")
             .code(ApiErrorCode::LastAdminAccount));
     }
     for sql in [
-        "UPDATE admin_accounts SET oidc_issuer = NULL, oidc_sub = NULL, oidc_sid = NULL \
+        "UPDATE admin_accounts SET oidc_issuer = NULL, oidc_client_id = NULL, oidc_sub = NULL, oidc_sid = NULL \
          WHERE tenant_id = $1 AND email = $2",
         "UPDATE users SET oidc_issuer = NULL, oidc_client_id = NULL, oidc_sub = NULL, oidc_sid = NULL \
          WHERE tenant_id = $1 AND email = $2",
@@ -2398,6 +2409,7 @@ pub async fn oidc_exchange(
     })?
     .unwrap_or_else(|| (crate::oidc::identity::STANDARD_EMAIL_CLAIM.to_string(), false));
     let asserted_sid = req.primary_sid.clone().map(serde_json::Value::String);
+    let signed_in_at = Utc::now();
     let identity = crate::oidc::identity::VerifiedOidcIdentity {
         email: req.email.clone(),
         assurance: crate::oidc::identity::oidc_email_assurance(
@@ -2408,9 +2420,10 @@ pub async fn oidc_exchange(
         subject: req.oidc_sub.clone(),
         sid: crate::oidc::identity::primary_sid(&req.oidc_issuer, asserted_sid.as_ref())?,
         issuer: req.oidc_issuer.clone(),
+        client_id: None,
+        signed_in_at,
         groups: req.groups.clone().unwrap_or_default(),
     };
-    let signed_in_at = Utc::now();
     let account =
         crate::oidc::identity::provision_admin(&mut db, tenant_uuid, &req.tenant_slug, &identity.console())
             .await?;

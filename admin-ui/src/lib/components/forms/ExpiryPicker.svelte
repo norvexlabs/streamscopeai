@@ -2,6 +2,7 @@
   // Expiry preset chips — the single expiry control for every key-mint surface
   // (create form, automation mint modal, portal automation panel). Optional
   // `allowCustom` adds a Custom chip + datetime input.
+  import { m } from '#lib/paraglide/messages.js';
   import type { ExpiryPreset } from '#lib/keyExpiry.js';
   import DateInput from '#lib/components/forms/DateInput.svelte';
   import { localDay } from '#lib/analysisStart.js';
@@ -21,10 +22,10 @@
   } = $props();
 
   const PRESETS: { v: Choice; label: string }[] = [
-    { v: '30d', label: '30d' },
-    { v: '90d', label: '90d' },
-    { v: '1y', label: '1y' },
-    { v: 'never', label: 'Never' },
+    { v: '30d', label: m.expiry_30d() },
+    { v: '90d', label: m.expiry_90d() },
+    { v: '1y', label: m.expiry_1y() },
+    { v: 'never', label: m.expiry_never() },
   ];
   // The custom expiry is a day and an optional time (default midnight), kept
   // in `customValue` as the `YYYY-MM-DDTHH:MM` local-time string the mint
@@ -38,11 +39,11 @@
     customValue = ok && /^\d{4}-\d{2}-\d{2}$/.test(day) && !Number.isNaN(new Date(`${day}T${t}`).getTime()) ? `${day}T${t}` : '';
   });
 
-  const choices = $derived(allowCustom ? [...PRESETS, { v: 'custom' as Choice, label: 'Custom' }] : PRESETS);
+  const choices = $derived(allowCustom ? [...PRESETS, { v: 'custom' as Choice, label: m.expiry_custom() }] : PRESETS);
 </script>
 
 <div>
-  <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1.5 block">Expiry</span>
+  <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1.5 block">{m.expiry_label()}</span>
   <div class="flex items-center gap-1 flex-wrap">
     {#each choices as c (c.v)}
       <button
@@ -55,8 +56,8 @@
   </div>
   {#if allowCustom && value === 'custom'}
     <div class="mt-2 grid grid-cols-[1fr_6rem] gap-2">
-      <DateInput bind:value={day} min={localDay(new Date())} aria-label="Expiry date" />
-      <TextInput bind:value={time} placeholder="HH:MM" inputmode="numeric" maxlength={5} aria-label="Expiry time" />
+      <DateInput bind:value={day} min={localDay(new Date())} aria-label={m.expiry_date()} />
+      <TextInput bind:value={time} placeholder="HH:MM" inputmode="numeric" maxlength={5} aria-label={m.expiry_time()} />
     </div>
   {/if}
 </div>

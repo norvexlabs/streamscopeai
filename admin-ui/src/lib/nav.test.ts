@@ -106,11 +106,10 @@ describe('portal nav', () => {
 		expect(member).toEqual(hrefs(true).filter((h) => h !== '/portal/team'));
 	});
 
-	it('is in the order of use: what a member has, sets up, then did', () => {
+	it('shows what a member did, then what they have and set up', () => {
 		expect(hrefs(true)).toEqual([
-			'/portal/home', '/portal/access', '/portal/access-requests',
-			'/portal/quickstart', '/portal/mcp/connections', '/portal/mcp/test', '/portal/keys',
-			'/portal/sessions', '/portal/audit', '/portal/team',
+			'/portal/home', '/portal/sessions', '/portal/audit',
+			'/portal/access', '/portal/quickstart', '/portal/mcp/connections', '/portal/mcp/test', '/portal/keys', '/portal/team',
 		]);
 	});
 

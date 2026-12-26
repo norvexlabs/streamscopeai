@@ -590,6 +590,7 @@ mod tests {
         ConversationEvent::Message {
             role: role.into(),
             content: content.into(),
+            client_text: None,
             thinking: None,
             turn,
             is_new: true,

@@ -2537,14 +2537,14 @@ async fn upsert_session_for_turn(
 }
 
 
-/// The distinct codes of a turn's badges, sorted: what its session's
-/// `badge_codes` gains. The alert badges are left out: a session's alert is its
+/// The distinct codes of a request's badges, sorted: what its session's
+/// `badge_codes` gains, and what the activity explorer shows of it. The alert badges are left out: a session's alert is its
 /// own `alert_level`, which a confined (portal) read masks per profile, and a
 /// code here is read unmasked. So is a tool loop only recorded — the same calls
 /// with results that changed, once (a poll still moving): the audit row flags a
 /// loop only once it repeated with the same results or the gateway acted on it
 /// (`needsAttention` in the console), and the session keeps that rule.
-fn turn_badge_codes(badges: &[streamscope_core::audit::AuditBadge]) -> Vec<&'static str> {
+pub(crate) fn turn_badge_codes(badges: &[streamscope_core::audit::AuditBadge]) -> Vec<&'static str> {
     use streamscope_core::audit::{AuditBadge, AuditBadgeCode, ToolLoopAction};
     let mut codes: Vec<&'static str> = badges
         .iter()

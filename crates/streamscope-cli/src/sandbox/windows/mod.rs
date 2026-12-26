@@ -28,5 +28,7 @@ pub mod run;
 #[cfg(windows)]
 pub mod setup;
 #[cfg(windows)]
+pub mod std_pipe;
+#[cfg(windows)]
 pub mod sweep;
 pub mod vt_modes;

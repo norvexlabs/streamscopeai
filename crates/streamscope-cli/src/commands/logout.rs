@@ -15,7 +15,7 @@ pub async fn run(selector: Option<&str>) -> Result<()> {
     let mut hosts = HostsFile::load()?;
     let (key, entry) = hosts.select(selector)?;
 
-    if let Err(e) = api::revoke(&entry.api_origin, &entry.tenant_slug, &entry.refresh_token).await {
+    if let Err(e) = api::revoke(&entry.api_origin, &entry.origin, &entry.tenant_slug, &entry.refresh_token).await {
         // Local forget still proceeds — the refresh token dies at its 30d
         // expiry server-side; the gateway admin can revoke it sooner.
         crate::ui::warn("", format_args!("the gateway could not be told to end this sign-in ({e:#}) — it is forgotten on this machine"));

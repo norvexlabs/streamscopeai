@@ -4,6 +4,8 @@ import { formatAmount } from '#lib/formatters.js';
 import { m } from '#lib/paraglide/messages.js';
 
 type Content = components['schemas']['AccessRequestContent'];
+type Request = components['schemas']['AccessRequest'];
+type Item = components['schemas']['AccessItem'];
 export type LimitMetric = components['schemas']['LimitMetric'];
 
 const NAMED = {
@@ -44,4 +46,25 @@ export function askedText(content: Content, currency: string): string {
     case 'automation_key': return m.portal_access_automation_key({ name: content.name, days: content.days });
     default: return NAMED[content.kind]({ name: content.name });
   }
+}
+
+const REQUESTS = 5;
+
+/** The requests with those to look at first (waiting, just answered, or with a
+ *  key to take), each part in the order given; and how many to show at first:
+ *  every one to look at, and at least five. */
+export function requestsFirst<R extends Pick<Request, 'status' | 'unseen' | 'key_ready'>>(requests: R[]): { rows: R[]; first: number } {
+  const live = (r: R) => r.status === 'open' || r.unseen || r.key_ready;
+  const waiting = requests.filter(live);
+  return { rows: [...waiting, ...requests.filter((r) => !live(r))], first: Math.max(REQUESTS, waiting.length) };
+}
+
+const MODELS = 5;
+
+/** An item by its name; a provider with its first models. */
+export function itemText(item: Item): string {
+  if (item.models.length === 0) return item.name;
+  const names = item.models.slice(0, MODELS).join(', ');
+  const more = item.model_count - Math.min(MODELS, item.models.length);
+  return `${item.name} (${more > 0 ? m.portal_my_access_more({ names, count: more }) : names})`;
 }

@@ -105,6 +105,9 @@ pub fn prepare(spec: &mut LaunchSpec, agent: Option<&AgentProfile>, host: &Host)
                 Some(_) => {}
             }
             let folder = in_folder(&at.value, c.granted);
+            if at.copy_of.is_some() && let Some(why) = copy_refused(&folder, host) {
+                bail!("the Windows sandbox refuses {var}: {why}");
+            }
             // Refused before anything is created or seeded there, as the
             // grant would refuse it.
             if let Some(why) = refused_root(&folder.to_string_lossy(), &host.profile.to_string_lossy()) {
@@ -266,6 +269,10 @@ fn reach_tools(spec: &mut LaunchSpec, host: &Host, dirs: &mut RunDirs) -> Result
                     "",
                     format_args!("{} is not given its folder {}: {why}", tool.client_id, folder.display()),
                 );
+                continue;
+            }
+            if let Some(why) = copies.iter().find_map(|c| copy_refused(&c.copy, host)) {
+                crate::ui::warn("", format_args!("{} is not given its folder: {why}", tool.client_id));
                 continue;
             }
             if let Some((folder, e)) = folders.iter().find_map(|f| std::fs::create_dir_all(f).err().map(|e| (f, e))) {
@@ -511,6 +518,26 @@ pub(crate) fn copies_dir() -> Result<PathBuf> {
     let dir = crate::state::config_dir()?.join("sandbox");
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     dunce::canonicalize(&dir).with_context(|| format!("resolve {}", dir.display()))
+}
+
+/// Why the copy `folder` may not be kept where it is, if it may not: outside
+/// the developer's private folders the grant writes no `OWNER RIGHTS` entry
+/// ([`super::grants::plan`]), so an agent could close what it makes there to
+/// the developer, whose next runs would then start from it — and every
+/// account may be able to read the gateway key the copy holds.
+fn copy_refused(folder: &Path, host: &Host) -> Option<String> {
+    if under(folder, host.profile) || (host.private)(folder) {
+        return None;
+    }
+    Some(format!(
+        "its copy of your configuration would be kept in {}, outside your profile, where it is not yours alone. \
+         First take the sandbox's access back with `ssai sandbox revoke --all`: only the files kept there say what \
+         it was given. Then unset XDG_CONFIG_HOME, or set it (or LOCALAPPDATA) to a folder in your profile. ssai keeps \
+         all its files in the new place: sign in (`ssai login`) and set up the sandbox (`ssai sandbox setup`) again. \
+         Last, delete the old {}: a copy there can hold your gateway key",
+        folder.display(),
+        folder.parent().unwrap_or(folder).display()
+    ))
 }
 
 /// Make each of `c`'s withheld folders under `folder` a real folder of the
@@ -1121,6 +1148,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&profile);
     }
 
+    /// A copy that would be kept outside the developer's private folders
+    /// refuses the client, before anything is made there; under a private root
+    /// it is kept as in the profile.
+    #[test]
+    fn a_copy_outside_the_profile_is_refused_and_one_under_a_private_root_is_not() {
+        let (profile, mut spec) = setup("copyoutside", "opencode", &[]);
+        let outside = profile.with_extension("elsewhere");
+        let host = |private: &'static dyn Fn(&Path) -> bool| Host { profile: &profile, appdata: None, node_ca: None, own_dir: None, program: None, private, git_identity: &[], git_global: None, copies: Some(&outside) };
+        let err = prepare(&mut spec, agent_for("opencode"), &host(&|_| false)).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains(&*outside.to_string_lossy()) && text.contains("unset XDG_CONFIG_HOME") && text.find("revoke --all") < text.find("unset XDG_CONFIG_HOME"), "{text}");
+        assert!(!outside.exists(), "nothing is made there");
+        let (_, mut spec) = setup_in(&profile, "opencode", &[]);
+        let dirs = prepare(&mut spec, agent_for("opencode"), &host(&|_| true)).unwrap();
+        assert_eq!(dirs.state, [outside.join("opencode-config")]);
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
     /// The run, `ssai sandbox exec` and the end-of-run report name the same
     /// copy; a run naming another folder has none to report.
     #[test]
@@ -1234,6 +1280,15 @@ mod tests {
         let dirs = run(&mut spec, &profile);
         assert!(dirs.copies.is_empty(), "{:?}", dirs.copies);
         assert_ne!(last(&spec.env, "OPENCODE_CONFIG_DIR"), Some(copy.to_string_lossy().as_ref()));
+        // Its copy would be kept outside the profile: the tool is left out,
+        // never the run.
+        let outside = profile.with_extension("elsewhere");
+        let (_, mut spec) = setup_in(&profile, "claude", &[("OPENCODE_CONFIG_DIR", named.as_str())]);
+        tool(&mut spec);
+        let host = Host { profile: &profile, appdata: None, node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None, copies: Some(&outside) };
+        let dirs = prepare(&mut spec, agent_for("claude"), &host).unwrap();
+        assert!(dirs.copies.is_empty() && !outside.exists(), "{:?}", dirs.copies);
+        assert_eq!(dirs.state.len(), 1, "the client's own alone: {:?}", dirs.state);
         let _ = std::fs::remove_dir_all(&profile);
     }
 

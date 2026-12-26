@@ -15,10 +15,13 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::sandbox::protect::{Guard, ProjectGrants};
 
-/// Whom an entry is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Whom an entry is for. Its name is written in the grant record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Trustee {
     /// The sandbox account.
     Account,
@@ -29,8 +32,9 @@ pub enum Trustee {
     OwnerRights,
 }
 
-/// An entry's rights and reach.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// An entry's rights and reach. Its name is written in the grant record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// Read, write, run, delete — no access-list change, no delete-child —
     /// on the folder and everything in it.

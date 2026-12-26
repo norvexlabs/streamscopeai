@@ -70,6 +70,7 @@ use super::cmdline;
 use super::frame::{self, Frame};
 use super::launch_env;
 use super::setup::Sid;
+use super::std_pipe;
 use super::vt_modes;
 
 /// The sandbox account a launch signs in as (from `setup::Ready`).
@@ -255,11 +256,11 @@ impl Command {
                 Io::Relay => {
                     input.interrupt = Some(register_interrupt(tx.clone()));
                     let tx = tx.clone();
+                    let stop = stop.clone();
                     input.readers.push(if is_console(STD_INPUT_HANDLE) {
-                        let stop = stop.clone();
                         spawn_named("ssai-stdin", move || console_input(&tx, &stop, true))?
                     } else {
-                        spawn_named("ssai-stdin", move || relay_stdin(&tx))?
+                        spawn_named("ssai-stdin", move || relay_stdin(&tx, &stop))?
                     });
                 }
                 Io::File(file) => {
@@ -559,9 +560,14 @@ impl Sink {
 
 /// Bytes, unchanged, to one of this process's standard handles.
 fn write_std(std: STD_HANDLE, bytes: &[u8]) -> io::Result<()> {
-    // SAFETY: plain call; the standard handle stays open for the process's
-    // life and is never closed through this file.
-    let mut to = ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(GetStdHandle(std)) });
+    // SAFETY: plain call.
+    let handle = unsafe { GetStdHandle(std) };
+    if std_pipe::is_pipe(handle) {
+        return std_pipe::write_all(handle, bytes);
+    }
+    // SAFETY: the standard handle stays open for the process's life and is
+    // never closed through this file.
+    let mut to = ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle) });
     to.write_all(bytes).and_then(|()| to.flush())
 }
 
@@ -617,14 +623,17 @@ fn copy(from: Handle, mut to: Sink) {
 }
 
 /// The developer's input — a pipe or a file, never a console — as frames,
-/// then the end of input.
-fn relay_stdin(tx: &mpsc::Sender<Frame>) {
+/// then the end of input. `stop` ends the wait on a pipe.
+fn relay_stdin(tx: &mpsc::Sender<Frame>, stop: &AtomicBool) {
     let mut buf = vec![0u8; frame::MAX_PAYLOAD];
-    // SAFETY: plain call; the standard handle stays open for the process's
-    // life and is never closed through this file.
-    let mut raw = ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(GetStdHandle(STD_INPUT_HANDLE)) });
+    // SAFETY: plain call.
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let pipe = std_pipe::is_pipe(handle);
+    // SAFETY: the standard handle stays open for the process's life and is
+    // never closed through this file.
+    let mut raw = ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle) });
     loop {
-        match raw.read(&mut buf) {
+        match if pipe { std_pipe::read(handle, &mut buf, stop) } else { raw.read(&mut buf) } {
             Ok(0) => {
                 let _ = tx.send(Frame::Eof);
                 return;
@@ -1340,9 +1349,27 @@ pub fn open_account_home(account: &Account, owner_sid: &str) -> io::Result<()> {
     if std::fs::read_to_string(&done).is_ok_and(|sid| sid == account.sid) && std::fs::read_dir(&home).is_ok() {
         return Ok(());
     }
-    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
     let grant = format!("*{owner_sid}:(OI)(CI)M");
-    let words = [utf8(&system.join("icacls.exe"))?, utf8(&home)?, "/grant", &grant, "/q"].map(cmdline::quote);
+    icacls(account, &[utf8(&home)?, "/grant", &grant, "/q"])?;
+    std::fs::write(&done, &account.sid)
+}
+
+/// Make `item`, the account's own, inherit its access from the folder above
+/// again, with no entry of its own: closed to the developer by the account,
+/// it opens, and what inherits below it with it. As its owner the account
+/// gives the access itself, whatever its list says. By name alone: a pattern
+/// would reset what is beside it too. Never `/t`, which walks through the
+/// junctions an agent may leave there.
+pub fn reset_access(account: &Account, item: &Path) -> io::Result<()> {
+    icacls(account, &[utf8(item)?, "/reset", "/l", "/q"])
+}
+
+/// Run `icacls` with `args` as the account; an exit code other than 0 is an
+/// error.
+fn icacls(account: &Account, args: &[&str]) -> io::Result<()> {
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
+    let program = system.join("icacls.exe");
+    let words: Vec<String> = std::iter::once(utf8(&program)?).chain(args.iter().copied()).map(cmdline::quote).collect();
     let null = null_device()?;
     let started = start(account, &words.join(" "), None, &system, [&null, &null, &null])?;
     // SAFETY: the command's process handle, open while `started` lives.
@@ -1356,7 +1383,7 @@ pub fn open_account_home(account: &Account, owner_sid: &str) -> io::Result<()> {
     if !status.success() {
         return Err(io::Error::other(format!("icacls ended with {status}")));
     }
-    std::fs::write(&done, &account.sid)
+    Ok(())
 }
 
 /// The account's own environment (its `USERPROFILE`, `APPDATA`, `TEMP`, …),

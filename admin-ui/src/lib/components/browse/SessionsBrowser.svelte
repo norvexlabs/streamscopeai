@@ -13,7 +13,7 @@
   import type { BrowsePlane, SessionFilterQuery } from '#lib/browse/planes.js';
   import { ALERT_LEVELS, LINKAGE_CHOICES, oneOf } from '#lib/filter-values.js';
   import { aroundRun, aroundSession, canExpand, EXPAND_LIMIT, listLinkage, nests, runKey, unlisted, type Around } from '#lib/browse/sessionTree.js';
-  import { auditHref, sessionsHref } from '#lib/deeplinks.js';
+  import { activityOfSummary, auditHref, sessionsHref } from '#lib/deeplinks.js';
   import { runLinkWindow } from '#lib/runOrigin.js';
   import { pageHidden } from '#lib/portalPages.svelte.js';
   import { scopeHref } from '#lib/tenant.js';
@@ -306,6 +306,15 @@
   const runHref = (s: SessionSummary, run: SessionRun, g: RunGroup) =>
     scopeHref(slug, page.url.pathname, sessionsHref(runLink(s, run, groupSpan(g)))); // drilldown-ok: the rest of an opened row's own list, no figure
 
+  /** Whether the rows link to the activity explorer. */
+  const explores = $derived(!pageHidden('activity', page.data));
+  /** `null`: a row with nothing to start from; `undefined`: no row links there. */
+  function exploreHref(s: SessionSummary): string | null | undefined {
+    if (!explores) return undefined;
+    const href = activityOfSummary(s, p.activity, filters.values.workspace_id || undefined);
+    return href && scopeHref(slug, page.url.pathname, href);
+  }
+
   async function clearFilters() {
     // The portal's Me/Team choice is not a filter: it stays.
     const keep: Record<string, string> = p.portal ? { workspace_id: filters.values.workspace_id ?? '' } : {};
@@ -386,7 +395,7 @@
   {:else}
     <div class="card @container overflow-hidden">
       <div class="divide-y divide-(--border)">
-        {#if sessions.length > 0}<SessionListHead />{/if}
+        {#if sessions.length > 0}<SessionListHead explore={explores} />{/if}
         {#each sessions as session (keyOf(session))}
           {@render branch(session, 0)}
         {/each}
@@ -415,7 +424,7 @@
     filtered: badgesSent ? badgesSent.split(',') : [],
   })}
   {#if session.run && session.run_group}
-    <RunRow {...row} run={session.run} group={session.run_group} {expand} />
+    <RunRow {...row} run={session.run} group={session.run_group} {expand} explorePlace={explores} />
     {#if expand.open}{@render held(session, session.run, session.run_group)}{/if}
   {:else}
     <!-- Only a row that offers the toggle shows its sub-agents: below the depth
@@ -424,7 +433,7 @@
     <!-- A run of one conversation: its calls may have been sent after the last turn. -->
     {const runRequests = $derived(session.run && !pageHidden('requests', page.data)
       ? requestsHref(session, session.run, runLinkWindow(session.last_timestamp)) : undefined)}
-    <SessionRow {...row} {around} {runRequests} expand={opens ? expand : undefined} />
+    <SessionRow {...row} {around} {runRequests} explore={exploreHref(session)} expand={opens ? expand : undefined} />
     {#if opens && expand.open}
       {const children = $derived(expanded[key])}
       {const more = $derived(unlisted(session.links?.sub_agents, children?.length ?? 0))}

@@ -5,9 +5,9 @@
 
   let {
     open,
-    title = 'Confirm',
+    title = m.dialog_confirm(),
     message,
-    confirmLabel = 'Confirm',
+    confirmLabel = m.dialog_confirm(),
     cancelLabel = m.form_cancel(),
     destructive = false,
     /** If set, the user must type this exact string before the confirm button

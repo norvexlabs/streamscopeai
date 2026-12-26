@@ -205,6 +205,25 @@ fn a_program_asked_for_at_once_is_compiled_once() {
     assert!(!sandbox().unwrap().compiling.lock().unwrap().contains_key(&key), "no turn is left behind");
 }
 
+/// A caller that misses the kept program just before it is kept takes its turn after the compile
+/// ended: it finds the program and leaves no turn behind either.
+#[test]
+fn a_caller_who_comes_as_the_compile_ends_leaves_no_turn_behind() {
+    let source = "a program only this test keeps";
+    let key: [u8; 32] = Sha256::digest(format!("{source}\n{}\n", Mode::Once.call()).as_bytes()).into();
+    let sandbox = sandbox().unwrap();
+    std::thread::scope(|s| {
+        // Held: the caller has missed the program and waits here for its turn.
+        let turns = sandbox.compiling.lock().unwrap();
+        let late = s.spawn(|| sandbox.compile(source, Mode::Once, Keep::Yes));
+        std::thread::sleep(Duration::from_millis(200));
+        sandbox.compiled.lock().unwrap().insert(key, Ok(Arc::from(&b"kept"[..])), MAX_COMPILED_BYTES);
+        drop(turns);
+        assert_eq!(late.join().unwrap().unwrap().as_ref(), b"kept", "it compiled its own");
+    });
+    assert!(!sandbox.compiling.lock().unwrap().contains_key(&key), "a turn is left behind");
+}
+
 #[test]
 fn a_run_short_of_work_is_still_stopped_by_its_time() {
     let started = Instant::now();

@@ -668,15 +668,18 @@ struct ApiErrorBody {
 pub struct ApiClient {
     http: reqwest::Client,
     pub origin: String,
+    /// The address the user gave for this gateway ([`http_client`]).
+    pub portal: String,
     /// Portal bearer: a provision-scoped access token or an `ak-` key.
     pub bearer: String,
 }
 
 impl ApiClient {
-    pub fn new(origin: &str, bearer: &str) -> Result<Self> {
+    pub fn new(origin: &str, portal: &str, bearer: &str) -> Result<Self> {
         Ok(Self {
-            http: http_client()?,
+            http: http_client(origin, portal)?,
             origin: origin.trim_end_matches('/').to_string(),
+            portal: portal.trim_end_matches('/').to_string(),
             bearer: bearer.to_string(),
         })
     }
@@ -693,7 +696,7 @@ impl ApiClient {
             .send()
             .await
             .with_context(|| format!("GET {url}"))?;
-        decode_response(resp).await
+        decode_response(resp, &self.portal).await
     }
 
     pub async fn me(&self) -> Result<PortalMe> {
@@ -782,7 +785,7 @@ impl ApiClient {
         let url = self.portal_url("/access/actions/report-network-profile");
         let body = serde_json::json!({ "workspace_id": workspace_id, "name": name, "destinations": destinations, "more": more });
         let resp = self.http.post(&url).bearer_auth(&self.bearer).json(&body).send().await.with_context(|| format!("POST {url}"))?;
-        decode_response::<serde_json::Value>(resp).await.map(|_| ())
+        decode_response::<serde_json::Value>(resp, &self.portal).await.map(|_| ())
     }
 
     /// The files of a skill `workspace` approves, as a ZIP.
@@ -806,7 +809,7 @@ impl ApiClient {
     pub async fn create_access_request(&self, req: &CreateAccessRequest) -> Result<AccessRequest> {
         let url = self.portal_url("/access-requests");
         let resp = self.http.post(&url).bearer_auth(&self.bearer).json(req).send().await.with_context(|| format!("POST {url}"))?;
-        decode_response(resp).await
+        decode_response(resp, &self.portal).await
     }
 
     /// Ask for a skill: its folder travels as a ZIP.
@@ -822,13 +825,13 @@ impl ApiClient {
             .send()
             .await
             .with_context(|| format!("POST {url}"))?;
-        decode_response(resp).await
+        decode_response(resp, &self.portal).await
     }
 
     pub async fn withdraw_access_request(&self, id: uuid::Uuid) -> Result<()> {
         let url = self.portal_url(&format!("/access-requests/{id}/actions/withdraw"));
         let resp = self.http.post(&url).bearer_auth(&self.bearer).send().await.with_context(|| format!("POST {url}"))?;
-        decode_response::<serde_json::Value>(resp).await.map(|_| ())
+        decode_response::<serde_json::Value>(resp, &self.portal).await.map(|_| ())
     }
 
     /// Say which answers the developer was shown.
@@ -836,14 +839,14 @@ impl ApiClient {
         let url = self.portal_url("/access-requests/actions/mark-seen");
         let body = serde_json::json!({ "ids": ids });
         let resp = self.http.post(&url).bearer_auth(&self.bearer).json(&body).send().await.with_context(|| format!("POST {url}"))?;
-        decode_response::<serde_json::Value>(resp).await.map(|_| ())
+        decode_response::<serde_json::Value>(resp, &self.portal).await.map(|_| ())
     }
 
     /// A short-lived key for one run.
     pub async fn run_key(&self, req: &RunKeyRequest) -> Result<RunKeyAnswer> {
         let url = self.portal_url("/run-keys/actions/issue");
         let resp = self.http.post(&url).bearer_auth(&self.bearer).json(req).send().await.with_context(|| format!("POST {url}"))?;
-        decode_response(resp).await
+        decode_response(resp, &self.portal).await
     }
 
     pub async fn provision_bundle(&self, req: &BundleRequest) -> Result<BundleResponse> {
@@ -856,74 +859,103 @@ impl ApiClient {
             .send()
             .await
             .with_context(|| format!("POST {url}"))?;
-        decode_response(resp).await
+        decode_response(resp, &self.portal).await
     }
 }
 
-/// One process-wide client — reqwest::Client is an Arc internally, so every
-/// caller shares the same connection pool and TLS session cache (login's
-/// metadata fetch, the token exchange, refresh, and the portal calls all
-/// reuse the warm connection).
+/// The client for one gateway: `origin` is the address of the call, `portal`
+/// the address the user gave for that gateway (the same one where it has a
+/// single address). One client per gateway and process — reqwest::Client is an
+/// Arc internally, so every call to a gateway shares its connection pool and
+/// TLS session cache.
 ///
-/// Trust is the OS store PLUS every gateway root the installer captured
-/// (`gateway-ca.d/*.pem`, one per private gateway installed from): declining
-/// the installer's offer to add a root to the OS store must not leave the CLI
-/// unable to reach that gateway. The platform verifier reads only the OS
-/// store — on Linux `SSL_CERT_FILE` replaces it, on macOS only the keychain
-/// counts — so the roots are merged here.
-/// An unusable file is warned about and skipped, never fatal, and costs no
-/// other file its trust: a gateway with publicly-trusted TLS — and every other
-/// captured gateway — must stay reachable past one stale capture.
-pub fn http_client() -> Result<reqwest::Client> {
-    static HTTP: std::sync::LazyLock<std::result::Result<reqwest::Client, reqwest::Error>> =
-        std::sync::LazyLock::new(|| {
-            let builder = || {
-                reqwest::Client::builder()
-                    .connect_timeout(std::time::Duration::from_secs(10))
-                    .timeout(std::time::Duration::from_secs(30))
-                    .user_agent(user_agent(&hostname()))
-            };
-            // reqwest's Display stops at "builder error": the cause is in the chain.
-            let chain = |e: reqwest::Error| format!("{:#}", anyhow::Error::from(e));
-            let mut files = crate::state::gateway_ca_files();
-            files.sort();
-            let warn = |path: &std::path::Path, why: &str| {
-                crate::ui::warn("", format_args!("ignoring the gateway CA {} ({why}) — remove it, or re-run its \
-                     gateway's installer if that certificate is not otherwise trusted", path.display()));
-            };
-            let mut parsed = Vec::new();
-            for path in files {
-                let certs = std::fs::read(&path)
-                    .map_err(|e| format!("{:#}", anyhow::Error::from(e)))
-                    .and_then(|pem| reqwest::Certificate::from_pem_bundle(&pem).map_err(chain))
-                    .and_then(|certs| if certs.is_empty() { Err("no certificate in it".to_string()) } else { Ok(certs) });
-                match certs {
-                    Ok(certs) => parsed.push((path, certs)),
-                    Err(why) => warn(&path, &why),
-                }
-            }
-            if parsed.is_empty() {
-                return builder().build();
-            }
-            // One build for all; only when it fails is each file tried alone,
-            // to name and leave out the one the TLS stack refuses.
-            let all: Vec<reqwest::Certificate> = parsed.iter().flat_map(|(_, c)| c.iter().cloned()).collect();
-            if let Ok(client) = builder().tls_certs_merge(all).build() {
-                return Ok(client);
-            }
-            let mut roots = Vec::new();
-            for (path, certs) in parsed {
-                match builder().tls_certs_merge(certs.clone()).build() {
-                    Ok(_) => roots.extend(certs),
-                    Err(e) => warn(&path, &chain(e)),
-                }
-            }
-            builder().tls_certs_merge(roots).build()
-        });
-    match &*HTTP {
-        Ok(c) => Ok(c.clone()),
-        Err(e) => Err(anyhow!("failed to build HTTP client: {e}")),
+/// Trust is the OS store PLUS the roots the installer captured from this
+/// gateway ([`captured_roots`]): declining the installer's offer to add a root
+/// to the OS store must not leave the CLI unable to reach that gateway. The
+/// platform verifier reads only the OS store — on Linux `SSL_CERT_FILE`
+/// replaces it, on macOS only the keychain counts — so the roots are merged
+/// here. **Another gateway's root is never among them**: whoever holds the key
+/// of one private gateway's authority could else stand in for every other
+/// gateway, and for the build `ssai update` installs from it.
+/// An unusable file is warned about and skipped, never fatal: a gateway whose
+/// certificate the OS trusts must stay reachable past a stale capture.
+pub fn http_client(origin: &str, portal: &str) -> Result<reqwest::Client> {
+    static CLIENTS: std::sync::Mutex<std::collections::BTreeMap<Vec<String>, reqwest::Client>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let names = gateway_root_names(origin, portal, &crate::state::HostsFile::load().unwrap_or_default());
+    let mut clients = CLIENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(client) = clients.get(&names) {
+        return Ok(client.clone());
     }
+    let client = client_trusting(captured_roots(&names))?;
+    clients.insert(names, client.clone());
+    Ok(client)
+}
+
+/// [`root_names`] of the gateway, with the API address `hosts` records for it
+/// where the portal's is all the caller knows (a sign-in, `--host`). Never the
+/// other way: a gateway names its own API address, so one that named another
+/// gateway's would have its root trusted there.
+fn gateway_root_names(origin: &str, portal: &str, hosts: &crate::state::HostsFile) -> Vec<String> {
+    let names = root_names(origin, portal);
+    if names.len() == 1 {
+        for entry in hosts.hosts.values().filter(|e| root_names(&e.origin, &e.origin) == names) {
+            let more = root_names(&entry.api_origin, portal);
+            if more.len() > 1 {
+                return more;
+            }
+        }
+    }
+    names
+}
+
+/// The names the installer keeps this gateway's roots under: `host` or
+/// `host_port`, lowercase, of the address it was fetched from — the portal's
+/// or the API's, so both are read.
+fn root_names(origin: &str, portal: &str) -> Vec<String> {
+    let name = |origin: &str| {
+        let origin = crate::commands::update::origin_key(origin.trim_end_matches('/'));
+        let host = origin.split_once("://").map_or(origin.as_str(), |(_, host)| host).to_lowercase();
+        host.replace(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-')), "_")
+    };
+    let mut names = vec![name(portal), name(origin)];
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The files of `gateway-ca.d/` named by `names`, those that exist.
+fn captured_roots(names: &[String]) -> Vec<std::path::PathBuf> {
+    let Ok(dir) = crate::state::gateway_ca_dir() else { return Vec::new() };
+    names.iter().map(|n| dir.join(format!("{n}.pem"))).filter(|p| p.is_file()).collect()
+}
+
+/// A client trusting the OS store and the certificates of `files`.
+fn client_trusting(files: Vec<std::path::PathBuf>) -> Result<reqwest::Client> {
+    let builder = || {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
+            .user_agent(user_agent(&hostname()))
+    };
+    // reqwest's Display stops at "builder error": the cause is in the chain.
+    let chain = |e: reqwest::Error| format!("{:#}", anyhow::Error::from(e));
+    let mut roots = Vec::new();
+    for path in files {
+        // Each file is tried alone: one the TLS stack refuses is named and left out.
+        let certs = std::fs::read(&path)
+            .map_err(|e| format!("{:#}", anyhow::Error::from(e)))
+            .and_then(|pem| reqwest::Certificate::from_pem_bundle(&pem).map_err(chain))
+            .and_then(|certs| if certs.is_empty() { Err("no certificate in it".to_string()) } else { Ok(certs) })
+            .and_then(|certs| builder().tls_certs_merge(certs.clone()).build().map(|_| certs).map_err(chain));
+        match certs {
+            Ok(certs) => roots.extend(certs),
+            Err(why) => crate::ui::warn("", format_args!("ignoring the gateway CA {} ({why}) — remove it, or re-run its \
+                 gateway's installer if that certificate is not otherwise trusted", path.display())),
+        }
+    }
+    let client = if roots.is_empty() { builder().build() } else { builder().tls_certs_merge(roots).build() };
+    client.map_err(|e| anyhow!("failed to build HTTP client: {}", chain(e)))
 }
 
 /// `ssai/<version> (<os>; <host>)` on every call: the gateway records it on
@@ -1054,12 +1086,12 @@ pub async fn fetch_metadata(origin: &str, slug: &str) -> Result<ServerMetadata> 
         origin.trim_end_matches('/'),
         slug
     );
-    let resp = http_client()?
+    let resp = http_client(origin, origin)?
         .get(&url)
         .send()
         .await
         .with_context(|| format!("GET {url} — is this the right portal URL?"))?;
-    let metadata: ServerMetadata = decode_response(resp).await?;
+    let metadata: ServerMetadata = decode_response(resp, origin).await?;
 
     // Everything the CLI does after this point is aimed at an address this
     // document chose, so the document is checked here rather than at each use —
@@ -1086,12 +1118,13 @@ pub async fn fetch_metadata(origin: &str, slug: &str) -> Result<ServerMetadata> 
 /// Exchange an authorization code (+ PKCE verifier) for a token pair at the
 /// discovery-declared token endpoint.
 pub async fn exchange_code(
+    portal: &str,
     token_endpoint: &str,
     code: &str,
     redirect_uri: &str,
     code_verifier: &str,
 ) -> Result<TokenResponse> {
-    let resp = http_client()?
+    let resp = http_client(token_endpoint, portal)?
         .post(token_endpoint)
         .form(&[
             ("grant_type", "authorization_code"),
@@ -1124,10 +1157,11 @@ pub struct DeviceAuthorizationResponse {
 /// deploys). Returns the user code to display and the device code to poll
 /// with.
 pub async fn device_authorization(
+    portal: &str,
     device_authorization_endpoint: &str,
     device_name: &str,
 ) -> Result<DeviceAuthorizationResponse> {
-    let resp = http_client()?
+    let resp = http_client(device_authorization_endpoint, portal)?
         .post(device_authorization_endpoint)
         .form(&[
             ("client_id", CLI_CLIENT_ID),
@@ -1154,8 +1188,8 @@ pub enum DevicePoll {
 }
 
 /// Poll the token endpoint with a device code (RFC 8628 §3.4-3.5).
-pub async fn poll_device_token(token_endpoint: &str, device_code: &str) -> Result<DevicePoll> {
-    let resp = match http_client()?
+pub async fn poll_device_token(portal: &str, token_endpoint: &str, device_code: &str) -> Result<DevicePoll> {
+    let resp = match http_client(token_endpoint, portal)?
         .post(token_endpoint)
         .form(&[
             ("grant_type", DEVICE_CODE_GRANT_TYPE),
@@ -1201,13 +1235,13 @@ pub async fn poll_device_token(token_endpoint: &str, device_code: &str) -> Resul
 }
 
 /// Rotate a refresh token into a fresh access + refresh pair.
-pub async fn refresh(origin: &str, slug: &str, refresh_token: &str) -> Result<TokenResponse> {
+pub async fn refresh(origin: &str, portal: &str, slug: &str, refresh_token: &str) -> Result<TokenResponse> {
     let url = format!(
         "{}/api/v1/cli/oauth/{}/token",
         origin.trim_end_matches('/'),
         slug
     );
-    let resp = http_client()?
+    let resp = http_client(origin, portal)?
         .post(&url)
         .form(&[
             ("grant_type", "refresh_token"),
@@ -1222,13 +1256,13 @@ pub async fn refresh(origin: &str, slug: &str, refresh_token: &str) -> Result<To
 
 /// RFC 7009 revocation — kills the refresh token and its paired access
 /// token server-side.
-pub async fn revoke(origin: &str, slug: &str, refresh_token: &str) -> Result<()> {
+pub async fn revoke(origin: &str, portal: &str, slug: &str, refresh_token: &str) -> Result<()> {
     let url = format!(
         "{}/api/v1/cli/oauth/{}/revoke",
         origin.trim_end_matches('/'),
         slug
     );
-    let resp = http_client()?
+    let resp = http_client(origin, portal)?
         .post(&url)
         .form(&[("token", refresh_token)])
         .send()
@@ -1253,23 +1287,23 @@ pub struct CliTargetInfo {
 /// Shipped CLI version + sha256 manifest from the gateway's public
 /// distribution surface — backs `ssai update` and the new-version notice
 /// in `provision` and `sync`.
-pub async fn cli_version(origin: &str) -> Result<CliVersionResponse> {
+pub async fn cli_version(origin: &str, portal: &str) -> Result<CliVersionResponse> {
     let url = format!("{}/api/v1/cli/version", origin.trim_end_matches('/'));
-    let resp = http_client()?
+    let resp = http_client(origin, portal)?
         .get(&url)
         .send()
         .await
         .with_context(|| format!("GET {url}"))?;
-    decode_response(resp).await
+    decode_response(resp, portal).await
 }
 
 /// Download the CLI binary for `target` from the gateway.
-pub async fn cli_download(origin: &str, target: &str) -> Result<bytes::Bytes> {
+pub async fn cli_download(origin: &str, portal: &str, target: &str) -> Result<bytes::Bytes> {
     let url = format!(
         "{}/api/v1/cli/download/{target}",
         origin.trim_end_matches('/')
     );
-    let resp = http_client()?
+    let resp = http_client(origin, portal)?
         .get(&url)
         .send()
         .await
@@ -1319,7 +1353,8 @@ struct OauthErrorEnvelope {
     error_description: Option<String>,
 }
 
-async fn decode_response<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
+/// `portal`: the address the user gave for the gateway that answered.
+async fn decode_response<T: serde::de::DeserializeOwned>(resp: reqwest::Response, portal: &str) -> Result<T> {
     let status = resp.status();
     let origin = resp.url().origin().ascii_serialization();
     let bytes = resp.bytes().await.context("failed to read response body")?;
@@ -1331,7 +1366,7 @@ async fn decode_response<T: serde::de::DeserializeOwned>(resp: reqwest::Response
     if code.as_deref() == Some(UPGRADE_REQUIRED)
         && let Some(e) = envelope
     {
-        bail!(UpgradeRequired { origin, message: e.error.message });
+        bail!(UpgradeRequired { origin, portal: portal.to_string(), message: e.error.message });
     }
     let detail = envelope
         .map(|e| match e.error.code {
@@ -1364,11 +1399,11 @@ mod refusal_tests {
     #[tokio::test]
     async fn a_floor_refusal_in_the_portal_envelope_names_its_gateway() {
         let body = r#"{"error":{"message":"too old - ssai update","type":"upgrade_required","code":"cli_upgrade_required"}}"#;
-        let e = decode_response::<serde_json::Value>(answer(400, body)).await.unwrap_err();
+        let e = decode_response::<serde_json::Value>(answer(400, body), "https://portal.example.com").await.unwrap_err();
         assert_eq!(refused(&e), Some(("https://gw.example.com:8443", "too old - ssai update")));
         // Positive control: another code stays a plain gateway error.
         let body = r#"{"error":{"message":"no","type":"auth_error","code":"permission_denied"}}"#;
-        let e = decode_response::<serde_json::Value>(answer(403, body)).await.unwrap_err();
+        let e = decode_response::<serde_json::Value>(answer(403, body), "https://portal.example.com").await.unwrap_err();
         assert!(refused(&e).is_none());
         assert_eq!(error_code(&e), Some("permission_denied"));
     }
@@ -1403,7 +1438,7 @@ mod refusal_tests {
         let g = guidance(&e).expect("a refused connection is explained");
         assert!(g.starts_with(&format!("no answer from http://127.0.0.1:{port} — check the address")), "{g}");
         // A server that answered is not unreachable, nor is an error with no request in it.
-        let e = decode_response::<serde_json::Value>(answer(500, "oops")).await.unwrap_err();
+        let e = decode_response::<serde_json::Value>(answer(500, "oops"), "https://portal.example.com").await.unwrap_err();
         assert_eq!(guidance(&e), None, "{e:#}");
         assert_eq!(guidance(&anyhow::anyhow!("something else")), None);
         // A server that accepts the connection and then says nothing: the
@@ -1439,7 +1474,7 @@ mod refusal_tests {
                 held.push(s);
             }
         });
-        let sent = http_client().unwrap().get(format!("https://127.0.0.1:{port}/x")).send().await;
+        let sent = http_client(&format!("https://127.0.0.1:{port}"), "https://127.0.0.1").unwrap().get(format!("https://127.0.0.1:{port}/x")).send().await;
         let e = anyhow::Error::new(sent.unwrap_err());
         assert!(e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_connect)), "{e:#}");
         assert!(e.chain().any(|c| tls_error(c).is_some()), "the positive control: a TLS error is in the chain: {e:#}");
@@ -1449,7 +1484,34 @@ mod refusal_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{short_host, user_agent};
+    use super::{gateway_root_names, root_names, short_host, user_agent};
+
+    /// The names `install.sh` gives the file (`CA_NAME`), for the two
+    /// addresses of one gateway and never for another's.
+    #[test]
+    fn a_gateways_roots_are_the_files_of_its_own_two_addresses() {
+        assert_eq!(root_names("https://gw.example.com", "https://gw.example.com"), ["gw.example.com"]);
+        assert_eq!(
+            root_names("https://api.example.com:8443/", "https://Portal.example.com"),
+            ["api.example.com_8443", "portal.example.com"]
+        );
+        // An endpoint is named by its origin, and a default port is not written.
+        assert_eq!(root_names("https://gw.example.com:443/api/v1/cli/oauth/acme/token", "https://gw.example.com"), ["gw.example.com"]);
+        assert_eq!(root_names("https://[::1]:9443", "https://[::1]:9443"), ["___1__9443"]);
+        // Signed in once, the portal's address alone names both; the API's
+        // never brings in the root of a portal that claims it.
+        let hosts: crate::state::HostsFile = serde_json::from_value(serde_json::json!({ "hosts": { "https://portal.example.com#acme": {
+            "origin": "https://portal.example.com", "api_origin": "https://api.example.com", "tenant_slug": "acme",
+            "access_token": "", "refresh_token": "", "access_expires_at": "2026-01-01T00:00:00Z",
+            "user_email": null, "device_name": null } } }))
+        .unwrap();
+        let known = |at: &str| gateway_root_names(at, at, &hosts);
+        assert_eq!(known("https://portal.example.com"), ["api.example.com", "portal.example.com"]);
+        assert_eq!(known("https://api.example.com"), ["api.example.com"]);
+        assert_eq!(known("https://other.example.com"), ["other.example.com"]);
+        // Another port of the same host is another gateway.
+        assert_ne!(root_names("https://gw:1", "https://gw:1"), root_names("https://gw:2", "https://gw:2"));
+    }
 
     #[test]
     fn the_host_is_its_first_label_in_the_characters_the_gateway_records() {

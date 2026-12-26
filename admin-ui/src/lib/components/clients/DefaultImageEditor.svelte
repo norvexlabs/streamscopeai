@@ -58,7 +58,7 @@
       <NumberInput id="default-image-cpus" bind:value={cpus} min="0.1" max="1024" step="0.5" {disabled} data-testid="default-image-cpus" />
     </FormField>
   </div>
-  <div class="-mx-5 px-5 border-t border-(--border)">
+  <div class="-mx-5 px-5 pt-4 border-t border-(--border)">
     <ToggleSetting
       label="Docker engine inside"
       description="Run a Docker engine in the container, so the agent can build and run containers. The container then runs privileged, inside the developer's rootless Podman."

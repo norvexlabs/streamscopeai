@@ -1381,6 +1381,18 @@ mod tests {
     use axum::routing::get;
     use tower::ServiceExt;
 
+    /// `.cargo/config.toml` builds the allocator to give freed memory back: a build
+    /// that does not read the file still works, and holds twice the memory.
+    #[test]
+    fn the_allocator_is_built_to_return_memory() {
+        let defines: Vec<&str> = option_env!("MIMALLOC_DEFINES").unwrap_or_default().split(' ').collect();
+        assert!(defines.contains(&"MI_ARENA_PURGE_ON_FREE=1"), "{defines:?}");
+        // Read back from the C build, which took the same variable.
+        // SAFETY: takes and returns an integer; valid from any thread at any time.
+        let thp = unsafe { libmimalloc_sys::mi_option_get(libmimalloc_sys::mi_option_allow_thp) };
+        assert_eq!(thp, 1);
+    }
+
     #[test]
     fn fwd_path_canonicalizes_provider_base_prefixes() {
         // OpenRouter (/api), Groq (/openai), Fireworks (/inference), Cohere

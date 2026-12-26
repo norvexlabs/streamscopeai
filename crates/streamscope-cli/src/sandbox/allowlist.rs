@@ -75,7 +75,8 @@ pub fn build_in(home: &Path, spec: &LaunchSpec, scratch: &Path) -> AllowList {
     // Paths a prior `--sandbox learn` pass taught the global profile. Re-filtered
     // against SECRET_DENY here so a stale/edited profile can never widen the
     // sandbox onto a secret, even if one slipped into the file.
-    rw.extend(learned_override_dirs(home));
+    let learned = learned_override_dirs(home);
+    rw.extend(learned.rw);
 
     // ---- read-only ----
     let mut ro: Vec<PathBuf> = [
@@ -92,7 +93,9 @@ pub fn build_in(home: &Path, spec: &LaunchSpec, scratch: &Path) -> AllowList {
     {
         ro.push(parent.to_path_buf());
     }
-    ro.extend(granted_dirs(home, profiles::BASE_READ, &deny));
+    ro.extend(super::state_dirs::base_read(home, &deny));
+    // What a learn pass saw opened to be read, never to be changed.
+    ro.extend(learned.ro);
     // The user's own toolchain, read + execute: `from_read` carries Landlock's
     // EXECUTE right, and these are never writable.
     ro.extend(user_tool_dirs(home, &deny));
@@ -167,7 +170,7 @@ pub(super) fn dedup(mut v: Vec<PathBuf>) -> Vec<PathBuf> {
 //
 // A `--sandbox learn` pass writes the client-specific directories it observed to
 // a single JSON file under the user's config dir. `build_policy` folds them back
-// in as read-write allowances on the next confined run. The file is the ONLY
+// in on the next confined run: `fs_rw` read-write, `fs_ro` read-only. The file is the ONLY
 // runtime widening of the built-in profile — everything in it is re-filtered
 // against SECRET_DENY at both write and read, so it can never expose a secret.
 
@@ -177,37 +180,49 @@ pub(super) fn override_file_path() -> Option<PathBuf> {
     Some(crate::state::config_dir().ok()?.join("sandbox-profile.json"))
 }
 
+/// What learn passes recorded: the directories a client wrote in, and those it
+/// only read. A profile of an earlier release holds `fs_rw` alone, with both
+/// kinds in it: it cannot say which were only read, so they stay writable.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Learned {
+    pub rw: Vec<PathBuf>,
+    pub ro: Vec<PathBuf>,
+}
+
 /// Directories a prior learn pass recorded, kept only if still under `$HOME` and
 /// not under any SECRET_DENY prefix (defense-in-depth against a hand-edited file).
-pub(super) fn learned_override_dirs(home: &Path) -> Vec<PathBuf> {
-    let Some(path) = override_file_path() else { return Vec::new() };
-    let Ok(bytes) = std::fs::read(&path) else { return Vec::new() };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Vec::new() };
+pub(super) fn learned_override_dirs(home: &Path) -> Learned {
+    let Some(path) = override_file_path() else { return Learned::default() };
+    let Ok(bytes) = std::fs::read(&path) else { return Learned::default() };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Learned::default() };
     learned_from(home, &value)
 }
 
 /// The grants a learned profile's `value` adds for the user whose home is
 /// `home`.
-pub(super) fn learned_from(home: &Path, value: &serde_json::Value) -> Vec<PathBuf> {
+pub(super) fn learned_from(home: &Path, value: &serde_json::Value) -> Learned {
     let deny = secret_deny(home);
     let own = own_trees(None);
-    value
-        .get("fs_rw")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str())
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute() && p.starts_with(home) && !dir_touches_secret(p, &deny))
-                // Never a grant on or above the CLI's own trees, whatever the file says.
-                .filter(|p| !dir_touches_secret(p, &own))
-                // Nor on or above a folder no profile may write (Claude Code's
-                // native install).
-                .filter(|p| !dir_touches_secret(p, &never_written(home)))
-                .filter(|p| !is_anothers(home, p))
-                .collect()
-        })
-        .unwrap_or_default()
+    let list = |key: &str| {
+        value
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute() && p.starts_with(home) && !dir_touches_secret(p, &deny))
+                    // Never a grant on or above the CLI's own trees, whatever the file says.
+                    .filter(|p| !dir_touches_secret(p, &own))
+                    // Nor on or above a folder no profile may write (Claude Code's
+                    // native install).
+                    .filter(|p| !dir_touches_secret(p, &never_written(home)))
+                    .filter(|p| !is_anothers(home, p))
+                    .collect::<Vec<PathBuf>>()
+            })
+            .unwrap_or_default()
+    };
+    Learned { rw: list("fs_rw"), ro: list("fs_ro") }
 }
 
 
@@ -220,9 +235,9 @@ pub(super) fn never_written(home: &Path) -> Vec<PathBuf> {
 
 /// Whether `dir` overlaps what the built-in profiles hand out themselves: what
 /// every run only reads ([`profiles::BASE_READ`], the shared skills among it)
-/// or a client's own state. A learn pass sees a read as it sees a write, and
-/// what it adds is writable by every client: a grant here would let one change
-/// the approved skills, or another client's settings. The launched client's
+/// or a client's own state. What a learn pass adds is every client's: a grant
+/// here would let one change the approved skills, or read and change another
+/// client's settings. The launched client's
 /// own state is granted by its profile, so nothing is lost to it. The secrets
 /// and [`never_written`] are here for their links: each is compared as written
 /// and where its links lead, since a grant follows them.

@@ -149,6 +149,14 @@ pub struct TenantEdgeSync {
     pub synced: bool,
 }
 
+/// The digest of a config body as the database holds it now.
+#[derive(Serialize, ToSchema)]
+pub struct CurrentConfig {
+    /// `global`, or `tenant:<id>`.
+    pub resource: String,
+    pub digest: String,
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct TenantSyncStatus {
     /// Every live replica of every edge holds this tenant's current config
@@ -156,6 +164,11 @@ pub struct TenantSyncStatus {
     /// no replica is live.
     pub all_synced: bool,
     pub nodes: Vec<TenantEdgeSync>,
+    /// What `all_synced` compares with. While the config keeps changing the
+    /// fleet follows one version behind and `all_synced` may stay false: a
+    /// caller that waits for one change remembers the digests it was answered
+    /// since, and each is a config that holds the change.
+    pub current: Vec<CurrentConfig>,
 }
 
 #[utoipa::path(
@@ -200,7 +213,8 @@ pub async fn tenant_sync_status(
         .into_iter()
         .map(|(id, name, live, confirmed, predicted)| (id, name, live == Some(true), settled_held(confirmed, predicted)));
     let (nodes, all_synced) = fold_nodes(rows, &wanted, &current);
-    Ok(Json(TenantSyncStatus { all_synced, nodes }))
+    let current = current.into_iter().map(|(r, d)| CurrentConfig { resource: r.to_string(), digest: d.to_hex() }).collect();
+    Ok(Json(TenantSyncStatus { all_synced, nodes, current }))
 }
 
 /// Fold one row per (node, instance) — rows of a node adjacent, a node with

@@ -72,6 +72,8 @@ impl std::error::Error for PartialWrite {}
 #[derive(Debug, Clone)]
 pub struct UpgradeRequired {
     pub origin: String,
+    /// The address the user gave for that gateway.
+    pub portal: String,
     pub message: String,
 }
 
@@ -486,7 +488,7 @@ async fn update_when_refused(result: anyhow::Result<()>, watching: bool) -> anyh
         Ok(()) => return Ok(None),
         Err(e) => e,
     };
-    let Some(UpgradeRequired { origin, message }) = e.chain().find_map(|c| c.downcast_ref::<UpgradeRequired>()).cloned()
+    let Some(UpgradeRequired { origin, portal, message }) = e.chain().find_map(|c| c.downcast_ref::<UpgradeRequired>()).cloned()
     else {
         return Err(e);
     };
@@ -502,7 +504,7 @@ async fn update_when_refused(result: anyhow::Result<()>, watching: bool) -> anyh
     // A build this process already installed (a `sync --watch`'s daily check)
     // is run as it is; otherwise asked only of a gateway the update could come from.
     let installed = update::installed_newer();
-    let newer = possible && known && (installed || update::serves_newer(&origin).await);
+    let newer = possible && known && (installed || update::serves_newer(&origin, &portal).await);
     match on_refusal(possible, known, newer, update::auto_update_remembered(&origin), attended) {
         // A build this process installed needs no update, only a new start.
         OnRefusal::Exit if installed => {
@@ -527,7 +529,7 @@ async fn update_when_refused(result: anyhow::Result<()>, watching: bool) -> anyh
     };
     // A failed update keeps the refusal (exit 4, its update line) and says why.
     if !installed
-        && let Err(err) = update::run(Some(&origin), true, true).await
+        && let Err(err) = update::run(&origin, &portal, true, true).await
     {
         return Err(e.context(UpdateTried(format!("the update failed: {err:#}"))));
     }
@@ -610,7 +612,10 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
         } => commands::login::run(portal_url, no_browser, device, device_name).await,
         Command::Provision(args) => commands::provision::run(args).await,
         Command::Sync(args) => commands::sync::run(args).await,
-        Command::Update { host, yes } => commands::update::run(host.as_deref(), yes, false).await,
+        Command::Update { host, yes } => match commands::update::gateway_of(host.as_deref()) {
+            Ok((origin, portal)) => commands::update::run(&origin, &portal, yes, false).await,
+            Err(e) => Err(e),
+        },
         Command::Status { host } => commands::status::run(host.as_deref()).await,
         Command::Forget { clients, host } => commands::forget::run(&clients, host.as_deref()).await,
         Command::Restore(args) => commands::restore::run(args).await,
@@ -673,7 +678,7 @@ fn finish(result: anyhow::Result<()>) -> ! {
         if let Some(refused) = refused
             && !e.chain().any(|c| c.is::<UpdateTried>())
         {
-            ui::note("", commands::update::update_hint(&refused.origin));
+            ui::note("", commands::update::update_hint(&refused.origin, &refused.portal));
         }
         // A refusal before a partial write: the run's failures are the refusal's.
         let code = if e.downcast_ref::<AuthRequired>().is_some() {

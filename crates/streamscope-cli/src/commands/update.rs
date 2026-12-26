@@ -3,7 +3,7 @@
 //! its sha256 against the gateway's manifest, and atomically replace the
 //! running executable.
 //!
-//! What the test suite reaches, and what it does not. [`resolve_origin`] is pinned
+//! What the test suite reaches, and what it does not. [`gateway_of`] is pinned
 //! below. [`run`] is not, and cannot usefully be: past the origin it needs a live
 //! gateway ADVERTISING A NEWER BUILD than the running binary, then downloads that
 //! binary and replaces the running executable in place. The e2e harness drives the real
@@ -78,17 +78,17 @@ pub fn remove_replaced_exe() {
 
 /// What brings this CLI up to the gateway at `origin`: `ssai update` where it
 /// can (an https origin, a system it ships for), the installer otherwise.
-/// `--host` is named only when a bare `ssai update` would pick another
+/// `--host`, with the address the user gave, is named only when a bare `ssai update` would pick another
 /// gateway, or none (several signed in).
-pub fn update_hint(origin: &str) -> String {
+pub fn update_hint(origin: &str, portal: &str) -> String {
     if self_update_possible(origin) {
         // Plain text: the hint is printed on stderr, inside a marked line.
-        let bare = resolve_origin(None).is_ok_and(|o| origin_key(&o) == origin_key(origin));
-        if bare { "update with: ssai update".to_string() } else { format!("update with: ssai update --host {origin}") }
+        let bare = gateway_of(None).is_ok_and(|(o, _)| origin_key(&o) == origin_key(origin));
+        if bare { "update with: ssai update".to_string() } else { format!("update with: ssai update --host {portal}") }
     } else {
         // The gateway's own line names `ssai update`, which cannot install
         // from here: say so, or the two lines give two fixes.
-        format!("this gateway cannot update ssai in place — reinstall it: {}", reinstall_hint(origin))
+        format!("this gateway cannot update ssai in place — reinstall it: {}", reinstall_hint(portal))
     }
 }
 
@@ -107,14 +107,16 @@ fn reinstall_hint(origin: &str) -> String {
 /// `newer_only`: install only a build newer than the installed one — an
 /// update nobody asked for never goes back (a replica still on an older
 /// release may answer); `ssai update` itself installs whatever is served.
-pub async fn run(host: Option<&str>, yes: bool, newer_only: bool) -> Result<()> {
+///
+/// `origin`, `portal`: the gateway's address and the one the user gave for it
+/// ([`gateway_of`]).
+pub async fn run(origin: &str, portal: &str, yes: bool, newer_only: bool) -> Result<()> {
     let Some(self_target) = SELF_TARGET else {
         bail!(
             "self-update is not available for this platform (supported: Linux x86_64, macOS Apple Silicon, \
              Windows x86_64, FreeBSD amd64)"
         );
     };
-    let origin = resolve_origin(host)?;
     // This command downloads an executable and puts it where the next
     // `ssai` invocation will run it, so the manifest's sha256 proves
     // only that the bytes match what the *same* origin claimed. TLS is what
@@ -128,7 +130,7 @@ pub async fn run(host: Option<&str>, yes: bool, newer_only: bool) -> Result<()> 
         );
     }
 
-    let info = api::cli_version(&origin).await?;
+    let info = api::cli_version(origin, portal).await?;
     // What is on disk: a long-running `sync --watch` may already have replaced
     // this process's own build.
     let current = installed();
@@ -159,7 +161,7 @@ pub async fn run(host: Option<&str>, yes: bool, newer_only: bool) -> Result<()> 
         bail!("aborted");
     }
 
-    let bytes = api::cli_download(&origin, self_target).await?;
+    let bytes = api::cli_download(origin, portal, self_target).await?;
     let got_sha = sha256_hex(&bytes);
     if got_sha != target.sha256 {
         bail!(
@@ -177,7 +179,7 @@ pub async fn run(host: Option<&str>, yes: bool, newer_only: bool) -> Result<()> 
             "failed to replace {} — if it's owned by another user, re-run the \
              installer instead: {}",
             exe.display(),
-            reinstall_hint(&origin)
+            reinstall_hint(portal)
         )
     })?;
 
@@ -340,14 +342,14 @@ fn is_newer(shipped: &str, running: &str) -> bool {
 /// Say so when the gateway at `origin` ships a newer `ssai` than this one,
 /// and how to get it; returns whether the gateway answered. Best effort: a
 /// gateway that cannot be asked says nothing.
-pub async fn newer_version_notice(origin: &str) -> bool {
-    let Ok(info) = api::cli_version(origin).await else { return false };
+pub async fn newer_version_notice(origin: &str, portal: &str) -> bool {
+    let Ok(info) = api::cli_version(origin, portal).await else { return false };
     if !is_newer(&info.version, &installed()) {
         return true;
     }
     let served = SELF_TARGET.is_some_and(|t| info.targets.iter().any(|x| x.target == t));
     let how = if !self_update_possible(origin) || served {
-        update_hint(origin)
+        update_hint(origin, portal)
     } else {
         "the gateway has no build of it for this system".to_string()
     };
@@ -369,28 +371,29 @@ pub async fn newer_version_notice(origin: &str) -> bool {
 /// the new one.
 pub async fn keep_current(
     origin: &str,
+    portal: &str,
     session_key: &str,
     auto: bool,
     stamps: &mut crate::state::UpdateCheckFile,
 ) -> bool {
     remember_switch(origin, session_key, auto, stamps);
     if !auto || !self_update_possible(origin) {
-        return newer_version_notice(origin).await;
+        return newer_version_notice(origin, portal).await;
     }
-    let Ok(info) = api::cli_version(origin).await else { return false };
+    let Ok(info) = api::cli_version(origin, portal).await else { return false };
     let served = SELF_TARGET.is_some_and(|t| info.targets.iter().any(|x| x.target == t));
     // A long-running `sync --watch` keeps this process's version after an
     // update replaced the file: compare with what is installed.
     if !is_newer(&info.version, &installed()) || !served {
-        return newer_version_notice(origin).await;
+        return newer_version_notice(origin, portal).await;
     }
-    match run(Some(origin), true, true).await {
+    match run(origin, portal, true, true).await {
         Ok(()) => {
             if let Ok(mut held) = UPDATED_TO.lock() {
                 *held = Some(info.version);
             }
         }
-        Err(e) => crate::ui::warn("", format_args!("ssai could not update itself ({e:#}) — {}", update_hint(origin))),
+        Err(e) => crate::ui::warn("", format_args!("ssai could not update itself ({e:#}) — {}", update_hint(origin, portal))),
     }
     true
 }
@@ -496,8 +499,8 @@ pub fn installed_newer() -> bool {
 
 /// Whether the gateway at `origin` serves a build for this system newer than
 /// this binary; false when it cannot be asked.
-pub async fn serves_newer(origin: &str) -> bool {
-    let Ok(info) = api::cli_version(origin).await else { return false };
+pub async fn serves_newer(origin: &str, portal: &str) -> bool {
+    let Ok(info) = api::cli_version(origin, portal).await else { return false };
     let served = SELF_TARGET.is_some_and(|t| info.targets.iter().any(|x| x.target == t));
     served && is_newer(&info.version, crate::VERSION)
 }
@@ -556,9 +559,10 @@ pub fn is_known_gateway(origin: &str) -> bool {
         })
 }
 
-/// The gateway origin to update from: `--host` / `STREAMSCOPE_URL` (any
+/// The gateway to update from, as its address and the one the user gave for it
+/// ([`api::http_client`]): `--host` / `STREAMSCOPE_URL` (any
 /// portal URL), or the stored login when there's exactly one.
-fn resolve_origin(host: Option<&str>) -> Result<String> {
+pub fn gateway_of(host: Option<&str>) -> Result<(String, String)> {
     let selector = match host {
         Some(s) => Some(s.to_string()),
         None => std::env::var("STREAMSCOPE_URL").ok().filter(|s| !s.is_empty()),
@@ -566,13 +570,13 @@ fn resolve_origin(host: Option<&str>) -> Result<String> {
     if let Some(sel) = &selector
         && let Ok((origin, _)) = crate::oauth::parse_portal_url(sel)
     {
-        return Ok(origin);
+        return Ok((origin.clone(), origin));
     }
     let hosts = HostsFile::load()?;
     let (_, entry) = hosts.select(selector.as_deref()).context(
         "no gateway to update from — pass --host <portal-url> or log in first",
     )?;
-    Ok(entry.api_origin)
+    Ok((entry.api_origin, entry.origin))
 }
 
 
@@ -720,7 +724,7 @@ mod tests {
             ("http://localhost:3000/portal", "http://localhost:3000"),
         ] {
             assert_eq!(
-                resolve_origin(Some(given)).unwrap(),
+                gateway_of(Some(given)).unwrap().0,
                 expected,
                 "--host {given}"
             );

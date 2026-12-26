@@ -22,6 +22,15 @@
   //   it current), so callers pass plain <option>/<optgroup> markup.
   // - The list opens in the top layer (`popover`), placed by the control's
   //   rect: no `overflow` ancestor (a modal, a table) clips it.
+  // - The drawn list is a named `listbox` of `option`s. What the keys do in it
+  //   is said in a live region (`announce`), not by ARIA on the native select:
+  //   the browser states a select's `aria-expanded` from its own popup, which
+  //   never opens, and an `aria-activedescendant` on a combobox stated as
+  //   collapsed is not reliably read. The keys never move the native
+  //   selection: it is the bound value, and it changes at the pick alone.
+  // - A `<label>` around the component would take the open list into the
+  //   select's name; the select holds its name in `aria-label` meanwhile. The
+  //   list has its name only while open: closed, the select alone answers to it.
   //
   // `fluid` (default) fills the container width — right for form fields and
   // FilterField columns. `fluid={false}` sizes to the widest option, as a
@@ -31,6 +40,8 @@
   import type { Snippet } from 'svelte';
   import { onMount } from 'svelte';
   import Icon from '#lib/components/Icon.svelte';
+  import { m } from '#lib/paraglide/messages.js';
+  import { optionSpoken, sectionsOf, type SelectOption, type SelectRow } from '#lib/selectList.js';
 
   interface Props extends Omit<HTMLSelectAttributes, 'value' | 'children' | 'multiple' | 'size'> {
     /** Two-way bound selected value. */
@@ -54,19 +65,21 @@
     ...rest
   }: Props = $props();
 
-  type Row =
-    | { kind: 'group'; label: string }
-    | { kind: 'option'; index: number; label: string; disabled: boolean; title: string };
-
   const uid = $props.id();
   let native = $state<HTMLSelectElement | null>(null);
   let control = $state<HTMLDivElement | null>(null);
   let list = $state<HTMLDivElement | null>(null);
-  let rows = $state<Row[]>([]);
+  let rows = $state<SelectRow[]>([]);
   let selectedIndex = $state(-1);
   let disabled = $state(false);
   let open = $state(false);
   let active = $state(-1);
+  /** What the live region says. */
+  let spoken = $state('');
+  /** The select's name, read as the list opens. */
+  let name = $state('');
+  /** The select's name comes from a `<label>` around the component. */
+  let wrapped = $state(false);
 
   const shown = $derived.by(() => {
     const row = rows.find((r) => r.kind === 'option' && r.index === selectedIndex);
@@ -77,12 +90,12 @@
   function read(): void {
     const el = native;
     if (!el) return;
-    const next: Row[] = [];
+    const next: SelectRow[] = [];
     for (const child of Array.from(el.children)) {
       if (child instanceof HTMLOptGroupElement) {
         next.push({ kind: 'group', label: child.label });
         for (const o of Array.from(child.children)) {
-          if (o instanceof HTMLOptionElement) next.push(optionRow(o, o.disabled || child.disabled));
+          if (o instanceof HTMLOptionElement) next.push(optionRow(o, o.disabled || child.disabled, child.label));
         }
       } else if (child instanceof HTMLOptionElement) {
         next.push(optionRow(child, child.disabled));
@@ -96,8 +109,8 @@
     if (disabled) hide();
   }
 
-  function optionRow(o: HTMLOptionElement, off: boolean): Row {
-    return { kind: 'option', index: o.index, label: o.label || o.text, disabled: off, title: o.title };
+  function optionRow(o: HTMLOptionElement, off: boolean, group = ''): SelectRow {
+    return { kind: 'option', index: o.index, label: o.label || o.text, disabled: off, title: o.title, group };
   }
 
   onMount(() => {
@@ -119,6 +132,29 @@
     rows.flatMap((r) => (r.kind === 'option' && !r.disabled ? [r.index] : []))
   );
 
+  const sections = $derived(sectionsOf(rows));
+
+  function readName(): void {
+    if (!native) return;
+    const label = native.labels?.[0];
+    wrapped = !!label?.contains(native) && !rest['aria-label'] && !rest['aria-labelledby'];
+    const copy = label?.cloneNode(true);
+    if (copy instanceof HTMLElement) for (const own of copy.querySelectorAll('.ss')) own.remove();
+    name = rest['aria-label'] || (copy?.textContent ?? '').replace(/\s+/g, ' ').trim() || rest.title || '';
+  }
+
+  /** Says the option the keys are on; `from` is the one they left, -1 as the list opens. */
+  function announce(from: number): void {
+    const option = optionSpoken(rows, active, from, selectedIndex, {
+      position: (position, count) => m.select_option_position({ position, count }),
+      selected: m.select_option_selected()
+    });
+    spoken = from < 0 ? [m.select_list_open(), option].filter(Boolean).join(', ') : option;
+  }
+  function announceClosed(): void {
+    spoken = [m.select_list_closed(), shown].filter(Boolean).join(', ');
+  }
+
   function place(): void {
     if (!control || !list) return;
     const r = control.getBoundingClientRect();
@@ -138,8 +174,10 @@
     read();
     if (disabled) return;
     active = enabledIndexes.includes(selectedIndex) ? selectedIndex : (enabledIndexes[0] ?? -1);
+    readName();
     list.showPopover();
     open = true;
+    announce(-1);
     place();
     scrollActive();
   }
@@ -148,6 +186,7 @@
     if (!open || !list) return;
     list.hidePopover();
     open = false;
+    spoken = '';
   }
 
   // `focus`: give the native select the focus back — not after a touch, where
@@ -155,6 +194,8 @@
   function pick(index: number, focus = true): void {
     const el = native;
     hide();
+    // What the last keys said is stale once the value moves, the list closed or not.
+    spoken = '';
     if (!el || index < 0 || el.matches(':disabled')) return;
     if (focus) el.focus({ preventScroll: true });
     // Typeahead on the closed list steps on from the option it picked.
@@ -166,12 +207,18 @@
     read();
   }
 
+  function moveTo(index: number): void {
+    const from = active;
+    active = index;
+    announce(from);
+    scrollActive();
+  }
+
   function move(step: number): void {
     if (enabledIndexes.length === 0) return;
     const at = enabledIndexes.indexOf(active);
     const next = at < 0 ? 0 : Math.min(enabledIndexes.length - 1, Math.max(0, at + step));
-    active = enabledIndexes[next];
-    scrollActive();
+    moveTo(enabledIndexes[next]);
   }
 
   function scrollActive(): void {
@@ -200,8 +247,7 @@
       : matches[0];
     if (hit && hit.kind === 'option') {
       if (open) {
-        active = hit.index;
-        scrollActive();
+        moveTo(hit.index);
       } else {
         pick(hit.index);
       }
@@ -254,17 +300,22 @@
         e.preventDefault();
         e.stopPropagation();
         if (searching()) typeahead(' ');
-        else pick(active);
+        else {
+          pick(active);
+          announceClosed();
+        }
         break;
       case 'Enter':
         e.preventDefault();
         e.stopPropagation();
         pick(active);
+        announceClosed();
         break;
       case 'Escape':
         e.preventDefault();
         e.stopPropagation();
         hide();
+        announceClosed();
         break;
       case 'Tab':
         hide();
@@ -324,6 +375,31 @@
   }
 </script>
 
+{#snippet option(row: SelectOption)}
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
+  <div
+    role="option"
+    aria-selected={row.index === selectedIndex}
+    aria-disabled={row.disabled || undefined}
+    class={['ss-option', { selected: row.index === selectedIndex, active: row.index === active, disabled: row.disabled }]}
+    data-index={row.index}
+    title={row.title || undefined}
+    onpointerenter={() => !row.disabled && (active = row.index)}
+    onpointerdown={(e) => (optionPressedBy = e.pointerType)}
+    onclick={(e) => {
+      // The list sits inside an enclosing `<label>` too: its activation
+      // would focus the native select (`onControlClick`).
+      e.preventDefault();
+      if (!row.disabled) pick(row.index, optionPressedBy === 'mouse');
+    }}
+  >
+    <span class="ss-label">{row.label}</span>
+    {#if row.index === selectedIndex}
+      <Icon name="check" size="xs" color="var(--accent)" />
+    {/if}
+  </div>
+{/snippet}
+
 <svelte:window onpointerdown={onWindowDown} onresize={() => open && place()} onscrollcapture={onScroll} />
 
 <div class={['ss', fluid ? 'w-full' : 'inline-grid', cls, { bare: variant === 'bare', off: disabled }]}>
@@ -352,38 +428,36 @@
     bind:value
     class="ss-native"
     {...rest}
+    aria-label={wrapped && (open || spoken) ? name : rest['aria-label']}
     {onkeydown}
     onblur={(e) => {
       hide();
+      spoken = '';
       callerBlur?.(e);
     }}
   >
     {@render children()}
   </select>
-  <div bind:this={list} id="{uid}-list" class="ss-list" popover="manual" aria-hidden="true" onmousedown={(e) => e.preventDefault()}>
-    {#each rows as row, i (i)}
-      {#if row.kind === 'group'}
-        <div class="ss-group">{row.label}</div>
-      {:else}
-        <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
-        <div
-          class={['ss-option', { selected: row.index === selectedIndex, active: row.index === active, disabled: row.disabled }]}
-          data-index={row.index}
-          title={row.title || undefined}
-          onpointerenter={() => !row.disabled && (active = row.index)}
-          onpointerdown={(e) => (optionPressedBy = e.pointerType)}
-          onclick={(e) => {
-            // The list sits inside an enclosing `<label>` too: its activation
-            // would focus the native select (`onControlClick`).
-            e.preventDefault();
-            if (!row.disabled) pick(row.index, optionPressedBy === 'mouse');
-          }}
-        >
-          <span class="ss-label">{row.label}</span>
-          {#if row.index === selectedIndex}
-            <Icon name="check" size="xs" color="var(--accent)" />
-          {/if}
+  <span role="status" class="sr-only">{spoken}</span>
+  <!-- svelte-ignore a11y_interactive_supports_focus -->
+  <div
+    bind:this={list}
+    id="{uid}-list"
+    class="ss-list"
+    popover="manual"
+    role="listbox"
+    aria-label={open && name ? name : undefined}
+    aria-labelledby={open ? rest['aria-labelledby'] : undefined}
+    onmousedown={(e) => e.preventDefault()}
+  >
+    {#each sections as section, i (i)}
+      {#if section.group}
+        <div role="group" aria-labelledby="{uid}-group-{i}">
+          <div id="{uid}-group-{i}" class="ss-group" role="presentation">{section.group}</div>
+          {#each section.options as row (row.index)}{@render option(row)}{/each}
         </div>
+      {:else}
+        {#each section.options as row (row.index)}{@render option(row)}{/each}
       {/if}
     {/each}
   </div>

@@ -25,6 +25,8 @@
     around?: Around;
     /** Where its run's requests are listed. */
     runRequests?: string;
+    /** The activity explorer around it (`SessionLine`). */
+    explore?: string | null;
     /** Its sub-agents, shown under the row (a tree only). */
     expand?: { open: boolean; toggle: () => void };
     onbadge?: (code: BadgeCode) => void;
@@ -32,7 +34,7 @@
     filtered?: readonly string[];
   }
 
-  let { session, appName = (id: string | null) => id || '', selfScoped = false, around, runRequests, expand, onbadge, filtered }: Props = $props();
+  let { session, appName = (id: string | null) => id || '', selfScoped = false, around, runRequests, explore, expand, onbadge, filtered }: Props = $props();
 
   // The plane comes from the pathname; on the portal the workspace whose
   // activity is being viewed rides along (`setPortalWorkspace` on the page): a
@@ -64,6 +66,7 @@
     tokensTitle={cached > 0 ? `${formatTokens(cached)} ${m.session_row_cached()}` : undefined}
     spend={unpriced ? undefined : (session.spend ?? null)}
     at={session.last_timestamp}
+    {explore}
   >
     {#snippet meta()}
       {#if nestedAgent}<span>{m.session_sub_agent()}</span>{/if}

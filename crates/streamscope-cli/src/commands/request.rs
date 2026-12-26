@@ -239,7 +239,7 @@ pub async fn run(command: Option<RequestCommand>, host: Option<String>) -> Resul
         }
         Some(RequestCommand::Key { name, days, how }) => {
             let shown = format!(
-                "You ask for an account for {}, with a key that works for {}.\nOnce approved, you take the key in the portal, under Access requests: it is shown once.",
+                "You ask for an account for {}, with a key that works for {}.\nOnce approved, you take the key in the portal, on My access: it is shown once.",
                 plain(&name),
                 in_days(days)
             );
@@ -549,7 +549,7 @@ fn list_text(all: &[AccessRequest]) -> String {
             out.push_str(&format!("     answer: {}\n", plain(&r.answer)));
         }
         if r.key_ready {
-            out.push_str("     its key waits for you in the portal, under Access requests\n");
+            out.push_str("     its key waits for you in the portal, on My access\n");
         }
     }
     if all.iter().any(|r| r.status == AccessRequestStatus::Approved) {

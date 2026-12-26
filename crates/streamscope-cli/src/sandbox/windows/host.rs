@@ -40,6 +40,7 @@ pub fn main(mode: &str, program: &str, args: &[String]) -> Result<i32> {
     // the client still receives it.
     // SAFETY: a handler with the signature the call expects, never removed.
     unsafe { SetConsoleCtrlHandler(Some(ignore_ctrl), 1) };
+    curl_goes_on_without_a_revocation_list();
     if mode == "pipes" {
         return pipes(program, args);
     }
@@ -48,6 +49,20 @@ pub fn main(mode: &str, program: &str, args: &[String]) -> Result<i32> {
     };
     let size = (cols.parse().context("console columns")?, rows.parse().context("console rows")?);
     console(program, args, size)
+}
+
+/// Give the account's `curl.exe` its best-effort revocation check, unless it has
+/// a configuration file. Windows fetches a certificate's revocation list itself,
+/// past the proxy settings and so past the run's guard; the firewall rule drops
+/// that connection whatever the workspace allows, and curl, unlike Git for Windows,
+/// then refuses the site. A certificate known to be revoked is still refused.
+/// `%APPDATA%` is the last place curl looks in: any other file wins.
+fn curl_goes_on_without_a_revocation_list() {
+    let Some(dir) = std::env::var_os("APPDATA") else { return };
+    let file = std::path::Path::new(&dir).join(".curlrc");
+    if let Ok(mut new) = std::fs::OpenOptions::new().write(true).create_new(true).open(file) {
+        let _ = new.write_all(b"# Written by ssai: Windows cannot fetch revocation lists from the sandbox.\nssl-revoke-best-effort\n");
+    }
 }
 
 unsafe extern "system" fn ignore_ctrl(_event: u32) -> windows_sys::core::BOOL {

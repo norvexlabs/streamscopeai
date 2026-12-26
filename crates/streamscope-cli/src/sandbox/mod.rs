@@ -305,8 +305,8 @@ pub struct SandboxPolicy {
     /// mode these are the secret prefixes the observer refuses to record.
     pub fs_deny: Vec<PathBuf>,
     /// Learn mode (`Some`): don't Landlock-restrict the filesystem; instead record
-    /// every non-secret `$HOME` path the client opens to this file, one per line,
-    /// for the parent to fold into the global sandbox profile. `None` = enforce.
+    /// every non-secret `$HOME` path the client opens to this file, one per line
+    /// (`w` or `r`, whether it was written, then the path), for the parent to fold into the global sandbox profile. `None` = enforce.
     #[serde(default)]
     pub learn_record: Option<PathBuf>,
 }

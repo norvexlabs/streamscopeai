@@ -5,14 +5,11 @@
 //! own keys (a few rows), their own spend per UTC day over the last 7 (one
 //! aggregate on the per-user audit index), the effective-limit stack of the
 //! header workspace (the fleet counters — one probe), the MCP servers waiting
-//! for their sign-in (SQL only, no upstream call), the hosts their `ssai` CLI
-//! last ran on (their own CLI token rows of the last 30 days) and their five
-//! latest sessions (the per-user sessions index). No tenant-wide count, no
-//! other user's rows. Per-key detail is on the API keys page.
+//! for their sign-in (SQL only, no upstream call) and their five latest
+//! sessions (the per-user sessions index). No tenant-wide count, no other
+//! user's rows. Per-key detail is on the API keys page.
 
-use std::sync::Arc;
-
-use axum::extract::{Query, State};
+use axum::extract::Query;
 use axum::{Extension, Json};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -27,22 +24,15 @@ use super::portal_manager::confine_to_key_workspace;
 use super::portal_mcp::{PortalMcpSignInNeeded, servers_needing_sign_in};
 use super::{ApiError, ApiErrorCode, ApiErrorResponse, SpendTotal};
 use crate::audit_store::AuditScope;
-use crate::AdminState;
 use crate::audit_store::sessions::list_sessions_impl;
 use crate::db::tenant::TenantConn;
 use crate::limits::{EffectiveLimitStack, LimitBucket, LimitMeter, StackViewer};
 
 const RECENT_SESSIONS: i64 = 5;
-/// At most this many expiring keys, sign-in items and out-of-date CLI hosts
-/// are listed.
+/// At most this many expiring keys and sign-in items are listed.
 const MAX_ITEMS: i64 = 5;
 /// The daily strip's length, today included.
 const STRIP_DAYS: i64 = 7;
-/// A CLI host not seen for this long is not listed.
-const CLI_HOST_SEEN_DAYS: i64 = 30;
-/// At most this many of the caller's most recently seen CLI hosts are
-/// compared with the served version.
-const CLI_HOSTS_READ: i64 = 20;
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -69,15 +59,6 @@ pub struct PortalHome {
     /// How many MCP servers wait for the caller's sign-in, `mcp_sign_in`'s
     /// first five included.
     pub mcp_sign_in_total: i64,
-    /// The `ssai` version this gateway serves — what `/api/v1/cli/version`
-    /// advertises and `ssai update` installs.
-    pub cli_version: String,
-    /// The hosts whose `ssai` last reported a version older than
-    /// `cli_version` (at most 5), most recently seen first. A host not seen
-    /// in 30 days, one on the served version or newer, one whose version is
-    /// not a dotted number, and one on an OS whose served binary does not
-    /// carry `cli_version` (`ssai update` would not bring it) are not listed.
-    pub cli_updates: Vec<PortalCliHost>,
     /// How many answers to the caller's access requests they were not shown
     /// yet, in every workspace.
     pub unseen_answers: i64,
@@ -103,19 +84,6 @@ pub struct PortalHome {
     /// hidden for the caller (`sessions` in `hidden_pages`), which is not
     /// "no session yet".
     pub recent_sessions: Option<Vec<SessionSummary>>,
-}
-
-/// A host the caller's `ssai` CLI ran on, as it reported itself.
-#[derive(Serialize, ToSchema, sqlx::FromRow)]
-pub struct PortalCliHost {
-    /// The host name the CLI reported (its first label).
-    pub host: String,
-    /// `linux` | `macos` | `windows`, as the CLI reported it.
-    pub os: String,
-    /// The version it last reported on this host.
-    pub version: String,
-    /// When it was last seen (to about a minute).
-    pub last_seen_at: DateTime<Utc>,
 }
 
 #[derive(Serialize, ToSchema, sqlx::FromRow)]
@@ -172,7 +140,6 @@ pub struct PortalHomeTeam {
     security(("bearer_auth" = []))
 )]
 pub async fn home(
-    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Extension(user): Extension<PortalUser>,
     Extension(hidden): Extension<super::portal_pages::HiddenPages>,
@@ -242,21 +209,7 @@ pub async fn home(
             .map_err(internal("mcp sign-in count"))?
     };
 
-    // A To do hint, not the page: a failed read lists no host and Home stays up.
-    let cli_version = streamscope_core::VERSION.to_string();
-    let older = older_cli_hosts(db.conn(), user.user_id).await.unwrap_or_else(|e| {
-        tracing::warn!("portal home: cli hosts: {e}");
-        Vec::new()
-    });
-    let cli_updates = if older.is_empty() {
-        older
-    } else {
-        let (again, served) = db.released_for(&state.db, updatable(older)).await?;
-        db = again;
-        served
-    };
-
-    // A hint too.
+    // A To do hint, not the page: a failed read counts none and Home stays up.
     let unseen_answers = super::access_requests::unseen_answers(db.conn(), user.user_id).await.unwrap_or_else(|e| {
         tracing::warn!("portal home: access requests: {e}");
         0
@@ -363,8 +316,6 @@ pub async fn home(
         expiring_keys,
         mcp_sign_in,
         mcp_sign_in_total,
-        cli_version,
-        cli_updates,
         unseen_answers,
         today: strip.today,
         last_7_days_drill_down: (!hidden.hides(super::portal_pages::PortalPage::Requests)).then(|| {
@@ -421,57 +372,6 @@ impl SpendStrip {
         let total = window(rows.iter().find(|r| r.day.is_none()));
         SpendStrip { days, today, total }
     }
-}
-
-/// The served `ssai` version, and the caller's hosts whose CLI last reported
-/// an older one.
-///
-/// Cost: the caller's own CLI token rows issued in the last 30 days plus one
-/// access-token lifetime, on `idx_oauth_issued_tokens_user (tenant_id,
-/// user_id, issued_at DESC)` — one access/refresh pair per hour a CLI was in
-/// use; no other user's rows.
-async fn older_cli_hosts(
-    conn: &mut crate::db::tenant::Scoped,
-    user_id: Uuid,
-) -> sqlx::Result<Vec<PortalCliHost>> {
-    // A host's latest report is its newest-seen row, whichever login or
-    // rotation of the token it came from. A row seen in the window was issued
-    // at most one access lifetime before it, which bounds the index range.
-    let mut hosts: Vec<PortalCliHost> = sqlx::query_as(
-        "SELECT host, os, version, last_seen_at FROM ( \
-           SELECT DISTINCT ON (cli_host, cli_os) cli_host AS host, cli_os AS os, cli_version AS version, \
-                  last_used_at AS last_seen_at \
-             FROM oauth_issued_tokens \
-            WHERE user_id = $1 AND surface = 'cli' \
-              AND issued_at > NOW() - make_interval(days => $2::int) - make_interval(secs => $3::double precision) \
-              AND last_used_at > NOW() - make_interval(days => $2::int) \
-              AND cli_host IS NOT NULL AND cli_os IS NOT NULL AND cli_version IS NOT NULL \
-            ORDER BY cli_host, cli_os, last_used_at DESC \
-         ) h ORDER BY last_seen_at DESC, host LIMIT $4",
-    )
-    .bind(user_id)
-    .bind(CLI_HOST_SEEN_DAYS as i32)
-    .bind(super::oauth_common::ACCESS_TOKEN_TTL_SECS as f64)
-    .bind(CLI_HOSTS_READ)
-    .fetch_all(&mut *conn)
-    .await?;
-    hosts.retain(|h| super::cli_floor::version_is_older(&h.version, streamscope_core::VERSION) == Some(true));
-    Ok(hosts)
-}
-
-/// Of the `older` hosts, those to call out of date: only where `ssai update` would
-/// bring the served version, which the gateway's binary for that OS must carry.
-async fn updatable(older: Vec<PortalCliHost>) -> Vec<PortalCliHost> {
-    let mut outdated = Vec::new();
-    for h in older {
-        if outdated.len() == MAX_ITEMS as usize {
-            break;
-        }
-        if super::cli_dist::serves_current_for_os(&h.os).await {
-            outdated.push(h);
-        }
-    }
-    outdated
 }
 
 #[cfg(test)]

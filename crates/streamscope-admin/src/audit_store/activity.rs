@@ -18,12 +18,16 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use streamscope_core::audit::AlertLevel;
 use uuid::Uuid;
 
 use crate::audit_store::AuditScope;
 use crate::audit_store::asking::{self, ARGUMENTS_HASH, AskedCall, Asking, CALLED_NAME, Called, Fit, SMALL_VALUE, asked_shortly_before, may_run};
 use crate::audit_store::failures::{FailureClass, class_column};
+use crate::audit_store::sessions::{alerts_shown, stored_badge_codes};
+use crate::audit_store::timeline::RawJson;
 use crate::db::tenant::Scoped;
+use crate::edge_v2::writers::turn_badge_codes;
 use crate::routes::activity::{ActivityEvent, ActivityKind, ActivitySession};
 
 /// The longest argument text a row carries, in characters.
@@ -324,6 +328,7 @@ struct Row {
     tokens: Option<i64>,
     cost: Option<f64>,
     cost_currency: Option<String>,
+    badges: RawJson,
 }
 
 /// The light rows of `keys`, oldest first.
@@ -344,11 +349,12 @@ async fn rows(conn: &mut Scoped, keys: &[Key]) -> sqlx::Result<Vec<ActivityEvent
                 COALESCE(NULLIF(a.model_used, ''), NULLIF(a.model_requested, ''), vs.slug, ag.name) AS target, \
                 m.tool_id AS tool, COALESCE(m.method, x.method, w.operation) AS operation, \
                 COALESCE(m.arguments, w.arguments) AS arguments, m.arguments_hash, m.tool_use_id, COALESCE(w.query, m.subject) AS query, \
-                ct.asked_calls, a.finish_reason, a.tokens, a.cost, a.cost_currency \
+                ct.asked_calls, a.finish_reason, a.tokens, a.cost, a.cost_currency, \
+                COALESCE(a.badges, m.badges, w.badges, x.badges) AS badges \
          FROM unnest($1::uuid[], $2::timestamptz[]) AS k(rid, ts) \
          JOIN gateway_audit g ON g.request_id = k.rid AND g.timestamp = k.ts AND g.timestamp >= $3 AND g.timestamp <= $4 \
          LEFT JOIN LATERAL ( \
-           SELECT a.model_used, a.model_requested, a.conversation_id, a.finish_reason, a.cost, a.cost_currency, \
+           SELECT a.model_used, a.model_requested, a.conversation_id, a.finish_reason, a.cost, a.cost_currency, a.badges, \
                   (a.prompt_tokens + a.completion_tokens)::bigint AS tokens \
            FROM llm_audit a \
            WHERE g.kind = 'llm' AND a.request_id = k.rid AND a.timestamp = k.ts \
@@ -361,19 +367,19 @@ async fn rows(conn: &mut Scoped, keys: &[Key]) -> sqlx::Result<Vec<ActivityEvent
            WHERE g.kind = 'llm' AND t.request_id = k.rid AND t.timestamp = k.ts \
              AND t.timestamp >= $3 AND t.timestamp <= $4 LIMIT 1) ct ON true \
          LEFT JOIN LATERAL ( \
-           SELECT m.virtual_server_id, m.method, m.tool_id, m.tool_use_id, m.program_request_id, m.error_message, COALESCE(m.resource_uri, m.prompt_id) AS subject, \
+           SELECT m.virtual_server_id, m.method, m.tool_id, m.tool_use_id, m.program_request_id, m.error_message, m.badges, COALESCE(m.resource_uri, m.prompt_id) AS subject, \
                   CASE WHEN pg_column_size(m.params) <= {SMALL_VALUE} THEN m.params -> 'arguments' END AS arguments, {ARGUMENTS_HASH} AS arguments_hash \
            FROM mcp_audit m \
            WHERE g.kind = 'mcp' AND m.request_id = k.rid AND m.timestamp = k.ts \
              AND m.timestamp >= $3 AND m.timestamp <= $4 LIMIT 1) m ON true \
          LEFT JOIN LATERAL ( \
-           SELECT w.operation, w.query, w.error_detail, w.parent_request_id, \
+           SELECT w.operation, w.query, w.error_detail, w.parent_request_id, w.badges, \
                   CASE WHEN w.query IS NULL AND pg_column_size(w.request_args) <= {SMALL_VALUE} THEN w.request_args END AS arguments \
            FROM web_audit w \
            WHERE g.kind = 'web' AND w.request_id = k.rid AND w.timestamp = k.ts \
              AND w.timestamp >= $3 AND w.timestamp <= $4 LIMIT 1) w ON true \
          LEFT JOIN LATERAL ( \
-           SELECT x.agent_id, x.method, x.error_message FROM a2a_audit x \
+           SELECT x.agent_id, x.method, x.error_message, x.badges FROM a2a_audit x \
            WHERE g.kind = 'a2a' AND x.request_id = k.rid AND x.timestamp = k.ts \
              AND x.timestamp >= $3 AND x.timestamp <= $4 LIMIT 1) x ON true \
          LEFT JOIN users u ON u.id = g.user_id \
@@ -400,6 +406,7 @@ fn event(r: Row) -> ActivityEvent {
     let what = r.query.filter(|q| !q.trim().is_empty()).map(|q| one_line(&q, WHAT_CHARS)).or_else(|| r.arguments.as_ref().and_then(arguments_text));
     let asked_ids = r.asked_calls.map(|calls| calls.0).unwrap_or_default();
     let kind = ActivityKind::of(&r.kind);
+    let badges: Vec<streamscope_core::audit::AuditBadge> = r.badges.decode("badges", r.request_id).unwrap_or_default();
     // A model request without a turn is one that failed, or one served while
     // content was not recorded.
     let is_turn = kind == ActivityKind::Llm && (r.turn_session_id.is_some() || r.failure_class.is_none());
@@ -435,6 +442,7 @@ fn event(r: Row) -> ActivityEvent {
         tokens: r.tokens.unwrap_or(0),
         cost: r.cost.unwrap_or(0.0),
         cost_currency: r.cost_currency,
+        badge_codes: stored_badge_codes(turn_badge_codes(&badges)),
         client_session_id: r.client_session_id,
         parent_request_id: r.parent_request_id,
         program_request_id: r.program_request_id,
@@ -716,18 +724,30 @@ async fn titles(conn: &mut Scoped, events: &[ActivityEvent], scope: Option<&Audi
         return Ok(Vec::new());
     }
     let view = scope.map(AuditScope::turns_view);
-    sqlx::query_as::<_, ActivitySession>(
-        "SELECT s.session_id, left(s.first_user_prompt, 600) AS first_user_prompt FROM sessions s \
+    let sql = format!(
+        "SELECT s.session_id, left(s.first_user_prompt, 600) AS first_user_prompt, \
+                CASE WHEN s.alert_level IS NOT NULL AND ({shown}) THEN s.alert_level END AS alert_level \
+         FROM sessions s \
          WHERE s.session_id = ANY($1) \
            AND (s.user_id = $2 \
                 OR (($3::uuid IS NULL OR s.user_id = $3) AND ($4::uuid[] IS NULL OR s.workspace_id = ANY($4))))",
-    )
+        shown = alerts_shown(scope),
+    );
+    let found: Vec<(Uuid, Option<String>, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
     .bind(ids)
     .bind(view.as_ref().and_then(|v| v.person))
     .bind(view.as_ref().and_then(|v| v.user))
     .bind(view.and_then(|v| v.workspaces))
     .fetch_all(&mut *conn)
-    .await
+    .await?;
+    Ok(found
+        .into_iter()
+        .map(|(session_id, first_user_prompt, alert)| ActivitySession {
+            session_id,
+            first_user_prompt,
+            alert_level: alert.as_deref().and_then(AlertLevel::parse),
+        })
+        .collect())
 }
 
 #[cfg(test)]

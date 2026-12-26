@@ -11,7 +11,7 @@
 // at the call site with `thref`/`pthref` or `scopeHref` exactly as before.
 
 import { fitSpan, type Span } from '#lib/activity/window.js';
-import type { ActivityStart, AuditLogRow, ConversationResponse } from '#lib/api-types.js';
+import type { ActivityStart, AuditLogRow, SessionSummary } from '#lib/api-types.js';
 import type { components } from '#lib/generated/api-types.js';
 
 // ── /audit ──────────────────────────────────────────────────────────────────
@@ -179,27 +179,17 @@ export function activityOfRow(row: AuditLogRow, reach: ActivityReach, workspaceI
   return activityAroundHref({ by: from[0], id: from[1], span, at, session, request: row.request_id, workspaceId }, reach);
 }
 
-/** The explorer around a session, or around one `request` of it; `null` when
- *  the session names no user or no time. */
-export function activityOfSession(
-  c: Pick<ConversationResponse, 'user_id' | 'session_id' | 'summary' | 'events'>,
+/** The explorer around a session of a list; `null` when it names no user or no
+ *  time. */
+export function activityOfSummary(
+  s: Pick<SessionSummary, 'user_id' | 'session_id' | 'first_timestamp' | 'last_timestamp'>,
   reach: ActivityReach,
-  o: { workspaceId?: string; request?: { id: string; at: string | null | undefined } } = {},
+  workspaceId?: string,
 ): string | null {
-  if (!c.user_id || !reach.starts.includes('user')) return null;
-  const view = { by: 'user' as const, id: c.user_id, session: c.session_id, workspaceId: o.workspaceId };
-  if (o.request) {
-    const at = Date.parse(o.request.at ?? '');
-    return Number.isFinite(at) ? activityAroundHref({ ...view, span: { start: at, end: at }, at, request: o.request.id }, reach) : null;
-  }
-  // A session of gateway calls alone has no turn, so no span: its calls say when.
-  const times = [c.summary.started_at, c.summary.ended_at, ...(c.events ?? []).map((e) => ('timestamp' in e ? e.timestamp : null))]
-    .map((t) => Date.parse(t ?? ''))
-    .filter(Number.isFinite);
-  if (times.length === 0) return null;
-  const [start, end] = times.reduce(([a, b], t) => [Math.min(a, t), Math.max(b, t)], [Infinity, -Infinity]);
+  const span = { start: Date.parse(s.first_timestamp), end: Date.parse(s.last_timestamp) };
+  if (!s.user_id || !reach.starts.includes('user') || !Number.isFinite(span.start + span.end)) return null;
   // Centred on its last moment, so that what came after never crowds it out.
-  return activityAroundHref({ ...view, span: { start, end }, at: end }, reach);
+  return activityAroundHref({ by: 'user', id: s.user_id, session: s.session_id, span, at: span.end, workspaceId }, reach);
 }
 
 // ── a dashboard figure's link ───────────────────────────────────────────────

@@ -109,14 +109,14 @@ pub(crate) fn refusal(path: &str, user_agent: Option<&str>, floor: Option<&str>)
         return None;
     }
     let floor = floor?;
-    let agent = super::portal_auth::parse_cli_agent(user_agent?)?;
-    if version_is_older(agent.version, floor) != Some(true) {
+    let version = super::portal_auth::cli_agent_version(user_agent?)?;
+    if version_is_older(version, floor) != Some(true) {
         return None;
     }
     // The one trace a refusal leaves (it runs before auth and audit): how many
     // machines, on which versions, a raised floor turns away.
-    tracing::info!(cli_version = agent.version, min_cli_version = floor, path, "refused a CLI older than the floor");
-    Some(ApiError::cli_upgrade_required(refusal_message(agent.version, floor)).into_response())
+    tracing::info!(cli_version = version, min_cli_version = floor, path, "refused a CLI older than the floor");
+    Some(ApiError::cli_upgrade_required(refusal_message(version, floor)).into_response())
 }
 
 /// Refuses a CLI older than [`min_cli_version`] on the CLI API, before any

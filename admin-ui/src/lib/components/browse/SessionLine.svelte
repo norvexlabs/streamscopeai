@@ -6,6 +6,7 @@
     tokens: 'hidden @2xl:block w-16 shrink-0 text-right',
     cost: 'w-20 shrink-0 text-right',
     last: 'w-24 shrink-0 text-right',
+    explore: 'w-6 shrink-0',
   } as const;
 </script>
 
@@ -39,11 +40,13 @@
     /** `null`: booked in more than one currency; absent: not priced. */
     spend: Spend | null | undefined;
     at: string;
+    /** The activity explorer around it; `null` leaves its place empty, absent has none. */
+    explore?: string | null;
     /** The quiet line: who, where, with what. */
     meta: Snippet;
   }
 
-  let { icon, tone, title, href, expand, alert, turns, tokens, tokensTitle, spend, at, meta }: Props = $props();
+  let { icon, tone, title, href, expand, alert, turns, tokens, tokensTitle, spend, at, explore, meta }: Props = $props();
 
   const cover = 'line-clamp-2 text-left @2xl:line-clamp-1 text-sm text-(--text-primary) after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-(--accent)';
   const NONE = '–';
@@ -97,5 +100,14 @@
       {spend === undefined ? NONE : formatSpend(spend, m.spend_not_stated_short)}
     </span>
     <span class="{COL.last} text-xs text-(--text-secondary)">{formatTimeAgo(at)}</span>
+    {#if explore !== undefined}
+      <span class={COL.explore}>
+        {#if explore}
+          <a href={explore} class="flex justify-center rounded-sm p-1 hover:bg-(--bg-secondary)" title={m.activity_open()} aria-label={m.activity_open()} data-testid="session-row-explore">
+            <Icon name="compass" size="sm" tone="neutral" />
+          </a>
+        {/if}
+      </span>
+    {/if}
   </div>
 </div>

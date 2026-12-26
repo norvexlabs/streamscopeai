@@ -55,9 +55,8 @@ export type NavCluster = {
 };
 
 // Portal sidebar — same `<SidebarNav>` component as admin. Home is the landing
-// page and stands alone at the top; then the order of use: what a member may
-// do and asks for, what they set up once, what they did, and the team page a
-// manager runs.
+// page and stands alone at the top; then what a member did, what they may do
+// and ask for, what they set up once, and the team page a manager runs.
 // Every leaf is bookmarkable; no tabs anywhere in the portal.
 //
 // Built lazily (not a module-level const) because the labels are localized via
@@ -72,28 +71,21 @@ export function buildPortalNav(): NavCluster[] {
 		},
 		{
 			kind: 'cluster',
-			label: m.nav_portal_cluster_access(),
+			label: m.nav_portal_cluster_activity(),
 			items: [
-				{ kind: 'leaf', href: '/portal/access', label: m.nav_portal_my_access(), icon: 'clipboardCheck' },
-				{ kind: 'leaf', href: '/portal/access-requests', label: m.nav_portal_access_requests(), icon: 'bell' },
+				{ kind: 'leaf', href: '/portal/sessions', label: m.nav_portal_sessions(), icon: 'chat', portalPage: 'sessions' },
+				{ kind: 'leaf', href: '/portal/audit', label: m.nav_portal_requests(), icon: 'requests', portalPage: 'requests' },
 			],
 		},
 		{
 			kind: 'cluster',
 			label: m.nav_portal_cluster_set_up(),
 			items: [
+				{ kind: 'leaf', href: '/portal/access', label: m.nav_portal_my_access(), icon: 'clipboardCheck' },
 				{ kind: 'leaf', href: '/portal/quickstart', label: m.nav_portal_quickstart(), icon: 'compass' },
 				{ kind: 'leaf', href: '/portal/mcp/connections', label: m.nav_portal_sign_ins(), icon: 'lock' },
 				{ kind: 'leaf', href: '/portal/mcp/test', label: m.nav_portal_try_server(), icon: 'wrench' },
 				{ kind: 'leaf', href: '/portal/keys', label: m.nav_portal_api_keys(), icon: 'key', personalKeys: true },
-			],
-		},
-		{
-			kind: 'cluster',
-			label: m.nav_portal_cluster_activity(),
-			items: [
-				{ kind: 'leaf', href: '/portal/sessions', label: m.nav_portal_sessions(), icon: 'chat', portalPage: 'sessions' },
-				{ kind: 'leaf', href: '/portal/audit', label: m.nav_portal_requests(), icon: 'requests', portalPage: 'requests' },
 			],
 		},
 		{

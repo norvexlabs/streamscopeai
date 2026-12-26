@@ -2717,6 +2717,7 @@ fn unrendered_turn_marker(
         citations: Vec::new(),
         role: "assistant".to_string(),
         content,
+        client_text: None,
         thinking: None,
         turn,
         is_new: true,

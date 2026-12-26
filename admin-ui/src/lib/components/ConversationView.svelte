@@ -76,8 +76,8 @@
     webSearches?: Record<string, WebAuditLogEntry[] | null | undefined>;
     /** Lazy-load web children (admin only); absent → no web-calls affordance. */
     onLoadWeb?: (requestId: string) => void;
-    /** The activity explorer around one request; absent or null → no link. */
-    exploreOf?: (requestId: string, timestamp: string | null | undefined) => string | null;
+    /** The request open beside the conversation: its row is marked. */
+    currentRequest?: string;
   }
 
   let {
@@ -92,7 +92,7 @@
     ondiff,
     webSearches = {},
     onLoadWeb,
-    exploreOf,
+    currentRequest,
   }: Props = $props();
 
   let slug = $derived(page.params.slug ?? '');
@@ -204,6 +204,11 @@
     return map;
   });
 
+  /** Marks the row of the request open beside the conversation. */
+  function markOf(...ids: (string | null | undefined)[]): string {
+    return currentRequest && ids.includes(currentRequest) ? 'rounded-lg bg-(--accent)/15' : '';
+  }
+
   function toggleBlock(key: string) {
     expandedBlocks[key] = !expandedBlocks[key];
   }
@@ -231,15 +236,6 @@
   }
 
 </script>
-
-{#snippet exploreLink(requestId: string | null | undefined, timestamp: string | null | undefined)}
-  {const href = $derived(requestId ? (exploreOf?.(requestId, timestamp) ?? null) : null)}
-  {#if href}
-    <a {href} class="inline-flex shrink-0 items-center gap-1 text-[10px] text-(--accent) hover:underline" title={m.activity_open_hint()} data-testid="event-explore">
-      <Icon name="compass" size="sm" />{m.activity_open_short()}
-    </a>
-  {/if}
-{/snippet}
 
 <!-- Linked child-session card. Rendered either right after the exact spawn call
      (precise anchor) or at the turn boundary (fallback), from the same markup. -->
@@ -341,7 +337,7 @@
           {const turnNum = $derived(event.turn ?? -1)}
           {const hasRaw = $derived(turnRawMap.has(turnNum))}
 
-          <div id="turn-{turnNum}" class="py-1 scroll-mt-16">
+          <div id="turn-{turnNum}" class="py-1 scroll-mt-16 {markOf(meta?.request_id)}" data-requests={meta?.request_id}>
             <!-- Main line: Turn N · model_requested → [icon] server / model_used · finish_reason -->
             <div class="flex items-center gap-3">
               <div class="flex-1 border-t border-(--border)"></div>
@@ -411,7 +407,6 @@
                     <span>{formatTimeGap(timeGap)}</span>
                   {/if}
                 </span>
-                {@render exploreLink(meta.request_id, event.timestamp)}
                 {#if meta.badges && meta.badges.length > 0}
                   {const td = $derived(meta.transform_diff)}
                   {const modifyingTransforms = $derived(Array.from(new Set((td?.injection_blocks ?? []).map(b => b.transform).filter(Boolean))))}
@@ -714,7 +709,7 @@
           {#if !event.is_new && !showPrior}
             <!-- Hidden prior reminder -->
           {:else}
-            <FrameworkReminderEvent {event} prior={!event.is_new} />
+            <FrameworkReminderEvent label={event.label} content={event.content} prior={!event.is_new} />
           {/if}
 
         <!-- Message -->
@@ -722,10 +717,12 @@
           {#if !event.is_new && !showPrior}
             <!-- Hidden prior message -->
           {:else}
+            {#if event.client_text}
+              <FrameworkReminderEvent label={event.client_text} content={event.content} guardrails={event.guardrails} prior={!event.is_new} />
             <!-- User message: left-aligned blue bubble. When the inbound-prompt
                  guardrail flagged this message, wrap it in a shield border +
                  banner — the request-phase sibling of the web ToolResult card. -->
-            {#if event.role === 'user'}
+            {:else if event.role === 'user'}
               {const gs = $derived(event.guardrails ?? [])}
               <div class="flex justify-start {!event.is_new ? 'opacity-40' : ''}">
                 <div
@@ -866,16 +863,20 @@
              Phase 3b backend join). Distinct from `tool_call` because
              the call did NOT come from the LLM tool catalogue. -->
         {:else if event.type === 'mcp_call'}
-          <McpCallEvent {event} calls={callsByProgram.get(event.request_id)} />
-          <div class="flex justify-end">{@render exploreLink(event.request_id, event.timestamp)}</div>
+          {const calls = $derived(callsByProgram.get(event.request_id))}
+          {const ids = $derived([event.request_id, ...(calls ?? []).map((c) => c.request_id)])}
+          <div class={markOf(...ids)} data-requests={ids.join(' ')}>
+            <McpCallEvent {event} {calls} />
+          </div>
 
         <!-- A2A gateway call — one agent invoking another, interleaved by the
              same session id that ties the LLM turns and MCP calls together.
              This is where an orchestrator's `tool_use` and the agent-to-agent
              exchange it triggered sit side by side. -->
         {:else if event.type === 'a2a_call'}
-          <A2aCallEvent {event} />
-          <div class="flex justify-end">{@render exploreLink(event.request_id, event.timestamp)}</div>
+          <div class={markOf(event.request_id)} data-requests={event.request_id}>
+            <A2aCallEvent {event} />
+          </div>
 
         <!-- Web (search / fetch) call — interleaved by the canonical
              session-conversation pipeline. Surfaces direct `/mcp/web`
@@ -884,7 +885,8 @@
         {:else if event.type === 'web_call'}
           {const gs = $derived(event.guardrails ?? [])}
           <div
-            class="rounded-lg border-l-2 {gs.length > 0 ? 'border border-l-2' : ''} overflow-hidden"
+            data-requests={event.request_id}
+            class="rounded-lg border-l-2 {gs.length > 0 ? 'border border-l-2' : ''} overflow-hidden {markOf(event.request_id)}"
             style={gs.length > 0 ? `border-color: var(--${guardrailsTone(gs)})` : 'border-color: var(--chart-4)'}
           >
           <div class="flex items-center gap-2 text-xs text-(--text-secondary) pl-3 py-1">
@@ -892,7 +894,6 @@
             <span class="font-mono">{event.operation}</span>
             <span class="text-(--text-tertiary)">·</span>
             <span class="text-(--text-tertiary)">{event.surface}</span>
-            {@render exploreLink(event.request_id, event.timestamp)}
             {#if event.query}
               <span class="text-(--text-tertiary)">·</span>
               <span class="font-mono text-(--text-primary) truncate max-w-100" title={event.query}>{event.query}</span>

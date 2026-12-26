@@ -23,7 +23,8 @@
   import { appName, formatDateTime, formatTimeSpan } from '#lib/formatters.js';
   import { COLUMN_IDS, COLUMNS, columnOfStart, openingColumns, openingLimits, type ColumnId } from '#lib/activity/columns.js';
   import { KIND_ORDER, KINDS } from '#lib/activity/kinds.js';
-  import { buildGraph, matcher, sessionNode, toActivity, toLanes, type Ev, type NodeInfo } from '#lib/activity/model.js';
+  import { buildGraph, matcher, sessionNode, toActivity, toLanes, type Ev, type NodeInfo, hasSignal, signalCounts } from '#lib/activity/model.js';
+  import { SIGNAL_IDS, SIGNALS, type Signal } from '#lib/activity/signals.js';
   import { moveSpan, parseSpan, type WindowMove } from '#lib/activity/window.js';
   import Page from '#lib/components/page/Page.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
@@ -86,7 +87,8 @@
   let view = $state<'cards' | 'flow'>('cards');
   let shown = $state.raw<ReadonlySet<ColumnId>>(new Set());
   let limits = $state.raw<Record<ColumnId, number>>(openingLimits());
-  let failedOnly = $state(false);
+  /** The signals whose requests alone are shown; none: every request. */
+  let wanted = $state.raw<ReadonlySet<Signal>>(new Set());
 
   // Only the latest read writes.
   let loadGen = 0;
@@ -154,12 +156,19 @@
     const from = all.events.find((e) => e.id === origin)?.at.session;
     return from && from !== sessionNode(null) ? from : null;
   });
-  const activity = $derived(failedOnly ? { ...all, events: all.events.filter((e) => e.failed) } : all);
+  const counts = $derived(signalCounts(all.events));
+  const major = $derived([...all.nodes.values()].some((n) => n.alert === 'major'));
+  const signalled = $derived(hasSignal(wanted));
+  // The graph is redrawn from the wanted requests; the timeline keeps the others
+  // faded around them, for what happened before and after.
+  const activity = $derived(wanted.size ? { ...all, events: all.events.filter(signalled) } : all);
   const filtering = $derived(picked.size > 0 || range !== null);
+  const narrowed = $derived(filtering || wanted.size > 0);
   const keeps = $derived(matcher(picked, activity.nodes, range));
   const kept = $derived(activity.events.filter(keeps));
   const graph = $derived(buildGraph(activity, { shown, limits, keeps, picked, focus }));
-  const lanes = $derived(toLanes(activity, focus, LANES));
+  const lanes = $derived(toLanes(all, focus, LANES));
+  const lit = (e: Ev) => signalled(e) && keeps(e);
   const pickedNodes = $derived([...picked].map((n) => activity.nodes.get(n)).filter((n) => n !== undefined));
   /** The start by name, once an event has said it. */
   const startName = $derived(by ? (all.nodes.get(all.events[0]?.at[columnOfStart(by)] ?? '')?.label ?? id) : id);
@@ -191,9 +200,15 @@
     picked = next;
   }
   function clear() {
+    wanted = new Set();
     picked = new Set();
     range = null;
     if (currentId) setCurrent(null);
+  }
+  function toggleSignal(s: Signal) {
+    const next = new Set(wanted);
+    if (!next.delete(s)) next.add(s);
+    wanted = next;
   }
   function toggleColumn(c: ColumnId) {
     const next = new Set(shown);
@@ -301,13 +316,19 @@
                 <button type="button" aria-pressed={shown.has(c)} onclick={() => toggleColumn(c)} data-testid="activity-column" data-column={c} class="rounded-full border px-2 py-0.5 text-[11px] {shown.has(c) ? 'border-(--accent) text-(--text-primary)' : 'border-(--border) text-(--text-tertiary) line-through'}">{COLUMNS[c].label()}</button>
               {/each}
             </div>
-            <label class="ml-auto flex items-center gap-1.5 text-xs text-(--text-secondary)"><input type="checkbox" bind:checked={failedOnly} /> {m.activity_failed_only()}</label>
-            {#if filtering}<button type="button" class={btn} onclick={clear}>{m.activity_clear()}</button>{/if}
+            {#if narrowed}<button type="button" class="ml-auto {btn}" onclick={clear}>{m.activity_clear()}</button>{/if}
+            <div class="{narrowed ? '' : 'ml-auto'} flex flex-wrap gap-1" role="group" aria-label={m.activity_signals()}>
+              {#each SIGNAL_IDS.filter((s) => counts[s] > 0 || wanted.has(s)) as s (s)}
+                <button type="button" aria-pressed={wanted.has(s)} title={s === 'alert' ? m.activity_signal_alert_hint() : m.activity_signal_hint()} onclick={() => toggleSignal(s)} data-testid="activity-signal" data-signal={s} class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] hover:bg-(--bg-elevated) {wanted.has(s) ? 'border-(--accent) bg-(--accent)/15 text-(--text-primary)' : 'border-(--border) text-(--text-secondary)'}">
+                  <Icon name={SIGNALS[s].icon} size="xs" tone={s === 'failed' || (s === 'alert' && major) ? 'error' : 'warning'} />{SIGNALS[s].label()} <span class="font-mono">{counts[s].toLocaleString()}</span>
+                </button>
+              {/each}
+            </div>
           </div>
           {#if activity.events.length}
             <ActivityGraph {graph} {view} {picked} {focus} {filtering} onpick={pick} onunfold={(c) => (limits = { ...limits, [c]: limits[c] + 20 })} />
           {:else}
-            <p class="py-8 text-center text-sm text-(--text-secondary)">{m.activity_no_failed()}</p>
+            <p class="py-8 text-center text-sm text-(--text-secondary)">{m.activity_no_match()}</p>
           {/if}
         </div>
         <div class="card px-4 py-3">
@@ -315,9 +336,11 @@
             <h2 class="font-semibold text-(--text-primary)">{m.activity_timeline()}</h2>
             {#each KIND_ORDER as k (k)}{@render swatch(KINDS[k].color, KINDS[k].label())}{/each}
             {@render swatch('var(--error)', m.activity_failed())}
+            {#if counts.guardrail}<span><i class="mr-1 inline-block h-1.5 w-1.5 rounded-full align-middle" style:background={SIGNALS.guardrail.color}></i>{SIGNALS.guardrail.label()}</span>{/if}
+            {#if counts.policy}<span><i class="mr-1 inline-block h-1.5 w-1.5 align-middle" style:background={SIGNALS.policy.color}></i>{SIGNALS.policy.label()}</span>{/if}
             <span class="ml-auto">{m.activity_timeline_hint()}</span>
           </div>
-          <ActivityTimeline {lanes} {span} {focus} {keeps} {range} current={currentId} onrange={(r) => (range = r)} onevent={openFromTimeline} onlane={(l) => pick(l, false)} />
+          <ActivityTimeline {lanes} {span} {focus} keeps={lit} {range} current={currentId} onrange={(r) => (range = r)} onevent={openFromTimeline} onlane={(l) => pick(l, false)} />
         </div>
         <div bind:this={panel} class="card overflow-hidden">
           <ActivityPanel
@@ -328,6 +351,7 @@
             {apps}
             {pickedNodes}
             {range}
+            {narrowed}
             {current}
             oncurrent={setCurrent}
             onunpick={(n) => pick(n, true)}

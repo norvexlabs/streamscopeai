@@ -177,6 +177,7 @@ mod tests {
         ConversationEvent::Message {
             role: role.into(),
             content: content.into(),
+            client_text: None,
             thinking: Some("a secret plan".into()),
             turn: 1,
             is_new: true,

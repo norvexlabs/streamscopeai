@@ -1,0 +1,6 @@
+# How the C sources of mimalloc are built (`libmimalloc-sys` reads it):
+# - MI_ARENA_PURGE_ON_FREE: a free also returns to the system what was freed long enough ago. Without it that waits for a
+#   collection, which a thread that goes idle never does, and a service keeps what its start or a peak took.
+# - MI_DEFAULT_ALLOW_THP=1: return memory in small ranges, not only whole 2 MiB huge pages.
+[env]
+MIMALLOC_DEFINES = "MI_ARENA_PURGE_ON_FREE=1 MI_DEFAULT_ALLOW_THP=1"

@@ -22,6 +22,7 @@ export function event(id: string, over: Partial<ActivityEvent> = {}): ActivityEv
     finish_reason: 'stop',
     tokens: 10,
     cost: 0,
+    badge_codes: [],
     ...over,
   };
 }

@@ -454,7 +454,7 @@ mod tests {
         assert!(!e.is::<crate::AuthRequired>());
         assert_eq!(format!("{e:#}"), "this project: 503");
         let refusal = |label: &str| {
-            let e = crate::UpgradeRequired { origin: "https://gw".into(), message: "too old".into() };
+            let e = crate::UpgradeRequired { origin: "https://gw".into(), portal: "https://gw".into(), message: "too old".into() };
             (label.to_string(), anyhow::Error::new(e).context("bundle"))
         };
         let refused = |e: &anyhow::Error| e.chain().any(|c| c.is::<crate::UpgradeRequired>());

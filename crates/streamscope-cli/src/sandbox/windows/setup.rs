@@ -117,6 +117,14 @@ pub fn probe() -> std::result::Result<Ready, String> {
     Ok(Ready { record, password })
 }
 
+/// The account as the setup record names it, unchecked: to run one command as
+/// it, which fails where the account is not sound.
+pub fn account() -> Result<super::launch::Account> {
+    let record = load_record()?.context("the Windows sandbox account is not set up")?;
+    let password = unprotect(&record.password)?;
+    Ok(super::launch::Account { name: record.account, sid: record.account_sid, password })
+}
+
 /// `ssai sandbox setup --check`: report, change nothing.
 pub fn check() -> Result<()> {
     match probe() {
@@ -192,10 +200,20 @@ pub fn setup() -> Result<()> {
 pub fn revoke(root: Option<&Path>) -> Result<()> {
     let record = load_record()?.context("the Windows sandbox account is not set up: there is nothing to revoke")?;
     let progress = crate::progress::Progress::stderr();
-    let revoked = super::acl::revoke(&super::acl::record_path()?, &record.account_sid, root, &progress)?;
+    let revoked = take_back(&record.account_sid, root, &progress)?;
     progress.pause();
     crate::say!(success_out, "Revoked the sandbox account's access on {} path(s).", revoked.len());
     Ok(())
+}
+
+/// [`super::acl::revoke`], with what an agent closed to the developer in the
+/// copies of configuration folders opened first: it would refuse the write
+/// that takes a copy back, and keep it in the record.
+fn take_back(account_sid: &str, root: Option<&Path>, progress: &crate::progress::Progress) -> Result<Vec<PathBuf>> {
+    if let Ok(copies) = super::prepare::copies_dir() {
+        super::config_copy::reopen(&copies);
+    }
+    super::acl::revoke(&super::acl::record_path()?, account_sid, root, progress)
 }
 
 /// `ssai sandbox status`, the native section: whether the account is set up,
@@ -253,7 +271,7 @@ pub fn uninstall() -> Result<()> {
     // behind as an unresolvable SID.
     if let Some(record) = load_record().ok().flatten() {
         let progress = crate::progress::Progress::stderr();
-        let revoked = super::acl::revoke(&super::acl::record_path()?, &record.account_sid, None, &progress)?;
+        let revoked = take_back(&record.account_sid, None, &progress)?;
         progress.pause();
         if !revoked.is_empty() {
             println!("  revoked the sandbox account's access on {} path(s)", revoked.len());
@@ -269,6 +287,17 @@ pub fn uninstall() -> Result<()> {
         // strand them.
         bail!("the sandbox setup record is missing or unreadable while projects are still granted: run `ssai sandbox setup` to repair it, then `ssai sandbox uninstall`");
     }
+    // The copies of configuration folders runs were handed (OpenCode's holds
+    // the provisioned gateway key), with their marks: no project's grant uses
+    // them now. Before the account goes: it may own a folder there that only
+    // it can open to the developer.
+    if let Ok(copies) = super::prepare::copies_dir() {
+        match super::config_copy::remove_all(&copies) {
+            Ok(true) => println!("  removed the sandbox's copies of configuration folders ({})", copies.display()),
+            Ok(false) => {}
+            Err(e) => crate::ui::warn("", format_args!("{} is left: {e} — remove it yourself", copies.display())),
+        }
+    }
     let response = run_elevated(&HelperRequest::Uninstall { account })?;
     for line in &response.done {
         println!("  {line}");
@@ -280,15 +309,6 @@ pub fn uninstall() -> Result<()> {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).context("remove the sandbox setup record"),
-    }
-    // The copies of configuration folders runs were handed (OpenCode's holds
-    // the provisioned gateway key), with their marks: nothing uses them now.
-    if let Ok(copies) = super::prepare::copies_dir() {
-        match std::fs::remove_dir_all(&copies) {
-            Ok(()) => println!("  removed the sandbox's copies of configuration folders ({})", copies.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => crate::ui::warn("", format_args!("{} is left: {e} — remove it yourself", copies.display())),
-        }
     }
     crate::ui::success_out("", "The Windows sandbox is removed.");
     Ok(())
@@ -451,7 +471,7 @@ fn run_elevated(request: &HelperRequest) -> Result<HelperResponse> {
     info.lpFile = file.as_ptr();
     info.lpParameters = params.as_ptr();
     info.nShow = 0; // SW_HIDE: the answer comes back in the file.
-    crate::say!(ssai, "setup needs administrator rights — approve the Windows prompt.");
+    crate::say!(ssai, "this needs administrator rights — approve the Windows prompt.");
     // SAFETY: `info` and the strings it points at are alive for the call.
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         let e = std::io::Error::last_os_error();

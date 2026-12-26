@@ -53,7 +53,7 @@
 
 {#if row}
   {#key row.request_id}
-    <AuditRowDetail {row} {apps} ondiff={(d) => (diff = d)} />
+    <AuditRowDetail {row} {apps} ondiff={(d) => (diff = d)} besideSession />
   {/key}
 {:else if problem}
   <p class="py-6 text-center text-sm text-(--text-secondary)" role="alert">{problem}</p>

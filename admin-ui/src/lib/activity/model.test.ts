@@ -3,7 +3,7 @@ import * as fc from 'fast-check';
 import type { ActivityEvent } from '#lib/api-types.js';
 import { COLUMN_IDS, openingLimits } from './columns.js';
 import { at, event } from './fixture.js';
-import { buildGraph, matcher, neighbour, nodeId, promptTitle, sessionNode, toActivity, toLanes, totalsOf, type Activity } from './model.js';
+import { buildGraph, hasSignal, matcher, neighbour, nodeId, promptTitle, sessionNode, signalCounts, toActivity, toLanes, totalsOf, type Activity } from './model.js';
 
 const ctx = { appLabel: (id: string) => id };
 const activity = (events: ActivityEvent[], titles: Record<string, string | null> = {}) =>
@@ -153,4 +153,42 @@ describe('totalsOf', () => {
     expect(a.events.map((e) => e.failure)).toEqual(['failed', 'retried', 'stopped', null]);
   });
 
+});
+
+describe('signals', () => {
+  const ctx = { appLabel: (a: string) => a };
+  const a = toActivity(
+    {
+      events: [
+        event('1', { failed: true, badge_codes: ['guardrail'] }),
+        event('2', { badge_codes: ['tool_blocked', 'cache_hit'] }),
+        event('3', { session_id: 's2', badge_codes: ['cache_hit'] }),
+        event('4', { session_id: 's3' }),
+        event('5', { session_id: 's2' }),
+      ],
+      sessions: [
+        { session_id: 's2', alert_level: 'minor' },
+        { session_id: 's3', alert_level: 'info' },
+      ],
+    },
+    ctx,
+  );
+
+  it('counts each request under every signal it has, and an alert once for its session', () => {
+    expect(signalCounts(a.events)).toEqual({ failed: 1, guardrail: 1, policy: 1, alert: 1 });
+    expect(a.events.map((e) => e.marks)).toEqual([['guardrail'], ['tool_blocked'], [], [], []]);
+  });
+
+  it('keeps the requests of any wanted signal, and all where none is wanted', () => {
+    const kept = (...wanted: ('failed' | 'guardrail' | 'policy' | 'alert')[]) => a.events.filter(hasSignal(new Set(wanted))).map((e) => e.id);
+    expect(kept('guardrail', 'policy')).toEqual(['1', '2']);
+    expect(kept('alert')).toEqual(['3', '5']);
+    expect(kept()).toEqual(['1', '2', '3', '4', '5']);
+  });
+
+  it('marks the session of an alert, and counts the pointed out requests of a node', () => {
+    expect(toLanes(a, null, 12).map((l) => l.alert)).toEqual([undefined, 'minor', undefined]);
+    const g = graphOf(a);
+    expect(g.nodes.find((n) => n.id === sessionNode('s1'))).toMatchObject({ failed: 1, guardrail: 1, policy: 1 });
+  });
 });

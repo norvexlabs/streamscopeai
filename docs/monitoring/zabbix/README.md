@@ -120,8 +120,12 @@ the pods yourself.
   items from discovery, when the first request of its kind arrives; until then its graphs are empty.
   A window with no observation (an idle replica) stores a percentile of 0. An age (since the last
   configuration sync, since a worker last ran here) counts from the process start while the event
-  has not happened since: a gateway that has not synced since it started raises its
-  stale-configuration trigger about 10 minutes after the start, where the Prometheus rule fires at 5.
+  has not happened since.
+- **A gateway that never syncs is found through its restarts.** A restart sets the age of the
+  configuration back to zero, so the stale-configuration trigger also reads the time of the last sync
+  itself, which is 0 until a gateway first syncs. It opens when every reading of the last 7 minutes
+  is 0 and one of them is at least 5 minutes old: 5 to 7 minutes after the first reading of 0, where
+  the Prometheus rule fires at 5. It closes at the first reading after a sync.
 - **Calculated items need a reading of the last 5 minutes.** A share of two rates is averaged over
   5 minutes, as the Prometheus rules read a rate; a share of a ceiling or an age reads the last
   value. When a replica stops answering, these items stop too: its triggers go unknown instead of

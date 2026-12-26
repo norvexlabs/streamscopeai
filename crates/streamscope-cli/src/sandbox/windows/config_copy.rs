@@ -3,7 +3,8 @@
 //! the client needs, without the files of the developer's other programs
 //! kept there. A run alone refreshes it from the developer's folder (a
 //! file whose size, time or — up to 1 MiB — content differs); nothing is
-//! ever copied back. Plain file operations, so it is tested on every host.
+//! ever copied back. Plain file operations, so it is tested on every host,
+//! but for what an agent closed to the developer ([`reopen`]).
 
 // Off Windows this module is compiled for its tests only.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -98,7 +99,83 @@ pub fn refresh(source: &Path, copy: &Path, without: &[&str], generated: &[&str])
         Err(e) => return Err(e),
     };
     sync(source_dir.as_deref(), copy, Path::new(""), without, generated, &mut out)?;
+    // What an agent closed to the developer kept its content: once more, with
+    // it opened.
+    if !out.failed.is_empty() && reopen(copy) {
+        out = Refreshed::default();
+        sync(source_dir.as_deref(), copy, Path::new(""), without, generated, &mut out)?;
+    }
     Ok(out)
+}
+
+/// Remove the folder `dir` the copies are kept in, with all it holds; whether
+/// there was one. Called while the account still exists: what an agent closed
+/// to the developer is opened as the account ([`reopen`]).
+pub fn remove_all(dir: &Path) -> io::Result<bool> {
+    let removed = std::fs::remove_dir_all(dir).or_else(|e| if reopen(dir) { std::fs::remove_dir_all(dir) } else { Err(e) });
+    match removed {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Give the developer back what is below `dir` and not open to them
+/// ([`super::acl::open_to`]): the account's own, moved or linked in with the
+/// access list it had elsewhere (what it makes there inherits `OWNER RIGHTS`,
+/// which keeps it from changing the list). The account, their owner, makes
+/// each inherit again; whether any was tried. What is found below a folder
+/// just opened is opened in turn, each once. Until then a grant or a revoke
+/// that rewrites what the copy holds is refused there.
+#[cfg(windows)]
+pub fn reopen(dir: &Path) -> bool {
+    let Ok(me) = crate::win_acl::current_user_sid() else { return false };
+    let mut tried = BTreeSet::new();
+    let mut account = None;
+    loop {
+        let closed: Vec<PathBuf> = closed_below(dir, &me).into_iter().filter(|p| tried.insert(p.clone())).collect();
+        if closed.is_empty() {
+            return !tried.is_empty();
+        }
+        if account.is_none() {
+            account = super::setup::account().ok();
+        }
+        let Some(account) = &account else { return false };
+        for item in closed {
+            // One left closed is named by the refresh or removal that follows.
+            let _ = super::launch::reset_access(account, &item);
+        }
+    }
+}
+
+/// Nothing is closed to the developer by another account here.
+#[cfg(not(windows))]
+fn reopen(_: &Path) -> bool {
+    false
+}
+
+/// The items below `dir` that are not open to the user `me`, no link followed.
+/// What is below one is looked at once it is open. The packages a client
+/// installs are left as they are: a package's file is often one with the
+/// account's own cache by a hard link, and its list is the cache's too.
+#[cfg(windows)]
+fn closed_below(dir: &Path, me: &str) -> Vec<PathBuf> {
+    let mut closed = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(at) = todo.pop() {
+        for path in std::fs::read_dir(&at).into_iter().flatten().flatten().map(|e| e.path()) {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if is_link(&meta) || path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("node_modules")) {
+                continue;
+            }
+            if !super::acl::open_to(&path, me).unwrap_or(false) {
+                closed.push(path);
+            } else if meta.is_dir() {
+                todo.push(path);
+            }
+        }
+    }
+    closed
 }
 
 /// A name as the file system compares it: without case on Windows.
@@ -452,6 +529,17 @@ mod tests {
         refresh(&src, &copy, WITHOUT, &[]).unwrap();
         assert_eq!(names(&copy), ["agent", "agent/deep", "agent/review.md", "opencode.json"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The folder of the copies goes with all it holds; one that is not there
+    /// is no error.
+    #[test]
+    fn the_copies_are_removed_whole() {
+        let dir = scratch("removed");
+        std::fs::write(dir.join("copy").join("opencode.json"), "{}").unwrap();
+        assert!(remove_all(&dir).unwrap());
+        assert!(!dir.exists());
+        assert!(!remove_all(&dir).unwrap());
     }
 
     #[test]

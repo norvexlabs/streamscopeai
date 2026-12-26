@@ -16,6 +16,7 @@
   import EmptyState from '#lib/components/EmptyState.svelte';
   import PersonalKeys from '#lib/components/clients/PersonalKeys.svelte';
   import SandboxRequirementEditor from '#lib/components/clients/SandboxRequirementEditor.svelte';
+  import SettingRows from '#lib/components/forms/SettingRows.svelte';
   import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
   import AttachmentsEditor from '#lib/components/destinations/AttachmentsEditor.svelte';
   import DefaultImageEditor from '#lib/components/clients/DefaultImageEditor.svelte';
@@ -217,7 +218,7 @@
     <EmptyState title="Profile not loaded" body="The profile's clients and sandbox could not be read. Reload the page to try again." />
   {:else if tab.current === 'clients'}
     <div class="rounded-lg border border-(--border) bg-(--bg-card)">
-      <div class="px-4 py-3 flex items-start justify-between gap-4 text-xs text-(--text-secondary) border-b border-(--border)">
+      <div class="px-5 py-3 flex items-start justify-between gap-4 text-xs text-(--text-secondary) border-b border-(--border)">
         <span>
           {offered} of {content.clients.length} clients offered. A client marked <strong>new</strong> was added
           after this profile was created and is not offered yet: one a later release ships, on every profile
@@ -236,9 +237,9 @@
           >Offer none</button>
         </span>
       </div>
-      <div class="divide-y divide-(--border)">
+      <SettingRows>
         {#each content.clients as c (c.id)}
-          <div class="px-4" data-testid="client-access-row" data-client={c.id}>
+          <div data-testid="client-access-row" data-client={c.id}>
             <ToggleSetting
               label={c.label}
               description={c.id}
@@ -254,7 +255,7 @@
             </ToggleSetting>
           </div>
         {/each}
-      </div>
+      </SettingRows>
     </div>
   {:else if tab.current === 'pages'}
     <div class="rounded-lg border border-(--border) bg-(--bg-card)" data-testid="client-access-pages">
@@ -264,7 +265,7 @@
         Default. The gateway withholds what is hidden, not only the portal's entry for it; usage figures —
         counts, tokens, spend — stay.
       </div>
-      <div class="px-5 divide-y divide-(--border)">
+      <SettingRows>
         {#each PAGES as p (p.page)}
           {const why = $derived(withheld(p.page, content.hidden_pages))}
           <div data-testid="client-access-page" data-page={p.page}>
@@ -277,47 +278,49 @@
             />
           </div>
         {/each}
-      </div>
-      <div class="px-5 py-3 text-xs text-(--text-secondary) border-t border-(--border)">
+      </SettingRows>
+      <div class="px-5 py-3 text-xs text-(--text-secondary) border-y border-(--border)">
         Unlike the switches above, decided per session, by the profile of <strong>that session's</strong>
         workspace: a member who also belongs to a workspace that shows alerts never sees one this profile hides.
       </div>
-      <div class="px-5" data-testid="client-access-alerts">
-        <ToggleSetting
-          label="Show expert alerts"
-          description="A session's expert alert and its note, the alert badge on its requests, a sub-agent's alert on its parent, and the alert filter."
-          value={content.alerts_shown}
-          disabled={saving}
-          save={(v) => setAlertsShown(v)}
-        />
-      </div>
-      <div class="px-5 border-t border-(--border)" data-testid="client-access-allow-session-export">
-        <ToggleSetting
-          label="Allow session export"
-          description="Members may download their sessions as JSON, at any redaction level. Like the pages, decided by every workspace a member belongs to: allowed only where all of them allow it."
-          value={content.allow_session_export}
-          disabled={saving}
-          save={(v) => setSessionExport(v)}
-        />
-      </div>
-      <div class="px-5 border-t border-(--border)" data-testid="client-access-cli-auto-update">
-        <ToggleSetting
-          label="Update the CLI automatically"
-          description="Members' ssai installs each newer version the gateway ships on its next provision, its daily sync, or after a run on a day nothing else checked, without asking, and when the gateway no longer supports it, updates and runs the command again. Like the pages, decided by every workspace a member belongs to: on only where all of them turn it on."
-          value={content.cli_auto_update}
-          disabled={saving}
-          save={(v) => setCliAutoUpdate(v)}
-        />
-      </div>
-      <div class="px-5 border-t border-(--border)" data-testid="client-access-names-shown">
-        <ToggleSetting
-          label="Name what members can ask for"
-          description="My access in the portal names the models, MCP servers and AI clients a member's workspace does not have, with an Ask link beside each. Off: it names none of them and gives no number, and members ask by name."
-          value={content.names_shown}
-          disabled={saving}
-          save={(v) => setNamesShown(v)}
-        />
-      </div>
+      <SettingRows>
+        <div data-testid="client-access-alerts">
+          <ToggleSetting
+            label="Show expert alerts"
+            description="A session's expert alert and its note, the alert badge on its requests, a sub-agent's alert on its parent, and the alert filter."
+            value={content.alerts_shown}
+            disabled={saving}
+            save={(v) => setAlertsShown(v)}
+          />
+        </div>
+        <div data-testid="client-access-allow-session-export">
+          <ToggleSetting
+            label="Allow session export"
+            description="Members may download their sessions as JSON, at any redaction level. Like the pages, decided by every workspace a member belongs to: allowed only where all of them allow it."
+            value={content.allow_session_export}
+            disabled={saving}
+            save={(v) => setSessionExport(v)}
+          />
+        </div>
+        <div data-testid="client-access-cli-auto-update">
+          <ToggleSetting
+            label="Update the CLI automatically"
+            description="Members' ssai installs each newer version the gateway ships on its next provision, its daily sync, or after a run on a day nothing else checked, without asking, and when the gateway no longer supports it, updates and runs the command again. Like the pages, decided by every workspace a member belongs to: on only where all of them turn it on."
+            value={content.cli_auto_update}
+            disabled={saving}
+            save={(v) => setCliAutoUpdate(v)}
+          />
+        </div>
+        <div data-testid="client-access-names-shown">
+          <ToggleSetting
+            label="Name what members can ask for"
+            description="My access in the portal names the models, MCP servers and AI clients a member's workspace does not have, and members choose from them in Ask for access. Off: it names none of them and gives no number, and members ask by name."
+            value={content.names_shown}
+            disabled={saving}
+            save={(v) => setNamesShown(v)}
+          />
+        </div>
+      </SettingRows>
     </div>
   {:else}
     <div class="rounded-lg border border-(--border) bg-(--bg-card) p-5 space-y-3">
@@ -360,49 +363,53 @@
         onsave={(settings) => update({ settings }, 'Sandbox setting saved')}
       />
     {/key}
-    <div class="rounded-lg border border-(--border) bg-(--bg-card) px-5 divide-y divide-(--border)">
-      <ToggleSetting
-        label="Let developers add their own network profiles"
-        description="A developer's own profiles, in network.json on their machine, beside the workspace's and the presets: each inherits one of them (a block always wins) or stands alone. Off, the file is not read. A convenience on a developer's machine, not a control over its owner."
-        value={content.settings.local_profiles}
-        disabled={saving}
-        save={(v) => update({ settings: { local_profiles: v } }, 'Sandbox setting saved')}
-      />
-      <ToggleSetting
-        label="Show me the network profiles developers make"
-        description="When a run uses one that opens more than the workspace's, `ssai` sends its name and destinations to the audit trail, once and again when it changes, and tells the developer."
-        value={content.settings.own_profiles_shown}
-        disabled={saving || !content.settings.local_profiles}
-        save={(v) => update({ settings: { own_profiles_shown: v } }, 'Sandbox setting saved')}
-      />
-      <ToggleSetting
-        label="Refuse `ssai run --sandbox off`"
-        description="`ssai run` starts a tool only in a sandbox in the workspaces on this profile; always on while the mode above is Enforce. On Windows a developer first runs `ssai sandbox setup` once. A guard against mistakes on a developer's machine, not against its owner."
-        value={content.settings.require_sandbox}
-        disabled={saving || content.settings.requirement === 'enforce'}
-        save={(v) => update({ settings: { require_sandbox: v } }, 'Sandbox setting saved')}
-      />
-      <ToggleSetting
-        label="Allow the container sandbox"
-        description="Let developers run `ssai run --sandbox docker`: the agent in a rootless Podman container on Linux, with no network but the guard. Off, only the native sandbox runs."
-        value={content.settings.docker_tier}
-        disabled={saving}
-        save={(v) => update({ settings: { docker_tier: v } }, 'Sandbox setting saved')}
-      />
+    <div class="rounded-lg border border-(--border) bg-(--bg-card)">
+      <SettingRows>
+        <ToggleSetting
+          label="Let developers add their own network profiles"
+          description="A developer's own profiles, in network.json on their machine, beside the workspace's and the presets: each inherits one of them (a block always wins) or stands alone. Off, the file is not read. A convenience on a developer's machine, not a control over its owner."
+          value={content.settings.local_profiles}
+          disabled={saving}
+          save={(v) => update({ settings: { local_profiles: v } }, 'Sandbox setting saved')}
+        />
+        <ToggleSetting
+          label="Show me the network profiles developers make"
+          description="When a run uses one that opens more than the workspace's, `ssai` sends its name and destinations to the audit trail, once and again when it changes, and tells the developer."
+          value={content.settings.own_profiles_shown}
+          disabled={saving || !content.settings.local_profiles}
+          save={(v) => update({ settings: { own_profiles_shown: v } }, 'Sandbox setting saved')}
+        />
+        <ToggleSetting
+          label="Refuse `ssai run --sandbox off`"
+          description="`ssai run` starts a tool only in a sandbox in the workspaces on this profile; always on while the mode above is Enforce. On Windows a developer first runs `ssai sandbox setup` once. A guard against mistakes on a developer's machine, not against its owner."
+          value={content.settings.require_sandbox}
+          disabled={saving || content.settings.requirement === 'enforce'}
+          save={(v) => update({ settings: { require_sandbox: v } }, 'Sandbox setting saved')}
+        />
+        <ToggleSetting
+          label="Allow the container sandbox"
+          description="Let developers run `ssai run --sandbox docker`: the agent in a rootless Podman container on Linux, with no network but the guard. Off, only the native sandbox runs."
+          value={content.settings.docker_tier}
+          disabled={saving}
+          save={(v) => update({ settings: { docker_tier: v } }, 'Sandbox setting saved')}
+        />
+      </SettingRows>
     </div>
-    <div class="rounded-lg border border-(--border) bg-(--bg-card) px-5 divide-y divide-(--border)">
-      <ToggleSetting
-        label="No personal API keys"
-        description={content.settings.requirement === 'enforce'
-          ? 'Nobody makes an API key in the portal, and no manager makes one for a member. `ssai` obtains the keys tools need. Service accounts do not change.'
-          : 'Needs “Ask for the sandbox” at Enforce, above: below it, a key taken from `ssai` would work anywhere.'}
-        value={content.settings.no_personal_keys}
-        disabled={saving || content.settings.requirement !== 'enforce'}
-        save={(v) => update({ settings: { no_personal_keys: v } }, 'API key setting saved')}
-      />
-      {#if content.settings.no_personal_keys && shown.key}
-        <div class="py-3"><PersonalKeys profileId={shown.key} version={content} /></div>
-      {/if}
+    <div class="rounded-lg border border-(--border) bg-(--bg-card)">
+      <SettingRows>
+        <ToggleSetting
+          label="No personal API keys"
+          description={content.settings.requirement === 'enforce'
+            ? 'Nobody makes an API key in the portal, and no manager makes one for a member. `ssai` obtains the keys tools need. Service accounts do not change.'
+            : 'Needs “Ask for the sandbox” at Enforce, above: below it, a key taken from `ssai` would work anywhere.'}
+          value={content.settings.no_personal_keys}
+          disabled={saving || content.settings.requirement !== 'enforce'}
+          save={(v) => update({ settings: { no_personal_keys: v } }, 'API key setting saved')}
+        />
+        {#if content.settings.no_personal_keys && shown.key}
+          <div><PersonalKeys profileId={shown.key} version={content} /></div>
+        {/if}
+      </SettingRows>
     </div>
     {#if content.settings.docker_tier}
       {#key `${shown.key}:${JSON.stringify(content.settings.default_image ?? null)}`}

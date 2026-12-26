@@ -8,6 +8,25 @@ type AskedFor = components['schemas']['AskedFor'];
  *  asked for with `ssai`, which reads their files and command. */
 export type AskKind = 'model' | 'mcp_server' | 'client' | 'network' | 'limit' | 'automation_key';
 
+/** What the Ask form offers: also what only `ssai` can ask for. */
+export type AskChoice = AskKind | 'skill' | 'local_server';
+
+/** The command that asks for it, where the form cannot. */
+export const ASK_COMMAND: Partial<Record<AskChoice, string>> = {
+  skill: 'ssai request skill <name>',
+  local_server: 'ssai request mcp <name>',
+};
+
+/** In a list of names: the choice that is typed instead. */
+export const ANOTHER = 'another';
+
+/** The name asked for: the one picked (by its place in `list`), or the one
+ *  typed where there is no list or it does not have it. */
+export function nameOf(list: { name: string }[], picked: string, typed: string): string {
+  if (list.length === 0 || picked === ANOTHER) return typed;
+  return picked === '' ? '' : (list[Number(picked)]?.name ?? '');
+}
+
 export interface AskFields {
   name: string;
   metric: LimitMetric;

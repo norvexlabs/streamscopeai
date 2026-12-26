@@ -549,6 +549,7 @@ mod tests {
         ConversationEvent::Message {
             role: "user".into(),
             content: "x".repeat(len),
+            client_text: None,
             thinking: None,
             turn: 1,
             is_new: true,

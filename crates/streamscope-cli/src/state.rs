@@ -115,19 +115,6 @@ pub fn gateway_ca_dir() -> Result<PathBuf> {
     Ok(config_dir()?.join("gateway-ca.d"))
 }
 
-/// The root files the CLI trusts: every `.pem` in [`gateway_ca_dir`] (none
-/// while that folder does not exist).
-pub fn gateway_ca_files() -> Vec<PathBuf> {
-    let Ok(dir) = gateway_ca_dir() else { return Vec::new() };
-    match std::fs::read_dir(&dir) {
-        Ok(entries) => entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "pem"))
-            .collect(),
-        Err(_) => Vec::new(),
-    }
-}
-
 /// Additive trust bundle: the system CA set PLUS the captured gateway chain,
 /// written by the installer alongside `gateway-ca.pem`. `SSL_CERT_FILE` /
 /// `REQUESTS_CA_BUNDLE` point here — never the gateway-only file, which would
@@ -280,6 +267,7 @@ const GLOBAL_STATE: &[&str] = &[
     "tool-keys.json.lock",
     "manifest.json",
     "manifest.json.old",
+    "manifest.json.lock",
     "workspace-access.json",
     "workspace-access.json.lock",
     "project-records.json",
@@ -297,7 +285,7 @@ const GLOBAL_STATE: &[&str] = &[
     "sandbox-git/",
 ];
 /// What it writes in a project's.
-const PROJECT_STATE: &[&str] = &["manifest.json", "manifest.json.old", "backups/"];
+const PROJECT_STATE: &[&str] = &["manifest.json", "manifest.json.old", "manifest.json.lock", "backups/"];
 
 impl GitTarget<'_> {
     fn path(&self) -> &Path {
@@ -1408,10 +1396,18 @@ impl Manifest {
         }
     }
 
-    /// Whether the record at `paths` is still this one, as a run that read it a
-    /// while ago is about to write it: another command may have saved its own.
-    pub fn is_still_saved(&self, paths: &Paths) -> Result<bool> {
-        Ok(serde_json::to_value(Self::load(paths)?)? == serde_json::to_value(self)?)
+    /// Hold the record at `paths` for a run that read this one a while ago and
+    /// is about to write the tools' files and its own: refused when another
+    /// command saved another record since. Keep the handle until that save is
+    /// done — a second run asking meanwhile waits, then finds the first one's
+    /// record and is refused, so no tool is left on a key its record does not
+    /// name. Never asked for twice by one run: it would wait for itself.
+    pub fn hold(&self, paths: &Paths) -> Result<std::fs::File> {
+        let held = lock_beside(&paths.manifest())?;
+        if serde_json::to_value(Self::load(paths)?)? != serde_json::to_value(self)? {
+            bail!("another ssai command changed this setup meanwhile — run ssai sync again");
+        }
+        Ok(held)
     }
 
     pub fn save(&self, paths: &Paths) -> Result<()> {
@@ -2308,6 +2304,33 @@ mod manifest_tests {
 
     fn paths_in(dir: &Path) -> Paths {
         Paths { base: dir.to_path_buf(), root: None }
+    }
+
+    /// Of two runs that read the same record, the second waits for the first
+    /// one's save and is then refused; a run alone, and one after it, are not.
+    #[test]
+    fn a_second_run_waits_for_the_first_ones_record_and_is_refused() {
+        let dir = std::env::temp_dir().join(format!("ss-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |d: &Path| Manifest::load(&paths_in(d)).unwrap();
+        let (mut first, second) = (read(&dir), read(&dir));
+        let held = first.hold(&paths_in(&dir)).unwrap();
+        let (says, heard) = std::sync::mpsc::channel();
+        let waiting = std::thread::spawn({
+            let dir = dir.clone();
+            move || says.send(second.hold(&paths_in(&dir)).map(|_| ()).map_err(|e| e.to_string())).unwrap()
+        });
+        assert!(heard.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "the second run did not wait");
+        first.hosts.entry("https://gw#acme".into()).or_default();
+        first.save(&paths_in(&dir)).unwrap();
+        drop(held);
+        let refused = heard.recv_timeout(std::time::Duration::from_secs(10)).expect("the second run goes on").unwrap_err();
+        assert!(refused.contains("changed this setup meanwhile"), "{refused}");
+        waiting.join().unwrap();
+        // The control: a run that reads the record now is let in.
+        assert!(read(&dir).hold(&paths_in(&dir)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn an_answer(list: &str) -> crate::api::ClientAccess {

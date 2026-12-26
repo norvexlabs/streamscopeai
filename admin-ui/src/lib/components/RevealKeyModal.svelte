@@ -4,6 +4,7 @@
    * surface that mints/rotates a key OUTSIDE an already-open modal (Keys page
    * rotate, automation mint); `CreateKeyForm` renders the same content inline.
    */
+  import { m } from '#lib/paraglide/messages.js';
   import Modal from '#lib/components/Modal.svelte';
   import RevealKeyContent from '#lib/components/RevealKeyContent.svelte';
 
@@ -11,7 +12,7 @@
     open,
     keyValue,
     snippet = '',
-    title = 'Save this key now',
+    title = m.key_reveal_title(),
     onclose,
   }: {
     open: boolean;

@@ -7764,6 +7764,11 @@ export interface components {
              *     made from.
              */
             app_id?: string | null;
+            /**
+             * @description The distinct codes of its audit badges, sorted; its session's alert is
+             *     `sessions[].alert_level`.
+             */
+            badge_codes: components["schemas"]["AuditBadgeCode"][];
             /** @description The program that sent the request, where the registry knows no client. */
             client_program?: string | null;
             /** Format: double */
@@ -7831,6 +7836,7 @@ export interface components {
         };
         /** @description A session the events name. */
         ActivitySession: {
+            alert_level?: components["schemas"]["AlertLevel"] | null;
             /** @description The beginning of its first message; none for a session of calls alone. */
             first_user_prompt?: string | null;
             /** Format: uuid */
@@ -11328,7 +11334,7 @@ export interface components {
             /**
              * @description Whether My access names the models, MCP servers and clients a workspace
              *     on this profile does not have, so its members ask for them by name. Off:
-             *     it says neither which nor how many. Off by default.
+             *     it says neither which nor how many. On by default.
              */
             names_shown: boolean;
             /**
@@ -11653,6 +11659,7 @@ export interface components {
              *     `citations`, from the client's history or the answer as captured.
              */
             citations?: components["schemas"]["Citation"][];
+            client_text?: components["schemas"]["VolatileLabel"] | null;
             content: string;
             /**
              * @description Inbound-prompt guardrail findings (P1/P2) that flagged this message —
@@ -13047,6 +13054,12 @@ export interface components {
              */
             bucket_secs: number;
             buckets: components["schemas"]["CrossTimeseriesBucket"][];
+        };
+        /** @description The digest of a config body as the database holds it now. */
+        CurrentConfig: {
+            digest: string;
+            /** @description `global`, or `tenant:<id>`. */
+            resource: string;
         };
         /**
          * @description The figure a top-N panel of the MCP, web and A2A dashboards is ordered by,
@@ -21724,20 +21737,6 @@ export interface components {
              */
             workspace_id?: string | null;
         };
-        /** @description A host the caller's `ssai` CLI ran on, as it reported itself. */
-        PortalCliHost: {
-            /** @description The host name the CLI reported (its first label). */
-            host: string;
-            /**
-             * Format: date-time
-             * @description When it was last seen (to about a minute).
-             */
-            last_seen_at: string;
-            /** @description `linux` | `macos` | `windows`, as the CLI reported it. */
-            os: string;
-            /** @description The version it last reported on this host. */
-            version: string;
-        };
         PortalCompleteConnection: {
             /** @description The authorization code the provider returned. */
             code: string;
@@ -21856,19 +21855,6 @@ export interface components {
          *     team (managers), and their latest sessions.
          */
         PortalHome: {
-            /**
-             * @description The hosts whose `ssai` last reported a version older than
-             *     `cli_version` (at most 5), most recently seen first. A host not seen
-             *     in 30 days, one on the served version or newer, one whose version is
-             *     not a dotted number, and one on an OS whose served binary does not
-             *     carry `cli_version` (`ssai update` would not bring it) are not listed.
-             */
-            cli_updates: components["schemas"]["PortalCliHost"][];
-            /**
-             * @description The `ssai` version this gateway serves — what `/api/v1/cli/version`
-             *     advertises and `ssai update` installs.
-             */
-            cli_version: string;
             /**
              * @description The caller's own LLM traffic per UTC day, the 7 days ending today,
              *     oldest first — a day without traffic included, with zeros.
@@ -25800,6 +25786,13 @@ export interface components {
              *     no replica is live.
              */
             all_synced: boolean;
+            /**
+             * @description What `all_synced` compares with. While the config keeps changing the
+             *     fleet follows one version behind and `all_synced` may stay false: a
+             *     caller that waits for one change remembers the digests it was answered
+             *     since, and each is a config that holds the change.
+             */
+            current: components["schemas"]["CurrentConfig"][];
             nodes: components["schemas"]["TenantEdgeSync"][];
         };
         /** @description Per-tenant usage row returned by the global usage query. */
@@ -29634,7 +29627,7 @@ export interface components {
          *     conversation's `framework_reminder` event, where the console names it.
          * @enum {string}
          */
-        VolatileLabel: "system_reminder" | "deferred_tools" | "local_command" | "command" | "session_context";
+        VolatileLabel: "system_reminder" | "deferred_tools" | "local_command" | "command" | "session_context" | "environment" | "project_instructions" | "memory" | "compaction_request" | "compaction_summary";
         /**
          * @description Web audit row exposed at `/audit?kind=web`. One row per
          *     dispatched call (both direct `/mcp/web` traffic with `surface='mcp'` and

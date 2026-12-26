@@ -309,11 +309,17 @@ fn session_run(run_id: Option<Uuid>, attestation: Option<sqlx::types::Json<Recor
     run_id.map(|run_id| SessionRun { run_id, attestation: attestation.map(|a| a.0) })
 }
 
+/// Whether the alert of the `sessions` row aliased `s` is shown to a reader of
+/// `scope` (`None`: the whole tenant), as a SQL condition.
+pub(crate) fn alerts_shown(scope: Option<&AuditScope>) -> &'static str {
+    if scope.is_some_and(AuditScope::confined) { SESSION_ALERTS_SHOWN } else { "true" }
+}
+
 /// A session's stored badge codes, typed. A code this release does not know
 /// (written by a newer one, read after a rollback) is not shown: the row says
 /// what this release can name.
-fn stored_badge_codes(stored: Vec<String>) -> Vec<streamscope_core::audit::AuditBadgeCode> {
-    stored.iter().filter_map(|c| c.parse().ok()).collect()
+pub(crate) fn stored_badge_codes<S: AsRef<str>>(stored: Vec<S>) -> Vec<streamscope_core::audit::AuditBadgeCode> {
+    stored.iter().filter_map(|c| c.as_ref().parse().ok()).collect()
 }
 
 /// The summaries of `rows`. The tenant's accounting currency is read once, and

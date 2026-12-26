@@ -764,8 +764,12 @@ Check them before you run the tool outside the sandbox.
 Some tools keep their configuration or data in an unusual place, and fail in the sandbox. Run such a
 tool once with `--sandbox learn` (Linux and WSL2). The tool's network stays limited to the gateway,
 but its files are open while `ssai` watches which folders under your home it uses. Every later
-`ssai run` allows those folders. It prints exactly what it added. It never records your credentials,
+`ssai run` allows those folders: the tool can change the ones it changed, and only read the ones it
+only read. It prints exactly what it added. It never records your credentials,
 the shared skills in `~/.agents`, or the folders of your other AI tools.
+
+An `ssai` before 2026.12.82 made every folder that it learned writable. To correct such a list, delete
+`~/.config/streamscopeai/sandbox-profile.json` and run the tool with `--sandbox learn` again.
 
 ### The Windows sandbox
 
@@ -934,7 +938,7 @@ What the jail shows: [The FreeBSD sandbox in depth](#the-freebsd-sandbox-in-dept
 - **`ssai licenses`** — the licence of the CLI and of the software it includes.
 
 Every call `ssai` makes sends its version, its operating system and the computer's host name (its
-first part). Home uses them to tell you which of your computers run an older `ssai`.
+first part). The gateway reads the version to refuse an `ssai` that it no longer supports.
 
 ### Undo a provisioning, and lost devices
 
@@ -1017,10 +1021,7 @@ for each of those 7 days, and your 5 latest sessions. Next to them, only what ap
   - the MCP servers that wait for your sign-in or your values ([section 8](#8-connect-your-accounts-to-mcp-servers));
   - when you manage a workspace: the limits its members ask for;
   - the new answers to your access requests, in all your workspaces. The line goes away when you open
-    **Access requests** ([Ask your administrator for access](#ask-your-administrator-for-access));
-  - each computer whose `ssai` is older than the one the gateway serves, named by its host name, with
-    `ssai update` to copy. A computer not seen in 30 days is not listed. The line goes away at the
-    computer's first call after the update.
+    **My access** ([Ask your administrator for access](#ask-your-administrator-for-access)).
 - **My limits** — every limit that applies to you in the workspace chosen in the header: the
   organization, the workspace pool, your member limit and your keys' budgets. Each meter changes to
   the warning colour at 80 % of its limit. The pool's use (everyone's spend) shows only when the
@@ -1034,12 +1035,11 @@ for each of those 7 days, and your 5 latest sessions. Next to them, only what ap
 | Menu | Page | Section |
 |---|---|---|
 | — | **Home** | [7](#7-home--your-dashboard) |
-| Access | **My access** | [What you have, and what you ask for](#what-you-have-and-what-you-ask-for) |
-| Access | **Access requests** | [Ask your administrator for access](#ask-your-administrator-for-access) |
+| Activity | **Sessions**, **Requests** | [10](#10-review-your-activity) |
+| Set up | **My access** | [What you have, and what you ask for](#what-you-have-and-what-you-ask-for), and [your requests](#ask-your-administrator-for-access) |
 | Set up | **Quickstart** | [2](#2-install-the-ssai-cli) to [4](#4-provision-your-tools) (CLI), [9](#the-web-wizard) (Web wizard) |
 | Set up | **Sign-ins**, **Try a server** | [8](#8-connect-your-accounts-to-mcp-servers) |
 | Set up | **API Keys** | [9](#api-keys) |
-| Activity | **Sessions**, **Requests** | [10](#10-review-your-activity) |
 | Team | **Members & limits** | [11](#11-run-your-team-workspace-managers) |
 
 - The menu shows only what applies to you. **Members & limits** is shown only to a workspace's
@@ -1265,7 +1265,7 @@ tokens, cost and status, and you cannot open a request.
   the Requests page). A conversation from a run has the tag **Sandboxed**. The gateway knows your runs
   only when your workspace asks for the sandbox. To list what you sent without one, tick **Outside the
   sandbox** in the **Badges** filter.
-- **Explore activity**, on a session and on an open request, shows what you did around it: the tools,
+- **Explore activity**, from the compass at the end of a session's row and on an open request, shows what you did around it: the tools,
   sessions, models and servers, joined in a graph, with a timeline. For example, open it from a
   failed request to see what came just before. Click an item to select it, drag on the timeline to
   pick a time range, and read the selected requests below. Red is a request that failed for good, not
@@ -1354,7 +1354,7 @@ them.
 
 **Who to ask:**
 
-- **open My access first** — it shows what you have in the workspace, and an **Ask** button for the
+- **open My access first** — it shows what you have in the workspace. **Ask for access** is for the
   rest: a model, an MCP server, an AI client, a destination, another limit, a key for a program
   ([What you have, and what you ask for](#what-you-have-and-what-you-ask-for));
 - **your manager** — a key with a budget. A manager can also answer a request for another limit;
@@ -1475,7 +1475,6 @@ project, then let the job run `ssai provision` again.
 | a request to a model is refused | your key's workspace may not have that model's provider: ask your administrator |
 | an MCP server answers with the **Sign-ins** page's address | connect your account there ([section 8](#8-connect-your-accounts-to-mcp-servers)) |
 | a tool answers *This tool call was not made: its arguments hold a payment card, bank account or national identity number* | your organization does not send these numbers to tools, and the server got nothing. Ask your agent to do the task without the number. If the tool needs it, ask your administrator |
-| Home's **To do** names a computer with an older `ssai` | run `ssai update` on it (a computer the gateway no longer supports is not newly listed: its refused calls record nothing) |
 | *this ssai (v…) is older than the oldest this gateway supports* (exit code 4 in scripts) | run `ssai update` (with `--host <portal URL>` when you are signed in to several gateways); in a terminal, `ssai` offers it |
 | `ssai run` refuses to start the tool | the computer cannot apply the sandbox, and `run` never starts a tool without it; `--sandbox off` and `--sandbox learn` are refused when your administrator requires the sandbox ([section 5](#5-run-an-agent-in-the-sandbox)) |
 | *… is your home folder, so it cannot be a project* | `cd` into your project's folder and run the command again ([section 5](#5-run-an-agent-in-the-sandbox)) |
@@ -2354,7 +2353,8 @@ On the first run in a project the account is granted:
   real folder: run `ssai sandbox revoke --all` once after updating, then change your OpenCode
   service's password (`opencode service set password`).
 
-  OpenCode's copy is kept by `ssai` and never copied back to your folder. It never contains the
+  OpenCode's copy is kept by `ssai`, in your profile (`run` refuses OpenCode when `XDG_CONFIG_HOME`
+  moves `ssai`'s files outside it, and says what to do), and never copied back to your folder. It never contains the
   service's password files, nor their backups or editor copies (any name with `service` and `.json`
   in it). A run that starts while no other sandboxed run is open first updates the copy from your
   folder (an `ssai sandbox exec` command waits until it is done); a run that starts beside another uses the copy as it is.
@@ -2392,8 +2392,9 @@ account's — Codex among them, so keep the skills Codex needs in `%USERPROFILE%
   access (a line counts the files as it goes). The grants stay between runs, so this is not repeated.
 - The folders above a grant are opened for the account alone (and listed, down to the project), so
   your profile's other files are never touched.
-- Revoking a project that holds another granted project inside it takes that folder's entries back
-  too; the inner project's next run grants them again.
+- A folder can serve several projects (a tool's folder, your profile). Revoking one project leaves
+  there only what the others need. On the revoked project's own folder, only the right to open or
+  list it can stay, for a project inside it.
 - An item in the project the grant does not reach — one that inherits nothing, or one whose access
   was set before the grant — is named on the first run
   ([When the agent cannot open a file](#when-the-agent-cannot-open-a-file)).
@@ -3202,6 +3203,9 @@ Afterwards:
   system install.
 - Each private gateway keeps its authority in a file of its own under
   `~/.config/streamscopeai/gateway-ca.d/`; installing from a gateway again replaces only its file.
+  `ssai` trusts that authority for that gateway only, never for another one. So install from the
+  address you sign in at, the portal's: `ssai` does not know that another address is the same gateway
+  before you signed in once.
 - When a gateway's certificate is not trusted, the error names that gateway and tells you to install
   from it again. A damaged file is warned about and left out: remove it, or re-run that gateway's
   installer.
@@ -3217,9 +3221,11 @@ Afterwards:
   trust of its own, and gives the sandbox account the file to read when it is in your profile.
 - `--ca-file` gives the client, for that run, the roots Windows trusts plus the file's; it changes
   nothing in Windows' own trust.
-- When your administrator allows an internal HTTPS host, the hosts its certificate authority
-  publishes revocation lists on must be allowed too: tools using Windows' own TLS (git, `curl.exe`,
-  .NET) fail when the revocation check cannot reach them.
+- In the Windows sandbox, Windows cannot fetch the lists of revoked certificates: it does not use
+  the run's proxy for them, so the firewall stops it, whatever your administrator allows. `ssai`
+  therefore tells the sandbox account's `curl.exe` to continue when a list cannot be read, as Git for
+  Windows does. A certificate that Windows already knows as revoked is still refused. A program that
+  insists on the list fails with `CRYPT_E_REVOCATION_OFFLINE`.
 - The installer uses Windows' proxy settings, signing in to a proxy with your Windows account.
 
 ### The Windows CLI's signature
@@ -3630,14 +3636,17 @@ Your access in the workspace Payments
 
 Models
   you have     Anthropic (claude-opus-5-6, claude-sonnet-5-6), Mistral (devstral)
+  not yet      Google (gemini-3-pro)
   to ask       ssai request model <name>
 
 MCP servers on the gateway
   you have     GitHub, Jira
+  not yet      Confluence
   to ask       ssai request server <name>
 
 AI clients
   you have     Claude Code, OpenCode
+  not yet      Crush, OpenAI Codex CLI
   to ask       ssai request client <name>
 
 Skills
@@ -3667,10 +3676,11 @@ Your limits
 | Line | What it says |
 |---|---|
 | **You have** (`you have`, `approved`) | what your workspace gives you |
+| **You can ask for** (`not yet`) | what your workspace does not have |
 | **On your own** (`on your own`) | what you may do without asking |
 | **Ask** (`to ask`) | how to ask for more |
 
-- By default, the page does not say what your workspace does **not** have. If something is missing, ask for it by name. The page cannot tell you whether the name exists. Your administrator can turn on a list of what is missing (**Not yet**).
+- After **You can ask for**, the page names what your workspace does **not** have. Choose **Ask for access**, and the form lets you choose one. Your administrator can hide the names: you then write the name yourself, and the page cannot tell you whether it exists.
 - A skill or a local server is asked for from the terminal, because `ssai` sends its files or its command.
 - Your limits are the ones for you alone. **Home** shows every limit that applies to you.
 
@@ -3684,7 +3694,7 @@ The message is the same for a model that nobody has. An MCP server that your wor
 
 ### Ask your administrator for access
 
-**The idea.** When something is missing, ask for it from the terminal, or with **Ask** on the portal's **My access** page. Your administrator sees exactly what you ask for, and the answer changes your workspace.
+**The idea.** When something is missing, ask for it from the terminal, or with **Ask for access** on the portal's **My access** page. One form asks for everything: choose what you need, then which one. For a skill or a local MCP server, it gives you the command to type. Your administrator sees exactly what you ask for, and the answer changes your workspace.
 
 **Example.** Your last run was refused a site, and your work needs it:
 
@@ -3707,11 +3717,11 @@ ssai request network downloads.example.com --reason "the build downloads its too
 
 `ssai` shows what it sends and asks you first. For a skill, its files are sent: a file that can hold passwords, such as `.env`, stops the request. For a server, the names of its variables are sent, never their values. In a script, add `--yes`.
 
-`ssai request` lists your requests in the current workspace, and the answers. `ssai request withdraw <number>` takes one back. The portal's **Access requests** page lists your requests in all your workspaces. An automation key cannot ask.
+`ssai request` lists your requests in the current workspace, and the answers. `ssai request withdraw <number>` takes one back. The portal's **My access** page lists your requests in all your workspaces, under **My requests**. An automation key cannot ask.
 
 **A limit** can also be answered by a manager of your workspace. The limits are `requests-per-minute`, `requests-per-minute-mcp`, `requests-per-minute-a2a`, `tokens-per-minute`, `daily-budget` and `monthly-budget`.
 
-**A key for a program.** An approval makes an account for the program. You then take its key in the portal, under **Access requests**, with **Take the key**:
+**A key for a program.** An approval makes an account for the program. You then take its key in the portal, on **My access**, with **Take the key**:
 
 - the key is shown **once**. Copy it to your pipeline's secrets before you close the window;
 - nobody else can take it, and your administrator does not see it;
@@ -3728,7 +3738,7 @@ ssai: your request for the skill pdf was declined: "use the one of the design te
 |---|---|
 | `ssai run`, `ssai sync` | one line for each new answer, only in a terminal. In a script nothing is said, and the answer stays new |
 | `ssai request` | every request and its answer |
-| the portal's **Home** | one line under **To do**, until you open **Access requests** |
+| the portal's **Home** | one line under **To do**, until you open **My access** |
 
 An answer that one of them showed you is not new any more for the others. What is approved applies from your next `ssai run`. A network profile that your administrator made for your request is one you choose: `ssai network list` shows it.
 

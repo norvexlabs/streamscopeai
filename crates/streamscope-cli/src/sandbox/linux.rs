@@ -14,7 +14,7 @@ use landlock::{
 };
 
 use super::scratch::ScratchDir;
-use super::allowlist::{self, dedup, learned_override_dirs, override_file_path, own_trees};
+use super::allowlist::{self, dedup, learned_override_dirs, Learned, override_file_path, own_trees};
 use super::state_dirs::{dir_touches_secret, secret_deny};
 use super::{LaunchSpec, SandboxPolicy};
 use crate::state::home_dir;
@@ -539,6 +539,15 @@ fn is_under_any(p: &Path, prefixes: &[PathBuf]) -> bool {
     prefixes.iter().any(|pre| p.starts_with(pre))
 }
 
+/// Where `path` really is: its deepest part that is there, resolved, and the rest as
+/// it is named (what a run made and removed again is gone by now).
+fn real_place(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|there| Some(std::fs::canonicalize(there).ok()?.join(path.strip_prefix(there).ok()?)))
+        // `join` of nothing leaves a `/` at the end, which `components` drops.
+        .map_or_else(|| path.to_path_buf(), |real| real.components().collect())
+}
+
 /// The directory a path observed in a learn pass would add to the profile
 /// ([`reduce_to_profile_dir`]), never one inside or above the CLI's own trees
 /// (`own`, [`own_trees`]): it would grant the CLI's cache (engine logs, other
@@ -562,35 +571,12 @@ pub fn apply_learned(spec: &LaunchSpec, scratch: &ScratchDir, record: &Path) -> 
         Err(_) => return Ok(()), // nothing recorded (no listener / no opens)
     };
 
-    // What the built-in policy already grants — don't re-record those.
+    // What the policy already grants — don't re-record those.
     let base = build_policy(spec, scratch.path())?;
-    let mut allowed: Vec<PathBuf> = base.fs_rw.clone();
-    allowed.extend(base.fs_ro.iter().cloned());
-    let deny = secret_deny(&home);
     let existing = learned_override_dirs(&home);
-    let own = own_trees(Some(scratch.root()));
+    let added = learn_from(&home, &observed, &base, &existing, &secret_deny(&home), &own_trees(Some(scratch.root())));
 
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    for line in observed.lines() {
-        let observed = Path::new(line.trim());
-        // A path the policy already grants needs nothing learned: one under a
-        // writable grant, or a file granted by name — whose reduction (a CA
-        // bundle in the user's `$TMPDIR` → that whole dir) would grant far
-        // more than it. A path inside a read-only tree may be a write, and
-        // is learned.
-        if is_under_any(observed, &base.fs_rw) || base.fs_ro.iter().any(|f| f == observed) {
-            continue;
-        }
-        let Some(dir) = learnable_dir(&home, observed, &own) else { continue };
-        if dir_touches_secret(&dir, &deny) || is_under_any(&dir, &allowed) || is_under_any(&dir, &existing) {
-            continue;
-        }
-        if !candidates.contains(&dir) {
-            candidates.push(dir);
-        }
-    }
-
-    if candidates.is_empty() {
+    if added == Learned::default() {
         crate::say!(ssai,
             "learning mode found nothing new — `{}` already runs under the built-in sandbox profile.",
             spec.command
@@ -598,31 +584,70 @@ pub fn apply_learned(spec: &LaunchSpec, scratch: &ScratchDir, record: &Path) -> 
         return Ok(());
     }
 
-    let mut merged = existing;
-    merged.extend(candidates.iter().cloned());
-    merged = dedup(merged);
-    write_override(&merged)?;
+    write_override(&merge_learned(existing, &added))?;
 
     crate::say!(ssai,
         "learning mode added {} path(s) to your sandbox profile:",
-        candidates.len()
+        added.rw.len() + added.ro.len()
     );
-    for d in &candidates {
+    for d in &added.rw {
         eprintln!("  + {}", d.display());
+    }
+    for d in &added.ro {
+        eprintln!("  + {} (read only)", d.display());
     }
     crate::say!(ssai, "`ssai run --sandbox native {}` will now allow them.", spec.command);
     Ok(())
 }
 
-/// Write the learned directory set to the profile file (creating the config
-/// directory). Stored as absolute paths under `fs_rw`.
-fn write_override(dirs: &[PathBuf]) -> Result<()> {
+/// The directories the `observed` record adds to what `base` grants, `existing`
+/// (what earlier passes taught, part of `base`) included: one a path was changed
+/// in is learned writable, even where it was learned read-only before; one that
+/// was only read, read-only. What is granted is told by where things really are, as the
+/// kernel does: the record names a path as the tool did, a grant may name its target.
+fn learn_from(home: &Path, observed: &str, base: &SandboxPolicy, existing: &Learned, deny: &[PathBuf], own: &[PathBuf]) -> Learned {
+    // What is read-only by the profiles stays so; what a pass taught may move.
+    let places = |dirs: &[PathBuf]| dirs.iter().map(|d| real_place(d)).collect::<Vec<PathBuf>>();
+    let fixed: Vec<PathBuf> = base.fs_ro.iter().filter(|p| !existing.ro.contains(p)).cloned().collect();
+    let (granted_rw, granted_ro, fixed) = (places(&base.fs_rw), places(&base.fs_ro), places(&fixed));
+    let (mut rw, mut ro) = (Vec::new(), Vec::new());
+    for (path, wrote) in observed.lines().filter_map(super::interposer::observed) {
+        // A path the policy already grants needs nothing learned: one under a
+        // writable grant, one read under a read-only grant, or a file granted
+        // by name — whose reduction (a CA bundle in the user's `$TMPDIR` → that
+        // whole dir) would grant far more than it.
+        let place = real_place(path);
+        if is_under_any(&place, &granted_rw) || fixed.contains(&place) || (!wrote && is_under_any(&place, &granted_ro)) {
+            continue;
+        }
+        let Some(dir) = learnable_dir(home, path, own) else { continue };
+        let place = real_place(&dir);
+        if dir_touches_secret(&dir, deny) || is_under_any(&place, &granted_rw) || is_under_any(&place, &fixed) {
+            continue;
+        }
+        if wrote { rw.push(dir) } else { ro.push(dir) }
+    }
+    let rw = dedup(rw);
+    ro.retain(|d| !is_under_any(d, &rw));
+    Learned { rw, ro: dedup(ro) }
+}
+
+/// `existing` with `added`: a directory now writable is no longer read-only.
+fn merge_learned(existing: Learned, added: &Learned) -> Learned {
+    let rw = dedup(existing.rw.into_iter().chain(added.rw.iter().cloned()).collect());
+    let ro = existing.ro.into_iter().chain(added.ro.iter().cloned()).filter(|d| !is_under_any(d, &rw)).collect();
+    Learned { ro: dedup(ro), rw }
+}
+
+/// Write the learned directories to the profile file (creating the config
+/// directory), as absolute paths under `fs_rw` and `fs_ro`.
+fn write_override(learned: &Learned) -> Result<()> {
     let path = override_file_path().context("resolve sandbox profile path")?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    let fs_rw: Vec<String> = dirs.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-    let doc = serde_json::json!({ "fs_rw": fs_rw });
+    let text = |dirs: &[PathBuf]| dirs.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<String>>();
+    let doc = serde_json::json!({ "fs_rw": text(&learned.rw), "fs_ro": text(&learned.ro) });
     let body = serde_json::to_vec_pretty(&doc).context("serialize sandbox profile")?;
     std::fs::write(&path, body).with_context(|| format!("write {}", path.display()))?;
     Ok(())
@@ -668,6 +693,63 @@ mod learn_tests {
         assert_eq!(learn("/home/u/.cache/some-tool/x"), Some(PathBuf::from("/home/u/.cache/some-tool")));
     }
 
+    /// What a pass only read is granted to be read; what it changed, to be
+    /// changed, and a later change moves a folder that was only read before.
+    #[test]
+    fn a_learn_pass_makes_writable_only_what_was_written() {
+        let home = Path::new("/home/u");
+        let p = |s: &str| home.join(s);
+        let policy = |ro: &[PathBuf]| SandboxPolicy {
+            fs_rw: vec![p(".granted")],
+            fs_ro: [vec![p(".local/bin"), p(".bundle/ca.pem")], ro.to_vec()].concat(),
+            ..serde_json::from_str("{\"net_connect\":[],\"fs_rw\":[],\"fs_ro\":[],\"fs_deny\":[]}").unwrap()
+        };
+        let learn = |observed: &str, existing: &Learned| learn_from(home, observed, &policy(&existing.ro), existing, &[], &[]);
+
+        let first = learn(
+            "r/home/u/.toolrc\nr/home/u/.both/config\nw/home/u/.both/cache\nr/home/u/.lib/a\nw/home/u/.granted/x\n\
+             r/home/u/.local/bin/x\nw/home/u/.bundle/ca.pem\nr/etc/passwd\n",
+            &Learned::default(),
+        );
+        assert_eq!(first, Learned { rw: vec![p(".both")], ro: vec![p(".lib"), p(".toolrc")] });
+        let merged = merge_learned(Learned { rw: vec![p(".old")], ro: vec![] }, &first);
+        assert_eq!(merged, Learned { rw: vec![p(".both"), p(".old")], ro: vec![p(".lib"), p(".toolrc")] }, "an earlier list stays writable");
+
+        assert_eq!(learn("r/home/u/.lib/b\n", &merged), Learned::default(), "read before: nothing new");
+        let again = learn("w/home/u/.lib/b\n", &merged);
+        assert_eq!(again, Learned { rw: vec![p(".lib")], ro: vec![] });
+        assert_eq!(merge_learned(merged, &again).ro, [p(".toolrc")]);
+    }
+
+    /// A grant names the real folder, the record the name the tool used: what lies
+    /// under the grant is granted, whichever way the tool went.
+    #[test]
+    fn a_learn_pass_teaches_nothing_about_what_is_granted_under_another_name() {
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("ss-learn-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for dir in ["real/code/proj/src", "real/lib/tool", "real/.new", "disk/work"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        let home = base.join("home");
+        std::os::unix::fs::symlink("real", &home).unwrap();
+        std::os::unix::fs::symlink(base.join("disk"), home.join("far")).unwrap();
+        let policy = SandboxPolicy {
+            fs_rw: vec![base.join("real/code/proj"), base.join("disk/work")],
+            fs_ro: vec![base.join("real/lib/tool")],
+            ..serde_json::from_str("{\"net_connect\":[],\"fs_rw\":[],\"fs_ro\":[],\"fs_deny\":[]}").unwrap()
+        };
+        let learn = |lines: &[(&str, &str)]| {
+            let record: String = lines.iter().map(|(how, p)| format!("{how}{}\n", home.join(p).display())).collect();
+            learn_from(&home, &record, &policy, &Learned::default(), &[], &[])
+        };
+        let granted = [("w", "code/proj/src/a.txt"), ("w", "code/proj/gone/b"), ("w", "far/work/c"), ("r", "lib/tool/x")];
+        assert_eq!(learn(&granted), Learned::default());
+        // Positive controls: beside the grants, and more than one of them gives.
+        assert_eq!(learn(&[("w", ".new/x")]), Learned { rw: vec![home.join(".new")], ro: vec![] });
+        assert_eq!(learn(&[("r", "code/other/x")]).ro.len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A read in a learn pass must not make the approved skills, or the
     /// settings of another client, writable in every later run.
     #[test]
@@ -675,7 +757,7 @@ mod learn_tests {
         let home = Path::new("/home/u");
         let learned = |p: &str| {
             let value = serde_json::json!({ "fs_rw": [p] });
-            (learnable_dir(home, Path::new(&format!("{p}/x")), &[]).is_some(), !allowlist::learned_from(home, &value).is_empty())
+            (learnable_dir(home, Path::new(&format!("{p}/x")), &[]).is_some(), allowlist::learned_from(home, &value) != Learned::default())
         };
         for p in ["/home/u/.agents", "/home/u/.agents/skills", "/home/u/.claude", "/home/u/.config/opencode", "/home/u/.config/git", "/home/u/.pi"] {
             assert_eq!(learned(p), (false, false), "{p}");
@@ -889,7 +971,7 @@ mod learn_tests {
             tool_clients: Vec::new(),
         };
         let agent = profiles::agent_for(&spec.command).unwrap();
-        create_state_dirs(&home, agent.state_dirs, &secret_deny(&home), Create::Dir);
+        create_state_dirs(&home, agent.state_dirs, agent.home_folders, &secret_deny(&home), Create::Dir);
         let policy = build_policy_in(&home, &spec, &home.join(".cache/streamscopeai/tmp/run")).unwrap();
         for dir in [".local/share/opencode", ".local/state/opencode", ".config/opencode", ".cache/opencode"] {
             let dir = home.join(dir);
@@ -954,7 +1036,7 @@ mod learn_tests {
         let learned = serde_json::json!({"fs_rw": [
             home.join(".local/share"), home.join(".local/share/claude/versions"), home.join(".tool"),
         ]});
-        assert_eq!(allowlist::learned_from(&home, &learned), [home.join(".tool")]);
+        assert_eq!(allowlist::learned_from(&home, &learned).rw, [home.join(".tool")]);
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -968,6 +1050,7 @@ mod learn_tests {
         static REVIEWER: profiles::AgentProfile = profiles::AgentProfile {
             names: &["reviewer"],
             state_dirs: &["~/.config/gh", "~/.reviewer"],
+            home_folders: &[],
             env: &[],
             engine: None,
             ui: None,

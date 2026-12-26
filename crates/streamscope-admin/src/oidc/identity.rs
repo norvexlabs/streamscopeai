@@ -43,6 +43,12 @@ pub struct VerifiedOidcIdentity {
     /// The person's Windows SID, when the provider states it ([`primary_sid`]).
     pub sid: Option<String>,
     pub issuer: String,
+    /// The client the provider named the person to; `None` when the caller that
+    /// states the identity does not say, which keeps the one stored with the link.
+    pub client_id: Option<String>,
+    /// When this sign-in began, which its session is issued at: a link that moves to
+    /// this person ends the sessions from before it.
+    pub signed_in_at: chrono::DateTime<chrono::Utc>,
     pub groups: Vec<String>,
 }
 
@@ -97,6 +103,45 @@ macro_rules! sid_refuses_sql {
     };
 }
 pub(crate) use sid_refuses_sql;
+
+/// Whether the link on the row of `admin_accounts` was made at another provider
+/// than `$issuer`, or by subject as another client than `$client`: an
+/// administrator changed the provider, or registered the gateway there again, and
+/// a provider may name everybody anew to each client (OpenID Connect Core 8.1).
+/// Such a link says nothing about who signs in now, so it counts as none.
+///
+/// A client that is not known, on the row or (NULL) at the sign-in, is no sign of
+/// a change. A SID is the same for every client, and may still show that this is
+/// somebody else at a provider that was only renamed ([`sid_refuses_sql`]).
+macro_rules! console_link_is_stale_sql {
+    ($issuer:literal, $client:literal, $sid:literal) => {
+        concat!(
+            "COALESCE((rtrim(admin_accounts.oidc_issuer, '/') <> rtrim(", $issuer, ", '/') AND NOT ",
+            $crate::oidc::identity::sid_refuses_sql!("admin_accounts", $issuer, $sid), ") \
+             OR (admin_accounts.oidc_sid IS NULL AND admin_accounts.oidc_client_id <> ", $client, "), false)"
+        )
+    };
+}
+
+/// What `sessions_valid_after` becomes when a sign-in links the row to a person: `$at`
+/// where the row was linked to somebody else, whose sessions must not go on in an
+/// account that is another person's now. As it was for the person it is linked to.
+macro_rules! sessions_after_link_sql {
+    ($same_issuer:literal, $sub:literal, $sid:literal, $at:literal) => {
+        concat!(
+            "CASE WHEN admin_accounts.oidc_sub <> '' AND NOT COALESCE(",
+            $crate::oidc::identity::linked_to_sql!("admin_accounts", $same_issuer, $sub, $sid),
+            ", false) THEN GREATEST(admin_accounts.sessions_valid_after, ", $at, ") \
+             ELSE admin_accounts.sessions_valid_after END"
+        )
+    };
+}
+
+/// The latest second whose sessions end when one that began at `signed_in_at` takes
+/// the account over: the one before, as `session_is_revoked` includes its bound.
+fn last_revoked_at(signed_in_at: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
+    signed_in_at - chrono::Duration::seconds(1)
+}
 
 pub use streamscope_core::auth::apps::PRIMARY_SID_CLAIM;
 
@@ -161,7 +206,13 @@ pub enum IdentitySource<'a> {
     /// An ID token this process verified against the tenant's configured
     /// issuer. The account is linked to the person on first sign-in and is
     /// recognised by [`PersonId`] afterwards.
-    Oidc(PersonId<'a>),
+    Oidc {
+        person: PersonId<'a>,
+        /// See [`VerifiedOidcIdentity::client_id`].
+        client_id: Option<&'a str>,
+        /// See [`VerifiedOidcIdentity::signed_in_at`].
+        signed_in_at: chrono::DateTime<chrono::Utc>,
+    },
     /// A reverse proxy in front of the deployment authenticated the request
     /// before it arrived (`AUTH_MODE=header`). There is no subject to bind to,
     /// so the account is found by email — the proxy is the authentication.
@@ -180,14 +231,14 @@ impl IdentitySource<'_> {
     /// forbids would refuse every header login on every deployment.
     fn required_auth_mode(self) -> Option<&'static str> {
         match self {
-            Self::Oidc(_) => Some("oidc"),
+            Self::Oidc { .. } => Some("oidc"),
             Self::ProxyHeader => None,
         }
     }
 
     fn auth_source_column(self) -> &'static str {
         match self {
-            Self::Oidc(_) => "oidc",
+            Self::Oidc { .. } => "oidc",
             Self::ProxyHeader => "header",
         }
     }
@@ -208,13 +259,17 @@ impl<'a> VerifiedOidcIdentity {
         ConsoleIdentity {
             email: &self.email,
             groups: &self.groups,
-            source: IdentitySource::Oidc(PersonId {
-                // As stated: the previous release compares it with the setting as
-                // typed. The lookups here ignore a trailing slash instead.
-                issuer: &self.issuer,
-                subject: &self.subject,
-                sid: self.sid.as_deref(),
-            }),
+            source: IdentitySource::Oidc {
+                person: PersonId {
+                    // As stated: the previous release compares it with the setting as
+                    // typed. The lookups here ignore a trailing slash instead.
+                    issuer: &self.issuer,
+                    subject: &self.subject,
+                    sid: self.sid.as_deref(),
+                },
+                client_id: self.client_id.as_deref(),
+                signed_in_at: self.signed_in_at,
+            },
             assurance: self.assurance,
         }
     }
@@ -242,7 +297,7 @@ pub async fn provision_admin(
     identity: &ConsoleIdentity<'_>,
 ) -> Result<AdminAccountResponse, ApiError> {
     let ConsoleIdentity { email, groups, source, assurance } = *identity;
-    if let IdentitySource::Oidc(person) = source {
+    if let IdentitySource::Oidc { person, .. } = source {
         require_usable_subject(person.subject)?;
     }
 
@@ -273,7 +328,7 @@ pub async fn provision_admin(
     }
 
     // --- Validate issuer against tenant's configured OIDC issuer URL. ---
-    if let IdentitySource::Oidc(PersonId { issuer, .. }) = source {
+    if let IdentitySource::Oidc { person: PersonId { issuer, .. }, .. } = source {
         let configured_issuer: Option<String> = sqlx::query_scalar(
             "SELECT oidc_issuer_url FROM tenant_auth_configs WHERE tenant_id = $1",
         )
@@ -307,7 +362,7 @@ pub async fn provision_admin(
     let email = normalized.as_str();
     crate::routes::require_address(email)?;
 
-    if let IdentitySource::Oidc(person) = source {
+    if let IdentitySource::Oidc { person, .. } = source {
         store_sid(db.conn(), person).await?;
     }
 
@@ -330,7 +385,7 @@ pub async fn provision_admin(
     // Disable would end when the person came back under an address that names no
     // account, which creates one.
     let linked = match source {
-        IdentitySource::Oidc(person) => sqlx::query_as::<_, LinkedAdmin>(concat!(
+        IdentitySource::Oidc { person, .. } => sqlx::query_as::<_, LinkedAdmin>(concat!(
             "SELECT ", admin_account_columns!(), ", revoked_by_group FROM admin_accounts \
              WHERE ", linked_to_sql!("admin_accounts", "rtrim(oidc_issuer, '/') = rtrim($1, '/')", "$2", "$3"),
             " ORDER BY oidc_sid NULLS LAST, oidc_issuer = $1 DESC LIMIT 1"
@@ -370,7 +425,8 @@ pub async fn provision_admin(
     // Under OIDC this is the one-time auto-link, guarded twice: the provider
     // must have verified the address, and the account must not be linked yet — so
     // an account that belongs to somebody else cannot be reached by asserting
-    // its address.
+    // its address. A link made at another provider, or as another client, is none
+    // (`console_link_is_stale_sql`).
     //
     // Header mode has **no** such guard, deliberately. There is no subject to
     // compare against: the proxy authenticated the request and email is the only
@@ -379,20 +435,24 @@ pub async fn provision_admin(
     // lock out every previously-linked admin the moment a tenant switched from
     // OIDC to header auth — refusing a legitimate operator with a message about
     // an identity mismatch that never happened.
-    let email_lookup_sql = match source {
-        IdentitySource::Oidc(_) => concat!(
-            "SELECT ", admin_account_columns!(), " FROM admin_accounts \
-             WHERE email = $1 AND is_active = true AND (oidc_sub IS NULL OR oidc_sub = '')"
-        ),
-        IdentitySource::ProxyHeader => concat!(
-            "SELECT ", admin_account_columns!(), " FROM admin_accounts WHERE email = $1 AND is_active = true"
-        ),
-    };
     let existing_account = match linked_account {
         Some(acct) => Some(acct),
         None if was_already_linked => None,
-        None if assurance.vouched_for() => sqlx::query_as::<_, AdminAccountResponse>(email_lookup_sql)
+        None if assurance.vouched_for() => match source {
+            IdentitySource::Oidc { person, client_id, .. } => sqlx::query_as::<_, AdminAccountResponse>(concat!(
+                "SELECT ", admin_account_columns!(), " FROM admin_accounts \
+                 WHERE email = $1 AND is_active = true AND (oidc_sub IS NULL OR oidc_sub = '' OR ",
+                console_link_is_stale_sql!("$2", "$3", "$4"), ")"
+            ))
             .bind(email)
+            .bind(person.issuer)
+            .bind(client_id)
+            .bind(person.sid),
+            IdentitySource::ProxyHeader => sqlx::query_as::<_, AdminAccountResponse>(concat!(
+                "SELECT ", admin_account_columns!(), " FROM admin_accounts WHERE email = $1 AND is_active = true"
+            ))
+            .bind(email),
+        }
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| {
@@ -457,6 +517,30 @@ pub async fn provision_admin(
         admin_group.as_deref(),
         readonly_group.as_deref(),
     );
+    // The address alone never moves a link: the provider must also say, by a console
+    // group, that this person belongs here, and the account gives them no more than
+    // that group does. So the last-administrator guard, which keeps a role the groups
+    // do not give, protects the link's owner and never whoever takes it over: refused,
+    // the account left as it is.
+    let moves_a_link = if let (IdentitySource::Oidc { .. }, false, Some(acct)) = (source, was_already_linked, &existing_account) {
+        sqlx::query_scalar::<_, bool>("SELECT COALESCE(oidc_sub, '') <> '' FROM admin_accounts WHERE id = $1")
+            .bind(acct.id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| {
+                tracing::error!("console provisioning link read: {e}");
+                crate::routes::db_read_error(&e, "account could not be checked")
+            })?
+    } else {
+        false
+    };
+    let link_held = || {
+        tracing::warn!(%email, "console provisioning: account linked at another provider or client, and the console groups do not give its role");
+        ApiError::forbidden("account already linked to different OIDC identity").code(ApiErrorCode::OidcIdentityConflict)
+    };
+    if moves_a_link && desired_role.is_none() {
+        return Err(link_held());
+    }
     let is_super = existing_account.as_ref().map(|a| a.is_super_admin).unwrap_or(false);
     let is_system = tenant_uuid == crate::db::tenant::TenantId::SYSTEM.as_uuid();
     // The last-admin guard protects only an account the count includes — on the
@@ -478,6 +562,9 @@ pub async fn provision_admin(
                         && guarded(acct)
                         && other_active_admins(&mut tx, tenant_uuid, acct.id).await? == 0 =>
                 {
+                    if moves_a_link {
+                        return Err(link_held());
+                    }
                     tracing::warn!(email = %acct.email, "oidc provisioning: keeping last active admin as Admin despite readonly group (lockout guard)");
                     AdminRole::Admin
                 }
@@ -562,10 +649,13 @@ pub async fn provision_admin(
     let super_to_apply = super_admin_to_apply(is_system, groups_configured, role_to_apply, is_super);
     let account = if let Some(acct) = existing_account {
         let result = match source {
-            IdentitySource::Oidc(person) => sqlx::query(concat!(
+            IdentitySource::Oidc { person, client_id, signed_in_at } => sqlx::query(concat!(
                 "UPDATE admin_accounts SET last_login = NOW(), oidc_sub = $2, oidc_sid = $3, oidc_issuer = $4, \
-                 auth_source = 'oidc', password_hash = NULL, role = $5, is_super_admin = $6 \
+                 auth_source = 'oidc', password_hash = NULL, role = $5, is_super_admin = $6, \
+                 oidc_client_id = CASE WHEN rtrim(oidc_issuer, '/') = rtrim($4, '/') THEN COALESCE($7, oidc_client_id) ELSE $7 END, \
+                 sessions_valid_after = ", sessions_after_link_sql!("rtrim(admin_accounts.oidc_issuer, '/') = rtrim($4, '/')", "$2", "$3", "$8"), " \
                  WHERE id = $1 AND (oidc_sub IS NULL OR oidc_sub = '' OR ",
+                console_link_is_stale_sql!("$4", "$7", "$3"), " OR ",
                 linked_to_sql!("admin_accounts", "rtrim(admin_accounts.oidc_issuer, '/') = rtrim($4, '/')", "$2", "$3"), ")"
             ))
             .bind(acct.id)
@@ -573,7 +663,9 @@ pub async fn provision_admin(
             .bind(person.sid)
             .bind(person.issuer)
             .bind(role_to_apply.as_str())
-            .bind(super_to_apply),
+            .bind(super_to_apply)
+            .bind(client_id)
+            .bind(last_revoked_at(signed_in_at)),
             IdentitySource::ProxyHeader => sqlx::query(
                 "UPDATE admin_accounts SET last_login = NOW(), \
                  auth_source = 'header', password_hash = NULL, role = $2, is_super_admin = $3 \
@@ -599,14 +691,14 @@ pub async fn provision_admin(
             tracing::warn!(email = %acct.email, "console provisioning: account already linked to a different identity");
             return Err(ApiError::forbidden("account already linked to different OIDC identity").code(ApiErrorCode::OidcIdentityConflict));
         }
-        if !was_already_linked && matches!(source, IdentitySource::Oidc(_)) {
+        if !was_already_linked && matches!(source, IdentitySource::Oidc { .. }) {
             tracing::info!(email = %acct.email, "oidc provisioning: auto-linked OIDC identity to existing admin account");
         }
         Some(AdminAccountResponse {
             last_login: Some(chrono::Utc::now()),
             role: role_to_apply.as_str().to_string(),
             is_super_admin: super_to_apply,
-            sso_linked: acct.sso_linked || matches!(source, IdentitySource::Oidc(_)),
+            sso_linked: acct.sso_linked || matches!(source, IdentitySource::Oidc { .. }),
             ..acct
         })
     } else {
@@ -618,18 +710,22 @@ pub async fn provision_admin(
         // linked to somebody else.
         let email = revoked_email.as_deref().unwrap_or(email);
         match source {
-            IdentitySource::Oidc(person) => sqlx::query_as::<_, AdminAccountResponse>(concat!(
-                "INSERT INTO admin_accounts (email, auth_source, oidc_sub, oidc_sid, oidc_issuer, role, tenant_id, last_login, is_super_admin) \
-                 VALUES ($1, 'oidc', $2, $3, $4, $5, $6, NOW(), $7) \
+            IdentitySource::Oidc { person, client_id, signed_in_at } => sqlx::query_as::<_, AdminAccountResponse>(concat!(
+                "INSERT INTO admin_accounts (email, auth_source, oidc_sub, oidc_sid, oidc_issuer, role, tenant_id, last_login, is_super_admin, oidc_client_id) \
+                 VALUES ($1, 'oidc', $2, $3, $4, $5, $6, NOW(), $7, $8) \
                  ON CONFLICT (tenant_id, email) DO UPDATE SET \
                     last_login = NOW(), oidc_sub = EXCLUDED.oidc_sub, oidc_sid = EXCLUDED.oidc_sid, \
                     oidc_issuer = EXCLUDED.oidc_issuer, \
+                    oidc_client_id = CASE WHEN rtrim(admin_accounts.oidc_issuer, '/') = rtrim(EXCLUDED.oidc_issuer, '/') \
+                        THEN COALESCE(EXCLUDED.oidc_client_id, admin_accounts.oidc_client_id) ELSE EXCLUDED.oidc_client_id END, \
                     auth_source = 'oidc', password_hash = NULL, role = EXCLUDED.role, is_super_admin = EXCLUDED.is_super_admin, \
-                    is_active = true, revoked_by_group = false \
+                    is_active = true, revoked_by_group = false, \
+                    sessions_valid_after = ", sessions_after_link_sql!("rtrim(admin_accounts.oidc_issuer, '/') = rtrim(EXCLUDED.oidc_issuer, '/')",
+                        "EXCLUDED.oidc_sub", "EXCLUDED.oidc_sid", "$9"), " \
                  WHERE (admin_accounts.oidc_sub IS NULL OR admin_accounts.oidc_sub = '' OR ",
-                // Any issuer: the address is the same too, so a renamed
-                // provider's administrators are not locked out.
-                linked_to_sql!("admin_accounts", "true", "EXCLUDED.oidc_sub", "EXCLUDED.oidc_sid"), ") \
+                console_link_is_stale_sql!("EXCLUDED.oidc_issuer", "EXCLUDED.oidc_client_id", "EXCLUDED.oidc_sid"), " OR ",
+                linked_to_sql!("admin_accounts", "rtrim(admin_accounts.oidc_issuer, '/') = rtrim(EXCLUDED.oidc_issuer, '/')",
+                    "EXCLUDED.oidc_sub", "EXCLUDED.oidc_sid"), ") \
                    AND (admin_accounts.is_active OR admin_accounts.revoked_by_group) \
                  RETURNING ", admin_account_columns!()
             ))
@@ -639,7 +735,9 @@ pub async fn provision_admin(
             .bind(person.issuer)
             .bind(role_to_apply.as_str())
             .bind(tenant_uuid)
-            .bind(super_to_apply),
+            .bind(super_to_apply)
+            .bind(client_id)
+            .bind(last_revoked_at(signed_in_at)),
             IdentitySource::ProxyHeader => sqlx::query_as::<_, AdminAccountResponse>(concat!(
                 "INSERT INTO admin_accounts (email, auth_source, role, tenant_id, last_login, is_super_admin) \
                  VALUES ($1, 'header', $2, $3, NOW(), $4) \

@@ -103,9 +103,9 @@ pub async fn sign_in(
     let device_name = device_name.unwrap_or_else(default_device_name);
 
     let pair = if device {
-        device_login(&metadata, &device_name, to).await?
+        device_login(&origin, &metadata, &device_name, to).await?
     } else {
-        loopback_login(&metadata, &device_name, no_browser, to).await?
+        loopback_login(&origin, &metadata, &device_name, no_browser, to).await?
     };
 
     let email = jwt_claim(&pair.access_token, "email");
@@ -117,7 +117,7 @@ pub async fn sign_in(
     {
         drop(held);
         // The sign-in of now is kept, and this one ends unused.
-        if let Err(e) = api::revoke(&metadata.api_origin, &slug, &pair.refresh_token).await {
+        if let Err(e) = api::revoke(&metadata.api_origin, &origin, &slug, &pair.refresh_token).await {
             crate::ui::warn("", format_args!("the sign-in of {new} could not be ended ({e:#}); it ends by itself after 30 days"));
         }
         bail!(
@@ -143,7 +143,7 @@ pub async fn sign_in(
     // The sign-in this one replaces ends: left live, it would keep the keys of
     // this computer's tools, and revoking the new one would not reach them.
     if let Some(old) = replaced
-        && let Err(e) = api::revoke(&old.api_origin, &old.tenant_slug, &old.refresh_token).await
+        && let Err(e) = api::revoke(&old.api_origin, &old.origin, &old.tenant_slug, &old.refresh_token).await
     {
         crate::ui::warn("", format_args!("the previous sign-in of this computer could not be ended ({e:#}); it ends by itself after 30 days"));
     }
@@ -167,6 +167,7 @@ pub async fn sign_in(
 /// Loopback-PKCE grant. Falls back to the device grant when no local browser
 /// could be opened (and the user didn't explicitly ask for `--no-browser`).
 async fn loopback_login(
+    portal: &str,
     metadata: &api::ServerMetadata,
     device_name: &str,
     no_browser: bool,
@@ -198,13 +199,13 @@ async fn loopback_login(
         // Headless box: the loopback redirect only resolves on THIS machine,
         // so a printed URL can't complete from anywhere else — switch grants.
         tell!(to, "No browser available here — switching to device login.");
-        return device_login(metadata, device_name, to).await;
+        return device_login(portal, metadata, device_name, to).await;
     }
     tell!(to, "\n  {}\n", crate::ui::accent(&authorize_url));
     tell!(to, "Waiting for the login to complete…");
 
     let code = listener.receive_code(&state, &metadata.issuer).await?;
-    api::exchange_code(&metadata.token_endpoint, &code, &redirect_uri, &pkce.verifier)
+    api::exchange_code(portal, &metadata.token_endpoint, &code, &redirect_uri, &pkce.verifier)
         .await
         .context("token exchange failed")
 }
@@ -212,12 +213,13 @@ async fn loopback_login(
 /// RFC 8628 device grant: display the user code, poll the token endpoint
 /// until the user approves on the portal page (from any browser, anywhere).
 async fn device_login(
+    portal: &str,
     metadata: &api::ServerMetadata,
     device_name: &str,
     to: Tell,
 ) -> Result<api::TokenResponse> {
     let auth =
-        api::device_authorization(&metadata.device_authorization_endpoint, device_name).await?;
+        api::device_authorization(portal, &metadata.device_authorization_endpoint, device_name).await?;
     tell!(to, "On any device, open:\n\n  {}\n", crate::ui::accent(&auth.verification_uri));
     tell!(to, "and enter the code:    {}\n", crate::ui::accent(&auth.user_code).bold());
     tell!(to, "Waiting for approval…");
@@ -231,7 +233,7 @@ async fn device_login(
         if std::time::Instant::now() >= deadline {
             bail!("the device code expired before the login was approved — run `ssai login` again");
         }
-        match api::poll_device_token(&metadata.token_endpoint, &auth.device_code).await? {
+        match api::poll_device_token(portal, &metadata.token_endpoint, &auth.device_code).await? {
             api::DevicePoll::Token(pair) => return Ok(pair),
             api::DevicePoll::Pending => {}
             // RFC 8628 §3.5: add 5 seconds to the interval on slow_down.

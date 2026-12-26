@@ -17,9 +17,8 @@ dhat-heap = ["dep:dhat"]
 mimalloc.workspace = true
 pprof = { version = "0.15", features = ["flamegraph"], optional = true }
 dhat = { version = "0.3", optional = true }
-# The same build of the allocator `mimalloc` links (kept on its version), with
-# the `extended` API that declares `mi_collect`.
-libmimalloc-sys = { version = "0.1.49", features = ["extended"], optional = true }
+# The allocator `mimalloc` links, on its version, for `mi_collect`.
+libmimalloc-sys = { version = "3.7.3", optional = true }
 streamscope-core = { path = "../streamscope-core" }
 streamscope-mcp-auth = { path = "../streamscope-mcp-auth" }
 streamscope-edge-api = { path = "../streamscope-edge-api" }
@@ -57,6 +56,7 @@ thiserror = { workspace = true }
 rustix = { version = "1.1", features = ["process"] }
 
 [dev-dependencies]
+libmimalloc-sys = "3.7.3"
 proptest = "1"
 
 [lints]

@@ -161,6 +161,9 @@ pub struct ActivityEvent {
     pub tokens: i64,
     pub cost: f64,
     pub cost_currency: Option<String>,
+    /// The distinct codes of its audit badges, sorted; its session's alert is
+    /// `sessions[].alert_level`.
+    pub badge_codes: Vec<streamscope_core::audit::AuditBadgeCode>,
     /// The session id the client sent, which ties a call to its conversation.
     #[serde(skip)]
     pub(crate) client_session_id: Option<Uuid>,
@@ -218,6 +221,7 @@ impl ActivityEvent {
             tokens: 0,
             cost: 0.0,
             cost_currency: None,
+            badge_codes: Vec::new(),
             client_session_id: None,
             parent_request_id: None,
             program_request_id: None,
@@ -231,11 +235,13 @@ impl ActivityEvent {
 }
 
 /// A session the events name.
-#[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct ActivitySession {
     pub session_id: Uuid,
     /// The beginning of its first message; none for a session of calls alone.
     pub first_user_prompt: Option<String>,
+    /// Its expert alert, where the caller may see it.
+    pub alert_level: Option<streamscope_core::audit::AlertLevel>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

@@ -154,18 +154,21 @@ pub fn apply(record: &Path, account_sid: &str, root: &Path, aces: &[Ace], progre
     }
 }
 
-/// Remove every entry for the account (and the `OWNER RIGHTS` entries the
-/// grants added) from the paths `record` holds for the project `root`, or for
+/// Take the account's entries (and the `OWNER RIGHTS` entries the grants
+/// added) back from the paths `record` holds for the project `root`, or for
 /// every project when `root` is `None`, and drop them from it. A path another
 /// project still granted also holds (the profile folder, a client's config
-/// folder, a tool folder) keeps its entries: that project, maybe running now,
-/// needs them; revoking it too takes them back. The project's own folder is
-/// revoked whatever else records it. A path whose list cannot be
+/// folder, a tool folder) is left with exactly what those projects need of
+/// the access it holds ([`still_needed`]) — one of them may be running now —
+/// in the one write that takes the rest away. A path whose list cannot be
 /// read or written is named in a warning and stays in the record, so a later
-/// revoke tries it again; the rest are revoked all the same.
+/// revoke tries it again; the rest are revoked all the same. Returns the
+/// paths whose access was taken back, in whole or in part.
 pub fn revoke(record_file: &Path, account_sid: &str, root: Option<&Path>, progress: &Progress) -> Result<Vec<PathBuf>> {
     let account = Sid::parse(account_sid)?;
     let owner_rights = Sid::parse(OWNER_RIGHTS_SID)?;
+    // Held to the end: a run recording what it needs here waits, then finds
+    // the lists as this leaves them; one that recorded first is counted.
     let _lock = lock_record(record_file)?;
     let mut record = GrantRecord::load(record_file)?;
     let roots: Vec<String> = match root {
@@ -175,39 +178,34 @@ pub fn revoke(record_file: &Path, account_sid: &str, root: Option<&Path>, progre
     let mut revoked = Vec::new();
     for r in roots {
         let Some(paths) = record.projects.get(&r).cloned() else { continue };
-        let kept_by_others = |path: &str| {
-            let path = path.to_lowercase();
-            record
-                .projects
-                .iter()
-                .any(|(other, entries)| *other != r && entries.iter().any(|e| e.path.to_lowercase() == path))
-        };
         let mut failed = Vec::new();
         for entry in &paths {
-            // The project's own folder is always taken back: a project
-            // inside it records it too, to list it only.
-            if root.is_some() && entry.path.to_lowercase() != r && kept_by_others(&entry.path) {
-                continue;
-            }
+            let kept = if root.is_some() { still_needed(&record, &r, &entry.path) } else { Some(Vec::new()) };
+            let Some(kept) = kept else { continue };
             let path = Path::new(&entry.path);
             if std::fs::symlink_metadata(path).is_err() {
                 continue;
             }
-            let mut whom = vec![&account];
+            let kinds = |t: Trustee| kept.iter().filter(|n| n.0 == t).map(|n| n.1).collect::<Vec<Kind>>();
+            let mut whom = vec![(&account, kinds(Trustee::Account))];
             if entry.owner_rights {
-                whom.push(&owner_rights);
+                whom.push((&owner_rights, kinds(Trustee::OwnerRights)));
             }
-            if entry.inheritable {
+            // Copies of an inheritable entry this project alone needed may
+            // sit below, whatever the folder's own list says now.
+            let below = entry.inheritable && !entry.shares_what_is_inherited(&kept);
+            if below {
                 progress.phase(format!("Taking the sandbox's access back below {}", path.display()), None);
             }
             let done = Dacl::read(path)
                 .with_context(|| format!("read the access list of {}", path.display()))
                 .and_then(|dacl| {
-                    dacl.write_without(path, &whom, entry.inheritable, progress)
+                    dacl.write_only(path, &whom, below, progress)
                         .with_context(|| format!("revoke the sandbox account on {}", path.display()))
                 });
             match done {
-                Ok(()) => revoked.push(path.to_path_buf()),
+                Ok(written) if written || kept.is_empty() => revoked.push(path.to_path_buf()),
+                Ok(_) => {}
                 Err(e) => {
                     crate::ui::warn("", format_args!("{e:#}"));
                     failed.push(entry.clone());
@@ -222,6 +220,27 @@ pub fn revoke(record_file: &Path, account_sid: &str, root: Option<&Path>, progre
         record.save(record_file)?;
     }
     Ok(revoked)
+}
+
+/// What the projects of `record` other than `project` (a record's key) need
+/// on `path`; `None` when one holds the path without saying (recorded by an
+/// earlier `ssai`, until its next run): nothing there may then be taken
+/// away. On `project`'s own folder only the right to open or list it is ever
+/// needed (by a project inside it, a worktree of it): its files are taken
+/// back whatever else records them.
+fn still_needed(record: &GrantRecord, project: &str, path: &str) -> Option<Vec<Need>> {
+    let path = path.to_lowercase();
+    let own = path == project;
+    let mut out = Vec::new();
+    let others = record.projects.iter().filter(|(other, _)| *other != project).flat_map(|(_, paths)| paths);
+    for entry in others.filter(|e| e.path.to_lowercase() == path) {
+        match &entry.needs {
+            Some(needs) => out.extend(needs.iter().filter(|n| !own || matches!(n.1, Kind::OpenFolder | Kind::ListFolder))),
+            None if own => {}
+            None => return None,
+        }
+    }
+    Some(out)
 }
 
 /// Whether `record_file` still holds a grant (a revoke left one it could not
@@ -355,15 +374,7 @@ pub fn scan(root: &Path, account: Option<&str>, progress: &Progress) -> Result<S
 pub fn unprotect(items: &[PathBuf], me: &str, progress: &Progress) -> Result<Vec<(PathBuf, String)>> {
     let groups = not_private()?;
     let me = Sid::parse(me)?;
-    // SAFETY: `me` holds a valid SID.
-    let me_len = unsafe { GetLengthSid(me.0) };
-    let mine_len = 8 + me_len;
-    let mut mine = Vec::with_capacity(mine_len as usize);
-    mine.extend_from_slice(&[ACCESS_ALLOWED, 0]);
-    mine.extend_from_slice(&(mine_len as u16).to_le_bytes());
-    mine.extend_from_slice(&FULL_CONTROL.to_le_bytes());
-    // SAFETY: `me` holds a valid SID of `me_len` bytes.
-    mine.extend_from_slice(unsafe { std::slice::from_raw_parts(me.0.cast::<u8>(), me_len as usize) });
+    let mine = ace_bytes(ACCESS_ALLOWED, 0, FULL_CONTROL, &me);
     let mut refused = Vec::new();
     progress.phase("Turning inheritance back on", Some(items.len() as u64));
     for item in items {
@@ -374,7 +385,7 @@ pub fn unprotect(items: &[PathBuf], me: &str, progress: &Progress) -> Result<Vec
                 bail!("it has no access list");
             }
             let aces = dacl.aces()?;
-            let mut buf = AclBuf::with_room(&aces, mine_len)?;
+            let mut buf = AclBuf::with_room(&aces, mine.len() as u32)?;
             let mut holds_mine = false;
             for ace in aces {
                 // SAFETY: an entry of `dacl`, `AceSize` bytes long; an allowed
@@ -600,11 +611,8 @@ fn write_private_list(path: &Path, me: &str, account: &str, progress: &Progress)
     let aces = dacl.aces()?;
     let me = Sid::parse(me)?;
     let ours = [Sid::parse(account)?, Sid::parse(OWNER_RIGHTS_SID)?];
-    // SAFETY: `me` holds a valid SID.
-    let me_len = unsafe { GetLengthSid(me.0) };
-    // The developer's full-control entry: header, mask, SID.
-    let mine_len = 8 + me_len;
-    let mut buf = AclBuf::with_room(&aces, mine_len)?;
+    let mine = ace_bytes(ACCESS_ALLOWED, OBJECT_AND_CONTAINER_INHERIT as u8, FULL_CONTROL, &me);
+    let mut buf = AclBuf::with_room(&aces, mine.len() as u32)?;
     // Every entry is kept, made its own, in the order Windows keeps a list
     // (every deny before every allow, each in its order): the grant that
     // follows merges into it with `SetEntriesInAclW`, which orders it so or
@@ -655,12 +663,6 @@ fn write_private_list(path: &Path, me: &str, account: &str, progress: &Progress)
                 && EqualSid((&raw const entry.SidStart).cast_mut().cast(), me.0) != 0
         }
     });
-    let mut mine = Vec::with_capacity(mine_len as usize);
-    mine.extend_from_slice(&[ACCESS_ALLOWED, OBJECT_AND_CONTAINER_INHERIT as u8]);
-    mine.extend_from_slice(&(mine_len as u16).to_le_bytes());
-    mine.extend_from_slice(&FULL_CONTROL.to_le_bytes());
-    // SAFETY: `me` holds a valid SID of `me_len` bytes.
-    mine.extend_from_slice(unsafe { std::slice::from_raw_parts(me.0.cast::<u8>(), me_len as usize) });
     if !holds_mine {
         buf.push(&mine)?;
     }
@@ -804,14 +806,21 @@ fn not_private() -> Result<Vec<(Sid, &'static str)>> {
     BROAD_GROUPS.iter().chain(CREATORS.iter()).map(|(sid, name)| Ok((Sid::parse(sid)?, *name))).collect()
 }
 
+/// An allowed or denied entry (`ace_type`) for `sid`: header, mask, SID.
+fn ace_bytes(ace_type: u8, flags: u8, mask: u32, sid: &Sid) -> Vec<u8> {
+    // SAFETY: a `Sid` holds a valid SID, `GetLengthSid` bytes long.
+    let sid = unsafe { std::slice::from_raw_parts(sid.0.cast::<u8>(), GetLengthSid(sid.0) as usize) };
+    let mut out = vec![ace_type, flags];
+    out.extend_from_slice(&((8 + sid.len()) as u16).to_le_bytes());
+    out.extend_from_slice(&mask.to_le_bytes());
+    out.extend_from_slice(sid);
+    out
+}
+
 /// An access list being built, sized for a given set of entries.
 struct AclBuf(Vec<u32>);
 
 impl AclBuf {
-    fn for_entries(aces: &[*mut core::ffi::c_void]) -> Result<Self> {
-        Self::with_room(aces, 0)
-    }
-
     /// Sized for `aces` and `extra` more bytes of entries.
     fn with_room(aces: &[*mut core::ffi::c_void], extra: u32) -> Result<Self> {
         let mut size = std::mem::size_of::<ACL>() as u32 + extra;
@@ -842,6 +851,37 @@ impl AclBuf {
         }
         Ok(())
     }
+}
+
+/// Whether `path`, below a folder that gives the user `me` full control, is
+/// open to them as a new item there is: it inherits, denies nobody and gives
+/// `me` full control by name. Read from the list, never tried: a session with
+/// the backup right lists a folder that refuses the user, and one with less
+/// than full control may read it and still not change it. A list that may not
+/// be read is not open.
+pub fn open_to(path: &Path, me: &str) -> Result<bool> {
+    const INHERIT_ONLY: u8 = 0x8;
+    let me = Sid::parse(me)?;
+    let dacl = Dacl::read(path)?;
+    // No list at all gives everyone everything.
+    if dacl.acl.is_null() {
+        return Ok(true);
+    }
+    let (mut denies, mut gives) = (false, false);
+    for ace in dacl.aces()? {
+        // SAFETY: an entry of this list; an allowed and a denied entry share
+        // ACCESS_ALLOWED_ACE's layout, the SID at `SidStart`.
+        unsafe {
+            let header = &*ace.cast::<ACE_HEADER>();
+            denies |= header.AceType == ACCESS_DENIED;
+            if header.AceType == ACCESS_ALLOWED && header.AceFlags & INHERIT_ONLY == 0 {
+                let entry = &*ace.cast::<ACCESS_ALLOWED_ACE>();
+                gives |= entry.Mask & FULL_CONTROL == FULL_CONTROL
+                    && EqualSid((&raw const entry.SidStart).cast_mut().cast(), me.0) != 0;
+            }
+        }
+    }
+    Ok(!dacl.protected && !denies && gives)
 }
 
 /// A path's access list, owned (freed on drop).
@@ -990,48 +1030,100 @@ impl Dacl {
         })
     }
 
-    /// Write this list back to `path` without its explicit entries — allow
-    /// and deny alike — for any of `whom`. (`SetEntriesInAclW`'s revoke
-    /// removes allow entries only.) Written on the object alone when every
-    /// removed entry reached it alone, which is read from the entries
-    /// themselves; otherwise by name. When none is left to remove, nothing is
-    /// written — unless `was_inheritable` (the record says an inheritable
-    /// entry was granted here): then by name, taking back the inherited
-    /// copies an earlier write cut short left below a folder that no longer
-    /// holds the entry.
-    fn write_without(&self, path: &Path, whom: &[&Sid], was_inheritable: bool, progress: &Progress) -> Result<()> {
+    /// Write this list back to `path` with, for each of `whom`, only the
+    /// explicit entries of the kinds named beside it: a right as far as the
+    /// list holds it (this never grants), a deny whole. Every other entry
+    /// stays as it is. One write, so what is kept is never missing in
+    /// between and a run using it goes on. Written on the object alone when
+    /// no inheritable entry changes, by name otherwise; not at all when the
+    /// list holds just that — unless `below` asks for the write by name,
+    /// which takes back the copies of an entry an earlier write cut short
+    /// left on the items below. Returns whether it was written.
+    fn write_only(&self, path: &Path, whom: &[(&Sid, Vec<Kind>)], below: bool, progress: &Progress) -> Result<bool> {
         // No list at all grants everyone everything and names nobody: an
         // empty one written in its place would refuse everyone.
         if self.acl.is_null() {
-            return Ok(());
+            return Ok(false);
         }
-        let aces = self.aces()?;
-        let mut buf = AclBuf::for_entries(&aces)?;
-        let (mut dropped, mut inheritable) = (false, false);
-        for ace in aces {
+        // Rights by whom, entry type and flags: Windows merges the entries
+        // that share all three, so the two sides compare as it writes them.
+        type Rights = BTreeMap<(usize, u8, u8), u32>;
+        let mut want = Rights::new();
+        for (who, (_, kinds)) in whom.iter().enumerate() {
+            for kind in kinds {
+                let ace_type = if kind.is_deny() { ACCESS_DENIED } else { ACCESS_ALLOWED };
+                *want.entry((who, ace_type, kind.inheritance() as u8)).or_default() |= kind.mask();
+            }
+        }
+        let mut have = Rights::new();
+        let (mut own, mut inherited) = (Vec::new(), Vec::new());
+        for ace in self.aces()? {
             // SAFETY: an entry of this list; an allowed and a denied entry
-            // share ACCESS_ALLOWED_ACE's layout.
+            // share ACCESS_ALLOWED_ACE's layout, the SID at `SidStart`.
             unsafe {
                 let header = &*ace.cast::<ACE_HEADER>();
-                let explicit = u32::from(header.AceFlags) & INHERITED_ACE == 0;
-                let typed = header.AceType == ACCESS_ALLOWED || header.AceType == ACCESS_DENIED;
-                if explicit && typed {
-                    let sid = (&raw const (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast_mut().cast();
-                    if whom.iter().any(|w| EqualSid(sid, w.0) != 0) {
-                        dropped = true;
-                        inheritable |= u32::from(header.AceFlags) & OBJECT_AND_CONTAINER_INHERIT != 0;
+                if u32::from(header.AceFlags) & INHERITED_ACE != 0 {
+                    inherited.push(ace);
+                    continue;
+                }
+                if header.AceType == ACCESS_ALLOWED || header.AceType == ACCESS_DENIED {
+                    let entry = &*ace.cast::<ACCESS_ALLOWED_ACE>();
+                    let sid = (&raw const entry.SidStart).cast_mut().cast();
+                    if let Some(who) = whom.iter().position(|(w, _)| EqualSid(sid, w.0) != 0) {
+                        *have.entry((who, header.AceType, header.AceFlags)).or_default() |= entry.Mask;
                         continue;
                     }
                 }
-                buf.push(std::slice::from_raw_parts(ace.cast::<u8>(), usize::from(header.AceSize)))?;
+                own.push(ace);
             }
         }
-        if !dropped && !was_inheritable {
-            return Ok(());
+        // A right that is no longer there (its own project was revoked) is
+        // not given again; a deny is, whole.
+        want.retain(|rights, mask| {
+            if rights.1 == ACCESS_ALLOWED {
+                *mask &= have.get(rights).copied().unwrap_or(0);
+            }
+            *mask != 0
+        });
+        if have == want && !below {
+            return Ok(false);
         }
-        // A path granted an inheritable entry is rewritten by name whatever
-        // is removed now: copies of that entry may still sit below it.
-        self.store(path, buf.acl(), dropped && !inheritable && !was_inheritable, progress)
+        let inheritable = |rights: &Rights| {
+            let mut rights = rights.clone();
+            rights.retain(|(_, _, flags), _| u32::from(*flags) & OBJECT_AND_CONTAINER_INHERIT != 0);
+            rights
+        };
+        let local = !below && inheritable(&have) == inheritable(&want);
+        let made = |ace_type: u8| {
+            want.iter()
+                .filter(move |((_, t, _), _)| *t == ace_type)
+                .map(|((who, t, flags), mask)| ace_bytes(*t, *flags, *mask, whom[*who].0))
+                .collect::<Vec<_>>()
+        };
+        let (denies, allows) = (made(ACCESS_DENIED), made(ACCESS_ALLOWED));
+        let room: usize = denies.iter().chain(&allows).map(Vec::len).sum();
+        let held: Vec<_> = own.iter().chain(&inherited).copied().collect();
+        let mut buf = AclBuf::with_room(&held, room as u32)?;
+        // SAFETY: an entry of this list, `AceSize` bytes long.
+        let bytes = |ace: &*mut core::ffi::c_void| unsafe {
+            std::slice::from_raw_parts(ace.cast::<u8>(), usize::from((*ace.cast::<ACE_HEADER>()).AceSize))
+        };
+        // The order Windows keeps: a list's own denies, its own allows, then
+        // what it inherits.
+        for deny in &denies {
+            buf.push(deny)?;
+        }
+        for ace in &own {
+            buf.push(bytes(ace))?;
+        }
+        for allow in &allows {
+            buf.push(allow)?;
+        }
+        for ace in &inherited {
+            buf.push(bytes(ace))?;
+        }
+        self.store(path, buf.acl(), local, progress)?;
+        Ok(true)
     }
 
     /// Merge `entries` into this list and write it back to `path` — on the
@@ -1156,6 +1248,9 @@ struct GrantRecord {
     private_pending: std::collections::BTreeSet<String>,
 }
 
+/// One entry a project's grant needs on a path.
+type Need = (Trustee, Kind);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct GrantedPath {
     path: String,
@@ -1168,6 +1263,19 @@ struct GrantedPath {
     /// folder above a grant, which is never walked.
     #[serde(default)]
     inheritable: bool,
+    /// Every entry the project's runs wrote here: what the revoke of another
+    /// project leaves. `None` in a record of an `ssai` that did not keep
+    /// them, until the project's next run states its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    needs: Option<Vec<Need>>,
+}
+
+impl GrantedPath {
+    /// Whether every inheritable entry written here is among `kept`.
+    fn shares_what_is_inherited(&self, kept: &[Need]) -> bool {
+        let mut inherited = self.needs.iter().flatten().filter(|n| n.1.inheritance() != 0).peekable();
+        inherited.peek().is_some() && inherited.all(|n| kept.contains(n))
+    }
 }
 
 impl GrantRecord {
@@ -1220,14 +1328,16 @@ fn record_grants(file: &Path, root: &Path, aces: &[Ace]) -> Result<()> {
     let paths = record.projects.entry(key(root)).or_default();
     for ace in aces {
         let path = ace.path.to_string_lossy().into_owned();
-        let owner_rights = ace.trustee == Trustee::OwnerRights;
-        let inheritable = ace.kind.inheritance() != 0;
-        match paths.iter_mut().find(|p| p.path == path) {
-            Some(p) => {
-                p.owner_rights |= owner_rights;
-                p.inheritable |= inheritable;
-            }
-            None => paths.push(GrantedPath { path, owner_rights, inheritable }),
+        let at = paths.iter().position(|p| p.path == path).unwrap_or_else(|| {
+            paths.push(GrantedPath { path, owner_rights: false, inheritable: false, needs: None });
+            paths.len() - 1
+        });
+        let entry = &mut paths[at];
+        entry.owner_rights |= ace.trustee == Trustee::OwnerRights;
+        entry.inheritable |= ace.kind.inheritance() != 0;
+        let (need, needs) = ((ace.trustee, ace.kind), entry.needs.get_or_insert_default());
+        if !needs.contains(&need) {
+            needs.push(need);
         }
     }
     record.save(file)
@@ -1252,6 +1362,37 @@ mod tests {
             .unwrap();
         let sddl = String::from_utf8_lossy(&out.stdout).trim().to_string();
         format!("D:{}", sddl.split("D:").nth(1).unwrap_or("").split("S:").next().unwrap_or(""))
+    }
+
+    /// An item is open to the user by its list, whatever the session of the test
+    /// may do: one that inherits full control is; one that inherits nothing,
+    /// names others alone, gives less, gives it to what is below alone or
+    /// denies anybody is not.
+    #[test]
+    fn an_item_is_open_by_its_list() {
+        let me = crate::win_acl::current_user_sid().unwrap();
+        let dir = std::env::temp_dir().join(format!("ssai-open-to-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("new")).unwrap();
+        assert!(open_to(&dir.join("new"), &me).unwrap());
+        // Inherited entries (`ID`): a list without one is kept as protected.
+        let given = format!("(A;OICIID;FA;;;{me})");
+        for (name, open, sddl) in [
+            ("gives", true, format!("D:AI{given}(A;OICIID;FA;;;SY)")),
+            ("inherits-nothing", false, format!("D:P(A;OICI;FA;;;{me})")),
+            ("names-others", false, "D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)".into()),
+            ("gives-modify", false, format!("D:AI(A;OICIID;0x1301bf;;;{me})(A;OICIID;FA;;;SY)")),
+            ("gives-below-alone", false, format!("D:AI(A;OICIIOID;FA;;;{me})(A;OICIID;FA;;;SY)")),
+            ("denies-the-user", false, format!("D:AI(D;;0x1;;;{me}){given}")),
+            ("denies-everyone", false, format!("D:AI(D;;0x1;;;WD){given}")),
+        ] {
+            let folder = dir.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            set_file_sddl(&folder, &sddl);
+            assert_eq!(open_to(&folder, &me).unwrap(), open, "{name}");
+            set_file_sddl(&folder, &format!("D:AI{given}"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Give `file` exactly the list `sddl`, on the file alone.
@@ -1500,7 +1641,7 @@ mod tests {
     fn the_listing_names_each_project_and_keeps_what_a_revoke_left() {
         let record_dir = std::env::temp_dir().join(format!("ssai-acl-listing-record-{}", std::process::id()));
         let record = record_dir.join("grants.json");
-        let entry = |path: &str| GrantedPath { path: path.into(), owner_rights: false, inheritable: false };
+        let entry = |path: &str| GrantedPath { path: path.into(), owner_rights: false, inheritable: false, needs: None };
         let mut held = GrantRecord::default();
         held.projects.insert(r"c:\users\me\app".into(), vec![entry(r"C:\Users\me"), entry(r"C:\Users\Me\App"), entry(r"C:\Tools\ssai")]);
         held.projects.insert(r"c:\users\me\gone".into(), vec![entry(r"C:\Tools\aider")]);
@@ -1756,5 +1897,160 @@ mod tests {
         assert!(GrantRecord::load(&record).unwrap().projects.is_empty());
         let _ = std::fs::remove_dir_all(&record_dir);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A scratch folder holding `names`, a record beside it, both removed on
+    /// drop.
+    struct Shared {
+        base: PathBuf,
+        record: PathBuf,
+    }
+
+    /// The account of these tests: the built-in Guests group.
+    const GUESTS: &str = "S-1-5-32-546";
+
+    impl Shared {
+        fn new(name: &str, names: &[&str]) -> Self {
+            let base = std::env::temp_dir().join(format!("ssai-acl-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            for n in names {
+                std::fs::create_dir_all(base.join(n)).unwrap();
+            }
+            let record = std::env::temp_dir().join(format!("ssai-acl-{name}-record-{}", std::process::id())).join("grants.json");
+            Self { base, record }
+        }
+
+        fn grant(&self, root: &str, entries: &[(&str, Trustee, Kind)]) {
+            let aces: Vec<Ace> =
+                entries.iter().map(|(p, trustee, kind)| Ace { path: self.base.join(p), trustee: *trustee, kind: *kind }).collect();
+            apply(&self.record, GUESTS, &self.base.join(root), &aces, &Progress::silent()).unwrap();
+        }
+
+        fn revoke(&self, root: &str) -> Vec<PathBuf> {
+            revoke(&self.record, GUESTS, Some(&self.base.join(root)), &Progress::silent()).unwrap()
+        }
+
+        /// The Guests and `OWNER RIGHTS` entries of `name`, in the list's order.
+        fn held(&self, name: &str) -> Vec<String> {
+            let dacl = dacl_of(&self.base.join(name));
+            dacl.split_inclusive(')').filter_map(|a| a.find('(').map(|at| a[at..].to_string())).filter(|a| a.ends_with(";BG)") || a.ends_with(";OW)")).collect()
+        }
+
+        /// The record as an `ssai` that kept no needs wrote it.
+        fn forget_needs(&self) {
+            let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&self.record).unwrap()).unwrap();
+            for paths in doc["projects"].as_object_mut().unwrap().values_mut() {
+                for p in paths.as_array_mut().unwrap() {
+                    p.as_object_mut().unwrap().remove("needs");
+                }
+            }
+            std::fs::write(&self.record, serde_json::to_vec(&doc).unwrap()).unwrap();
+        }
+    }
+
+    impl Drop for Shared {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.record.parent().unwrap());
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    const OPENED: &str = "(A;;0x100080;;;BG)";
+    const LISTED: &str = "(A;;0x100081;;;BG)";
+    const MODIFIED: &str = "(A;OICI;0x1301bf;;;BG)";
+
+    /// A tool folder one project reads and another only opens, on the way
+    /// down: the first revoked, the folder opens and nothing below it is
+    /// read; another account's entries and the developer's stay as they were.
+    #[test]
+    fn a_shared_folder_is_left_with_what_the_other_project_needs() {
+        let s = Shared::new("needs", &["a", "b", "tool/bin"]);
+        let set = std::process::Command::new("icacls").arg(s.base.join("tool")).args(["/grant", "*S-1-5-32-551:(OI)(CI)R"]).output().unwrap();
+        assert!(set.status.success(), "{set:?}");
+        std::fs::write(s.base.join("tool/bin/f"), "x").unwrap();
+        let before = dacl_of(&s.base.join("tool"));
+        s.grant("a", &[("a", Trustee::Account, Kind::Modify), ("tool", Trustee::Account, Kind::ReadExecute)]);
+        s.grant("b", &[("b", Trustee::Account, Kind::Modify), ("tool", Trustee::Account, Kind::OpenFolder)]);
+        assert_eq!(s.held("tool/bin/f").len(), 1, "read by the first project");
+        assert_eq!(s.revoke("a"), [s.base.join("a"), s.base.join("tool")]);
+        assert_eq!(s.held("tool"), [OPENED]);
+        assert!(s.held("tool/bin").is_empty() && s.held("tool/bin/f").is_empty(), "{}", dacl_of(&s.base.join("tool/bin/f")));
+        assert_eq!(dacl_of(&s.base.join("tool")).replace(OPENED, ""), before);
+        s.revoke("b");
+        assert_eq!(dacl_of(&s.base.join("tool")), before);
+    }
+
+    /// The profile, listed for one project and opened for another: the first
+    /// revoked, it is opened only, and nothing below it is rewritten.
+    #[test]
+    fn a_listing_is_reduced_to_an_opening_on_the_folder_alone() {
+        let me = crate::win_acl::current_user_sid().unwrap();
+        let s = Shared::new("list", &["home/a", "home/b"]);
+        let beside = s.base.join("home/f");
+        std::fs::write(&beside, "x").unwrap();
+        s.grant("home/a", &[("home", Trustee::Account, Kind::ListFolder)]);
+        s.grant("home/b", &[("home", Trustee::Account, Kind::OpenFolder)]);
+        assert_eq!(s.held("home"), [LISTED]);
+        let marker = "(A;ID;FR;;;BO)";
+        set_file_sddl(&beside, &format!("D:AI(A;ID;FA;;;SY)(A;ID;FA;;;{me}){marker}"));
+        s.revoke("home/a");
+        assert_eq!(s.held("home"), [OPENED]);
+        assert!(dacl_of(&beside).contains(marker), "the revoke rewrote what is below");
+    }
+
+    /// A project folder another one inside it lists: revoked, it keeps the
+    /// listing alone, never a right to its files, whatever the other's
+    /// record says of it.
+    #[test]
+    fn a_revoked_project_keeps_the_listing_a_project_inside_it_needs() {
+        let s = Shared::new("inner", &["outer/in", "beside"]);
+        let own = |p: &'static str| [(p, Trustee::Account, Kind::Modify), (p, Trustee::OwnerRights, Kind::Modify), (p, Trustee::Account, Kind::DenyNode)];
+        s.grant("outer", &own("outer"));
+        s.grant("outer/in", &[&own("outer/in")[..], &[("outer", Trustee::Account, Kind::ListFolder)]].concat());
+        // One whose client keeps its files in that very folder.
+        s.grant("beside", &[("outer", Trustee::Account, Kind::Modify)]);
+        assert_eq!(s.held("outer").len(), 4, "{:?}", s.held("outer"));
+        s.revoke("outer");
+        assert_eq!(s.held("outer"), [LISTED]);
+        // The inner project's own grant is untouched.
+        assert_eq!(s.held("outer/in").iter().filter(|a| !a.contains("ID;")).count(), 3, "{:?}", s.held("outer/in"));
+        // Nor does a later revoke give it back to the one that records it.
+        s.revoke("outer/in");
+        assert!(s.held("outer").is_empty(), "{:?}", s.held("outer"));
+    }
+
+    /// Denies and `OWNER RIGHTS` follow the same rule: the other project's
+    /// stay, this one's go.
+    #[test]
+    fn a_shared_folders_denies_and_owner_rights_are_the_other_projects() {
+        let s = Shared::new("denies", &["a", "b", "git"]);
+        let git = |kinds: &[(Trustee, Kind)]| kinds.iter().map(|(t, k)| ("git", *t, *k)).collect::<Vec<_>>();
+        s.grant("a", &git(&[(Trustee::Account, Kind::Modify), (Trustee::OwnerRights, Kind::Modify), (Trustee::Account, Kind::DenyTree)]));
+        s.grant("b", &git(&[(Trustee::Account, Kind::Modify), (Trustee::Account, Kind::DenyNode)]));
+        s.revoke("a");
+        assert_eq!(s.held("git"), ["(D;;SD;;;BG)", MODIFIED]);
+        s.grant("a", &git(&[(Trustee::Account, Kind::Modify), (Trustee::OwnerRights, Kind::Modify)]));
+        s.revoke("b");
+        let mut left = s.held("git");
+        left.sort();
+        assert_eq!(left, [MODIFIED, "(A;OICI;0x1301bf;;;OW)"]);
+    }
+
+    /// A record that does not say what another project needs keeps that
+    /// folder's entries whole, until that project runs again.
+    #[test]
+    fn a_record_without_needs_keeps_a_shared_folder_whole_until_the_next_run() {
+        let s = Shared::new("older", &["a", "b", "tool"]);
+        let (reads, opens) = ([("tool", Trustee::Account, Kind::ReadExecute)], [("tool", Trustee::Account, Kind::OpenFolder)]);
+        s.grant("a", &reads);
+        s.grant("b", &opens);
+        s.forget_needs();
+        let whole = s.held("tool");
+        assert_eq!(s.revoke("a"), Vec::<PathBuf>::new());
+        assert_eq!(s.held("tool"), whole);
+        s.grant("a", &reads);
+        s.grant("b", &opens);
+        s.revoke("a");
+        assert_eq!(s.held("tool"), [OPENED]);
     }
 }

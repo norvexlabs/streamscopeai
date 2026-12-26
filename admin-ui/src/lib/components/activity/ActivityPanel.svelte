@@ -11,6 +11,8 @@
   import { usePagination } from '#lib/hooks.svelte.js';
   import { COLUMNS, type ColumnId } from '#lib/activity/columns.js';
   import { kindOf } from '#lib/activity/kinds.js';
+  import { BADGE_REGISTRY } from '#lib/badges.js';
+  import { SIGNALS, signalOf, type Signal } from '#lib/activity/signals.js';
   import { sessionNode, totalsOf, type Activity, type Ev, type NodeInfo } from '#lib/activity/model.js';
   import Icon from '#lib/components/Icon.svelte';
   import Pagination from '#lib/components/Pagination.svelte';
@@ -28,6 +30,8 @@
     apps: Map<string, { name?: string }>;
     pickedNodes: NodeInfo[];
     range: readonly [number, number] | null;
+    /** Something narrows what is listed: a pick, a range or a signal. */
+    narrowed: boolean;
     current: Ev | null;
     oncurrent: (e: Ev | null) => void;
     onunpick: (id: string) => void;
@@ -36,7 +40,10 @@
     startFrom: (n: NodeInfo) => string | null;
   }
 
-  let { plane, workspaceId, events, nodes, apps, pickedNodes, range, current, oncurrent, onunpick, onclearrange, startFrom }: Props = $props();
+  let { plane, workspaceId, events, nodes, apps, pickedNodes, range, narrowed, current, oncurrent, onunpick, onclearrange, startFrom }: Props = $props();
+
+  /** The signals a line shows: a failure has its own column, an alert is its session's. */
+  const MARKED: readonly Signal[] = ['guardrail', 'policy'];
 
   type Sort = 't' | 'latency' | 'tokens' | 'cost';
   /** The columns that say something here only when they differ from line to line. */
@@ -56,24 +63,34 @@
   const pager = usePagination({ limit: 50, list: { count: () => sorted.length } });
   const shown = $derived(sorted.slice(pager.offset, pager.offset + pager.limit));
   let list = $state<HTMLElement>();
+  let detail = $state<HTMLElement>();
   // A new selection or order reads from its top; a request opened from the
-  // timeline brings its own page and line into view.
+  // timeline brings its own page and line into view; one closed leaves the list
+  // where it is.
+  let listed: Ev[] | null = null;
   $effect(() => {
-    void sorted;
+    const same = listed === sorted;
+    listed = sorted;
     const id = current?.id;
+    if (!id && same) return;
     untrack(() => {
       const i = id ? sorted.findIndex((e) => e.id === id) : -1;
       pager.offset = i < 0 ? 0 : Math.floor(i / pager.limit) * pager.limit;
     });
     requestAnimationFrame(() => {
-      const line = id ? list?.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`) : null;
-      if (!list) return;
-      if (!line) return list.scrollTo({ top: 0 });
-      // The list alone moves, never the page around it.
-      const [box, at] = [list.getBoundingClientRect(), line.getBoundingClientRect()];
-      if (at.top < box.top + 30 || at.bottom > box.bottom) list.scrollTop += at.top - box.top - box.height / 2;
+      if (!id || !reveal(id)) list?.scrollTo({ top: 0 });
     });
   });
+  const lineOf = (id: string) => list?.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`);
+  /** Brings a request's line into view; false when this page has none. */
+  function reveal(id: string): boolean {
+    const line = lineOf(id);
+    if (!list || !line) return false;
+    // The list alone moves, never the page around it.
+    const [box, at] = [list.getBoundingClientRect(), line.getBoundingClientRect()];
+    if (at.top < box.top + 30 || at.bottom > box.bottom) list.scrollTop += at.top - box.top - box.height / 2;
+    return true;
+  }
 
   // The session whose conversation can open: the open request's, else the only
   // one picked. `linked` is one reached from inside a conversation.
@@ -90,11 +107,29 @@
     void [current?.id, pickedKey];
     untrack(() => (linked = null));
   });
+  /** Opens a row in the form that is shown, the request or its conversation;
+   *  the open row closes. */
   function show(e: Ev) {
-    side = 'request';
-    oncurrent(current?.id === e.id ? null : e);
+    if (current?.id === e.id) close();
+    else oncurrent(e);
+  }
+  // The open request's place in the list, and its neighbours there.
+  const place = $derived(current ? sorted.findIndex((e) => e.id === current.id) : -1);
+  const step = (by: 1 | -1) => sorted[place < 0 ? 0 : place + by] ?? null;
+  function escape(e: KeyboardEvent) {
+    // A dialog opened over the pane has its own Escape.
+    if (e.key !== 'Escape' || !open || e.defaultPrevented || document.querySelector('[role="dialog"]')) return;
+    close();
   }
   function close() {
+    // The keyboard goes back to the line that was open.
+    const id = current?.id;
+    if (id)
+      requestAnimationFrame(() => {
+        lineOf(id)?.querySelector('button')?.focus({ preventScroll: true });
+        // The list is lower without the pane beside it.
+        reveal(id);
+      });
     side = 'request';
     linked = null;
     oncurrent(null);
@@ -116,13 +151,19 @@
   </th>
 {/snippet}
 
+{#snippet go(label: string, icon: 'chevronLeft' | 'chevronRight', to: Ev | null)}
+  <button type="button" class="rounded-sm p-0.5 hover:bg-(--bg-elevated) disabled:opacity-30" aria-label={label} title={label} disabled={!to} onclick={() => to && oncurrent(to)}><Icon name={icon} size="xs" tone="neutral" /></button>
+{/snippet}
+
 {#snippet remove(label: string, onclick: () => void)}
   <button type="button" class="shrink-0 text-(--text-secondary) hover:text-(--text-primary)" aria-label={label} {onclick}><Icon name="close" size="xs" tone="neutral" /></button>
 {/snippet}
 
+<svelte:window onkeydown={escape} />
+
 <section class="flex min-h-0 flex-col {open ? 'h-[70vh]' : 'max-h-[60vh]'}" aria-label={m.activity_data_selected()} data-testid="activity-data">
   <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-(--border) px-4 py-2 text-xs">
-    <h2 class="text-sm font-semibold">{pickedNodes.length || range ? m.activity_data_selected() : m.activity_data_all()}</h2>
+    <h2 class="text-sm font-semibold">{narrowed ? m.activity_data_selected() : m.activity_data_all()}</h2>
     <span class="text-(--text-secondary)">
       <span data-testid="activity-requests" data-count={totals.requests}>{requests}</span> ·
       <span class={{ 'text-(--error)': totals.failed }}>{m.activity_failed_count({ count: totals.failed.toLocaleString() })}</span> ·
@@ -180,6 +221,12 @@
                   <!-- The row's click is this button's too: its own bubbles to it. -->
                   <button type="button" class="flex w-full items-center gap-1.5 text-left" aria-pressed={current?.id === e.id}>
                     <i class="inline-block h-2 w-2 shrink-0 rounded-sm" style:background={kindOf(e.kind).color}></i><span class="truncate" title={e.title}>{e.title}</span>
+                    {#each MARKED as s (s)}
+                      {#if e.signals.has(s)}
+                        {const says = $derived(e.marks.filter((c) => signalOf(c) === s).map((c) => BADGE_REGISTRY[c].label).join(', '))}
+                        <span class="shrink-0" title={says} data-testid="activity-mark" data-signal={s}><Icon name={SIGNALS[s].icon} size="xs" tone="warning" /><span class="sr-only">{says}</span></span>
+                      {/if}
+                    {/each}
                   </button>
                 </td>
                 {#if open && e.failed}
@@ -214,12 +261,19 @@
           {/if}
           <span class="truncate font-medium" title={heading}>{heading}</span>
           {#if linked}<button type="button" class="shrink-0 {btn}" onclick={() => (linked = null)}>{m.activity_detail_back()}</button>{/if}
-          <span class="ml-auto">{@render remove(m.activity_detail_close(), close)}</span>
+          <span class="ml-auto flex shrink-0 items-center gap-1">
+            {#if current && sorted.length > 0 && !linked}
+              {@render go(m.activity_previous(), 'chevronLeft', place < 0 ? null : step(-1))}
+              <span class="font-mono text-(--text-secondary)" data-testid="activity-place">{place < 0 ? '–' : place + 1} / {sorted.length}</span>
+              {@render go(m.activity_next(), 'chevronRight', step(1))}
+            {/if}
+            {@render remove(m.activity_detail_close(), close)}
+          </span>
         </div>
-        <div class="min-h-0 flex-1 overflow-auto px-4 py-3">
+        <div bind:this={detail} class="min-h-0 flex-1 overflow-auto px-4 py-3">
           {#if conversing && session}
             {#key session}
-              <SessionView {plane} sessionId={session} exportAllowed={false} onopen={(id) => (linked = id)} />
+              <SessionView {plane} sessionId={session} exportAllowed={false} onopen={(id) => (linked = id)} currentRequest={linked ? undefined : current?.id} scroller={detail} />
             {/key}
           {:else if current}
             <ActivityDetail {plane} request={current} {apps} {workspaceId} />

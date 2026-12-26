@@ -378,31 +378,12 @@ pub async fn portal_auth(
             // throttle in its WHERE returns no row whenever the throttle
             // suppresses the write, which this caller reads as "not live" —
             // turning a stamp nobody needs into a 401 on a good token.
-            //
-            // The same write records what the CLI says it is (its version,
-            // OS and host, from the `User-Agent`), for the portal Home's
-            // "out of date" notice. A changed report is written at once, so
-            // the notice clears on the first call after `ssai update`; an
-            // unchanged one rides the throttle; a request without one keeps
-            // what was recorded.
-            let agent = req
-                .headers()
-                .get(axum::http::header::USER_AGENT)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_cli_agent);
             let _ = sqlx::query(
-                "UPDATE oauth_issued_tokens SET last_used_at = NOW(), \
-                        cli_version = COALESCE($2, cli_version), cli_os = COALESCE($3, cli_os), \
-                        cli_host = COALESCE($4, cli_host) \
+                "UPDATE oauth_issued_tokens SET last_used_at = NOW() \
                  WHERE jti = $1 AND surface = 'cli' \
-                   AND (last_used_at IS NULL OR last_used_at < NOW() - INTERVAL '60 seconds' \
-                        OR ($2::text IS NOT NULL \
-                            AND (cli_version, cli_os, cli_host) IS DISTINCT FROM ($2::text, $3::text, $4::text)))",
+                   AND (last_used_at IS NULL OR last_used_at < NOW() - INTERVAL '60 seconds')",
             )
             .bind(jti)
-            .bind(agent.as_ref().map(|a| a.version))
-            .bind(agent.as_ref().map(|a| a.os))
-            .bind(agent.as_ref().map(|a| a.host))
             .execute(db.conn())
             .await;
         }
@@ -445,25 +426,18 @@ pub async fn portal_auth(
 // The CLI's self-description
 // ---------------------------------------------------------------------------
 
-/// What an `ssai` CLI says about itself in its `User-Agent`:
-/// `ssai/<version> (<os>; <host>)`. Self-reported and never an authorisation
-/// input — it only names a host in the caller's own portal Home.
-pub(crate) struct CliAgent<'a> {
-    pub version: &'a str,
-    pub os: &'a str,
-    pub host: &'a str,
-}
-
-/// The longest version, OS and host name recorded (a DNS label is 63).
+/// The longest version, OS and host name read (a DNS label is 63).
 const CLI_VERSION_MAX: usize = 32;
 const CLI_OS_MAX: usize = 16;
 const CLI_HOST_MAX: usize = 63;
 
-/// Parses an `ssai` `User-Agent`, or `None` for any other client and for one
+/// The version an `ssai` CLI states in its `User-Agent`
+/// (`ssai/<version> (<os>; <host>)`), or `None` for any other client and for one
 /// whose parts are empty, too long or carry a character outside their set
 /// (version: ASCII alphanumerics and `.+-`; OS: lowercase alphanumerics and
-/// `_`; host: ASCII alphanumerics and `.-_`) — nothing unexpected is stored.
-pub(crate) fn parse_cli_agent(ua: &str) -> Option<CliAgent<'_>> {
+/// `_`; host: ASCII alphanumerics and `.-_`).
+/// Self-reported, and never an authorisation input.
+pub(crate) fn cli_agent_version(ua: &str) -> Option<&str> {
     let rest = ua.strip_prefix("ssai/")?;
     let (version, rest) = rest.split_once(" (")?;
     let inner = rest.strip_suffix(')')?;
@@ -472,7 +446,7 @@ pub(crate) fn parse_cli_agent(ua: &str) -> Option<CliAgent<'_>> {
     (ok(version, CLI_VERSION_MAX, |c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-'))
         && ok(os, CLI_OS_MAX, |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
         && ok(host, CLI_HOST_MAX, |c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
-    .then_some(CliAgent { version, os, host })
+    .then_some(version)
 }
 
 // ---------------------------------------------------------------------------
@@ -1059,28 +1033,18 @@ mod provision_fence_tests {
         assert!(!provision_scope_allows(&Method::GET, "/auth/me"));
     }
 
-    fn parts(ua: &str) -> Option<(&str, &str, &str)> {
-        parse_cli_agent(ua).map(|a| (a.version, a.os, a.host))
-    }
-
     #[test]
-    fn a_cli_user_agent_names_its_version_os_and_host() {
-        assert_eq!(
-            parts("ssai/2026.11.9 (linux; build-01)"),
-            Some(("2026.11.9", "linux", "build-01"))
-        );
-        assert_eq!(
-            parts("ssai/2026.11.30 (macos; Dev-MacBook_Pro.lan)"),
-            Some(("2026.11.30", "macos", "Dev-MacBook_Pro.lan"))
-        );
-        // The longest parts still recorded.
+    fn a_cli_user_agent_names_its_version() {
+        assert_eq!(cli_agent_version("ssai/2026.11.9 (linux; build-01)"), Some("2026.11.9"));
+        assert_eq!(cli_agent_version("ssai/2026.11.30 (macos; Dev-MacBook_Pro.lan)"), Some("2026.11.30"));
+        // The longest parts still read.
         let host = "h".repeat(CLI_HOST_MAX);
         let ua = format!("ssai/{} ({}; {host})", "1".repeat(CLI_VERSION_MAX), "o".repeat(CLI_OS_MAX));
-        assert!(parse_cli_agent(&ua).is_some());
+        assert!(cli_agent_version(&ua).is_some());
     }
 
     #[test]
-    fn anything_but_a_well_formed_cli_user_agent_records_nothing() {
+    fn anything_but_a_well_formed_cli_user_agent_names_no_version() {
         for ua in [
             "",
             "curl/8.5.0",
@@ -1098,14 +1062,14 @@ mod provision_fence_tests {
             "ssai/2026 11 (linux; box)",
             "ssai/2026.11.9 (linux; bôx)",
         ] {
-            assert_eq!(parts(ua), None, "{ua:?}");
+            assert_eq!(cli_agent_version(ua), None, "{ua:?}");
         }
         // One past each length.
         let too_long_host = format!("ssai/1 (linux; {})", "h".repeat(CLI_HOST_MAX + 1));
         let too_long_os = format!("ssai/1 ({}; box)", "o".repeat(CLI_OS_MAX + 1));
         let too_long_version = format!("ssai/{} (linux; box)", "1".repeat(CLI_VERSION_MAX + 1));
         for ua in [too_long_host, too_long_os, too_long_version] {
-            assert_eq!(parts(&ua), None, "{ua:?}");
+            assert_eq!(cli_agent_version(&ua), None, "{ua:?}");
         }
     }
 

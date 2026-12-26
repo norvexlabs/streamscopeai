@@ -41,7 +41,7 @@ pub async fn open(selector: Option<&str>) -> Result<ActiveSession> {
         refresh_entry(&mut hosts, &key, &mut entry).await?;
     }
 
-    let api = ApiClient::new(&entry.api_origin, &entry.access_token)?;
+    let api = ApiClient::new(&entry.api_origin, &entry.origin, &entry.access_token)?;
     Ok(ActiveSession { key, api, ci: false })
 }
 
@@ -81,7 +81,7 @@ async fn open_ci(selector: Option<&str>, ak: &str) -> Result<ActiveSession> {
     };
     crate::ui::detail("", format_args!("CI mode: signing in with STREAMSCOPE_AK at {api_origin}"));
     let key = crate::state::host_key(&origin, slug.as_deref().unwrap_or("ak"));
-    let api = ApiClient::new(&api_origin, ak)?;
+    let api = ApiClient::new(&api_origin, &origin, ak)?;
     Ok(ActiveSession { key, api, ci: true })
 }
 
@@ -115,7 +115,7 @@ pub async fn refresh_entry(
     if is_fresh(entry) {
         return Ok(());
     }
-    let pair = api::refresh(&entry.api_origin, &entry.tenant_slug, &entry.refresh_token)
+    let pair = api::refresh(&entry.api_origin, &entry.origin, &entry.tenant_slug, &entry.refresh_token)
         .await
         .map_err(|e| {
             anyhow::Error::new(crate::AuthRequired(format!(

@@ -20,9 +20,11 @@
     expand: { open: boolean; toggle: () => void };
     onbadge?: (code: BadgeCode) => void;
     filtered?: readonly string[];
+    /** Keep the place of the explorer's link, which each session of the run has. */
+    explorePlace?: boolean;
   }
 
-  let { session, run, group, appName, selfScoped = false, expand, onbadge, filtered }: Props = $props();
+  let { session, run, group, appName, selfScoped = false, expand, onbadge, filtered, explorePlace = false }: Props = $props();
 </script>
 
 <div data-testid="run-row" data-run={run.run_id}>
@@ -35,6 +37,7 @@
     tokens={group.total_tokens}
     spend={group.spend?.amount === 0 && group.badge_codes.includes('unpriced') ? undefined : (group.spend ?? null)}
     at={group.last_timestamp}
+    explore={explorePlace ? null : undefined}
   >
     {#snippet meta()}
       {#if !selfScoped}<span class="truncate">{session.user_email || session.user_id?.slice(0, 8) || m.session_row_unknown()}</span>{/if}

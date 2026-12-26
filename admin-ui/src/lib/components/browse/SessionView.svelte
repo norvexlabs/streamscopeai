@@ -7,7 +7,7 @@
   // findings only where its workspace's profile shows them — otherwise the
   // alert chips and banner below render nothing.
   import FormError from '#lib/components/forms/FormError.svelte';
-  import { onMount, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import type { ConversationResponse, CrossSessionIssue, LinkedSessionsResponse } from '#lib/api-types.js';
@@ -18,8 +18,7 @@
   import { toast } from '#lib/toast.svelte.js';
   import { onRefresh } from '#lib/hooks.svelte.js';
   import { scopeHref } from '#lib/tenant.js';
-  import { activityOfSession, sessionsHref } from '#lib/deeplinks.js';
-  import { pageHidden } from '#lib/portalPages.svelte.js';
+  import { sessionsHref } from '#lib/deeplinks.js';
   import { formatDateTime, formatDuration, formatTimeSpan, formatTokens, formatSpend, formatTimeAgo, parseAlertLines } from '#lib/formatters.js';
   import { setPortalWorkspace, setSelfScoped, sessionHref } from '#lib/selfScoped.js';
   import SegmentedControl from '#lib/components/forms/SegmentedControl.svelte';
@@ -50,9 +49,13 @@
     /** Set where the view is embedded in another page: a linked session opens
      *  through it, and the links that leave for a page of their own are gone. */
     onopen?: (sessionId: string) => void;
+    /** The request open beside this view: its row is marked and brought to the
+     *  top of `scroller`, the box this view scrolls in. */
+    currentRequest?: string;
+    scroller?: HTMLElement;
   }
 
-  let { plane, sessionId, exportAllowed, onopen }: Props = $props();
+  let { plane, sessionId, exportAllowed, onopen, currentRequest, scroller }: Props = $props();
 
   // svelte-ignore state_referenced_locally
   const p = plane;
@@ -108,15 +111,6 @@
     void goto(sessionHref(slug, page.url.pathname, targetSessionId, viewedWorkspace()));
   }
 
-  /** The activity explorer around this session, or around one request of it;
-   *  `null` where the explorer is hidden for the viewer, or shows this view. */
-  function exploreHref(request?: { id: string; at: string | null | undefined }): string | null {
-    if (!conversation || onopen || pageHidden('activity', page.data)) return null;
-    const href = activityOfSession(conversation, p.activity, { workspaceId: viewedWorkspace(), request });
-    return href && scopeHref(slug, page.url.pathname, href);
-  }
-  const exploreSession = $derived(exploreHref());
-
   /** Whether any turn carries a transform with something to compare. */
   const hasTransformData = $derived.by(() => {
     if (!conversation?.events) return false;
@@ -152,6 +146,17 @@
         pendingScrollTarget = null;
         setTimeout(() => document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 150);
       }
+    });
+  });
+
+  // Once loaded, and at each other request; a refresh moves nothing. The box
+  // alone scrolls, never the page around it.
+  $effect(() => {
+    const [id, box] = [currentRequest, scroller];
+    if (!id || !box || loading) return;
+    void tick().then(() => {
+      const row = box.querySelector(`[data-requests~="${CSS.escape(id)}"]`);
+      if (row) box.scrollTop += row.getBoundingClientRect().top - box.getBoundingClientRect().top - 12;
     });
   });
 
@@ -266,12 +271,6 @@
             { value: 'rendered', label: m.browse_session_rendered() },
             { value: 'raw', label: m.browse_session_raw() },
           ]} />
-        {#if exploreSession}
-          <a href={exploreSession} class="inline-flex items-center gap-1.5 rounded-lg border border-(--border) px-2.5 py-1 text-xs text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors" data-testid="session-explore">
-            <Icon name="compass" size="sm" tone="neutral" />
-            {m.activity_open()}
-          </a>
-        {/if}
         {#if exportAllowed}
           <button
             type="button"
@@ -469,11 +468,11 @@
       {renderMode}
       {viewMode}
       {showPrior}
+      {currentRequest}
       selfScoped={p.portal}
       ondiff={(d) => (diff = d)}
       webSearches={webSearchesByRequest}
       onLoadWeb={loadWebCalls}
-      exploreOf={(id, at) => exploreHref({ id, at })}
     />
 
     <div class="card max-w-full mt-6 px-6 py-3">

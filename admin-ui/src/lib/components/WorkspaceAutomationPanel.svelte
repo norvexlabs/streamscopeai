@@ -11,7 +11,9 @@
    * the resource, keys are a sub-resource. Reuses the shared reveal-once modal so
    * the "save it now" UX matches everywhere a key is minted.
    */
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import type { WsAutomationAccount, WsAutomationKeyItem } from '#lib/api-types.js';
+  import { m } from '#lib/paraglide/messages.js';
   import { portalApi } from '#lib/portal-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import { formatTimeAgo, formatDateTime } from '#lib/formatters.js';
@@ -104,7 +106,7 @@
       body: { name: newName.trim() },
     });
     if (error) {
-      createError = extractError(error, 'Failed to create automation account');
+      createError = extractError(error, m.automation_err_create());
     } else {
       showCreate = false;
       newName = '';
@@ -126,7 +128,7 @@
       },
     );
     if (error || !data) {
-      mintError = extractError(error, 'Failed to mint key');
+      mintError = extractError(error, m.automation_err_key());
     } else {
       showMint = false;
       keyName = '';
@@ -144,9 +146,9 @@
       '/api/v1/portal/workspaces/{id}/automation-accounts/{said}/keys/{key_id}/actions/revoke',
       { params: { path: { id: workspaceId, said: target.saId, key_id: target.key.id } } },
     );
-    if (error) toast.error(extractError(error, 'Failed to revoke key'));
+    if (error) toast.error(extractError(error, m.automation_err_revoke_key()));
     else {
-      toast.success('Key revoked.');
+      toast.success(m.automation_key_revoked());
       await Promise.all([loadKeys(target.saId), loadAccounts()]);
     }
   }
@@ -159,9 +161,9 @@
       '/api/v1/portal/workspaces/{id}/automation-accounts/{said}/actions/revoke',
       { params: { path: { id: workspaceId, said: acct.id } } },
     );
-    if (error) toast.error(extractError(error, 'Failed to remove account'));
+    if (error) toast.error(extractError(error, m.automation_err_revoke_account()));
     else {
-      toast.success('Automation account removed from this workspace.');
+      toast.success(m.automation_account_removed());
       if (selectedId === acct.id) {
         selectedId = null;
         keys = [];
@@ -186,24 +188,22 @@
 <div class="card">
   <div class="flex items-center justify-between px-6 py-4 border-b border-(--border) gap-3">
     <div>
-      <h2 class="text-sm font-semibold text-(--text-primary)">Automation</h2>
+      <h2 class="text-sm font-semibold text-(--text-primary)">{m.automation_title()}</h2>
       <p class="text-xs text-(--text-secondary) mt-0.5">
-        Long-lived <code class="font-mono">ak-</code> keys for scripts &amp; agents. An account you make here acts
-        as a manager of this workspace; one made from a member's request acts as a plain member. Both keep
-        working after the person who made the key leaves.
+        {m.automation_intro_before()} <code class="font-mono">ak-</code> {m.automation_intro_after()}
       </p>
     </div>
     <button
       onclick={() => { newName = ''; createError = ''; showCreate = true; }}
       class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors shrink-0"
-    >+ New account</button>
+    >+ {m.automation_new_account()}</button>
   </div>
 
   {#if loading}
-    <div class="px-6 py-8 text-center text-xs text-(--text-secondary)">Loading…</div>
+    <div class="px-6 py-4"><Skeleton count={2} /></div>
   {:else if accounts.length === 0}
     <div class="px-6 py-8 text-center text-sm text-(--text-secondary)">
-      No automation accounts yet. Create one to issue <code class="font-mono">ak-</code> keys for this workspace.
+      {m.automation_empty_before()} <code class="font-mono">ak-</code> {m.automation_empty_after()}
     </div>
   {:else}
     <div class="divide-y divide-(--border)">
@@ -218,43 +218,43 @@
               <span class="block text-xs text-(--text-secondary) font-mono mt-0.5">{a.email}</span>
             </span>
             <span class="flex items-center gap-3 shrink-0">
-              <span class="text-xs text-(--text-secondary)">{a.active_keys} key{a.active_keys === 1 ? '' : 's'}</span>
+              <span class="text-xs text-(--text-secondary)">{a.active_keys === 1 ? m.automation_keys_one() : m.automation_keys_many({ count: a.active_keys })}</span>
               <button onclick={() => toggle(a.id)} aria-expanded={selectedId === a.id} class="text-xs text-(--accent) hover:underline">
-                {selectedId === a.id ? 'Hide keys' : 'Manage keys'}
+                {selectedId === a.id ? m.automation_keys_hide() : m.automation_keys_show()}
               </button>
-              <button onclick={() => (confirmRevokeAccount = a)} class="text-xs text-(--text-secondary) hover:text-(--error) transition-colors">Revoke</button>
+              <button onclick={() => (confirmRevokeAccount = a)} class="text-xs text-(--text-secondary) hover:text-(--error) transition-colors">{m.automation_revoke()}</button>
             </span>
           </div>
 
           {#if selectedId === a.id}
             <div class="mt-3 rounded-lg bg-(--bg-primary)/40 p-3">
               <div class="flex items-center justify-between mb-2">
-                <span class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">Keys</span>
+                <span class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">{m.automation_keys()}</span>
                 <button
                   onclick={() => { keyName = ''; keyExpiry = 'never'; mintError = ''; showMint = true; }}
                   class="px-2.5 py-1 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors"
-                >+ Mint key</button>
+                >+ {m.automation_new_key()}</button>
               </div>
               {#if keysLoading}
-                <div class="py-3 text-center text-xs text-(--text-secondary)">Loading…</div>
+                <Skeleton count={1} />
               {:else if keys.length === 0}
-                <div class="py-3 text-center text-xs text-(--text-secondary)">No keys yet. Mint one above.</div>
+                <div class="py-3 text-center text-xs text-(--text-secondary)">{m.automation_keys_empty()}</div>
               {:else}
                 <div class="space-y-1.5">
                   {#each keys as k (k.id)}
                     <div class="flex items-center justify-between px-3 py-2 rounded-lg bg-(--bg-card) border border-(--border) {k.revoked_at ? 'opacity-50' : ''}">
                       <span class="flex items-center gap-3 min-w-0">
-                        <span class="text-sm text-(--text-primary)">{k.name || '(unnamed)'}</span>
+                        <span class="text-sm text-(--text-primary)">{k.name || m.automation_unnamed()}</span>
                         <span class="font-mono text-xs text-(--text-secondary)">{k.key_prefix}…</span>
-                        {#if k.maker_left}<span class="text-[10px] text-(--warning)">{k.minted_by_email ?? 'The administrator who made it'} left: make a new key and revoke this one</span>{/if}
-                        <span class="text-[10px] text-(--text-tertiary)">used {k.last_used_at ? formatTimeAgo(k.last_used_at) : 'never'}{#if k.expires_at} · expires {formatDateTime(k.expires_at)}{/if}</span>
+                        {#if k.maker_left}<span class="text-[10px] text-(--warning)">{m.automation_maker_left({ who: k.minted_by_email ?? m.automation_maker_unknown() })}</span>{/if}
+                        <span class="text-[10px] text-(--text-tertiary)">{k.last_used_at ? m.automation_used({ ago: formatTimeAgo(k.last_used_at) }) : m.automation_never_used()}{#if k.expires_at} · {m.automation_expires({ date: formatDateTime(k.expires_at) })}{/if}</span>
                       </span>
                       <span class="flex items-center gap-3 shrink-0">
                         {#if keyLive(k)}
-                          <span class="px-2 py-0.5 text-[10px] rounded-full text-(--success) bg-(--success-bg)">Active</span>
-                          <button onclick={() => (confirmRevoke = { saId: a.id, key: k })} class="text-xs text-(--error) hover:underline">Revoke</button>
+                          <span class="px-2 py-0.5 text-[10px] rounded-full text-(--success) bg-(--success-bg)">{m.automation_status_active()}</span>
+                          <button onclick={() => (confirmRevoke = { saId: a.id, key: k })} class="text-xs text-(--error) hover:underline">{m.automation_revoke()}</button>
                         {:else}
-                          <span class="px-2 py-0.5 text-[10px] rounded-full text-(--error) bg-(--error-bg)">{k.revoked_at ? 'Revoked' : 'Expired'}</span>
+                          <span class="px-2 py-0.5 text-[10px] rounded-full text-(--error) bg-(--error-bg)">{k.revoked_at ? m.automation_status_revoked() : m.automation_status_expired()}</span>
                         {/if}
                       </span>
                     </div>
@@ -270,33 +270,33 @@
 </div>
 
 <!-- Create account modal -->
-<Modal open={showCreate} title="New automation account" onclose={() => (showCreate = false)} maxWidth="max-w-md">
+<Modal open={showCreate} title={m.automation_create_title()} onclose={() => (showCreate = false)} maxWidth="max-w-md">
   <div class="space-y-4">
-    <FormField label="Name *" help="A non-human identity (e.g. “CI bot”). It manages this workspace and owns the ak- keys you mint.">
+    <FormField label={m.automation_name()} help={m.automation_name_help()}>
       <TextInput bind:value={newName} placeholder="ci-bot" />
     </FormField>
     <FormError message={createError} />
     <div class="flex items-center justify-end gap-2">
-      <button onclick={() => (showCreate = false)} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) transition-colors">Cancel</button>
+      <button onclick={() => (showCreate = false)} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) transition-colors">{m.form_cancel()}</button>
       <button onclick={createAccount} disabled={creating || !newName.trim()} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) transition-opacity disabled:opacity-50">
-        {creating ? 'Creating…' : 'Create'}
+        {creating ? m.automation_creating() : m.automation_create()}
       </button>
     </div>
   </div>
 </Modal>
 
 <!-- Mint key modal -->
-<Modal open={showMint} title="Mint automation key" onclose={() => (showMint = false)} maxWidth="max-w-md">
+<Modal open={showMint} title={m.automation_key_title()} onclose={() => (showMint = false)} maxWidth="max-w-md">
   <div class="space-y-4">
-    <FormField label="Key name *">
+    <FormField label={m.automation_key_name()}>
       <TextInput bind:value={keyName} placeholder="ci-deploy" />
     </FormField>
     <ExpiryPicker bind:value={keyExpiry} />
     <FormError message={mintError} />
     <div class="flex items-center justify-end gap-2">
-      <button onclick={() => (showMint = false)} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) transition-colors">Cancel</button>
+      <button onclick={() => (showMint = false)} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) transition-colors">{m.form_cancel()}</button>
       <button onclick={mintKey} disabled={minting || !keyName.trim()} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) transition-opacity disabled:opacity-50">
-        {minting ? 'Creating…' : 'Create key'}
+        {minting ? m.automation_creating() : m.automation_key_create()}
       </button>
     </div>
   </div>
@@ -311,9 +311,9 @@
 
 <ConfirmDialog
   open={confirmRevoke !== null}
-  title="Revoke automation key"
-  message="Revoke this key? Anything using it stops working immediately. This cannot be undone."
-  confirmLabel="Revoke"
+  title={m.automation_revoke_key_title()}
+  message={m.automation_revoke_key_body()}
+  confirmLabel={m.automation_revoke()}
   destructive
   onconfirm={doRevokeKey}
   oncancel={() => (confirmRevoke = null)}
@@ -321,9 +321,9 @@
 
 <ConfirmDialog
   open={confirmRevokeAccount !== null}
-  title="Revoke automation account"
-  message="Revoke this account's workspace access? Its keys here are revoked and it leaves the workspace. This cannot be undone."
-  confirmLabel="Revoke"
+  title={m.automation_revoke_account_title()}
+  message={m.automation_revoke_account_body()}
+  confirmLabel={m.automation_revoke()}
   destructive
   onconfirm={doRevokeAccount}
   oncancel={() => (confirmRevokeAccount = null)}

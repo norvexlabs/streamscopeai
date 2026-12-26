@@ -202,6 +202,12 @@ pub enum ConversationEvent {
     Message {
         role: String,
         content: String,
+        /// Set when the client wrote this whole text of a user message, not the
+        /// person (its environment, an instructions file, its compaction): what
+        /// the console names its card by. Every other reader takes it as the
+        /// message it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_text: Option<streamscope_core::proxy::content::VolatileLabel>,
         #[serde(skip_serializing_if = "Option::is_none")]
         thinking: Option<String>,
         turn: i32,

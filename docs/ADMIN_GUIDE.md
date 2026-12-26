@@ -369,8 +369,8 @@ is refused. Dana's console access, keys, sessions and budget stay out of reach.
 | A linked person's address changes at the provider | They keep their account. Its address here stays the old one until you change it in **Accounts → Edit**. [Apps](#3c-apps-applications-your-people-already-sign-in-to) keep finding the person too. |
 | Another person signs in with the address of a linked account | Refused. |
 | Nobody is linked to the account yet | The first sign-in with its address links it. |
-| You change the **Issuer URL** | Every **portal** account is linked again by the next sign-in with its address. So first bring changed addresses up to date, and remove the accounts of people who left: their `ssai` and MCP sign-ins go with the account. **Console** accounts stay linked. They keep working only when the new provider gives people the same identifiers and addresses, and the person is in your **Admin Group** or **Read-only Group**. Otherwise their sign-in is refused until you choose **Unlink**. Accounts that use the Primary SID keep their link, on both, when the new URL is the same AD FS under another name: another person of the same Windows domain is refused, also with the same address. Add the **Primary SID** rule at the new address first: without it, AD FS sign-ins to these accounts are refused. Keep the [emergency invite](#a-platform-super-admin-system-tenant) at hand before such a change. The platform organization has no emergency invite: there, check both conditions before you save the new URL, and set an **Admin Group** if you have none. |
-| You change the **Client ID** | **Portal** accounts are linked again by address, as above, at every provider. **Console** accounts are refused only at a provider that names people anew for each client (Microsoft Entra ID, and AD FS without the **Primary SID** rule). Accounts that use the Primary SID keep their link, on both. |
+| You change the **Issuer URL** | Every account, **portal** and **console**, is linked again by the next sign-in with its address. So first bring changed addresses up to date, and remove the accounts of people who left: their `ssai` and MCP sign-ins go with the account. For a **console** account, the person must also be in your **Admin Group** or **Read-only Group**: otherwise their sign-in is refused. Add them to the group at your provider. The last active administrator must be in the **Admin Group**. When you have set no group, every such sign-in is refused until you choose **Unlink**, so set an **Admin Group** before you save the new URL. The first sign-in at the new URL ends the earlier console sessions of the account. Accounts that use the Primary SID keep their link, on both, when the new URL is the same AD FS under another name: another person of the same Windows domain is refused, also with the same address. Add the **Primary SID** rule at the new address first: without it, AD FS sign-ins to these accounts are refused. Keep the [emergency invite](#a-platform-super-admin-system-tenant) at hand before such a change. The platform organization has no emergency invite: there, check the addresses and the groups before you save the new URL, and set an **Admin Group** if you have none. |
+| You change the **Client ID** | Every account is linked again by address, as above, with the same condition for **console** accounts. Some providers (Microsoft Entra ID, and AD FS without the **Primary SID** rule) give each person a new identifier for each client, so the old link says nothing. Accounts that use the Primary SID keep their link, on both. |
 | An administrator disabled the account | Refused, also when the person's address changed. With AD FS, a new person who got the user name is refused too while the disabled account has no Primary SID: remove that account. |
 
 **To let a refused person in:**
@@ -3385,13 +3385,13 @@ At **Balanced**, `ssai run` tells you when a developer uses a network profile of
 
 On the card, choose **See the ones used**. The list is in **Configuration → Audit**, tab **Portal**, with the action `portal_network_profile.use`. To stop it, turn off **Show me the network profiles developers make** in the **Portal & clients** profile.
 
-#### Let developers see what they can ask for
+#### Choose whether developers see what they can ask for
 
-In the portal, **My access** shows each developer what they have, what they do alone, and what they ask for. At the start it does not say what the workspace does **not** have, because a name can reveal a project. It gives no number either: developers ask by name.
+In the portal, **My access** shows each developer what they have, what they do alone, and what they ask for. It names the models, MCP servers and AI clients that the workspace does **not** have, and developers choose from them in **Ask for access**.
+
+A name can reveal a project. To hide the names, turn off **Name what members can ask for** in the **Portal & clients** profile. **My access** then gives no name and no number, and developers ask by name.
 
 This is about the page. A developer who tries the address of an MCP server can still learn that it exists: the gateway answers `403` for one that the workspace does not have, and `401` for an address that nobody has.
-
-To show the names, turn on **Name what members can ask for** in the **Portal & clients** profile. **My access** then lists the models, MCP servers and AI clients that the workspace does not have, with an **Ask** link beside each.
 
 ### Access requests
 
@@ -3417,7 +3417,7 @@ A developer can ask for a name that does not exist here: nobody tells them. The 
 
 **Limits.** The request shows what the person has now, and what the whole workspace has. A manager of the workspace can answer it too, on **Members & limits**, but never for themselves or another manager, and never above the workspace's own limit.
 
-**Automation keys.** An approval makes the service account, not the key. The developer takes the key in the portal, under **Access requests**. It is shown to them once, and you never see it. Its days start at that moment. The account is a plain member of the workspace. It stays under **Service accounts** until you remove it.
+**Automation keys.** An approval makes the service account, not the key. The developer takes the key in the portal, on **My access**. It is shown to them once, and you never see it. Its days start at that moment. The account is a plain member of the workspace. It stays under **Service accounts** until you remove it.
 
 An approval of a model, an MCP server, a limit or an automation key concerns this workspace alone. An approval of the others changes the profile of the workspace. The request tells you which other workspaces use the same profile, because they get it too. **Decline** needs no change: the developer reads your message in `ssai request`, and a declined skill's files are deleted.
 
@@ -5590,7 +5590,7 @@ You always start from something, so the page has no menu entry. Open it from:
 | From | It starts at |
 |---|---|
 | A request in the **Audit Log** | The user of that request, around its time |
-| A session in **Sessions** | The user of that session, around its time |
+| A session in **Sessions**, with the compass at the end of its row | The user of that session, around its time |
 
 On the page:
 
@@ -5600,9 +5600,20 @@ On the page:
 2. **The timeline** has one bar for each request. Drag to pick a time range. A red bar is a request
    that failed for good. One that was served on a retry, or that the client stopped, keeps its own
    colour, and the list says which it was.
-3. **The data** under the timeline lists what you selected. Click a row to read the request or its
-   conversation on the same page.
-4. **Explore from here** makes a selected item the new starting point.
+   A small mark by a bar says that a guardrail (a dot) or a rule (a square) did something there,
+   or that the request failed for good (a triangle). A bell next to a session is its expert alert: red for
+   major, yellow for minor.
+3. **What to look at first.** The buttons above the graph count what stands out: **Failed for good**,
+   **Guardrail**, **Policy & tools** and **Alert** (how many sessions have one). A button is there only when the page holds such a
+   request. Click one to keep only those requests; the timeline still shows the others, faded, so you
+   see what happened before and after. **Clear selection** shows everything
+   again. Open one, then use the arrows at the top right of the pane to go
+   to the next.
+4. **The data** under the timeline lists what you selected. Click a row, or a bar of the timeline, to
+   open the request beside the list, with its content: what this request added and the answer. What was
+   sent before it is folded in one line; click the line to read it. **Conversation** shows the whole session
+   instead, at the turn of that request. Click another row or bar and the conversation moves to it.
+5. **Explore from here** makes a selected item the new starting point.
 
 Good to know:
 

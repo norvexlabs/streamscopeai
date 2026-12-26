@@ -155,7 +155,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
             // A refusal names its own fix; any other failure still says when
             // the gateway ships a newer ssai, which may be what it needs.
             if !e.chain().any(|c| c.is::<crate::UpgradeRequired>()) {
-                super::update::newer_version_notice(&api.origin).await;
+                super::update::newer_version_notice(&api.origin, &api.portal).await;
             }
             return Err(e);
         }
@@ -164,7 +164,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
         // A print or a dry run installs nothing: the notice only.
         let auto = me.cli_auto_update && !args.dry_run && !args.print;
         let mut stamps = crate::state::UpdateCheckFile::load();
-        super::update::keep_current(&api.origin, &session.key, auto, &mut stamps).await;
+        super::update::keep_current(&api.origin, &api.portal, &session.key, auto, &mut stamps).await;
         if auto != me.cli_auto_update {
             // Remember the switch as it is, not as this run used it.
             super::update::remember_switch(&api.origin, &session.key, me.cli_auto_update, &mut stamps);
@@ -5185,7 +5185,7 @@ mod splice_tests {
     #[tokio::test]
     async fn a_list_that_cannot_be_read_stops_only_who_has_servers() {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let api = crate::api::ApiClient::new(&format!("http://127.0.0.1:{port}"), "t").unwrap();
+        let api = crate::api::ApiClient::new(&format!("http://127.0.0.1:{port}"), &format!("http://127.0.0.1:{port}"), "t").unwrap();
         let ws = uuid::Uuid::from_u128(1);
         assert!(super::offered_or_none(&api, ws, &Default::default()).await.unwrap().is_empty());
         assert!(super::offered_or_none(&api, ws, &[ws].into()).await.is_err());

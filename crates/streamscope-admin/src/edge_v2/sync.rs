@@ -486,6 +486,19 @@ fn diff(
     (send, removed)
 }
 
+/// Put what is due in the order it is sent: the global config first, then the
+/// tenants from the `start`-th on, round to the one before it. An answer
+/// takes only what fits, from the front, so an order that never changed would
+/// leave the last tenants waiting for as long as the first keep changing.
+fn from_turn(due: &mut [ResourceName], start: usize) {
+    due.sort_unstable();
+    let tenants = due.partition_point(|r| *r == ResourceName::Global);
+    let tenants = &mut due[tenants..];
+    if !tenants.is_empty() {
+        tenants.rotate_left(start % tenants.len());
+    }
+}
+
 /// The prefix of `sizes` that fits `budget`, never fewer than one.
 fn pack(sizes: &[usize], budget: usize) -> usize {
     let mut used = 0;
@@ -689,6 +702,9 @@ async fn answer(db: &Db, instance: uuid::Uuid, req: &SyncRequest, reread: bool) 
         }
         fits
     });
+    // Each answer starts at a tenant drawn anew: no replica needs to know
+    // where the one before it stopped.
+    from_turn(&mut send, rand::random_range(0..=usize::from(u16::MAX)));
     // Pack by the sizes measured at build: only what fits is read further.
     let send_sizes: Vec<usize> = send.iter().map(|r| sizes.get(r).copied().unwrap_or(0)).collect();
     let wanted = send.len();
@@ -708,12 +724,14 @@ async fn answer(db: &Db, instance: uuid::Uuid, req: &SyncRequest, reread: bool) 
     // would turn one tenant's error into an outage (likewise a body too large
     // for any answer, logged at `error` where it is left out).
     let built: BTreeSet<ResourceName> = bodies.iter().map(|(r, _)| *r).collect();
-    let missing: Vec<ResourceName> = asked.into_iter().filter(|r| !built.contains(r) && !held.contains_key(r)).collect();
+    let missing: Vec<ResourceName> =
+        asked.iter().copied().filter(|r| !built.contains(r) && !held.contains_key(r)).collect();
     if !missing.is_empty() {
         let cache = CACHE.read().await;
         bodies.extend(missing.into_iter().filter_map(|r| cache.resources.get(&r).map(|b| (r, b.clone()))));
     }
-    bodies.sort_by_key(|(r, _)| *r);
+    // In the order asked, or the pack below would leave out the one whose turn it is.
+    bodies.sort_by_key(|(r, _)| asked.iter().position(|a| a == r));
     bodies.retain(|(r, b)| held.get(r) != Some(&b.digest) && nacked.get(r) != Some(&b.digest));
     // A rebuilt body may have grown: fit and pack again by the sizes sent.
     bodies.retain(|(r, b)| {
@@ -874,6 +892,29 @@ mod tests {
         assert!(!ready_after(false, 1), "a build that failed on the first refresh gets retried first");
         assert!(!ready_after(false, READY_AFTER_REFRESHES - 1));
         assert!(ready_after(false, READY_AFTER_REFRESHES), "a body that keeps failing does not hold the replica out");
+    }
+
+    /// Every tenant due is the first of its answer at some start, the global
+    /// config stays before them all, and nothing due is lost.
+    #[test]
+    fn every_tenant_due_has_its_turn_after_the_global_config() {
+        let due = vec![ResourceName::Global, t(1), t(2), t(3)];
+        let at = |start| {
+            let mut order = due.clone();
+            from_turn(&mut order, start);
+            order
+        };
+        assert_eq!(at(0), due);
+        assert_eq!(at(1), [ResourceName::Global, t(2), t(3), t(1)]);
+        assert_eq!(at(2), [ResourceName::Global, t(3), t(1), t(2)]);
+        assert_eq!(at(3), due, "round again");
+        let mut tenants = vec![t(1), t(2)];
+        from_turn(&mut tenants, 1);
+        assert_eq!(tenants, [t(2), t(1)], "the global config not due");
+        let mut alone = vec![ResourceName::Global];
+        from_turn(&mut alone, 5);
+        assert_eq!(alone, [ResourceName::Global]);
+        from_turn(&mut [], 5);
     }
 
     #[test]

@@ -1524,7 +1524,7 @@ mod tests {
     /// Who decides a route's reasoning decides what the client offers:
     /// OpenCode lists no reasoning variants when the gateway's preset sets
     /// reasoning (capability kept) or the model does not reason, and keeps its
-    /// own variants otherwise; Pi's thinking selector follows the same value.
+    /// own variants otherwise; Pi's thinking selector and Crush's follow the same value.
     #[test]
     fn reasoning_choice_is_offered_only_when_the_client_decides() {
         fn routes_with(phs: &mut BTreeMap<String, Value>, client: bool, gateway: bool, reasons: bool) {
@@ -1555,6 +1555,27 @@ mod tests {
                 let models = providers.values().next().expect("one provider")["models"].as_object().expect("models");
                 for m in models.values() {
                     assert_eq!(m["capabilities"].get("reasoning").cloned(), opencode_want.clone(), "{}", t.title);
+                }
+            }
+            // Crush: a choice, reasoning without one, or none.
+            let crush_want = match (reasons, client) {
+                (true, true) => "toggleable",
+                (true, false) => "always",
+                (false, _) => "never",
+            };
+            for t in seed("crush").templates.iter().filter(|t| t.kind.needs_llm()) {
+                let mut phs = validation_placeholders();
+                phs.insert("forward_auth".into(), Value::Bool(false));
+                routes_with(&mut phs, client, gateway, reasons);
+                let body = crate::render::render(&t.body, t.format, &phs).expect("renders");
+                let doc: serde_json::Value = serde_json::from_str(&body).expect("json");
+                for provider in doc["providers"].as_object().expect("providers").values() {
+                    for m in provider["models"].as_array().expect("models") {
+                        assert_eq!(m["reasoning"]["thinking"], crush_want, "{}", t.title);
+                        assert!(m["capabilities"]["vision"].is_boolean(), "{}", t.title);
+                        // Crush rewrites a file that still has these on its next start.
+                        assert!(m.get("can_reason").is_none() && m.get("supports_attachments").is_none(), "{}", t.title);
+                    }
                 }
             }
             for t in seed("pi").templates.iter().filter(|t| t.kind.needs_llm()) {

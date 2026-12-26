@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { onDestroy } from 'svelte';
   import { toast } from '#lib/toast.svelte.js';
 
@@ -11,8 +12,8 @@
    */
   let {
     value,
-    label = 'Copy',
-    copiedLabel = 'Copied',
+    label = m.copy_action(),
+    copiedLabel = m.copy_done(),
     size = 'md',
   }: {
     value: string;

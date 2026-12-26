@@ -25,12 +25,12 @@
 //! port" — exactly the residual this interposer otherwise removes, so a race
 //! never drops below the baseline guarantee.
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use libc::{c_int, c_long, c_void, pid_t};
 
@@ -320,33 +320,167 @@ fn is_loopback_allowed(buf: &[u8], ports: &[u16]) -> bool {
     }
 }
 
-// ── Learn mode: divert connect() AND openat()/openat2() ─────────────────────
+// ── Learn mode: divert connect() AND the calls that name a file ─────────────
 //
-// The learn pass observes what the client opens. The filter routes `openat` /
-// `openat2` (plus `connect`, unchanged) to the supervisor, which records the
-// resolved path and resumes the open (CONTINUE — learn never blocks a file).
+// The learn pass observes what the client opens and changes. The filter routes
+// the calls of `FILE_CALLS` (plus `connect`, unchanged) to the supervisor, which
+// records the resolved path, and whether the call could change it, and resumes
+// the call (CONTINUE — learn never blocks a file).
 // The supervisor reads the child's memory with `process_vm_readv` and writes
 // through a pre-opened fd, so it never issues an `openat` of its own (which
 // would trap into its own listener and deadlock).
 
-/// Build the learn filter: `connect`, `openat`, `openat2` on the native arch →
+/// How a call of [`FILE_CALLS`] says whether it changes what it names.
+#[derive(Clone, Copy)]
+enum Access {
+    /// By its open flags, in this argument.
+    Flags(usize),
+    /// By the open flags at the start of the `open_how` this argument points to.
+    OpenHow(usize),
+    /// It makes the file, or cuts it where there is one.
+    Creat,
+    /// It moves the first path to the second. `Some`: its rename flags, in this argument.
+    Move(Option<usize>),
+    /// It gives the first path a second name, the second path. The first counts as
+    /// changed too: Landlock asks for its right to refer to another folder on both sides.
+    Link,
+    /// It makes an entry.
+    Make,
+    /// It removes an entry.
+    Remove,
+    /// It cuts a file.
+    Cut,
+}
+
+/// The calls that open a file or change a folder's entries — what the enforcing
+/// sandbox judges: `(number, (dirfd argument, path argument) pairs, access)`.
+/// `None` for the dirfd: the path is relative to the working directory.
+type FileCall = (c_long, &'static [(Option<usize>, usize)], Access);
+const FILE_CALLS: &[FileCall] = &[
+    (libc::SYS_openat, &[(Some(0), 1)], Access::Flags(2)),
+    (libc::SYS_openat2, &[(Some(0), 1)], Access::OpenHow(2)),
+    (libc::SYS_mkdirat, &[(Some(0), 1)], Access::Make),
+    (libc::SYS_mknodat, &[(Some(0), 1)], Access::Make),
+    (libc::SYS_unlinkat, &[(Some(0), 1)], Access::Remove),
+    (libc::SYS_symlinkat, &[(Some(1), 2)], Access::Make),
+    (libc::SYS_linkat, &[(Some(0), 1), (Some(2), 3)], Access::Link),
+    (libc::SYS_renameat2, &[(Some(0), 1), (Some(2), 3)], Access::Move(Some(4))),
+    (libc::SYS_renameat, &[(Some(0), 1), (Some(2), 3)], Access::Move(None)),
+    (libc::SYS_truncate, &[(None, 0)], Access::Cut),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_open, &[(None, 0)], Access::Flags(1)),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_creat, &[(None, 0)], Access::Creat),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_mkdir, &[(None, 0)], Access::Make),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_mknod, &[(None, 0)], Access::Make),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_rmdir, &[(None, 0)], Access::Remove),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_unlink, &[(None, 0)], Access::Remove),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_symlink, &[(None, 1)], Access::Make),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_link, &[(None, 0), (None, 1)], Access::Link),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_rename, &[(None, 0), (None, 1)], Access::Move(None)),
+];
+
+/// Whether an open with `flags` can change the file or make it. `O_PATH` opens
+/// nothing: the kernel ignores the other flags beside it (open(2)).
+fn opens_to_write(flags: u64) -> bool {
+    let has = |f: c_int| flags & f as u64 != 0;
+    !has(libc::O_PATH) && (flags & libc::O_ACCMODE as u64 != libc::O_RDONLY as u64 || has(libc::O_CREAT) || has(libc::O_TRUNC))
+}
+
+/// Whether an open of `path` with `flags` changes something ([`changes`]).
+fn open_changes(flags: u64, path: &Path) -> bool {
+    let has = |f: c_int| flags & f as u64 == f as u64;
+    if !opens_to_write(flags) {
+        return false;
+    }
+    match path.metadata() {
+        // A nameless file, made in this folder.
+        Ok(found) if has(libc::O_TMPFILE) => found.is_dir(),
+        // There already: `O_CREAT` makes nothing, and with `O_EXCL` fails.
+        Ok(_) if has(libc::O_CREAT | libc::O_EXCL) => false,
+        Ok(_) if flags & libc::O_ACCMODE as u64 == libc::O_RDONLY as u64 && !has(libc::O_TRUNC) => false,
+        Ok(_) => can_be_written(path),
+        // A symbolic link to nothing: the file is made where it points, unless `O_EXCL`.
+        Err(_) => has(libc::O_CREAT) && (can_be_made(path) || (is_there(path) && !has(libc::O_EXCL))),
+    }
+}
+
+/// Whether a call on `paths` changes them: whether the kernel gets as far as asking
+/// the sandbox. It first refuses a call that cannot be done (an entry to make that is
+/// there, one to move or remove that is not, two filesystems), in the enforcing sandbox
+/// too, so such a call needs no right, and tools make them at every start. Asked with
+/// `stat`, which the learn filter does not divert. `flags` are a rename's.
+///
+/// Two mounts of one filesystem pass for one: a link between them is then recorded.
+fn changes(access: Access, flags: u64, paths: &[PathBuf]) -> bool {
+    match (access, paths) {
+        (Access::Creat, [path]) => open_changes((libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC) as u64, path),
+        (Access::Make, [new]) => can_be_made(new),
+        (Access::Remove, [old]) => is_there(old),
+        (Access::Cut, [file]) => can_be_written(file),
+        (Access::Link, [old, new]) => is_there(old) && can_be_made(new) && on_one_filesystem(old, new),
+        (Access::Move(_), [old, new]) => {
+            is_there(old) && on_one_filesystem(old, new) && (flags & u64::from(libc::RENAME_NOREPLACE) == 0 || !is_there(new))
+        }
+        _ => false,
+    }
+}
+
+fn is_there(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+fn can_be_made(path: &Path) -> bool {
+    !is_there(path) && path.parent().is_some_and(Path::is_dir)
+}
+
+/// Whether `path` is a file, or a link to one, that the file system lets this user
+/// write: asked before the sandbox is, unlike the right to change a folder's entries.
+fn can_be_written(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    // A socket or a folder is never opened to be written.
+    let writable_kind = path.metadata().is_ok_and(|m| !m.is_dir() && !m.file_type().is_socket());
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: a NUL-terminated string that outlives the call.
+    writable_kind && unsafe { libc::faccessat(libc::AT_FDCWD, name.as_ptr(), libc::W_OK, libc::AT_EACCESS) } == 0
+}
+
+/// Whether the folders of `a` and `b` are there and on one filesystem.
+fn on_one_filesystem(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |p: &Path| p.parent()?.metadata().ok().map(|m| m.dev());
+    device(a).is_some_and(|d| device(b) == Some(d))
+}
+
+/// Build the learn filter: `connect` and [`FILE_CALLS`] on the native arch →
 /// `USER_NOTIF`; everything else → `ALLOW`.
 fn program_learn() -> Option<Vec<SockFilter>> {
     let arch = audit_arch()?;
     let stmt = |code: u16, k: u32| SockFilter { code, jt: 0, jf: 0, k };
     let jump = |k: u32, jt: u8, jf: u8| SockFilter { code: BPF_JMP_JEQ_K, jt, jf, k };
-    let (connect, openat, openat2) =
-        (libc::SYS_connect as u32, libc::SYS_openat as u32, libc::SYS_openat2 as u32);
-    Some(vec![
-        stmt(BPF_LD_W_ABS, OFF_ARCH),            // 0: A = arch
-        jump(arch, 0, 4),                        // 1: arch == native? else → ALLOW (6)
-        stmt(BPF_LD_W_ABS, OFF_NR),              // 2: A = nr
-        jump(connect, 3, 0),                     // 3: connect → NOTIF (7)
-        jump(openat, 2, 0),                      // 4: openat  → NOTIF (7)
-        jump(openat2, 1, 0),                     // 5: openat2 → NOTIF (7)
-        stmt(BPF_RET_K, SECCOMP_RET_ALLOW),      // 6: otherwise allow
-        stmt(BPF_RET_K, SECCOMP_RET_USER_NOTIF), // 7: divert to supervisor
-    ])
+    let calls: Vec<u32> = std::iter::once(libc::SYS_connect).chain(FILE_CALLS.iter().map(|c| c.0)).map(|nr| nr as u32).collect();
+    // A = arch; not the native one: past the load and every test, to ALLOW.
+    let mut program = vec![
+        stmt(BPF_LD_W_ABS, OFF_ARCH),
+        jump(arch, 0, u8::try_from(calls.len() + 1).ok()?),
+        stmt(BPF_LD_W_ABS, OFF_NR),
+    ];
+    // Each test, when it holds, skips the ones after it and the ALLOW.
+    for (i, nr) in calls.iter().enumerate() {
+        program.push(jump(*nr, u8::try_from(calls.len() - i).ok()?, 0));
+    }
+    program.push(stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    program.push(stmt(BPF_RET_K, SECCOMP_RET_USER_NOTIF));
+    Some(program)
 }
 
 /// Install the learn filter and return the notification listener fd, or `None`
@@ -367,8 +501,11 @@ pub fn try_install_learn() -> Option<c_int> {
     if fd < 0 { None } else { Some(fd as c_int) }
 }
 
+/// What a learn pass saw: each path, and whether a call could change it.
+type Seen = BTreeMap<PathBuf, bool>;
+
 /// Supervise the learn listener until the child exits: record every non-secret
-/// `$HOME` path it opens, deny non-gateway connects, then write the observed
+/// `$HOME` path it opens or changes, deny non-gateway connects, then write the observed
 /// paths to `record_fd` and exit with the child's code. Never returns.
 pub fn supervise_learn(
     notify_fd: c_int,
@@ -379,12 +516,14 @@ pub fn supervise_learn(
     deny: &[PathBuf],
 ) -> ! {
     forward_signals(child);
-    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut seen = Seen::new();
+    // The working directory of the client is read resolved, whatever `$HOME` says.
+    let real_home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
     loop {
         let mut pfd = libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 };
         let n = unsafe { libc::poll(&mut pfd, 1, 200) };
         if n > 0 && (pfd.revents & libc::POLLIN) != 0 {
-            handle_one_learn(notify_fd, ports, home, deny, &mut seen);
+            handle_one_learn(notify_fd, ports, (home, &real_home), deny, &mut seen);
         }
 
         let mut status = 0;
@@ -397,32 +536,46 @@ pub fn supervise_learn(
     }
 }
 
-/// Write the recorded path set to the pre-opened record fd (one per line).
-fn flush_seen(fd: c_int, seen: &HashSet<PathBuf>) {
+/// The record's first character on a line whose path was opened to be changed,
+/// and on one whose path was only read. The path follows.
+const WROTE: char = 'w';
+const READ: char = 'r';
+
+/// A line of the record: the path, and whether it was opened to be changed.
+/// `None` for a line that is not one.
+pub fn observed(line: &str) -> Option<(&Path, bool)> {
+    let mark = line.chars().next().filter(|c| [WROTE, READ].contains(c))?;
+    Some((Path::new(&line[1..]), mark == WROTE))
+}
+
+/// Write the recorded path set to the pre-opened record fd ([`observed`]).
+fn flush_seen(fd: c_int, seen: &Seen) {
     if fd < 0 {
         return;
     }
     let mut out = String::new();
-    for p in seen {
+    for (p, wrote) in seen {
+        // A line is one path: one holding a line break could pass for two.
+        if p.as_os_str().as_bytes().contains(&b'\n') {
+            continue;
+        }
+        out.push(if *wrote { WROTE } else { READ });
         out.push_str(&p.to_string_lossy());
         out.push('\n');
     }
-    let bytes = out.as_bytes();
-    // SAFETY: writing `bytes.len()` bytes from a valid slice to an owned fd.
-    unsafe {
-        libc::write(fd, bytes.as_ptr() as *const c_void, bytes.len());
-        libc::close(fd);
-    }
+    // SAFETY: the fd was opened for this record and is this function's to close.
+    let mut file = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    let _ = std::io::Write::write_all(&mut file, out.as_bytes());
 }
 
-/// Receive one learn notification: record the path for `openat`, gate `connect`
+/// Receive one learn notification: record the paths of a file call, gate `connect`
 /// to the loopback guard, and resume everything else.
 fn handle_one_learn(
     fd: c_int,
     ports: &[u16],
-    home: &Path,
+    (home, real_home): (&Path, &Path),
     deny: &[PathBuf],
-    seen: &mut HashSet<PathBuf>,
+    seen: &mut Seen,
 ) {
     // SAFETY: zeroed `SeccompNotif` is a valid all-integer struct the kernel fills.
     let mut notif: SeccompNotif = unsafe { std::mem::zeroed() };
@@ -440,15 +593,38 @@ fn handle_one_learn(
             None => true, // can't inspect → fall back to allow (Landlock-net still pins the port)
         };
         deny_connect = !permitted;
-    } else if nr == libc::SYS_openat || nr == libc::SYS_openat2 {
-        // openat(dirfd=args[0], pathname=args[1], …); openat2 has the same first
-        // two args. Record the resolved path when it is a non-secret $HOME file.
-        if let Some(path) = read_cstr_vm(notif.pid, notif.data.args[1])
-            && let Some(abs) = resolve_at(notif.pid, notif.data.args[0] as i64, &path)
-            && abs.starts_with(home)
-            && !path_under_secret(&abs, deny)
-        {
-            seen.insert(abs);
+    } else if let Some((_, paths, access)) = FILE_CALLS.iter().find(|c| c.0 == nr) {
+        let args = &notif.data.args;
+        let named: Option<Vec<PathBuf>> = paths
+            .iter()
+            .map(|(dirfd, path)| {
+                // The kernel takes a dirfd as an int: the upper half means nothing.
+                let dirfd = dirfd.map_or(libc::AT_FDCWD, |i| args[i] as c_int);
+                resolve_at(notif.pid, i64::from(dirfd), &read_cstr_vm(notif.pid, args[*path])?)
+            })
+            .collect();
+        // A path that cannot be read fails the call itself.
+        let named = named.unwrap_or_default();
+        // An open that changes nothing is a read; any other call is then no use at all.
+        let wrote = match *access {
+            Access::Flags(i) => Some(named.first().is_some_and(|p| open_changes(args[i], p))),
+            // Not readable: the call itself fails on it too.
+            Access::OpenHow(i) => Some(
+                read_bytes_vm(notif.pid, args[i], 8)
+                    .and_then(|b| b.try_into().ok())
+                    .is_some_and(|b| named.first().is_some_and(|p| open_changes(u64::from_ne_bytes(b), p))),
+            ),
+            Access::Move(Some(i)) => changes(*access, args[i], &named).then_some(true),
+            _ => changes(*access, 0, &named).then_some(true),
+        };
+        // Record each path that is a non-secret one under $HOME.
+        if let Some(wrote) = wrote {
+            for path in named {
+                let path = path.strip_prefix(real_home).map(|rest| home.join(rest)).unwrap_or(path);
+                if path.starts_with(home) && !path_under_secret(&path, deny) {
+                    *seen.entry(path).or_default() |= wrote;
+                }
+            }
         }
     }
 
@@ -460,7 +636,7 @@ fn handle_one_learn(
     let resp = if deny_connect {
         SeccompNotifResp { id: notif.id, val: 0, error: -libc::EPERM, flags: 0 }
     } else {
-        // openat + allowed connect + anything else: resume the real syscall.
+        // A file call, an allowed connect, anything else: resume the real syscall.
         SeccompNotifResp { id: notif.id, val: 0, error: 0, flags: SECCOMP_USER_NOTIF_FLAG_CONTINUE }
     };
     unsafe { libc::ioctl(fd, SECCOMP_IOCTL_NOTIF_SEND as _, &resp) };
@@ -525,14 +701,39 @@ fn read_cstr_vm(pid: u32, addr: u64) -> Option<PathBuf> {
 /// can't be resolved — the path is simply not recorded.
 fn resolve_at(pid: u32, dirfd: i64, path: &Path) -> Option<PathBuf> {
     if path.is_absolute() {
-        return Some(path.to_path_buf());
+        return without_parents(path);
     }
     let base = if dirfd == libc::AT_FDCWD as i64 {
         std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?
     } else {
         std::fs::read_link(format!("/proc/{pid}/fd/{dirfd}")).ok()?
     };
-    Some(base.join(path))
+    without_parents(&base.join(path))
+}
+
+/// `path` with no `..` left in it: everything that reads the record compares paths
+/// name by name, and would take `~/a/../b` for something in `~/a`. A symbolic link is
+/// followed only where a `..` steps out of what it points to; the other names stay as
+/// they were given, as what a link in the home stands for may be outside it. `None`
+/// where a `..` steps out of something that is no folder, which fails the call too.
+fn without_parents(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                if !out.is_dir() {
+                    return None;
+                }
+                if out.is_symlink() {
+                    // `realpath`, which reads links and opens nothing.
+                    out = out.canonicalize().ok()?;
+                }
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -573,6 +774,96 @@ mod tests {
         assert!(is_loopback_allowed(&v, &[7000]));
         v[23] = 2; // ::2
         assert!(!is_loopback_allowed(&v, &[7000]));
+    }
+
+    #[test]
+    fn an_open_changes_a_file_unless_it_only_reads() {
+        for flags in [libc::O_WRONLY, libc::O_RDWR, libc::O_RDONLY | libc::O_CREAT, libc::O_RDONLY | libc::O_TRUNC, libc::O_WRONLY | libc::O_APPEND, libc::O_RDWR | libc::O_TMPFILE] {
+            assert!(opens_to_write(flags as u64), "{flags:#o}");
+        }
+        for flags in [libc::O_RDONLY, libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY, libc::O_PATH, libc::O_PATH | libc::O_RDWR | libc::O_CREAT] {
+            assert!(!opens_to_write(flags as u64), "{flags:#o}");
+        }
+    }
+
+    #[test]
+    fn a_call_changes_something_only_where_the_kernel_would_ask_the_sandbox() {
+        let dir = std::env::temp_dir().join(format!("ssai-learn-changes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (there, gone, lost) = (dir.join("there"), dir.join("gone"), dir.join("no-folder/x"));
+        std::fs::write(&there, "x").unwrap();
+        let one = |a, p: &Path| changes(a, 0, &[p.to_path_buf()]);
+        let two = |a, flags: u32, p: &Path, q: &Path| changes(a, flags.into(), &[p.to_path_buf(), q.to_path_buf()]);
+        assert!(one(Access::Make, &gone) && !one(Access::Make, &there) && !one(Access::Make, &lost));
+        assert!(one(Access::Remove, &there) && !one(Access::Remove, &gone));
+        assert!(one(Access::Creat, &gone) && one(Access::Creat, &there) && !one(Access::Creat, &lost));
+        assert!(two(Access::Link, 0, &there, &gone));
+        assert!(!two(Access::Link, 0, &gone, &gone) && !two(Access::Link, 0, &there, &there) && !two(Access::Link, 0, &there, &lost));
+        let other = Path::new("/proc/self/x");
+        assert!(!two(Access::Link, 0, &there, other), "another filesystem");
+        let mv = Access::Move(Some(4));
+        assert!(two(mv, 0, &there, &gone) && two(mv, 0, &there, &there) && !two(mv, 0, &gone, &there) && !two(mv, 0, &there, other));
+        assert!(two(mv, libc::RENAME_NOREPLACE, &there, &gone) && !two(mv, libc::RENAME_NOREPLACE, &there, &there));
+        // Paths that could not be read, or the wrong number of them: the call fails.
+        assert!(!changes(Access::Remove, 0, &[]) && !changes(Access::Link, 0, std::slice::from_ref(&there)));
+
+        let open = |flags: c_int, p: &Path| open_changes(flags as u64, p);
+        assert!(open(libc::O_WRONLY, &there) && !open(libc::O_WRONLY, &gone) && !open(libc::O_RDONLY, &there));
+        assert!(open(libc::O_WRONLY | libc::O_CREAT, &gone) && open(libc::O_WRONLY | libc::O_CREAT, &there));
+        let exclusive = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+        assert!(open(exclusive, &gone) && !open(exclusive, &there) && !open(exclusive, &lost));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_path_is_recorded_without_its_parent_steps() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("ssai-learn-dots-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("far/in/sub")).unwrap();
+        std::os::unix::fs::symlink(dir.join("far/in"), dir.join("near")).unwrap();
+        let clean = |p: &str| without_parents(&dir.join(p));
+        assert_eq!(clean("far/../new/x"), Some(dir.join("new/x")));
+        // Through a symbolic link, `..` is the folder of what it points to.
+        assert_eq!(clean("near/../x"), Some(dir.join("far/x")));
+        // Below one, and out of a real folder, the names stay: `near` may lead out of the home.
+        assert_eq!(clean("near/sub/../x"), Some(dir.join("near/x")));
+        // Nothing to resolve: the names stay as they were given.
+        assert_eq!(clean("near/x"), Some(dir.join("near/x")));
+        assert_eq!(clean("missing/../x"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_record_line_is_a_path_and_how_it_was_opened() {
+        assert_eq!(observed("w/home/u/.x y"), Some((Path::new("/home/u/.x y"), true)));
+        assert_eq!(observed("r/home/u/.x"), Some((Path::new("/home/u/.x"), false)));
+        for other in ["", "/home/u/.x", "é/x"] {
+            assert_eq!(observed(other), None, "{other}");
+        }
+    }
+
+    /// Run the learn filter as the kernel does: every call it must see is
+    /// diverted, and no other, whatever the length of the list.
+    #[test]
+    fn the_learn_filter_diverts_its_calls_and_no_other() {
+        let (Some(program), Some(arch)) = (program_learn(), audit_arch()) else { return };
+        let run = |arch: u32, nr: u32| {
+            let (mut at, mut a) = (0usize, 0u32);
+            loop {
+                let i = program[at];
+                at += 1;
+                match i.code {
+                    BPF_LD_W_ABS => a = if i.k == OFF_ARCH { arch } else { nr },
+                    BPF_JMP_JEQ_K => at += usize::from(if a == i.k { i.jt } else { i.jf }),
+                    _ => return i.k,
+                }
+            }
+        };
+        let diverted: Vec<c_long> = std::iter::once(libc::SYS_connect).chain(FILE_CALLS.iter().map(|c| c.0)).collect();
+        for nr in 0..600 {
+            let want = if diverted.contains(&c_long::from(nr)) { SECCOMP_RET_USER_NOTIF } else { SECCOMP_RET_ALLOW };
+            assert_eq!(run(arch, nr as u32), want, "call {nr}");
+            assert_eq!(run(arch ^ 1, nr as u32), SECCOMP_RET_ALLOW, "call {nr} of another architecture");
+        }
     }
 
     #[test]

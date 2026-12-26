@@ -486,6 +486,8 @@ async fn finish(
                 subject: claims.subject().to_string(),
                 sid,
                 issuer: flow.issuer.clone(),
+                client_id: Some(cfg.client_id.clone()),
+                signed_in_at,
                 groups,
             };
             let account = crate::oidc::identity::provision_admin(

@@ -33,7 +33,7 @@ strip = true
 
 [workspace.dependencies]
 # Allocator of the static musl binaries
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7.3", default-features = false }
 # Byte search
 memchr = "2"
 # Decoding a fetched page by its charset label

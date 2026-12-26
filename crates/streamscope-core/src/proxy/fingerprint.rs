@@ -173,6 +173,41 @@ pub fn opening_of(messages: &[String], candidates: impl IntoIterator<Item = usiz
     Some(candidates.take(OPENING_CANDIDATES).find(|&i| has_own_text(&messages[i])).unwrap_or(first))
 }
 
+/// How far into a message (as sent) its hand-off line is looked for: past its
+/// role and ids, never through a long one.
+const HANDOFF_HEAD: usize = 4 * 1024;
+
+/// The message among `candidates` that hands a compacted conversation on: the
+/// last user message whose text begins with [`COMPACTION_HANDOFF`], with no
+/// answer or tool call after it. Codex puts it after the person's earlier
+/// messages, however many, so [`opening_of`] does not reach it. One that was
+/// answered is history a fork sends again, and quotes nothing; a message that
+/// only mentions the line is none.
+///
+/// [`COMPACTION_HANDOFF`]: super::content::COMPACTION_HANDOFF
+pub fn handoff_of(messages: &[String], candidates: &[usize]) -> Option<usize> {
+    #[derive(serde::Deserialize)]
+    struct Said {
+        role: Option<String>,
+    }
+    let line = super::content::COMPACTION_HANDOFF;
+    for &i in candidates.iter().rev() {
+        let json = messages.get(i)?;
+        if serde_json::from_str::<Said>(json).ok()?.role.as_deref() != Some("user") {
+            return None;
+        }
+        if !json[..json.floor_char_boundary(HANDOFF_HEAD)].contains(line) {
+            continue;
+        }
+        let mut found = false;
+        for_each_text(&serde_json::from_str(json).ok()?, &mut |s| found = found || s.trim_start().starts_with(line));
+        if found {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// Whether the message `json` (as sent) is the user's — not an answer (the
 /// `assistant` / `model` role) — and carries any text that is not context a
 /// client injects ([`own_prose`]), however short. A message past
@@ -422,6 +457,23 @@ mod tests {
         assert_eq!(opening_of(&late, 0..late.len()), Some(0));
         // Nothing to open with.
         assert_eq!(opening_of(&messages, [7]), None);
+    }
+
+    #[test]
+    fn a_hand_off_is_the_last_unanswered_user_message_that_begins_with_its_line() {
+        let line = super::super::content::COMPACTION_HANDOFF;
+        let message = |role: &str, text: &str| serde_json::json!({"role": role, "content": text}).to_string();
+        let messages = [
+            message("user", PROMPT),
+            message("user", &format!("{line}\nfirst")),
+            message("user", &format!("{line}\nsecond")),
+            message("user", &format!("It answered: {line}")),
+            message("assistant", &format!("{line}\nan answer")),
+        ];
+        assert_eq!(handoff_of(&messages, &[0, 1, 2, 3]), Some(2));
+        assert_eq!(handoff_of(&messages, &[0, 1]), Some(1));
+        assert_eq!(handoff_of(&messages, &[0, 3]), None);
+        assert_eq!(handoff_of(&messages, &[0, 1, 2, 3, 4]), None, "answered since");
     }
 
     #[test]

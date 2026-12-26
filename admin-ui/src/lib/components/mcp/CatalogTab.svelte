@@ -24,9 +24,10 @@
 
   type CatalogEntry = components['schemas']['McpCatalogEntry'];
 
-  // Lets the parent page send the operator to a just-adopted upstream's OAuth
-  // form when a per_user_oauth server was adopted without its client.
-  let { onConfigureOauth }: { onConfigureOauth?: (upstreamId: string) => void } = $props();
+  // Adopting writes an upstream, an endpoint and a route, which the page holds
+  // for its other tabs: it re-reads them. `configureOauth` names the upstream
+  // when a per_user_oauth server was adopted without its client.
+  let { onAdopted }: { onAdopted: (configureOauth: string | null) => void } = $props();
 
   let entries = $state<CatalogEntry[]>([]);
   let loading = $state(true);
@@ -403,9 +404,7 @@
   onadopted={(result) => {
     adopting = null;
     void load();
-    if (result.needsOauthConfig && result.upstreamId) {
-      onConfigureOauth?.(result.upstreamId);
-    }
+    onAdopted(result.needsOauthConfig ? result.upstreamId : null);
   }}
 />
 

@@ -113,13 +113,16 @@
     if (isLiveView(page.route.id)) return;
     profileLists.loadAll();
   }
-  // On every navigation — what this effect tracks is named here, and the
+  // On every change of page — what this effect tracks is named here, and the
   // loaders run untracked, so nothing they read or land re-runs it — and on
-  // every refresh.
+  // every refresh. Both are derived: a page that only rewrites its own query (a
+  // filter, the request it shows) is the same page, and reads nothing here.
+  const routeId = $derived(page.route.id);
+  const signedIn = $derived(!!data?.user);
   $effect(() => {
     void slug;
-    void page.route.id;
-    if (data?.user) untrack(loadTenantContext);
+    void routeId;
+    if (signedIn) untrack(loadTenantContext);
   });
   onRefresh(() => {
     if (data?.user) loadTenantContext();

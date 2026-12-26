@@ -125,6 +125,45 @@ pub fn without_gateway_call_ids(body: bytes::Bytes) -> bytes::Bytes {
     serde_json::to_vec(&request).map(bytes::Bytes::from).unwrap_or(body)
 }
 
+/// Visit each call id of one conversation item, wherever its protocol writes
+/// it: a Chat Completions message's `tool_calls[].id` and
+/// `tool_call_id`, a Responses item's `call_id`, an Anthropic block's `id` and
+/// `tool_use_id`, a Gemini part's call and response `id`. A call's arguments
+/// and a result's content are never looked into: an id there is their text.
+fn each_call_id(item: &mut Value, visit: &mut impl FnMut(&mut Value)) {
+    let Some(item) = item.as_object_mut() else { return };
+    for key in ["call_id", "tool_call_id"] {
+        item.get_mut(key).into_iter().for_each(&mut *visit);
+    }
+    for key in ["tool_calls", "content", "parts"] {
+        for part in item.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
+            let Some(part) = part.as_object_mut() else { continue };
+            for id in ["id", "tool_use_id"] {
+                part.get_mut(id).into_iter().for_each(&mut *visit);
+            }
+            for call in ["functionCall", "function_call", "functionResponse", "function_response"] {
+                part.get_mut(call).and_then(|c| c.get_mut("id")).into_iter().for_each(&mut *visit);
+            }
+        }
+    }
+}
+
+/// Write each gateway id of a conversation as its call's place among them, so
+/// two conversations that differ only in the requests that gave the ids read
+/// the same. A result keeps naming its call, and an id the client or an
+/// upstream wrote is left as it is: the place is no string, so none equals it.
+pub fn place_call_ids(items: &mut [Value]) {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for item in items {
+        each_call_id(item, &mut |id| {
+            let Some(given) = id.as_str().filter(|id| is_gateway_call_id(id)) else { return };
+            let next = seen.len();
+            let place = *seen.entry(given.to_string()).or_insert(next);
+            *id = serde_json::json!({ "gateway_call": place });
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

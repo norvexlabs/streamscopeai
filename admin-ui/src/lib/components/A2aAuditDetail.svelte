@@ -35,9 +35,11 @@
     row: A2aAuditLogEntry;
     /** Filter the audit list by user email — wired by the parent. */
     onfilteruser?: (email: string) => void;
+    /** Shown beside its session's conversation: no link leaves for it. */
+    besideSession?: boolean;
   }
 
-  let { row, onfilteruser }: Props = $props();
+  let { row, onfilteruser, besideSession = false }: Props = $props();
   let slug = $derived(page.params.slug ?? '');
   // On the portal: the trace is read through the portal (the caller's own,
   // or a sharing workspace's), and the gateway and policy pages do not exist.
@@ -271,7 +273,7 @@
     {/if}
   </div>
 
-  {#if row.session_id && !pageHidden('sessions', page.data)}
+  {#if !besideSession && row.session_id && !pageHidden('sessions', page.data)}
     <div class="pt-2 border-t border-(--border)">
       <a
         href={sessionHref(slug, page.url.pathname, row.session_id, viewedWorkspace())}
