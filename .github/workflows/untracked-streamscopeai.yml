@@ -1,0 +1,165 @@
+# The files of the admin-api image that git does not hold (stowage.yaml, `untracked`): the macOS CLI,
+# built and tested on Apple Silicon, and the Windows CLI, built as the image builds it and signed with
+# the project's code-signing certificate (keys/), as CONTRIBUTING.md says. Only the job `files` can read
+# the signing key, from the environment `windows-signing`, and it compiles nothing.
+name: untracked streamscopeai
+on:
+  workflow_call:
+    secrets:
+      WINDOWS_SIGNING_P12:
+        description: The code-signing key and its certificate, PKCS#12, in base64
+        required: true
+      WINDOWS_SIGNING_PASS:
+        description: Its passphrase
+        required: true
+    outputs:
+      sha256:
+        description: Each file's SHA-256, path and mode
+        value: ${{ jobs.files.outputs.sha256 }}
+permissions: {}
+defaults:
+  run:
+    shell: bash
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.made.outputs.sha256 }}
+    env:
+      TRIPLE: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the Rust the images are built with
+        run: |
+          rust="$(sed -n 's/^FROM rust:\([0-9.]*\)-.* AS builder$/\1/p' docker/Dockerfile.admin-api)"
+          [ -n "$rust" ] || { echo "::error::no Rust version in docker/Dockerfile.admin-api"; exit 1; }
+          rustup toolchain install "$rust" --profile minimal --target "$TRIPLE"
+          echo "RUSTUP_TOOLCHAIN=$rust" >> "$GITHUB_ENV"
+      - name: tests
+        run: cargo test --locked -p streamscope-cli --target "$TRIPLE"
+      - name: the third-party licence list
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/about.tgz" https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-aarch64-apple-darwin.tar.gz
+          echo "45520df8680978a6e7c4023ace0e3f311c73efc208cd68e5a7f4ed4822fa0349  $RUNNER_TEMP/about.tgz" | shasum -a 256 -c -
+          tar xzf "$RUNNER_TEMP/about.tgz" -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/cargo-about-0.9.3-aarch64-apple-darwin:$PATH"
+          cargo about generate --fail --locked -m crates/streamscope-cli/Cargo.toml -c docker/about.toml docker/about.hbs -o "$RUNNER_TEMP/licenses.txt"
+      - id: made
+        name: build
+        run: |
+          SSAI_THIRD_PARTY_LICENSES="$RUNNER_TEMP/licenses.txt" cargo build --locked --release -p streamscope-cli --target "$TRIPLE"
+          "target/$TRIPLE/release/ssai" --version
+          echo "sha256=$(shasum -a 256 "target/$TRIPLE/release/ssai" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-macos
+          path: target/aarch64-apple-darwin/release/ssai
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+  # The image's own build of it, unsigned.
+  windows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.made.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: made
+        name: build
+        run: |
+          docker build --progress plain --target release -f docker/Dockerfile.admin-api -t cli .
+          c="$(docker create cli)"
+          docker cp "$c:/app/target/x86_64-pc-windows-gnu/release/ssai.exe" "$RUNNER_TEMP/ssai.exe"
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/ssai.exe" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-windows-unsigned
+          path: ${{ runner.temp }}/ssai.exe
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+  # Signs the Windows build, checks the signature as the image does, and gives both files.
+  files:
+    needs: [macos, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: windows-signing  # holds the code-signing key
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.made.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cli-macos
+          path: ${{ runner.temp }}/got/macos
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cli-windows-unsigned
+          path: ${{ runner.temp }}/got/windows
+      - name: the builds the jobs above made
+        env:
+          MACOS: ${{ needs.macos.outputs.sha256 }}
+          WINDOWS: ${{ needs.windows.outputs.sha256 }}
+        run: |
+          echo "$MACOS  $RUNNER_TEMP/got/macos/ssai" | sha256sum --check --strict
+          echo "$WINDOWS  $RUNNER_TEMP/got/windows/ssai.exe" | sha256sum --check --strict
+      - name: the signing tool
+        run: docker build --progress plain --target winsig-tool -f docker/Dockerfile.admin-api -t winsig-tool .
+      - name: sign the Windows CLI
+        env:
+          P12: ${{ secrets.WINDOWS_SIGNING_P12 }}
+          PASS: ${{ secrets.WINDOWS_SIGNING_PASS }}
+        run: |
+          [ -n "$P12" ] && [ -n "$PASS" ] || { echo "::error::the environment windows-signing gave no key"; exit 1; }
+          umask 077
+          k="$(mktemp -d /dev/shm/k.XXXXXX)"
+          trap 'rm -rf "$k"' EXIT
+          base64 -d <<<"$P12" > "$k/codesign.p12"
+          printf '%s' "$PASS" > "$k/codesign.pass"
+          mkdir -p "$RUNNER_TEMP/signed"
+          for i in 1 2 3; do  # the timestamp authority can be away for a moment
+            rm -f "$RUNNER_TEMP/signed/ssai.exe"
+            docker run --rm -u "$(id -u):$(id -g)" -v "$k:/k:ro" -v "$RUNNER_TEMP/got/windows:/in:ro" -v "$RUNNER_TEMP/signed:/out" \
+              --entrypoint osslsigncode winsig-tool sign -pkcs12 /k/codesign.p12 -readpass /k/codesign.pass -h sha256 \
+              -n "Streamscope AI CLI" -i "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -ts http://timestamp.digicert.com \
+              -in /in/ssai.exe -out /out/ssai.exe && exit 0
+            sleep 20
+          done
+          echo "::error::signing failed"; exit 1
+      - name: check the signature
+        run: |
+          certs=(keys/codesign-windows-*.cer)
+          [ "${#certs[@]}" = 1 ] || { echo "::error::expected one keys/codesign-windows-*.cer, found ${#certs[@]}"; exit 1; }
+          docker run --rm -v "$PWD/docker/check-windows-signature.sh:/check.sh:ro" -v "$PWD/${certs[0]}:/codesign.cer:ro" \
+            -v "$RUNNER_TEMP/signed:/w:ro" --entrypoint sh winsig-tool /check.sh /w/ssai.exe /codesign.cer
+      - id: made
+        name: both files
+        run: |
+          u="$RUNNER_TEMP/untracked"
+          install -D -m 0755 "$RUNNER_TEMP/got/macos/ssai" "$u/artifacts/cli/ssai-darwin-arm64"
+          install -D -m 0755 "$RUNNER_TEMP/signed/ssai.exe" "$u/artifacts/cli/ssai-windows-x86_64.exe"
+          cd "$u"
+          { echo "sha256<<EOF"; sha256sum artifacts/cli/* | sed 's/$/ executable/'; echo "EOF"; } | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: untracked
+          path: ${{ runner.temp }}/untracked
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true

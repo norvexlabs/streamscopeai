@@ -1,0 +1,45 @@
+# Written by `stowage workflow --since 2026-12-28` for stowage.yaml:
+# change that file and run it again, never this one.
+#
+# Verifies every release of streamscopeai still published, each week: complete, digest-exact, and signed by
+# the release workflow (those published before 2026-12-28 are listed, not verified). GitHub stops a schedule after 60 days without activity in a public
+# repository, and says so by mail.
+name: verify streamscopeai's releases
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+permissions: {}
+defaults:
+  run:
+    shell: bash
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: stowage 0.76.1
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
+          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          chmod 0755 "$RUNNER_TEMP/bin/stowage"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: verify each release
+        run: |
+          stowage -C "." releases --json > "$RUNNER_TEMP/releases.json"
+          jq -r '.[].manifest | select(.date < "2026-12-28") | "::notice::\(.project_version) on \(.channel), revision \(.revision): published before 2026-12-28, not verified"' "$RUNNER_TEMP/releases.json"
+          jq -r '.[].manifest | select(.yanked == null and .date >= "2026-12-28") | [.project_version, .channel, .revision] | @tsv' "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/list"
+          failed=0
+          while IFS=$'\t' read -r version channel revision; do
+            echo "::group::$version on $channel, revision $revision"
+            stowage -C "." verify "$version" --channel "$channel" --revision "$revision" </dev/null || { echo "::error::$version on $channel, revision $revision does not verify"; failed=1; }
+            echo "::endgroup::"
+          done < "$RUNNER_TEMP/list"
+          exit "$failed"

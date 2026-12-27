@@ -30,11 +30,21 @@ COPY crates/streamscope-sandbox/builder builder
 COPY crates/streamscope-sandbox/src/engine_config.rs src/
 RUN mkdir module && ./build-module.sh
 
+# The cargo tools of the builds below: their projects' own static binaries, each taken for its
+# SHA-256. The stage is the same in both images' Dockerfiles.
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS cargo-tools
+ADD --checksum=sha256:4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811 https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz /t/audit.tgz
+ADD --checksum=sha256:3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4 https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz /t/about.tgz
+ADD --checksum=sha256:528be9dd99ae522c3ee14fb881fd0cbf51767e8f12b74248f437e6a66b1a3c1b https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-0.5.10/cargo-cyclonedx-x86_64-unknown-linux-musl.tar.xz /t/cyclonedx.txz
+RUN cd /t && tar xzf audit.tgz && tar xzf about.tgz && tar xJf cyclonedx.txz && mkdir /tools && \
+    for t in cargo-audit cargo-about cargo-cyclonedx; do \
+        f="$(find /t -type f -name $t)" && [ -n "$f" ] && install -m 0755 "$f" /tools/ || exit 1; \
+    done
+
 FROM rust:1.100-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS builder
 
-RUN rustup component add clippy && cargo install cargo-audit --locked --version 0.23.0 && \
-    cargo install cargo-about --locked --version 0.9.3 --features cli && \
-    cargo install cargo-cyclonedx --locked --version 0.5.10
+COPY --from=cargo-tools /tools/ /usr/local/cargo/bin/
+RUN rustup component add clippy
 
 # musl toolchain for the static admin and `ssai` CLI builds (aws-lc-rs needs
 # cmake + clang to compile for the musl target), and mingw-w64 for the CLI's

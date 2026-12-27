@@ -8,7 +8,7 @@ name: streamscopeai                       # repositories streamscopeai-<key>
 short_name: ssai                          # the installer ssai-stow
 
 stowage:
-  requires: ">=0.72 <1"                   # exact runtime pinned in stowage.lock
+  requires: ">=0.76 <1"                   # exact runtime pinned in stowage.lock
 
 version:
   source: { provider: changelog, file: CHANGELOG.md }
@@ -28,6 +28,14 @@ registry:
   delete: { provider: github }
 
 signing:
+  - provider: cosign-keyless
+    issuer: https://token.actions.githubusercontent.com
+    repository: norvexlabs/streamscopeai
+    repository_id: 1448183327
+    owner_id: 344650273
+    workflow: release.yml
+    tag: "v{v}"
+  # Until no install runs a release signed by the key alone, each release is signed by it too.
   - provider: cosign-key
     keys: [env://STREAMSCOPE_SIGNING_KEY]
     public_keys: [keys/release-2027-p384.pub]
@@ -35,8 +43,8 @@ signing:
 images:
   proxy:      { context: ., dockerfile: docker/Dockerfile.proxy }
   # The macOS CLI is built on a Mac, and the Windows CLI is signed with a key
-  # that never enters a build — both out of band, and git never records them:
-  # each ship takes them from the working tree, and the image refuses one of
+  # that never enters a build — both out of band, and git never records them
+  # (.github/workflows/untracked-streamscopeai.yml makes a release's): the image refuses one of
   # another release (and a Windows build not signed by keys/), so every release
   # carries both of its version.
   admin-api:
@@ -240,6 +248,7 @@ shapes:
     base: ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c
     kairos_init: quay.io/kairos/kairos-init:v4.9.3@sha256:0fee48fe520f6ed5db04717765f72410830e331a3c0d83f79db8240dd75e0e21
     disk_formats: [raw, qcow2, ova, vhd, gce]
+    disks: always
     cloud_publish: [aws, azure, gcp]
     # `vm create` sizes a VM at the recommendation and refuses one under the
     # minimum. `disk` is the app's space: `vm create` adds what the OS systems take.

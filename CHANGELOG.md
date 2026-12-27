@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.87]
+
+### Changed
+
+- **Releases are built and published by this repository's GitHub workflow,** and signed by it as well as by the release
+  key. An installation on this release trusts both. Later releases will be signed by the workflow alone: an installation on
+  an earlier release then upgrades to this one first.
+
 ## [2026.12.86]
 
 ### Changed

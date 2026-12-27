@@ -81,8 +81,8 @@
 - id: CVE-2026-155441
   artifact: postgres
   package: krb5-libs
-  reason: "an authenticated attacker against kadmin, MIT krb5's administration server. The postgres image carries krb5-libs only for the GSSAPI client libraries postgres links (libgssapi_krb5, libkrb5, libkrb5support): it has no kadmind, no krb5kdc and no krb5-server package. The one file that links libkadm5srv or libkadm5clnt is the KDC's own database plugin (kdb/db2.so), which only a KDC loads, and there is none (ldd over every binary and library, checked 2026-12-24), so the vulnerable server code never runs. The shipped database also signs in with passwords only, never GSSAPI. 1.22.5-r0 drops the match and is in Alpine 3.25, but the official image still carries 1.22.4-r0 (18.7-alpine3.25 8b91ad9f, the newest, checked 2026-12-24). Repin to the first official digest carrying 1.22.5"
-  expires: 2027-01-25
+  reason: "an authenticated attacker against kadmin, MIT krb5's administration server. The postgres image carries krb5-libs only for the GSSAPI client libraries postgres links (libgssapi_krb5, libkrb5, libkrb5support): it has no kadmind, no krb5kdc and no krb5-server package. The one file that links libkadm5srv or libkadm5clnt is the KDC's own database plugin (kdb/db2.so), which only a KDC loads, and there is none (ldd over every binary and library, checked 2026-12-24), so the vulnerable server code never runs. The shipped database also signs in with passwords only, never GSSAPI. 1.22.5-r0 drops the match and is in Alpine 3.25, but the official image still carries 1.22.4-r0 (18.7-alpine3.25 8b91ad9f, the newest, checked 2026-12-27). Repin to the first official digest carrying 1.22.5"
+  expires: 2027-02-25
 - id: CVE-2026-38753
   artifact: postgres
   package: busybox
