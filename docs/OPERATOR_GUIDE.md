@@ -217,17 +217,17 @@ Then repeat the change with the new release's installer.
 `sh streamscopeai.sh k8s …`. Use the same substitution for `vm` and `mirror`.
 
 The POSIX script unpacks `ssai-stow` into a private directory, runs it and removes it. The installer
-includes the release manifest, deployment definition and trusted signing keys. Docker keeps a copy at
+includes the release manifest, deployment definition and the release signers it trusts. Docker keeps a copy at
 `<dir>/ssai-stow`. The VM includes one in its operating system. To copy the bootstrap script to
 another computer, print it with `ssai-stow script`.
 
-The installer rejects unsigned releases and signatures from keys it does not trust. This applies to
+The installer rejects unsigned releases and signatures from signers it does not trust. This applies to
 upgrades and to versions you select explicitly.
 
 ### Audit a release
 
 **The idea.** A software bill of materials (SBOM) lists the components in a release. Each image,
-installer, OS bundle and disk has an SPDX SBOM attested with the release signing key. The image lists
+installer, OS bundle and disk has an SPDX SBOM attested by the release's signer. The image lists
 include Rust dependencies compiled into binaries and packages bundled into the console. An image scan
 alone can miss these. The admin API image includes the `ssai` CLI for every supported client platform,
 so its signature, SBOM and audit cover those downloads too.
@@ -962,8 +962,16 @@ For one VM per deployment, use the signed roots published with the release at
 | `modules/streamscopeai/` | the install's settings alone (TLS mode, names, inputs), for a root of your own |
 | `stowage-deploy.yaml` | the descriptor a stack tool reads to run the TrueNAS and Scaleway roots |
 
-Save the following public key as a separate file for `release_public_key_files` and
-`cosign --key`. Use the filename `release-2027-p384.pub`:
+From 2026.12.88, a release is signed by this project's GitHub release workflow, with no key. Save the
+workflow's identity as a separate file for `release_public_key_files`. Use the filename
+`release-workflow.json`:
+
+```json
+{"kind":"github-workflow","issuer":"https://token.actions.githubusercontent.com","repository":"norvexlabs/streamscopeai","repository_id":1448183327,"owner_id":344650273,"workflow":"release.yml","tag":"v{v}"}
+```
+
+Releases up to 2026.12.87 are signed with a key. To create or restore a VM on one of them, use its own
+package and save this key too, as `release-2027-p384.pub`:
 
 ```text
 -----BEGIN PUBLIC KEY-----
@@ -977,11 +985,13 @@ Install OpenTofu 1.11 or later on the computer where you run `apply`. TrueNAS an
 `xorriso` to build the seed. Install Sigstore's `cosign` and the ORAS tool `oras` to verify the
 package.
 
-Check the signature before unpacking the single ZIP layer. Use SHA-384 with `cosign verify` because
-the key uses P-384.
+Check the signature before unpacking the single ZIP layer. Use cosign 3 or later.
 
 ```bash
-cosign verify --key release-2027-p384.pub --signature-digest-algorithm sha384 --insecure-ignore-tlog=true \
+cosign verify \
+  --certificate-identity https://github.com/norvexlabs/streamscopeai/.github/workflows/release.yml@refs/tags/v<version> \
+  --certificate-github-workflow-ref refs/tags/v<version> \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   ghcr.io/norvexlabs/streamscopeai-opentofu:v<version>     # prints the digest it verified
 oras pull -o package ghcr.io/norvexlabs/streamscopeai-opentofu@sha256:<that digest>
 unzip package/*.zip -d streamscopeai-opentofu
@@ -989,7 +999,7 @@ unzip package/*.zip -d streamscopeai-opentofu
 
 **Supply the common settings.** Use a release from 2026.12.24 or later. Run
 `oras resolve ghcr.io/norvexlabs/streamscopeai-installer:v<version>` to find its digest.
-The provider verifies the signature against the key you supply.
+The provider verifies the signature against the file you supply.
 
 | Variable | What to provide |
 |---|---|
@@ -998,7 +1008,7 @@ The provider verifies the signature against the key you supply.
 | `dns_zone` | Creates `<route>.<slug>.<dns_zone>` for `console`, `api`, `gateway`, `metrics-api` and `metrics-gateway`. Alternatively, map routes to hostnames in `domains`. |
 | `cloudflare_api_token` | For `dns-cloudflare`, export `TF_VAR_cloudflare_api_token` for every plan. A missing token stops the plan. Other modes ignore it. Keep it out of files. |
 | `installers` | `{ streamscopeai = "ghcr.io/norvexlabs/streamscopeai-installer@sha256:…" }` |
-| `release_public_key_files` | Supply the release key file above. The package includes no trusted key. |
+| `release_public_key_files` | Supply the workflow identity file above. The package includes no trusted identity or key. |
 | `ssh_sources` | Required CIDRs for SSH access. |
 | `ssh_key_file` | Private key with its `.pub` file beside it. Defaults to `~/.ssh/id_ed25519`. ECDSA P-384 and RSA-3072 also work. |
 | `slug` and `location` | Required VM identifier and destination pool, zone or datastore. |
@@ -1036,17 +1046,17 @@ Use `TF_ENCRYPTION` to enforce OpenTofu encryption for both state and plan.
 Each root declares an empty `backend "s3" {}`. Configure it with `tofu init -backend-config=…`
 or select a different backend in `backend_override.tf` beside the root.
 
-**Install the Stowage provider.** The roots use `norvexlabs/stowage` 0.21.0. It is not yet available
+**Install the Stowage provider.** The roots use `norvexlabs/stowage` 0.22.0. It is not yet available
 from a public OpenTofu registry.
 
-1. From the `norvexlabs/terraform-provider-stowage` GitHub release v0.21.0, download your platform's
-   ZIP, `terraform-provider-stowage_0.21.0_SHA256SUMS` and its `.sig`.
+1. From the `norvexlabs/terraform-provider-stowage` GitHub release v0.22.0, download your platform's
+   ZIP, `terraform-provider-stowage_0.22.0_SHA256SUMS` and its `.sig`.
 2. Check the signature with `keys/norvexlabs-gpg-public.asc` from that repository. Verify the
    fingerprint `686D 3351 040F 9F44 63D9 D3AC 0C70 5E9B AA4F 4981`.
 3. Check the ZIP with `sha256sum --ignore-missing -c` or
    `shasum -a 256 --ignore-missing -c` on macOS.
 4. Extract it into
-   `~/.terraform.d/plugins/registry.opentofu.org/norvexlabs/stowage/0.21.0/<os>_<arch>/`.
+   `~/.terraform.d/plugins/registry.opentofu.org/norvexlabs/stowage/0.22.0/<os>_<arch>/`.
 
 Each root's `.terraform.lock.hcl` includes checksums for Linux and macOS on amd64 and arm64.
 
@@ -1071,6 +1081,11 @@ already used that combination, update the root and apply the first plan separate
 
 From 2026.12.24, `release_version`, `ssai-stow upgrade --version` and `audit --version` cannot
 select older releases signed with the retired P-256 key. The VM's own `rollback` still works.
+
+**Plan the move to 2026.12.88 or later.** Upgrade the VM to 2026.12.87 first: an earlier version
+refuses a release that the workflow alone signed. Then move the root to this package, install the
+Stowage provider 0.22.0, and give `release_public_key_files` the workflow identity file. With
+stowage-deploy, use 0.10.0 or later and name that file in `RELEASE_PUBLIC_KEY_FILES`.
 
 **Send a token.** Set `secret_inputs_version` to `1` at creation. Increase it after rotating the token
 to send the new value.
@@ -3189,7 +3204,7 @@ The chart has no backup of its own. Choose the procedure for your database.
 
 ```bash
 # Is a newer release out? The one `upgrade --version` would move to, with its changelog
-# (read from the install's registry, signed by a key the install trusts; --json for a script).
+# (read from the install's registry, signed by what the install trusts; --json for a script).
 sh streamscopeai.sh k8s updates [--channel C] [--version V]
 # Upgrade to a named release (fetches that release's installer and runs its upgrade).
 sh streamscopeai.sh k8s upgrade --version <release> [--values values.yaml]
@@ -3633,7 +3648,7 @@ Use the new release's installer or specify the target version.
 
 ```bash
 # Is a newer release out? The one `upgrade --version` would move to, with its changelog
-# (read from the install's registry, signed by a key the install trusts; --json for a script).
+# (read from the install's registry, signed by what the install trusts; --json for a script).
 streamscopeai/ssai-stow updates --dir ./streamscopeai [--channel C] [--version V]
 streamscopeai/ssai-stow upgrade --dir ./streamscopeai --version <release>
 # or: docker run --rm --pull always ghcr.io/norvexlabs/streamscopeai-installer:latest > streamscopeai.sh && sh streamscopeai.sh upgrade --dir ./streamscopeai

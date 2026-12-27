@@ -35,10 +35,6 @@ signing:
     owner_id: 344650273
     workflow: release.yml
     tag: "v{v}"
-  # Until no install runs a release signed by the key alone, each release is signed by it too.
-  - provider: cosign-key
-    keys: [env://STREAMSCOPE_SIGNING_KEY]
-    public_keys: [keys/release-2027-p384.pub]
 
 images:
   proxy:      { context: ., dockerfile: docker/Dockerfile.proxy }
@@ -264,4 +260,4 @@ shapes:
 opentofu:
   dir: deploy/opentofu
   modules:
-    vm: ghcr.io/norvexlabs/terraform-stowage-vm@sha256:8e2fa8a43e0ab68f863470fb80f5bdfb9e80e108a4049e39bb857914d314713f
+    vm: ghcr.io/norvexlabs/terraform-stowage-vm@sha256:511d495641b26fdff9c74fa72840ef50f5b7cba22620fa4d2326bf02db36815d

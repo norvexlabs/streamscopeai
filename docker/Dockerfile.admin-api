@@ -70,9 +70,9 @@ RUN apt-get update -qq && apt-get install -y -qq musl-tools cmake clang lld llvm
 ARG FREEBSD_SYSROOT_MAJOR=14
 ARG FREEBSD_SYSROOT_MINOR=4
 ARG FREEBSD_BASE_SHA256=769f60a6eea2938ad6b7943cfbcc17dfaf7d1f7ba59a32b869a00349302df853
-RUN { curl -fsSL -o /tmp/base.txz \
+RUN { curl -fsSL --retry 5 --retry-all-errors -o /tmp/base.txz \
           "https://download.freebsd.org/releases/amd64/${FREEBSD_SYSROOT_MAJOR}.${FREEBSD_SYSROOT_MINOR}-RELEASE/base.txz" || \
-      curl -fsSL -o /tmp/base.txz \
+      curl -fsSL --retry 5 --retry-all-errors -o /tmp/base.txz \
           "http://ftp-archive.freebsd.org/pub/FreeBSD-Archive/old-releases/amd64/${FREEBSD_SYSROOT_MAJOR}.${FREEBSD_SYSROOT_MINOR}-RELEASE/base.txz"; } && \
     echo "${FREEBSD_BASE_SHA256}  /tmp/base.txz" | sha256sum -c - && \
     mkdir -p /opt/freebsd-sysroot && \

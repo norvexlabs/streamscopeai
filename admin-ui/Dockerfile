@@ -56,7 +56,10 @@ WORKDIR /app
 COPY admin-ui/package.json admin-ui/package-lock.json ./
 RUN npm ci --omit=dev
 ARG NODEJS_LICENSE_SHA256=0d3371e921ea91519c5fb046f169eb2fb3ac3a9cee53d06a7e87604425dc491b
-RUN wget -qO /NODEJS_LICENSE "https://raw.githubusercontent.com/nodejs/node/$(node --version)/LICENSE" && \
+RUN for i in 1 2 3 4 5; do \
+      wget -qO /NODEJS_LICENSE "https://raw.githubusercontent.com/nodejs/node/$(node --version)/LICENSE" && break; \
+      [ $i = 5 ] || sleep $((i * 5)); \
+    done; \
     echo "$NODEJS_LICENSE_SHA256  /NODEJS_LICENSE" | sha256sum -c - || \
     { echo "Node.js $(node --version)'s LICENSE is not the one NODEJS_LICENSE_SHA256 names: check it, then update the checksum" >&2; exit 1; }
 

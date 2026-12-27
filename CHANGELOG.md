@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.88]
+
+### Before you upgrade
+
+**BREAKING: an installation on 2026.12.86 or earlier must upgrade to 2026.12.87 first.** Releases are now signed by this
+repository's GitHub workflow alone, which 2026.12.87 is the first to trust: an earlier installation refuses this one, and
+nothing changes on it. On 2026.12.87, there is nothing to do.
+
+**With the OpenTofu package or stowage-deploy:** install the Stowage provider 0.22.0 (was 0.21.0), and give
+`release_public_key_files` the workflow's identity file that the Operator Guide prints. stowage-deploy must be 0.10.0 or
+later, with that file named in `RELEASE_PUBLIC_KEY_FILES`.
+
+### Security
+
+- **No release key exists any more.** A release is signed by the identity GitHub gives the release workflow, so there is no
+  key that could be copied to sign a false one. The Operator Guide shows how to check a release by hand.
+
+### Changed
+
+- The OpenTofu package uses the Stowage provider 0.22.0 and the VM module 0.9.0.
+
 ## [2026.12.87]
 
 ### Changed

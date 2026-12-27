@@ -87,8 +87,8 @@ own unsigned build, and the release spec refuses to ship one without it.
 A complete release (the images, the installer `ssai-stow`, the Helm chart and the VM images)
 is packaged by [Stowage](https://github.com/norvexlabs/stowage) from `stowage.yaml`, pinned by
 `stowage.lock`, in `.github/workflows/release.yml` when its tag, `v<version>`, is pushed on `main`. To package your own, point the spec's `registry` at a registry you control, sign
-with a key of your own, and list its public key under `signing.public_keys` in place of the
-project's key and workflow (`cosign-keyless`): the installers a release carries trust only what is listed there. The Windows CLI is
+with a key of your own (`cosign-key`), and list its public key under `signing.public_keys` in place of the
+project's workflow (`cosign-keyless`): the installers a release carries trust only what is listed there. The Windows CLI is
 signed for the project's certificate only: sign it with a code-signing certificate of your own and
 put that certificate in place of `keys/codesign-windows-2026.cer` (the file and the Dockerfile's
 `winsig` stage), or remove the `ssai-windows-x86_64.exe` entry from the admin-api image's

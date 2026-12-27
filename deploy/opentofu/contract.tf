@@ -126,11 +126,11 @@ variable "registry_pull_password" {
 }
 
 variable "release_public_key_files" {
-  description = "The public keys a release must be signed with, as files on the operator's machine. Required: this package carries no trust key of its own."
+  description = "What a release must be signed by, as files on the operator's machine: the identity of the release workflow (JSON), or a public key (PEM) for a release up to 2026.12.87. Required: this package carries no trust of its own."
   type        = list(string)
   validation {
     condition     = length(var.release_public_key_files) > 0
-    error_message = "release_public_key_files: one key file at least."
+    error_message = "release_public_key_files: one file at least."
   }
 }
 
@@ -140,7 +140,7 @@ variable "disk_dir" {
   default     = "~/.cache/terraform-stowage-vm/disks"
 }
 
-# The release registry's pull account; every installer must be signed with one of the keys.
+# The release registry's pull account; every installer must be signed by one of the files' workflows or keys.
 provider "stowage" {
   username    = var.registry_pull_user
   password    = var.registry_pull_password

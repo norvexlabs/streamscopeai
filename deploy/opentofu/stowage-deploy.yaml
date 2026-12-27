@@ -5,6 +5,7 @@
 format: 1
 product: streamscopeai
 location_var: location       # TrueNAS: the pool; Scaleway: the zone
+workflow_identities: true    # release_public_key_files takes the release workflow's identity
 roots:
   truenas: truenas
   scaleway: scaleway
