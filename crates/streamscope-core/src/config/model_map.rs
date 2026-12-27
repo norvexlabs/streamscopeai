@@ -143,6 +143,27 @@ fn group_index(total_weight: i32, affinity: Option<&str>, counter: &AtomicUsize)
     }
 }
 
+/// The `upstream_api_format` of a decision model: `POST /v1/systemone`.
+pub const DECISION_FORMAT: &str = "systemone";
+
+/// What a model can be asked. The two never answer each other's requests and
+/// nothing translates between them, so routing sends each request only to
+/// targets of its own kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelKind {
+    /// Everything but a decision model: chat, embeddings and media.
+    General,
+    /// Answers questions about one text with probabilities ([`DECISION_FORMAT`]).
+    Decision,
+}
+
+impl ModelKind {
+    /// The kind of a model reached in `upstream_api_format`.
+    pub fn of(upstream_api_format: Option<&str>) -> Self {
+        if upstream_api_format == Some(DECISION_FORMAT) { Self::Decision } else { Self::General }
+    }
+}
+
 /// An upstream model target.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpstreamModel {
@@ -173,10 +194,11 @@ pub struct UpstreamModel {
     pub client_context_window: Option<i32>,
     /// The upstream provider's native API format. Tells the proxy which
     /// translator to use when calling out. Values: "chat_completions",
-    /// "responses", "anthropic_messages", "google_gemini". This is NOT a
-    /// constraint on which client protocol can reach this upstream — the
-    /// proxy translates between any client protocol and any upstream
-    /// protocol (see ApiVersion::from_path()).
+    /// "responses", "anthropic_messages", "google_gemini", "systemone". Among
+    /// the first four this is NOT a constraint on which client protocol can
+    /// reach this upstream — the proxy translates between any client protocol
+    /// and any upstream protocol (see ApiVersion::from_path()). The last is a
+    /// decision model, which only a decision request reaches ([`ModelKind`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream_api_format: Option<String>,
     /// Override for the appended chat-completions endpoint path (e.g. `/chat`
@@ -289,6 +311,18 @@ pub struct ByokPassthrough {
     pub downstream_provider_id: String,
 }
 
+
+impl UpstreamModel {
+    pub fn kind(&self) -> ModelKind {
+        ModelKind::of(self.upstream_api_format.as_deref())
+    }
+}
+
+impl ByokPassthrough {
+    pub fn kind(&self) -> ModelKind {
+        ModelKind::of(self.upstream_api_format.as_deref())
+    }
+}
 
 /// Supported upstream providers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -28,6 +28,7 @@ pub const SERVED_ENDPOINTS: &[&str] = &[
     "/v1/images/edits",
     "/v1/images/variations",
     "/v1/videos/generations",
+    "/v1/systemone",
 ];
 
 /// A `/v1/…` path that stays where its text says. [`ForwardPath::parse`] is the

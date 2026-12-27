@@ -10,7 +10,7 @@
   import Icon from '#lib/components/Icon.svelte';
   import { page } from '$app/state';
   import { thref } from '#lib/tenant.js';
-  import { auditHref } from '#lib/deeplinks.js';
+  import { requestHref } from '#lib/deeplinks.js';
 
   let slug = $derived(page.params.slug ?? '');
 
@@ -32,7 +32,7 @@
       Jump to session
     </a>
     <a
-      href={thref(slug, auditHref({ kind: 'llm', request_id: item.call_request_id }))}
+      href={thref(slug, requestHref(item.call_request_id))}
       class="text-(--accent) hover:underline inline-flex items-center gap-1"
     >
       <Icon name="externalLink" size="sm" color="var(--accent)" />

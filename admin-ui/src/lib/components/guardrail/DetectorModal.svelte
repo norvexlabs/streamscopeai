@@ -4,7 +4,7 @@
   import { extractError } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
-  import { takesCredential, VENDORS } from '#lib/guardrail-vendors.js';
+  import { isVendor, VENDORS } from '#lib/guardrail-vendors.js';
   import { credentialNote, detectorBody, dropsCredential, formOf, formProblem, TYPES, type Detector } from '#lib/guardrailDetectors.js';
   import FormModal from '#lib/components/forms/FormModal.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
@@ -33,7 +33,6 @@
   const drops = $derived(dropsCredential(draft, saved));
   const problem = $derived(formProblem(draft, saved));
   const note = $derived(credentialNote(draft, saved));
-  const decides = $derived(draft.protocol === 'decision');
   const stored = $derived(saved !== null && saved.credential_state !== 'absent');
 
   async function close() {
@@ -85,13 +84,7 @@
       <TextInput id="detector-url" type="url" bind:value={draft.url} oninput={form.markDirty} mono placeholder={vendor?.urlPlaceholder ?? 'https://classifier.example.com'} />
     </FormField>
 
-    {#if decides}
-      <p class="text-xs text-(--text-secondary)" data-testid="detector-decides">
-        A decision model answers a question with a probability. A profile chooses it for a check and says from which probability the answer counts.
-        It is never the default detector. The checked texts are sent to this address.
-      </p>
-    {/if}
-    {#if draft.protocol !== '' && takesCredential(draft.protocol)}
+    {#if draft.protocol !== '' && isVendor(draft.protocol)}
       <div class="space-y-3" data-testid="detector-credential">
         {#if vendor}
           <FormError severity="warning"
@@ -106,7 +99,7 @@
               placeholder={note === 'Set' ? 'Stored. Paste a key file to replace it' : 'Paste the JSON key file'} />
           </FormField>
         {:else}
-          <FormField label={decides ? 'API key (optional)' : 'API key'} for="detector-api-key" help={decides ? 'Leave it empty for a server that asks for none.' : undefined}>
+          <FormField label="API key" for="detector-api-key">
             <TextInput id="detector-api-key" type="password" bind:value={draft.apiKey} oninput={form.markDirty} mono autocomplete="off"
               placeholder={note === 'Set' ? 'Stored. Type to replace it' : ''} />
           </FormField>
@@ -117,7 +110,7 @@
           {/if}
         {/if}
         {#if stored}
-          <ToggleSetting label="Remove the stored credential" description={decides ? 'The detector is then called without a key.' : 'The detector then has none, and is not called until you enter one.'}
+          <ToggleSetting label="Remove the stored credential" description="The detector then has none, and is not called until you enter one."
             bind:value={draft.clearCredential} onValueChange={form.markDirty} />
         {/if}
       </div>
@@ -134,9 +127,9 @@
     {#if draft.protocol !== 'guardrail_check'}
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         <NumberSetting label="Parts of a message" description="A long message or answer is sent in at most this many parts."
-          bind:value={draft.maxWindows} onValueChange={form.markDirty} min={1} max={draft.protocol === 'decision' ? 32 : 64} />
+          bind:value={draft.maxWindows} onValueChange={form.markDirty} min={1} max={64} />
         <NumberSetting label="Parts of a fetched text" description="The same for web pages and what tools and agents answer. Text after the last part is not checked, and the check says so."
-          bind:value={draft.maxWindowsContent} onValueChange={form.markDirty} min={1} max={draft.protocol === 'decision' ? 32 : 64} />
+          bind:value={draft.maxWindowsContent} onValueChange={form.markDirty} min={1} max={64} />
       </div>
     {/if}
   </div>

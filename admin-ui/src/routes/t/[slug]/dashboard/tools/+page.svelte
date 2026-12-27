@@ -134,6 +134,7 @@
     iconTone?: Tone;
     valueColor?: string;
     trendValue: number | undefined;
+    href?: string;
   }>>([
     {
       label: 'Tool calls',
@@ -162,6 +163,7 @@
       iconTone: 'error',
       valueColor: riskValueColor(summary.blocked_count, 'var(--error)'),
       trendValue: summaryLoaded ? summary.blocked_count : undefined,
+      href: drillLink(summary.blocked_drill_down),
     },
     {
       label: 'Redacted results',

@@ -29,6 +29,7 @@ use super::downstream::ClientSlot;
 
 use streamscope_core::auth::virtual_key::{generate_forward_key, generate_virtual_key, hash_key};
 use streamscope_core::api::sse::ApiVersion;
+use streamscope_core::config::model_map::ModelKind;
 use streamscope_core::proxy::preset::{Preset, ReasoningControl};
 use streamscope_core::proxy::routing::ModelCapabilities as Caps;
 use streamscope_core::proxy::routing::upstream_api_version_for_provider;
@@ -373,6 +374,8 @@ async fn protocol_to_speak(conn: &mut Scoped, provider_id: Uuid, route_tag: Opti
         ApiError::internal("internal error")
     })?;
     match row {
+        // A decision model has nothing a client's conversation can be sent to.
+        Some((true, _, format)) if ModelKind::of(format.as_deref()) == ModelKind::Decision => Ok(None),
         Some((true, server, format)) => {
             Ok(server.map(|provider| (upstream_api_version_for_provider(&provider, format.as_deref()), None)))
         }
@@ -2265,7 +2268,7 @@ async fn resolve_provider_routes_all(
         rs: Option<bool>,
         sm: Option<bool>,
     }
-    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(
+    let mut rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(
         &*crate::routes::with_catalog_join(
         concat!(r#"
         SELECT r.provider_id, s.provider, r.alias,
@@ -2327,6 +2330,11 @@ async fn resolve_provider_routes_all(
         tracing::error!("quickstart resolve provider routes: {e}");
         ApiError::internal("internal error")
     })?;
+    // Under an alias that has a chat model too, a decision model never serves a
+    // client's conversation: it narrows nothing of what the alias offers one.
+    let decides = |r: &Row| ModelKind::of(r.upstream_api_format.as_deref()) == ModelKind::Decision;
+    let talking: std::collections::HashSet<String> = rows.iter().filter(|r| !decides(r)).map(|r| r.alias.clone()).collect();
+    rows.retain(|r| !decides(r) || !talking.contains(&r.alias));
     let resolved: Vec<ResolvedRoute> = rows
         .into_iter()
         .map(|r| {

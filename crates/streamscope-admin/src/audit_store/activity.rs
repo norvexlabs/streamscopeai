@@ -18,15 +18,16 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use streamscope_core::audit::AlertLevel;
 use uuid::Uuid;
 
 use crate::audit_store::AuditScope;
 use crate::audit_store::asking::{self, ARGUMENTS_HASH, AskedCall, Asking, CALLED_NAME, Called, Fit, SMALL_VALUE, asked_shortly_before, may_run};
 use crate::audit_store::failures::{FailureClass, class_column};
-use crate::audit_store::sessions::{alerts_shown, stored_badge_codes};
+use crate::audit_store::filters::DECISION_CALL_SQL;
+use crate::audit_store::sessions::{alerts_shown, shown_finding, stored_badge_codes};
 use crate::audit_store::timeline::RawJson;
 use crate::db::tenant::Scoped;
+use crate::routes::audit::Found as StoredFinding;
 use crate::edge_v2::writers::turn_badge_codes;
 use crate::routes::activity::{ActivityEvent, ActivityKind, ActivitySession};
 
@@ -124,14 +125,14 @@ async fn read(
         None => Vec::new(),
     };
     let (kept, more_before, more_after) = nearest(before, after, limit);
-    let mut events = rows(conn, &kept).await?;
+    let mut events = rows(conn, &kept, scope).await?;
     let shown = events.len();
     let programs = programs_of(conn, &events, workspaces).await?;
-    events.extend(rows(conn, &programs).await?);
+    events.extend(rows(conn, &programs, scope).await?);
     let held: HashSet<Uuid> = events.iter().map(|e| e.request_id).collect();
     let mut answers = answers_around(conn, &moments_to_read(start, &events), workspaces).await?;
     answers.retain(|(request, _)| !held.contains(request));
-    events.extend(rows(conn, &answers).await?);
+    events.extend(rows(conn, &answers, scope).await?);
     read_asked(conn, &mut events).await?;
     tie_calls(&mut events);
     events.truncate(shown);
@@ -329,17 +330,19 @@ struct Row {
     cost: Option<f64>,
     cost_currency: Option<String>,
     badges: RawJson,
+    finding: Option<StoredFinding>,
+    rule_finding: Option<StoredFinding>,
 }
 
 /// The light rows of `keys`, oldest first.
-async fn rows(conn: &mut Scoped, keys: &[Key]) -> sqlx::Result<Vec<ActivityEvent>> {
+async fn rows(conn: &mut Scoped, keys: &[Key], scope: Option<&AuditScope>) -> sqlx::Result<Vec<ActivityEvent>> {
     let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
         return Ok(Vec::new());
     };
     // The keys' own span is the window every fact is read in.
     let class = class_column();
     let sql = format!(
-        "SELECT g.request_id, g.timestamp, g.kind, COALESCE(g.latency_total_ms, 0)::bigint AS latency_ms, \
+        "SELECT g.request_id, g.timestamp, CASE WHEN a.decides THEN 'decision' ELSE g.kind END AS kind, COALESCE(g.latency_total_ms, 0)::bigint AS latency_ms, \
                 {class}, \
                 left(COALESCE(m.error_message, x.error_message, g.error_detail, w.error_detail, g.error_category), 300) AS error, \
                 g.user_id, u.email AS user_email, g.key_id, COALESCE(ak.name, ic.name) AS key_name, \
@@ -350,11 +353,11 @@ async fn rows(conn: &mut Scoped, keys: &[Key]) -> sqlx::Result<Vec<ActivityEvent
                 m.tool_id AS tool, COALESCE(m.method, x.method, w.operation) AS operation, \
                 COALESCE(m.arguments, w.arguments) AS arguments, m.arguments_hash, m.tool_use_id, COALESCE(w.query, m.subject) AS query, \
                 ct.asked_calls, a.finish_reason, a.tokens, a.cost, a.cost_currency, \
-                COALESCE(a.badges, m.badges, w.badges, x.badges) AS badges \
+                COALESCE(a.badges, m.badges, w.badges, x.badges) AS badges, g.finding, g.rule_finding \
          FROM unnest($1::uuid[], $2::timestamptz[]) AS k(rid, ts) \
          JOIN gateway_audit g ON g.request_id = k.rid AND g.timestamp = k.ts AND g.timestamp >= $3 AND g.timestamp <= $4 \
          LEFT JOIN LATERAL ( \
-           SELECT a.model_used, a.model_requested, a.conversation_id, a.finish_reason, a.cost, a.cost_currency, a.badges, \
+           SELECT {DECISION_CALL_SQL} AS decides, a.model_used, a.model_requested, a.conversation_id, a.finish_reason, a.cost, a.cost_currency, a.badges, \
                   (a.prompt_tokens + a.completion_tokens)::bigint AS tokens \
            FROM llm_audit a \
            WHERE g.kind = 'llm' AND a.request_id = k.rid AND a.timestamp = k.ts \
@@ -399,10 +402,12 @@ async fn rows(conn: &mut Scoped, keys: &[Key]) -> sqlx::Result<Vec<ActivityEvent
         .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(found.into_iter().map(event).collect())
+    let member = scope.is_some_and(AuditScope::confined);
+    Ok(found.into_iter().map(|row| event(row, member)).collect())
 }
 
-fn event(r: Row) -> ActivityEvent {
+/// `member`: for a reader who is not told what the organisation's experts found.
+fn event(r: Row, member: bool) -> ActivityEvent {
     let what = r.query.filter(|q| !q.trim().is_empty()).map(|q| one_line(&q, WHAT_CHARS)).or_else(|| r.arguments.as_ref().and_then(arguments_text));
     let asked_ids = r.asked_calls.map(|calls| calls.0).unwrap_or_default();
     let kind = ActivityKind::of(&r.kind);
@@ -442,6 +447,7 @@ fn event(r: Row) -> ActivityEvent {
         tokens: r.tokens.unwrap_or(0),
         cost: r.cost.unwrap_or(0.0),
         cost_currency: r.cost_currency,
+        finding: if member { r.rule_finding } else { r.finding },
         badge_codes: stored_badge_codes(turn_badge_codes(&badges)),
         client_session_id: r.client_session_id,
         parent_request_id: r.parent_request_id,
@@ -726,14 +732,14 @@ async fn titles(conn: &mut Scoped, events: &[ActivityEvent], scope: Option<&Audi
     let view = scope.map(AuditScope::turns_view);
     let sql = format!(
         "SELECT s.session_id, left(s.first_user_prompt, 600) AS first_user_prompt, \
-                CASE WHEN s.alert_level IS NOT NULL AND ({shown}) THEN s.alert_level END AS alert_level \
+                {finding} AS finding \
          FROM sessions s \
          WHERE s.session_id = ANY($1) \
            AND (s.user_id = $2 \
                 OR (($3::uuid IS NULL OR s.user_id = $3) AND ($4::uuid[] IS NULL OR s.workspace_id = ANY($4))))",
-        shown = alerts_shown(scope),
+        finding = shown_finding("s", alerts_shown(scope)),
     );
-    let found: Vec<(Uuid, Option<String>, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+    let found: Vec<(Uuid, Option<String>, Option<StoredFinding>)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
     .bind(ids)
     .bind(view.as_ref().and_then(|v| v.person))
     .bind(view.as_ref().and_then(|v| v.user))
@@ -742,10 +748,10 @@ async fn titles(conn: &mut Scoped, events: &[ActivityEvent], scope: Option<&Audi
     .await?;
     Ok(found
         .into_iter()
-        .map(|(session_id, first_user_prompt, alert)| ActivitySession {
+        .map(|(session_id, first_user_prompt, finding)| ActivitySession {
             session_id,
             first_user_prompt,
-            alert_level: alert.as_deref().and_then(AlertLevel::parse),
+            finding,
         })
         .collect())
 }

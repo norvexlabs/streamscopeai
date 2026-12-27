@@ -429,8 +429,8 @@ def admin_alerts():
             'sum by (job) (increase(streamscope_admin_agent_calls_total{result=~"failed|model_unavailable"}[1h]))\n'
             "/\nsum by (job) (increase(streamscope_admin_agent_calls_total[1h]))\n> 0.5",
             for_="15m", severity="warning", anchor="streamscopeagentcallsfailing",
-            summary="{{ $value | humanizePercentage }} of the analysis agent's judge calls fail",
-            description="Most of the agent's calls to its judge model failed or found the model unavailable in the "
+            summary="{{ $value | humanizePercentage }} of the calls to the LLM of the experts fail",
+            description="Most of the agent's calls to the LLM of the experts failed or found the model unavailable in the "
                         "last hour; sessions are not being analysed."),
         rule_alert(
             "StreamscopeNotificationsFailing",

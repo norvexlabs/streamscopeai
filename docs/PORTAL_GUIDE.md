@@ -1250,22 +1250,26 @@ Your administrator can hide conversations (the Sessions page and the content of 
 the Requests page, for a team. With conversations hidden, Requests lists each request's model,
 tokens, cost and status, and you cannot open a request.
 
-- **Requests** lists every kind of request: model calls, MCP tool calls, agent (A2A) calls, and web
-  searches and fetches. Open each one to see its full content. The MCP server, service and agent
+- **Requests** lists every kind of request: model calls, questions to a decision model, MCP tool calls, agent (A2A) calls, and web
+  searches and fetches. Click one to open its page, with its full content. The MCP server, service and agent
   filters offer only what your workspaces can use.
   - **Badges** lists the requests with any of the badges you choose. The picker explains each badge.
     It works with conversations hidden too: a badge says that something happened, never what.
   - **Sort** orders one kind by latency, and model calls by cost or tokens, largest first, over a
     period of 31 days at most.
-- **Sessions** shows each session's attention badges (click one to filter by it). It filters and
+- **One word says that something needs a look.** A request or a session has the badge **Major** or **Minor** when the
+  gateway found something in it, such as an attack hidden in a web page, and only recorded it. **Blocked** means that it
+  was stopped. Open the session or the request: **What was found** says what it was, and leads you to the place. The
+  filters **Level** and **Action** list them.
+- **Sessions** also shows each session's other badges (click one to filter by it). It filters and
   sorts as the console does: by badge, and by the most turns, cost or tokens.
 - **A run of `ssai run` with several conversations is one row** of Sessions, for example
   `Claude Code run · 3 conversations`, with their total cost. Click it to see them, then **View the
   run's requests** to see everything the run sent (this link is not there when your administrator hides
   the Requests page). A conversation from a run has the tag **Sandboxed**. The gateway knows your runs
-  only when your workspace asks for the sandbox. To list what you sent without one, tick **Outside the
-  sandbox** in the **Badges** filter.
-- **Explore activity**, from the compass at the end of a session's row and on an open request, shows what you did around it: the tools,
+  only when your workspace asks for the sandbox. To list what you sent without one, open
+  **Requests** and choose **Outside a sandbox** in the filter **Sandbox**.
+- **Explore activity**, from the compass at the end of the row of a session or a request, shows what you did around it: the tools,
   sessions, models and servers, joined in a graph, with a timeline. For example, open it from a
   failed request to see what came just before. Click an item to select it, drag on the timeline to
   pick a time range, and read the selected requests below. Red is a request that failed for good, not
@@ -1277,9 +1281,9 @@ tokens, cost and status, and you cannot open a request.
   child sessions, the web calls a turn made, and the before-and-after view of a changed message.
 - Every field the console shows is shown, including the provider server and address that answered a
   model call.
-- **Expert alerts** show as in the console — a session's alert and its note, the alert filter and
-  order — for the sessions whose workspace's profile shows them (**Show expert alerts**, on by
-  default). For other sessions, none is shown, filtered or ranked. The issues across sessions that an
+- **What experts and administrators found** also raises the level of a session, where its workspace's profile shows it
+  (**Show expert alerts**, on by default). You see the level, not who raised it. In other workspaces, you do not see
+  this level, and the filters do not use it. What the guardrail and the tool rules found, and what was blocked, is always shown. The issues across sessions that an
   expert finds are shown only in the console, because they name other people's sessions.
 - The list is the console's tree: a sub-agent opens under its parent. Only a parent you may see
   groups its children; another member's session never does.
@@ -1756,8 +1760,8 @@ run, run `ssai login` in another terminal: the tool goes on.
 
 | What you did | Your administrator only observes | Your administrator enforces |
 |---|---|---|
-| you started the tool directly | it works, and its requests are marked **Sandbox not confirmed** | refused: start it with `ssai run` |
-| you set the tool up before your administrator asked for the sandbox | the tool sends your normal key: its requests are marked **Sandbox not confirmed**, and `ssai run` tells you to run `ssai sync` | refused: run `ssai sync`, then `ssai run` again |
+| you started the tool directly | it works, and your administrator sees that these requests came from outside the sandbox | refused: start it with `ssai run` |
+| you set the tool up before your administrator asked for the sandbox | the tool sends your normal key: its requests count as sent from outside the sandbox, and `ssai run` tells you to run `ssai sync` | refused: run `ssai sync`, then `ssai run` again |
 | `ssai run` cannot reach the gateway for the key | the tool starts with your normal key, and `ssai` says so | `ssai run` stops and says why |
 
 Goose and Qwen Code read their key from `OPENAI_API_KEY`. In a run, the commands they start see the

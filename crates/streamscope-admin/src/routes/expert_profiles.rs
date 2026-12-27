@@ -254,7 +254,7 @@ pub async fn get_profile_expert_membership(
     request_body = UpdateExpertMembershipRequest,
     responses(
         (status = 200, description = "Updated membership", body = ExpertMembershipResponse),
-        (status = 400, description = "Unknown expert id", body = ApiErrorResponse),
+        (status = 400, description = "Unknown expert id; or an added expert has no model to ask (`setting_invalid`)", body = ApiErrorResponse),
         (status = 404, description = "Profile not found / not an expert profile", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -277,8 +277,9 @@ pub async fn update_profile_expert_membership(
     let mut unique: Vec<Uuid> = body.expert_ids.clone();
     unique.sort_unstable();
     unique.dedup();
-    let valid: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM agent_experts WHERE id = ANY($1) AND NOT suppressed")
+    let valid: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM agent_experts WHERE id = ANY($1) AND NOT suppressed AND NOT $2 = ANY(input_types)")
         .bind(&unique)
+        .bind(super::expert_questions::LIVE_INPUT)
         .fetch_all(db.conn())
         .await
         .map_err(|e| {
@@ -286,20 +287,24 @@ pub async fn update_profile_expert_membership(
             ApiError::internal("failed to validate experts")
         })?;
     if valid.len() != unique.len() {
-        return Err(ApiError::bad_request("one or more expert ids do not exist")
+        return Err(ApiError::bad_request("one or more expert ids do not exist, or name an expert that reads while a request passes: a guardrail profile runs it")
             .code(ApiErrorCode::ValidationFailed));
     }
 
-    // Sorted to match the `unique` (UUID-sorted) after-set, so an unchanged save
-    // produces an empty audit diff rather than a spurious reordering.
-    let mut before = effective_member_ids(db.conn(), id).await?;
-    before.sort_unstable();
-
-    // Replace the member set atomically.
     let mut tx = db.conn().begin().await.map_err(|e| {
         tracing::error!("update expert membership (begin): {e}");
         ApiError::internal("failed to update membership")
     })?;
+    // Until the commit, no expert loses its model and the default is not cleared.
+    super::guardrail::lock_profiles(&mut tx, tenant_id).await?;
+    // Sorted to match the `unique` (UUID-sorted) after-set, so an unchanged save
+    // produces an empty audit diff rather than a spurious reordering.
+    let mut before = effective_member_ids(&mut tx, id).await?;
+    before.sort_unstable();
+    let added: Vec<Uuid> = unique.iter().copied().filter(|id| !before.contains(id)).collect();
+    super::expert_questions::refuse_without_model(&mut tx, tenant_id, &added).await?;
+
+    // Replace the member set atomically.
     sqlx::query("DELETE FROM expert_profile_members WHERE profile_id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -510,6 +515,8 @@ pub(crate) async fn copy_members(
     source_id: Uuid,
     dest_id: Uuid,
 ) -> Result<i64, ApiError> {
+    // Until the commit, no expert it copies loses its model.
+    super::guardrail::lock_profiles(conn, tenant_id).await?;
     let res = sqlx::query(
         "INSERT INTO expert_profile_members (profile_id, expert_id, tenant_id) \
          SELECT $1, expert_id, $3 FROM expert_profile_members WHERE profile_id = $2 \
@@ -527,7 +534,7 @@ pub(crate) async fn copy_members(
     Ok(res.rows_affected() as i64)
 }
 
-/// Seed an expert profile's membership with all enabled experts (the "seed"
+/// Seed an expert profile's membership with all enabled experts that have a model to ask (the "seed"
 /// content adapter — used by reset-to-seed and create-from-seed). Replaces any
 /// existing rows. Returns the number of members.
 pub(crate) async fn apply_seed_members(
@@ -535,6 +542,9 @@ pub(crate) async fn apply_seed_members(
     tenant_id: Uuid,
     profile_id: Uuid,
 ) -> Result<i64, ApiError> {
+    // Before any member is touched: the lock order of every write of an expert.
+    super::guardrail::lock_profiles(conn, tenant_id).await?;
+    let has_default = super::expert_questions::default_model(conn, tenant_id).await?.is_some();
     sqlx::query("DELETE FROM expert_profile_members WHERE profile_id = $1")
         .bind(profile_id)
         .execute(&mut *conn)
@@ -545,11 +555,13 @@ pub(crate) async fn apply_seed_members(
         })?;
     let res = sqlx::query(
         "INSERT INTO expert_profile_members (profile_id, expert_id, tenant_id) \
-         SELECT $1, e.id, $2 FROM agent_experts e WHERE e.enabled = true AND NOT e.suppressed \
+         SELECT $1, e.id, $2 FROM agent_experts e WHERE e.enabled = true AND NOT e.suppressed AND NOT 'live_question' = ANY(e.input_types) \
+           AND ($3 OR NOT EXISTS (SELECT 1 FROM expert_questions q WHERE q.tenant_id = $2 AND q.expert_id = e.id AND q.model IS NULL)) \
          ON CONFLICT DO NOTHING",
     )
     .bind(profile_id)
     .bind(tenant_id)
+    .bind(has_default)
     .execute(&mut *conn)
     .await
     .map_err(|e| {

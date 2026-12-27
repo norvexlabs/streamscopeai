@@ -45,7 +45,7 @@ describe('export rules', () => {
 	it('every_trigger_reads_as_a_sentence', () => {
 		for (const { value } of TRIGGERS) expect(triggerText(newTrigger(value)), value).not.toBe('');
 		expect(triggerText({ type: 'alert', min_level: 'major', experts: ['quality', 'security'] })).toBe(
-			'the quality or security expert raises an alert (major)',
+			'the Quality or Security expert raises an alert (major)',
 		);
 		expect(triggerText({ type: 'guardrail', categories: ['pii'], blocked_only: true })).toBe('the guardrail blocks personal data');
 	});

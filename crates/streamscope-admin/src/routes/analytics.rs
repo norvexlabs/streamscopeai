@@ -477,6 +477,8 @@ pub struct ToolSummary {
     pub total_calls: i64,
     /// Calls policy stopped in an answer.
     pub blocked_count: i64,
+    /// The calls `blocked_count` counts; absent when there are none.
+    pub blocked_drill_down: Option<DrillDown>,
     /// Calls policy would have stopped and did not: not in `blocked_count`.
     pub not_applied_count: i64,
     /// Times policy removed a tool from a request: no call was made, so none
@@ -3690,6 +3692,8 @@ pub struct WebDashboardSummary {
     /// union of `web_blocked`, `web_ssrf_refused`, `web_scheme_refused`,
     /// `web_url_filtered`, `web_all_results_filtered`, `web_rate_limited`.
     pub blocked: i64,
+    /// The calls `blocked` counts; absent when there are none.
+    pub blocked_drill_down: Option<DrillDown>,
     /// Subset of `blocked` where the target host resolved to a private /
     /// loopback / link-local / IMDS address.
     pub ssrf_blocks: i64,
@@ -4788,6 +4792,8 @@ pub struct A2aDashboardSummary {
     pub errors_drill_down: Option<DrillDown>,
     /// Calls tool policy refused before they reached the agent.
     pub blocked: i64,
+    /// The calls `blocked` counts; absent when there are none.
+    pub blocked_drill_down: Option<DrillDown>,
     /// Calls carrying at least one inline-guardrail finding (either direction).
     pub guardrail_flagged: i64,
     /// Streamed calls (`SendStreamingMessage` / `SubscribeToTask`).

@@ -819,6 +819,8 @@ fn state_span(
     a.text("streamscope.redaction", level.as_str());
     a.text("streamscope.semconv", SEMCONV);
     a.text(SPAN_KIND, "CHAIN");
+    a.take("streamscope.finding", &mut header, "finding");
+    a.take("streamscope.flag", &mut header, "flag");
     a.take("streamscope.alert.level", &mut header, "alert_level");
     a.take("streamscope.alert.axis", &mut header, "alert_expert_axis");
     a.take("streamscope.alert.note", &mut header, "alert_note");

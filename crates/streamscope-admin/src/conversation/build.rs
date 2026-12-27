@@ -2163,7 +2163,7 @@ pub(crate) mod tests {
             inbound_guardrail_steps: Some(vec![GuardrailStepDiff {
                 call_id: None,
                 detector: None,
-                question: None,
+                expert: None,
                 tool_use_id: "0".to_string(),
                 name: "guardrail:classifier".to_string(),
                 phase: Phase::Request,
@@ -2244,7 +2244,7 @@ pub(crate) mod tests {
             inbound_guardrail_steps: Some(vec![GuardrailStepDiff {
                 call_id: Some("s1".to_string()),
                 detector: None,
-                question: None,
+                expert: None,
                 tool_use_id: "0".to_string(),
                 name: "guardrail:classifier".to_string(),
                 phase: Phase::Request,
@@ -2304,7 +2304,7 @@ pub(crate) mod tests {
         let step = |name: &str, category, confidence| GuardrailStepDiff {
             call_id: None,
             detector: None,
-            question: None,
+            expert: None,
             tool_use_id: "0".to_string(),
             name: name.to_string(),
             phase: Phase::Request,
@@ -2394,7 +2394,7 @@ pub(crate) mod tests {
             guardrail_steps: Some(vec![GuardrailStepDiff {
                 call_id: None,
                 detector: None,
-                question: None,
+                expert: None,
                 tool_use_id: "call_web_1".to_string(),
                 name: "guardrail:classifier".to_string(),
                 phase: Phase::Response,

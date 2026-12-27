@@ -43,8 +43,8 @@ pub struct ProfileRow {
     /// `true` = Standalone (owns its full content). The Default profile is
     /// standalone (it is the base).
     pub standalone: bool,
-    /// Judge model, `kind='expert'` only: the model the profile's experts
-    /// analyze with. `null` on a non-default profile = inherit the Default
+    /// The LLM of the profile's experts, `kind='expert'` only: what they analyze
+    /// with when they name none. `null` on a non-default profile = inherit the Default
     /// expert profile's model. Always set on the Default; other kinds carry
     /// `null`.
     pub model: Option<String>,
@@ -175,7 +175,7 @@ pub struct UpdateProfileRequest {
     pub name: Option<String>,
     #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
     pub description: Option<Option<String>>,
-    /// Judge model (`kind='expert'` only). Explicit `null` clears a
+    /// The LLM of the profile's experts (`kind='expert'` only). Explicit `null` clears a
     /// non-default profile back to inheriting the Default's model; the
     /// Default profile's model cannot be cleared.
     #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
@@ -766,11 +766,12 @@ pub async fn create_profile(
             // copy would silently produce an empty profile.
             ensure_profile_exists(&mut tx, *source_id, kind).await?;
             let copied = copy_profile_content(&mut tx, tenant_id, kind, *source_id, row.id).await?;
-            // The judge model is profile config, not per-row content — carry
-            // it on a copy so "copy of Default, change model" starts equal.
+            // The LLM is profile config, not per-row content: a copy starts with
+            // it. The Default's is the organisation's: a copy of the Default
+            // follows it, as every profile that names none does.
             if kind == ProfileKind::Expert {
                 row.model = sqlx::query_scalar(
-                    "UPDATE profiles SET model = (SELECT model FROM profiles WHERE id = $2) \
+                    "UPDATE profiles SET model = (SELECT CASE WHEN is_default THEN NULL ELSE model END FROM profiles WHERE id = $2) \
                      WHERE id = $1 RETURNING model",
                 )
                 .bind(row.id)
@@ -837,7 +838,7 @@ pub async fn get_profile(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Jso
     request_body = UpdateProfileRequest,
     responses(
         (status = 200, description = "Profile updated", body = ProfileRow),
-        (status = 400, description = "The judge model is not one the agent can use, or a mode the profile cannot take", body = ApiErrorResponse),
+        (status = 400, description = "The LLM of the experts is not one the agent can use, or a mode the profile cannot take", body = ApiErrorResponse),
         (status = 404, description = "Not found", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -1074,7 +1075,7 @@ pub async fn delete_profile(
     params(("id" = Uuid, Path, description = "Profile id")),
     responses(
         (status = 200, description = "Default set", body = ActionResponse),
-        (status = 400, description = "A ready-made profile; or a guardrail profile that follows the Default would be left with a question and no detector (`setting_invalid`)", body = ApiErrorResponse),
+        (status = 400, description = "A ready-made profile", body = ApiErrorResponse),
         (status = 404, description = "Not found", body = ApiErrorResponse),
         (status = 409, description = "Another profile was set as default at the same time", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
@@ -1115,7 +1116,7 @@ pub async fn set_default_profile(
     })?;
     if ready_made {
         return Err(choice_unsupported(
-            "a ready-made profile cannot be the Default: create a profile as a copy of it, set the copy as the Default, and set the Default to Enforce",
+            "a ready-made profile cannot be the Default: create a profile as a copy of it, set the copy as the Default, and set the Default to Block",
         ));
     }
 
@@ -1140,6 +1141,11 @@ pub async fn set_default_profile(
     // it, so no lock is set on the old one after its locks have moved.
     let guardrail_before = match kind {
         ProfileKind::Guardrail => Some(super::guardrail::lock_profiles(&mut tx, tenant_id).await?),
+        // The experts it takes over keep a model to ask until it holds them.
+        ProfileKind::Expert => {
+            super::guardrail::lock_profiles(&mut tx, tenant_id).await?;
+            None
+        }
         _ => None,
     };
     let old_default = default_profile_id(&mut tx, tenant_id, kind).await?;
@@ -1159,6 +1165,20 @@ pub async fn set_default_profile(
             tracing::error!("set default profile (mode): {e}");
             ApiError::internal("failed to set default profile")
         })?,
+        _ => None,
+    };
+    // The default LLM is the model of the Default expert profile: it moves with
+    // the base to a profile that names none. Locked for the same reason.
+    let base_model: Option<String> = match (kind, old_default) {
+        (ProfileKind::Expert, Some(base_id)) => sqlx::query_scalar::<_, Option<String>>("SELECT model FROM profiles WHERE id = $1 FOR UPDATE")
+            .bind(base_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| {
+                tracing::error!("set default profile (model): {e}");
+                ApiError::internal("failed to set default profile")
+            })?
+            .flatten(),
         _ => None,
     };
     // The mode the promoted profile's own workspaces run in now — its own,
@@ -1203,10 +1223,12 @@ pub async fn set_default_profile(
     let promoted = sqlx::query(
         "UPDATE profiles SET is_default = true, standalone = true, \
             tool_enforcement = CASE WHEN kind = 'tools' THEN COALESCE($2, tool_enforcement, 'observe') END, \
+            model = CASE WHEN kind = 'expert' THEN COALESCE(model, $3) ELSE model END, \
             updated_at = now() WHERE id = $1",
     )
     .bind(id)
     .bind(base_mode.as_deref())
+    .bind(base_model.as_deref())
     .execute(&mut *tx)
     .await
     .map_err(|e| {
@@ -1237,9 +1259,6 @@ pub async fn set_default_profile(
         ProfileKind::Guardrail => Some(super::guardrail::project_previous_release(&mut tx, tenant_id).await?),
         _ => None,
     };
-    if let (Some(before), Some(after)) = (&guardrail_before, &guardrail_after) {
-        super::guardrail::refuse_unasked(&mut tx, tenant_id, before, after).await?;
-    }
     tx.commit().await.map_err(|e| {
         tracing::error!("set default profile (commit): {e}");
         ApiError::internal("failed to set default profile")
@@ -1274,7 +1293,7 @@ pub async fn set_default_profile(
     params(("id" = Uuid, Path, description = "Profile id")),
     responses(
         (status = 200, description = "Profile reset to seed", body = ActionResponse),
-        (status = 400, description = "A Layered profile; or a guardrail profile that follows the Default would be left with a question and no detector (`setting_invalid`)", body = ApiErrorResponse),
+        (status = 400, description = "A Layered profile", body = ApiErrorResponse),
         (status = 404, description = "Not found", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -1326,9 +1345,6 @@ pub async fn reset_profile_to_seed(
         ProfileKind::Guardrail => Some(super::guardrail::GuardrailProfiles::load(&mut tx, tenant_id).await?),
         _ => None,
     };
-    if let (Some(before), Some(after)) = (&guardrail_before, &guardrail_after) {
-        super::guardrail::refuse_unasked(&mut tx, tenant_id, before, after).await?;
-    }
     tx.commit().await.map_err(|e| {
         tracing::error!("reset profile (commit): {e}");
         ApiError::internal("failed to reset profile")

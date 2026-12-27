@@ -392,6 +392,7 @@ pub mod badge;
 pub mod blob_type;
 pub mod category;
 pub mod mcp;
+pub mod signal;
 pub use badge::{
     AskOutcome,
     AlertLevel, AuditBadge, AuditBadgeCode, BadgeBuilder, BlockKind, GuardrailAction, Phase, ToolLoopAction,
@@ -401,6 +402,7 @@ pub use category::{
     ErrorCategory, FailedCategory, FailureKind, InvalidCategory, RefusedCategory, StoppedCategory, ToolCategory,
 };
 pub use mcp::McpAuditRecord;
+pub use signal::{FindingLevel, Signal};
 
 /// Audit record — written asynchronously via MPSC channel after each request.
 /// An attempt a request moved on from: refused by a server's pool, or sent to
@@ -769,6 +771,10 @@ pub struct AuditRecord {
     /// reader.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub chat_media_summary: Option<Vec<ChatMediaSummaryEntry>>,
+    /// What each expert said of each text and tool call it read for the request
+    /// (`expert_results`).
+    #[serde(skip_serializing_if = "crate::guardrail::ExpertResults::is_empty", default)]
+    pub expert_results: crate::guardrail::ExpertResults,
     /// The request's share of the request memory
     /// ([`crate::proxy::request_memory`]), carried from the record's hand-off
     /// to the audit channel until the outbox has stored its content — the
@@ -910,6 +916,7 @@ impl Default for AuditRecord {
             buffered_blobs: Vec::new(),
             tool_definitions_to_buffer: Vec::new(),
             chat_media_summary: None,
+            expert_results: Default::default(),
             request_memory: None,
         }
     }

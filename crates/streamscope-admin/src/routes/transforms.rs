@@ -15,10 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use utoipa::{IntoParams, ToSchema};
 
-use super::session_answers::{SessionQuestionResponse, SessionQuestionSettings};
+use super::expert_questions::{self, ExpertQuestion, ExpertQuestionSettings, ExpertUse};
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery, TotalPage};
 use crate::AdminState;
-use crate::agent::analysis::session_questions;
 use crate::agent::experts::{default_snippet_keys, EXPERT_COLORS};
 use crate::db::tenant::{Scoped, TenantConn};
 
@@ -332,10 +331,11 @@ pub struct ExpertResponse {
     /// Whether this expert pools into merged analysis calls with shape-compatible
     /// experts; `false` = always analyzed by its own solo call.
     pub merge_enabled: bool,
-    /// What it asks a decision model about each finished session; `null` for an
-    /// expert that runs a prompt.
+    /// What it asks a decision model; `null` for an expert that runs a prompt.
     #[schema(required)]
-    pub session_question: Option<SessionQuestionResponse>,
+    pub question: Option<ExpertQuestion>,
+    /// The profiles that use it. While one does, it cannot be deleted or switched off.
+    pub used_by: Vec<ExpertUse>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -361,9 +361,9 @@ pub struct AgentStatusResponse {
     pub expert_count: i64,
 }
 
-/// One judge-model option: an alias, which is the value an expert profile's
+/// One model the experts can use: an alias, which is the value an expert profile's
 /// `model` (or an expert's override) stores and the agent sends, with every
-/// enabled route it resolves to whose model can answer the judge (not an image,
+/// enabled route it resolves to whose model can answer an expert (not an image,
 /// audio, video, embedding or rerank model). An alias appears once however many
 /// routes carry it (an alias may load-balance across presets on one provider,
 /// or be carried by several providers).
@@ -378,7 +378,7 @@ pub struct AgentModelEntry {
     pub granted_to_agent: bool,
 }
 
-/// One upstream model a judge-model alias resolves to, and the server serving it.
+/// One upstream model such an alias resolves to, and the server serving it.
 #[derive(Serialize, ToSchema)]
 pub struct AgentModelTarget {
     pub upstream_model: String,
@@ -395,22 +395,50 @@ pub struct AgentModelsResponse {
     /// Agent workspace and reaches the providers granted to it). `None` before then.
     pub key_id: Option<uuid::Uuid>,
     /// One entry per alias with at least one such route, ordered by alias —
-    /// the judge-model options for an expert profile's `model` (and
+    /// the LLMs an expert profile's `model` can name (and
     /// per-expert overrides).
     pub models: Vec<AgentModelEntry>,
+    /// The same for decision models: the options of an expert that asks a
+    /// question, and of the default they share.
+    pub decision_models: Vec<AgentModelEntry>,
 }
 
+/// Sessions one expert found something in once they were over, each counted once,
+/// by the most serious thing that expert found.
 #[derive(Serialize, ToSchema)]
 pub struct AlertCounts {
     pub major: i64,
     pub minor: i64,
 }
 
-/// The Sessions list of each alert level's figure.
+/// Sessions by the most serious thing found in each: every session counts once.
+#[derive(Default, Serialize, ToSchema)]
+pub struct FindingCounts {
+    pub major_blocked: i64,
+    pub major_observed: i64,
+    pub minor_blocked: i64,
+    pub minor_observed: i64,
+}
+
+impl FindingCounts {
+    fn of(&mut self, signal: streamscope_core::audit::Signal) -> &mut i64 {
+        use streamscope_core::audit::FindingLevel::{Major, Minor};
+        match (signal.level, signal.blocked) {
+            (Major, true) => &mut self.major_blocked,
+            (Major, false) => &mut self.major_observed,
+            (Minor, true) => &mut self.minor_blocked,
+            (Minor, false) => &mut self.minor_observed,
+        }
+    }
+}
+
+/// The Sessions list of each of `FindingCounts`' figures.
 #[derive(Serialize, ToSchema)]
-pub struct AlertDrillDowns {
-    pub major: super::drill::DrillDown,
-    pub minor: super::drill::DrillDown,
+pub struct FindingDrillDowns {
+    pub major_blocked: super::drill::DrillDown,
+    pub major_observed: super::drill::DrillDown,
+    pub minor_blocked: super::drill::DrillDown,
+    pub minor_observed: super::drill::DrillDown,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -466,9 +494,9 @@ pub struct AgentMetrics {
 
 #[derive(Serialize, ToSchema)]
 pub struct ExpertDashboardResponse {
-    pub total_alerts: AlertCounts,
-    /// The sessions each of `total_alerts`' figures counts.
-    pub total_alert_drill_downs: AlertDrillDowns,
+    pub found: FindingCounts,
+    /// The sessions each of `found`'s figures counts.
+    pub found_drill_downs: FindingDrillDowns,
     pub total_sessions_analyzed: i64,
     pub pending_suggestions: i64,
     pub pending_tool_rule_suggestions: i64,
@@ -2028,15 +2056,14 @@ pub async fn list_experts(
     })?;
 
     let tenant_id = db.tenant_uuid();
-    let mut asking = super::session_answers::experts_asking(db.conn(), tenant_id).await.map_err(|e| {
-        tracing::error!("list experts (questions): {e}");
-        ApiError::internal("internal error")
-    })?;
+    let mut questions = expert_questions::load_shown(db.conn(), tenant_id).await?;
+    let mut uses = expert_questions::load_uses(db.conn(), tenant_id).await?;
 
     let experts: Vec<ExpertResponse> = rows
         .into_iter()
         .map(|r| ExpertResponse {
-            session_question: asking.iter().position(|a| a.id == r.id).map(|at| asking.swap_remove(at).shown()),
+            question: questions.remove(&r.id),
+            used_by: uses.remove(&r.id).unwrap_or_default(),
             id: r.id,
             axis: r.axis,
             description: r.description,
@@ -2064,14 +2091,14 @@ pub async fn list_experts(
 pub struct CreateExpertRequest {
     pub axis: String,
     pub description: Option<String>,
-    /// Required, except with `session_question`.
+    /// Required, except with `question`.
     #[serde(default)]
     pub prompt: String,
-    /// Ask a decision model one question about each finished session, in place
-    /// of running a prompt. Such an expert has no prompt, input or output types,
-    /// model or snippets.
+    /// Ask a decision model one question, in place of running a prompt: about
+    /// each finished session, or about what passes in a request. Such an expert
+    /// has no prompt, input or output types, `model_override` or snippets.
     #[serde(default)]
-    pub session_question: Option<SessionQuestionSettings>,
+    pub question: Option<ExpertQuestionSettings>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub input_types: Option<Vec<String>>,
@@ -2089,11 +2116,12 @@ pub struct CreateExpertRequest {
 /// is: a prompt's fields say nothing of a question, and the reverse.
 fn refuse_mixed_expert(asks: bool, input_types: Option<&[String]>, prompt_fields: bool) -> Result<(), ApiError> {
     let refused = |why| Err(ApiError::bad_request(why).code(ApiErrorCode::ValidationFailed));
+    let set_by_question = [expert_questions::SESSION_INPUT, expert_questions::LIVE_INPUT];
     if asks && (prompt_fields || input_types.is_some()) {
-        return refused("an expert that asks a question has no prompt, input or output types, model or snippets");
+        return refused("an expert that asks a question has no prompt, input or output types, model_override or snippets");
     }
-    if !asks && input_types.is_some_and(|types| types.iter().any(|t| t == session_questions::INPUT_TYPE)) {
-        return refused("input_types: session_question is set by the session_question field alone, when the expert is created");
+    if !asks && input_types.is_some_and(|types| types.iter().any(|t| set_by_question.contains(&t.as_str()))) {
+        return refused("input_types: session_question and live_question are set by the question field alone, when the expert is created");
     }
     Ok(())
 }
@@ -2118,9 +2146,11 @@ fn default_true() -> bool {
 )]
 pub async fn create_expert(
     mut db: TenantConn,
+    axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
     Json(req): Json<CreateExpertRequest>,
 ) -> Result<(StatusCode, Json<CreateExpertResponse>), ApiError> {
-    let asks = req.session_question.is_some();
+    let question = req.question.as_ref().map(expert_questions::settled).transpose()?;
+    let asks = question.is_some();
     if req.axis.is_empty() || (req.prompt.is_empty() && !asks) {
         return Err(ApiError::bad_request("axis and prompt are required"));
     }
@@ -2129,8 +2159,9 @@ pub async fn create_expert(
         req.input_types.as_deref(),
         !req.prompt.is_empty() || req.output_types.is_some() || req.model_override.is_some() || req.prompt_snippets.is_some(),
     )?;
+    let axis = if asks { expert_questions::valid_name(&req.axis)? } else { req.axis };
 
-    let default_inputs = vec![if asks { session_questions::INPUT_TYPE } else { "session" }.to_string()];
+    let default_inputs = vec![question.as_ref().map_or("session", |q| q.input_type()).to_string()];
     let default_outputs = if asks { Vec::new() } else { vec!["transform_suggestion".to_string()] };
     let input_types = req.input_types.as_ref().unwrap_or(&default_inputs);
     let output_types = req.output_types.as_ref().unwrap_or(&default_outputs);
@@ -2166,16 +2197,11 @@ pub async fn create_expert(
     };
     let tenant_id = db.tenant_uuid();
     let mut tx = db.conn().begin().await.map_err(failed)?;
-    let question = match &req.session_question {
-        Some(settings) => Some(super::session_answers::settle(&mut tx, tenant_id, settings).await?),
-        None => None,
-    };
     let row = sqlx::query_as::<_, (uuid::Uuid,)>(
-        "INSERT INTO agent_experts (axis, description, prompt, enabled, is_builtin, input_types, output_types, model_override, prompt_snippets, color, merge_enabled, tenant_id, \
-                                    question_id, question_detector_id, question_flag_from, question_max_bytes, question_alert) \
-         VALUES ($1, $2, $3, $4, false, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING id",
+        "INSERT INTO agent_experts (axis, description, prompt, enabled, is_builtin, input_types, output_types, model_override, prompt_snippets, color, merge_enabled, tenant_id) \
+         VALUES ($1, $2, $3, $4, false, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
     )
-    .bind(&req.axis)
+    .bind(&axis)
     .bind(&req.description)
     .bind(&req.prompt)
     .bind(req.enabled)
@@ -2186,29 +2212,52 @@ pub async fn create_expert(
     .bind(&color)
     .bind(req.merge_enabled)
     .bind(tenant_id)
-    .bind(question.as_ref().map(|q| q.question_id))
-    .bind(question.as_ref().map(|q| q.detector_id))
-    .bind(question.as_ref().map(|q| q.flag_from))
-    .bind(question.as_ref().map(|q| q.max_bytes))
-    .bind(question.as_ref().and_then(|q| q.alert))
     .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| {
-        if super::is_unique_violation(&e) {
-            ApiError::conflict("an expert has this name already", ApiErrorCode::ExpertAxisTaken)
-        } else {
-            failed(e)
+    .await;
+    let row = match row {
+        Ok(row) => row,
+        Err(e) if super::is_unique_violation(&e) => {
+            tx.rollback().await.map_err(failed)?;
+            return Err(name_taken(db.conn(), tenant_id, &axis).await?);
         }
-    })?;
+        Err(e) => return Err(failed(e)),
+    };
+    if let Some(question) = &question {
+        expert_questions::insert(&mut tx, tenant_id, row.0, &axis, question).await?;
+    }
+    let after = expert_questions::audited(&mut tx, tenant_id, row.0).await?;
     tx.commit().await.map_err(failed)?;
+    if after.is_some() {
+        audit_sink.record(None::<&serde_json::Value>, after.as_ref());
+    }
 
     Ok((
         StatusCode::CREATED,
         Json(CreateExpertResponse {
             id: row.0,
-            axis: req.axis,
+            axis,
         }),
     ))
+}
+
+/// The refusal of a second expert of one name. A shipped expert that was deleted
+/// keeps its name, and nobody sees it: the message says so.
+async fn name_taken(conn: &mut Scoped, tenant_id: uuid::Uuid, axis: &str) -> Result<ApiError, ApiError> {
+    let deleted: Option<bool> = sqlx::query_scalar("SELECT suppressed FROM agent_experts WHERE tenant_id = $1 AND axis = $2")
+        .bind(tenant_id)
+        .bind(axis)
+        .fetch_optional(conn)
+        .await
+        .map_err(|e| {
+            tracing::error!("create expert (name): {e}");
+            ApiError::internal("internal error")
+        })?;
+    let message = if deleted == Some(true) {
+        "a built-in expert with this name was deleted, and its name stays taken: choose another name"
+    } else {
+        "An expert has this name already"
+    };
+    Ok(ApiError::conflict(message, ApiErrorCode::ExpertAxisTaken))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -2234,7 +2283,7 @@ pub struct UpdateExpertRequest {
     pub merge_enabled: Option<bool>,
     /// What it asks, replaced whole. Only for an expert created with one.
     #[serde(default)]
-    pub session_question: Option<SessionQuestionSettings>,
+    pub question: Option<ExpertQuestionSettings>,
 }
 
 #[utoipa::path(
@@ -2248,12 +2297,14 @@ pub struct UpdateExpertRequest {
         (status = 400, description = "The override is not a model the agent can use, or a field is not one this kind of expert has", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 404, description = "Expert not found", body = ApiErrorResponse),
+        (status = 409, description = "A profile uses it, which the message names (`expert_in_use`)", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
 pub async fn update_expert(
     mut db: TenantConn,
+    axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
     Path(id): Path<uuid::Uuid>,
     Json(req): Json<UpdateExpertRequest>,
 ) -> Result<Json<StatusMessageResponse>, ApiError> {
@@ -2284,23 +2335,20 @@ pub async fn update_expert(
     };
     let tenant_id = db.tenant_uuid();
     let mut tx = db.conn().begin().await.map_err(failed)?;
-    // Before the expert's own row, as every writer of the three.
-    let question = match &req.session_question {
-        Some(settings) => Some(super::session_answers::settle(&mut tx, tenant_id, settings).await?),
-        None => None,
-    };
-    let asks: bool = sqlx::query_scalar(
-        "SELECT question_id IS NOT NULL FROM agent_experts WHERE tenant_id = $1 AND id = $2 AND NOT suppressed FOR UPDATE",
-    )
-    .bind(tenant_id)
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(failed)?
-    .ok_or_else(|| ApiError::not_found("expert not found", ApiErrorCode::ExpertNotFound))?;
-    if question.is_some() && !asks {
-        return Err(ApiError::bad_request("session_question: this expert runs a prompt; create another one to ask a question")
-            .code(ApiErrorCode::ValidationFailed));
+    let question = req.question.as_ref().map(expert_questions::settled).transpose()?;
+    let (enabled, locked) = lock_expert(&mut tx, tenant_id, id).await?;
+    let asks = locked.is_some();
+    let before = expert_questions::audited(&mut tx, tenant_id, id).await?;
+    match (&locked, &question) {
+        (Some(asked), Some(question)) => expert_questions::replace(&mut tx, tenant_id, id, asked, question).await?,
+        (None, Some(_)) => {
+            return Err(ApiError::bad_request("question: this expert runs a prompt; create another one to ask a question")
+                .code(ApiErrorCode::ValidationFailed));
+        }
+        (_, None) => {}
+    }
+    if enabled && req.enabled == Some(false) {
+        expert_questions::refuse_in_use(&mut tx, tenant_id, id, "be switched off").await?;
     }
     refuse_mixed_expert(
         asks,
@@ -2318,7 +2366,8 @@ pub async fn update_expert(
         || req.output_types.is_some()
         || req.model_override.is_some()
         || req.prompt_snippets.is_some()
-        || req.color.is_some();
+        || req.color.is_some()
+        || question.is_some();
 
     let result = sqlx::query(
         "UPDATE agent_experts SET \
@@ -2332,11 +2381,6 @@ pub async fn update_expert(
          color = CASE WHEN $11::boolean THEN $12 ELSE color END, \
          merge_enabled = COALESCE($13, merge_enabled), \
          is_builtin = CASE WHEN $14::boolean THEN false ELSE is_builtin END, \
-         question_id = CASE WHEN $15::boolean THEN $16 ELSE question_id END, \
-         question_detector_id = CASE WHEN $15::boolean THEN $17 ELSE question_detector_id END, \
-         question_flag_from = CASE WHEN $15::boolean THEN $18 ELSE question_flag_from END, \
-         question_max_bytes = CASE WHEN $15::boolean THEN $19 ELSE question_max_bytes END, \
-         question_alert = CASE WHEN $15::boolean THEN $20 ELSE question_alert END, \
          updated_at = now() \
          WHERE id = $1 AND NOT suppressed",
     )
@@ -2355,12 +2399,6 @@ pub async fn update_expert(
     .bind(&req.color)
     .bind(req.merge_enabled)
     .bind(content_edit)
-    .bind(question.is_some())
-    .bind(question.as_ref().map(|q| q.question_id))
-    .bind(question.as_ref().map(|q| q.detector_id))
-    .bind(question.as_ref().map(|q| q.flag_from))
-    .bind(question.as_ref().map(|q| q.max_bytes))
-    .bind(question.as_ref().and_then(|q| q.alert))
     .execute(&mut *tx)
     .await
     .map_err(failed)?;
@@ -2368,12 +2406,42 @@ pub async fn update_expert(
     if result.rows_affected() == 0 {
         return Err(ApiError::not_found("expert not found", ApiErrorCode::ExpertNotFound));
     }
+    let after = expert_questions::audited(&mut tx, tenant_id, id).await?;
     tx.commit().await.map_err(failed)?;
+    if asks {
+        audit_sink.record(before.as_ref(), after.as_ref());
+    }
 
     Ok(Json(StatusMessageResponse {
         status: "updated".into(),
         message: None,
     }))
+}
+
+/// Take the lock an edit of an expert needs, and return whether it is on and what
+/// it asks; `None` for one that runs a prompt. The guardrail's lock comes before the expert's row, as
+/// in every write of a check that names one.
+async fn lock_expert(
+    conn: &mut Scoped,
+    tenant_id: uuid::Uuid,
+    id: uuid::Uuid,
+) -> Result<(bool, Option<expert_questions::QuestionRow>), ApiError> {
+    // Read first without a lock: an expert never changes from one kind to another.
+    if expert_questions::load(conn, tenant_id, id).await?.is_some() {
+        super::guardrail::lock_profiles(conn, tenant_id).await?;
+    }
+    let found: Option<bool> =
+        sqlx::query_scalar("SELECT enabled FROM agent_experts WHERE tenant_id = $1 AND id = $2 AND NOT suppressed FOR UPDATE")
+            .bind(tenant_id)
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| {
+                tracing::error!("lock expert: {e}");
+                ApiError::internal("internal error")
+            })?;
+    let enabled = found.ok_or_else(|| ApiError::not_found("expert not found", ApiErrorCode::ExpertNotFound))?;
+    Ok((enabled, expert_questions::load(conn, tenant_id, id).await?))
 }
 
 #[utoipa::path(
@@ -2385,14 +2453,29 @@ pub async fn update_expert(
         (status = 200, description = "Expert deleted", body = ActionResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 404, description = "Expert not found", body = ApiErrorResponse),
+        (status = 409, description = "A profile uses it, which the message names (`expert_in_use`)", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
 pub async fn delete_expert(
     mut db: TenantConn,
+    axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
+    let failed = |e: sqlx::Error| {
+        tracing::error!("agent expert delete failed: {e}");
+        ApiError::internal("internal error")
+    };
+    let tenant_id = db.tenant_uuid();
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    let (_, locked) = lock_expert(&mut tx, tenant_id, id).await?;
+    let before = expert_questions::audited(&mut tx, tenant_id, id).await?;
+    expert_questions::refuse_in_use(&mut tx, tenant_id, id, "be deleted").await?;
+    if locked.is_some_and(|asked| !asked.reads_sessions()) {
+        let profiles = super::guardrail::lock_profiles(&mut tx, tenant_id).await?;
+        super::guardrail::forget_expert(&mut tx, tenant_id, &profiles, id).await?;
+    }
     // A row that came from the seed — edited or not — is soft-deleted
     // (suppressed) so seed-sync won't resurrect it on restart; a user-created
     // expert is hard-deleted. The row decides, in the one statement that acts
@@ -2406,14 +2489,15 @@ pub async fn delete_expert(
          SELECT (SELECT count(*) FROM hidden) + (SELECT count(*) FROM removed)",
     )
     .bind(id)
-    .fetch_one(db.conn())
+    .fetch_one(&mut *tx)
     .await
-    .map_err(|e| {
-        tracing::error!("agent expert delete failed: {e}");
-        ApiError::internal("internal error")
-    })?;
+    .map_err(failed)?;
     if acted == 0 {
         return Err(ApiError::not_found("expert not found", ApiErrorCode::ExpertNotFound));
+    }
+    tx.commit().await.map_err(failed)?;
+    if before.is_some() {
+        audit_sink.record(before.as_ref(), None::<&serde_json::Value>);
     }
 
     Ok(Json(ActionResponse::ok()))
@@ -2487,7 +2571,7 @@ pub async fn agent_status(
 
 /// Trigger an immediate agent analysis cycle for the caller's tenant — only
 /// it: a trigger runs its tenant whatever its interval and run window, so one
-/// tenant's request never spends another's judge model.
+/// tenant's request never calls another's models.
 #[utoipa::path(
     post,
     path = "/api/v1/admin/experts/actions/agent-run",
@@ -2755,13 +2839,10 @@ pub async fn expert_dashboard(
         ApiError::internal("failed to load the expert dashboard")
     };
 
-    // Alert counts from sessions
-    // Predicate matches the `idx_sessions_alert` partial index and
-    // intentionally excludes `info` rows — those are neutral annotations,
-    // not alarms.
-    let alert_rows: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT alert_level, COUNT(*) FROM sessions WHERE tenant_id = $1 AND alert_level IN ('minor', 'major') AND updated_at >= $2 AND updated_at < $3 \
-         AND ($4::uuid[] IS NULL OR workspace_id = ANY($4)) GROUP BY alert_level",
+    // Sessions something was found in, by the most serious of it.
+    let ranks: Vec<(i16, i64)> = sqlx::query_as(
+        "SELECT signal, COUNT(*) FROM sessions WHERE tenant_id = $1 AND signal IS NOT NULL AND updated_at >= $2 AND updated_at < $3 \
+         AND ($4::uuid[] IS NULL OR workspace_id = ANY($4)) GROUP BY 1",
     )
     .bind(tenant_id)
     .bind(start_ts)
@@ -2770,18 +2851,15 @@ pub async fn expert_dashboard(
     .fetch_all(db.conn())
     .await
     .map_err(failed)?;
-
-    let mut major_alerts: i64 = 0;
-    let mut minor_alerts: i64 = 0;
-    for (level, count) in &alert_rows {
-        match level.as_str() {
-            "major" => major_alerts = *count,
-            "minor" => minor_alerts = *count,
-            _ => {}
+    let mut found = FindingCounts::default();
+    for (rank, sessions) in ranks {
+        if let Some(signal) = streamscope_core::audit::Signal::ranked(rank) {
+            *found.of(signal) += sessions;
         }
     }
 
-    // Expert details with per-expert alert counts
+    let by_expert = crate::audit_store::findings::sessions_by_expert(db.conn(), tenant_id, (start_ts, end_ts), &workspace_ids).await.map_err(failed)?;
+
     #[allow(clippy::type_complexity)]
     let expert_rows: Vec<(uuid::Uuid, String, Option<String>, bool, i64, Option<chrono::DateTime<chrono::Utc>>, String, Vec<String>, Vec<String>, Option<String>)> = sqlx::query_as(
         "SELECT id, axis, description, enabled, sessions_analyzed, last_processed_at, memory, \
@@ -2794,29 +2872,7 @@ pub async fn expert_dashboard(
 
     let mut experts = Vec::new();
     for (id, axis, description, enabled, sessions_analyzed, last_processed_at, memory, input_types, output_types, model_override) in &expert_rows {
-        // Per-expert alert counts
-        let expert_alerts: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT alert_level, COUNT(*) FROM sessions WHERE tenant_id = $1 AND alert_expert_axis LIKE '%' || $2 || '%' AND alert_level IN ('minor', 'major') AND updated_at >= $3 AND updated_at < $4 \
-             AND ($5::uuid[] IS NULL OR workspace_id = ANY($5)) GROUP BY alert_level",
-        )
-        .bind(tenant_id)
-        .bind(axis)
-        .bind(start_ts)
-        .bind(end_ts)
-        .bind(&workspace_ids)
-        .fetch_all(db.conn())
-        .await
-        .map_err(failed)?;
-
-        let mut expert_major: i64 = 0;
-        let mut expert_minor: i64 = 0;
-        for (level, count) in &expert_alerts {
-            match level.as_str() {
-                "major" => expert_major = *count,
-                "minor" => expert_minor = *count,
-                _ => {}
-            }
-        }
+        let (major, minor) = by_expert.get(axis).copied().unwrap_or_default();
 
         // Per-expert suggestion counts — pending entries only count after
         // the multi-cycle gate. Approved/rejected always count.
@@ -2857,14 +2913,14 @@ pub async fn expert_dashboard(
             model_override: model_override.clone(),
             color: None,
             prompt_snippets: None,
-            alert_counts: AlertCounts { major: expert_major, minor: expert_minor },
+            alert_counts: AlertCounts { major, minor },
             suggestion_counts: SuggestionCounts { pending, implemented, rejected },
         });
     }
 
     // Total sessions analyzed
     let total_analyzed: i64 = expert_rows.iter().map(|(_, _, _, _, sa, _, _, _, _, _)| sa).sum();
-    let active_experts = expert_rows.iter().filter(|(_, _, _, enabled, _, _, _, _, _, _)| *enabled).count();
+    let active_experts = expert_rows.iter().filter(|row| row.3 && expert_questions::reads_sessions(&row.7)).count();
 
     // Pending suggestions total — gated by seen_count so dashboard matches
     // the visibility of the list endpoints.
@@ -2941,20 +2997,22 @@ pub async fn expert_dashboard(
     let spend =
         super::denominated_spend(db.conn(), usage.currency_count, usage.currency, usage.amount).await;
 
-    // The alert statement's own predicate: the level, the window, the workspaces.
+    // The findings statement's own predicate: the level, what was done, the window.
     let drill = super::drill::DrillScope::window(start_ts, end_ts);
-    let alerts_of = |level: super::audit::SessionAlertFilter, count: i64| {
+    let sessions_of = |level: super::audit::LevelFilter, blocked: bool, count: i64| {
         super::drill::DrillDown::sessions(
             count,
-            super::drill::SessionsDrill { alert_level: Some(level), ..drill.sessions() },
+            super::drill::SessionsDrill { level: Some(level), blocked: Some(blocked), ..drill.sessions() },
         )
     };
     Ok(Json(ExpertDashboardResponse {
-        total_alert_drill_downs: AlertDrillDowns {
-            major: alerts_of(super::audit::SessionAlertFilter::Major, major_alerts),
-            minor: alerts_of(super::audit::SessionAlertFilter::Minor, minor_alerts),
+        found_drill_downs: FindingDrillDowns {
+            major_blocked: sessions_of(super::audit::LevelFilter::Major, true, found.major_blocked),
+            major_observed: sessions_of(super::audit::LevelFilter::Major, false, found.major_observed),
+            minor_blocked: sessions_of(super::audit::LevelFilter::Minor, true, found.minor_blocked),
+            minor_observed: sessions_of(super::audit::LevelFilter::Minor, false, found.minor_observed),
         },
-        total_alerts: AlertCounts { major: major_alerts, minor: minor_alerts },
+        found,
         total_sessions_analyzed: total_analyzed,
         pending_suggestions: total_pending,
         pending_tool_rule_suggestions,
@@ -2979,7 +3037,7 @@ pub async fn expert_dashboard(
 /// The tenant's baseline judge model — the Default expert profile's `model`,
 /// falling back to the built-in default for a tenant whose expert profiles have
 /// not been seeded yet.
-async fn default_expert_profile_model(conn: &mut Scoped) -> String {
+pub(crate) async fn default_expert_profile_model(conn: &mut Scoped) -> String {
     sqlx::query_scalar::<_, Option<String>>(
         "SELECT model FROM profiles WHERE kind = 'expert' AND is_default",
     )
@@ -2993,10 +3051,11 @@ async fn default_expert_profile_model(conn: &mut Scoped) -> String {
 
 // ─── Agent Models ───
 
-/// The rows [`get_agent_models`] folds: one per enabled route to a model that
-/// can answer the judge, ordered by alias so each alias's routes are adjacent.
+/// The rows [`get_agent_models`] folds, for the models of one kind (`$capable`,
+/// a marker): one per enabled route to such a model, ordered by alias so each alias's routes are adjacent.
 /// Its fragments come from [`crate::routes::with_agent_route_parts`].
-const AGENT_MODEL_ROWS_SQL: &str = concat!(r#"
+macro_rules! agent_model_rows {
+    ($capable:literal) => { concat!(r#"
     SELECT r.alias, s.id, m.upstream_model, s.name, s.provider,
 --{agent_granted}
            AS granted
@@ -3005,16 +3064,22 @@ const AGENT_MODEL_ROWS_SQL: &str = concat!(r#"
       JOIN upstream_servers s ON s.id = m.server_id
      WHERE "#, live_route_sql!(), r#"
        AND
---{judge_capable}
-     ORDER BY r.alias, s.name, s.id, m.upstream_model"#);
+"#, $capable, r#"
+     ORDER BY r.alias, s.name, s.id, m.upstream_model"#) };
+}
 
-/// [`AGENT_MODEL_ROWS_SQL`] with its fragments spliced, built once.
+/// The models that can answer the judge: it replies in text through a forced tool
+/// call, so an image, audio, video, embedding or rerank model never serves it.
 static AGENT_MODEL_ROWS: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| crate::routes::with_agent_route_parts(AGENT_MODEL_ROWS_SQL));
+    std::sync::LazyLock::new(|| crate::routes::with_agent_route_parts(agent_model_rows!("--{judge_capable}")));
+
+/// The decision models.
+static DECISION_MODEL_ROWS: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| crate::routes::with_agent_route_parts(agent_model_rows!("--{decision_capable}")));
 
 /// Whether the agent key is provisioned, plus one option per alias the agent
-/// can target — the list for the expert-profile judge-model picker (the
-/// Default profile's `model`, overridable per profile and per expert).
+/// can target — the list to choose the LLM of an expert profile from (the
+/// default LLM is the Default profile's `model`, overridable per profile and per expert).
 #[utoipa::path(
     get,
     path = "/api/v1/admin/experts/agent-models",
@@ -3044,13 +3109,21 @@ pub async fn get_agent_models(
         ApiError::internal("failed to load agent models")
     })?;
 
-    // Every enabled route to a model that can answer — the judge replies in
-    // text through a forced tool call, so an image, audio, video, embedding or
-    // rerank model never serves it. Flat rows ordered by alias, folded below.
-    let rows: Vec<(String, uuid::Uuid, String, String, String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(
-        AGENT_MODEL_ROWS.as_str(),
-    ))
-    .fetch_all(db.conn())
+    Ok(Json(AgentModelsResponse {
+        key_id,
+        models: agent_model_entries(db.conn(), &AGENT_MODEL_ROWS).await?,
+        decision_models: agent_model_entries(db.conn(), &DECISION_MODEL_ROWS).await?,
+    }))
+}
+
+/// One entry for each alias of `sql`, one of the two statements above.
+async fn agent_model_entries(
+    conn: &mut Scoped,
+    sql: &'static std::sync::LazyLock<String>,
+) -> Result<Vec<AgentModelEntry>, ApiError> {
+    // Flat rows ordered by alias, folded below.
+    let rows: Vec<(String, uuid::Uuid, String, String, String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+    .fetch_all(conn)
     .await
     .map_err(|e| {
         tracing::error!("agent models: routes: {e}");
@@ -3089,7 +3162,7 @@ pub async fn get_agent_models(
         }
     }
 
-    Ok(Json(AgentModelsResponse { key_id, models }))
+    Ok(models)
 }
 
 // ─── Router ───
@@ -3121,6 +3194,7 @@ pub fn experts_router() -> axum::Router<Arc<AdminState>> {
         .route("/agent-status", get(agent_status))
         .route("/actions/agent-run", post(trigger_agent_run))
         .route("/agent-models", get(get_agent_models))
+        .route("/settings", get(expert_questions::get_expert_settings).patch(expert_questions::update_expert_settings))
         .route("/dashboard", get(expert_dashboard))
         .route("/cross-session-issues", get(list_cross_session_issues))
         // Prompt snippets

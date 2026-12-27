@@ -72,6 +72,13 @@ pub enum AppError {
     #[error("{feature} is not supported through this gateway: {remedy}")]
     UnsupportedFeature { feature: &'static str, remedy: &'static str },
 
+    /// The key has this model, but of the other kind: a decision model asked for
+    /// a conversation, an embedding or a media answer, or any other model asked
+    /// for a decision (`asked`). Refused with 400 `model_kind_mismatch`, never
+    /// forwarded.
+    #[error("{}", kind_message(model, *asked))]
+    ModelKind { model: String, asked: crate::config::model_map::ModelKind },
+
     /// The guardrail, enforcing, withheld what the request asks (the user's
     /// latest message, or anything no detector answered for):
     /// nothing was forwarded, and the request has its row
@@ -290,6 +297,15 @@ impl IntoResponse for AppError {
     }
 }
 
+/// What the caller of a model of the other kind is told: where to ask it.
+fn kind_message(model: &str, asked: crate::config::model_map::ModelKind) -> String {
+    use crate::config::model_map::ModelKind;
+    match asked {
+        ModelKind::General => format!("{model} is a decision model: it answers only POST /v1/systemone"),
+        ModelKind::Decision => format!("{model} is not a decision model: POST /v1/systemone asks only decision models"),
+    }
+}
+
 /// What the caller of a refused request is told, never what was found in it.
 fn withheld_message(reason: crate::guardrail::Withheld) -> &'static str {
     use crate::guardrail::Withheld;
@@ -297,7 +313,7 @@ fn withheld_message(reason: crate::guardrail::Withheld) -> &'static str {
         Withheld::Injection => "the gateway's guardrail blocked your message: it, or context your client added to it, reads as a prompt-injection attempt",
         Withheld::Policy => "the gateway's guardrail blocked your message: your organization does not allow what it, or context your client added to it, says",
         Withheld::Unavailable => {
-            "the gateway's guardrail could not check your request, so it was not sent: its classifier did not answer in time; try again shortly"
+            "the gateway's guardrail could not check your request, so it was not sent: the check gave no answer; try again shortly"
         }
         Withheld::Incomplete => {
             "the gateway's guardrail could not read your whole message, with the context your client added to it, so it was not sent: send it again and, if that is refused too, shorten it or send it in parts"
@@ -375,6 +391,7 @@ impl AppError {
             AppError::UnsupportedFeature { .. } => {
                 (StatusCode::BAD_REQUEST, "unsupported_feature", self.to_string())
             }
+            AppError::ModelKind { .. } => (StatusCode::BAD_REQUEST, "model_kind_mismatch", self.to_string()),
             AppError::GuardrailRefused { reason: crate::guardrail::Withheld::Unavailable } => {
                 (StatusCode::SERVICE_UNAVAILABLE, "guardrail_unavailable", self.to_string())
             }
@@ -653,7 +670,7 @@ impl AppError {
             AppError::RequestMemoryBusy { .. } => (429, ErrorCategory::Capacity, format!("request_memory: {self}")),
             AppError::BadRequest(msg) => (400, ErrorCategory::BadRequest, truncate_error_detail(msg, 500)),
             AppError::PayloadTooLarge { .. } => (413, ErrorCategory::BadRequest, self.to_string()),
-            AppError::UnsupportedFeature { .. } => (400, ErrorCategory::BadRequest, self.to_string()),
+            AppError::UnsupportedFeature { .. } | AppError::ModelKind { .. } => (400, ErrorCategory::BadRequest, self.to_string()),
             AppError::GuardrailRefused { reason } => (
                 self.client_error().status.as_u16(),
                 if *reason == crate::guardrail::Withheld::Unavailable { ErrorCategory::GuardrailUnavailable } else { ErrorCategory::Policy },

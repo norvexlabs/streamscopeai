@@ -1,3 +1,5 @@
+use streamscope_core::audit::{FindingLevel, Signal};
+
 use super::*;
 
 fn id(n: u128) -> Uuid {
@@ -89,10 +91,15 @@ fn a_linked_session_travels_only_where_its_own_workspace_sends() {
 fn an_alert_matches_by_level_and_expert() {
     use AlertLevel::{Info, Major, Minor};
     let minor = ExportTrigger::Alert { min_level: Minor, experts: vec![] };
-    assert_eq!([Info, Minor, Major].map(|l| minor.on_alert("quality", l)), [false, true, true]);
+    assert_eq!([Info, Minor, Major].map(|l| minor.on_alert(Some("quality"), l)), [false, true, true]);
     let quality = ExportTrigger::Alert { min_level: Info, experts: vec!["quality".into()] };
-    assert!(quality.on_alert("quality", Info) && !quality.on_alert("security", Major));
-    assert!(!ExportTrigger::ToolBlocked {}.on_alert("quality", Major));
+    assert!(quality.on_alert(Some("quality"), Info) && !quality.on_alert(Some("security"), Major));
+    // An administrator's own alert is of no expert.
+    assert!(minor.on_alert(None, Major) && !quality.on_alert(None, Major));
+    // What an expert found while a request passed is one of its alerts.
+    let live = |axis: &str, level| Finding::Expert { axis: axis.into(), signal: Signal { level, blocked: true } };
+    assert!(quality.on_finding(&live("quality", FindingLevel::Minor)) && !quality.on_finding(&live("security", FindingLevel::Major)));
+    assert!(!ExportTrigger::ToolBlocked {}.on_alert(Some("quality"), Major));
 }
 
 #[test]
@@ -131,4 +138,17 @@ fn a_trigger_is_read_strictly() {
     for wrong in [serde_json::json!({ "type": "other" }), serde_json::json!({ "type": "alert" }), serde_json::json!({ "type": "guardrail", "category": ["pii"] })] {
         assert!(read(wrong.clone()).is_err(), "{wrong}");
     }
+}
+
+/// An organisation whose only rule is on alerts is sent what an expert finds while
+/// a request passes: each trigger that can name one detection has them read.
+#[test]
+fn every_rule_about_one_detection_has_them_read() {
+    let since = |trigger: ExportTrigger| {
+        TenantRules { rules: vec![rule(1, DEFAULT, SOC, trigger, ExportLevel::Metadata)], ..tenant() }.looking_since().is_some()
+    };
+    assert!(since(ExportTrigger::Alert { min_level: AlertLevel::Minor, experts: Vec::new() }));
+    assert!(since(ExportTrigger::ToolBlocked {}));
+    assert!(since(ExportTrigger::Guardrail { categories: Vec::new(), blocked_only: false }));
+    assert!(!since(ExportTrigger::Manual {}));
 }

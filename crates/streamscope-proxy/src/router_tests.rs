@@ -214,6 +214,7 @@ async fn every_data_plane_route_requires_a_key() {
         ("/v1/embeddings", ApiVersion::ChatCompletions),
         ("/v1/audio/speech", ApiVersion::ChatCompletions),
         ("/v1/images/generations", ApiVersion::ChatCompletions),
+        ("/v1/systemone", ApiVersion::ChatCompletions),
         // The catch-all for unmatched /v1/* paths.
         ("/v1/some/unmatched/passthrough", ApiVersion::ChatCompletions),
     ] {

@@ -472,4 +472,9 @@
   h3 {
     font-family: var(--ui-font-heading);
   }
+  /* The spot a "Go to it" link led to. */
+  [data-pointed] {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+  }
 }

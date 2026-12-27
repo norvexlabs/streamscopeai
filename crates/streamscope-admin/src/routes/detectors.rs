@@ -9,8 +9,7 @@
 //! here that can change it ends with [`mirror_default`], in its transaction.
 //!
 //! The default reads for prompt injection wherever a profile picks nobody, with
-//! the profile's sensitivity. A decision model answers with a probability that
-//! only a pick says how to read, so it is asked by name and is never the default.
+//! the profile's sensitivity.
 //!
 //! Every writer first locks all the tenant's detectors ([`lock_all`]), and none
 //! locks a profile. A pick is written under `guardrail::lock_profiles` and takes
@@ -85,33 +84,18 @@ pub struct DetectorResponse {
     pub used_by: Vec<DetectorUse>,
 }
 
-/// One use of a detector.
+/// A guardrail profile picked a detector for a check of prompt injection.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum DetectorUse {
-    /// A guardrail profile picked it for a check.
-    GuardrailCheck {
-        profile_id: Uuid,
-        profile_name: String,
-        /// Where the text the check reads comes from.
-        check: String,
-        /// The question it is asked there; `null` for prompt injection.
-        #[schema(required)]
-        question: Option<String>,
-    },
-    /// An expert asks it a question about each finished session.
-    SessionExpert { expert_id: Uuid, expert: String },
+pub struct DetectorUse {
+    pub profile_id: Uuid,
+    pub profile_name: String,
+    /// Where the text the check reads comes from.
+    pub check: String,
 }
 
 impl std::fmt::Display for DetectorUse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::GuardrailCheck { profile_name, check, question, .. } => {
-                write!(f, "{profile_name} / {check}")?;
-                question.as_ref().map_or(Ok(()), |name| write!(f, " / {name}"))
-            }
-            Self::SessionExpert { expert, .. } => write!(f, "the expert {expert}"),
-        }
+        write!(f, "{} / {}", self.profile_name, self.check)
     }
 }
 
@@ -142,7 +126,7 @@ impl DetectorCredentialState {
 }
 
 /// Body for `POST /api/v1/admin/detectors`. The tenant's first detector becomes
-/// its default, a decision model excepted.
+/// its default.
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateDetectorRequest {
@@ -165,8 +149,7 @@ pub struct CreateDetectorRequest {
     pub max_windows_content: Option<u32>,
     /// A hosted detector's credential, write-only (Lakera `{api_key,
     /// project_id?}`, Azure and Bedrock `{api_key}`, Model Armor
-    /// `{service_account_json}`), or a decision model's key when it asks for one
-    /// (`{api_key}`).
+    /// `{service_account_json}`).
     #[serde(default)]
     pub credential: Option<Value>,
 }
@@ -307,32 +290,20 @@ async fn lock_all(conn: &mut Scoped, tenant_id: Uuid) -> Result<Vec<DetectorRow>
 
 /// What picks each of `ids`, in the order it is shown.
 async fn load_uses(conn: &mut Scoped, tenant_id: Uuid, ids: &[Uuid]) -> Result<Vec<(Uuid, DetectorUse)>, ApiError> {
-    let rows: Vec<(Uuid, Uuid, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT d.detector_id, p.id, p.name, d.checkpoint, q.name \
+    let rows: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as(
+        "SELECT d.detector_id, p.id, p.name, d.checkpoint \
            FROM guardrail_check_detectors d \
            JOIN profiles p ON p.tenant_id = d.tenant_id AND p.id = d.profile_id \
-           LEFT JOIN detector_questions q ON q.tenant_id = d.tenant_id AND q.id = d.question_id \
           WHERE d.tenant_id = $1 AND d.detector_id = ANY($2) \
-          GROUP BY d.detector_id, p.id, p.name, p.is_default, d.kind, d.checkpoint, q.name \
-          ORDER BY p.is_default DESC, p.name, p.id, d.kind, d.checkpoint",
+          GROUP BY d.detector_id, p.id, p.name, p.is_default, d.checkpoint \
+          ORDER BY p.is_default DESC, p.name, p.id, d.checkpoint",
     )
     .bind(tenant_id)
     .bind(ids)
     .fetch_all(&mut *conn)
     .await
     .map_err(failed("failed to load the uses of a detector"))?;
-    let experts = super::session_answers::experts_asking(conn, tenant_id)
-        .await
-        .map_err(failed("failed to load the uses of a detector"))?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, profile_id, profile_name, check, question)| {
-            (id, DetectorUse::GuardrailCheck { profile_id, profile_name, check, question })
-        })
-        .chain(experts.into_iter().filter(|e| ids.contains(&e.detector_id)).map(|e| {
-            (e.detector_id, DetectorUse::SessionExpert { expert_id: e.id, expert: e.axis })
-        }))
-        .collect())
+    Ok(rows.into_iter().map(|(id, profile_id, profile_name, check)| (id, DetectorUse { profile_id, profile_name, check })).collect())
 }
 
 /// The rows as responses, with their uses.
@@ -532,34 +503,6 @@ fn sealed(protocol: ClassifierProtocol, url: &str, input: &Value) -> Result<Stri
     })
 }
 
-/// Whether it can be the default detector.
-fn can_be_default(row: &DetectorRow) -> bool {
-    protocol_named(&row.protocol) != Some(ClassifierProtocol::Decision)
-}
-
-fn never_the_default() -> ApiError {
-    invalid("a decision model cannot be the default detector: a check that asks it says from which probability on its answer is a finding")
-}
-
-/// `before` can be saved as `after`: a pick says how to read a decision model,
-/// or leaves it to the profile's sensitivity, so a detector that is asked stays
-/// on its side.
-fn stays_usable(before: &DetectorRow, after: &DetectorRow, uses: &[(Uuid, DetectorUse)]) -> Result<(), ApiError> {
-    if can_be_default(before) == can_be_default(after) {
-        return Ok(());
-    }
-    if before.is_guardrail_default && !can_be_default(after) {
-        return Err(never_the_default());
-    }
-    if uses.is_empty() {
-        return Ok(());
-    }
-    Err(in_use(format!(
-        "the detector is used by: {}. Its type cannot become, or stop being, a decision model while it is",
-        named(uses)
-    )))
-}
-
 fn named(uses: &[(Uuid, DetectorUse)]) -> String {
     uses.iter().map(|(_, one)| one.to_string()).collect::<Vec<_>>().join(", ")
 }
@@ -734,7 +677,7 @@ impl NewDetector {
     }
 
     /// Store it, in a transaction of its own; the default when the tenant has
-    /// none and it can be. `None` when another request created the first one meanwhile, which
+    /// none. `None` when another request created the first one meanwhile, which
     /// no row could be locked against: nothing is written, and a second try
     /// finds that default.
     async fn insert(&self, db: &mut TenantConn) -> Result<Option<DetectorRow>, ApiError> {
@@ -745,8 +688,7 @@ impl NewDetector {
         if others.len() >= MAX_DETECTORS {
             return Err(invalid(format!("an organisation has at most {MAX_DETECTORS} detectors")));
         }
-        let decides = protocol_named(&self.protocol) == Some(ClassifierProtocol::Decision);
-        let is_default = !decides && !others.iter().any(|d| d.is_guardrail_default);
+        let is_default = !others.iter().any(|d| d.is_guardrail_default);
         let stored: Result<DetectorRow, sqlx::Error> = sqlx::query_as(concat!(
             "INSERT INTO detectors (tenant_id, name, protocol, url, model, encrypted_credential, timeout_ms, \
                                     max_windows, max_windows_content, is_guardrail_default) \
@@ -785,7 +727,7 @@ impl NewDetector {
     tag = "Detectors",
     request_body = CreateDetectorRequest,
     responses(
-        (status = 201, description = "Created. The first detector becomes the default, a decision model excepted", body = DetectorResponse),
+        (status = 201, description = "Created. The first detector becomes the default", body = DetectorResponse),
         (status = 400, description = "A value is not valid, or the organisation has 20 detectors", body = ApiErrorResponse),
         (status = 409, description = "The name is taken (`detector_name_taken`)", body = ApiErrorResponse),
         (status = 422, description = "The body does not parse", body = ApiErrorResponse),
@@ -817,10 +759,10 @@ pub async fn create_detector(
     params(("id" = Uuid, Path, description = "Detector id")),
     request_body = UpdateDetectorRequest,
     responses(
-        (status = 200, description = "Updated. With no default detector, one that is no decision model any more becomes it", body = DetectorResponse),
+        (status = 200, description = "Updated", body = DetectorResponse),
         (status = 400, description = "A value is not valid; or a new type, or an address on another host, without the credential entered again (`stored_secret_reentry_required`)", body = ApiErrorResponse),
         (status = 404, description = "Not found (`detector_not_found`)", body = ApiErrorResponse),
-        (status = 409, description = "The name is taken (`detector_name_taken`), or something uses it and its type would become, or stop being, a decision model (`detector_in_use`)", body = ApiErrorResponse),
+        (status = 409, description = "The name is taken (`detector_name_taken`)", body = ApiErrorResponse),
         (status = 422, description = "The body does not parse", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -837,16 +779,11 @@ pub async fn update_detector(
     let mut tx = db.conn().begin().await.map_err(failed(what))?;
     let all = lock_all(&mut tx, tenant_id).await?;
     let before = all.iter().find(|d| d.id == id).cloned().ok_or_else(no_detector)?;
-    let mut after = patched(&before, body)?;
-    // As the first one created: only decision models leave a tenant without a
-    // default, and this was one.
-    after.is_guardrail_default |= can_be_default(&after) && !all.iter().any(|d| d.is_guardrail_default);
-    stays_usable(&before, &after, &load_uses(&mut tx, tenant_id, &[id]).await?)?;
+    let after = patched(&before, body)?;
     // Read and written under one lock, so the row is written whole.
     sqlx::query(
         "UPDATE detectors SET name = $3, protocol = $4, url = $5, model = $6, encrypted_credential = $7, \
-             timeout_ms = $8, max_windows = $9, max_windows_content = $10, revision = $11, \
-             is_guardrail_default = $12, updated_at = now() \
+             timeout_ms = $8, max_windows = $9, max_windows_content = $10, revision = $11, updated_at = now() \
          WHERE tenant_id = $1 AND id = $2",
     )
     .bind(tenant_id)
@@ -860,7 +797,6 @@ pub async fn update_detector(
     .bind(after.max_windows)
     .bind(after.max_windows_content)
     .bind(after.revision)
-    .bind(after.is_guardrail_default)
     .execute(&mut *tx)
     .await
     .map_err(|e| if is_name_taken(&e) { name_taken() } else { failed(what)(e) })?;
@@ -906,7 +842,7 @@ pub async fn delete_detector(
     let all = lock_all(&mut tx, tenant_id).await?;
     let row = all.iter().find(|d| d.id == id).ok_or_else(no_detector)?;
     let uses = load_uses(&mut tx, tenant_id, &[id]).await?;
-    if let Some(refusal) = keeps(row, &uses, all.iter().any(|d| d.id != id && can_be_default(d))) {
+    if let Some(refusal) = keeps(row, &uses, all.iter().any(|d| d.id != id)) {
         return Err(refusal);
     }
     sqlx::query("DELETE FROM detectors WHERE tenant_id = $1 AND id = $2")
@@ -935,7 +871,6 @@ pub async fn delete_detector(
     params(("id" = Uuid, Path, description = "Detector id")),
     responses(
         (status = 200, description = "Every guardrail check that picks no detector now asks this one", body = ActionResponse),
-        (status = 400, description = "It is a decision model, which is asked only where a profile picks it", body = ApiErrorResponse),
         (status = 404, description = "Not found (`detector_not_found`)", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -950,9 +885,6 @@ pub async fn set_default_detector(
     let tenant_id = db.tenant_uuid();
     let mut tx = db.conn().begin().await.map_err(failed(what))?;
     let before = lock_all(&mut tx, tenant_id).await?.into_iter().find(|d| d.id == id).ok_or_else(no_detector)?;
-    if !can_be_default(&before) {
-        return Err(never_the_default());
-    }
     // Two statements: the unique index is checked row by row, and would refuse
     // the new default while the old one still stands.
     sqlx::query(
@@ -1198,7 +1130,7 @@ mod tests {
     fn a_used_detector_and_a_default_with_others_are_not_deleted() {
         let (default, other) = (row("guardrail_check", OWN), DetectorRow { is_guardrail_default: false, ..row("guardrail_check", OWN) });
         let used = |name: &str| {
-            let picked = DetectorUse::GuardrailCheck { profile_id: Uuid::nil(), profile_name: name.into(), check: "mcp_results".into(), question: None };
+            let picked = DetectorUse { profile_id: Uuid::nil(), profile_name: name.into(), check: "mcp_results".into() };
             vec![(default.id, picked)]
         };
         assert!(keeps(&other, &[], true).is_none());
@@ -1208,27 +1140,6 @@ mod tests {
             assert_eq!((refusal.status, refusal.code), (StatusCode::CONFLICT, ApiErrorCode::DetectorInUse));
             assert_eq!(refusal.message.contains("Strict / mcp_results"), !uses.is_empty(), "{}", refusal.message);
         }
-    }
-
-    #[test]
-    fn a_detector_in_use_stays_on_its_side_of_the_decision_models() {
-        let (classifier, model) = (row("guardrail_check", OWN), row("decision", OWN));
-        let free = |r: &DetectorRow| DetectorRow { is_guardrail_default: false, ..r.clone() };
-        assert!(can_be_default(&classifier) && !can_be_default(&model));
-        assert!(can_be_default(&row("one_day", OWN)), "of a type not known here: as before");
-        let asked = DetectorUse::GuardrailCheck {
-            profile_id: Uuid::nil(), profile_name: "Strict".into(), check: "mcp_results".into(), question: Some("Refund tone".into()),
-        };
-        let uses = vec![(model.id, asked)];
-        let code = |before: &DetectorRow, after: &DetectorRow, uses: &[(Uuid, DetectorUse)]| {
-            stays_usable(before, after, uses).map_err(|e| (e.code, e.message.contains("Strict / mcp_results / Refund tone")))
-        };
-        assert_eq!(code(&free(&classifier), &free(&model), &[]), Ok(()));
-        assert_eq!(code(&free(&classifier), &free(&model), &uses), Err((ApiErrorCode::DetectorInUse, true)));
-        assert_eq!(code(&free(&model), &free(&classifier), &uses), Err((ApiErrorCode::DetectorInUse, true)));
-        assert_eq!(code(&classifier, &row("openai_moderations", OWN), &uses), Ok(()));
-        assert_eq!(code(&classifier, &model, &[]), Err((ApiErrorCode::ValidationFailed, false)));
-        assert_eq!(patch(&free(&classifier), json!({ "protocol": "decision", "model": "judge-1" })).unwrap().model.as_deref(), Some("judge-1"));
     }
 
     #[test]

@@ -39,6 +39,8 @@ export function mediaCallCategory(call: DomainMediaCall | null | undefined): str
       return 'image';
     case 'video_generation':
       return 'video';
+    case 'decision':
+      return 'decision';
     default:
       return 'media';
   }
@@ -67,6 +69,8 @@ export function mediaCallTitle(call: DomainMediaCall | null | undefined): string
       return 'Image Variation';
     case 'video_generation':
       return 'Video Generation';
+    case 'decision':
+      return 'Decision';
     default:
       return 'Media Request';
   }

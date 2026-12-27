@@ -10,7 +10,7 @@
 //! - a video: the length the request asked for, or [`DEFAULT_VIDEO_SECONDS`];
 //! - an image request: the largest `n` it could be read as asking for (at most
 //!   [`MAX_IMAGES`]);
-//! - an embeddings request: its input at four characters per token.
+//! - an embeddings or decision request: its input at four characters per token.
 //!
 //! A transcription or translation answered with no duration (`text`, `srt`,
 //! `vtt`) is not estimated: the request states no length the gateway can
@@ -49,7 +49,7 @@ pub fn estimate(
         {
             Units::new().with(Unit::ImageOutput, requested_images(body, content_type))
         }
-        MediaEndpoint::Embeddings if priced(Unit::InputToken) => Units::new().with(
+        MediaEndpoint::Embeddings | MediaEndpoint::Decisions if priced(Unit::InputToken) => Units::new().with(
             Unit::InputToken,
             u64::from(crate::middleware::tokens::estimate_input_tokens_from_bytes(body.len(), None)),
         ),

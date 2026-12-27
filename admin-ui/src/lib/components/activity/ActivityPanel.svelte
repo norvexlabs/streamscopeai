@@ -11,8 +11,7 @@
   import { usePagination } from '#lib/hooks.svelte.js';
   import { COLUMNS, type ColumnId } from '#lib/activity/columns.js';
   import { kindOf } from '#lib/activity/kinds.js';
-  import { BADGE_REGISTRY } from '#lib/badges.js';
-  import { SIGNALS, signalOf, type Signal } from '#lib/activity/signals.js';
+  import SignalBadge from '#lib/components/findings/SignalBadge.svelte';
   import { sessionNode, totalsOf, type Activity, type Ev, type NodeInfo } from '#lib/activity/model.js';
   import Icon from '#lib/components/Icon.svelte';
   import Pagination from '#lib/components/Pagination.svelte';
@@ -41,9 +40,6 @@
   }
 
   let { plane, workspaceId, events, nodes, apps, pickedNodes, range, narrowed, current, oncurrent, onunpick, onclearrange, startFrom }: Props = $props();
-
-  /** The signals a line shows: a failure has its own column, an alert is its session's. */
-  const MARKED: readonly Signal[] = ['guardrail', 'policy'];
 
   type Sort = 't' | 'latency' | 'tokens' | 'cost';
   /** The columns that say something here only when they differ from line to line. */
@@ -221,12 +217,7 @@
                   <!-- The row's click is this button's too: its own bubbles to it. -->
                   <button type="button" class="flex w-full items-center gap-1.5 text-left" aria-pressed={current?.id === e.id}>
                     <i class="inline-block h-2 w-2 shrink-0 rounded-sm" style:background={kindOf(e.kind).color}></i><span class="truncate" title={e.title}>{e.title}</span>
-                    {#each MARKED as s (s)}
-                      {#if e.signals.has(s)}
-                        {const says = $derived(e.marks.filter((c) => signalOf(c) === s).map((c) => BADGE_REGISTRY[c].label).join(', '))}
-                        <span class="shrink-0" title={says} data-testid="activity-mark" data-signal={s}><Icon name={SIGNALS[s].icon} size="xs" tone="warning" /><span class="sr-only">{says}</span></span>
-                      {/if}
-                    {/each}
+                    <SignalBadge signal={e.finding} />
                   </button>
                 </td>
                 {#if open && e.failed}

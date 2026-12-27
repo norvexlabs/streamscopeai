@@ -399,7 +399,7 @@ async fn search(
     let chosen = beside_the_others(tools.len(), || Chosen::of(query, &tools, programs));
     let shown = chosen.shown(&tools);
     let print = |shown: &[Shown]| chosen.render(shown, servers, &missing);
-    let reader = Reader { tenant: auth.tenant_id, user: auth.user_id };
+    let reader = Reader::new(auth.tenant_id, auth.user_id);
     match ListGuard::of(&auth.guardrail, reader, &list_request().method) {
         Some(guard) => {
             let (text, screening) = guard.screen_shown(shown, print).await;

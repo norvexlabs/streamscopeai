@@ -6,7 +6,7 @@
   import { consoleScope, currentWorkspaceQuery, dashboardScopeParams, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { page } from '$app/state';
   import { thref } from '#lib/tenant.js';
-  import { auditHref } from '#lib/deeplinks.js';
+  import { auditHref, requestHref } from '#lib/deeplinks.js';
   import type { PageProps } from './$types';
 
   let { params }: PageProps = $props();
@@ -644,8 +644,7 @@
       {#each events as row (row.request_id)}
         <AuditRowCard
           {row}
-          expanded={false}
-          onToggle={() => goto(thref(slug, auditHref({ request_id: row.request_id })))}
+          href={thref(slug, requestHref(row.request_id))}
           onFilterUser={(email) => goto(thref(slug, auditHref({ search: email, ...linkScope }) /* drilldown-ok: a feed row's user, no figure */))}
         />
       {/each}

@@ -87,6 +87,19 @@ export const FINAL_FAILURES = '_final';
 
 const known = (category: string): category is ErrorCategory => Object.hasOwn(CATEGORIES, category);
 
+/** The guardrail's refusals, by what the row records of each. */
+const REFUSALS: Readonly<Record<string, () => string>> = {
+  'guardrail: injection': m.refused_injection,
+  'guardrail: policy': m.refused_policy,
+  'guardrail: incomplete_scan': m.refused_unread,
+  'guardrail: classifier_unavailable': m.refused_unread,
+};
+
+/** What a request failed for: a refusal of the guardrail in a sentence, any
+ *  other as it was recorded. */
+export const refusalText = (detail: string | null | undefined): string | undefined =>
+  detail ? (Object.hasOwn(REFUSALS, detail) ? REFUSALS[detail]() : detail) : undefined;
+
 /** The label of a stored category; a row of a newer gateway reads as its name. */
 export function formatErrorCategory(category: string | null | undefined): string {
   if (!category) return '--';

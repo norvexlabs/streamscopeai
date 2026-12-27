@@ -17,8 +17,7 @@ use uuid::Uuid;
 
 use super::checks::StoredStep;
 use super::classifier::{scan_deadline, ClassifierConfig};
-use super::question::Question;
-use crate::decision::StoredQuestion;
+use super::expert::{Expert, StoredExpert};
 use super::settings::ClassifierProtocol;
 use super::vendor_credential::VendorCredential;
 
@@ -96,7 +95,7 @@ impl Detector {
         let Some((protocol, timeout_ms, max_windows, max_windows_content)) = read() else {
             tracing::error!(
                 detector = %stored.id,
-                "a stored detector cannot be read: the checks that ask it fail; save it again under Settings, Guardrail"
+                "a stored detector cannot be read: the checks that ask it fail; save it again under Guardrail, Setup"
             );
             return Self { id: stored.id, revision: stored.revision, name: stored.name.clone(), ..Self::cannot_be_asked() };
         };
@@ -172,26 +171,11 @@ impl Detector {
 
 static CANNOT_RUN: LazyLock<Arc<Detector>> = LazyLock::new(|| Arc::new(Detector::cannot_be_asked()));
 
-/// Who reads for a check, and the score it says is a finding; `None`: the
-/// profile's sensitivity.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct Asks {
-    pub(super) detector: Arc<Detector>,
-    pub(super) flag_from: Option<f32>,
-}
-
-impl Asks {
-    fn nobody() -> Self {
-        Self { detector: CANNOT_RUN.clone(), flag_from: None }
-    }
-}
-
-/// A tenant's detectors and questions, opened: those a configuration body
-/// carries.
+/// A tenant's detectors and experts, opened: those a configuration body carries.
 #[derive(Debug, Clone, Default)]
 pub struct Detectors {
     all: Vec<Arc<Detector>>,
-    questions: Vec<(Uuid, Arc<Question>)>,
+    experts: Vec<(Uuid, Arc<Expert>)>,
     /// The one of every check that picks none; `None` when the tenant has none.
     default: Option<Arc<Detector>>,
 }
@@ -209,10 +193,17 @@ impl Detectors {
         out
     }
 
-    /// The same, with the organisation's questions.
-    pub fn with_questions(mut self, stored: &[StoredQuestion]) -> Self {
-        self.questions = stored.iter().map(|row| (row.id, Arc::new(Question::open(row)))).collect();
+    /// The same, with the organisation's experts.
+    #[must_use]
+    pub fn with_experts(mut self, stored: &[StoredExpert]) -> Self {
+        self.experts = stored.iter().map(|row| (row.id, Arc::new(Expert::open(row)))).collect();
         self
+    }
+
+    /// The expert a check names; one that is not there answers nothing.
+    pub(super) fn expert(&self, id: Uuid) -> Arc<Expert> {
+        let named = self.experts.iter().find(|(of, _)| *of == id).map(|(_, expert)| expert.clone());
+        named.unwrap_or_else(|| Arc::new(Expert::missing(id)))
     }
 
     /// One detector, and the default.
@@ -225,44 +216,24 @@ impl Detectors {
     #[cfg(test)]
     pub(crate) fn several(detectors: Vec<Detector>) -> Self {
         let all: Vec<_> = detectors.into_iter().map(Arc::new).collect();
-        Self { default: all.first().cloned(), all, questions: Vec::new() }
+        Self { default: all.first().cloned(), all, experts: Vec::new() }
     }
 
     /// Who reads for a check of prompt injection that stores `steps`: with none,
     /// the default.
     ///
     /// This build asks one detector and takes its answer. Steps that say
-    /// anything else — a second one, a score to pass on, a detector that is not
+    /// anything else — a second one, a score below which it is clean, a detector that is not
     /// there — are not run in part: the check has a detector that cannot be
-    /// asked, and its on-error decides. So has one that asks a decision model
-    /// and does not say from which probability on an answer is a finding: the
-    /// profile's sensitivity is set for a classifier.
-    pub(super) fn of_steps(&self, steps: &[StoredStep]) -> Option<Asks> {
-        let (detector, flag_from) = match steps {
-            [] => (self.default.clone()?, None),
-            [StoredStep { step: 1, detector_id, clean_below: None, flag_from }] => {
-                (self.all.iter().find(|d| d.id == *detector_id).unwrap_or(&CANNOT_RUN).clone(), *flag_from)
+    /// asked, and its on-error decides.
+    pub(super) fn of_steps(&self, steps: &[StoredStep]) -> Option<Arc<Detector>> {
+        Some(match steps {
+            [] => self.default.clone()?,
+            [StoredStep { step: 1, detector_id, clean_below: None }] => {
+                self.all.iter().find(|d| d.id == *detector_id).unwrap_or(&CANNOT_RUN).clone()
             }
-            _ => return Some(Asks::nobody()),
-        };
-        let states_it = flag_from.is_some_and(|p| (0.0..=1.0).contains(&p));
-        let decides = detector.is_readable() && detector.protocol == ClassifierProtocol::Decision;
-        let can_run = if decides { states_it } else { flag_from.is_none() };
-        Some(if can_run { Asks { detector, flag_from } } else { Asks::nobody() })
-    }
-
-    /// Who answers `question` for a check that stores `steps`. Only a decision
-    /// model can, and only one the check names: with no step, no detector
-    /// answers it, and never the default one.
-    pub(super) fn of_question(&self, question: Uuid, steps: &[StoredStep]) -> (Arc<Question>, Asks) {
-        let asked = self.questions.iter().find(|(id, _)| *id == question).map(|(_, asked)| asked.clone());
-        let asked = asked.unwrap_or_else(|| Arc::new(Question::missing(question)));
-        let asks = Some(steps)
-            .filter(|steps| !steps.is_empty() && asked.is_readable())
-            .and_then(|steps| self.of_steps(steps))
-            .filter(|asks| asks.detector.protocol == ClassifierProtocol::Decision)
-            .unwrap_or_else(Asks::nobody);
-        (asked, asks)
+            _ => CANNOT_RUN.clone(),
+        })
     }
 }
 
@@ -289,10 +260,10 @@ mod tests {
     #[test]
     fn a_protocol_is_named_as_it_is_stored() {
         use ClassifierProtocol::*;
-        for p in [GuardrailCheck, OpenaiModerations, LakeraGuard, AzurePromptShields, GoogleModelArmor, AwsBedrockGuardrails, Decision] {
+        for p in [GuardrailCheck, OpenaiModerations, LakeraGuard, AzurePromptShields, GoogleModelArmor, AwsBedrockGuardrails] {
             assert_eq!(protocol_named(serde_json::to_value(p).unwrap().as_str().unwrap()), Some(p));
         }
-        for unknown in ["", "unreadable", "webhook", "GuardrailCheck"] {
+        for unknown in ["", "decision", "unreadable", "webhook", "GuardrailCheck"] {
             assert_eq!(protocol_named(unknown), None, "{unknown:?}");
         }
     }
@@ -333,8 +304,8 @@ mod tests {
     fn a_check_asks_its_pick_else_the_default() {
         let (first, second) = (stored("guardrail_check"), StoredDetector { is_guardrail_default: false, ..stored("guardrail_check") });
         let all = Detectors::open(&[first.clone(), second.clone()], None);
-        let pick = |detector_id| StoredStep { step: 1, detector_id, clean_below: None, flag_from: None };
-        let asked = |steps: &[StoredStep]| all.of_steps(steps).map(|asks| (asks.detector.id, asks.detector.is_readable()));
+        let pick = |detector_id| StoredStep { step: 1, detector_id, clean_below: None };
+        let asked = |steps: &[StoredStep]| all.of_steps(steps).map(|detector| (detector.id, detector.is_readable()));
         assert_eq!(asked(&[]), Some((first.id, true)));
         assert_eq!(asked(&[pick(second.id)]), Some((second.id, true)));
 
@@ -345,7 +316,6 @@ mod tests {
             vec![pick(first.id), StoredStep { step: 2, ..pick(second.id) }],
             vec![StoredStep { step: 2, ..pick(first.id) }],
             vec![StoredStep { clean_below: Some(0.1), ..pick(first.id) }],
-            vec![StoredStep { flag_from: Some(0.8), ..pick(first.id) }],
         ] {
             assert_eq!(asked(&steps).map(|(_, readable)| readable), Some(false), "{steps:?}");
         }
@@ -353,52 +323,19 @@ mod tests {
         // With no detector a check does not exist — unless it picked one.
         let none = Detectors::default();
         assert!(none.of_steps(&[]).is_none());
-        assert!(none.of_steps(&[pick(first.id)]).is_some_and(|asks| !asks.detector.is_readable()));
+        assert!(none.of_steps(&[pick(first.id)]).is_some_and(|detector| !detector.is_readable()));
         // One that is not the default is no one's by default.
         assert!(Detectors::open(&[second], None).of_steps(&[]).is_none());
     }
 
-    /// A decision model answers with a probability, and only the check can say
-    /// from which one on it is a finding.
     #[test]
-    fn a_decision_model_is_asked_only_with_a_threshold() {
-        let (model, classifier) = (stored("decision"), StoredDetector { is_guardrail_default: false, ..stored("guardrail_check") });
-        let all = Detectors::open(&[model.clone(), classifier.clone()], None);
-        let step = |detector_id, flag_from| vec![StoredStep { step: 1, detector_id, clean_below: None, flag_from }];
-        let runs = |steps: &[StoredStep]| all.of_steps(steps).is_some_and(|asks| asks.detector.is_readable());
-        for (flag_from, good) in [(Some(0.0), true), (Some(0.08), true), (Some(1.0), true), (Some(1.01), false), (Some(-0.01), false), (Some(f32::NAN), false), (None, false)] {
-            assert_eq!(runs(&step(model.id, flag_from)), good, "{flag_from:?}");
-        }
-        assert!(!runs(&[]), "the default one is a decision model, and nothing states its threshold");
-        assert!(runs(&step(classifier.id, None)) && !runs(&step(classifier.id, Some(0.5))));
-    }
-
-    #[test]
-    fn a_question_is_asked_of_a_decision_model_the_check_names() {
-        let (model, classifier) = (stored("decision"), StoredDetector { is_guardrail_default: false, ..stored("guardrail_check") });
-        let id = Uuid::from_u128(9);
-        let row = StoredQuestion { id, name: "Billing".into(), kind: "noul".into(), instructions: "Is it billing?".into(), criteria: None, counts: None };
-        let of = |rows: &[StoredQuestion], steps: &[StoredStep]| {
-            let (question, asks) = Detectors::open(&[model.clone(), classifier.clone()], None).with_questions(rows).of_question(id, steps);
-            (question.name().to_string(), asks.detector.is_readable(), asks.flag_from)
-        };
-        let step = |detector_id, flag_from| StoredStep { step: 1, detector_id, clean_below: None, flag_from };
-        let good = step(model.id, Some(0.3));
-        assert_eq!(of(std::slice::from_ref(&row), std::slice::from_ref(&good)), ("Billing".into(), true, Some(0.3)));
-        let nobody = |name: &str| (name.to_string(), false, None);
-        for steps in [
-            vec![],
-            vec![step(classifier.id, None)],
-            vec![step(classifier.id, Some(0.3))],
-            vec![step(model.id, None)],
-            vec![step(Uuid::nil(), Some(0.3))],
-            vec![good.clone(), StoredStep { step: 2, ..good.clone() }],
-            vec![StoredStep { clean_below: Some(0.1), ..good.clone() }],
-        ] {
-            assert_eq!(of(std::slice::from_ref(&row), &steps), nobody("Billing"), "{steps:?}");
-        }
-        assert_eq!(of(&[], std::slice::from_ref(&good)), nobody(&id.to_string()), "a question that is not there");
-        assert_eq!(of(&[StoredQuestion { kind: "box".into(), ..row }], &[good]), nobody("Billing"));
+    fn a_check_names_its_expert_and_one_that_is_not_there_answers_nothing() {
+        let row = crate::guardrail::settings::fixture::expert(9);
+        let all = Detectors::default().with_experts(std::slice::from_ref(&row));
+        assert!(all.expert(row.id).is_readable());
+        let gone = all.expert(Uuid::from_u128(8));
+        assert!(!gone.is_readable());
+        assert_eq!(gone.name(), Uuid::from_u128(8).to_string());
     }
 
     #[test]

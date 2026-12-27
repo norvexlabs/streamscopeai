@@ -10,7 +10,6 @@
   import { formatAmount } from '#lib/formatters.js';
   import { accountingCurrency } from '#lib/currency.svelte.js';
   import WorkspaceProfilePicker from '#lib/components/workspaces/WorkspaceProfilePicker.svelte';
-  import AccessLevelCard from '#lib/components/workspaces/AccessLevelCard.svelte';
   import WorkspaceApps from '#lib/components/workspaces/WorkspaceApps.svelte';
   import { comesBack, type OidcApp } from '#lib/oidcApps.js';
   import type {
@@ -960,10 +959,6 @@
         </div>
       {:else if active === 'access'}
         <div class="space-y-8">
-          <!-- The Agent and Inline AI workspaces have no developers. -->
-          {#if !isAgent && !isInlineAi}
-            <AccessLevelCard {slug} workspaceId={id} version={detail} onchanged={loadDetail} />
-          {/if}
           <GrantList
             title="LLM providers"
             testid="grants-providers"
@@ -1093,7 +1088,7 @@
               current={assignmentState('client_access')}
               profiles={profileLists.clientAccess}
               allowOff={kindTakesOff('client_access')}
-              help="Which clients the portal and the CLI offer this workspace's members, and what their sandbox may reach."
+              help="Sets the AI clients offered, the sandbox and its network, personal API keys and the portal pages. A change in a profile reaches every workspace that uses it."
               manageHref={(pid) => `/client-access/profiles/${pid}`}
               onchanged={loadDetail}
             />
@@ -1104,7 +1099,7 @@
               current={assignmentState('skills_mcp')}
               profiles={profileLists.skillsMcp}
               allowOff={kindTakesOff('skills_mcp')}
-              help="Which skills and local MCP servers this workspace's developers are given, and may run with."
+              help="Sets which skills and local MCP servers developers are given, and which they may run. A change in a profile reaches every workspace that uses it."
               manageHref={(pid) => `/skills/profiles/${pid}`}
               onchanged={loadDetail}
             />
@@ -1137,6 +1132,9 @@
             <FormField label="Budget mode">
               <BudgetModeToggle bind:mode={pool.value.mode} />
               <p class="text-[10px] text-(--text-secondary) mt-1">{pool.value.mode === 'alert_only' ? 'Over the budget, a notification fires but nothing is refused.' : 'Over the budget, requests are refused.'}</p>
+              {#if isAgent}
+                <p class="text-xs text-(--text-secondary) mt-1">Experts that give a score spend this budget. When it refuses requests, they are not asked any more, and each guardrail profile decides what happens without an answer.</p>
+              {/if}
             </FormField>
             {#if detail?.usage && (poolCaps.daily != null || poolCaps.monthly != null)}
               <div class="grid grid-cols-1 md:grid-cols-2 gap-4">

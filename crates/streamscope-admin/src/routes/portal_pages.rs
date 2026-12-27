@@ -220,7 +220,7 @@ pub async fn options_fence(Extension(hidden): Extension<HiddenPages>, req: Reque
 /// The routes of [`PageFence::Sessions`] (`portal_sessions_router`).
 #[cfg(test)]
 pub(crate) const SESSIONS_ROUTES: &[&str] =
-    &["/sessions", "/sessions/{id}/conversation", "/sessions/{id}/linked", "/sessions/{id}/export"];
+    &["/sessions", "/sessions/{id}/conversation", "/sessions/{id}/findings", "/sessions/{id}/linked", "/sessions/{id}/export"];
 
 /// The routes of [`PageFence::Content`] (`portal_content_router`).
 #[cfg(test)]
@@ -228,6 +228,7 @@ pub(crate) const CONTENT_ROUTES: &[&str] = &[
     "/audit/media/{hash}",
     "/audit/tool-definitions/{hash}",
     "/audit/{request_id}",
+    "/audit/{request_id}/findings",
     "/audit/{request_id}/web",
 ];
 

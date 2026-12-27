@@ -26,6 +26,8 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::audit::badge::{AuditBadge, BadgeBuilder, GuardrailAction};
 use crate::audit::AuditRecord;
+use crate::guardrail::call_check::{self, CallCheck, ProposedCall};
+use crate::guardrail::{ExpertAction, ExpertResult, Reader, Unchecked};
 use crate::guardrail::reported::Told;
 use crate::guardrail::screened::{Claim, Screened};
 use crate::guardrail::{Withheld, INCOMPLETE_SCAN_REASON};
@@ -53,6 +55,8 @@ pub struct Findings {
     pub texts: Vec<(usize, String)>,
     /// Why one of its texts was withheld, and whether it is the user's own.
     pub withheld: Option<(Withheld, bool)>,
+    /// What the experts it was withheld for said.
+    pub experts: Vec<ExpertResult>,
 }
 
 impl Findings {
@@ -78,8 +82,10 @@ impl Findings {
         // The badges every later request carrying the item carries again: the
         // edits' finding, and an incomplete scan's — what was not read stays
         // visible. An observe finding was recorded once, on the request it was
-        // first seen in.
-        let edits: Vec<_> = self.steps.iter().filter(|s| matches!(s.outcome, GuardrailStepOutcome::Blocked)).collect();
+        // first seen in. A badge is a detector's: what an expert withheld it for
+        // is said by its own result.
+        let detectors = || self.steps.iter().filter(|s| s.expert.is_none());
+        let edits: Vec<_> = detectors().filter(|s| matches!(s.outcome, GuardrailStepOutcome::Blocked)).collect();
         let mut categories: Vec<crate::guardrail::GuardrailCategory> = Vec::new();
         for c in edits.iter().filter_map(|s| s.category) {
             if !categories.contains(&c) {
@@ -91,15 +97,16 @@ impl Findings {
         if !self.texts.is_empty() && !categories.is_empty() {
             badges.push(AuditBadge::Guardrail { categories, max_confidence, action: GuardrailAction::Block });
         }
-        if self.steps.iter().any(|s| incomplete(&s)) {
+        if detectors().any(|s| incomplete(&s)) {
             badges.push(AuditBadge::GuardrailError {
                 reason: INCOMPLETE_SCAN_REASON.to_string(),
-                withheld: self.withheld.is_some(),
+                withheld: edits.iter().any(incomplete),
             });
         }
         Some(Screened {
             texts: self.texts.clone(),
             badges,
+            experts: self.experts.iter().map(|r| ExpertResult { action: ExpertAction::ReplacedAgain, ..r.clone() }).collect(),
             found: !self.steps.is_empty(),
             withheld: self.withheld.map(|(why, _)| why),
             own: self.withheld.is_some_and(|(_, own)| own),
@@ -137,6 +144,50 @@ pub struct Scan {
     told: Told,
     /// Whether the row is a turn of its conversation ([`Self::of_a_failed_request`]).
     of_a_turn: bool,
+    /// What the experts say of the texts when the row leaves before they are read.
+    unread: Vec<ExpertResult>,
+    /// The answer's tool calls, being judged.
+    judging: Option<Judging>,
+}
+
+/// The tool calls of an answer that has left, judged beside its row.
+pub struct Judging {
+    /// What the row says of them when it leaves first, or there was no memory.
+    otherwise: Vec<ExpertResult>,
+    task: Option<AbortOnDropHandle<Vec<ExpertResult>>>,
+}
+
+impl Judging {
+    /// Judge `calls` against the user's `words`, both held in each of `budgets`
+    /// until it ends. INVARIANT: it never waits. The caller holds a row, and may
+    /// hold an answer: without room, nothing is judged and each call says so.
+    pub fn start(budgets: &[&MemoryBudget], check: CallCheck, reader: Reader, words: Option<Arc<str>>, calls: Vec<ProposedCall>) -> Self {
+        let otherwise = check.not_judged(&calls, Unchecked::Busy);
+        let of_calls: usize = calls.iter().map(|call| call.tool.len() + call.arguments.len()).sum();
+        // The calls, and the texts made of them and of the words.
+        let bytes = 2 * of_calls as u64 + (calls.len() * words.as_ref().map_or(0, |w| w.len())) as u64;
+        let mut holds: Vec<Hold> = budgets.iter().map(|budget| budget.hold()).collect();
+        let task = holds.iter_mut().all(|hold| hold.grow_if_free(bytes)).then(|| {
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                let _until_judged = holds;
+                call_check::judge(&check, &reader, words.as_deref(), &calls).await
+            }))
+        });
+        Self { otherwise, task }
+    }
+
+    /// The results, waited for until `due`.
+    async fn end(self, due: &CancellationToken) -> Vec<ExpertResult> {
+        let Some(task) = self.task else { return self.otherwise };
+        tokio::select! {
+            biased;
+            judged = task => judged.unwrap_or_else(|e| {
+                tracing::error!("the check of tool calls ended without a result: {e}");
+                self.otherwise
+            }),
+            () = due.cancelled() => self.otherwise,
+        }
+    }
 }
 
 /// Claims released when dropped, whatever the task reading for them still holds.
@@ -181,13 +232,23 @@ impl InboundScan {
             drop(holds);
             Work::Done(Box::new(work.await))
         };
-        Self(Mutex::new(Some(Scan { began, works: vec![work], claims, told: Told::default(), of_a_turn: true })))
+        Self(Mutex::new(Some(Scan { began, works: vec![work], claims, told: Told::default(), of_a_turn: true, unread: Vec::new(), judging: None })))
     }
 
     /// Nothing left to read: `told` alone waits for the row.
     pub fn of_told(told: Told) -> Self {
         let (began, claims) = (std::time::Instant::now(), Claims(Vec::new()));
-        Self(Mutex::new(Some(Scan { began, works: Vec::new(), claims, told, of_a_turn: true })))
+        Self(Mutex::new(Some(Scan { began, works: Vec::new(), claims, told, of_a_turn: true, unread: Vec::new(), judging: None })))
+    }
+
+    /// The same, with what the row says of the experts' texts when it leaves
+    /// before they are read.
+    #[must_use]
+    pub fn or_unread(self, unread: Vec<ExpertResult>) -> Self {
+        if let Some(scan) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            scan.unread = unread;
+        }
+        self
     }
 
     /// This scan and `other`, on one row.
@@ -198,6 +259,8 @@ impl InboundScan {
                 scan.works.append(&mut other.works);
                 scan.claims.0.append(&mut other.claims.0);
                 scan.told = std::mem::take(&mut scan.told).and(other.told);
+                scan.unread.append(&mut other.unread);
+                scan.judging = scan.judging.or(other.judging);
                 Some(scan)
             }
             (one, other) => one.or(other),
@@ -232,6 +295,20 @@ impl Outcome {
 }
 
 impl Scan {
+    /// `scan`, if the request has one, and the tool calls of its answer.
+    pub fn judging(scan: Option<Self>, judging: Judging) -> Self {
+        let empty = || Self {
+            began: std::time::Instant::now(),
+            works: Vec::new(),
+            claims: Claims(Vec::new()),
+            told: Told::default(),
+            of_a_turn: true,
+            unread: Vec::new(),
+            judging: None,
+        };
+        Self { judging: Some(judging), ..scan.unwrap_or_else(empty) }
+    }
+
     /// For the row of a request that failed: it says what was found but is no
     /// turn, so the client's next try, which may be one, reports it again. Its
     /// items are given up now, for a try that comes before the verdict: the two
@@ -245,7 +322,7 @@ impl Scan {
     /// Whether [`Self::write_on`] ends without waiting, not even for a task
     /// that has finished: a caller dropped at that wait would lose its row.
     pub fn is_done(&self) -> bool {
-        self.works.iter().all(|work| matches!(work, Work::Done(_)))
+        self.works.iter().all(|work| matches!(work, Work::Done(_))) && self.judging.as_ref().is_none_or(|j| j.task.is_none())
     }
 
     /// Put what the scan found on its request's finished row, waiting for it
@@ -254,15 +331,25 @@ impl Scan {
         // All are waited for before any is written: a caller dropped at a wait
         // leaves no item recorded that no row carries.
         let mut found = Vec::with_capacity(self.works.len());
+        let mut cut_off = false;
         for work in self.works {
             found.push(match work {
                 Work::Done(found) => *found,
                 Work::Underway(task) => tokio::select! {
                     biased;
                     found = finished(task) => found,
-                    () = due.cancelled() => Outcome::unread("timeout"),
+                    () = due.cancelled() => {
+                        cut_off = true;
+                        Outcome::unread("timeout")
+                    }
                 },
             });
+        }
+        if cut_off {
+            record.expert_results.complete(self.unread);
+        }
+        if let Some(judging) = self.judging {
+            record.expert_results.add_calls(judging.end(due).await);
         }
         // The steps quote the request, so they are on a row that logs it.
         if record.conversation_session_id.is_some()

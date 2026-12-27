@@ -797,6 +797,8 @@ pub enum DomainMediaEndpoint {
     ImageEdit,
     ImageVariation,
     VideoGeneration,
+    /// Questions about one text, answered with probabilities.
+    Decision,
     /// Future / unrecognized endpoint. The read path preserves the original event_type
     /// string verbatim. The proxy forward path is fail-closed for `Unknown` — a media
     /// call with this endpoint is never constructed at capture time.
@@ -817,6 +819,7 @@ impl DomainMediaEndpoint {
             "image_edit" | "images_edit" => Self::ImageEdit,
             "image_variation" | "images_variation" => Self::ImageVariation,
             "video_generation" | "videos_generation" => Self::VideoGeneration,
+            "decision" => Self::Decision,
             other => {
                 warn_unknown_endpoint_once(other);
                 Self::Unknown(other.to_string())
@@ -834,6 +837,7 @@ impl DomainMediaEndpoint {
             Self::ImageEdit => "image_edit",
             Self::ImageVariation => "image_variation",
             Self::VideoGeneration => "video_generation",
+            Self::Decision => "decision",
             Self::Unknown(s) => s.as_str(),
         }
     }
@@ -865,6 +869,7 @@ impl utoipa::PartialSchema for DomainMediaEndpoint {
                 "image_edit",
                 "image_variation",
                 "video_generation",
+                "decision",
             ]))
             .into()
     }

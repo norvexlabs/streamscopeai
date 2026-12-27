@@ -20,7 +20,7 @@ use crate::config::tool_rules::{
 };
 use crate::error::AppError;
 use crate::guardrail::screened::Deciding;
-use crate::guardrail::{CheckKind, GuardrailInput, GuardrailSurface, InjectionCheck, RequestChecks};
+use crate::guardrail::{CheckKind, Checkpoint, ExpertAction, ExpertResult, GuardrailInput, GuardrailSurface, InjectionCheck, RequestChecks, MOST_RESULTS};
 use crate::pipeline::inbound_scan::{Findings, InboundScan, Observing};
 use crate::proxy::content::{TransformProgramOutcome, TransformProgramRef, TransformStepDiff};
 use crate::scripting::context::{self, TextSource};
@@ -1254,19 +1254,18 @@ fn reading_order(mut to_read: Vec<usize>, messages: &[context::ScanMessage], lat
 /// The batches `inputs`, in [`reading_order`], go to the classifier in, and how
 /// many of them are read before the others start. A `guardrail_check` detector
 /// takes them all in one call and reads them in order itself, and so does what
-/// stands before a decision model, which counts its calls. For another, the
+/// stands before a decision model (no `protocol`), which counts its calls. For another, the
 /// text of the user's latest message (the first `prose`), its documents (up to
 /// `own`) and the history never share a batch, and that text goes first; the
 /// others run `INBOUND_BATCHES_IN_FLIGHT` at a time, so a conversation screened
 /// whole waits a few round-trips, not one per batch.
 fn inbound_batches(
-    protocol: crate::guardrail::ClassifierProtocol,
+    protocol: Option<crate::guardrail::ClassifierProtocol>,
     inputs: &[GuardrailInput],
     prose: usize,
     own: usize,
 ) -> (Vec<&[GuardrailInput]>, usize) {
-    use crate::guardrail::ClassifierProtocol::{Decision, GuardrailCheck};
-    if matches!(protocol, GuardrailCheck | Decision) {
+    if matches!(protocol, None | Some(crate::guardrail::ClassifierProtocol::GuardrailCheck)) {
         let batches: Vec<_> = (!inputs.is_empty()).then_some(inputs).into_iter().collect();
         let first = batches.len();
         return (batches, first);
@@ -1340,6 +1339,22 @@ impl ToRead {
         parts
     }
 
+    /// What its experts say when the row leaves before they have read: no more
+    /// than a row carries. Of the first of them, each is read by then, and on the
+    /// row, or is put there as not read, so the row is full without the rest.
+    fn unread(&self) -> Vec<ExpertResult> {
+        let mut unread: Vec<ExpertResult> = Vec::new();
+        let mut before: std::collections::HashMap<(uuid::Uuid, Checkpoint), i32> = std::collections::HashMap::new();
+        for (expert, at) in self.of.iter().filter_map(|check| Some((check.expert()?, check.at()))).take(MOST_RESULTS) {
+            let mut result = expert.unread(at, crate::guardrail::Unchecked::Timeout);
+            let item = before.entry((result.expert_id, at)).or_default();
+            result.item = *item;
+            *item += 1;
+            unread.push(result);
+        }
+        unread
+    }
+
     /// The places its texts have among the request's messages.
     fn places(&self) -> impl Iterator<Item = usize> + '_ {
         self.inputs.iter().filter_map(|input| input.id.parse().ok())
@@ -1367,6 +1382,8 @@ struct TextsRead {
     badges: Vec<crate::audit::badge::AuditBadge>,
     /// The texts a detector failed on with their batch: read by nothing.
     failed: Vec<usize>,
+    /// What the experts each text was withheld for said of it.
+    withheld_by: Vec<(usize, ExpertResult)>,
     /// How long each detector was at it, by a check that asks it.
     took: Vec<(InjectionCheck, std::time::Duration)>,
 }
@@ -1388,7 +1405,7 @@ impl TextsRead {
 ///
 /// `began` says of a check when the time of its detector began: a detector asked
 /// twice for one request has one time for both ([`TextsRead::began`]).
-async fn read_texts(texts: ToRead, reader: crate::guardrail::Reader, began: impl Fn(&InjectionCheck) -> tokio::time::Instant) -> TextsRead {
+async fn read_texts(texts: ToRead, reader: &crate::guardrail::Reader, began: impl Fn(&InjectionCheck) -> tokio::time::Instant) -> TextsRead {
     let parts = texts.by_detector();
     let mut read = TextsRead::default();
     for part in futures::future::join_all(parts.iter().map(|part| read_part(part, reader, &began))).await {
@@ -1398,13 +1415,14 @@ async fn read_texts(texts: ToRead, reader: crate::guardrail::Reader, began: impl
         read.steps.extend(part.steps);
         read.badges.extend(part.badges);
         read.failed.extend(part.failed);
+        read.withheld_by.extend(part.withheld_by);
         read.took.extend(part.took);
     }
     read
 }
 
 /// Read the texts of one detector.
-async fn read_part(texts: &ToRead, reader: crate::guardrail::Reader, began: impl Fn(&InjectionCheck) -> tokio::time::Instant) -> TextsRead {
+async fn read_part(texts: &ToRead, reader: &crate::guardrail::Reader, began: impl Fn(&InjectionCheck) -> tokio::time::Instant) -> TextsRead {
     use futures::StreamExt;
     let mut read = TextsRead::default();
     let Some(check) = texts.of.first() else { return read };
@@ -1433,6 +1451,7 @@ async fn read_part(texts: &ToRead, reader: crate::guardrail::Reader, began: impl
                 crate::guardrail::scan::withhold(&mut read.strips, i, notice);
             }
         }
+        read.withheld_by.extend(outcome.withheld_by.into_iter().filter_map(|(id, said)| Some((id.parse().ok()?, said))));
         read.steps.extend(outcome.steps);
         read.badges.extend(outcome.badges);
     }
@@ -1493,7 +1512,7 @@ struct Beside {
 impl Beside {
     async fn read(self) -> crate::pipeline::inbound_scan::Outcome {
         let Self { texts, deciding, reader, began, fingerprint, classifier_known, anchors, item_of, items } = self;
-        let read = read_texts(texts, reader, |_| began).await;
+        let read = read_texts(texts, &reader, |_| began).await;
         let is_of = |i: usize, item: usize| item_of.get(i) == Some(&item);
         // The classifier's first answer names its model.
         let fingerprint = if classifier_known { fingerprint } else { deciding.fingerprint() };
@@ -1531,7 +1550,7 @@ const PII_INLINE_BYTES: usize = 64 * 1024;
 /// content the client folds in (P1: indirect injection via RAG / tool output,
 /// the output of a Responses built-in tool the client ran included) —
 /// each by the checks of its checkpoint ([`TextSource::checkpoint`]): prompt
-/// injection, and the organisation's own questions.
+/// injection, and what the organisation's experts ask.
 ///
 /// **What is screened.** Every message the hop has not screened before,
 /// wherever it sits — a client resends its whole conversation, and only the
@@ -1571,7 +1590,7 @@ const PII_INLINE_BYTES: usize = 64 * 1024;
 pub async fn scan_inbound_request(
     request: &mut ApiRequest,
     guardrail: &crate::guardrail::GuardrailSettings,
-    reader: crate::guardrail::Reader,
+    reader: &crate::guardrail::Reader,
     conversation: Option<uuid::Uuid>,
     screen_keys: Option<&[String]>,
     observing: Observing,
@@ -1603,7 +1622,7 @@ pub async fn scan_inbound_request(
     // Told before any edit is written.
     let latest = latest_user_item(request);
     let began = std::time::Instant::now();
-    let deciding = Deciding::of(guardrail);
+    let deciding = Deciding::of(guardrail, reader);
     let mut fingerprint = deciding.fingerprint();
     let mut classifier_known = deciding.model_known();
     let claims = deciding.claims();
@@ -1627,9 +1646,15 @@ pub async fn scan_inbound_request(
             }
             out.badges.extend(screened.badges.iter().cloned());
             out.messages_modified |= !screened.texts.is_empty();
+            // The user's latest message is refused for it anew: `refuse` below.
+            let anew = screened.own && latest == Some(item);
+            for said in &screened.experts {
+                let action = if anew { ExpertAction::Replaced } else { said.action };
+                reader.results().add(ExpertResult { action, ..said.clone() });
+            }
             if let Some(why) = screened.withheld {
                 out.withheld.push(why);
-                if screened.own && latest == Some(item) {
+                if anew {
                     out.refuse = Some(why);
                 }
             }
@@ -1669,6 +1694,7 @@ pub async fn scan_inbound_request(
     let mut failed: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut edited: Vec<usize> = Vec::new();
     let mut withheld: std::collections::HashMap<usize, crate::guardrail::Withheld> = std::collections::HashMap::new();
+    let mut withheld_by: Vec<(usize, ExpertResult)> = Vec::new();
     // What is read beside the request, once it left: the texts, when their
     // reading began, and whether the request is over its limit.
     let mut beside: Option<(ToRead, tokio::time::Instant, bool)> = None;
@@ -1693,6 +1719,7 @@ pub async fn scan_inbound_request(
         let mut read = read_texts(enforced, reader, |_| reading_began).await;
         first.took = std::mem::take(&mut read.took);
         failed.extend(read.failed);
+        withheld_by = read.withheld_by;
         // Replace each withheld text with its placeholder before the forward.
         for (i, placeholder) in read.strips {
             if let Some(m) = messages.get_mut(i) {
@@ -1833,6 +1860,9 @@ pub async fn scan_inbound_request(
         }
         of_item.withheld = withheld_items.get(&m.item).copied();
     }
+    for (i, said) in withheld_by {
+        found.entry(messages[i].item).or_default().experts.push(said);
+    }
     let read_later: std::collections::BTreeSet<usize> =
         beside.iter().flat_map(|(texts, ..)| texts.places()).map(|i| messages[i].item).collect();
     // Record each to its verdict — clean, or the texts an enforce check wrote,
@@ -1881,10 +1911,11 @@ pub async fn scan_inbound_request(
             let bytes = 2 * texts.inputs.iter().map(|i| i.classifiable.len() as u64).sum::<u64>();
             let item_of = messages.iter().map(|m| m.item).collect();
             let claimed = items.iter().map(|(claim, ..)| std::sync::Arc::clone(claim)).collect();
-            let reading = Beside { texts, deciding, reader, began, fingerprint, classifier_known, anchors, item_of, items };
+            let unread = texts.unread();
+            let reading = Beside { texts, deciding, reader: reader.clone(), began, fingerprint, classifier_known, anchors, item_of, items };
             let started = std::time::Instant::now();
             let budgets = crate::proxy::request_memory::RequestMemory::beside(over_limit);
-            out.beside = Some(InboundScan::start(&budgets, bytes, claimed, reading.read()).await);
+            out.beside = Some(InboundScan::start(&budgets, bytes, claimed, reading.read()).await.or_unread(unread));
             out.waited = started.elapsed();
         }
     }
@@ -1903,7 +1934,7 @@ mod tests {
     use bytes::Bytes;
 
     fn reader(tenant: uuid::Uuid) -> crate::guardrail::Reader {
-        crate::guardrail::Reader { tenant, user: uuid::Uuid::nil() }
+        crate::guardrail::Reader::new(tenant, uuid::Uuid::nil())
     }
 
     /// The request's personal-information check alone.
@@ -2896,7 +2927,7 @@ def transform(ctx):
         };
         for (version, body, expected, anchor) in cases {
             let mut request = ApiRequest::parse(version, &Bytes::from(body.to_string())).unwrap();
-            let out = scan_inbound_request(&mut request, &guardrail, reader(uuid::Uuid::nil()), None, None, Observing::Waits).await.unwrap();
+            let out = scan_inbound_request(&mut request, &guardrail, &reader(uuid::Uuid::nil()), None, None, Observing::Waits).await.unwrap();
             assert!(out.messages_modified, "{version:?}: {body}");
             let sent: serde_json::Value = serde_json::from_slice(&request.serialize().unwrap()).unwrap();
             assert_eq!(sent, wire(version, &expected), "{version:?}");
@@ -2920,7 +2951,7 @@ def transform(ctx):
         let scan = |items: serde_json::Value, guardrail: crate::guardrail::GuardrailSettings| async move {
             let mut request = ApiRequest::parse(ApiVersion::AnthropicMessages, &Bytes::from(body(items).to_string())).unwrap();
             let keys = crate::proxy::content::extract_request_content(&request, 0).screen_keys();
-            let out = scan_inbound_request(&mut request, &guardrail, reader(tenant), Some(conversation), Some(&keys), Observing::Waits).await.unwrap();
+            let out = scan_inbound_request(&mut request, &guardrail, &reader(tenant), Some(conversation), Some(&keys), Observing::Waits).await.unwrap();
             assert_eq!(
                 out.messages_modified,
                 String::from_utf8(request.serialize().unwrap().to_vec()).unwrap().contains("REDACTED"),
@@ -2980,7 +3011,7 @@ def transform(ctx):
         )
         .unwrap();
         let keys = crate::proxy::content::extract_request_content(&request, 0).screen_keys();
-        let out = scan_inbound_request(&mut request, &guardrail, reader(tenant), Some(uuid::Uuid::new_v4()), Some(&keys), Observing::Waits)
+        let out = scan_inbound_request(&mut request, &guardrail, &reader(tenant), Some(uuid::Uuid::new_v4()), Some(&keys), Observing::Waits)
             .await
             .unwrap();
         let anchors: Vec<&str> = out.steps.iter().map(|s| s.tool_use_id.as_str()).collect();
@@ -3076,7 +3107,7 @@ def transform(ctx):
         let inputs: Vec<GuardrailInput> =
             (0..100).map(|i| GuardrailInput { id: i.to_string(), classifiable: String::new(), target: String::new() }).collect();
         let sizes = |protocol, n: usize, prose, own| {
-            let (batches, first) = inbound_batches(protocol, &inputs[..n], prose, own);
+            let (batches, first) = inbound_batches(Some(protocol), &inputs[..n], prose, own);
             assert!(batches.iter().flat_map(|b| b.iter()).map(|i| &i.id).eq(inputs[..n].iter().map(|i| &i.id)), "all, in order");
             (batches.iter().map(|b| b.len()).collect::<Vec<_>>(), first)
         };
@@ -3125,7 +3156,7 @@ def transform(ctx):
             observing: Observing,
         ) -> (InboundGuardrailOutcome, serde_json::Value) {
             let (mut request, keys) = self.request(version, messages);
-            let out = scan_inbound_request(&mut request, &self.guardrail, reader(self.tenant), Some(self.conversation), Some(&keys), observing)
+            let out = scan_inbound_request(&mut request, &self.guardrail, &reader(self.tenant), Some(self.conversation), Some(&keys), observing)
                 .await
                 .unwrap();
             (out, serde_json::from_slice::<serde_json::Value>(&request.serialize().unwrap()).unwrap()["messages"].clone())
@@ -3269,7 +3300,7 @@ def transform(ctx):
         let mut request = ApiRequest::parse(crate::api::sse::ApiVersion::ChatCompletions, &Bytes::from(body.to_string())).unwrap();
         let user = UserContext { tenant_id: on.tenant, ..make_user_context_with_map(ModelMap::default()) };
         let out = super::super::run_request_phase(
-            &mut request, &user, &ScriptEngine::new(), &[], &on.guardrail, None, None, None, false, true, &[],
+            &mut request, &user, &reader(on.tenant), &ScriptEngine::new(), &[], &on.guardrail, None, None, None, false, true, &[],
             crate::config::tool_enforcement::ToolEnforcement::Enforce, None, None, true, ScriptFailMode::Open, None,
             Some(on.conversation), &Default::default(), observing,
         )
@@ -3295,9 +3326,28 @@ def transform(ctx):
             assert_eq!(sent["messages"][0]["content"], "an attack", "its messages have no check here");
             assert_eq!((out.transform.flags.tools_modified, out.guardrail.messages_modified), (withheld, false));
             assert_eq!(out.guardrail.withheld.len(), usize::from(withheld));
-            let badges = out.merged_badges().finish();
+            let badges = out.merged_badges(false).finish();
             assert_eq!(badges.iter().any(|b| matches!(b, AuditBadge::Modified)), withheld, "{badges:?}");
             assert_eq!(badges.len(), if withheld { 2 } else { 0 }, "{badges:?}");
+        }
+    }
+
+    /// Who waits for the answer is given what was replaced in the user's own
+    /// message, and only who refuses it has changed nothing.
+    #[tokio::test]
+    async fn what_was_replaced_is_a_change_except_of_a_refused_request() {
+        use crate::audit::badge::AuditBadge;
+        let on = Observed::with(
+            "http://waits-phase.test",
+            &[(CheckKind::Injection, Checkpoint::UserMessages, CheckMode::Enforce, GuardrailFailMode::Open)],
+        );
+        on.held("an attack").answer(true);
+        for refused in [false, true] {
+            let (mut out, sent) = phase(&on, "an attack", "fine", Observing::Waits).await;
+            assert_ne!(sent["messages"][0]["content"], "an attack");
+            assert!(out.guardrail.refuse.is_some(), "the control: it is one the proxy refuses");
+            let badges = out.merged_badges(refused).finish();
+            assert_eq!(badges.iter().any(|b| matches!(b, AuditBadge::Modified)), !refused, "{badges:?}");
         }
     }
 
@@ -3387,6 +3437,79 @@ def transform(ctx):
         assert!(matches!(record.badges[..], [crate::audit::AuditBadge::Guardrail { .. }]), "{:?}", record.badges);
     }
 
+    /// What an expert withheld comes back in every later request, the client's own
+    /// copy: it is replaced again unread, and each row says the same finding of the
+    /// same expert, never a guardrail badge. One text the model refuses, or cannot
+    /// read whole, is withheld alone: the conversation goes on.
+    #[tokio::test]
+    async fn what_an_expert_withheld_is_its_finding_on_every_later_request() {
+        use crate::guardrail::expert::testing::Scripted;
+        use crate::guardrail::Withheld;
+        use crate::decision::NoReading;
+        use crate::proxy::decide::Undecided;
+        let judge = Scripted::new(|_, _, text| match text {
+            _ if text.contains("legal") => Ok(0.9),
+            _ if text.contains("endless") => Err(Undecided::NoAnswer(NoReading::TooLong)),
+            _ if text.contains("garbled") => Err(Undecided::NoAnswer(NoReading::Rejected(422))),
+            _ => Ok(0.1),
+        });
+        let expert = |at| (CheckKind::Expert(uuid::Uuid::from_u128(1)), at, CheckMode::Enforce, GuardrailFailMode::Closed);
+        let guardrail = fixture::with_experts(&fixture::at("http://again.test"), &[expert(Checkpoint::UserMessages), expert(Checkpoint::ClientToolResults)]);
+        let of = async |conversation, messages: Vec<serde_json::Value>| {
+            let reader = judge.reader(uuid::Uuid::from_u128(77), uuid::Uuid::nil());
+            let body = serde_json::json!({"model": "m", "messages": messages}).to_string();
+            let mut request = ApiRequest::parse(crate::api::sse::ApiVersion::ChatCompletions, &Bytes::from(body)).unwrap();
+            let keys = crate::proxy::content::extract_request_content(&request, 0).screen_keys();
+            let out = scan_inbound_request(&mut request, &guardrail, &reader, Some(conversation), Some(&keys), BESIDE).await.unwrap();
+            assert!(out.badges.is_empty(), "{:?}", out.badges);
+            let withheld = reader.results().all().into_iter().filter(|r| r.action != ExpertAction::Passed).collect::<Vec<_>>();
+            (out, withheld, String::from_utf8(request.serialize().unwrap().to_vec()).unwrap())
+        };
+        let next = || serde_json::json!({"role": "user", "content": "and now?"});
+        for (page, why, read_again) in [("a legal page", Withheld::Policy, false), ("an endless page", Withheld::Incomplete, false), ("a garbled page", Withheld::Incomplete, true)] {
+            let conversation = uuid::Uuid::new_v4();
+            let mut messages = from_a_tool("words", page);
+            let (out, first, wire) = of(conversation, messages.clone()).await;
+            assert_eq!((out.refuse, &out.withheld[..], wire.contains(page)), (None, &[why][..], false), "{page}");
+            assert_eq!(first.iter().map(|r| r.action).collect::<Vec<_>>(), [ExpertAction::Replaced], "{page}");
+            for _ in 0..2 {
+                messages.push(next());
+                let asked = judge.asked().len();
+                let (out, again, wire) = of(conversation, messages.clone()).await;
+                assert_eq!((out.refuse, &out.withheld[..], wire.contains(page)), (None, &[why][..], false), "{page}");
+                let action = if read_again { ExpertAction::Replaced } else { ExpertAction::ReplacedAgain };
+                assert_eq!(again.len(), 1, "{page}");
+                assert_eq!((again[0].action, again[0].level, again[0].flagged, again[0].unchecked), (action, first[0].level, first[0].flagged, first[0].unchecked), "{page}");
+                assert_eq!(judge.asked()[asked..].iter().any(|(_, _, text)| text.contains(page)), read_again, "{page}");
+            }
+        }
+        // The user's own words, sent again as their latest, are refused anew.
+        let conversation = uuid::Uuid::new_v4();
+        let own = serde_json::json!({"role": "user", "content": "legal words"});
+        for _ in 0..2 {
+            let (out, said, _) = of(conversation, vec![own.clone()]).await;
+            assert_eq!((out.refuse, said.len(), said[0].action), (Some(Withheld::Policy), 1, ExpertAction::Replaced));
+        }
+        let (out, said, _) = of(conversation, vec![own, next()]).await;
+        assert_eq!((out.refuse, said.len(), said[0].action), (None, 1, ExpertAction::ReplacedAgain));
+    }
+
+    /// What a row says of texts not read in time is no more than it carries, each
+    /// numbered among those of its expert.
+    #[test]
+    fn texts_not_read_in_time_are_no_more_than_a_row_carries() {
+        let checks = with_two_experts("http://many.test").request_checks();
+        let messages: Vec<_> = (0..MOST_RESULTS + 10).map(|n| serde_json::json!({"role": "user", "content": format!("text {n}")})).collect();
+        let body = serde_json::json!({"model": "m", "messages": messages}).to_string();
+        let request = ApiRequest::parse(crate::api::sse::ApiVersion::ChatCompletions, &Bytes::from(body)).unwrap();
+        let read = context::scan_messages(&request, 0).unwrap();
+        let places: Vec<usize> = (0..read.len()).collect();
+        let unread = ToRead::of_mode(false, &checks, &places, &read, None).unread();
+        assert!(read.len() > MOST_RESULTS);
+        assert_eq!(unread.len(), MOST_RESULTS);
+        assert!(unread.iter().enumerate().all(|(at, r)| r.item == i32::try_from(at).unwrap()));
+    }
+
     const BESIDE: Observing = Observing::Beside { over_limit: false };
 
     /// The user's words and what tools answered, each with a check of its own.
@@ -3437,7 +3560,7 @@ def transform(ctx):
                     let own = if messages[i].source == TextSource::UserText { user } else { tools };
                     assert_eq!((check.enforces(), check.on_error()), (own.0 == Enforce, own.1), "each text has its own check");
                 }
-                let protocol = crate::guardrail::ClassifierProtocol::GuardrailCheck;
+                let protocol = Some(crate::guardrail::ClassifierProtocol::GuardrailCheck);
                 let (batches, _) = inbound_batches(protocol, &part.inputs, part.latest_of.0, part.latest_of.1);
                 batches.iter().map(|batch| batch.len()).collect::<Vec<_>>()
             });
@@ -3445,13 +3568,13 @@ def transform(ctx):
         }
     }
 
-    /// The user's words asked two questions, one enforced and one observed, and
-    /// checked for prompt injection.
-    fn questioned(model: &Detector) -> GuardrailSettings {
+    /// The user's words read by two experts, one enforced and one observed, and
+    /// for prompt injection.
+    fn with_two_experts(url: &str) -> GuardrailSettings {
         use GuardrailFailMode::Open;
-        let question = |n: u128, mode| (CheckKind::Question(uuid::Uuid::from_u128(n)), Checkpoint::UserMessages, mode, Open);
+        let expert = |n: u128, mode| (CheckKind::Expert(uuid::Uuid::from_u128(n)), Checkpoint::UserMessages, mode, Open);
         let injection = (CheckKind::Injection, Checkpoint::UserMessages, CheckMode::Observe, Open);
-        fixture::decided(model, &[question(1, CheckMode::Enforce), question(2, CheckMode::Observe), injection])
+        fixture::with_experts(&fixture::at(url), &[expert(1, CheckMode::Enforce), expert(2, CheckMode::Observe), injection])
     }
 
     #[test]
@@ -3461,17 +3584,19 @@ def transform(ctx):
         let body = serde_json::json!({"model": "m", "messages": messages});
         let request = ApiRequest::parse(crate::api::sse::ApiVersion::ChatCompletions, &Bytes::from(body.to_string())).unwrap();
         let messages = context::scan_messages(&request, 0).unwrap();
-        let model = fixture::decision_at("http://pairs.test");
-        let checks = questioned(&model).request_checks();
+        let checks = with_two_experts("http://pairs.test").request_checks();
         let part = |enforces| ToRead::of_mode(enforces, &checks, &[0, 1, 2], &messages, Some(3));
-        let kinds = |part: &ToRead| part.of.iter().map(|c| c.question().map(|q| q.name().to_string())).collect::<Vec<_>>();
+        let kinds = |part: &ToRead| part.of.iter().map(|c| c.expert().map(|e| e.name().to_string())).collect::<Vec<_>>();
         let (enforced, mut observed) = (part(true), part(false));
         assert_eq!((enforced.places().collect::<Vec<_>>(), enforced.latest_of), (vec![2, 0], (1, 1)));
         assert_eq!((observed.places().collect::<Vec<_>>(), observed.latest_of), (vec![2, 2, 0, 0], (2, 2)));
-        let two = Some("Question 2".to_string());
+        let two = Some("Expert 2".to_string());
         assert_eq!(kinds(&observed), [None, two.clone(), None, two.clone()]);
-        let batches = inbound_batches(model.protocol, &observed.inputs, 2, 2);
+        let batches = inbound_batches(None, &observed.inputs, 2, 2);
         assert_eq!((batches.0.len(), batches.1), (1, 1), "a decision model counts its calls over all of them");
+        let unread: Vec<_> = observed.unread().iter().map(|r| (r.expert.clone(), r.place, r.item)).collect();
+        let own = Checkpoint::UserMessages;
+        assert_eq!(unread, [("Expert 2".to_string(), own, 0), ("Expert 2".to_string(), own, 1)], "a detector's are none");
         observed.keep(|i| i != 2);
         assert_eq!((kinds(&observed), observed.latest_of), (vec![None, two], (0, 0)));
     }
@@ -3479,17 +3604,20 @@ def transform(ctx):
     /// What a rule finds in the user's words withholds them and refuses the
     /// request for that rule, and says nothing of prompt injection.
     #[tokio::test]
-    async fn a_question_enforced_on_the_users_words_refuses_them() {
+    async fn an_expert_enforced_on_the_users_words_refuses_them() {
         use crate::guardrail::{screened, GuardrailCategory, HeldReading, Withheld};
-        let guardrail = questioned(&fixture::decision_at("http://questioned.test"));
+        let guardrail = with_two_experts("http://two-experts.test");
         let on = Observed { guardrail, tenant: uuid::Uuid::new_v4(), conversation: uuid::Uuid::new_v4() };
         let [injection, enforced, observed] = &on.guardrail.reads(Checkpoint::UserMessages)[..] else { panic!("three checks") };
-        let held = |check: &InjectionCheck, words: &str| HeldReading::of_check(on.tenant, check, words);
+        let held = |check: &InjectionCheck, words: &str| match check.expert() {
+            Some(_) => HeldReading::of_check(&reader(on.tenant), check, words),
+            None => on.held(words),
+        };
         let chat = crate::api::sse::ApiVersion::ChatCompletions;
         let say = |words: &str| vec![serde_json::json!({ "role": "user", "content": words })];
         let recorded = |words: &str| {
             let (_, keys) = on.request(chat, say(words));
-            screened::get(on.tenant, &Deciding::of(&on.guardrail).fingerprint(), chat.as_str(), &keys[0], Some(on.conversation)).is_some()
+            screened::get(on.tenant, &Deciding::of(&on.guardrail, &reader(on.tenant)).fingerprint(), chat.as_str(), &keys[0], Some(on.conversation)).is_some()
         };
 
         held(enforced, "a bill").answer(true);
@@ -3498,7 +3626,7 @@ def transform(ctx):
         assert_eq!((out.refuse, &out.withheld[..]), (Some(Withheld::Policy), &[Withheld::Policy][..]));
         assert!(wire[0]["content"].as_str().unwrap().contains("a rule of this organization"), "{wire}");
         let [step] = &out.steps[..] else { panic!("{:?}", out.steps) };
-        assert_eq!((step.category, step.question.as_deref()), (Some(GuardrailCategory::Policy), Some("Question 1")));
+        assert_eq!((step.category, step.expert.as_deref()), (Some(GuardrailCategory::Policy), Some("Expert 1")));
         assert_eq!(unread.waited_for(), 0, "what is only observed is not read of a request nobody gets");
 
         // The control: other words go on as they are, and are recorded once
@@ -3512,11 +3640,14 @@ def transform(ctx):
         assert!(row_of(out.beside).await.badges.is_empty());
         assert!(recorded("a joke"));
 
-        // One question left without an answer: nothing listens there.
+        // One expert left without an answer: there is nobody to ask.
         held(enforced, "a poem").answer(false);
         held(injection, "a poem").answer(false);
         let (out, _) = on.send(chat, say("a poem"), BESIDE).await;
-        assert!(matches!(row_of(out.beside).await.badges[..], [crate::audit::AuditBadge::GuardrailError { .. }]));
+        let row = row_of(out.beside).await;
+        assert!(row.badges.is_empty(), "a guardrail badge is a detector's: {:?}", row.badges);
+        let steps = &row.transform_diff.as_ref().expect("its steps")["inbound_guardrail_steps"];
+        assert_eq!((&steps[0]["expert"], &steps[0]["outcome"]), (&"Expert 2".into(), &"error".into()), "{steps}");
         assert!(!recorded("a poem"), "it is asked again next time");
     }
 
@@ -3647,7 +3778,7 @@ def transform(ctx):
         let texts = ToRead::of_mode(true, &checks, &[0, 1], &messages, Some(0));
         let asked = texts.of.clone();
         let began = tokio::time::Instant::now();
-        let read = read_texts(texts, reader(tenant), |_| began).await;
+        let read = read_texts(texts, &reader(tenant), |_| began).await;
         let now = tokio::time::Instant::now();
         let [of_words, of_page] = &asked[..] else { panic!("one check each") };
         let used = |check: &InjectionCheck| now - read.began(check, now);
@@ -3749,7 +3880,7 @@ def transform(ctx):
         let on = Observed::with("http://observed.test", &apart((Enforce, Open), (Observe, Open)));
         on.held("words").answer(false);
         let page = on.held("a page");
-        let deciding = Deciding::of(&on.guardrail);
+        let deciding = Deciding::of(&on.guardrail, &reader(on.tenant));
         let (_, keys) = on.request(anthropic, message());
         let held = |under: &str| screened::get(on.tenant, under, anthropic.as_str(), &keys[0], Some(on.conversation));
 
@@ -3791,7 +3922,7 @@ def transform(ctx):
             let guardrail = fixture::only(&detector, &reading(mode, fail_mode));
             let body = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hello"}]});
             let mut request = ApiRequest::parse(ApiVersion::ChatCompletions, &Bytes::from(body.to_string())).unwrap();
-            let out = scan_inbound_request(&mut request, &guardrail, reader(uuid::Uuid::new_v4()), None, None, Observing::Waits).await.unwrap();
+            let out = scan_inbound_request(&mut request, &guardrail, &reader(uuid::Uuid::new_v4()), None, None, Observing::Waits).await.unwrap();
             assert_eq!(out.refuse, refused.then_some(Withheld::Unavailable), "{mode:?} {fail_mode:?}");
             assert_eq!(out.withheld.len(), usize::from(refused));
             assert!(!out.badges.is_empty(), "the gap is badged either way");
@@ -3827,9 +3958,9 @@ def transform(ctx):
                 own,
                 ..Default::default()
             };
-            let fingerprint = Deciding::of(&guardrail).fingerprint();
+            let fingerprint = Deciding::of(&guardrail, &reader(tenant)).fingerprint();
             screened::record(tenant, &fingerprint, request.api_version().as_str(), &keys[0], Some(conversation), held);
-            let out = scan_inbound_request(&mut request, &guardrail, reader(tenant), Some(conversation), Some(&keys), Observing::Waits).await.unwrap();
+            let out = scan_inbound_request(&mut request, &guardrail, &reader(tenant), Some(conversation), Some(&keys), Observing::Waits).await.unwrap();
             assert_eq!(out.refuse, refuse, "own={own} {body}");
             assert_eq!(out.withheld, [Withheld::Injection], "counted once, refused or not");
         }
@@ -3856,7 +3987,7 @@ def transform(ctx):
             let content = crate::proxy::content::extract_request_content(&request, 0);
             keys_seen.push(content.link_hashes[0].clone());
             let keys = content.screen_keys();
-            let out = scan_inbound_request(&mut request, &guardrail, reader(tenant), Some(conversation), Some(&keys), Observing::Waits).await.unwrap();
+            let out = scan_inbound_request(&mut request, &guardrail, &reader(tenant), Some(conversation), Some(&keys), Observing::Waits).await.unwrap();
             masked.push(out.messages_modified);
         }
         assert_eq!(keys_seen[0], keys_seen[1], "one item key on both protocols — the case under test");

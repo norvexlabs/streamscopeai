@@ -1,14 +1,15 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import { askOutcomeLabel } from '#lib/askOutcome.js';
   import type { components } from '#lib/generated/api-types.js';
   import { formatDuration, formatBytes, formatDateTime } from '#lib/formatters.js';
   import { page } from '$app/state';
   import { scopeHref, thref } from '#lib/tenant.js';
-  import { auditHref, toolCallsHref } from '#lib/deeplinks.js';
+  import { requestHref, toolCallsHref } from '#lib/deeplinks.js';
 
   let slug = $derived(page.params.slug ?? '');
   import Badge from '#lib/components/Badge.svelte';
-  import { dedupeBadgesByCode, guardrailsOfCall } from '#lib/badges.js';
+  import { detailBadges, guardrailsOfCall } from '#lib/badges.js';
   import CopyButton from '#lib/components/CopyButton.svelte';
   import ExportRequestButton from '#lib/components/export/ExportRequestButton.svelte';
   import RunField from '#lib/components/audit/RunField.svelte';
@@ -39,9 +40,13 @@
      * stays available from the `/audit` view.
      */
     hideFeedLink?: boolean;
+    /** What was found in it, at the head of its content. */
+    found?: Snippet;
   }
 
-  let { row, onfilteruser, hideFeedLink = false }: Props = $props();
+  let { row, onfilteruser, hideFeedLink = false, found }: Props = $props();
+
+  const badgesShown = $derived(detailBadges(row, { listed: !!found }));
   // On the portal the gateway configuration and the tool-calls feed do not
   // exist: their links render as plain text, or not at all.
   const selfScoped = isSelfScoped();
@@ -193,16 +198,13 @@
     {/if}
     {#if row.program_request_id}
       <DetailField label={m.browse_detail_program()} flex>
-        <!-- A full load: from the audit page itself the link is a fresh deep
-             link (the page reads its filters and focus once, on load). -->
         {#if pageHidden('requests', page.data)}
           <span class="font-mono text-[11px] text-(--text-primary)">{row.program_request_id.slice(-8)}</span>
         {:else}
           <a
             class="text-(--accent) hover:text-(--accent-hover) font-mono text-[11px]"
-            data-sveltekit-reload
             data-testid="program-link"
-            href={scopeHref(slug, page.url.pathname, auditHref({ kind: 'mcp', request_id: row.program_request_id, workspace_id: viewedWorkspace() }))}
+            href={scopeHref(slug, page.url.pathname, requestHref(row.program_request_id, viewedWorkspace()))}
             title={m.browse_detail_program_title()}
           >
             {row.program_request_id.slice(-8)}
@@ -259,9 +261,9 @@
   </div>
 
   <!-- ─── Badges ───────────────────────────────────────────────────── -->
-  {#if row.badges && row.badges.length > 0}
+  {#if badgesShown.length > 0}
     <div class="flex flex-wrap gap-1.5 pt-2 border-t border-(--border)">
-      {#each dedupeBadgesByCode(row.badges) as badge (badge.code)}
+      {#each badgesShown as badge (badge.code)}
         <Badge {badge} />
       {/each}
     </div>
@@ -398,6 +400,7 @@
     <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-2">
       {m.browse_detail_jsonrpc_payload()}
     </p>
+    {@render found?.()}
     <McpCallEvent event={callEvent} calls={programCalls} />
     {#if programCallsFailed}
       <p class="text-xs text-(--error) mt-2">{m.event_program_load_failed()}</p>

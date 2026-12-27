@@ -958,9 +958,9 @@ tests:
               job: "api"
               severity: "warning"
             exp_annotations:
-              description: "Most of the agent's calls to its judge model failed or found the model unavailable in the last hour; sessions are not being analysed."
+              description: "Most of the agent's calls to the LLM of the experts failed or found the model unavailable in the last hour; sessions are not being analysed."
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeagentcallsfailing"
-              summary: "83.33% of the analysis agent's judge calls fail"
+              summary: "83.33% of the calls to the LLM of the experts fail"
       - eval_time: 5m
         alertname: StreamscopeNotificationsFailing
         exp_alerts: []

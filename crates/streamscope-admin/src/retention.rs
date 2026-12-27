@@ -295,6 +295,9 @@ pub async fn run_purge_tenant_with_override(
     summary.turns_deleted =
         purge::expired_turns(&mut *conn, &cutoff, crate::settings::admin_settings().retention_batch_size).await?;
 
+    summary.audit_deleted +=
+        purge::expired_expert_results(&mut *conn, &cutoff, crate::settings::admin_settings().retention_batch_size).await?;
+
     // The content stores, by stamp: a body no row inside the window still names.
     let stamp_cutoff = cutoff - chrono::Duration::days(CONTENT_STAMP_MARGIN_DAYS);
     let content = crate::content_store::purge::expired(
@@ -770,8 +773,8 @@ pub async fn ensure_future_partitions(pool: &Db) -> Result<(), sqlx::Error> {
 /// The tables partitioned by week (Monday 00:00 UTC to the next Monday), in
 /// creation order. [`drop_old_partitions`] drops the children before
 /// `gateway_audit`, which they reference.
-const PARTITIONED_BY_WEEK: [&str; 6] =
-    ["gateway_audit", "llm_audit", "mcp_audit", "a2a_audit", "web_audit", "conversation_turns"];
+const PARTITIONED_BY_WEEK: [&str; 7] =
+    ["gateway_audit", "llm_audit", "mcp_audit", "a2a_audit", "web_audit", "conversation_turns", "expert_results"];
 
 /// How many weeks past the current one have their partition made ahead.
 const PARTITION_WEEKS_AHEAD: u64 = 2;
@@ -940,6 +943,7 @@ async fn drop_old_partitions(
         "web_audit",
         "gateway_audit",
         "conversation_turns",
+        "expert_results",
     ] {
         let default_name = format!("{parent_table}_default");
         let partitions: Vec<(String,)> = sqlx::query_as(

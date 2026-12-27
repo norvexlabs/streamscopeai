@@ -2899,23 +2899,23 @@
             },
             {
               "name": "find_transit",
-              "description": "Call with no arguments (or only `coverage`) to list the regions served and what each supports. Without a coverage, a name is searched in every region. If nothing matches, suggestions lists the closest"
+              "description": "With no arguments or only coverage, list regions, configured capabilities and per-feed scheduleReadiness. Search agencies, routes, stations, stops, places like SFO and observed train numbers across re"
             },
             {
               "name": "plan_trip",
-              "description": "Plan an origin-to-destination journey. Returns up to three independently validated itineraries (the fastest, then other lines); departure defaults to now. Pass the rider's place names as given: a name"
+              "description": "Plan A to B with place names or refs. Use arriveBy for deadlines, step_free to avoid stairs. Compare up to three validated options, boarding margins and shared rides. Resolve ambiguous readings with t"
             },
             {
               "name": "get_departures",
-              "description": "Find what leaves a stop next, the first service or last service in a bounded window. Pass a stopRef from find_transit, or a stop name with its coverage: a name for one place covers all its stations in"
+              "description": "Next, first or last rides from a stop or station. Use toStop for direct trips that reach a destination and their arrival times. Pass the dated tripInstanceRef to get_vehicle_status for tracking. For c"
             },
             {
               "name": "get_service_status",
-              "description": "Check disruptions, delays, closures, elevator and escalator outages, or revalidate a chosen itinerary without replacing it. Scope by coverage, a station name with its coverage (stop), or an agency, ro"
+              "description": "Check delays, closures and equipment for a region, stop or line. Recheck a chosen plan using its recheckRef or original itinerary. Use only confirmed rider progress. An unknown outcome or unverified w"
             },
             {
               "name": "get_vehicle_status",
-              "description": "Where observed trains are right now. Pass a route ref to list its trains, a dated trip ref (from get_departures or a plan_trip leg) to find that train, or a station (stopRef, or a name with coverage) "
+              "description": "Give a dated tripInstanceRef, route or station as ref for observed vehicles. For bare train numbers use find_transit. BART predictedStops are time estimates only. Never infer a train location from pre"
             }
           ],
           "toolCount": 18,
@@ -3975,7 +3975,8 @@
               "audit_logs:read",
               "bank_accounts:write",
               "banking_drawdown_requests:write",
-              "agent_account_numbers:read"
+              "agent_account_numbers:read",
+              "spend_programs:read"
             ]
           }
         }

@@ -27,9 +27,9 @@ export function orderedFacts(facts: readonly Fact[]): Fact[] {
 }
 
 export const TRUST_MODES: { id: Mode; label: string; means: string }[] = [
-	{ id: 'open', label: 'Open', means: 'Everything runs, but what is blocked.' },
-	{ id: 'guided', label: 'Guided', means: 'What nobody approved runs, and ssai names it until the developer trusts it.' },
-	{ id: 'locked', label: 'Locked', means: 'Only what is approved here runs.' },
+	{ id: 'open', label: 'Open', means: 'Everything runs, except what you blocked.' },
+	{ id: 'guided', label: 'Guided', means: 'Everything runs, except what you blocked. ssai names what you did not approve, until the developer trusts it.' },
+	{ id: 'locked', label: 'Locked', means: 'Only what you approve here runs. Developers can ask you for more.' },
 ];
 
 /** Where a skill comes from, in a few words. */

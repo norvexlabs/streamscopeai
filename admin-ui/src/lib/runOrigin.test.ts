@@ -7,11 +7,8 @@ describe('runOrigin', () => {
     expect(runOrigin({ kind: 'sandbox', tier: 'native', os: 'macos', assurance: 'asserted' })).toBe('Sandbox · native · macOS');
   });
 
-  it('says so when a request confirmed none', () => {
-    expect(runOrigin({ kind: 'unattested' })).toBe('Sandbox not confirmed');
-  });
-
-  it('says nothing where nothing was asked', () => {
+  it('says nothing of a request from outside one, asked or not', () => {
+    expect(runOrigin({ kind: 'unattested' })).toBeNull();
     expect(runOrigin(null)).toBeNull();
     expect(runOrigin(undefined)).toBeNull();
   });

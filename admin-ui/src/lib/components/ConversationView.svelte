@@ -11,16 +11,17 @@
   import { tagClasses } from '#lib/components/TagBadge.svelte';
   import { linkageTag, linkEvidenceLabel, linkedSessionLabel } from '#lib/colormaps/linkage.js';
   import { setSelfScoped, portalWorkspace, sessionHref } from '#lib/selfScoped.js';
-  import { auditHref } from '#lib/deeplinks.js';
+  import { requestHref } from '#lib/deeplinks.js';
   import { eventMetadata, eventRaw, eventTurn, assertNever } from '#lib/api-types.js';
   import type { LinkedSession } from '#lib/api-types.js';
   import type { components } from '#lib/generated/api-types.js';
   import { formatBytes, formatDuration, formatTokens, formatSpend, finishReasonColor, formatFinishReason } from '#lib/formatters.js';
-  import { errorCategoryColor, formatErrorCategory } from '#lib/failures.js';
+  import { errorCategoryColor, formatErrorCategory, refusalText } from '#lib/failures.js';
   import { summarizeTransforms, formatTelemetryDropped, type InjectionBlock } from '#lib/diff-utils.js';
   import { guardrailsTone } from '#lib/badges.js';
   import { m } from '#lib/paraglide/messages.js';
   import type { DiffDetail } from '#lib/components/browse/DiffPanel.svelte';
+  import { findingsOfCall, type Finding } from '#lib/findings.js';
   import Badge from '#lib/components/Badge.svelte';
   import { dedupeBadgesByCode, turnScopedBadges } from '#lib/badges.js';
   import Icon from '#lib/components/Icon.svelte';
@@ -33,6 +34,7 @@
   import ToolResultEvent from '#lib/components/events/ToolResultEvent.svelte';
   import ToolsChangedEvent from '#lib/components/events/ToolsChangedEvent.svelte';
   import FrameworkReminderEvent from '#lib/components/events/FrameworkReminderEvent.svelte';
+  import DecisionCall from '#lib/components/audit/DecisionCall.svelte';
   import MediaEvent from '#lib/components/events/MediaEvent.svelte';
   import CitationList from '#lib/components/events/CitationList.svelte';
   import StoredMedia from '#lib/components/events/StoredMedia.svelte';
@@ -78,6 +80,8 @@
     onLoadWeb?: (requestId: string) => void;
     /** The request open beside the conversation: its row is marked. */
     currentRequest?: string;
+    /** What was found in the session: each is shown on its tool call. */
+    findings?: readonly Finding[];
   }
 
   let {
@@ -93,6 +97,7 @@
     webSearches = {},
     onLoadWeb,
     currentRequest,
+    findings = [],
   }: Props = $props();
 
   let slug = $derived(page.params.slug ?? '');
@@ -358,7 +363,7 @@
                       {/if}
                     </span>
                   {/if}
-                  {#if meta.finish_reason}
+                  {#if meta.finish_reason && !(meta.error_category && meta.finish_reason === 'error')}
                     <span class="text-(--text-secondary)">&middot;</span>
                     <span
                       class="inline-flex items-center px-1.5 py-0.5 rounded-full border"
@@ -374,7 +379,7 @@
                       data-testid="turn-error"
                       class="inline-flex items-center px-1.5 py-0.5 rounded-full border"
                       style="color: {errorCategoryColor(meta.error_category)}; border-color: color-mix(in srgb, {errorCategoryColor(meta.error_category)} 30%, transparent); background-color: color-mix(in srgb, {errorCategoryColor(meta.error_category)} 8%, transparent)"
-                      title={meta.error_detail ?? undefined}
+                      title={refusalText(meta.error_detail)}
                     >
                       {formatErrorCategory(meta.error_category)}{#if meta.status_code && meta.status_code >= 400}&nbsp;{meta.status_code}{/if}
                     </span>
@@ -388,8 +393,8 @@
                 data-testid="turn-error-detail"
                 class="mx-auto mt-0.5 max-w-3xl truncate text-center text-[10px] font-mono"
                 style="color: {errorCategoryColor(meta.error_category)}"
-                title={meta.error_detail}
-              >{meta.error_detail}</p>
+                title={refusalText(meta.error_detail)}
+              >{refusalText(meta.error_detail)}</p>
             {/if}
             <!-- Sub line: stats + labels + transforms -->
             {#if meta}
@@ -726,6 +731,7 @@
               {const gs = $derived(event.guardrails ?? [])}
               <div class="flex justify-start {!event.is_new ? 'opacity-40' : ''}">
                 <div
+                  data-said={event.is_new ? 'user' : undefined}
                   class="max-w-[85%] rounded-2xl rounded-bl-md bg-(--tag-blue-bg) {gs.length > 0 ? 'border overflow-hidden' : ''}"
                   style={gs.length > 0 ? `border-color: var(--${guardrailsTone(gs)})` : ''}
                 >
@@ -843,7 +849,7 @@
              and the /tool-calls invocation feed rendering identical. -->
         {:else if event.type === 'tool_call'}
           {const spawned = $derived(spawnAnchoredChildren.byKey.get(spawnKey(event.turn, event.id)) ?? [])}
-          <ToolCallEvent {event} {showPrior} />
+          <ToolCallEvent {event} {showPrior} findings={event.is_new === false ? [] : findingsOfCall(findings, turnMetadata.get(event.turn ?? -1)?.request_id, event.id)} />
           <!-- Child sessions spawned by THIS exact call — anchored precisely,
                not just at the turn boundary. -->
           {#if spawned.length > 0}
@@ -915,7 +921,7 @@
               </span>
             {/if}
             <a
-              href={selfScoped ? undefined : scopeHref(slug, page.url.pathname, auditHref({ kind: 'web', request_id: event.request_id }))}
+              href={selfScoped ? undefined : scopeHref(slug, page.url.pathname, requestHref(event.request_id))}
               class="ml-auto pr-2 text-(--accent) hover:underline"
               onclick={(e) => e.stopPropagation()}
             >
@@ -975,6 +981,9 @@
           {const moutput = $derived(firstTextBlock(mcall?.output))}
           {const req_blob = $derived(firstBlobRef(mcall?.input))}
           {const resp_blob = $derived(firstBlobRef(mcall?.output))}
+          {#if mcall?.endpoint === 'decision'}
+            <div class="rounded-lg border border-(--border) p-4"><DecisionCall call={mcall} /></div>
+          {:else}
           <div class="flex justify-start">
             <div class="max-w-[85%] rounded-2xl rounded-bl-md px-4 py-3 bg-(--tag-blue-bg)">
               <div class="flex items-center gap-2 mb-1">
@@ -1062,6 +1071,7 @@
               {/if}
             </div>
           </div>
+          {/if}
         {:else}
           <!-- Exhaustiveness guard: every ConversationEvent.type is handled
                above. A new variant (regen after a Rust enum change) narrows

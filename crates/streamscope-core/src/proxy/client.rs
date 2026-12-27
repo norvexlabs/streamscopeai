@@ -153,8 +153,11 @@ impl InFlight {
 /// x-client-ip / x-authenticated-*) and engine control headers a client could
 /// use to jump the queue (vLLM's `X-Vllm-Priority`, `X-data-parallel-rank`)
 /// never reach a provider. The account headers travel by their own rule
-/// ([`OPENAI_ACCOUNT_HEADERS`]).
-const FORWARDED_CLIENT_HEADERS: &[&str] = &["x-request-id"];
+/// ([`OPENAI_ACCOUNT_HEADERS`]). The last two ask a decision model
+/// (docs.typesafe.ai) to read images, and a text over its recommended length:
+/// without them it refuses such a request.
+const FORWARDED_CLIENT_HEADERS: &[&str] =
+    &["x-request-id", "typesafe-danger-zone-images", "typesafe-danger-zone-long-context"];
 
 /// Where an upstream request goes, and how it is carried there.
 ///

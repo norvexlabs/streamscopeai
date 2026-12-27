@@ -250,6 +250,13 @@ pub(crate) fn header() -> SessionExportHeader {
             started_at: None,
             ended_at: None,
         },
+        finding: None,
+        flag: Some(crate::routes::session_flag::SessionFlag {
+            level: streamscope_core::audit::FindingLevel::Major,
+            note: Some(said()),
+            by: Some("alice@corp.example".into()),
+            at: chrono::DateTime::UNIX_EPOCH,
+        }),
         alert_level: Some("major".into()),
         alert_expert_axis: None,
         alert_note: Some(said()),

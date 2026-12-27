@@ -17,6 +17,7 @@ use utoipa::ToSchema;
 use super::key_lifecycle::{DeletionResponse, DryRunQuery};
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery, TotalPage};
 use crate::db::tenant::{Scoped, TenantConn};
+use streamscope_core::config::model_map::ModelKind;
 use streamscope_core::config::upstream_transport::UpstreamTransport;
 use streamscope_core::proxy::routing::ModelCapabilities as Caps;
 
@@ -366,6 +367,8 @@ async fn route_list_items(db: &mut TenantConn, provider_id: Uuid, rows: Vec<Rout
 
 #[derive(sqlx::FromRow)]
 struct RouteRow {
+    #[sqlx(default)]
+    upstream_api_format: Option<String>,
     id: Uuid,
     provider_id: Uuid,
     alias: String,
@@ -425,6 +428,8 @@ struct RouteRow {
 
 impl From<RouteRow> for RouteResponse {
     fn from(row: RouteRow) -> Self {
+        // The chat baseline is nothing to assume of a decision model.
+        let talks = ModelKind::of(row.upstream_api_format.as_deref()) == ModelKind::General;
         Self {
             id: row.id,
             provider_id: row.provider_id,
@@ -448,16 +453,16 @@ impl From<RouteRow> for RouteResponse {
             qos_class_ids: row.qos_class_ids,
             // Resolved capabilities: NULL falls back to the standard text-LLM
             // baseline — the SAME constants the proxy resolves with.
-            resolved_supports_vision: row.resolved_supports_vision.unwrap_or(Caps::DEFAULT_VISION),
-            resolved_supports_reasoning: row.resolved_supports_reasoning.unwrap_or(Caps::DEFAULT_REASONING),
-            resolved_supports_function_calling: row.resolved_supports_function_calling.unwrap_or(Caps::DEFAULT_FUNCTION_CALLING),
-            resolved_supports_caching: row.resolved_supports_caching.unwrap_or(Caps::DEFAULT_CACHING),
-            resolved_supports_audio_input: row.resolved_supports_audio_input.unwrap_or(Caps::DEFAULT_AUDIO_INPUT),
-            resolved_supports_audio_output: row.resolved_supports_audio_output.unwrap_or(Caps::DEFAULT_AUDIO_OUTPUT),
-            resolved_supports_video_input: row.resolved_supports_video_input.unwrap_or(Caps::DEFAULT_VIDEO_INPUT),
-            resolved_supports_pdf_input: row.resolved_supports_pdf_input.unwrap_or(Caps::DEFAULT_PDF_INPUT),
-            resolved_supports_response_schema: row.resolved_supports_response_schema.unwrap_or(Caps::DEFAULT_RESPONSE_SCHEMA),
-            resolved_supports_system_messages: row.resolved_supports_system_messages.unwrap_or(Caps::DEFAULT_SYSTEM_MESSAGES),
+            resolved_supports_vision: row.resolved_supports_vision.unwrap_or(talks && Caps::DEFAULT_VISION),
+            resolved_supports_reasoning: row.resolved_supports_reasoning.unwrap_or(talks && Caps::DEFAULT_REASONING),
+            resolved_supports_function_calling: row.resolved_supports_function_calling.unwrap_or(talks && Caps::DEFAULT_FUNCTION_CALLING),
+            resolved_supports_caching: row.resolved_supports_caching.unwrap_or(talks && Caps::DEFAULT_CACHING),
+            resolved_supports_audio_input: row.resolved_supports_audio_input.unwrap_or(talks && Caps::DEFAULT_AUDIO_INPUT),
+            resolved_supports_audio_output: row.resolved_supports_audio_output.unwrap_or(talks && Caps::DEFAULT_AUDIO_OUTPUT),
+            resolved_supports_video_input: row.resolved_supports_video_input.unwrap_or(talks && Caps::DEFAULT_VIDEO_INPUT),
+            resolved_supports_pdf_input: row.resolved_supports_pdf_input.unwrap_or(talks && Caps::DEFAULT_PDF_INPUT),
+            resolved_supports_response_schema: row.resolved_supports_response_schema.unwrap_or(talks && Caps::DEFAULT_RESPONSE_SCHEMA),
+            resolved_supports_system_messages: row.resolved_supports_system_messages.unwrap_or(talks && Caps::DEFAULT_SYSTEM_MESSAGES),
             resolved_context_window: row.resolved_context_window,
             resolved_max_output_tokens: row.resolved_max_output_tokens,
             auto_synced: row.auto_synced,
@@ -485,6 +490,7 @@ const ROUTE_SELECT_TEMPLATE: &str = concat!(r#"
            r.preset_id, pr.name as preset_name,
            r.cache_preset_id, cachep.name as cache_preset_name,
            COALESCE(m.model_type, 'text') as model_type,
+           COALESCE(m.upstream_api_format, s.upstream_api_format) as upstream_api_format,
            r.tags, r.default_for_tags,
            COALESCE((SELECT array_agg(cs.slot ORDER BY cs.slot) FROM route_client_slots cs
                      WHERE cs.tenant_id = r.tenant_id AND cs.route_id = r.id), '{}') as client_slots,

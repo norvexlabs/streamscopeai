@@ -372,10 +372,9 @@ pub struct GuardrailStepDiff {
     /// had no detector to ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detector: Option<String>,
-    /// Which of the organisation's own questions it was read for, by the name it
-    /// had then. `None` on every other check.
+    /// Which of the organisation's experts read it, by the name it had then. `None` on every other check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub question: Option<String>,
+    pub expert: Option<String>,
     /// Pipeline phase the scan ran in (the web fold-back is `response`).
     pub phase: crate::audit::Phase,
     /// What was scanned — the fetched URL or the search query, truncated; on a
@@ -383,7 +382,7 @@ pub struct GuardrailStepDiff {
     /// (`choices[1]`, `candidates[1]`); on a tool call's arguments, the tool.
     pub target: String,
     /// Finding category as classified: prompt injection, personal information,
-    /// or `policy` for a question of the organisation's own.
+    /// or `policy` for what an expert found.
     /// `None` on a no-verdict step (a detector `Error` / incomplete scan) — there
     /// is no classification to report; the paired `error` reason describes why.
     #[serde(default, skip_serializing_if = "Option::is_none")]

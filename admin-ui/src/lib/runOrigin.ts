@@ -17,11 +17,10 @@ export function runSandbox(attestation: Attestation | null | undefined): { conta
   };
 }
 
-/** Where a request was sent from, in words; `null` where nothing was asked.
+/** The sandbox a request was sent from, in words; `null` for any other request.
  *  A value this build does not know is shown as it is stored. */
 export function runOrigin(attestation: Attestation | null | undefined): string | null {
-  if (!attestation) return null;
-  if (attestation.kind === 'unattested') return m.audit_run_outside();
+  if (attestation?.kind !== 'sandbox') return null;
   return m.audit_run_sandbox({
     tier: TIERS[attestation.tier] ?? attestation.tier,
     os: SYSTEMS[attestation.os] ?? attestation.os,

@@ -2205,7 +2205,7 @@ impl ResponsePipeline {
                 &ws_enforced,
                 &guardrail_inputs,
                 crate::guardrail::GuardrailSurface::WebFetch,
-                crate::guardrail::Reader { tenant: self.meta.tenant_id, user: self.meta.user_id },
+                &self.meta.reader,
             )
             .await;
 
@@ -2647,7 +2647,7 @@ impl ResponsePipeline {
                 &ws_observed,
                 &guardrail_inputs,
                 crate::guardrail::GuardrailSurface::WebFetch,
-                crate::guardrail::Reader { tenant: self.meta.tenant_id, user: self.meta.user_id },
+                &self.meta.reader,
             );
             let (forward_outcome, guardrail_outcome) = tokio::join!(forward_arm, guardrail_arm);
             // On the row whether or not a block accumulator runs.
@@ -3384,7 +3384,7 @@ impl ResponsePipeline {
                     &ws_enforced,
                     &guardrail_inputs,
                     crate::guardrail::GuardrailSurface::WebFetch,
-                    crate::guardrail::Reader { tenant: self.meta.tenant_id, user: self.meta.user_id },
+                    &self.meta.reader,
                 )
                 .await;
                 if let Some(eo) = &guardrail_enforce_outcome {
@@ -3667,7 +3667,7 @@ impl ResponsePipeline {
                     &ws_observed,
                     &guardrail_inputs,
                     crate::guardrail::GuardrailSurface::WebFetch,
-                    crate::guardrail::Reader { tenant: self.meta.tenant_id, user: self.meta.user_id },
+                    &self.meta.reader,
                 );
                 let (forward_outcome, guardrail_outcome) =
                     tokio::join!(forward_arm, guardrail_arm);
@@ -5675,7 +5675,44 @@ pub async fn finalize_audit(
     }
     // Last: the row may still wait for the guardrail, on a task of its own.
     let scan = meta.inbound_scan.as_ref().and_then(|scan| scan.take());
+    let judging = judge_calls(transform_state, meta, tenant_config);
+    let scan = match judging {
+        Some(judging) => Some(crate::pipeline::inbound_scan::Scan::judging(scan, judging)),
+        None => scan,
+    };
     crate::proxy::late_row::send(state, audit, scan).await;
+}
+
+/// Start judging the calls of this answer that the client is to run, when the
+/// workspace asks for it: not one tool policy took away, not one the provider or
+/// the gateway ran.
+fn judge_calls(
+    ts: &TransformState,
+    meta: &RequestMeta,
+    tenant_config: &crate::config::TenantConfig,
+) -> Option<crate::pipeline::inbound_scan::Judging> {
+    use crate::guardrail::call_check::{touches_nothing, ProposedCall};
+    let check = tenant_config.effective_guardrail(meta.workspace_id).tool_calls()?;
+    let client_calls = ts.accumulated_tool_calls.iter().filter(|call| !call.server_tool).enumerate();
+    let taken_away = |place: usize, id: &str| {
+        ts.response_blocked_tools.iter().filter(|blocked| !blocked.not_applied).any(|blocked| match &blocked.tool_use_id {
+            Some(blocked_id) if !blocked_id.is_empty() => blocked_id == id,
+            _ => blocked.call_index.is_some_and(|at| usize::try_from(at) == Ok(place)),
+        })
+    };
+    let calls: Vec<ProposedCall> = client_calls
+        .filter(|(place, call)| !taken_away(*place, &call.id) && !touches_nothing(&call.function_name))
+        .map(|(place, call)| ProposedCall {
+            index: place,
+            id: call.id.clone(),
+            tool: call.function_name.clone(),
+            // A call with no argument may carry none at all.
+            incomplete: !call.arguments.trim().is_empty() && serde_json::from_str::<serde::de::IgnoredAny>(&call.arguments).is_err(),
+            arguments: call.arguments.clone(),
+        })
+        .collect();
+    let budgets = crate::proxy::request_memory::RequestMemory::beside(false);
+    (!calls.is_empty()).then(|| crate::pipeline::inbound_scan::Judging::start(&budgets, check, meta.reader.clone(), meta.user_words.clone(), calls))
 }
 
 /// The input a client that left before the provider counted anything is
@@ -9805,7 +9842,7 @@ pub fn assemble_audit_record(
             || state.answer_refused()
         {
             Some(state.full_response_content())
-        } else if let Some(err_msg) = &state.error_message {
+        } else if let Some(err_msg) = state.error_message.as_ref().filter(|_| state.refused.is_none()) {
             let code_str = state
                 .error_code
                 .as_deref()
@@ -9929,6 +9966,7 @@ pub fn assemble_audit_record(
         message_blobs: Vec::new(),
         buffered_blobs: Vec::new(),
         chat_media_summary: None,
+        expert_results: meta.reader.results().clone(),
         // Set at the record's hand-off to the audit channel.
         request_memory: None,
     };

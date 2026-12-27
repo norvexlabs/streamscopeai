@@ -37,8 +37,8 @@ use serde_json::{Value, json};
 use streamscope_core::audit::{AuditBadge, BadgeBuilder};
 use streamscope_core::proxy::content::GuardrailStepDiff;
 use streamscope_core::guardrail::{
-    CheckOutcome, Checkpoint, GuardrailInput, GuardrailSettings, GuardrailSurface, INCOMPLETE_SCAN_REASON, InjectionCheck, Reader,
-    ToolReading, by_mode, run_checks, unread_notice,
+    CheckOutcome, Checkpoint, ExpertResult, ExpertResults, GuardrailInput, GuardrailSettings, GuardrailSurface, INCOMPLETE_SCAN_REASON, InjectionCheck, Reader,
+    ToolReading, Unchecked, by_mode, run_checks, unread_notice,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -59,14 +59,31 @@ pub(super) struct Guard {
 pub(super) struct Found {
     pub(super) badges: Vec<AuditBadge>,
     /// Which entry of a list was found, by its name; in an answer that is no
-    /// list, which of the organisation's questions found it. An answer read for
-    /// prompt injection alone has a badge alone.
+    /// list, which expert found it. An answer read for prompt injection alone has
+    /// a badge alone.
     pub(super) steps: Vec<GuardrailStepDiff>,
+    /// What each expert said of each text, a clean one too.
+    pub(super) experts: ExpertResults,
+}
+
+impl Found {
+    fn is_empty(&self) -> bool {
+        self.badges.is_empty() && self.experts.is_empty()
+    }
+
+    /// Both, as one row's.
+    fn and(self, other: Self) -> Self {
+        let mut badges = BadgeBuilder::new();
+        self.badges.into_iter().chain(other.badges).for_each(|b| badges.add(b));
+        let experts = ExpertResults::default();
+        [&self.experts, &other.experts].into_iter().for_each(|said| experts.join(said));
+        Self { badges: badges.finish(), steps: self.steps.into_iter().chain(other.steps).collect(), experts }
+    }
 }
 
 impl From<Vec<AuditBadge>> for Found {
     fn from(badges: Vec<AuditBadge>) -> Self {
-        Self { badges, steps: Vec::new() }
+        Self { badges, ..Self::default() }
     }
 }
 
@@ -75,7 +92,40 @@ pub(super) enum Screening {
     /// Settled: what its row carries.
     Done(Found),
     /// The verdict is still to come; the answer does not wait for it.
-    Underway(tokio::task::JoinHandle<Found>),
+    Underway(Reading),
+}
+
+/// A reading that runs, and what the row says of it should it not end.
+pub(super) struct Reading {
+    task: tokio::task::JoinHandle<Found>,
+    /// What the experts of each of its parts have said so far, and what they
+    /// were to say.
+    experts: Vec<(ExpertResults, Vec<ExpertResult>)>,
+    /// Whether a detector takes part: a guardrail badge is a detector's.
+    detects: bool,
+    /// What was settled before it, which the row keeps.
+    settled: (Vec<AuditBadge>, Vec<GuardrailStepDiff>),
+}
+
+impl Reading {
+    /// The row leaves without what the reading was still to say.
+    fn cut(parts: Vec<(ExpertResults, Vec<ExpertResult>)>, detects: bool, settled: (Vec<AuditBadge>, Vec<GuardrailStepDiff>), reason: &str) -> Found {
+        let experts = ExpertResults::default();
+        for (said, unread) in parts {
+            said.complete(unread);
+            experts.join(&said);
+        }
+        let (badges, steps) = settled;
+        let error = AuditBadge::GuardrailError { reason: reason.to_string(), withheld: false };
+        Found { badges: badges.into_iter().chain(detects.then_some(error)).collect(), steps, experts }
+    }
+}
+
+impl From<tokio::task::JoinHandle<Found>> for Reading {
+    /// One that no expert takes part in.
+    fn from(task: tokio::task::JoinHandle<Found>) -> Self {
+        Self { task, experts: Vec::new(), detects: true, settled: Default::default() }
+    }
 }
 
 impl Screening {
@@ -99,22 +149,22 @@ impl Screening {
     /// What the row says, once the texts are read. A reading that did not
     /// finish is said to be one.
     pub(super) async fn said(self) -> Found {
-        match self {
-            Self::Done(said) => said,
-            Self::Underway(reading) => reading.await.unwrap_or_else(|e| {
-                tracing::error!(error = %e, "the guardrail's reading of an MCP answer did not finish");
-                vec![AuditBadge::GuardrailError { reason: "transport".to_string(), withheld: false }].into()
-            }),
-        }
+        self.said_by(&CancellationToken::new()).await
     }
 
     /// [`Self::said`], waited for until `due`: a process that stops writes its
     /// rows with what is known.
     pub(super) async fn said_by(self, due: &CancellationToken) -> Found {
-        tokio::select! {
-            biased;
-            said = self.said() => said,
-            () = due.cancelled() => vec![AuditBadge::GuardrailError { reason: "timeout".to_string(), withheld: false }].into(),
+        match self {
+            Self::Done(said) => said,
+            Self::Underway(Reading { task, experts, detects, settled }) => tokio::select! {
+                biased;
+                said = task => said.unwrap_or_else(|e| {
+                    tracing::error!(error = %e, "the guardrail's reading of an MCP answer did not finish");
+                    Reading::cut(experts, detects, settled, "transport")
+                }),
+                () = due.cancelled() => Reading::cut(experts, detects, settled, "timeout"),
+            },
         }
     }
 }
@@ -199,8 +249,15 @@ impl Guard {
     /// screened, and what to say in its place when that withholds it.
     pub(super) fn unreadable(&self) -> (Screening, Option<&'static str>) {
         let withheld = self.enforced.iter().any(InjectionCheck::withholds_unread);
-        let badge = AuditBadge::GuardrailError { reason: INCOMPLETE_SCAN_REASON.to_string(), withheld };
-        (Screening::Done(vec![badge].into()), withheld.then(unread_notice))
+        let checks = || self.enforced.iter().chain(&self.observed);
+        // A badge is a detector's; an expert's own result says the same of it.
+        let badge = checks().any(|check| check.expert().is_none()).then(|| AuditBadge::GuardrailError {
+            reason: INCOMPLETE_SCAN_REASON.to_string(),
+            withheld: self.enforced.iter().any(|check| check.expert().is_none() && check.withholds_unread()),
+        });
+        let experts = ExpertResults::default();
+        checks().filter_map(|check| check.unread(Unchecked::Incomplete)).for_each(|result| experts.add(result));
+        (Screening::Done(Found { badges: badge.into_iter().collect(), steps: Vec::new(), experts }), withheld.then(unread_notice))
     }
 
     /// Read `texts`: what is left to do, and which of them enforce withholds,
@@ -215,52 +272,56 @@ impl Guard {
         if inputs.is_empty() {
             return (Screening::nothing(), Vec::new());
         }
-        let reader = self.reader;
+        let reader = self.reader.apart();
         let twin = twin.map(|twin| {
             let kinds = self.enforced.iter().chain(&self.observed).map(InjectionCheck::kind);
-            Arc::new(ToolReading::announce(reader, &twin, kinds))
+            Arc::new(ToolReading::announce(&reader, &twin, kinds))
         });
         // What an answer's row says of it, once `checks` read it.
-        let row = move |checks: &[InjectionCheck], twin: Option<Arc<ToolReading>>, outcome: &mut CheckOutcome| {
+        let row = |checks: &[InjectionCheck], twin: Option<Arc<ToolReading>>, outcome: &mut CheckOutcome, reader: &Reader| {
             if let Some(twin) = twin {
                 for kind in checks.iter().map(InjectionCheck::kind) {
                     twin.settle(kind, outcome.found.iter().any(|(_, found)| *found == kind));
                 }
             }
-            Found { badges: std::mem::take(&mut outcome.badges), steps: told(checks, std::mem::take(&mut outcome.steps)) }
+            Found { badges: std::mem::take(&mut outcome.badges), steps: told(checks, std::mem::take(&mut outcome.steps)), experts: reader.results().clone() }
         };
         // Beside those that are waited for: neither takes time from the other.
         let inputs = Arc::new(inputs);
         let observing = if self.observed.is_empty() {
             Screening::nothing()
         } else {
-            let (checks, inputs, twin) = (self.observed.clone(), inputs.clone(), twin.clone());
-            Screening::Underway(tokio::spawn(async move {
-                let outcome = run_checks(&checks, &inputs, GuardrailSurface::McpResult, reader).await;
+            let (checks, inputs, twin, reader) = (self.observed.clone(), inputs.clone(), twin.clone(), reader.apart());
+            let to_read = |check: &InjectionCheck| check.unread(Unchecked::Timeout).map(|r| (0..).take(inputs.len()).map(move |item| ExpertResult { item, ..r.clone() }));
+            let unread = checks.iter().filter_map(to_read).flatten().collect();
+            let experts = reader.results().clone();
+            let detects = checks.iter().any(|check| check.expert().is_none());
+            let task = tokio::spawn(async move {
+                let outcome = run_checks(&checks, &inputs, GuardrailSurface::McpResult, &reader).await;
                 drop(behind);
-                outcome.map(|mut outcome| row(&checks, twin, &mut outcome)).unwrap_or_default()
-            }))
+                outcome.map(|mut outcome| row(&checks, twin, &mut outcome, &reader)).unwrap_or_default()
+            });
+            Screening::Underway(Reading { task, experts: vec![(experts, unread)], detects, settled: Default::default() })
         };
-        let Some(mut outcome) = run_checks(&self.enforced, &inputs, GuardrailSurface::McpResult, reader).await else {
+        let Some(mut outcome) = run_checks(&self.enforced, &inputs, GuardrailSurface::McpResult, &reader).await else {
             return (observing, Vec::new());
         };
-        let found = row(&self.enforced, twin, &mut outcome);
+        let found = row(&self.enforced, twin, &mut outcome, &reader);
         let withheld = (0..texts.len()).filter_map(|i| Some((i, outcome.strips.get(&i.to_string())?.clone()))).collect();
         (Screening::Done(found).and(observing), withheld)
     }
 }
 
-/// The steps an answer's row has beside its badges: with one of the
-/// organisation's questions among `checks`, a badge does not say which found
-/// it. An answer is many texts, and a row says once what was found in it.
+/// The steps an answer's row has beside its badges: with an
+/// expert among `checks`, a badge does not say which found it. An answer is many texts, and a row says once what was found in it.
 fn told(checks: &[InjectionCheck], steps: Vec<GuardrailStepDiff>) -> Vec<GuardrailStepDiff> {
-    if checks.iter().all(|check| !check.is_question()) {
+    if checks.iter().all(|check| check.expert().is_none()) {
         return Vec::new();
     }
     let mut told: Vec<GuardrailStepDiff> = Vec::new();
     for step in steps {
         let said = told.iter_mut().find(|t| {
-            (&t.question, t.category, &t.outcome, &t.error) == (&step.question, step.category, &step.outcome, &step.error)
+            (&t.expert, t.category, &t.outcome, &t.error) == (&step.expert, step.category, &step.outcome, &step.error)
         });
         match said {
             Some(said) if step.confidence > said.confidence => said.confidence = step.confidence,
@@ -276,13 +337,28 @@ impl Screening {
     pub(super) fn and(self, other: Self) -> Self {
         async fn both(one: Screening, other: Screening) -> Found {
             let (one, other) = (one.said().await, other.said().await);
-            let mut badges = BadgeBuilder::new();
-            one.badges.into_iter().chain(other.badges).for_each(|b| badges.add(b));
-            Found { badges: badges.finish(), steps: one.steps.into_iter().chain(other.steps).collect() }
+            one.and(other)
         }
         match (self, other) {
-            (Self::Done(none), one) | (one, Self::Done(none)) if none.badges.is_empty() => one,
-            (one, other) => Self::Underway(tokio::spawn(both(one, other))),
+            (Self::Done(one), Self::Done(other)) => Self::Done(one.and(other)),
+            (Self::Done(none), one) | (one, Self::Done(none)) if none.is_empty() => one,
+            (one, other) => {
+                let heard = |of: &Self| match of {
+                    Self::Done(said) => vec![(said.experts.clone(), Vec::new())],
+                    Self::Underway(reading) => reading.experts.clone(),
+                };
+                let experts = heard(&one).into_iter().chain(heard(&other)).collect();
+                let settled = |of: &Self| match of {
+                    Self::Done(said) => (said.badges.clone(), said.steps.clone()),
+                    Self::Underway(reading) => reading.settled.clone(),
+                };
+                let (mut badges, mut steps) = settled(&one);
+                let more = settled(&other);
+                badges.extend(more.0);
+                steps.extend(more.1);
+                let detects = [&one, &other].iter().any(|of| matches!(of, Self::Underway(reading) if reading.detects));
+                Self::Underway(Reading { task: tokio::spawn(both(one, other)), experts, detects, settled: (badges, steps) })
+            }
         }
     }
 }
@@ -300,6 +376,7 @@ pub(super) struct StreamScreen {
     underway: VecDeque<Screening>,
     badges: BadgeBuilder,
     steps: Vec<GuardrailStepDiff>,
+    experts: ExpertResults,
     /// The first result withheld, as the server sent it.
     pub(super) withheld: Option<Value>,
     /// What to tell a client whose answer never came because it could not be
@@ -318,7 +395,7 @@ pub(super) enum Event {
 
 impl StreamScreen {
     pub(super) fn new(guard: Guard) -> Self {
-        Self { guard, underway: VecDeque::new(), badges: BadgeBuilder::new(), steps: Vec::new(), withheld: None, unread: None }
+        Self { guard, underway: VecDeque::new(), badges: BadgeBuilder::new(), steps: Vec::new(), experts: ExpertResults::default(), withheld: None, unread: None }
     }
 
     /// Screen an event: every response it carries, as which one a client reads
@@ -375,6 +452,7 @@ impl StreamScreen {
         said.badges.into_iter().for_each(|b| self.badges.add(b));
         let room = MOST_STEPS.saturating_sub(self.steps.len());
         self.steps.extend(said.steps.into_iter().take(room));
+        self.experts.join(&said.experts);
     }
 
     pub(super) fn unread(&self) -> Option<&'static str> {
@@ -392,7 +470,7 @@ impl StreamScreen {
             let said = screening.said_by(due).await;
             self.add(said);
         }
-        Found { badges: self.badges.finish(), steps: self.steps }
+        Found { badges: self.badges.finish(), steps: self.steps, experts: self.experts }
     }
 }
 
@@ -567,7 +645,8 @@ fn unspoken(result: &Value) -> Option<String> {
 pub(super) mod tests {
     use super::*;
     use streamscope_core::guardrail::checks::{CHECKS, GuardrailProfileOwn, Place, StoredCheck, settle};
-    use streamscope_core::guardrail::{CheckKind, CheckMode, Detectors, GuardrailFailMode, GuardrailFlags, StoredDetector};
+    use streamscope_core::proxy::decide::Decided;
+    use streamscope_core::guardrail::{CheckKind, CheckMode, Detectors, ExpertAction, GuardrailFailMode, Judge, GuardrailFlags, StoredDetector};
 
     fn read(result: Value, scope: McpScope) -> Vec<String> {
         texts(&result, scope).into_iter().map(|t| t.text).collect()
@@ -657,7 +736,7 @@ pub(super) mod tests {
     }
 
     pub(in crate::mcp) fn someone() -> Reader {
-        Reader { tenant: uuid::Uuid::new_v4(), user: uuid::Uuid::new_v4() }
+        Reader::new(uuid::Uuid::new_v4(), uuid::Uuid::new_v4())
     }
 
     #[tokio::test]
@@ -797,11 +876,18 @@ pub(super) mod tests {
         assert!(matches!(&screening.said().await.badges[..], [AuditBadge::GuardrailError { .. }]));
     }
 
-    /// An enforced question and an observed injection check: the answer is
-    /// withheld at once, and the row says what each did, which question it was.
-    #[tokio::test]
-    async fn a_question_is_named_on_the_row() {
-        let question = CheckKind::Question(uuid::Uuid::from_u128(7));
+    /// The answers' texts read by one expert, asked of the model `decider`.
+    fn read_by_an_expert(mode: CheckMode) -> GuardrailSettings {
+        let stored = streamscope_core::guardrail::StoredExpert {
+            id: uuid::Uuid::from_u128(7),
+            name: "Billing".to_string(),
+            kind: "noul".to_string(),
+            instructions: "Is it billing?".to_string(),
+            criteria: None,
+            counts: None,
+            flag_from: 0.5, level: streamscope_core::audit::FindingLevel::Major,
+            model: Some("decider".to_string()),
+        };
         let row = |kind: CheckKind, mode| StoredCheck {
             check: Checkpoint::McpResults.as_str().to_string(),
             kind: kind.as_str().to_string(),
@@ -810,31 +896,117 @@ pub(super) mod tests {
             locked: false,
             steps: vec![],
         };
-        let checks = vec![row(question, CheckMode::Enforce), row(CheckKind::Injection, CheckMode::Observe)];
+        let checks = vec![row(CheckKind::Expert(stored.id), mode), row(CheckKind::Injection, CheckMode::Observe)];
         let policy = settle(Some(&GuardrailProfileOwn { checks, ..Default::default() }), None, Place::Standalone);
-        let stored = streamscope_core::decision::StoredQuestion {
-            id: uuid::Uuid::from_u128(7),
-            name: "Billing".to_string(),
-            kind: "noul".to_string(),
-            instructions: "Is it billing?".to_string(),
-            criteria: None,
-            counts: None,
-        };
-        // It names no detector, so nobody can answer it; and the tenant has none.
-        let detectors = Detectors::open(&[], None).with_questions(&[stored]);
-        let settings = GuardrailSettings::resolve(&GuardrailFlags::default(), &policy, &detectors);
-        let guard = Guard::of(&settings, someone(), McpScope::ToolCall, false).unwrap();
-        assert_eq!((guard.enforced.len(), guard.observed.len()), (1, 0));
-        let mut result = json!({ "content": [
+        // The tenant has no detector: nothing is read for prompt injection.
+        let detectors = Detectors::open(&[], None).with_experts(&[stored]);
+        GuardrailSettings::resolve(&GuardrailFlags::default(), &policy, &detectors)
+    }
+
+    /// Says 0.9 of a text with "billing" in it and 0.1 of any other, in no time or
+    /// never.
+    struct Billing {
+        answers: bool,
+    }
+
+    impl Judge for Billing {
+        fn ask<'a>(
+            &'a self,
+            _: &'a str,
+            questions: &'a [&'a streamscope_core::decision::Wording],
+            text: &'a str,
+            _: std::time::Duration,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Decided> + Send + 'a>> {
+            let says = if text.contains("billing") { 0.9 } else { 0.1 };
+            let reading = streamscope_core::decision::Reading { probability: says, each: Vec::new(), model: None, input_tokens: None };
+            Box::pin(async move {
+                if !self.answers {
+                    std::future::pending::<()>().await;
+                }
+                Decided { readings: Ok(questions.iter().map(|_| Ok(reading.clone())).collect()), row: None, cost: 0.0, unpriced: false }
+            })
+        }
+
+        fn served_by(&self, _: &str) -> String {
+            String::new()
+        }
+    }
+
+    fn asking(answers: bool) -> Reader {
+        someone().asking(Arc::new(Billing { answers }), ExpertResults::default())
+    }
+
+    fn two_texts() -> Value {
+        json!({ "content": [
             { "type": "text", "text": "rows" },
-            { "type": "resource", "resource": { "uri": "f:///a", "text": "a file" } },
-        ] });
+            { "type": "resource", "resource": { "uri": "f:///a", "text": "a billing file" } },
+        ] })
+    }
+
+    /// The row says what each expert said of each text, and which one found
+    /// something.
+    #[tokio::test]
+    async fn an_expert_is_named_on_the_row() {
+        let settings = read_by_an_expert(CheckMode::Enforce);
+        let guard = Guard::of(&settings, asking(true), McpScope::ToolCall, false).unwrap();
+        assert_eq!((guard.enforced.len(), guard.observed.len()), (1, 0));
+        let mut result = two_texts();
         let (screening, original) = guard.screen(&mut result, None).await;
         assert!(original.is_some() && result["isError"] == true);
         let said = screening.said().await;
-        let [step] = &said.steps[..] else { panic!("two texts, one step: {:?}", said.steps) };
-        assert_eq!((step.question.as_deref(), step.error.as_deref()), (Some("Billing"), Some("settings")));
-        assert!(matches!(&said.badges[..], [AuditBadge::GuardrailError { withheld: true, .. }]), "{:?}", said.badges);
+        let [step] = &said.steps[..] else { panic!("one finding, one step: {:?}", said.steps) };
+        assert_eq!(step.expert.as_deref(), Some("Billing"));
+        let of = |said: &Found| said.experts.all().iter().map(|r| (r.item, r.probability, r.unchecked, r.action)).collect::<Vec<_>>();
+        assert_eq!(of(&said), [(0, Some(0.1), None, ExpertAction::Passed), (1, Some(0.9), None, ExpertAction::Replaced)]);
+
+        // A clean answer has no badge, and its row says who read it.
+        let mut clean = json!({ "content": [{ "type": "text", "text": "rows" }] });
+        let (screening, original) = guard.screen(&mut clean, None).await;
+        let (error, _) = guard.screen_error(&mut json!({ "code": 1, "message": "no such file" })).await;
+        let said = screening.and(error).said().await;
+        assert!(original.is_none() && said.badges.is_empty());
+        assert_eq!(of(&said).iter().map(|r| (r.0, r.3)).collect::<Vec<_>>(), [(0, ExpertAction::Passed), (1, ExpertAction::Passed)]);
+
+        // Nobody to ask: withheld, once on the row for each text. The expert's own
+        // result tells it: no badge does.
+        let guard = Guard::of(&settings, someone(), McpScope::ToolCall, false).unwrap();
+        let (screening, original) = guard.screen(&mut two_texts(), None).await;
+        let said = screening.said().await;
+        assert!(original.is_some() && said.badges.is_empty());
+        assert_eq!(said.steps.len(), 1, "two texts, one step");
+        assert_eq!(of(&said), [0, 1].map(|item| (item, None, Some(Unchecked::NoAccess), ExpertAction::Replaced)));
+        let (screening, notice) = guard.unreadable();
+        let said = screening.said().await;
+        assert!(notice.is_some() && said.badges.is_empty(), "{:?}", said.badges);
+        assert_eq!(of(&said), [(0, None, Some(Unchecked::Incomplete), ExpertAction::Replaced)]);
+    }
+
+    /// A row that leaves before an observing expert answered says it was to read.
+    #[tokio::test]
+    async fn a_row_that_leaves_first_says_what_was_not_read() {
+        let guard = Guard::of(&read_by_an_expert(CheckMode::Observe), asking(false), McpScope::ToolCall, false).unwrap();
+        let (screening, _) = guard.screen(&mut two_texts(), None).await;
+        let due = CancellationToken::new();
+        due.cancel();
+        let said = screening.and(guard.unreadable().0).said_by(&due).await;
+        assert!(said.badges.is_empty(), "no detector was to read: {:?}", said.badges);
+        let of: Vec<_> = said.experts.all().iter().map(|r| (r.item, r.unchecked, r.action)).collect();
+        let not = |item, why| (item, Some(why), ExpertAction::NotChecked);
+        assert_eq!(of, [not(0, Unchecked::Timeout), not(1, Unchecked::Timeout), not(2, Unchecked::Incomplete)]);
+    }
+
+    /// A row that leaves first keeps what a detector had said, and says of a
+    /// detector still reading that it did not end.
+    #[tokio::test]
+    async fn a_row_that_leaves_first_keeps_what_was_settled() {
+        let error = |reason: &str| AuditBadge::GuardrailError { reason: reason.to_string(), withheld: true };
+        let due = CancellationToken::new();
+        due.cancel();
+        let settled = || Screening::Done(Found::from(vec![error("before")]));
+        let endless = |detects| Screening::Underway(Reading { detects, ..Reading::from(tokio::spawn(std::future::pending())) });
+        let late = AuditBadge::GuardrailError { reason: "timeout".to_string(), withheld: false };
+        assert_eq!(settled().and(endless(false)).said_by(&due).await.badges, [error("before")]);
+        assert_eq!(endless(true).and(settled()).said_by(&due).await.badges, [error("before"), late]);
     }
 
     /// A server's answer and a page the gateway's own server fetched have a

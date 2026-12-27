@@ -138,7 +138,7 @@ impl ArgumentsRead {
     pub(super) fn steps(&self) -> Vec<GuardrailStepDiff> {
         let step = |outcome| GuardrailStepDiff {
             detector: None,
-            question: None,
+            expert: None,
             tool_use_id: String::new(),
             name: "guardrail:pii".to_string(),
             phase: Phase::Request,

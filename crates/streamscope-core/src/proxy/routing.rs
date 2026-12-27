@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicUsize;
 use crate::api::sse::ApiVersion;
 use crate::api::ApiRequest;
 use crate::auth::UserContext;
-use crate::config::model_map::{Provider, UpstreamModel};
+use crate::config::model_map::{ModelKind, Provider, UpstreamModel};
 use crate::error::AppError;
 use crate::config::credentials::ServerCredentials;
 
@@ -69,21 +69,23 @@ impl ModelCapabilities {
     /// Resolve an [`UpstreamModel`]'s already-COALESCE'd (route → model →
     /// catalog) `Option<bool>` flags into concrete capabilities: a NULL flag
     /// (no level declared a value) falls back to `default_when_unknown()`, an
-    /// explicit value always wins. The single authoritative resolution point —
+    /// explicit value always wins. A decision model answers no conversation, so
+    /// nothing of the baseline is assumed of it. The single authoritative resolution point —
     /// shared by `build_target` (enforcement) and the `/v1/models` contract
     /// (advertisement) so the two never drift.
     pub fn resolve(model: &UpstreamModel) -> ModelCapabilities {
+        let talks = model.kind() == ModelKind::General;
         ModelCapabilities {
             vision: model.supports_vision.unwrap_or(Self::DEFAULT_VISION),
             reasoning: model.supports_reasoning.unwrap_or(Self::DEFAULT_REASONING),
-            function_calling: model.supports_function_calling.unwrap_or(Self::DEFAULT_FUNCTION_CALLING),
+            function_calling: model.supports_function_calling.unwrap_or(talks && Self::DEFAULT_FUNCTION_CALLING),
             caching: model.supports_caching.unwrap_or(Self::DEFAULT_CACHING),
             audio_input: model.supports_audio_input.unwrap_or(Self::DEFAULT_AUDIO_INPUT),
             audio_output: model.supports_audio_output.unwrap_or(Self::DEFAULT_AUDIO_OUTPUT),
             video_input: model.supports_video_input.unwrap_or(Self::DEFAULT_VIDEO_INPUT),
             pdf_input: model.supports_pdf_input.unwrap_or(Self::DEFAULT_PDF_INPUT),
-            response_schema: model.supports_response_schema.unwrap_or(Self::DEFAULT_RESPONSE_SCHEMA),
-            system_messages: model.supports_system_messages.unwrap_or(Self::DEFAULT_SYSTEM_MESSAGES),
+            response_schema: model.supports_response_schema.unwrap_or(talks && Self::DEFAULT_RESPONSE_SCHEMA),
+            system_messages: model.supports_system_messages.unwrap_or(talks && Self::DEFAULT_SYSTEM_MESSAGES),
         }
     }
 
@@ -584,23 +586,30 @@ pub(crate) fn origin_host<'h>(headers: &'h axum::http::HeaderMap, user: &UserCon
 /// request on an Inline AI key always carries a host — [`origin_host`] refuses
 /// it otherwise; only the gateway's own calls, which forward no client
 /// credential, resolve without one.
+///
+/// Only an entry of the request's `kind` is ever chosen: a provider of
+/// decision models takes no other request, and no other provider takes those.
+/// A decision request is made in one protocol, so `protocol` is read for the
+/// other kind alone.
 pub(crate) fn select_byok_passthrough<'a>(
     set: &'a [crate::config::model_map::ByokPassthrough],
+    kind: ModelKind,
     protocol: ApiVersion,
     origin_host: Option<&str>,
 ) -> Option<&'a crate::config::model_map::ByokPassthrough> {
     if let Some(host) = origin_host {
-        return passthroughs_for_host(set, host).next();
+        return passthroughs_for_host(set, host).find(|pt| pt.kind() == kind);
     }
-    match set.len() {
-        0 => None,
-        1 => set.first(),
+    let mut of_kind = set.iter().filter(|pt| pt.kind() == kind);
+    match (of_kind.next(), of_kind.next()) {
+        (only, None) => only,
+        _ if kind == ModelKind::Decision => None,
         _ => {
             // Several same-protocol pass-throughs (the seeded fan-out is mostly
             // `chat_completions`): picking one would forward the client's
             // credential to an arbitrary provider. Refuse (→ ModelNotFound)
             // unless exactly one entry speaks the protocol.
-            let mut matching = set.iter().filter(|pt| {
+            let mut matching = set.iter().filter(|pt| pt.kind() == kind).filter(|pt| {
                 upstream_api_version_for_provider(&pt.provider, pt.upstream_api_format.as_deref())
                     == protocol
             });
@@ -670,13 +679,13 @@ impl<'a> CredentialScope<'a> {
         Self { user, owners: None }
     }
 
-    pub(crate) fn of(user: &'a UserContext, protocol: Option<ApiVersion>, origin_host: Option<&str>) -> Self {
+    pub(crate) fn of(user: &'a UserContext, kind: ModelKind, protocol: Option<ApiVersion>, origin_host: Option<&str>) -> Self {
         let set = &user.byok_passthrough;
         let owners = user.forward_auth.then(|| match origin_host {
             Some(host) => passthroughs_for_host(set, host).map(|pt| pt.downstream_provider_id.as_str()).collect(),
             None if set.len() <= 1 => set.iter().map(|pt| pt.downstream_provider_id.as_str()).collect(),
             None => protocol
-                .and_then(|p| select_byok_passthrough(set, p, None))
+                .and_then(|p| select_byok_passthrough(set, kind, p, None))
                 .map(|pt| pt.downstream_provider_id.as_str())
                 .into_iter()
                 .collect(),
@@ -791,7 +800,7 @@ pub(crate) fn forwarded_path_provider<'m, P>(
             .find(|(pid, _)| names_origin_host(user, origin_host, &pid.to_string()))
             .ok_or(ForwardedPathRefusal::NotTheAddressedProvider),
         None => {
-            let scope = CredentialScope::of(user, None, None);
+            let scope = CredentialScope::of(user, ModelKind::General, None, None);
             matches
                 .iter()
                 .find(|(pid, _)| scope.admits_forwarded_path(&pid.to_string()))
@@ -852,14 +861,12 @@ pub fn resolve_all_upstreams(
 ) -> Result<Vec<UpstreamTarget>, AppError> {
     let model = request.model();
 
-    let models = admitted_route_targets(user, model, affinity, lb_counters, &CredentialScope::of(user, Some(protocol), origin_host));
+    let kind = ModelKind::General;
+    let scope = CredentialScope::of(user, kind, Some(protocol), origin_host);
+    let models = admitted_route_targets(user, model, kind, affinity, lb_counters, &scope);
 
     if models.is_empty() {
-        // BYOK pass-through fallback (curated routes above always win).
-        if let Some(pt) = select_byok_passthrough(&user.byok_passthrough, protocol, origin_host) {
-            return settle_sign_in(vec![build_passthrough_target(pt, model)], Some(protocol));
-        }
-        return Err(AppError::ModelNotFound { model: model.to_string(), ask: user.asks() });
+        return settle_sign_in(vec![passthrough_or_refusal(model, user, kind, protocol, origin_host, &scope)?], Some(protocol));
     }
 
     settle_sign_in(collect_targets(models, user, credentials, endpoints, lb_counters, affinity)?, Some(protocol))
@@ -917,23 +924,55 @@ fn sign_in_protocol_refusal(target: &UpstreamTarget, protocol: Option<ApiVersion
     ))
 }
 
-/// The alias's route targets `scope` admits, in retry order. When none is left
-/// the caller falls back to the pass-through, never to a target on another
-/// pass-through provider.
+/// Where a request goes when no route of its kind serves its model: the key's
+/// pass-through (curated routes always win), or the refusal that says why there
+/// is none. A model the key does have, of the other kind, is named as such and
+/// never tried on a pass-through: the organisation mapped that name.
+fn passthrough_or_refusal(
+    model: &str,
+    user: &UserContext,
+    kind: ModelKind,
+    protocol: ApiVersion,
+    origin_host: Option<&str>,
+    scope: &CredentialScope<'_>,
+) -> Result<UpstreamTarget, AppError> {
+    let mapped = user.model_map.mappings.get(model).is_some_and(|targets| targets.iter().any(|m| scope.admits(m)));
+    if !mapped && let Some(pt) = select_byok_passthrough(&user.byok_passthrough, kind, protocol, origin_host) {
+        return Ok(build_passthrough_target(pt, model));
+    }
+    // Every provider the request could be meant for takes only the other kind.
+    let set = &user.byok_passthrough;
+    let addressed: Vec<_> = match origin_host {
+        Some(host) => passthroughs_for_host(set, host).collect(),
+        None => set.iter().collect(),
+    };
+    let other_kind_only = !addressed.is_empty() && addressed.iter().all(|pt| pt.kind() != kind);
+    if mapped || other_kind_only {
+        return Err(AppError::ModelKind { model: model.to_string(), asked: kind });
+    }
+    Err(AppError::ModelNotFound { model: model.to_string(), ask: user.asks() })
+}
+
+/// The alias's route targets of the request's `kind` that `scope` admits, in
+/// retry order. When none is left the caller falls back to the pass-through,
+/// never to a target on another pass-through provider
+/// ([`passthrough_or_refusal`]).
 fn admitted_route_targets<'a>(
     user: &'a UserContext,
     alias: &str,
+    kind: ModelKind,
     affinity: Option<&str>,
     lb_counters: &dashmap::DashMap<String, AtomicUsize>,
     scope: &CredentialScope<'_>,
 ) -> Vec<&'a UpstreamModel> {
+    let serves = |m: &UpstreamModel| m.kind() == kind && scope.admits(m);
     // Judged before the counter's entry is taken: the entry holds its shard's
-    // write lock until it drops. A scope that withholds some of the alias's
+    // write lock until it drops. A request withheld some of the alias's
     // targets rotates its own counter: sharing the alias's with requests that
     // see a different set would let the two interleave into a fixed pick.
     let targets = user.model_map.mappings.get(alias).map_or(&[][..], Vec::as_slice);
     let admitted: Vec<usize> =
-        targets.iter().enumerate().filter(|(_, m)| scope.admits(m)).map(|(i, _)| i).collect();
+        targets.iter().enumerate().filter(|(_, m)| serves(m)).map(|(i, _)| i).collect();
     if admitted.is_empty() {
         return Vec::new();
     }
@@ -947,7 +986,7 @@ fn admitted_route_targets<'a>(
     // with another `lb_counters.entry()`, which on the same shard would block
     // forever. Keep nothing but the pick inside it.
     let counter = lb_counters.entry(counter_key).or_insert_with(|| AtomicUsize::new(0));
-    user.model_map.select_targets_for_retry_where(alias, affinity, counter.value(), |m| scope.admits(m))
+    user.model_map.select_targets_for_retry_where(alias, affinity, counter.value(), serves)
 }
 
 /// Build every selected target, skipping one that cannot be forwarded to, and
@@ -1056,12 +1095,14 @@ pub(crate) fn no_serving_endpoint(model_id: Option<&str>) -> AppError {
     }
 }
 
-/// Resolve upstream target(s) by model name (for media endpoints that don't use `ApiRequest`).
+/// Resolve upstream target(s) of `kind` by model name (for media and decision
+/// endpoints that don't use `ApiRequest`).
 ///
 /// Same logic as [`resolve_all_upstreams`] but accepts a raw model string instead of `ApiRequest`.
 #[expect(clippy::too_many_arguments)]
 pub fn resolve_all_upstreams_by_model(
     model: &str,
+    kind: ModelKind,
     user: &UserContext,
     credentials: &ServerCredentials,
     lb_counters: &dashmap::DashMap<String, AtomicUsize>,
@@ -1072,20 +1113,16 @@ pub fn resolve_all_upstreams_by_model(
     forwards_client_credential: bool,
 ) -> Result<Vec<UpstreamTarget>, AppError> {
     let scope = if forwards_client_credential {
-        CredentialScope::of(user, Some(protocol), origin_host)
+        CredentialScope::of(user, kind, Some(protocol), origin_host)
     } else {
         CredentialScope::unconstrained(user)
     };
-    let models = admitted_route_targets(user, model, affinity, lb_counters, &scope);
+    let models = admitted_route_targets(user, model, kind, affinity, lb_counters, &scope);
 
-    // Every caller here is a media or embedding call, which no sign-in
-    // backend serves.
+    // Every caller here is a media, embedding or decision call, which no
+    // sign-in backend serves.
     if models.is_empty() {
-        // BYOK pass-through fallback (media path); curated routes above win.
-        if let Some(pt) = select_byok_passthrough(&user.byok_passthrough, protocol, origin_host) {
-            return settle_sign_in(vec![build_passthrough_target(pt, model)], None);
-        }
-        return Err(AppError::ModelNotFound { model: model.to_string(), ask: user.asks() });
+        return settle_sign_in(vec![passthrough_or_refusal(model, user, kind, protocol, origin_host, &scope)?], None);
     }
 
     settle_sign_in(collect_targets(models, user, credentials, endpoints, lb_counters, affinity)?, None)
@@ -1485,28 +1522,28 @@ mod tests {
 
         // A unique protocol resolves without an origin host.
         assert_eq!(
-            who(select_byok_passthrough(&set, ApiVersion::AnthropicMessages, None)),
+            who(select_byok_passthrough(&set, ModelKind::General, ApiVersion::AnthropicMessages, None)),
             Some("anthropic".to_string())
         );
         assert_eq!(
-            who(select_byok_passthrough(&set, ApiVersion::Responses, None)),
+            who(select_byok_passthrough(&set, ModelKind::General, ApiVersion::Responses, None)),
             Some("openai".to_string())
         );
         // Ambiguous protocol (two chat_completions) with no host → refuse, never
         // silently forward the client's credential to an arbitrary provider.
-        assert!(select_byok_passthrough(&set, ApiVersion::ChatCompletions, None).is_none());
+        assert!(select_byok_passthrough(&set, ModelKind::General, ApiVersion::ChatCompletions, None).is_none());
         // The origin host disambiguates the ambiguous protocol.
         assert_eq!(
-            who(select_byok_passthrough(&set, ApiVersion::ChatCompletions, Some("api.cerebras.ai"))),
+            who(select_byok_passthrough(&set, ModelKind::General, ApiVersion::ChatCompletions, Some("api.cerebras.ai"))),
             Some("cerebras".to_string())
         );
         // A single-target key with no host resolves to its one target (protocol-agnostic).
         let one = vec![byok_pt("groq", "https://api.groq.com/openai", "chat_completions")];
         assert_eq!(
-            who(select_byok_passthrough(&one, ApiVersion::AnthropicMessages, None)),
+            who(select_byok_passthrough(&one, ModelKind::General, ApiVersion::AnthropicMessages, None)),
             Some("groq".to_string())
         );
-        assert!(select_byok_passthrough(&[], ApiVersion::ChatCompletions, None).is_none());
+        assert!(select_byok_passthrough(&[], ModelKind::General, ApiVersion::ChatCompletions, None).is_none());
     }
 
     #[test]
@@ -1516,11 +1553,11 @@ mod tests {
         // Inline gateway redirects: a DeepSeek call must not reach OpenAI with the
         // DeepSeek credential.
         let one = vec![byok_pt("openai", "https://api.openai.com", "chat_completions")];
-        assert!(select_byok_passthrough(&one, ApiVersion::ChatCompletions, Some("api.deepseek.com")).is_none());
+        assert!(select_byok_passthrough(&one, ModelKind::General, ApiVersion::ChatCompletions, Some("api.deepseek.com")).is_none());
         // Positive control: the host it does hold, in any spelling of it.
         for spelling in ["api.openai.com", "API.OpenAI.com", "api.openai.com:443", "api.openai.com."] {
             assert_eq!(
-                who(select_byok_passthrough(&one, ApiVersion::ChatCompletions, Some(spelling))),
+                who(select_byok_passthrough(&one, ModelKind::General, ApiVersion::ChatCompletions, Some(spelling))),
                 Some("openai".to_string()),
                 "{spelling}"
             );
@@ -1530,9 +1567,9 @@ mod tests {
             byok_pt("openai", "https://api.openai.com", "responses"),
             byok_pt("anthropic", "https://api.anthropic.com", "anthropic_messages"),
         ];
-        assert!(select_byok_passthrough(&set, ApiVersion::Responses, Some("api.deepseek.com")).is_none());
+        assert!(select_byok_passthrough(&set, ModelKind::General, ApiVersion::Responses, Some("api.deepseek.com")).is_none());
         assert_eq!(
-            who(select_byok_passthrough(&set, ApiVersion::Responses, None)),
+            who(select_byok_passthrough(&set, ModelKind::General, ApiVersion::Responses, None)),
             Some("openai".to_string())
         );
     }
@@ -1792,6 +1829,97 @@ mod tests {
         user
     }
 
+    /// `model` as a decision model on the server reached at `url`.
+    fn decider(model: &str, url: &str) -> crate::config::model_map::UpstreamModel {
+        let mut m = at(test_upstream_model(Provider::Custom, model), url);
+        m.upstream_api_format = Some("systemone".to_string());
+        m
+    }
+
+    /// Each kind of request reaches only targets of its kind, and one with none
+    /// is told so by name, whichever way round.
+    #[tokio::test]
+    async fn a_request_only_reaches_a_model_of_its_kind() {
+        use crate::api::sse::ApiVersion::ChatCompletions;
+        let chat = || at(test_upstream_model(Provider::Vllm, "talker"), "http://chat:1");
+        let mut map = ModelMap::default();
+        map.mappings.insert("decider".into(), vec![decider("d", "http://decide:1")]);
+        map.mappings.insert("chat".into(), vec![chat()]);
+        map.mappings.insert("both".into(), vec![chat(), decider("d", "http://decide:1")]);
+        let user = make_user_context(map);
+        let (cache, lb) = (make_cache(), make_lb_counters());
+        let table = served(&["http://chat:1", "http://decide:1"]);
+        let chats = |alias: &str| {
+            resolve_all_upstreams(&make_request(alias), &user, &cache, &lb, None, ChatCompletions, None, &table)
+                .map(|t| t.into_iter().map(|t| t.model).collect::<Vec<_>>())
+        };
+        let by_name = |alias: &str, kind| {
+            resolve_all_upstreams_by_model(alias, kind, &user, &cache, &lb, None, ChatCompletions, None, &table, true)
+                .map(|t| t.into_iter().map(|t| t.model).collect::<Vec<_>>())
+        };
+        let mismatch = |r: Result<Vec<String>, AppError>, kind| {
+            matches!(&r, Err(AppError::ModelKind { asked, .. }) if *asked == kind)
+        };
+        assert!(mismatch(chats("decider"), ModelKind::General));
+        assert!(mismatch(by_name("decider", ModelKind::General), ModelKind::General), "an embedding or media call too");
+        assert!(mismatch(by_name("chat", ModelKind::Decision), ModelKind::Decision));
+        assert_eq!(chats("chat").unwrap(), ["talker"]);
+        assert_eq!(by_name("chat", ModelKind::General).unwrap(), ["talker"]);
+        assert_eq!(by_name("decider", ModelKind::Decision).unwrap(), ["d"]);
+        // An alias of both serves each with the target that can answer it.
+        for _ in 0..4 {
+            assert_eq!(chats("both").unwrap(), ["talker"]);
+            assert_eq!(by_name("both", ModelKind::Decision).unwrap(), ["d"]);
+        }
+        assert!(matches!(by_name("absent", ModelKind::Decision), Err(AppError::ModelNotFound { .. })));
+    }
+
+    /// A pass-through is chosen by kind too: the client's credential for one
+    /// provider never reaches the other through a request it does not take.
+    #[test]
+    fn a_pass_through_takes_only_requests_of_its_kind() {
+        use crate::api::sse::ApiVersion::ChatCompletions;
+        let mut openai = byok_pt("openai", "https://api.openai.com", "chat_completions");
+        openai.downstream_provider_id = "dp-openai".to_string();
+        let mut deciding = byok_pt("custom", "https://decide.example.com", "systemone");
+        deciding.downstream_provider_id = "dp-decide".to_string();
+        let mut map = ModelMap::default();
+        map.mappings.insert("mapped".into(), vec![at(test_upstream_model(Provider::Vllm, "talker"), "http://chat:1")]);
+        let mut user = make_user_context(map);
+        user.forward_auth = true;
+        let (cache, lb, table) = (make_cache(), make_lb_counters(), served(&["http://chat:1"]));
+        let resolve = |user: &UserContext, model: &str, kind, host| {
+            resolve_all_upstreams_by_model(model, kind, user, &cache, &lb, None, ChatCompletions, host, &table, true).map(|t| t[0].url.clone())
+        };
+        user.byok_passthrough = vec![openai.clone(), deciding.clone()];
+        for host in [None, Some("api.openai.com")] {
+            assert_eq!(resolve(&user, "m", ModelKind::General, host).unwrap(), "https://api.openai.com");
+        }
+        for host in [None, Some("decide.example.com")] {
+            assert_eq!(resolve(&user, "m", ModelKind::Decision, host).unwrap(), "https://decide.example.com");
+        }
+        // The host named, or the only provider held, takes the other kind.
+        assert!(matches!(resolve(&user, "m", ModelKind::Decision, Some("api.openai.com")), Err(AppError::ModelKind { .. })));
+        assert!(matches!(resolve(&user, "m", ModelKind::General, Some("decide.example.com")), Err(AppError::ModelKind { .. })));
+        assert!(matches!(resolve(&user, "m", ModelKind::Decision, Some("elsewhere.example.com")), Err(AppError::ModelNotFound { .. })));
+        // A name the organisation mapped to a chat model is not tried elsewhere.
+        assert!(matches!(resolve(&user, "mapped", ModelKind::Decision, None), Err(AppError::ModelKind { .. })));
+        user.byok_passthrough = vec![deciding];
+        assert!(matches!(resolve(&user, "m", ModelKind::General, None), Err(AppError::ModelKind { .. })));
+    }
+
+    /// Nothing of the chat baseline is assumed of a decision model; what is set
+    /// on it still counts.
+    #[test]
+    fn a_decision_model_claims_no_chat_capability() {
+        let caps = ModelCapabilities::resolve(&decider("d", "http://decide:1"));
+        assert!(!caps.function_calling && !caps.response_schema && !caps.system_messages);
+        let mut set = decider("d", "http://decide:1");
+        set.supports_vision = Some(true);
+        assert!(ModelCapabilities::resolve(&set).vision);
+        assert!(ModelCapabilities::resolve(&test_upstream_model(Provider::Vllm, "talker")).function_calling);
+    }
+
     /// The model list judges each alias's targets as a call would: an override
     /// whose keyless target the caller's credential may not reach is not
     /// listed, and lends no window — the list is what the client plans against.
@@ -1900,12 +2028,12 @@ mod tests {
         assert_eq!(t[0].url, "http://on-prem:8000");
 
         // The media path resolves through the same rule.
-        let t = resolve_all_upstreams_by_model("shared-model", &user, &cache, &lb, None, crate::api::sse::ApiVersion::ChatCompletions, Some("api.deepseek.com"), &table, true)
+        let t = resolve_all_upstreams_by_model("shared-model", ModelKind::General, &user, &cache, &lb, None, crate::api::sse::ApiVersion::ChatCompletions, Some("api.deepseek.com"), &table, true)
             .unwrap();
         assert_eq!(t[0].url, "https://api.deepseek.com");
         // A call made on the gateway's own account (a cache embedding) forwards
         // no client credential, so nothing is withheld from it.
-        let t = resolve_all_upstreams_by_model("shared-model", &user, &cache, &lb, None, crate::api::sse::ApiVersion::ChatCompletions, None, &table, false)
+        let t = resolve_all_upstreams_by_model("shared-model", ModelKind::General, &user, &cache, &lb, None, crate::api::sse::ApiVersion::ChatCompletions, None, &table, false)
             .unwrap();
         assert_eq!(t[0].url, "http://on-prem:8000");
     }
@@ -2130,7 +2258,7 @@ mod tests {
                     let cache = make_cache();
                     resolve_all_upstreams(&make_request("llama"), &user, &cache, &lb, None, crate::api::sse::ApiVersion::ChatCompletions, None, &table)
                         .unwrap();
-                    resolve_all_upstreams_by_model("llama", &user, &cache, &lb, None, crate::api::sse::ApiVersion::ChatCompletions, None, &table, true)
+                    resolve_all_upstreams_by_model("llama", ModelKind::General, &user, &cache, &lb, None, crate::api::sse::ApiVersion::ChatCompletions, None, &table, true)
                         .unwrap();
                 }
             });
@@ -2393,7 +2521,7 @@ mod tests {
             assert!(m.contains("openai") && m.contains("accepts only responses") && m.contains(p.as_str()), "{p:?}: {m}");
         }
         let AppError::BadRequest(m) =
-            resolve_all_upstreams_by_model("gpt-image-1", &user, &cache, &lb, None, Responses, None, &table, true).unwrap_err()
+            resolve_all_upstreams_by_model("gpt-image-1", ModelKind::General, &user, &cache, &lb, None, Responses, None, &table, true).unwrap_err()
         else {
             panic!("the media path is not refused by name")
         };
@@ -2433,11 +2561,11 @@ mod tests {
         openai.downstream_provider_id = "dp-openai".to_string();
         let mut user = sign_in_user(ModelMap::default());
         user.byok_passthrough.push(openai);
-        let unattributed = CredentialScope::of(&user, Some(Responses), None);
+        let unattributed = CredentialScope::of(&user, ModelKind::General, Some(Responses), None);
         for target in [Some("dp-operator"), None, Some("dp-openai")] {
             assert!(!unattributed.admits_keyless(target, UpstreamTransport::Default), "{target:?}");
         }
-        let named = CredentialScope::of(&user, Some(Responses), Some("api.openai.com"));
+        let named = CredentialScope::of(&user, ModelKind::General, Some(Responses), Some("api.openai.com"));
         assert!(named.admits_keyless(Some("dp-operator"), UpstreamTransport::Default));
         assert!(!named.admits_keyless(Some("dp-chatgpt"), UpstreamTransport::Default));
     }
@@ -2484,14 +2612,14 @@ mod tests {
         use crate::config::upstream_transport::UpstreamTransport;
         let api_key = two_passthroughs_and_a_keyless_override();
         let over = api_key.model_map.mappings["shared-model"][0].clone();
-        assert!(CredentialScope::of(&api_key, Some(ChatCompletions), Some("api.openai.com")).admits(&over));
+        assert!(CredentialScope::of(&api_key, ModelKind::General, Some(ChatCompletions), Some("api.openai.com")).admits(&over));
 
         let mut own_over = over.clone();
         own_over.downstream_provider_id = Some("dp-chatgpt".to_string());
         let mut map = ModelMap::default();
         map.mappings.insert("shared-model".to_string(), vec![own_over.clone()]);
         let user = sign_in_user(map);
-        let scope = CredentialScope::of(&user, Some(Responses), None);
+        let scope = CredentialScope::of(&user, ModelKind::General, Some(Responses), None);
         assert!(!scope.admits(&own_over), "a keyless override on the sign-in provider");
         let mut elsewhere = own_over.clone();
         elsewhere.downstream_provider_id = Some("dp-operator".to_string());

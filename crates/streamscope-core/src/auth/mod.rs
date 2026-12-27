@@ -356,6 +356,13 @@ pub struct TenantRequestCtx {
     pub config: std::sync::Arc<crate::config::TenantConfig>,
 }
 
+/// The email of the built-in agent's account: its rows are the ones stamped
+/// `source = 'agent'`.
+pub const AGENT_EMAIL: &str = "agent@streamscope.internal";
+
+/// The app its requests name.
+pub const AGENT_APP_ID: &str = "streamscope-agent";
+
 /// Authenticate a key against one loaded registry, and apply its workspace's
 /// sandbox requirement.
 ///

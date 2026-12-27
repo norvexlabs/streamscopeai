@@ -13,6 +13,7 @@ pub mod adaptive_concurrency;
 pub mod analyze;
 pub mod azure_entra;
 pub mod cache_embed;
+pub mod decide;
 pub mod client;
 pub mod dispatch_gate;
 pub mod fingerprint;
@@ -521,6 +522,18 @@ pub struct RequestMeta {
     pub withheld_tools: Vec<crate::proxy::content::BlockedToolInfo>,
     /// The guardrail's check still reading the request, for its row to wait for.
     pub inbound_scan: Option<Arc<crate::pipeline::inbound_scan::InboundScan>>,
+    /// The user's latest words, kept only where the answer's tool calls are
+    /// judged against them ([`crate::guardrail::call_check`]).
+    pub user_words: Option<Arc<str>>,
+    /// Whose texts the guardrail reads, and what its experts said of them.
+    pub reader: crate::guardrail::Reader,
+}
+
+/// The user's latest words in `request`, where the workspace has the answer's
+/// tool calls judged against them.
+fn words_for_calls(config: &crate::config::TenantConfig, workspace: uuid::Uuid, request: &ApiRequest) -> Option<Arc<str>> {
+    config.effective_guardrail(workspace).tool_calls()?;
+    crate::guardrail::call_check::latest_words(crate::scripting::context::user_words(request)).map(Arc::from)
 }
 
 /// Context available at the point of failure, used to enrich error audit records.
@@ -593,6 +606,8 @@ struct ErrorAuditContext<'a> {
     guardrail_badges: Vec<crate::audit::AuditBadge>,
     /// What the guardrail recorded as reported by this request.
     guardrail_reported: Vec<crate::guardrail::screened::Reported>,
+    /// What the experts said of the request.
+    expert_results: crate::guardrail::ExpertResults,
     inbound_scan: Option<Arc<crate::pipeline::inbound_scan::InboundScan>>,
 }
 
@@ -732,6 +747,7 @@ fn error_row(state: &AppState, ctx: &ErrorAuditContext<'_>, error: &AppError) ->
     crate::pipeline::inbound_scan::add_badges(&mut record, ctx.guardrail_badges.clone());
     // This row is no turn: the client's next try, which may be one, reports
     // what was found again, on the message it is about.
+    record.expert_results = ctx.expert_results.clone();
     ctx.guardrail_reported.iter().for_each(crate::guardrail::screened::Reported::forget);
     record
 }
@@ -1453,6 +1469,7 @@ async fn proxy_request(
         attempted: AttemptedUpstream::default(),
         guardrail_badges: Vec::new(),
         guardrail_reported: Vec::new(),
+        expert_results: Default::default(),
         inbound_scan: None,
         pool_wait_ms: 0,
         attempts: AttemptLog::default(),
@@ -1820,9 +1837,12 @@ async fn proxy_request(
     // own account.
     let chat_usage_asked = api_request.chat_usage_asked();
     let chat_choices = api_request.chat_choices();
+    let reader = decide::reader(&state, &ctx.config, ctx.user.workspace_id, ctx.user.tenant_id, ctx.user.user_id);
+    err_ctx.expert_results = reader.results().clone();
     let mut phase = match crate::pipeline::run_request_phase(
         &mut api_request,
         &ctx.user,
+        &reader,
         &state.script_engine,
         &effective_transforms,
         ctx.config.effective_guardrail(ctx.user.workspace_id),
@@ -1856,7 +1876,7 @@ async fn proxy_request(
     err_ctx.guardrail_badges.clone_from(&phase.guardrail.badges);
     err_ctx.guardrail_reported = std::mem::take(&mut phase.guardrail.reported);
     err_ctx.inbound_scan = phase.guardrail.beside.take().map(Arc::new);
-    let mut badges = phase.merged_badges();
+    let mut badges = phase.merged_badges(phase.guardrail.refuse.is_some());
     if let Some((took, read)) = phase.guardrail.scan {
         state.proxy_stats.record_guardrail_scan(took, read);
     }
@@ -1876,6 +1896,9 @@ async fn proxy_request(
     // Per-message guardrail findings (anchored by reverse message index) so the
     // session / audit trace can render a banner on the exact flagged message.
     let inbound_guardrail_steps = phase.guardrail.steps;
+
+    // As they are sent: after any mask.
+    let user_words = words_for_calls(&ctx.config, ctx.user.workspace_id, &api_request);
 
     // Tag a capability-driven reroute, so the row records which model the alias
     // chose and why it is not the one that answered.
@@ -2248,6 +2271,8 @@ async fn proxy_request(
             intercept_bindings,
             withheld_tools,
             inbound_scan: err_ctx.inbound_scan.clone(),
+            user_words,
+            reader,
         },
         state.clone(),
         ctx.config.clone(),
@@ -3357,18 +3382,28 @@ struct ResolvedModelEntry {
     any_target_speaks_anthropic_natively: bool,
     max_output_tokens: Option<i32>,
     caps: crate::proxy::routing::ModelCapabilities,
+    /// A target answers decision requests (`POST /v1/systemone`).
+    decides: bool,
+    /// A target answers every other kind of request.
+    general: bool,
 }
 
 /// Fold an alias's targets into the one contract every one of them can honour.
-/// `None` for an alias with no targets.
+/// `None` for an alias with no targets. A decision model never serves another
+/// request, nor another model a decision request: an alias holding both states
+/// what its other targets can do, and that it decides.
 fn resolve_model_entry(
     alias: &str,
     targets: &[crate::config::model_map::UpstreamModel],
 ) -> Option<ResolvedModelEntry> {
+    use crate::config::model_map::ModelKind;
+    let (general, deciding): (Vec<_>, Vec<_>) = targets.iter().partition(|t| t.kind() == ModelKind::General);
+    let (decides, answers_others) = (!deciding.is_empty(), !general.is_empty());
+    let targets = if answers_others { general } else { deciding };
     let first = targets.first()?;
     let caps = targets
         .iter()
-        .map(crate::proxy::routing::ModelCapabilities::resolve)
+        .map(|t| crate::proxy::routing::ModelCapabilities::resolve(t))
         .reduce(|a, b| crate::proxy::routing::ModelCapabilities {
             vision: a.vision && b.vision,
             reasoning: a.reasoning && b.reasoning,
@@ -3412,6 +3447,8 @@ fn resolve_model_entry(
             })
             .min(),
         caps,
+        decides,
+        general: answers_others,
     })
 }
 
@@ -3442,14 +3479,23 @@ fn resolved_entries(
     headers: &axum::http::HeaderMap,
 ) -> Result<Vec<ResolvedModelEntry>, AppError> {
     let origin_host = routing::origin_host(headers, user)?;
-    let scopes: Vec<_> = callers.iter().map(|p| routing::CredentialScope::of(user, Some(*p), origin_host)).collect();
+    use crate::config::model_map::ModelKind;
+    let scope = |kind, p: &ApiVersion| routing::CredentialScope::of(user, kind, Some(*p), origin_host);
+    let general: Vec<_> = callers.iter().map(|p| scope(ModelKind::General, p)).collect();
+    let deciding: Vec<_> = callers.iter().map(|p| scope(ModelKind::Decision, p)).collect();
     let mut entries: Vec<ResolvedModelEntry> = user
         .model_map
         .mappings
         .iter()
         .filter_map(|(alias, targets)| {
-            let admitted: Vec<_> =
-                targets.iter().filter(|m| scopes.iter().any(|s| s.admits(m))).cloned().collect();
+            let admitted: Vec<_> = targets
+                .iter()
+                .filter(|m| {
+                    let scopes = if m.kind() == ModelKind::Decision { &deciding } else { &general };
+                    scopes.iter().any(|s| s.admits(m))
+                })
+                .cloned()
+                .collect();
             resolve_model_entry(alias, &admitted)
         })
         .collect();
@@ -3494,6 +3540,9 @@ impl ResolvedModelEntry {
                 "system_messages": self.caps.system_messages,
             },
         });
+        if self.decides {
+            obj["capabilities"]["decision"] = serde_json::json!(true);
+        }
         if let Some(cw) = self.context_window {
             obj["context_window"] = serde_json::json!(cw);
             obj["max_model_len"] = serde_json::json!(cw);
@@ -3557,8 +3606,9 @@ impl ResolvedModelEntry {
     /// what a Gemini client reads to decide a model is usable for chat at all,
     /// so it must name the methods this gateway actually serves for the alias.
     fn to_gemini(&self) -> serde_json::Value {
-        let mut methods = vec!["generateContent", "streamGenerateContent"];
-        if self.caps.caching {
+        // A decision model answers none of Gemini's methods.
+        let mut methods = if self.general { vec!["generateContent", "streamGenerateContent"] } else { vec![] };
+        if self.general && self.caps.caching {
             methods.push("createCachedContent");
         }
         let mut obj = serde_json::json!({
@@ -3720,6 +3770,28 @@ mod model_list_tests {
         // `n_ctx_train` is the model's TRAINED context — a fact an aliased
         // upstream never tells us, so it must not be invented.
         assert!(e["meta"].get("n_ctx_train").is_none());
+    }
+
+    /// A decision model is listed as one, and as nothing a chat client can call;
+    /// beside a chat model under one alias, it does not narrow what that one does.
+    #[test]
+    fn a_decision_model_is_listed_with_its_kind() {
+        let decider = |window| UpstreamModel {
+            upstream_api_format: Some(crate::config::model_map::DECISION_FORMAT.to_string()),
+            ..target(Some(window), None)
+        };
+        let alone = resolved(&[decider(8_000)]);
+        assert_eq!(alone.to_openai()["capabilities"]["decision"], true);
+        assert_eq!(alone.to_openai()["capabilities"]["function_calling"], false);
+        assert_eq!(alone.to_openai()["context_window"], 8_000);
+        assert_eq!(alone.to_gemini()["supportedGenerationMethods"], serde_json::json!([]));
+        let both = resolved(&[target(Some(200_000), None), decider(8_000)]);
+        assert_eq!(both.to_openai()["capabilities"]["decision"], true);
+        assert_eq!(both.to_openai()["capabilities"]["function_calling"], true);
+        assert_eq!(both.to_openai()["context_window"], 200_000);
+        let chat = resolved(&[target(Some(200_000), None)]);
+        assert!(chat.to_openai()["capabilities"].get("decision").is_none());
+        assert_eq!(chat.to_gemini()["supportedGenerationMethods"][0], "generateContent");
     }
 
     /// No window resolved ⇒ no spelling is emitted. Publishing a placeholder
@@ -4155,6 +4227,8 @@ pub(crate) mod tests {
             intercept_bindings: Vec::new(),
             withheld_tools: Vec::new(),
             inbound_scan: None,
+            user_words: None,
+            reader: crate::guardrail::Reader::new(uuid::Uuid::nil(), uuid::Uuid::nil()),
         }
     }
 

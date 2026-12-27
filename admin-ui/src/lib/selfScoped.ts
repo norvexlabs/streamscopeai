@@ -56,8 +56,11 @@ export function workspaceQuery(workspaceId: string | undefined): { workspace_id?
 /** A link to a session, on the plane the page is on, in the portal workspace
  *  being viewed: a teammate's session in a workspace that shares opens only in
  *  that workspace's scope. Every session link a shared leaf renders is built
- *  here. */
-export function sessionHref(slug: string, pathname: string, sessionId: string, workspaceId?: string): string {
+ *  here. `requestId`: opened at that request of it. */
+export function sessionHref(slug: string, pathname: string, sessionId: string, workspaceId?: string, requestId?: string | null): string {
   const href = scopeHref(slug, pathname, `/sessions/${encodeURIComponent(sessionId)}`);
-  return workspaceId ? `${href}?workspace_id=${encodeURIComponent(workspaceId)}` : href;
+  const query = new URLSearchParams();
+  if (workspaceId) query.set('workspace_id', workspaceId);
+  if (requestId) query.set('request', requestId);
+  return query.size > 0 ? `${href}?${query}` : href;
 }

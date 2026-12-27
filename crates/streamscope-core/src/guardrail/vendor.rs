@@ -45,7 +45,7 @@ const ROUND_MS: u64 = 25_000;
 /// publish none that a few KB approach), one per call.
 pub(crate) fn plan(protocol: ClassifierProtocol) -> WindowPlan {
     let (window_bytes, per_call) = match protocol {
-        ClassifierProtocol::GuardrailCheck | ClassifierProtocol::OpenaiModerations | ClassifierProtocol::Decision => {
+        ClassifierProtocol::GuardrailCheck | ClassifierProtocol::OpenaiModerations => {
             return WindowPlan::MODERATIONS;
         }
         ClassifierProtocol::LakeraGuard | ClassifierProtocol::AwsBedrockGuardrails => (8 * 1024, 1),
@@ -82,7 +82,7 @@ pub fn check_url(protocol: ClassifierProtocol, url: &str) -> Result<(), &'static
     }
     let path = u.path();
     let ok = match protocol {
-        ClassifierProtocol::GuardrailCheck | ClassifierProtocol::OpenaiModerations | ClassifierProtocol::Decision => true,
+        ClassifierProtocol::GuardrailCheck | ClassifierProtocol::OpenaiModerations => true,
         ClassifierProtocol::LakeraGuard => path.ends_with("/v2/guard"),
         ClassifierProtocol::AzurePromptShields => path == "/" || path.is_empty(),
         ClassifierProtocol::GoogleModelArmor => {
@@ -386,7 +386,7 @@ fn parse(protocol: ClassifierProtocol, v: &Value, n: usize) -> Result<Vec<Verdic
         ClassifierProtocol::AzurePromptShields => parse_azure(v, n).map(|x| vec![x]),
         ClassifierProtocol::GoogleModelArmor => parse_model_armor(v).map(|x| vec![x]),
         ClassifierProtocol::AwsBedrockGuardrails => parse_bedrock(v).map(|x| vec![x]),
-        ClassifierProtocol::GuardrailCheck | ClassifierProtocol::OpenaiModerations | ClassifierProtocol::Decision => {
+        ClassifierProtocol::GuardrailCheck | ClassifierProtocol::OpenaiModerations => {
             Err(GuardrailError::Parse("not a hosted classifier protocol".to_string()))
         }
     }

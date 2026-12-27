@@ -117,6 +117,10 @@ pub struct McpAuditRecord {
     /// no rule fired).
     #[serde(default = "default_empty_object")]
     pub transform_diff: serde_json::Value,
+    /// What each expert that read a text of the request said of it
+    /// (`expert_results`).
+    #[serde(default, skip_serializing_if = "crate::guardrail::ExpertResults::is_empty")]
+    pub expert_results: crate::guardrail::ExpertResults,
 }
 
 /// Where a client's `tools/call` states the id the model gave the call, in

@@ -54,7 +54,7 @@ export const PROFILE_KINDS: Record<ProfileListKind, ProfileKindInfo> = {
 		noun: 'guardrail profile',
 		distinct: 'set of guardrail checks',
 		offRuns: 'no guardrail',
-		openHint: 'Open a profile to choose its checks. The detectors are under Settings → Guardrail.',
+		openHint: 'Open a profile to choose its checks. The detectors are under Guardrail → Setup.',
 		placeholder: 'Strict',
 		seedOption: 'Seed — the built-in checks',
 		blankOption: 'Blank — no choice of its own',

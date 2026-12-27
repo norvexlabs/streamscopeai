@@ -18,7 +18,7 @@ use utoipa::{IntoParams, ToSchema};
 use crate::AdminState;
 use crate::db::Db;
 use crate::db::tenant::{Scoped, TenantConn};
-use streamscope_core::config::model_map::Provider;
+use streamscope_core::config::model_map::{DECISION_FORMAT, ModelKind, Provider};
 use streamscope_core::config::upstream_transport::{SignInBackend, UpstreamTransport};
 use streamscope_core::credential_header::CredentialHeader;
 use streamscope_core::pricing::{Currency, Rate, Rates, Unit};
@@ -33,7 +33,7 @@ use super::key_lifecycle::DryRunQuery;
 // Constants
 // ---------------------------------------------------------------------------
 
-const VALID_API_FORMATS: &[&str] = &["chat_completions", "responses", "anthropic_messages", "google_gemini"];
+const VALID_API_FORMATS: &[&str] = &["chat_completions", "responses", "anthropic_messages", "google_gemini", DECISION_FORMAT];
 
 // ---------------------------------------------------------------------------
 // Server types
@@ -683,6 +683,8 @@ impl From<ModelRow> for ModelResponse {
             row.catalog_rates.as_ref().is_some_and(|r| !r.is_empty()),
         );
 
+        // The chat baseline is nothing to assume of a decision model.
+        let talks = ModelKind::of(row.upstream_api_format.as_deref()) == ModelKind::General;
         Self {
             id: row.id,
             resolved_context_window: row.resolved_context_window,
@@ -718,16 +720,16 @@ impl From<ModelRow> for ModelResponse {
             // Resolved capabilities: NULL falls back to the standard text-LLM
             // baseline — the SAME constants the proxy resolves with, so admin
             // display never drifts from enforcement.
-            resolved_supports_vision: row.resolved_supports_vision.unwrap_or(Caps::DEFAULT_VISION),
-            resolved_supports_reasoning: row.resolved_supports_reasoning.unwrap_or(Caps::DEFAULT_REASONING),
-            resolved_supports_function_calling: row.resolved_supports_function_calling.unwrap_or(Caps::DEFAULT_FUNCTION_CALLING),
-            resolved_supports_caching: row.resolved_supports_caching.unwrap_or(Caps::DEFAULT_CACHING),
-            resolved_supports_audio_input: row.resolved_supports_audio_input.unwrap_or(Caps::DEFAULT_AUDIO_INPUT),
-            resolved_supports_audio_output: row.resolved_supports_audio_output.unwrap_or(Caps::DEFAULT_AUDIO_OUTPUT),
-            resolved_supports_video_input: row.resolved_supports_video_input.unwrap_or(Caps::DEFAULT_VIDEO_INPUT),
-            resolved_supports_pdf_input: row.resolved_supports_pdf_input.unwrap_or(Caps::DEFAULT_PDF_INPUT),
-            resolved_supports_response_schema: row.resolved_supports_response_schema.unwrap_or(Caps::DEFAULT_RESPONSE_SCHEMA),
-            resolved_supports_system_messages: row.resolved_supports_system_messages.unwrap_or(Caps::DEFAULT_SYSTEM_MESSAGES),
+            resolved_supports_vision: row.resolved_supports_vision.unwrap_or(talks && Caps::DEFAULT_VISION),
+            resolved_supports_reasoning: row.resolved_supports_reasoning.unwrap_or(talks && Caps::DEFAULT_REASONING),
+            resolved_supports_function_calling: row.resolved_supports_function_calling.unwrap_or(talks && Caps::DEFAULT_FUNCTION_CALLING),
+            resolved_supports_caching: row.resolved_supports_caching.unwrap_or(talks && Caps::DEFAULT_CACHING),
+            resolved_supports_audio_input: row.resolved_supports_audio_input.unwrap_or(talks && Caps::DEFAULT_AUDIO_INPUT),
+            resolved_supports_audio_output: row.resolved_supports_audio_output.unwrap_or(talks && Caps::DEFAULT_AUDIO_OUTPUT),
+            resolved_supports_video_input: row.resolved_supports_video_input.unwrap_or(talks && Caps::DEFAULT_VIDEO_INPUT),
+            resolved_supports_pdf_input: row.resolved_supports_pdf_input.unwrap_or(talks && Caps::DEFAULT_PDF_INPUT),
+            resolved_supports_response_schema: row.resolved_supports_response_schema.unwrap_or(talks && Caps::DEFAULT_RESPONSE_SCHEMA),
+            resolved_supports_system_messages: row.resolved_supports_system_messages.unwrap_or(talks && Caps::DEFAULT_SYSTEM_MESSAGES),
             rates: row.rates,
             resolved_rates: row.resolved_rates,
         }

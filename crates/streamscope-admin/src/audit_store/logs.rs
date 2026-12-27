@@ -10,15 +10,16 @@ use uuid::Uuid;
 
 use super::filters::chat_media_of;
 use super::filters::{
-    A2A_AUDIT_WINDOW, AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, MCP_AUDIT_WINDOW, WEB_AUDIT_WINDOW, since_sql, until_sql, app_is_sql, app_matches_sql, upstream_matches_sql, text_match_binds, TEXT_MATCH_BINDS,
+    A2A_AUDIT_WINDOW, AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, DECISION_CALL_SQL, MCP_AUDIT_WINDOW, WEB_AUDIT_WINDOW, since_sql, until_sql, app_is_sql, app_matches_sql, upstream_matches_sql, text_match_binds, TEXT_MATCH_BINDS,
 };
+use super::expert_results::{self, ExpertResultIs, REMEMBERED_WITHIN};
 use super::scope::AuditScope;
 use crate::audit_store::failures::{bound_category, class_column, push_failure_filter};
-use crate::routes::client_access_profiles::AUDIT_SESSION_ALERTS_SHOWN;
 use super::search::{SearchRows, SearchWalk};
 use crate::sql_pattern::{contains_pattern, search_pattern};
 use crate::db::tenant::Scoped;
 use crate::routes::audit::{
+    request_finding_sql,
     A2aAuditLogEntry, AuditKind, AuditLogEntry, AuditLogRow, AuditQuery, AuditSort, McpAuditLogEntry,
     WebAuditLogEntry,
 };
@@ -84,7 +85,7 @@ fn media_category_filter_sql(category: &str) -> Option<&'static str> {
     // dashboard's chat arm does not class (both its `unknown` figure).
     const UNKNOWN: &str = " AND ((a.media_call IS NOT NULL AND COALESCE(a.media_call->>'endpoint', '') NOT IN \
         ('embeddings','audio_speech','audio_transcription','audio_translation','image_generation','image_edit',\
-         'image_variation','video_generation')) \
+         'image_variation','video_generation','decision')) \
         OR (a.media_call IS NULL AND EXISTS (SELECT 1 FROM jsonb_array_elements(a.chat_media_summary) e \
          WHERE COALESCE(e->>'blob_type', '') NOT IN \
          ('chat_image','image_generation_output','chat_audio','chat_video','chat_document','chat_file'))))";
@@ -104,7 +105,8 @@ fn media_category_filter_sql(category: &str) -> Option<&'static str> {
     const AUDIO_INPUT: &str = concat!(" AND ", chat_media_of!("'chat_audio'"));
     const VIDEO_INPUT: &str = concat!(" AND ", chat_media_of!("'chat_video'"));
     const DOCUMENT_INPUT: &str = concat!(" AND ", chat_media_of!("'chat_document','chat_file'"));
-    const ANY: &str = " AND (a.media_call IS NOT NULL OR a.chat_media_summary IS NOT NULL)";
+    const ANY: &str = " AND ((a.media_call IS NOT NULL AND COALESCE(a.media_call->>'endpoint', '') <> 'decision') \
+        OR a.chat_media_summary IS NOT NULL)";
 
     match category {
         "_any" => Some(ANY),
@@ -182,7 +184,7 @@ const STORED_COLUMNS: &str = "\
     a.embedding_cost, a.embedding_tokens, a.zero_completion, \
     a.latency_ttft_ms, g.latency_total_ms, \
     a.badges, a.pipeline_path, a.catchall_path, a.catchall_method, \
-    g.status_code, g.error_category, g.error_detail, g.limit_bucket, \
+    g.finding, g.rule_finding, g.status_code, g.error_category, g.error_detail, g.limit_bucket, \
     a.media_call, \
     a.chat_media_summary, \
     ct.transform_diff - 'effective_messages' AS transform_diff, \
@@ -191,8 +193,7 @@ const STORED_COLUMNS: &str = "\
     a.endpoint_url, \
     a.queue_wait_ms, a.qos_class_id, \
     ws.name as workspace_name, \
-    COALESCE(ak.name, ic.name) as key_name, ak.key_prefix, \
-    sa.alert_level AS session_alert_level, sa.alert_expert_axis AS session_alert_axis";
+    COALESCE(ak.name, ic.name) as key_name, ak.key_prefix";
 
 /// A FROM driven from a set of keys bound as `$1` (request ids) and `$2`
 /// (timestamps): each key one primary-key probe into `join`. Keep a read of
@@ -266,6 +267,8 @@ pub(crate) fn rows_of_query(keys: &[ArmKey]) -> Option<AuditQuery> {
     let oldest = keys.iter().map(|k| k.timestamp).min()?;
     let newest = keys.iter().map(|k| k.timestamp).max()?;
     let mut query = AuditQuery::default();
+    // The keys say which rows: no kind leaves any of them out.
+    query.kind = Some(AuditKind::All);
     query.start = Some(oldest);
     // The window's end is exclusive; Postgres keeps microseconds.
     query.end = Some(newest + chrono::Duration::microseconds(1));
@@ -317,19 +320,13 @@ fn llm_list_sql(
     // of the window.
     //
     // The turn is outer-joined, so its window rides the join's ON clause: a
-    // WHERE bound would drop every row that has no turn. The session is joined
-    // by a key computed in its own fenced lateral (`OFFSET 0`): joined on the
-    // COALESCE inline, the key is not an index condition and every listed row
-    // is compared against every session of the tenant.
-    let turn_and_session = if columns == KEY_COLUMNS {
+    // WHERE bound would drop every row that has no turn.
+    let turn = if columns == KEY_COLUMNS {
         String::new()
     } else {
         format!(
-            "LEFT JOIN conversation_turns ct ON ct.request_id = a.request_id AND ct.timestamp = a.timestamp{} \
-             LEFT JOIN LATERAL (SELECT COALESCE(ct.session_id, g.session_id) AS session_id OFFSET 0) sk ON true \
-             LEFT JOIN sessions sa ON sa.session_id = sk.session_id{} ",
+            "LEFT JOIN conversation_turns ct ON ct.request_id = a.request_id AND ct.timestamp = a.timestamp{} ",
             filters.turn_window,
-            session_alert_shown(scope),
         )
     };
     let sql = format!(
@@ -339,17 +336,10 @@ fn llm_list_sql(
          LEFT JOIN api_keys ak ON ak.id = g.key_id \
          LEFT JOIN oidc_apps ic ON ic.id = g.key_id \
          LEFT JOIN workspaces ws ON ws.id = g.workspace_id \
-         {turn_and_session}WHERE 1=1{}",
+         {turn}WHERE 1=1{}",
         filters.sql
     );
     (sql, filters)
-}
-
-/// The condition on the row's session `sa` under which its alert is read: a
-/// confined (portal) scope reads it only where the profile of the session's
-/// own workspace shows alerts; any other scope always.
-fn session_alert_shown(scope: &AuditScope) -> String {
-    if scope.confined() { format!(" AND {AUDIT_SESSION_ALERTS_SHOWN}") } else { String::new() }
 }
 
 /// [`list_audit_logs_llm`] for any [`ArmRead`]; an [`AuditLogEntry`] row is
@@ -457,30 +447,12 @@ async fn read_llm<T: ArmRow>(
     Ok(SearchRows { rows, scan_cut: walk.cut() })
 }
 
-/// Fill each row's computed fields: the `finish_reason_display` label, and the
-/// `session_alert` badge its session carries. Every list row passes through
-/// here — a row built without it lacks its session's alert.
+/// Fill each row's computed field, the `finish_reason_display` label.
 fn finish_rows(mut rows: Vec<AuditLogEntry>) -> Vec<AuditLogEntry> {
     for row in &mut rows {
         row.finish_reason_display = finish_reason_display(&row.finish_reason).to_string();
-        // Only the session states its alert: one carried in a stored record is dropped.
-        row.badges.0.retain(|b| !matches!(b, streamscope_core::audit::AuditBadge::SessionAlert { .. }));
-        if let Some(badge) = session_alert_badge(row.session_alert_level.as_deref(), row.session_alert_axis.as_deref()) {
-            row.badges.0.push(badge);
-        }
     }
     rows
-}
-
-/// The `session_alert` badge for a session's structured alert columns: its
-/// most severe level and the experts that raised alerts on it. Never read from
-/// the alert note, which carries text the judge model wrote. `None` without
-/// both, or for a level the badge cannot state.
-fn session_alert_badge(level: Option<&str>, axis: Option<&str>) -> Option<streamscope_core::audit::AuditBadge> {
-    let level = streamscope_core::audit::AlertLevel::parse(level?)?;
-    let experts: Vec<String> =
-        axis?.split(',').map(str::trim).filter(|e| !e.is_empty()).map(str::to_string).collect();
-    (!experts.is_empty()).then_some(streamscope_core::audit::AuditBadge::SessionAlert { experts, level })
 }
 
 /// The LLM audit list's filters, numbered from the caller's first free bind.
@@ -498,7 +470,8 @@ struct LlmFilters {
 
 /// The filters every arm applies the same way, appended after its own and
 /// bound by [`bind_shared_filters`] in the same order: the badge codes (any of
-/// them, on the arm's `badges` column), the API key and the run.
+/// them, on the arm's `badges` column), the API key, the run, and what an expert
+/// said.
 fn push_shared_filters(sql: &mut String, query: &AuditQuery, badges: &'static str, bind_idx: &mut u32) {
     if BadgeCodes::codes(&query.badges).is_some() {
         // One bound `jsonb[]` of `[{"code": …}]` probes: containment matches
@@ -514,6 +487,45 @@ fn push_shared_filters(sql: &mut String, query: &AuditQuery, badges: &'static st
     if query.run_id.is_some() {
         sql.push_str(&format!(" AND g.run_id = ${}", *bind_idx));
         *bind_idx += 1;
+    }
+    if let Some(sandboxed) = query.sandboxed {
+        sql.push_str(if sandboxed {
+            " AND g.attestation->>'kind' = 'sandbox'"
+        } else {
+            " AND g.attestation->>'kind' IS DISTINCT FROM 'sandbox'"
+        });
+    }
+    push_expert_filter(sql, query, bind_idx);
+}
+
+/// The requests in which an expert (`expert_id`) said something, or said this
+/// (`expert_result`); of the kind `decision`, the calls to the model it said it
+/// by, about a text or about a finished session.
+fn push_expert_filter(sql: &mut String, query: &AuditQuery, bind_idx: &mut u32) {
+    if query.expert_id.is_none() && query.expert_result.is_none() {
+        return;
+    }
+    let mut bind = |on: bool, clause: &dyn Fn(u32) -> String| {
+        let clause = if on { clause(*bind_idx) } else { String::new() };
+        *bind_idx += u32::from(on);
+        clause
+    };
+    let expert = bind(query.expert_id.is_some(), &|n| format!(" AND expert_id = ${n}"));
+    let result = query.expert_result.map_or("", ExpertResultIs::predicate);
+    if query.kind == Some(AuditKind::Decision) {
+        let from = bind(query.start.is_some(), &|n| format!(" AND x.timestamp >= ${n}::timestamptz - {REMEMBERED_WITHIN}"));
+        let until = bind(query.end.is_some(), &|n| format!(" AND x.timestamp < ${n}::timestamptz + {REMEMBERED_WITHIN}"));
+        let of_session = query.expert_result.map_or("", ExpertResultIs::session_predicate);
+        sql.push_str(&format!(
+            " AND (g.request_id IN (SELECT x.decision_request_id FROM expert_results x WHERE x.decision_request_id IS NOT NULL{expert}{from}{until}{result}) \
+              OR g.request_id IN (SELECT sa.decision_request_id FROM session_answers sa WHERE sa.decision_request_id IS NOT NULL{expert}{of_session}))"
+        ));
+    } else {
+        let from = bind(query.start.is_some(), &|n| since_sql(&["x.timestamp"], n));
+        let until = bind(query.end.is_some(), &|n| until_sql(&["x.timestamp"], n));
+        sql.push_str(&format!(
+            " AND g.request_id IN (SELECT x.request_id FROM expert_results x WHERE true{expert}{from}{until}{result})"
+        ));
     }
 }
 
@@ -532,6 +544,18 @@ fn bind_shared_filters<'q, T>(
     }
     if let Some(run_id) = query.run_id {
         q = q.bind(run_id);
+    }
+    if query.expert_id.is_none() && query.expert_result.is_none() {
+        return q;
+    }
+    if let Some(expert) = query.expert_id {
+        q = q.bind(expert);
+    }
+    if let Some(start) = query.start {
+        q = q.bind(start);
+    }
+    if let Some(end) = query.end {
+        q = q.bind(end);
     }
     q
 }
@@ -595,6 +619,14 @@ fn llm_filters(query: &AuditQuery, scope: &AuditScope, mut bind_idx: u32) -> Llm
     // Everything above is applied by the search itself; every filter appended
     // below narrows its keys afterwards — keep each new one below this mark.
     let selective_end = sql.len();
+    // One request is read whichever of the two it is: its row says so.
+    if query.request_id.is_none() {
+        match query.kind.unwrap_or_default() {
+            AuditKind::Llm => sql.push_str(&format!(" AND NOT {DECISION_CALL_SQL}")),
+            AuditKind::Decision => sql.push_str(&format!(" AND {DECISION_CALL_SQL}")),
+            AuditKind::Model | AuditKind::All | AuditKind::Mcp | AuditKind::Web | AuditKind::A2a => {}
+        }
+    }
     if query.model.is_some() {
         sql.push_str(&format!(
             " AND (a.model_requested ILIKE ${bind_idx} OR a.model_used ILIKE ${bind_idx})"
@@ -667,6 +699,9 @@ fn llm_filters(query: &AuditQuery, scope: &AuditScope, mut bind_idx: u32) -> Llm
         sql.push_str(
             " AND a.badges @> '[{\"code\":\"tool_blocked\",\"phase\":\"response\"}]'::jsonb",
         );
+    }
+    if let Some(found) = request_finding_sql(scope, query.level, query.blocked) {
+        sql.push_str(&format!(" AND {found}"));
     }
     if query.has_guardrail == Some(true) {
         // Static clause — no bind. The shared predicate is what keeps this list
@@ -769,7 +804,7 @@ const MCP_COLUMNS: &str = "\
     m.mcp_session_id, m.virtual_server_id, vs.slug AS virtual_server_slug, \
     m.upstream_server_id, up.name AS upstream_server_name, \
     m.method, m.tool_id, m.prompt_id, m.resource_uri, m.program_request_id, \
-    g.status_code, g.error_category, m.error_code, m.error_message, \
+    g.finding, g.rule_finding, g.status_code, g.error_category, m.error_code, m.error_message, \
     g.latency_total_ms, m.upstream_latency_ms, \
     m.request_bytes, m.response_bytes, \
     m.protocol_version, m.badges, m.transform_diff, \
@@ -875,6 +910,9 @@ fn mcp_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> St
     if query.upstream_server_id.is_some() {
         sql.push_str(&format!(" AND m.upstream_server_id = ${bind_idx}"));
         bind_idx += 1;
+    }
+    if let Some(found) = request_finding_sql(scope, query.level, query.blocked) {
+        sql.push_str(&format!(" AND {found}"));
     }
     if query.has_guardrail == Some(true) {
         // Static clause — no bind: the predicate every arm shares.
@@ -1015,7 +1053,7 @@ const WEB_COLUMNS: &str = "\
     w.bytes_in, w.bytes_out, \
     COALESCE(w.upstream_latency_ms, 0) AS upstream_latency_ms, \
     w.upstream_status, \
-    g.status_code, g.error_category, g.error_detail, \
+    g.finding, g.rule_finding, g.status_code, g.error_category, g.error_detail, \
     g.latency_total_ms, w.surface, w.parent_request_id, \
     w.badges, \
     w.url_results, w.filter_chain, \
@@ -1124,6 +1162,9 @@ fn web_list_sql(
     if query.web_query.is_some() {
         sql.push_str(&format!(" AND {} = lower(trim(${bind_idx}::text))", super::filters::WEB_QUERY_KEY_SQL));
         bind_idx += 1;
+    }
+    if let Some(found) = request_finding_sql(scope, query.level, query.blocked) {
+        sql.push_str(&format!(" AND {found}"));
     }
     if query.has_guardrail == Some(true) {
         // Static clause — no bind. Same shared predicate as the LLM listing: a
@@ -1240,7 +1281,7 @@ const A2A_COLUMNS: &str = "\
     request_id, timestamp, g.user_id, g.app_id, g.session_id, g.run_id, g.attestation, \
     a2.agent_id, ag.slug AS agent_slug, ag.name AS agent_name, \
     a2.method, a2.a2a_context_id, a2.a2a_task_id, a2.task_state, \
-    g.status_code, g.error_category, g.error_detail, \
+    g.finding, g.rule_finding, g.status_code, g.error_category, g.error_detail, \
     a2.error_code, a2.error_message, \
     g.latency_total_ms, a2.upstream_latency_ms, \
     a2.request_bytes, a2.response_bytes, \
@@ -1320,6 +1361,9 @@ fn a2a_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> Re
         // call is refused before it reaches the agent), so this predicate must not
         // copy the LLM arm's `phase:"response"`-pinned literal.
         sql.push_str(" AND a2.badges @> '[{\"code\":\"tool_blocked\"}]'::jsonb");
+    }
+    if let Some(found) = request_finding_sql(scope, query.level, query.blocked) {
+        sql.push_str(&format!(" AND {found}"));
     }
     if query.has_guardrail == Some(true) {
         // Static clause — no bind. Same shared predicate as every other arm: a
@@ -1454,7 +1498,16 @@ pub(crate) async fn list_audit_rows(
         ApiError::internal("database query failed")
     };
     let mut tx = super::begin_without_jit(conn).await.map_err(failed)?;
-    let page = rows_of_kind(&mut tx, query, scope, limit, offset).await?;
+    let mut page = rows_of_kind(&mut tx, query, scope, limit, offset).await?;
+    let is_call = |row: &&AuditLogRow| matches!(row, AuditLogRow::Decision { .. });
+    let calls: Vec<(Uuid, chrono::DateTime<chrono::Utc>)> = page.items.iter().filter(is_call).map(AuditLogRow::key).collect();
+    let mut askers = expert_results::askers(&mut tx, &calls).await.map_err(failed)?;
+    for row in &mut page.items {
+        let id = row.key().0;
+        if let AuditLogRow::Decision { experts, .. } = row {
+            *experts = askers.remove(&id).unwrap_or_default();
+        }
+    }
     tx.commit().await.map_err(failed)?;
     Ok(page)
 }
@@ -1467,9 +1520,9 @@ async fn rows_of_kind(
     offset: i64,
 ) -> Result<OffsetPage<AuditLogRow>, ApiError> {
     Ok(match query.kind.unwrap_or_default() {
-        AuditKind::Llm => list_audit_logs_llm(conn, query, scope, limit, offset)
-            .await?
-            .map(|entry| AuditLogRow::Llm { entry: Box::new(entry) }),
+        AuditKind::Llm | AuditKind::Decision | AuditKind::Model => {
+            list_audit_logs_llm(conn, query, scope, limit, offset).await?.map(AuditLogRow::of_model_call)
+        }
         AuditKind::Mcp => list_audit_logs_mcp(conn, query, scope, limit, offset)
             .await?
             .map(|entry| AuditLogRow::Mcp { entry: Box::new(entry) }),
@@ -1564,7 +1617,7 @@ pub(crate) async fn list_audit_logs_all(
         rows.extend(
             finish_rows(found.rows)
                 .into_iter()
-                .map(|entry| (entry.request_id, AuditLogRow::Llm { entry: Box::new(entry) })),
+                .map(|entry| (entry.request_id, AuditLogRow::of_model_call(entry))),
         );
     }
     let keys = of(Arm::Mcp);
@@ -1697,6 +1750,37 @@ mod tests {
         assert!(media_category_filter_sql("").is_none());
     }
 
+    #[test]
+    fn a_decision_is_listed_as_its_own_kind_and_never_as_an_llm_row() {
+        let scope = AuditScope::tenant(None, None);
+        let where_of = |kind, request_id| {
+            let mut query = AuditQuery::default();
+            (query.kind, query.request_id) = (kind, request_id);
+            llm_filters(&query, &scope, 1).sql
+        };
+        let (without, only) = (format!(" AND NOT {DECISION_CALL_SQL}"), format!(" AND {DECISION_CALL_SQL}"));
+        // `llm` is what a listing naming no kind reads.
+        for kind in [None, Some(AuditKind::Llm)] {
+            assert!(where_of(kind, None).contains(&without), "{kind:?}");
+        }
+        assert!(where_of(Some(AuditKind::Decision), None).contains(&only));
+        // A dashboard's figure over every model call, and the interleaved list.
+        for kind in [AuditKind::Model, AuditKind::All] {
+            assert!(!where_of(Some(kind), None).contains(DECISION_CALL_SQL), "{kind:?}");
+        }
+        // One request is found under either name; so is a page read by its keys.
+        for kind in [AuditKind::Llm, AuditKind::Decision] {
+            assert!(!where_of(Some(kind), Some(Uuid::nil())).contains(DECISION_CALL_SQL), "{kind:?}");
+        }
+        let by_keys = rows_of_query(&[key(1, 1)]).expect("keys");
+        assert!(!llm_filters(&by_keys, &scope, 1).sql.contains(DECISION_CALL_SQL));
+        // No media filter lists one either.
+        for value in ["_any", "unknown"] {
+            let sql = media_category_filter_sql(value).expect("a filter");
+            assert!(sql.contains("'decision'"), "{value}: {sql}");
+        }
+    }
+
     fn key(secs: i64, id: u128) -> ArmKey {
         ArmKey {
             request_id: Uuid::from_u128(id),
@@ -1764,6 +1848,7 @@ mod tests {
         query.badges = Some("tool_blocked,guardrail".parse().expect("codes"));
         query.key_id = Some(Uuid::nil());
         query.run_id = Some(Uuid::nil());
+        query.sandboxed = Some(false);
         query.sort = Some(AuditSort::Latency);
         for (arm, sql, _) in arm_statements(ArmRead::Keys, &query) {
             let alias = match arm {
@@ -1775,6 +1860,7 @@ mod tests {
             assert!(sql.contains(&format!(" AND {alias}.badges @> ANY($")), "{arm}: {sql}");
             assert!(sql.contains(" AND g.key_id = $"), "{arm}: {sql}");
             assert!(sql.contains(" AND g.run_id = $"), "{arm}: {sql}");
+            assert!(sql.contains(" AND g.attestation->>'kind' IS DISTINCT FROM 'sandbox'"), "{arm}: {sql}");
             // The LLM statement stops before its ORDER BY: its read appends
             // `figure_order`, held by `an_arm_orders_by_the_figure_asked_then_newest_first`.
             if arm != "llm" {
@@ -1789,6 +1875,7 @@ mod tests {
         for (arm, sql, _) in arm_statements(ArmRead::Keys, &AuditQuery::default()) {
             assert!(!sql.contains(".badges @> ANY(") && !sql.contains("g.key_id = $"), "{arm}: {sql}");
             assert!(!sql.contains("g.run_id = $"), "{arm}: {sql}");
+            assert!(!sql.contains("g.attestation->>"), "{arm}: {sql}");
             assert!(!sql.contains("latency_total_ms DESC"), "{arm}: {sql}");
         }
     }
@@ -1876,21 +1963,5 @@ mod tests {
         assert_eq!(order(&page), vec![('b', 7), ('a', 6), ('b', 4)]);
         let last = merge_page(vec![('a', a), ('b', b)], 5, 2);
         assert_eq!(order(&last), vec![('a', 5)]);
-    }
-
-    #[test]
-    fn a_session_alert_badge_reads_only_the_structured_columns() {
-        use streamscope_core::audit::{AlertLevel, AuditBadge};
-        assert_eq!(
-            session_alert_badge(Some("major"), Some("anomaly, security")),
-            Some(AuditBadge::SessionAlert {
-                experts: vec!["anomaly".to_string(), "security".to_string()],
-                level: AlertLevel::Major,
-            }),
-        );
-        assert_eq!(session_alert_badge(Some("major"), Some(" , ")), None);
-        assert_eq!(session_alert_badge(None, Some("anomaly")), None);
-        assert_eq!(session_alert_badge(Some("major"), None), None);
-        assert_eq!(session_alert_badge(Some("bogus"), Some("anomaly")), None);
     }
 }

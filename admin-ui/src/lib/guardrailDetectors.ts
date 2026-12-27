@@ -3,9 +3,8 @@
  * who uses one, and why it cannot be deleted. The server decides each again.
  */
 import type { components } from '#lib/generated/api-types.js';
-import { expertTitle } from './colormaps/experts.js';
 import { checkLabel } from './guardrailPolicy.js';
-import { VENDORS, credentialApplies, credentialBody, takesCredential, type ClassifierProtocol } from './guardrail-vendors.js';
+import { VENDORS, credentialApplies, credentialBody, isVendor, type ClassifierProtocol } from './guardrail-vendors.js';
 
 type Schemas = components['schemas'];
 export type Detector = Schemas['DetectorResponse'];
@@ -30,7 +29,6 @@ export type DetectorForm = {
 const OWN_TYPES: Partial<Record<ClassifierProtocol, string>> = {
 	guardrail_check: 'Classifier extension',
 	openai_moderations: 'OpenAI moderations',
-	decision: 'Decision model',
 };
 
 /** Every type a detector can have, the self-hosted ones first. */
@@ -83,7 +81,7 @@ export function credentialNote(form: DetectorForm, saved: Detector | null): stri
 /** Whether a save gives up the stored credential because the chosen type takes
  *  none: it could not be sent to it. */
 export function dropsCredential(form: DetectorForm, saved: Detector | null): boolean {
-	return form.protocol !== '' && !takesCredential(form.protocol) && saved !== null && saved.credential_state !== 'absent';
+	return form.protocol !== '' && !isVendor(form.protocol) && saved !== null && saved.credential_state !== 'absent';
 }
 
 /** The body of a create or an update; `null` while no type is chosen. */
@@ -114,29 +112,18 @@ export function formProblem(form: DetectorForm, saved: Detector | null): string 
 
 /** Who asks a detector: "used by 2 checks". */
 export function usesText(detector: Detector): string {
-	const experts = detector.used_by.filter((use) => use.type === 'session_expert').length;
-	const checks = detector.used_by.length - experts;
-	const count = (n: number, word: string) => (n > 0 ? [`${n} ${word}${n === 1 ? '' : 's'}`] : []);
-	const uses = [...count(checks, 'check'), ...count(experts, 'expert')];
-	if (uses.length > 0) return `chosen for ${uses.join(' and ')}`;
+	const checks = detector.used_by.length;
+	if (checks > 0) return `chosen for ${checks} check${checks === 1 ? '' : 's'}`;
 	return detector.is_guardrail_default ? '' : 'not used';
-}
-
-/** Whether a detector can be the one of every check that chooses none. A check
- *  that asks a decision model says how to read its answer, so it is chosen. */
-export function canBeDefault(detector: Pick<Detector, 'protocol'>): boolean {
-	return detector.protocol !== 'decision';
 }
 
 /** Why a detector cannot be deleted, or `null`. */
 export function whyNotDeletable(detector: Detector, all: readonly Detector[]): string | null {
 	if (detector.used_by.length > 0) {
-		const uses = detector.used_by.map((use) => use.type === 'session_expert'
-			? `the expert ${expertTitle(use.expert)}`
-			: [use.profile_name, checkLabel(use.check), use.question].filter((part) => part !== null).join(' / '));
+		const uses = detector.used_by.map((use) => `${use.profile_name} / ${checkLabel(use.check)}`);
 		return `Used by: ${uses.join(', ')}. Choose another detector there first.`;
 	}
-	if (detector.is_guardrail_default && all.some((d) => d.id !== detector.id && canBeDefault(d))) {
+	if (detector.is_guardrail_default && all.some((d) => d.id !== detector.id)) {
 		return 'This is the default detector. Make another one the default first.';
 	}
 	return null;

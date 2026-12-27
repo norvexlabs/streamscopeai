@@ -65,7 +65,7 @@ pub(crate) async fn a2a_dashboard_summary(
     })?;
 
     let guardrail_flagged = row.guardrail_flagged.unwrap_or(0);
-    let (calls, errors) = (row.calls.unwrap_or(0), row.errors.unwrap_or(0));
+    let (calls, errors, blocked) = (row.calls.unwrap_or(0), row.errors.unwrap_or(0), row.blocked.unwrap_or(0));
     Ok(A2aDashboardSummary {
         guardrail_drill_down: DrillDown::audit(
             guardrail_flagged,
@@ -78,7 +78,9 @@ pub(crate) async fn a2a_dashboard_summary(
         unique_users: row.unique_users.unwrap_or(0),
         errors,
         errors_drill_down: DrillDown::audit(calls, a2a_drill(query, start, end)).failed(errors),
-        blocked: row.blocked.unwrap_or(0),
+        blocked,
+        blocked_drill_down: (blocked > 0)
+            .then(|| DrillDown::audit(blocked, AuditDrill { badges: Some("tool_blocked".to_owned()), ..a2a_drill(query, start, end) })),
         guardrail_flagged,
         streamed: row.streamed.unwrap_or(0),
         p50_latency_ms: row.p50_latency_ms.unwrap_or(0.0),

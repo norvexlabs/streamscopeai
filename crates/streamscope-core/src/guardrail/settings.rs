@@ -15,10 +15,12 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use super::call_check::CallCheck;
 use super::checks::{place_of, Check, CheckKind, CheckMode, Checkpoint, Checks, PiiRules, ProfilePolicy, CHECKS};
 use super::classifier::{scan_deadline_from, ClassifierConfig};
-use super::detector::{Asks, Detector, Detectors};
-use super::question::{Asked, Question};
+use super::classifier::{ByModel, Who};
+use super::detector::{Detector, Detectors};
+use super::expert::{Expert, ExpertAction, ExpertResult, Reader, Unchecked, WITHIN};
 
 /// Posture applied to a flagged verdict.
 #[derive(
@@ -80,21 +82,12 @@ pub enum ClassifierProtocol {
     /// AWS Bedrock Guardrails (`…/guardrail/{id}/version/{v}/apply`), Bedrock
     /// API key. The URL is the full apply URL.
     AwsBedrockGuardrails,
-    /// A decision model (`POST /v1/systemone`): it answers questions about one
-    /// text with probabilities. The URL is the base URL; the API key is
-    /// optional.
-    Decision,
 }
 
 impl ClassifierProtocol {
     /// A third party's hosted detector, called with a stored credential.
     pub fn is_vendor(self) -> bool {
-        !matches!(self, Self::GuardrailCheck | Self::OpenaiModerations | Self::Decision)
-    }
-
-    /// Whether a credential can be stored for it.
-    pub fn takes_credential(self) -> bool {
-        self.is_vendor() || self == Self::Decision
+        !matches!(self, Self::GuardrailCheck | Self::OpenaiModerations)
     }
 }
 
@@ -106,10 +99,9 @@ pub struct GuardrailSettings {
     checks: Checks,
     /// Who reads the texts of each entry of [`CHECKS`]. `None`: the tenant has
     /// no detector for it, and that injection check does not exist.
-    detectors: [Option<Asks>; CHECKS.len()],
-    /// The organisation's own questions that are on, by name, each with where
-    /// it is asked.
-    questions: Vec<(Checkpoint, InjectionCheck)>,
+    detectors: [Option<Arc<Detector>>; CHECKS.len()],
+    /// The experts that are on, by name, each with where it reads.
+    experts: Vec<(Checkpoint, InjectionCheck)>,
     /// Score at or above which a text counts as an injection.
     threshold: f32,
     /// Whether a page that is read is folded between spotlight delimiters.
@@ -117,17 +109,22 @@ pub struct GuardrailSettings {
     pii: Arc<PiiRules>,
 }
 
-/// A check that is on and that a detector reads for: prompt injection or, with
-/// a `question`, one of the organisation's own. The only thing a scan takes
-/// ([`super::run_checks`]). Cheap to clone.
+/// Who reads for a check.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum By {
+    /// A detector, for prompt injection. A finding scores the profile's
+    /// sensitivity at least.
+    Detector(Arc<Detector>, f32),
+    /// An expert, for its own question and from its own limit on.
+    Expert(Arc<Expert>),
+}
+
+/// A check that is on: prompt injection, which a detector reads for, or an
+/// expert's. The only thing a scan takes ([`super::run_checks`]). Cheap to clone.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InjectionCheck {
-    detector: Arc<Detector>,
-    /// `None`: prompt injection.
-    question: Option<Arc<Question>>,
-    /// What a finding scores at least: the profile's sensitivity, or what the
-    /// check states for its detector.
-    threshold: f32,
+    by: By,
+    at: Checkpoint,
     value: Check,
     spotlight: bool,
 }
@@ -143,11 +140,6 @@ impl InjectionCheck {
     /// other asks [`Self::withholds_unread`].
     pub fn on_error(&self) -> GuardrailFailMode {
         self.value.on_error
-    }
-
-    /// Whether it asks one of the organisation's own questions.
-    pub fn is_question(&self) -> bool {
-        self.question.is_some()
     }
 
     /// Whether a text the detector did not read is withheld.
@@ -166,43 +158,89 @@ impl InjectionCheck {
         self.spotlight
     }
 
-    /// How to call the detector, for a scan that begins now.
-    pub fn classifier(&self) -> ClassifierConfig {
-        self.detector.config(self.threshold)
+    /// How to call the detector, for a scan that begins now; `None` for an
+    /// expert, which asks no detector.
+    pub fn classifier(&self) -> Option<ClassifierConfig> {
+        match &self.by {
+            By::Detector(detector, threshold) => Some(detector.config(*threshold)),
+            By::Expert(_) => None,
+        }
     }
 
-    pub(crate) fn protocol(&self) -> ClassifierProtocol {
-        self.detector.protocol
+    pub(crate) fn protocol(&self) -> Option<ClassifierProtocol> {
+        match &self.by {
+            By::Detector(detector, _) => Some(detector.protocol),
+            By::Expert(_) => None,
+        }
+    }
+
+    /// When a scan that begins now ends.
+    pub fn deadline(&self) -> tokio::time::Instant {
+        self.deadline_from(tokio::time::Instant::now())
     }
 
     /// When a scan that began at `began` ends: each detector has its own time.
     pub(crate) fn deadline_from(&self, began: tokio::time::Instant) -> tokio::time::Instant {
-        scan_deadline_from(began, self.detector.timeout_ms)
+        match &self.by {
+            By::Detector(detector, _) => scan_deadline_from(began, detector.timeout_ms),
+            By::Expert(_) => began + WITHIN,
+        }
     }
 
-    /// Whether both ask the same detector the same way: their texts can go to it
-    /// in one call. Each question to a decision model has its own threshold.
+    /// Whether both ask the same detector the same way, or the same decision
+    /// model: their texts can go to it in one call.
     pub(crate) fn asks_as(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.detector, &other.detector)
-            && (self.threshold == other.threshold || self.protocol() == ClassifierProtocol::Decision)
+        match (&self.by, &other.by) {
+            (By::Detector(one, from), By::Detector(two, other_from)) => Arc::ptr_eq(one, two) && from == other_from,
+            (By::Expert(one), By::Expert(two)) => one.model() == two.model(),
+            _ => false,
+        }
+    }
+
+    /// Who reads for it, in a scan of `reader`'s that ends at `deadline`.
+    pub(super) fn who(&self, reader: &Reader, deadline: tokio::time::Instant) -> Who {
+        match &self.by {
+            By::Detector(detector, threshold) => Who::Detector(ClassifierConfig { deadline, ..detector.config(*threshold) }),
+            By::Expert(expert) => {
+                Who::Model(ByModel { alias: expert.model().map(str::to_string), judge: reader.judge().cloned(), deadline })
+            }
+        }
+    }
+
+    pub(super) fn by(&self) -> &By {
+        &self.by
     }
 
     /// What is looked for.
     pub fn kind(&self) -> CheckKind {
-        self.question.as_ref().map_or(CheckKind::Injection, |question| question.kind())
+        self.expert().map_or(CheckKind::Injection, Expert::kind)
     }
 
-    /// The organisation's question it asks; `None`: prompt injection.
-    pub(crate) fn question(&self) -> Option<&Question> {
-        self.question.as_deref()
+    /// Where the texts it reads come from.
+    pub fn at(&self) -> Checkpoint {
+        self.at
     }
 
-    /// What a decision model is asked for it; `None` for any other detector.
-    pub(crate) fn asked(&self) -> Option<Asked> {
-        (self.protocol() == ClassifierProtocol::Decision).then(|| Asked {
-            question: self.question.clone().unwrap_or_else(Question::injection),
-            flag_from: self.threshold,
-        })
+    /// The expert that reads; `None`: a detector does.
+    pub fn expert(&self) -> Option<&Expert> {
+        match &self.by {
+            By::Detector(..) => None,
+            By::Expert(expert) => Some(expert),
+        }
+    }
+
+    /// What its expert says of a text that was not read, for `why`; `None` for a
+    /// check that asks a detector.
+    pub fn unread(&self, why: Unchecked) -> Option<ExpertResult> {
+        let action = if self.withholds_unread() { ExpertAction::Replaced } else { ExpertAction::NotChecked };
+        self.expert().map(|expert| ExpertResult { action, ..expert.unread(self.at, why) })
+    }
+
+    pub(super) fn shared_expert(&self) -> Option<Arc<Expert>> {
+        match &self.by {
+            By::Detector(..) => None,
+            By::Expert(expert) => Some(expert.clone()),
+        }
     }
 }
 
@@ -425,33 +463,30 @@ impl GuardrailSettings {
     /// workspace's, whose analysis traffic quotes attacks and personal data and
     /// must reach its model unchanged.
     pub fn disabled() -> Self {
-        Self { checks: Checks::ALL_OFF, questions: Vec::new(), ..Self::default() }
+        Self { checks: Checks::ALL_OFF, experts: Vec::new(), ..Self::default() }
     }
 
     /// Put a profile's settled `policy` and the tenant's `detectors` together:
     /// the only constructor of what a request is screened with, and the only
     /// place where a check is given who reads for it.
     pub fn resolve(flags: &GuardrailFlags, policy: &ProfilePolicy, detectors: &Detectors) -> Self {
-        let mut questions: Vec<(Checkpoint, InjectionCheck)> = policy
-            .questions()
-            .filter(|asked| asked.value.mode != CheckMode::Off)
-            .map(|asked| {
-                let (question, Asks { detector, flag_from }) = detectors.of_question(asked.question, &asked.steps);
-                // One that cannot be asked has no threshold, and nothing to
-                // compare with it.
-                let threshold = flag_from.unwrap_or(1.0);
+        let mut experts: Vec<(Checkpoint, InjectionCheck)> = policy
+            .experts()
+            .filter(|named| named.value.mode != CheckMode::Off)
+            .map(|named| {
+                let by = By::Expert(detectors.expert(named.expert));
                 // Marking a page as untrusted answers an attack, not a rule.
-                (asked.at, InjectionCheck { detector, question: Some(question), threshold, value: asked.value, spotlight: false })
+                (named.at, InjectionCheck { by, at: named.at, value: named.value, spotlight: false })
             })
             .collect();
-        questions.sort_by(|(_, a), (_, b)| a.question().map(Question::name).cmp(&b.question().map(Question::name)));
+        experts.sort_by(|(_, a), (_, b)| a.expert().map(Expert::name).cmp(&b.expert().map(Expert::name)));
         Self {
             checks: policy.checks,
-            questions,
+            experts,
             detectors: CHECKS.map(|(kind, at, _)| match kind {
                 CheckKind::Injection => detectors.of_steps(policy.steps(kind, at)),
-                // Its detector is in process.
-                CheckKind::Pii | CheckKind::Question(_) => None,
+                // Personal information is found in process.
+                CheckKind::Pii | CheckKind::Expert(_) => None,
             }),
             threshold: policy.threshold,
             spotlight: flags.spotlight,
@@ -466,22 +501,36 @@ impl GuardrailSettings {
         if value.mode == CheckMode::Off {
             return None;
         }
-        let Asks { detector, flag_from } = self.detectors[place_of(CheckKind::Injection, at)?].clone()?;
-        let threshold = flag_from.unwrap_or(self.threshold);
-        Some(InjectionCheck { detector, question: None, threshold, value, spotlight: self.spotlight })
+        let detector = self.detectors[place_of(CheckKind::Injection, at)?].clone()?;
+        Some(InjectionCheck { by: By::Detector(detector, self.threshold), at, value, spotlight: self.spotlight })
     }
 
-    /// Everything a detector reads a text from `at` for: prompt injection, then
-    /// the organisation's questions by name. Empty when it is not read.
+    /// Everything a text from `at` is read for: prompt injection, then the
+    /// experts by name. Empty when it is not read.
     pub fn reads(&self, at: Checkpoint) -> Vec<InjectionCheck> {
-        let questions = self.questions.iter().filter(|(asked_at, _)| *asked_at == at).map(|(_, check)| check.clone());
-        self.injection(at).into_iter().chain(questions).collect()
+        self.injection(at).into_iter().chain(self.experts_at(at).cloned()).collect()
+    }
+
+    fn experts_at(&self, at: Checkpoint) -> impl Iterator<Item = &InjectionCheck> {
+        self.experts.iter().filter(move |(reads_at, _)| *reads_at == at).map(|(_, check)| check)
+    }
+
+    /// Whether any expert is on: a request with none needs nobody to ask.
+    pub fn has_experts(&self) -> bool {
+        !self.experts.is_empty()
     }
 
     /// The personal-information check at `at`; `None` when it is off.
     pub fn pii(&self, at: Checkpoint) -> Option<PiiCheck> {
         let mode = self.checks.get(CheckKind::Pii, at).mode;
         (mode != CheckMode::Off).then(|| PiiCheck { rules: self.pii.clone(), enforces: mode == CheckMode::Enforce })
+    }
+
+    /// The check of the tool calls a model asks for; `None` when no expert reads
+    /// them. It records, whatever is stored: nothing waits for its verdict.
+    pub fn tool_calls(&self) -> Option<CallCheck> {
+        let experts: Vec<Arc<Expert>> = self.experts_at(Checkpoint::ToolCalls).filter_map(InjectionCheck::shared_expert).collect();
+        (!experts.is_empty()).then(|| CallCheck::new(experts))
     }
 
     /// The checks a model request goes through.
@@ -496,7 +545,7 @@ impl GuardrailSettings {
     /// How the first check, on or off, asks its detector.
     #[cfg(test)]
     pub(crate) fn a_detector(&self) -> Option<ClassifierConfig> {
-        self.detectors.iter().flatten().next().map(|asks| asks.detector.config(self.threshold))
+        self.detectors.iter().flatten().next().map(|detector| detector.config(self.threshold))
     }
 }
 
@@ -598,7 +647,7 @@ pub(crate) mod fixture {
     use super::*;
     use crate::guardrail::checks::{settle, GuardrailProfileOwn, Place, StoredCheck, StoredStep};
     use crate::guardrail::detector::StoredDetector;
-    use crate::decision::StoredQuestion;
+    use crate::guardrail::expert::StoredExpert;
 
     pub(crate) type On = (CheckKind, Checkpoint, CheckMode, GuardrailFailMode);
 
@@ -620,7 +669,7 @@ pub(crate) mod fixture {
                 on_error: asked(*kind, *at).map(|on| on.3),
                 locked: false,
                 steps: pick(*kind, *at)
-                    .map(|detector_id| StoredStep { step: 1, detector_id, clean_below: None, flag_from: None })
+                    .map(|detector_id| StoredStep { step: 1, detector_id, clean_below: None })
                     .into_iter()
                     .collect(),
             })
@@ -631,19 +680,10 @@ pub(crate) mod fixture {
     /// A detector at `url`, with what a new one has. The same address is the
     /// same detector.
     pub(crate) fn at(url: &str) -> Detector {
-        speaking("guardrail_check", url)
-    }
-
-    /// A decision model at `url`.
-    pub(crate) fn decision_at(url: &str) -> Detector {
-        speaking("decision", url)
-    }
-
-    fn speaking(protocol: &str, url: &str) -> Detector {
         let row = StoredDetector {
             id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, url.as_bytes()),
             name: "Classifier".to_string(),
-            protocol: protocol.to_string(),
+            protocol: "guardrail_check".to_string(),
             url: url.to_string(),
             model: None,
             encrypted_credential: None,
@@ -661,40 +701,43 @@ pub(crate) mod fixture {
         GuardrailSettings::resolve(&GuardrailFlags::default(), &policy(on), &Detectors::one(detector.clone()))
     }
 
-    /// `on` and nothing else, each asked of `model`, a decision model, and a
-    /// finding from 0.5 on. Question n is "Question n", and asks "Is it n?".
-    pub(crate) fn decided(model: &Detector, on: &[On]) -> GuardrailSettings {
-        let row = |kind: CheckKind, at: Checkpoint, mode, on_error, steps| StoredCheck {
+    /// Expert `n`: it is "Expert n", asks the model `decider` "Is it n?", and
+    /// finds from 0.5 on.
+    pub(crate) fn expert(n: u128) -> StoredExpert {
+        StoredExpert {
+            id: uuid::Uuid::from_u128(n),
+            name: format!("Expert {n}"),
+            kind: "noul".to_string(),
+            instructions: format!("Is it {n}?"),
+            criteria: None,
+            counts: None,
+            flag_from: 0.5,
+            level: crate::audit::FindingLevel::Major,
+            model: Some("decider".to_string()),
+        }
+    }
+
+    /// `on` and nothing else: prompt injection read by `detector`, and the
+    /// experts of [`expert`].
+    pub(crate) fn with_experts(detector: &Detector, on: &[On]) -> GuardrailSettings {
+        let row = |kind: CheckKind, at: Checkpoint, mode, on_error| StoredCheck {
             check: at.as_str().to_string(),
             kind: kind.as_str().to_string(),
             mode: Some(mode),
             on_error: Some(on_error),
             locked: false,
-            steps,
+            steps: vec![],
         };
-        let asked = |kind, at| on.iter().any(|(k, c, ..)| (*k, *c) == (kind, at));
-        let off = CHECKS.iter().filter(|(kind, at, _)| !asked(*kind, *at));
-        let mut checks: Vec<StoredCheck> =
-            off.map(|(kind, at, _)| row(*kind, *at, CheckMode::Off, GuardrailFailMode::Open, vec![])).collect();
-        let mut questions: Vec<StoredQuestion> = Vec::new();
-        for (kind, at, mode, on_error) in on {
-            let step = StoredStep { step: 1, detector_id: model.id, clean_below: None, flag_from: Some(0.5) };
-            checks.push(row(*kind, *at, *mode, *on_error, vec![step]));
-            if let CheckKind::Question(id) = kind
-                && !questions.iter().any(|q| q.id == *id)
-            {
-                questions.push(StoredQuestion {
-                    id: *id,
-                    name: format!("Question {}", id.as_u128()),
-                    kind: "noul".to_string(),
-                    instructions: format!("Is it {}?", id.as_u128()),
-                    criteria: None,
-                    counts: None,
-                });
-            }
-        }
+        let named = |kind, at| on.iter().any(|(k, c, ..)| (*k, *c) == (kind, at));
+        let off = CHECKS.iter().filter(|(kind, at, _)| !named(*kind, *at));
+        let mut checks: Vec<StoredCheck> = off.map(|(kind, at, _)| row(*kind, *at, CheckMode::Off, GuardrailFailMode::Open)).collect();
+        checks.extend(on.iter().map(|(kind, at, mode, on_error)| row(*kind, *at, *mode, *on_error)));
+        let experts: Vec<StoredExpert> = on
+            .iter()
+            .filter_map(|(kind, ..)| if let CheckKind::Expert(id) = kind { Some(expert(id.as_u128())) } else { None })
+            .collect();
         let policy = settle(Some(&GuardrailProfileOwn { checks, ..Default::default() }), None, Place::Standalone);
-        let detectors = Detectors::one(model.clone()).with_questions(&questions);
+        let detectors = Detectors::one(detector.clone()).with_experts(&experts);
         GuardrailSettings::resolve(&GuardrailFlags::default(), &policy, &detectors)
     }
 
@@ -757,7 +800,7 @@ mod tests {
         assert!(!check.enforces());
         assert_eq!(check.on_error(), Open);
         assert!(check.spotlight());
-        let cfg = check.classifier();
+        let cfg = check.classifier().unwrap();
         assert_eq!(cfg.protocol, ClassifierProtocol::GuardrailCheck);
         assert_eq!(cfg.threshold, 0.9);
         assert_eq!(cfg.timeout_ms, 2000);
@@ -794,7 +837,7 @@ mod tests {
             is_guardrail_default,
         };
         let detectors = Detectors::open(&[row(1, true), row(2, false)], None);
-        let pick = |n: u128| vec![StoredStep { step: 1, detector_id: uuid::Uuid::from_u128(n), clean_below: None, flag_from: None }];
+        let pick = |n: u128| vec![StoredStep { step: 1, detector_id: uuid::Uuid::from_u128(n), clean_below: None }];
         let policy_with = |at: Checkpoint, steps: Vec<StoredStep>| {
             use crate::guardrail::checks::{settle, GuardrailProfileOwn, Place, StoredCheck};
             let row = |c: Checkpoint| StoredCheck {
@@ -812,7 +855,7 @@ mod tests {
 
         let s = of(pick(2));
         let (page, tool) = (s.injection(WebPages).unwrap(), s.injection(ToolDescriptions).unwrap());
-        assert_eq!((page.classifier().url, tool.classifier().url), ("http://d1.test".into(), "http://d2.test".into()));
+        assert_eq!((page.classifier().unwrap().url, tool.classifier().unwrap().url), ("http://d1.test".into(), "http://d2.test".into()));
         assert!(!page.asks_as(&tool) && page.asks_as(&s.injection(AgentContent).unwrap()));
         let began = tokio::time::Instant::now();
         assert_eq!((page.deadline_from(began) - began).as_millis(), 100);
@@ -822,8 +865,8 @@ mod tests {
         let chain = [pick(1), vec![StoredStep { step: 2, ..pick(2)[0].clone() }]].concat();
         for steps in [chain, pick(3)] {
             let s = of(steps);
-            assert!(s.injection(ToolDescriptions).unwrap().classifier().unreadable);
-            assert!(!s.injection(WebPages).unwrap().classifier().unreadable);
+            assert!(s.injection(ToolDescriptions).unwrap().classifier().unwrap().unreadable);
+            assert!(!s.injection(WebPages).unwrap().classifier().unwrap().unreadable);
         }
     }
 
@@ -883,7 +926,7 @@ mod tests {
         let r = GuardrailSettings::resolve(&flags, &policy, &Detectors::one(detector));
         let check = r.injection(McpResults).unwrap();
         // detector half
-        let cfg = check.classifier();
+        let cfg = check.classifier().unwrap();
         assert_eq!(cfg.url, "http://c:8000", "no trailing slash");
         assert_eq!(cfg.protocol, ClassifierProtocol::OpenaiModerations);
         assert_eq!((cfg.timeout_ms, cfg.max_windows, cfg.max_windows_content), (250, 8, 24));
@@ -906,6 +949,37 @@ mod tests {
         assert!(!injection.observed().enforces() && !injection.observed().withholds_unread());
         assert!(!pii.observed().enforces());
         assert_eq!(pii.observed().rules(), pii.rules());
+    }
+
+    #[test]
+    fn tool_calls_are_read_by_the_experts_that_are_on_there_and_no_other() {
+        let expert = |n: u128| CheckKind::Expert(uuid::Uuid::from_u128(n));
+        let on = |n, at, mode| (expert(n), at, mode, Open);
+        let reads = |on: &[fixture::On]| fixture::with_experts(&fixture::at("http://c:8000"), on);
+        assert!(reads(&[on(1, Checkpoint::ToolCalls, Off)]).tool_calls().is_none());
+        // Whatever is stored, it is on and records.
+        for mode in [Observe, Enforce] {
+            assert!(reads(&[on(1, Checkpoint::ToolCalls, mode)]).tool_calls().is_some());
+        }
+        let texts = reads(&[on(1, McpResults, Observe)]);
+        assert!(texts.tool_calls().is_none() && texts.has_experts());
+        assert!(!GuardrailSettings::default().has_experts() && !GuardrailSettings::disabled().has_experts());
+    }
+
+    /// An expert's text goes with that of another of its model, and never to a
+    /// detector.
+    #[test]
+    fn experts_of_one_model_are_asked_together() {
+        let on = |kind| (kind, McpResults, Enforce, Closed);
+        let experts = [1, 2].map(|n| on(CheckKind::Expert(uuid::Uuid::from_u128(n))));
+        let s = fixture::with_experts(&fixture::at("http://c:8000"), &[on(Injection), experts[0], experts[1]]);
+        let [detector, one, two] = &s.reads(McpResults)[..] else { panic!("three checks") };
+        assert!(one.asks_as(two) && !one.asks_as(detector) && !detector.asks_as(one));
+        assert!(one.classifier().is_none() && detector.classifier().is_some());
+        assert_eq!((one.at(), one.expert().map(Expert::name)), (McpResults, Some("Expert 1")));
+        assert!(!one.spotlight() && detector.spotlight());
+        let began = tokio::time::Instant::now();
+        assert_eq!(one.deadline_from(began) - began, WITHIN);
     }
 
     #[test]
@@ -992,7 +1066,7 @@ mod tests {
                             assert_eq!(check.withholds_unread(), enforces && old.fail_mode == Closed, "{at:?} {old:?}");
                         }
                     }
-                    CheckKind::Question(_) => unreachable!("none is listed"),
+                    CheckKind::Expert(_) => unreachable!("none is listed"),
                     Pii => {
                         let check = new.pii(at);
                         assert_eq!(check.is_some(), read, "{at:?} {old:?}");
@@ -1019,20 +1093,20 @@ mod tests {
         let detector = Detector { unreadable: true, ..fixture::at("http://c:8000") };
         let inputs = [GuardrailInput { id: "0".into(), classifiable: "hello".into(), target: String::new() }];
         let with = |mode, on_error| fixture::only(&detector, &[(Injection, UserMessages, mode, on_error)]).injection(UserMessages);
-        let reader = crate::guardrail::Reader { tenant: uuid::Uuid::nil(), user: uuid::Uuid::nil() };
+        let reader = crate::guardrail::Reader::new(uuid::Uuid::nil(), uuid::Uuid::nil());
         let reasons = |badges: &[crate::audit::badge::AuditBadge]| serde_json::to_string(badges).unwrap();
 
         let closed = with(Enforce, Closed).unwrap();
-        let out = run_checks(std::slice::from_ref(&closed), &inputs, GuardrailSurface::Inbound, reader).await.expect("not inert");
+        let out = run_checks(std::slice::from_ref(&closed), &inputs, GuardrailSurface::Inbound, &reader).await.expect("not inert");
         assert!(out.strips["0"].contains("could not be screened"), "{:?}", out.strips);
         assert!(reasons(&out.badges).contains("\"settings\""), "{}", reasons(&out.badges));
         assert_eq!(crate::guardrail::Withheld::of_step(&out.steps[0]), crate::guardrail::Withheld::Unavailable);
 
         let open = with(Enforce, Open).unwrap();
-        let out = run_checks(std::slice::from_ref(&open), &inputs, GuardrailSurface::Inbound, reader).await.expect("not inert");
+        let out = run_checks(std::slice::from_ref(&open), &inputs, GuardrailSurface::Inbound, &reader).await.expect("not inert");
         assert!(out.strips.is_empty() && reasons(&out.badges).contains("\"settings\""));
         let observe = with(Observe, Closed).unwrap();
-        let out = run_checks(std::slice::from_ref(&observe), &inputs, GuardrailSurface::Inbound, reader).await.expect("not inert");
+        let out = run_checks(std::slice::from_ref(&observe), &inputs, GuardrailSurface::Inbound, &reader).await.expect("not inert");
         assert!(out.strips.is_empty() && reasons(&out.badges).contains("\"settings\""));
 
         // A profile switched off stays off.

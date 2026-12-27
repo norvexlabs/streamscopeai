@@ -1,7 +1,6 @@
 import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import {
-	askProblem,
 	bandOf,
 	BANDS,
 	canLock,
@@ -15,20 +14,18 @@ import {
 	draftOf,
 	draftProblem,
 	findsNothing,
-	flaggedFrom,
 	heldBand,
 	heldEntities,
-	kindOfQuestion,
+	expertOf,
+	kindOfExpert,
 	looksForNoneOf,
 	offRefusal,
 	patchOf,
-	questionOf,
 	rebase,
 	saveWarnings,
 	stepsOf,
 	thresholdOf,
 	unreadChecks,
-	type Cell,
 	type Check,
 	type CheckView,
 	type DetectorName,
@@ -47,7 +44,7 @@ const row = (check: CheckView['check'], kind: string, over: Partial<CheckView> =
 	const inherited = over.inherited ?? OFF;
 	return {
 		check, kind, mode: null, on_error: null, inherited, locked: false, floor: null, effective: inherited,
-		steps: null, inherited_steps: [], effective_steps: [], ...over,
+		steps: null, inherited_steps: [], effective_steps: [], expert: null, ...over,
 	};
 };
 
@@ -268,7 +265,6 @@ describe('who reads', () => {
 			],
 			held: null,
 			overridden: null,
-			flagFrom: undefined,
 		});
 		// A Layered profile follows the Default profile's pick.
 		const layered = choice(saved('layered', [on({ inherited_steps: pick('b'), effective_steps: pick('b') })]));
@@ -289,7 +285,7 @@ describe('who reads', () => {
 			const draft = draftOf(s.policy);
 			const now = () => detectorChoice(s, s.policy.checks[0], draft.checks[MCP], all);
 			expect(now()?.value).toBe('b');
-			draft.checks[MCP].steps = stepsOf('follow', draft.checks[MCP], []);
+			draft.checks[MCP].steps = stepsOf('follow', draft.checks[MCP]);
 			expect(patchOf(s, draft)?.checks).toEqual([{ check: 'mcp_results', kind: 'injection', steps: null }]);
 			// Shown until it is saved: it can still be put back.
 			expect(now()?.value).toBe('follow');
@@ -322,7 +318,6 @@ describe('who reads', () => {
 		const newer = [
 			[{ step: 1, detector_id: 'a' }, { step: 2, detector_id: 'b' }],
 			[{ step: 1, detector_id: 'a', clean_below: 0.2 }],
-			[{ step: 1, detector_id: 'a', flag_from: 0.2 }],
 			[{ step: 2, detector_id: 'a' }],
 		];
 		for (const steps of newer) {
@@ -330,10 +325,10 @@ describe('who reads', () => {
 			const shown = choice(s);
 			expect(shown?.options.find((o) => o.value === shown.value)?.label).toBe('Set by a newer version');
 			const draft = draftOf(s.policy);
-			draft.checks[MCP].steps = stepsOf(shown?.value ?? '', draft.checks[MCP], DETECTORS);
+			draft.checks[MCP].steps = stepsOf(shown?.value ?? '', draft.checks[MCP]);
 			expect(patchOf(s, draft)).toBeNull();
 			// Control: another detector replaces it.
-			draft.checks[MCP].steps = stepsOf('b', draft.checks[MCP], DETECTORS);
+			draft.checks[MCP].steps = stepsOf('b', draft.checks[MCP]);
 			expect(patchOf(s, draft)?.checks).toEqual([{ check: 'mcp_results', kind: 'injection', steps: pick('b') }]);
 		}
 	});
@@ -346,7 +341,7 @@ describe('who reads', () => {
 	it('picking_the_default_again_is_null', () => {
 		const s = saved('standalone', [on({ steps: pick('b'), effective_steps: pick('b') })]);
 		const draft = draftOf(s.policy);
-		draft.checks[MCP].steps = stepsOf('follow', draft.checks[MCP], DETECTORS);
+		draft.checks[MCP].steps = stepsOf('follow', draft.checks[MCP]);
 		expect(patchOf(s, draft)?.checks).toEqual([{ check: 'mcp_results', kind: 'injection', steps: null }]);
 	});
 
@@ -417,7 +412,7 @@ describe('what is asked before a save', () => {
 		draft.checks[MCP].mode = 'enforce';
 		expect(saveWarnings(start, draft).enforces.map((c) => c.check)).toEqual(['mcp_results']);
 		expect(confirmText(start, draft)).toEqual({
-			title: 'Start enforcing?',
+			title: 'Start blocking?',
 			message: 'MCP results will be withheld when they are flagged, in every workspace that uses this profile.',
 		});
 
@@ -458,7 +453,7 @@ describe('what is asked before a save', () => {
 		expect(asked?.message).toContain('It also sets the lowest sensitivity for every check of this kind.');
 		draft.checks['pii:user_messages'].mode = 'enforce';
 		const both = confirmText(s, draft);
-		expect(both?.title).toBe('Start enforcing?');
+		expect(both?.title).toBe('Start blocking?');
 		expect(both?.message).toContain('Personal information in User messages will be masked, in every workspace that uses this profile, and in every profile that follows it.');
 		expect(both?.message).toContain('Lock 1 check?');
 	});
@@ -471,7 +466,7 @@ describe('what is asked before a save', () => {
 		const draft = draftOf(s.policy);
 		draft.checks[MCP].mode = 'enforce';
 		expect(confirmText(s, draft)).toEqual({
-			title: 'Start enforcing?',
+			title: 'Start blocking?',
 			message:
 				'MCP results will be withheld when they are flagged, in every workspace, whatever its profile and also when its guardrail is Off, except the Agent workspace.',
 		});
@@ -498,104 +493,6 @@ describe('what is asked before a save', () => {
 		held.checks['pii:tool_arguments'].mode = 'enforce';
 		expect(confirmText(onDefault, held)?.message).toMatch(/^A call to an MCP server will be refused .*, in every workspace, whatever its profile/);
 		expect(checkWords(s.policy.checks[0]).enforce).toBe('The call is refused. Nothing is masked.');
-	});
-});
-
-describe('a question', () => {
-	const ALL: DetectorName[] = [
-		{ id: 'a', name: 'Ours', protocol: 'guardrail_check', is_guardrail_default: true },
-		{ id: 'm', name: 'Judge', protocol: 'decision', is_guardrail_default: false },
-	];
-	const TONE = kindOfQuestion('q1');
-	const KEY = `${TONE}:mcp_results`;
-	const asked = (over: Partial<CheckView> = {}) => row('mcp_results', TONE, over);
-	const judge = (flag_from: number | null) => [{ step: 1, detector_id: 'm', flag_from }];
-
-	it('is_named_by_the_kind_of_its_checks', () => {
-		expect([questionOf(TONE), questionOf('injection'), questionOf('pii')]).toEqual(['q1', null, null]);
-		expect(checkWords(asked())).toEqual({ ...checkWords(row('mcp_results', 'injection')) });
-		expect(checkWords(row('agent_content', TONE)).help).toContain('not asked about the card');
-		expect(checkWords(row('mcp_results', 'a_later_kind')).enforce).toBe('');
-	});
-
-	it('is_answered_by_a_decision_model_that_is_chosen', () => {
-		const s = saved('standalone', [asked({ mode: 'observe', effective: OBSERVE })]);
-		const offer = (from: Saved, all = ALL) => detectorChoice(from, from.policy.checks[0], draftOf(from.policy).checks[KEY], all);
-		expect(offer(s)).toMatchObject({ value: 'follow', options: [{ label: 'Choose a decision model' }, { value: 'm' }], flagFrom: undefined });
-		expect(offer(s, ALL.slice(1))?.options).toHaveLength(2);
-		const layered = saved('layered', [asked({ inherited: OBSERVE })]);
-		expect(offer(layered)?.options[0].label).toBe('Default (nobody)');
-		const held = saved('layered', [asked({ inherited: OBSERVE, locked: true, floor: OBSERVE })]);
-		expect(offer(held)?.held).toBe('Nobody');
-		// Control: prompt injection may ask either, and has a default.
-		const injection = saved('standalone', [row('mcp_results', 'injection', { mode: 'observe', effective: OBSERVE })]);
-		expect(detectorChoice(injection, injection.policy.checks[0], draftOf(injection.policy).checks[MCP], ALL)?.options).toHaveLength(3);
-	});
-
-	it('a_decision_model_alone_can_be_chosen_for_prompt_injection_and_reads_nothing_until_then', () => {
-		const only = ALL.slice(1);
-		const injection = (over: Partial<CheckView> = {}) => row('mcp_results', 'injection', { mode: 'observe', effective: OBSERVE, ...over });
-		const unread = (s: Saved, all: DetectorName[], edit?: (cell: Cell) => void) => {
-			const draft = draftOf(s.policy);
-			edit?.(draft.checks[MCP]);
-			return unreadChecks(s, draft, all);
-		};
-		const label = checkWords({ check: 'mcp_results', kind: 'injection' }).label;
-		const s = saved('standalone', [injection()]);
-		const offered = detectorChoice(s, s.policy.checks[0], draftOf(s.policy).checks[MCP], only);
-		expect(offered).toMatchObject({ value: 'follow', options: [{ label: 'No detector' }, { value: 'm' }] });
-		expect(unread(s, only)).toEqual([label]);
-		// Chosen here, or by the profile it follows, or off, or with a default.
-		expect(unread(s, only, (cell) => (cell.steps = judge(0.5)))).toEqual([]);
-		expect(unread(s, only, (cell) => (cell.mode = 'off'))).toEqual([]);
-		expect(unread(saved('layered', [injection({ inherited_steps: judge(0.5) })]), only)).toEqual([]);
-		expect(unread(s, ALL)).toEqual([]);
-		// Under a lock the Default's choice counts, not this profile's.
-		const held = saved('layered', [injection({ steps: judge(0.5), floor: OBSERVE })]);
-		expect(unread(held, only)).toEqual([label]);
-		// A question is not prompt injection; with no detector at all the page says so once.
-		expect(unreadChecks(saved('standalone', [asked({ mode: 'observe' })]), draftOf(saved('standalone', [asked({ mode: 'observe' })]).policy), only)).toEqual([]);
-		expect(unread(s, [])).toEqual([]);
-	});
-
-	it('is_saved_with_the_probability_from_which_its_answer_counts', () => {
-		const s = saved('standalone', [asked()]);
-		const draft = draftOf(s.policy);
-		const cell = draft.checks[KEY];
-		cell.mode = 'observe';
-		expect(askProblem(s, draft, ALL)).toContain('choose the decision model');
-		cell.steps = stepsOf('m', cell, ALL);
-		expect(cell.steps).toEqual(judge(0.5));
-		expect(askProblem(s, draft, ALL)).toBeNull();
-		for (const [from, taken] of [[0, true], [1, true], [1.01, false], [-0.01, false], [null, false]] as const) {
-			cell.steps = flaggedFrom(cell, from);
-			expect(askProblem(s, draft, ALL) === null, `${from}`).toBe(taken);
-		}
-		cell.steps = flaggedFrom(cell, 0.8);
-		// Another decision model starts with the same number.
-		const two: DetectorName[] = [...ALL, { id: 'n', name: 'Second', protocol: 'decision', is_guardrail_default: false }];
-		expect(stepsOf('n', cell, two)).toEqual([{ step: 1, detector_id: 'n', flag_from: 0.8 }]);
-		expect(stepsOf('a', cell, ALL)).toEqual([{ step: 1, detector_id: 'a' }]);
-		expect(patchOf(s, draft)?.checks).toEqual([{ check: 'mcp_results', kind: TONE, mode: 'observe', steps: judge(0.8) }]);
-	});
-
-	it('needs_nobody_while_it_is_off_or_was_already_so', () => {
-		const s = saved('standalone', [asked({ mode: 'observe', effective: OBSERVE })]);
-		const draft = draftOf(s.policy);
-		expect(askProblem(s, draft, ALL)).toBeNull();
-		draft.checks[KEY].on_error = 'closed';
-		expect(askProblem(s, draft, ALL)).not.toBeNull();
-		draft.checks[KEY].mode = 'off';
-		expect(askProblem(s, draft, ALL)).toBeNull();
-	});
-
-	it('is_confirmed_in_words_that_do_not_promise_it_is_right', () => {
-		const s = saved('default', [asked({ steps: judge(0.5) }), row('mcp_results', kindOfQuestion('q2'), { steps: judge(0.5) })]);
-		const draft = draftOf(s.policy);
-		for (const cell of Object.values(draft.checks)) Object.assign(cell, { mode: 'enforce', locked: true });
-		const message = confirmText(s, draft)?.message;
-		expect(message).toMatch(/^MCP results will be withheld when the answer to a question counts, .*Observe\./);
-		expect(message).not.toContain('lowest sensitivity');
 	});
 });
 
@@ -697,5 +594,52 @@ describe('beside the table', () => {
 		expect(offRefusal([{ is_default: true, locked: false }], 'standard')).toBeUndefined();
 		expect(offRefusal([{ is_default: true, locked: false }, { is_default: false, locked: true }], 'standard')).toBeUndefined();
 		expect(offRefusal([], 'standard')).toBeUndefined();
+	});
+});
+
+describe('an expert', () => {
+	const ID = '0c1f';
+	const KIND = kindOfExpert(ID);
+	const asked = (check: CheckView['check'], over: Partial<CheckView> = {}) => row(check, KIND, { expert: 'Too rude?', ...over });
+	const viewOf = (place: Place, view: CheckView) => cellView(saved(place, [view]), view, draftOf(policy([view])).checks[checkKey(view)]);
+
+	it('is_named_by_the_kind_of_its_checks', () => {
+		expect([expertOf(KIND), expertOf('injection'), expertOf('pii')]).toEqual([ID, null, null]);
+		expect(checkWords(asked('mcp_results'))).toEqual(checkWords(row('mcp_results', 'injection')));
+		expect(checkWords(asked('agent_content')).help).toContain('do not read the card');
+		expect(checkWords(row('mcp_results', 'a_later_kind')).enforce).toBe('');
+	});
+
+	it('acts_on_a_text_and_only_records_a_tool_call', () => {
+		const text = viewOf('standalone', asked('mcp_results'));
+		expect([values(text.modes), values(text.onErrors)]).toEqual([['off', 'observe', 'enforce'], ['open', 'closed']]);
+		const call = viewOf('standalone', asked('tool_calls'));
+		expect([values(call.modes), call.onErrors]).toEqual([['off', 'observe'], []]);
+		// On a Layered profile it still follows, and a lock still takes Off away.
+		expect(values(viewOf('layered', asked('tool_calls')).modes)).toEqual(['follow', 'off', 'observe']);
+		expect(values(viewOf('standalone', asked('tool_calls', { floor: OBSERVE })).modes)).toEqual(['observe']);
+	});
+
+	it('asks_its_own_model_never_a_detector', () => {
+		const all: DetectorName[] = [
+			{ id: 'a', name: 'Ours', protocol: 'guardrail_check', is_guardrail_default: false },
+			{ id: 'b', name: 'Hosted', protocol: 'openai_moderations', is_guardrail_default: false },
+		];
+		const on = { mode: 'observe', effective: OBSERVE } as const;
+		const s = saved('standalone', [asked('mcp_results', on), row('web_pages', 'injection', on)]);
+		const draft = draftOf(s.policy);
+		const choices = s.policy.checks.map((view) => detectorChoice(s, view, draft.checks[checkKey(view)], all) !== null);
+		expect(choices).toEqual([false, true]);
+		// Only the injection check is said to ask nobody.
+		expect(unreadChecks(s, draft, all)).toEqual(['Web pages']);
+	});
+
+	it('is_confirmed_once_for_a_place_in_words_that_do_not_promise_it_is_right', () => {
+		const s = saved('default', [asked('mcp_results'), row('mcp_results', kindOfExpert('2d3e'))]);
+		const draft = draftOf(s.policy);
+		for (const cell of Object.values(draft.checks)) Object.assign(cell, { mode: 'enforce', locked: true });
+		const message = confirmText(s, draft)?.message;
+		expect(message).toMatch(/^MCP results will be withheld when an expert flags them, .*Observe\./);
+		expect(message).not.toContain('lowest sensitivity');
 	});
 });

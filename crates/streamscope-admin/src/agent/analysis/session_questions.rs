@@ -7,21 +7,25 @@
 //!   *not judged*;
 //! - any other failure sets the session aside: it is *waiting*, the position
 //!   passes it, and it is asked about again after the new sessions of a cycle.
-//!   One that says the detector is away also ends the cycle for that detector.
+//!   One that says the model cannot be asked now (it is away, or the Agent
+//!   workspace may not use it, or its limit or its budget is reached) also ends
+//!   the cycle for that model.
 //!
 //! INVARIANTS:
 //! - A session with no answer is never *clean*, and one that was read only in
 //!   part and not flagged is *partly read*.
-//! - No session holds another. Whatever a detector answers about one, the
+//! - No session holds another. Whatever a model answers about one, the
 //!   position passes it; only the database, where nothing can be recorded, stops
 //!   the position. New sessions go before the ones that failed.
 //! - A failure counts against a session that waits only when the same expert got
 //!   an answer just before it, and being away never does. So an outage or a wrong
 //!   setting gives no session up: it can count once, as it begins.
 //!
-//! One session at a time is asked of a detector: a small one answers one request
-//! at a time, and a guardrail check may be waiting for it. Its experts take
-//! turns, one session each.
+//! The model is asked through the gateway with the agent's key, so each question
+//! is priced, limited and in the Audit Log as any request of the Agent workspace.
+//! One session at a time is asked of a model: a small one answers one request at a
+//! time, and a guardrail check may be waiting for it. Its experts take turns, one
+//! session each.
 //!
 //! The answers have one writer, the leader's cycle; the position has a second,
 //! an administrator's restart, which wins ([`advance`]). `attempts` is over 0
@@ -31,8 +35,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use streamscope_core::decision::{ask_whole, NoReading, Reading, StoredQuestion, Wording};
-use streamscope_core::guardrail::Detector;
+use streamscope_core::decision::{NoReading, Reading, Wording};
+use streamscope_core::proxy::decide::{Gateway, Undecided};
 use uuid::Uuid;
 
 use super::session_reading::{self, Reader, SessionText};
@@ -41,10 +45,8 @@ use super::{
 };
 use crate::db::tenant::{TenantConn, TenantId};
 use crate::routes::audit::SessionLinkKind;
+use crate::routes::expert_questions::{session_askers, SessionAsker};
 use crate::routes::session_answers::{AnswerCause, AnswerStatus};
-
-/// The input type of an expert that asks a question, its only one.
-pub(crate) const INPUT_TYPE: &str = "session_question";
 
 /// How long one answer is waited for: a session is up to a hundred times a
 /// guardrail check's text.
@@ -60,73 +62,33 @@ const MOST_IN_A_ROW: usize = 3;
 /// The most sessions that wait an expert asks about again in one cycle.
 const MOST_AGAIN: i64 = 100;
 
-/// How long one detector is asked in one cycle. The rest waits for the next, so
+/// The longest wait for a rate limit to end, before the model is left for the
+/// next cycle.
+const LIMIT_WITHIN: Duration = Duration::from_secs(60);
+
+/// How long one model is asked in one cycle. The rest waits for the next, so
 /// a long backlog does not keep the other experts, or the next organisation.
 const CYCLE_WITHIN: Duration = Duration::from_secs(5 * 60);
 
 /// This many sessions not judged in one cycle, and the operator is told.
 const SKIPS_TOLD: usize = 5;
 
-/// What an expert asks.
-#[derive(Debug, Clone)]
-pub(super) struct SessionQuestion {
-    question: StoredQuestion,
-    detector_id: Uuid,
-    flag_from: f32,
-    max_bytes: usize,
-    /// The level of the alert a flagged session raises.
-    alert: Option<String>,
-}
-
 /// An expert that asks a question, in one profile, where its scan stands.
 pub(super) struct Asker<'a> {
     pub expert_id: Uuid,
     pub axis: &'a str,
-    pub question: &'a SessionQuestion,
+    pub question: &'a SessionAsker,
     pub profile: &'a ExpertProfileScope,
     pub cursor: Option<Pos>,
     pub starts_after: Option<chrono::DateTime<chrono::Utc>>,
     pub generation: i64,
 }
 
-/// What each enabled expert that asks a question asks, by the expert's id.
-pub(super) async fn load(pool: &crate::db::Db, tenant_id: Uuid) -> anyhow::Result<std::collections::HashMap<Uuid, SessionQuestion>> {
-    #[derive(sqlx::FromRow)]
-    struct Row {
-        expert_id: Uuid,
-        detector_id: Uuid,
-        flag_from: f32,
-        max_bytes: i32,
-        alert: Option<String>,
-        id: Uuid,
-        name: String,
-        kind: String,
-        instructions: String,
-        criteria: Option<serde_json::Value>,
-        counts: Option<serde_json::Value>,
-    }
+/// What each enabled expert that asks about sessions asks, by the expert's id.
+pub(super) async fn load(pool: &crate::db::Db, tenant_id: Uuid) -> anyhow::Result<std::collections::HashMap<Uuid, SessionAsker>> {
     let mut db = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await?;
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT e.id AS expert_id, e.question_detector_id AS detector_id, e.question_flag_from AS flag_from, \
-                e.question_max_bytes AS max_bytes, e.question_alert AS alert, \
-                q.id, q.name, q.type AS kind, q.instructions, q.criteria, q.counts \
-           FROM agent_experts e \
-           JOIN detector_questions q ON q.tenant_id = e.tenant_id AND q.id = e.question_id \
-          WHERE e.tenant_id = $1 AND e.enabled AND NOT e.suppressed AND $2 = ANY(e.input_types)",
-    )
-    .bind(tenant_id)
-    .bind(INPUT_TYPE)
-    .fetch_all(db.conn())
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| {
-            let question =
-                StoredQuestion { id: r.id, name: r.name, kind: r.kind, instructions: r.instructions, criteria: r.criteria, counts: r.counts };
-            let max_bytes = usize::try_from(r.max_bytes).unwrap_or_default();
-            (r.expert_id, SessionQuestion { question, detector_id: r.detector_id, flag_from: r.flag_from, max_bytes, alert: r.alert })
-        })
-        .collect())
+    let askers = session_askers(db.conn(), tenant_id).await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    Ok(askers.into_iter().map(|asker| (asker.expert_id, asker)).collect())
 }
 
 /// What became of one session.
@@ -140,7 +102,7 @@ enum Outcome {
     NoneYet { cause: AnswerCause, share_read: Option<f32> },
     /// Nothing to ask about it.
     Passed,
-    /// None, and the detector cannot be asked about another one now: why.
+    /// None, and the model cannot be asked about another one now: why.
     Away(String),
 }
 
@@ -155,24 +117,36 @@ pub(crate) fn status_of(probability: f32, flag_from: f32, share_read: f32) -> An
     }
 }
 
-fn outcome_of(answer: Result<Reading, NoReading>, share_read: f32) -> Outcome {
+fn outcome_of(answer: Result<Reading, Undecided>, share_read: f32) -> Outcome {
     let none_yet = |cause| Outcome::NoneYet { cause, share_read: Some(share_read) };
+    let away = |why: &str| Outcome::Away(why.to_string());
     match answer {
         Ok(reading) => Outcome::Answered { reading, share_read },
-        Err(NoReading::TooLong) => Outcome::NotJudged { cause: AnswerCause::TooLong, share_read: Some(share_read) },
-        Err(NoReading::Rejected(_)) => none_yet(AnswerCause::Rejected),
-        Err(NoReading::Missing) => none_yet(AnswerCause::NoAnswer),
-        Err(NoReading::Late) => none_yet(AnswerCause::Timeout),
-        Err(NoReading::Unreadable(_)) => none_yet(AnswerCause::Unreadable),
-        Err(NoReading::Failed(_)) => none_yet(AnswerCause::Failed),
-        Err(NoReading::Away(why)) => Outcome::Away(why),
+        Err(Undecided::NoAccess) => away("the agent's key was refused, or the Agent workspace may not use the model"),
+        Err(Undecided::NoModel) => away("no route serves the model"),
+        Err(Undecided::NotADecisionModel) => away("the model is not a decision model"),
+        Err(Undecided::NoRoute) => away("no server can answer for the model now"),
+        Err(Undecided::OverRateLimit) => away("the rate limit is reached"),
+        Err(Undecided::OverBudget) => away("the budget of the Agent workspace, or of the organisation, is used up"),
+        Err(Undecided::NoAnswer(why)) => match why {
+            NoReading::TooLong => Outcome::NotJudged { cause: AnswerCause::TooLong, share_read: Some(share_read) },
+            NoReading::Rejected(_) => none_yet(AnswerCause::Rejected),
+            NoReading::Missing => none_yet(AnswerCause::NoAnswer),
+            NoReading::Late => none_yet(AnswerCause::Timeout),
+            NoReading::Unreadable(_) => none_yet(AnswerCause::Unreadable),
+            NoReading::Failed(_) => none_yet(AnswerCause::Failed),
+            NoReading::Away(why) => Outcome::Away(why),
+        },
     }
 }
 
-/// What the operator is told of one detector's questions.
+/// The Audit Log's row of a call to the model, and about when it was made.
+type Row = (Uuid, chrono::DateTime<chrono::Utc>);
+
+/// What the operator is told of one model's questions.
 #[derive(Default)]
 struct Told {
-    /// Why the detector could not be asked.
+    /// Why the model could not be asked.
     held: Option<String>,
     /// The time of the cycle ended with new sessions left.
     behind: bool,
@@ -184,41 +158,37 @@ struct Told {
     cause: Option<AnswerCause>,
 }
 
-/// The detector whose questions are asked, and where.
+/// The model whose questions are asked, and through what.
 struct Cycle<'a> {
     pool: &'a crate::db::Db,
     tenant_id: Uuid,
     cooldown: i64,
-    detector: &'a Detector,
-    detector_name: &'a str,
+    gateway: &'a Gateway<'a>,
+    /// The model, by its alias.
+    model: &'a str,
+    until: Instant,
 }
 
 /// Ask every question about every finished session it has not been asked about,
-/// the detectors beside each other.
-pub(super) async fn run(pool: &crate::db::Db, tenant_id: Uuid, cooldown: i64, askers: Vec<Asker<'_>>) {
-    let mut by_detector: BTreeMap<Uuid, Vec<Asker<'_>>> = BTreeMap::new();
+/// the models beside each other.
+pub(super) async fn run(pool: &crate::db::Db, tenant_id: Uuid, cooldown: i64, gateway: &Gateway<'_>, askers: Vec<Asker<'_>>) {
+    let mut by_model: BTreeMap<&str, Vec<Asker<'_>>> = BTreeMap::new();
+    let mut without = Vec::new();
     for asker in askers {
-        by_detector.entry(asker.question.detector_id).or_default().push(asker);
-    }
-    futures::future::join_all(by_detector.into_iter().map(|(id, askers)| async move {
-        match open(pool, tenant_id, id).await {
-            Ok((name, detector)) => {
-                let told = Cycle { pool, tenant_id, cooldown, detector: &detector, detector_name: &name }.ask_all(askers).await;
-                tell(pool, tenant_id, id, &name, told).await;
-            }
-            Err(e) => tracing::error!(detector = %id, "session questions: the detector could not be loaded: {e}"),
+        match asker.question.model.as_deref() {
+            Some(model) => by_model.entry(model).or_default().push(asker),
+            None => without.push(asker.axis.to_string()),
         }
+    }
+    if let Some(axis) = without.first() {
+        tell(pool, tenant_id, "", vec![no_model(axis)]).await;
+    }
+    let until = Instant::now() + CYCLE_WITHIN;
+    futures::future::join_all(by_model.into_iter().map(|(model, askers)| async move {
+        let told = Cycle { pool, tenant_id, cooldown, gateway, model, until }.ask_all(askers).await;
+        tell(pool, tenant_id, model, notices(model, told)).await;
     }))
     .await;
-}
-
-async fn open(pool: &crate::db::Db, tenant_id: Uuid, id: Uuid) -> anyhow::Result<(String, Detector)> {
-    let mut db = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await?;
-    let stored = crate::routes::detectors::load_stored(db.conn(), tenant_id, id).await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    // It may sit behind a CA a super-admin uploaded.
-    crate::custom_ca::refresh_from_conn(db.conn()).await;
-    let detector = Detector::open(&stored, streamscope_core::crypto::get_encryption_key().as_ref());
-    Ok((stored.name, detector))
 }
 
 /// How an expert's turn ended.
@@ -242,10 +212,9 @@ enum Part {
 impl Cycle<'_> {
     async fn ask_all(&self, askers: Vec<Asker<'_>>) -> Told {
         let mut told = Told::default();
-        let until = Instant::now() + CYCLE_WITHIN;
         let mut turns: VecDeque<Turn<'_>> = VecDeque::new();
         for asker in askers {
-            match Wording::stored(&asker.question.question).filter(|w| w.answers.check(&w.instructions).is_ok()) {
+            match asker.question.question.wording() {
                 Some(wording) => turns.push_back(Turn::new(asker, wording)),
                 // The question's fault, not its sessions': the position stays.
                 None => told.unread.push(asker.axis.to_string()),
@@ -260,7 +229,7 @@ impl Cycle<'_> {
         for part in [Part::New, Part::Again] {
             let mut finished = VecDeque::new();
             while let Some(mut turn) = turns.pop_front() {
-                if Instant::now() >= until {
+                if Instant::now() >= self.until {
                     told.behind |= part == Part::New && turn.has_more();
                     continue;
                 }
@@ -269,14 +238,14 @@ impl Cycle<'_> {
                     Ok(Step::On) => turns.push_back(turn),
                     Ok(Step::Done) => finished.push_back(turn),
                     Ok(Step::Stopped(cause)) => {
-                        tracing::warn!(axis, detector = self.detector_name, "session questions stopped for this cycle: {}", cause.words());
+                        tracing::warn!(axis, model = self.model, "session questions stopped for this cycle: {}", cause.words());
                         if !told.stopped.iter().any(|(told, _)| told == axis) {
                             told.stopped.push((axis.to_string(), cause));
                         }
                     }
                     // Another expert would meet the same.
                     Ok(Step::Held(why)) => {
-                        tracing::warn!(axis, detector = self.detector_name, "session questions wait: {why}");
+                        tracing::warn!(axis, model = self.model, "session questions wait: {why}");
                         told.held = Some(why);
                         return told;
                     }
@@ -286,6 +255,25 @@ impl Cycle<'_> {
             turns = finished;
         }
         told
+    }
+
+    /// Ask the model one question about one session, once more after a rate limit
+    /// that ends soon.
+    async fn ask(&self, wording: &Wording, text: &str) -> (Result<Reading, Undecided>, Option<Row>) {
+        loop {
+            let at = chrono::Utc::now();
+            let asked = self.gateway.ask(self.model, &[wording], text, ANSWER_WITHIN).await;
+            let row = asked.row.map(|id| (id, at));
+            let wait = asked.retry_after.filter(|wait| *wait <= LIMIT_WITHIN && Instant::now() + *wait < self.until);
+            match (asked.readings, wait) {
+                (Err(Undecided::OverRateLimit), Some(wait)) => tokio::time::sleep(wait.max(Duration::from_secs(1))).await,
+                (Err(why), _) => return (Err(why), row),
+                (Ok(readings), _) => {
+                    let one = readings.into_iter().next().unwrap_or(Err(NoReading::Missing));
+                    return (one.map_err(Undecided::NoAnswer), row);
+                }
+            }
+        }
     }
 }
 
@@ -313,6 +301,8 @@ struct Turn<'a> {
     after_answer: bool,
     /// When the last session was asked about.
     began: Instant,
+    /// The call that asked about it.
+    row: Option<Row>,
 }
 
 impl<'a> Turn<'a> {
@@ -327,6 +317,7 @@ impl<'a> Turn<'a> {
             in_a_row: 0,
             after_answer: false,
             began: Instant::now(),
+            row: None,
         }
     }
 
@@ -476,8 +467,9 @@ impl<'a> Turn<'a> {
     }
 
     async fn ask(&mut self, cycle: &Cycle<'_>, session_id: Uuid) -> Outcome {
-        self.began = Instant::now();
-        let state = match read_state(cycle.pool, cycle.tenant_id, session_id, self.asker.question.max_bytes).await {
+        (self.began, self.row) = (Instant::now(), None);
+        let max_bytes = self.asker.question.question.max_bytes.and_then(|n| usize::try_from(n).ok()).unwrap_or_default();
+        let state = match read_state(cycle.pool, cycle.tenant_id, session_id, max_bytes).await {
             Ok(Some(state)) => state,
             Ok(None) => return Outcome::Passed,
             Err(e) => {
@@ -492,7 +484,9 @@ impl<'a> Turn<'a> {
                 };
             }
         };
-        outcome_of(ask_whole(cycle.detector, &self.wording, &state.text, ANSWER_WITHIN).await, state.share_read)
+        let (answer, row) = cycle.ask(&self.wording, &state.text).await;
+        self.row = row;
+        outcome_of(answer, state.share_read)
     }
 }
 
@@ -524,26 +518,6 @@ async fn read_state(pool: &crate::db::Db, tenant_id: Uuid, session_id: Uuid, max
     Ok(session_reading::read(events, conversation.gaps, &Reader::Decision { limit: max_bytes }))
 }
 
-/// A trial of a question on one session, recorded nowhere.
-pub(crate) struct Trial {
-    pub reading: Result<Reading, NoReading>,
-    pub share_read: f32,
-}
-
-/// `None` when nobody asked anything in the session.
-pub(crate) async fn try_on_session(
-    pool: &crate::db::Db,
-    tenant_id: Uuid,
-    detector: &Detector,
-    wording: &Wording,
-    session_id: Uuid,
-    max_bytes: usize,
-) -> anyhow::Result<Option<Trial>> {
-    let Some(state) = read_state(pool, tenant_id, session_id, max_bytes).await? else { return Ok(None) };
-    let reading = ask_whole(detector, wording, &state.text, ANSWER_WITHIN).await;
-    Ok(Some(Trial { reading, share_read: state.share_read }))
-}
-
 /// One session that was asked about, for what is recorded of it.
 struct Settled<'a> {
     cycle: &'a Cycle<'a>,
@@ -554,13 +528,15 @@ struct Settled<'a> {
 impl Settled<'_> {
     async fn answered(&self, reading: &Reading, share_read: f32) -> anyhow::Result<()> {
         let asker = &self.turn.asker;
-        let status = status_of(reading.probability, asker.question.flag_from, share_read);
+        let status = status_of(reading.probability, asker.question.question.flag_from, share_read);
         let stored = self.store(status, None, Some(reading), Some(share_read)).await?;
-        if stored && status == AnswerStatus::Flagged && let Some(level) = &asker.question.alert {
-            // Without the probability: a note is told from another by its words,
-            // and each new one is sent out again.
-            let note = format!("The answer to the question \"{}\" is a finding.", asker.question.question.name);
-            write_session_alert(self.cycle.pool, self.cycle.tenant_id, &self.due.session_id.to_string(), asker.axis, level, &note).await;
+        if stored && status == AnswerStatus::Flagged {
+            // The alert names the expert beside it. Without the probability: a note
+            // is told from another by its words, and each new one is sent out again.
+            let note = "Flagged this session.";
+            let asked = &asker.question.question;
+            let score = Some((reading.probability, asked.flag_from));
+            write_session_alert(self.cycle.pool, self.cycle.tenant_id, &self.due.session_id.to_string(), asker.axis, asked.level.as_str(), note, score).await;
         }
         Ok(())
     }
@@ -588,8 +564,8 @@ impl Settled<'_> {
         let mut db = TenantConn::acquire(self.cycle.pool, TenantId::from_row(self.cycle.tenant_id)).await?;
         let marked = sqlx::query(
             "INSERT INTO session_answers (tenant_id, session_id, expert_id, status, cause, attempts, flag_from, question_digest, \
-                                          question_name, question, detector_name) \
-             VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10) \
+                                          question, model_alias) \
+             VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9) \
              ON CONFLICT (tenant_id, session_id, expert_id) DO UPDATE SET attempts = 1, \
                 cause = CASE WHEN session_answers.status = EXCLUDED.status THEN EXCLUDED.cause ELSE session_answers.cause END",
         )
@@ -598,11 +574,10 @@ impl Settled<'_> {
         .bind(asker.expert_id)
         .bind(AnswerStatus::Waiting.as_str())
         .bind(cause.as_str())
-        .bind(asker.question.flag_from)
+        .bind(asker.question.question.flag_from)
         .bind(digest)
-        .bind(&asker.question.question.name)
         .bind(asked)
-        .bind(self.cycle.detector_name)
+        .bind(self.cycle.model)
         .execute(db.conn())
         .await;
         match marked {
@@ -645,15 +620,16 @@ impl Settled<'_> {
         let mut db = TenantConn::acquire(self.cycle.pool, TenantId::from_row(self.cycle.tenant_id)).await?;
         let written = sqlx::query(
             "INSERT INTO session_answers (tenant_id, session_id, expert_id, status, cause, attempts, probability, shares, flag_from, \
-                                          share_read, question_digest, question_name, question, detector_name, model, input_tokens, \
-                                          duration_ms, session_last_at, judged_at) \
-             VALUES ($1, $2, $3, $4, $5, 0, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, now()) \
+                                          share_read, question_digest, question, model_alias, model, input_tokens, \
+                                          duration_ms, session_last_at, decision_request_id, decision_at, judged_at) \
+             VALUES ($1, $2, $3, $4, $5, 0, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, now()) \
              ON CONFLICT (tenant_id, session_id, expert_id) DO UPDATE SET \
                 status = EXCLUDED.status, cause = EXCLUDED.cause, attempts = 0, probability = EXCLUDED.probability, \
                 shares = EXCLUDED.shares, flag_from = EXCLUDED.flag_from, share_read = EXCLUDED.share_read, \
-                question_digest = EXCLUDED.question_digest, question_name = EXCLUDED.question_name, question = EXCLUDED.question, \
-                detector_name = EXCLUDED.detector_name, model = EXCLUDED.model, input_tokens = EXCLUDED.input_tokens, \
-                duration_ms = EXCLUDED.duration_ms, session_last_at = EXCLUDED.session_last_at, judged_at = EXCLUDED.judged_at",
+                question_digest = EXCLUDED.question_digest, question = EXCLUDED.question, \
+                model_alias = EXCLUDED.model_alias, model = EXCLUDED.model, input_tokens = EXCLUDED.input_tokens, \
+                duration_ms = EXCLUDED.duration_ms, session_last_at = EXCLUDED.session_last_at, \
+                decision_request_id = EXCLUDED.decision_request_id, decision_at = EXCLUDED.decision_at, judged_at = EXCLUDED.judged_at",
         )
         .bind(self.cycle.tenant_id)
         .bind(self.due.session_id)
@@ -662,17 +638,18 @@ impl Settled<'_> {
         .bind(cause.map(AnswerCause::as_str))
         .bind(reading.map(|r| r.probability))
         .bind(reading.map(|r| sqlx::types::Json(&r.each)))
-        .bind(asker.question.flag_from)
+        .bind(asker.question.question.flag_from)
         .bind(share_read)
         .bind(digest)
-        .bind(&asker.question.question.name)
         .bind(asked)
-        .bind(self.cycle.detector_name)
+        .bind(self.cycle.model)
         // A server's own word for itself: Postgres stores no NUL.
         .bind(reading.and_then(|r| r.model.as_ref()).map(|m| m.replace('\0', "").chars().take(200).collect::<String>()))
         .bind(reading.and_then(|r| r.input_tokens))
         .bind(i64::try_from(self.turn.began.elapsed().as_millis()).unwrap_or(i64::MAX))
         .bind(self.due.last_at)
+        .bind(self.turn.row.map(|(id, _)| id))
+        .bind(self.turn.row.map(|(_, at)| at))
         .execute(db.conn())
         .await;
         match written {
@@ -683,22 +660,33 @@ impl Settled<'_> {
     }
 }
 
+/// What the operator is told of an expert with nobody to ask.
+fn no_model(axis: &str) -> Notice {
+    (
+        "no_model",
+        "An expert needs a model",
+        format!("The expert {axis} asks about finished sessions and has no decision model. Choose one on the Experts page. No session is skipped."),
+    )
+}
+
+type Notice = (&'static str, &'static str, String);
+
 /// What the operator is told: the notification's own name, its title, its text.
-fn notices(name: &str, told: Told) -> Vec<(&'static str, &'static str, String)> {
+fn notices(name: &str, told: Told) -> Vec<Notice> {
     let mut out = Vec::new();
     if let Some(why) = told.held {
         out.push((
             "held",
-            "Session questions are waiting for their detector",
-            format!("The detector {name} did not answer: {why}. No session is skipped: the questions go on once it answers."),
+            "Experts are waiting for their decision model",
+            format!("The model {name} could not be asked: {why}. No session is skipped: the experts that use it go on once it can be."),
         ));
     }
     if let Some((axis, cause)) = told.stopped.first() {
         out.push((
             "stopped",
-            "Session questions get no answer",
+            "An expert gets no answer",
             format!(
-                "The expert {axis} got no answer from the detector {name} about {MOST_IN_A_ROW} sessions in a row. The last one: {}. \
+                "The expert {axis} got no answer from the model {name} about {MOST_IN_A_ROW} sessions in a row. The last one: {}. \
                  It asks about them again in the next cycles.",
                 cause.words()
             ),
@@ -708,9 +696,9 @@ fn notices(name: &str, told: Told) -> Vec<(&'static str, &'static str, String)> 
         let minutes = CYCLE_WITHIN.as_secs() / 60;
         out.push((
             "behind",
-            "Session questions do not keep up",
+            "Experts do not keep up",
             format!(
-                "The detector {name} was asked for {minutes} minutes, and finished sessions are left. They wait for the next cycles. If this \
+                "The experts asked the model {name} for {minutes} minutes, and finished sessions are left. They wait for the next cycles. If this \
                  comes back every day, run the analysis more often, use a faster model, or ask about fewer workspaces: a session \
                  deleted by the retention is never asked about."
             ),
@@ -719,25 +707,23 @@ fn notices(name: &str, told: Told) -> Vec<(&'static str, &'static str, String)> 
     if let Some(axis) = told.unread.first() {
         out.push((
             "unread",
-            "A session question cannot be read",
-            format!("This version cannot read the question of the expert {axis}. Save the question again. No session is skipped."),
+            "The question of an expert cannot be read",
+            format!("This version cannot read the question of the expert {axis}. Open the expert and save it again. No session is skipped."),
         ));
     }
     if told.not_judged >= SKIPS_TOLD {
         let cause = told.cause.map_or("", AnswerCause::words);
         out.push((
             "not_judged",
-            "Many sessions could not be judged",
-            format!("{} sessions got no answer from the detector {name} in this cycle. The last one: {cause}.", told.not_judged),
+            "Many sessions could not be checked",
+            format!("{} sessions got no answer from the model {name} in this cycle. The last one: {cause}.", told.not_judged),
         ));
     }
     out
 }
 
-/// Tell the operator how the questions of one detector went, each thing once a
-/// day.
-async fn tell(pool: &crate::db::Db, tenant_id: Uuid, detector_id: Uuid, name: &str, told: Told) {
-    let notices = notices(name, told);
+/// Tell the operator how the questions of one model went, each thing once a day.
+async fn tell(pool: &crate::db::Db, tenant_id: Uuid, model: &str, notices: Vec<Notice>) {
     if notices.is_empty() {
         return;
     }
@@ -749,12 +735,12 @@ async fn tell(pool: &crate::db::Db, tenant_id: Uuid, detector_id: Uuid, name: &s
             crate::notifications::NewNotification {
                 workspace_id: None,
                 kind: crate::notifications::NotificationKind::AgentAnalysisFailing,
-                dedup_key: format!("session_questions_{what}:{detector_id}:{}", chrono::Utc::now().format("%Y-%m-%d")),
+                dedup_key: format!("session_questions_{what}:{model}:{}", chrono::Utc::now().format("%Y-%m-%d")),
                 title: title.to_string(),
                 summary,
-                target_kind: Some("agent_experts"),
+                target_kind: Some("expert_questions"),
                 target_id: None,
-                payload: serde_json::json!({ "detector_id": detector_id }),
+                payload: serde_json::json!({ "model": model }),
             },
         )
         .await;
@@ -787,7 +773,7 @@ mod tests {
     /// What gives a session up at once, what sets it aside, and what holds.
     #[test]
     fn a_failure_passes_waits_or_holds_by_whose_it_is() {
-        let of = |e| outcome_of(Err(e), 1.0);
+        let of = |e| outcome_of(Err(Undecided::NoAnswer(e)), 1.0);
         assert_eq!(of(NoReading::TooLong), Outcome::NotJudged { cause: AnswerCause::TooLong, share_read: Some(1.0) });
         for (e, cause) in [
             (NoReading::Rejected(400), AnswerCause::Rejected),
@@ -799,6 +785,17 @@ mod tests {
             assert_eq!(of(e), Outcome::NoneYet { cause, share_read: Some(1.0) });
         }
         assert_eq!(of(NoReading::Away("HTTP 503".into())), Outcome::Away("HTTP 503".into()));
+        // The gateway's own refusals say nothing of the session: it is held.
+        for e in [
+            Undecided::NoAccess,
+            Undecided::NoModel,
+            Undecided::NotADecisionModel,
+            Undecided::NoRoute,
+            Undecided::OverRateLimit,
+            Undecided::OverBudget,
+        ] {
+            assert!(matches!(outcome_of(Err(e.clone()), 1.0), Outcome::Away(_)), "{e:?}");
+        }
         assert_eq!(outcome_of(Ok(reading(0.2)), 0.5), Outcome::Answered { reading: reading(0.2), share_read: 0.5 });
     }
 

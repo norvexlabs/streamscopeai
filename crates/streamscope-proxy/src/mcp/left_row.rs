@@ -116,6 +116,7 @@ impl Mark {
 /// call and nothing more; the handler fills in who made it.
 pub(crate) fn abandoned(request_id: uuid::Uuid, method: String) -> McpAuditRecord {
     McpAuditRecord {
+        expert_results: Default::default(),
         request_id,
         timestamp: chrono::Utc::now(),
         tenant_id: uuid::Uuid::nil(),

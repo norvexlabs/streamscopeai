@@ -160,35 +160,34 @@ describe('signals', () => {
   const a = toActivity(
     {
       events: [
-        event('1', { failed: true, badge_codes: ['guardrail'] }),
-        event('2', { badge_codes: ['tool_blocked', 'cache_hit'] }),
+        event('1', { failed: true, finding: { level: 'major', blocked: true } }),
+        event('2', { finding: { level: 'minor', blocked: false }, badge_codes: ['cache_hit'] }),
         event('3', { session_id: 's2', badge_codes: ['cache_hit'] }),
         event('4', { session_id: 's3' }),
         event('5', { session_id: 's2' }),
       ],
       sessions: [
-        { session_id: 's2', alert_level: 'minor' },
-        { session_id: 's3', alert_level: 'info' },
+        { session_id: 's2', finding: { level: 'minor', blocked: false } },
+        { session_id: 's3', finding: null },
       ],
     },
     ctx,
   );
 
-  it('counts each request under every signal it has, and an alert once for its session', () => {
-    expect(signalCounts(a.events)).toEqual({ failed: 1, guardrail: 1, policy: 1, alert: 1 });
-    expect(a.events.map((e) => e.marks)).toEqual([['guardrail'], ['tool_blocked'], [], [], []]);
+  it('counts each request under every signal it has, and none for what its session alone has', () => {
+    expect(signalCounts(a.events)).toEqual({ failed: 1, major: 1, minor: 1 });
   });
 
   it('keeps the requests of any wanted signal, and all where none is wanted', () => {
-    const kept = (...wanted: ('failed' | 'guardrail' | 'policy' | 'alert')[]) => a.events.filter(hasSignal(new Set(wanted))).map((e) => e.id);
-    expect(kept('guardrail', 'policy')).toEqual(['1', '2']);
-    expect(kept('alert')).toEqual(['3', '5']);
+    const kept = (...wanted: ('failed' | 'major' | 'minor')[]) => a.events.filter(hasSignal(new Set(wanted))).map((e) => e.id);
+    expect(kept('major', 'minor')).toEqual(['1', '2']);
+    expect(kept('minor')).toEqual(['2']);
     expect(kept()).toEqual(['1', '2', '3', '4', '5']);
   });
 
-  it('marks the session of an alert, and counts the pointed out requests of a node', () => {
-    expect(toLanes(a, null, 12).map((l) => l.alert)).toEqual([undefined, 'minor', undefined]);
+  it('marks the session something was found in, and counts the pointed out requests of a node', () => {
+    expect(toLanes(a, null, 12).map((l) => l.finding?.level)).toEqual([undefined, 'minor', undefined]);
     const g = graphOf(a);
-    expect(g.nodes.find((n) => n.id === sessionNode('s1'))).toMatchObject({ failed: 1, guardrail: 1, policy: 1 });
+    expect(g.nodes.find((n) => n.id === sessionNode('s1'))).toMatchObject({ failed: 1, major: 1, minor: 1 });
   });
 });

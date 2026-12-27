@@ -1,12 +1,13 @@
 <script lang="ts">
   /**
-   * An expert profile's content: the judge model its experts analyze with and
+   * An expert profile's content: the LLM its experts ask and
    * which experts run on the workspaces assigned to it, behind one Save (two
    * requests: what failed stays unsaved and the bar stays up). A Layered
    * profile also runs every expert the Default includes; those cards show as
    * inherited and cannot be removed here.
    */
   import FormError from '#lib/components/forms/FormError.svelte';
+  import SaveBar from '#lib/components/forms/SaveBar.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import { page } from '$app/state';
   import { adminApi } from '#lib/api-client.js';
@@ -14,13 +15,14 @@
   import { guardUnsaved } from '#lib/draft.svelte.js';
   import { toast } from '#lib/toast.svelte.js';
   import { thref } from '#lib/tenant.js';
-  import { expertTitle } from '#lib/colormaps/experts.js';
+  import { expertName, readsSessions } from '#lib/expertQuestions.js';
   import type { AgentExpert, AgentModelOption } from '#lib/api-types.js';
+  import { askedLlm, canRun } from '#lib/expertModels.js';
   import type { components } from '#lib/generated/api-types.js';
   import { cardState, membershipChanged, runningCount, selectAll as allSelected } from '#lib/expertMembership.js';
   import ExpertCard from './ExpertCard.svelte';
   import ExpertAnalysisStart from './ExpertAnalysisStart.svelte';
-  import JudgeModelSelect from './JudgeModelSelect.svelte';
+  import AgentModelSelect from './AgentModelSelect.svelte';
 
   type Profile = components['schemas']['Profile'];
 
@@ -35,7 +37,9 @@
   }
 
   let { profileId, isDefault, standalone, experts: expertsProp, expertsError = '' }: Props = $props();
-  const experts = $derived(expertsProp ?? []);
+  // An expert that reads while a request passes is chosen in a guardrail profile.
+  const experts = $derived((expertsProp ?? []).filter(readsSessions));
+  const live = $derived((expertsProp ?? []).length - experts.length);
 
   const slug = $derived(page.params.slug ?? '');
   const layered = $derived(!isDefault && !standalone);
@@ -52,7 +56,7 @@
 
   let models = $state<AgentModelOption[]>([]);
   let defaultModel = $state('');
-  // `''` encodes "inherit the Default's model" (a NULL model on the wire).
+  // `''` encodes the organisation's default (a NULL model on the wire).
   let savedModel = $state('');
   let model = $state('');
   let savedSelected = $state<Set<string>>(new Set());
@@ -60,8 +64,11 @@
   // A Layered profile's inherited experts: the Default's members.
   let inherited = $state<Set<string>>(new Set());
 
-  const sorted = $derived([...experts].sort((a, b) => expertTitle(a.axis).localeCompare(expertTitle(b.axis))));
-  const running = $derived(runningCount(experts, selected, inherited));
+  const sorted = $derived([...experts].sort((a, b) => expertName(a).localeCompare(expertName(b))));
+  const llmOf = (e: AgentExpert) => askedLlm(e, isDefault ? '' : model, defaultModel, { llm: models, loaded: !modelsError });
+  const chosen = $derived(runningCount(experts, selected, inherited));
+  /** Those of the chosen that can do their work: on, with a model that answers. */
+  const able = $derived(runningCount(experts.filter((e) => canRun(e, llmOf(e))), selected, inherited));
   const membershipDirty = $derived(membershipChanged(selected, savedSelected));
   const dirty = $derived(model !== savedModel || membershipDirty);
 
@@ -85,7 +92,7 @@
   async function loadInto(gen: number) {
     // The whole profile list, so the Default is found however many profiles
     // sort ahead of it; a failure is kept, not thrown, like the other loads.
-    // The Default's own page needs neither its id nor its model from the list.
+    // The Default's own page needs nothing from the list: its model is the organization's.
     const noProfiles: Profile[] = [];
     const listAll = (
       isDefault
@@ -133,7 +140,7 @@
       inherited = new Set();
     }
     models = opts.data?.models ?? [];
-    defaultModel = base?.model ?? '';
+    defaultModel = (isDefault ? prof.data?.model : base?.model) ?? '';
     savedModel = model = prof.data?.model ?? '';
     savedSelected = new Set(members.data?.expert_ids ?? []);
     selected = new Set(savedSelected);
@@ -165,7 +172,7 @@
   // removes every listing this profile holds (the Default's experts keep
   // running on a Layered profile, as their cards say).
   function selectAll() {
-    selected = allSelected(experts.map((e) => e.id), selected, inherited);
+    selected = allSelected(experts.filter((e) => !e.question || e.question.asks).map((e) => e.id), selected, inherited);
   }
 
   function clearAll() {
@@ -197,7 +204,7 @@
         params: { path: { id: profileId } },
         body: { model: model === '' ? null : model },
       });
-      if (error) failed.push(`Could not save the judge model: ${extractError(error)}`);
+      if (error) failed.push(`Could not save the LLM: ${extractError(error)}`);
       else savedModel = model = data?.model ?? '';
     }
     if (membershipDirty) {
@@ -225,27 +232,28 @@
   <section class="card p-5 mb-6">
     <div class="grid gap-4 md:grid-cols-[1fr_minmax(16rem,24rem)] md:items-start">
       <div>
-        <h2 class="font-medium text-(--text-primary)">Judge model</h2>
+        <h2 class="font-medium text-(--text-primary)">LLM</h2>
         <p class="text-xs text-(--text-secondary) mt-1 leading-relaxed">
-          The LLM the analysis agent calls to run the experts below. It reads the conversations of the
-          workspaces using this profile and answers once per expert; it never serves user traffic.
-          {#if isDefault}
-            This is the tenant baseline: every profile without its own judge model uses it.
-          {:else}
-            Inherit uses the Default profile's model{defaultModel ? ` (${defaultModel})` : ''}.
-          {/if}
-          An expert with its own model override uses that instead.
+          Asked by the experts below that write findings, unless the expert has its own.
+          An expert that gives a score asks a decision model instead.
         </p>
       </div>
       <div>
-      <JudgeModelSelect
-        id="judge-model"
-        bind:value={model}
-        {models}
-        loaded={!modelsError}
-        disabled={saving}
-        emptyLabel={isDefault ? undefined : `Inherit Default${defaultModel ? ` (${defaultModel})` : ''}`}
-      />
+      {#if isDefault}
+        <p class="text-sm text-(--text-primary)" data-testid="organisation-llm">
+          <span class="font-mono">{defaultModel}</span>, the default LLM of the organization.
+          <a href={thref(slug, '/experts?tab=experts')} class="text-(--accent) hover:underline">Change it in Definitions</a>
+        </p>
+      {:else}
+        <AgentModelSelect
+          id="profile-llm"
+          bind:value={model}
+          {models}
+          loaded={!modelsError}
+          disabled={saving}
+          emptyLabel={`Organization default (${defaultModel})`}
+        />
+      {/if}
       {#if modelsError}
         <p class="text-xs text-(--error-text) mt-1.5">{modelsError}: the list cannot be checked right now.</p>
       {/if}
@@ -268,7 +276,7 @@
           {:else}
             Runs only the experts selected here.
           {/if}
-          <span class="text-(--text-primary)">{running} of {experts.length} will run.</span>
+          <span class="text-(--text-primary)">{chosen} of {experts.length} chosen{able < chosen ? `, ${able} can run` : ''}.</span>
         </p>
       </div>
       {#if experts.length > 0}
@@ -293,6 +301,7 @@
         {#each sorted as e (e.id)}
           <ExpertCard
             expert={e}
+            llm={llmOf(e)}
             membership={cardState(e.id, selected, inherited)}
             disabled={saving}
             onselect={(on) => setMember(e.id, on)}
@@ -302,13 +311,14 @@
     {/if}
   </section>
 
+  {#if live > 0}
+    <p class="mt-4 text-xs text-(--text-secondary)" data-testid="live-experts-note">
+      {live} more expert{live === 1 ? ' reads' : 's read'} while a request passes. Choose {live === 1 ? 'it' : 'them'} in a
+      <a href={thref(slug, '/guardrail')} class="text-(--accent) hover:underline">guardrail profile</a>.
+    </p>
+  {/if}
+
   {#if dirty}
-    <div class="sticky bottom-4 mt-6 flex items-center justify-between gap-4 px-4 py-3 rounded-xl border border-(--accent) bg-(--bg-secondary) shadow-(--shadow-pop)">
-      <span class="text-sm text-(--text-primary)">Unsaved changes</span>
-      <div class="flex gap-2">
-        <button type="button" onclick={discard} disabled={saving} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) disabled:opacity-50">Discard</button>
-        <button type="button" onclick={save} disabled={saving} class="btn-primary py-1.5">{saving ? 'Saving…' : 'Save'}</button>
-      </div>
-    </div>
+    <SaveBar {saving} ondiscard={discard} onsave={save} />
   {/if}
 {/if}

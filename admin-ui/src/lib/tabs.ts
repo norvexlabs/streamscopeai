@@ -11,3 +11,14 @@ export function setTabParam(tab: string): void {
 	url.searchParams.set('tab', tab);
 	history.replaceState(history.state, '', url.toString());
 }
+
+/** Read a parameter that a link asks for once, and take it out of the address: a
+ *  tab shown again, or a reload, does not ask for it again. */
+export function takeParam(name: string): string | null {
+	const url = new URL(window.location.href);
+	const value = url.searchParams.get(name);
+	if (value === null) return null;
+	url.searchParams.delete(name);
+	history.replaceState(history.state, '', url.toString());
+	return value;
+}

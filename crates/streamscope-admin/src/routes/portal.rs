@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
+use streamscope_core::config::model_map::{DECISION_FORMAT, ModelKind};
 use streamscope_core::auth::virtual_key::{generate_forward_key, generate_virtual_key, hash_key};
 
 use crate::AdminState;
@@ -860,6 +861,9 @@ async fn accessible_providers(
             // The protocol the proxy forwards a pass-through in — the one
             // derivation of it. Only live pass-throughs are listed above.
             upstream_protocol: provider.filter(|_| byok).map(|p| {
+                if ModelKind::of(format.as_deref()) == ModelKind::Decision {
+                    return DECISION_FORMAT.to_string();
+                }
                 streamscope_core::proxy::routing::upstream_api_version_for_provider(&p, format.as_deref())
                     .as_str()
                     .to_string()
@@ -888,6 +892,7 @@ use super::audit::{
     SessionListQuery, SessionNotFound, SessionSummary, ToolDefinitionBlobResponse, ToolDefinitionQuery, TraceResponse,
     tool_definition_response,
 };
+use crate::audit_store::findings::{self, Finding};
 use crate::audit_store::AuditScope;
 use crate::audit_store::logs::list_audit_rows;
 use super::portal_pages::HiddenPages;
@@ -943,6 +948,25 @@ impl PortalDataScope {
     /// The same scope, as `resolve` returns it to a signed-in `person`.
     pub(crate) fn asked_by(self, person: Uuid) -> Self {
         Self { person: Some(person), ..self }
+    }
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+
+    /// What an expert said of a session is the administrators' to filter by.
+    #[test]
+    fn a_member_filters_no_list_by_an_expert() {
+        let names = |params: Vec<utoipa::openapi::path::Parameter>| params.into_iter().map(|p| p.name).collect::<Vec<_>>();
+        let console = names(super::super::audit::SessionListQuery::into_params(|| None));
+        for list in [PortalSessionQuery::into_params(|| None), PortalAuditQuery::into_params(|| None)] {
+            let list = names(list);
+            for name in ["expert_id", "expert_result"] {
+                assert!(console.iter().any(|n| n == name), "{name}");
+                assert!(!list.iter().any(|n| n == name), "{name}");
+            }
+        }
     }
 }
 
@@ -1052,10 +1076,11 @@ pub struct PortalSessionQuery {
     /// (each session's workspace profile decides), and is refused with a
     /// `search` term (`sort_unsupported_with_search`).
     pub sort: Option<SessionSort>,
-    /// Sessions whose alert is this level (`major_or_minor`: either), among the
-    /// alerts the member is shown: a session whose workspace profile hides
-    /// alerts never matches.
-    pub alert_level: Option<super::audit::SessionAlertFilter>,
+    /// Sessions whose finding is of this level (`any`: either), among the findings
+    /// the member is shown: where the session's workspace profile hides alerts,
+    /// what an expert or an administrator found never matches.
+    pub level: Option<super::audit::LevelFilter>,
+    pub blocked: Option<bool>,
     /// A piece of the session's app id or of its name in the app registry,
     /// case ignored.
     pub app_id: Option<String>,
@@ -1102,6 +1127,11 @@ pub struct PortalAuditQuery {
     pub app_id: Option<String>,
     pub error_category: Option<String>,
     pub has_guardrail: Option<bool>,
+    pub level: Option<super::audit::LevelFilter>,
+    pub blocked: Option<bool>,
+    /// Requests sent from a sandboxed run (`true`), or every other request
+    /// (`false`).
+    pub sandboxed: Option<bool>,
     pub model: Option<String>,
     /// A web fetch's host, exactly.
     pub host: Option<String>,
@@ -1202,7 +1232,8 @@ pub async fn my_sessions(
     query.user_email = teammate_filter(&data_scope, q.user_email);
     // Both read the alert as the store masks it for this scope, so neither
     // reveals one a session's workspace hides.
-    query.alert_level = q.alert_level;
+    query.level = q.level;
+    query.blocked = q.blocked;
     query.badges = q.badges;
     query.sort = q.sort;
     // Overfetch +1 for cheap has_more (impl trusts the passed limit).
@@ -1245,6 +1276,70 @@ pub async fn my_session_conversation(
         .await
         .map_err(|e| SessionNotFound::into_api_error(e, "portal my_session_conversation"))?;
     Ok(Json(conv.for_member()))
+}
+
+/// What was found in a session of the caller's, the worst first: what the
+/// guardrail and the tool policy did and, where its workspace shows them, its
+/// alerts.
+#[utoipa::path(
+    get,
+    path = "/api/v1/portal/sessions/{id}/findings",
+    tag = "Portal",
+    params(("id" = Uuid, Path, description = "Session id"), PortalScopeQuery, PageQuery),
+    responses(
+        (status = 200, description = "What was found in the session, the worst first", body = OffsetPage<Finding>),
+        (status = 404, description = "Session not found or not owned", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 403, description = "The Sessions page is hidden for the caller's workspaces (`portal_page_hidden`)", body = ApiErrorResponse),
+        (status = 500, description = "Internal server error", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn my_session_findings(
+    mut db: TenantConn,
+    Extension(user): Extension<PortalUser>,
+    Path(session_id): Path<Uuid>,
+    Query(q): Query<PortalScopeQuery>,
+    Query(page): Query<PageQuery>,
+) -> Result<Json<OffsetPage<Finding>>, ApiError> {
+    let scope = PortalDataScope::resolve(db.conn(), &user, q.workspace_id).await?;
+    assert_session_owned(db.conn(), session_id, &scope).await?;
+    let found = findings::of_session(db.conn(), session_id, &AuditScope::portal(&scope)).await.map_err(|e| {
+        tracing::error!(%session_id, "portal session findings: {e}");
+        ApiError::internal("Failed to read what was found in the session")
+    })?;
+    Ok(Json(super::session_flag::paged(found.unwrap_or_default(), &page)))
+}
+
+/// What was found in a request of the caller's, the worst first.
+#[utoipa::path(
+    get,
+    path = "/api/v1/portal/audit/{request_id}/findings",
+    tag = "Portal",
+    params(("request_id" = Uuid, Path, description = "Request id"), PortalScopeQuery, PageQuery),
+    responses(
+        (status = 200, description = "What was found in the request, the worst first", body = OffsetPage<Finding>),
+        (status = 404, description = "Request not found or not owned", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 403, description = "Conversation content is hidden for the caller's workspaces — `sessions` in `hidden_pages` (`portal_page_hidden`)", body = ApiErrorResponse),
+        (status = 500, description = "Internal server error", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn my_request_findings(
+    mut db: TenantConn,
+    Extension(user): Extension<PortalUser>,
+    Path(request_id): Path<Uuid>,
+    Query(q): Query<PortalScopeQuery>,
+    Query(page): Query<PageQuery>,
+) -> Result<Json<OffsetPage<Finding>>, ApiError> {
+    let scope = PortalDataScope::resolve(db.conn(), &user, q.workspace_id).await?;
+    assert_request_owned(db.conn(), request_id, &scope).await?;
+    let found = findings::of_request(db.conn(), request_id, &AuditScope::portal(&scope)).await.map_err(|e| {
+        tracing::error!(%request_id, "portal request findings: {e}");
+        ApiError::internal("Failed to read what was found in the request")
+    })?;
+    Ok(Json(super::session_flag::paged(found.unwrap_or_default(), &page)))
 }
 
 #[utoipa::path(
@@ -1330,6 +1425,9 @@ pub async fn my_audit(
     query.app_id = q.app_id;
     query.error_category = q.error_category;
     query.has_guardrail = q.has_guardrail;
+    query.level = q.level;
+    query.blocked = q.blocked;
+    query.sandboxed = q.sandboxed;
     query.model = q.model;
     query.model_used = q.model_used;
     query.app = q.app;

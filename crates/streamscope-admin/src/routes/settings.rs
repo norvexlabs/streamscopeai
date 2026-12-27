@@ -1004,6 +1004,7 @@ async fn platform_storage(state: &AdminState) -> Result<PlatformStorage, ApiErro
         "a2a_audit",
         "web_audit",
         "conversation_turns",
+        "expert_results",
         "conversation_messages",
         "turn_history_chunks",
         "system_prompts",
@@ -1019,6 +1020,7 @@ async fn platform_storage(state: &AdminState) -> Result<PlatformStorage, ApiErro
         "a2a_audit",
         "web_audit",
         "conversation_turns",
+        "expert_results",
     ];
 
     let mut tables = Vec::new();

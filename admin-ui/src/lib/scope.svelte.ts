@@ -362,6 +362,11 @@ export function dashboardWorkspaceParam(w: WorkspaceValue): { workspace_ids?: st
 // single membership. Persisted to localStorage and validated against the live
 // membership list, mirroring `consoleScope.workspace`.
 
+/** The workspace the platform's own agent and experts call their models from. */
+export function agentWorkspaceId(): string | undefined {
+    return consoleScope.workspaces.find((w) => w.role === 'agent')?.id;
+}
+
 /**
  * A portal workspace membership — the workspace plus the caller's role in it —
  * exactly as `/portal/auth/me` returns it. There is no `slug`: the portal

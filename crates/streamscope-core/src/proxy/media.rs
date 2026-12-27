@@ -1,4 +1,5 @@
-//! Media proxy handlers for non-chat endpoints (embeddings, audio, images, video).
+//! Media proxy handlers for non-chat endpoints (embeddings, audio, images,
+//! video, decision models).
 //!
 //! These handlers follow the same auth + route + forward + audit pattern as the
 //! chat proxy handlers, but simplified: no streaming, no transforms, no session
@@ -20,6 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::api::media::{MediaType, MAX_MEDIA_BODY_SIZE, MAX_MEDIA_RESPONSE_SIZE};
 use crate::audit::{AuditRecord, BlobType};
 use crate::auth;
+use crate::config::model_map::ModelKind;
 use crate::error::AppError;
 use crate::middleware::attribution;
 
@@ -42,6 +44,8 @@ pub enum MediaEndpoint {
     ImagesEdits,
     ImagesVariations,
     VideosGenerations,
+    /// Questions about one text, asked of a decision model ([`super::decide`]).
+    Decisions,
 }
 
 impl MediaEndpoint {
@@ -70,11 +74,12 @@ impl MediaEndpoint {
             "/v1/images/edits" => Some(Self::ImagesEdits),
             "/v1/images/variations" => Some(Self::ImagesVariations),
             "/v1/videos/generations" => Some(Self::VideosGenerations),
+            "/v1/systemone" => Some(Self::Decisions),
             _ => None,
         }
     }
 
-    /// The upstream path to forward to (always the canonical OpenAI path).
+    /// The upstream path to forward to (always the canonical path).
     pub fn upstream_path(&self) -> &'static str {
         match self {
             Self::Embeddings => "/v1/embeddings",
@@ -85,6 +90,7 @@ impl MediaEndpoint {
             Self::ImagesEdits => "/v1/images/edits",
             Self::ImagesVariations => "/v1/images/variations",
             Self::VideosGenerations => "/v1/videos/generations",
+            Self::Decisions => "/v1/systemone",
         }
     }
 
@@ -99,7 +105,13 @@ impl MediaEndpoint {
                 MediaType::Image
             }
             Self::VideosGenerations => MediaType::Video,
+            Self::Decisions => MediaType::Decision,
         }
+    }
+
+    /// The kind of model that answers it.
+    fn model_kind(&self) -> ModelKind {
+        if *self == Self::Decisions { ModelKind::Decision } else { ModelKind::General }
     }
 
     /// The media direction for analytics: "generation", "speech", "transcription", "encode", "edit".
@@ -112,6 +124,7 @@ impl MediaEndpoint {
             Self::ImagesGenerations => "generation",
             Self::ImagesEdits | Self::ImagesVariations => "edit",
             Self::VideosGenerations => "generation",
+            Self::Decisions => "decide",
         }
     }
 
@@ -148,6 +161,7 @@ impl From<MediaEndpoint> for crate::api::domain_request::DomainMediaEndpoint {
             MediaEndpoint::ImagesEdits => Self::ImageEdit,
             MediaEndpoint::ImagesVariations => Self::ImageVariation,
             MediaEndpoint::VideosGenerations => Self::VideoGeneration,
+            MediaEndpoint::Decisions => Self::Decision,
         }
     }
 }
@@ -424,6 +438,7 @@ fn truncate_text(s: &str, max_chars: usize) -> String {
 /// - Audio speech (TTS): 1 (per request)
 /// - Audio transcription/translation: 1 (per request)
 /// - Video: 1 (per request)
+/// - Decisions: number of questions answered
 fn extract_media_output_units(resp_bytes: &[u8], endpoint: MediaEndpoint) -> i32 {
     match endpoint {
         MediaEndpoint::Embeddings => {
@@ -451,6 +466,7 @@ fn extract_media_output_units(resp_bytes: &[u8], endpoint: MediaEndpoint) -> i32
         MediaEndpoint::AudioSpeech => 1,
         MediaEndpoint::AudioTranscriptions | MediaEndpoint::AudioTranslations => 1,
         MediaEndpoint::VideosGenerations => 1,
+        MediaEndpoint::Decisions => i32::try_from(super::decide::answered(resp_bytes)).unwrap_or(i32::MAX),
     }
 }
 
@@ -639,6 +655,7 @@ fn extract_billable_units(
                 units.add(Unit::VideoSecond, seconds);
             }
         }
+        MediaEndpoint::Decisions => return super::decide::units(resp_bytes),
     }
     units
 }
@@ -746,6 +763,9 @@ pub struct MediaCaptureCtx<'a> {
     /// (`verbose_json` from Whisper). Oversized payloads are dropped with a
     /// warning rather than inflating `audit_log.media_call` JSONB.
     pub max_artifact_bytes: usize,
+    /// Whether the tenant keeps content. Off, a decision request's text,
+    /// questions and answers are left out.
+    pub keep_content: bool,
 }
 
 /// Build the canonical [`DomainMediaCall`] for a completed media request.
@@ -765,9 +785,10 @@ pub fn build_media_call(ctx: MediaCaptureCtx<'_>) -> DomainMediaCall {
         request_blob,
         response_blobs,
         max_artifact_bytes,
+        keep_content,
     } = ctx;
     let domain_endpoint: DomainMediaEndpoint = endpoint.into();
-    let params = extract_domain_params(endpoint, request_bytes, request_content_type);
+    let mut params = extract_domain_params(endpoint, request_bytes, request_content_type);
 
     let mut input: Vec<DomainContentBlock> = Vec::new();
     let mut output: Vec<DomainContentBlock> = Vec::new();
@@ -868,6 +889,14 @@ pub fn build_media_call(ctx: MediaCaptureCtx<'_>) -> DomainMediaCall {
                 output.push(blob_block(b, BlobType::ResponseBody));
             }
         }
+        MediaEndpoint::Decisions if keep_content => {
+            let kept = super::decide::capture(request_bytes, upstream_success.then_some(response_bytes));
+            input.extend(kept.text.map(text_block));
+            output.extend(kept.lines.map(text_block));
+            output_structured = kept.answers;
+            params.extra.extend(kept.params);
+        }
+        MediaEndpoint::Decisions => {}
     }
 
     let output_units = if upstream_success {
@@ -898,6 +927,10 @@ fn extract_domain_params(
     content_type: &str,
 ) -> DomainMediaParams {
     let mut p = DomainMediaParams::default();
+    // Its members are read, bounded, by `decide::capture`.
+    if endpoint == MediaEndpoint::Decisions {
+        return p;
+    }
     if content_type.starts_with("multipart/form-data") {
         let get = |name: &str| extract_text_field_from_multipart(body, content_type, name);
         p.language = get("language");
@@ -951,7 +984,7 @@ fn extract_domain_params(
         MediaEndpoint::ImagesGenerations => &["quality", "style"],
         MediaEndpoint::ImagesEdits | MediaEndpoint::ImagesVariations => &[],
         MediaEndpoint::VideosGenerations => &["seconds", "duration"],
-        MediaEndpoint::AudioTranscriptions | MediaEndpoint::AudioTranslations => &[],
+        MediaEndpoint::AudioTranscriptions | MediaEndpoint::AudioTranslations | MediaEndpoint::Decisions => &[],
     };
     for k in param_keys {
         if let Some(v) = obj.get(*k)
@@ -1054,7 +1087,7 @@ fn extract_transcription_text(resp_bytes: &[u8]) -> Option<String> {
 /// Build a placeholder value for structured output that was dropped for size.
 /// Preserves the size + reason so the UI can surface the omission instead of
 /// leaving the field blank.
-fn truncated_structured_placeholder(bytes: usize, cap: usize) -> serde_json::Value {
+pub(super) fn truncated_structured_placeholder(bytes: usize, cap: usize) -> serde_json::Value {
     serde_json::json!({
         "truncated": true,
         "reason": "oversized",
@@ -1162,6 +1195,18 @@ struct MediaErrorAuditCtx<'a> {
     attempted: super::AttemptedUpstream,
     /// The replicas and targets the request moved on from, and the one under way.
     attempts: super::AttemptLog,
+    /// Set for a call the gateway makes itself ([`ask_in_process`]).
+    called: Option<&'a super::decide::Called>,
+}
+
+/// Send a request's row. A client's request waits for the audit trail to have
+/// room, as `AUDIT_FAIL_MODE` says; what the gateway asks itself does not.
+async fn send_row(state: &AppState, record: AuditRecord, called: Option<&super::decide::Called>) {
+    let request_id = record.request_id.to_string();
+    let Some(called) = called else { return send_audit(&state.audit_tx, record, &request_id).await };
+    called.wrote(&record);
+    let audit_tx = state.audit_tx.clone();
+    state.audit_task_tracker.spawn(async move { send_audit(&audit_tx, record, &request_id).await });
 }
 
 /// Send an error audit record with media-specific fields populated.
@@ -1176,7 +1221,7 @@ async fn send_media_error_audit(state: &AppState, ctx: &MediaErrorAuditCtx<'_>, 
         error,
     );
     ctx.describe(&mut record);
-    send_audit(&state.audit_tx, record, &ctx.request_id.to_string()).await;
+    send_row(state, record, ctx.called).await;
 }
 
 impl MediaErrorAuditCtx<'_> {
@@ -1252,6 +1297,17 @@ fn abandoned_charge(
     media_charge(rates, endpoint, measured, body, content_type, pricing)
 }
 
+/// The status of the row of a call the gateway made itself ([`ask_in_process`])
+/// and gave up on.
+fn out_of_time() -> AuditRecord {
+    AuditRecord {
+        status_code: Some(504),
+        error_category: Some(ErrorCategory::Timeout),
+        error_detail: Some("the model did not answer within the time the gateway gave it".to_string()),
+        ..Default::default()
+    }
+}
+
 /// The status of a row a guard writes for a handler that was dropped: the
 /// client's leaving (499), or — dropped by a panic unwinding it — the
 /// gateway's internal error (500).
@@ -1315,7 +1371,7 @@ impl Drop for MediaRow<'_> {
             key_id: self.ctx.key_id,
             cost_currency: self.ctx.currency,
             finish_reason: "error".to_string(),
-            ..abandoned_status(panicked)
+            ..if self.ctx.called.is_some() && !panicked { out_of_time() } else { abandoned_status(panicked) }
         };
         self.ctx.attempted = super::AttemptedUpstream::sent_to(target);
         self.ctx.describe(&mut record);
@@ -1324,6 +1380,9 @@ impl Drop for MediaRow<'_> {
             abandoned_charge(&target.pricing, self.endpoint, &self.body, self.content_type, &self.user.config.pricing)
                 .stamp(&mut record);
             accrue_media_cost(self.user, self.state, record.cost);
+        }
+        if let Some(called) = self.ctx.called {
+            called.wrote(&record);
         }
         let state = self.state.clone();
         let request_id = self.ctx.request_id.to_string();
@@ -1340,9 +1399,12 @@ pub async fn media_handler(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
 ) -> Result<Response, AppError> {
-    let http_version = req.version();
     let (parts, body) = req.into_parts();
-    media_handler_inner(state, parts.headers, parts.uri.path().to_string(), body, http_version, None, None).await
+    let path = parts.uri.path().to_string();
+    let request_id = crate::ids::mint_request_id();
+    let decides = MediaEndpoint::from_path(&path) == Some(MediaEndpoint::Decisions);
+    let answer = media_handler_inner(state, parts.headers, path, body, None, None, request_id, None).await;
+    if decides { Ok(super::decide::to_client(answer, request_id)) } else { answer }
 }
 
 /// BYOK forward-auth media handler.
@@ -1354,7 +1416,6 @@ pub async fn fwd_media_handler(
     axum::extract::Path(key): axum::extract::Path<String>,
     req: Request<Body>,
 ) -> Result<Response, AppError> {
-    let http_version = req.version();
     let (parts, body) = req.into_parts();
     let headers = parts.headers;
     let path = parts.uri.path().to_string();
@@ -1373,24 +1434,50 @@ pub async fn fwd_media_handler(
         }
     };
 
-    media_handler_inner(state, headers, path, body, http_version, Some(fwd_auth), Some(ctx)).await
+    let request_id = crate::ids::mint_request_id();
+    let decides = MediaEndpoint::from_path(&path) == Some(MediaEndpoint::Decisions);
+    let answer = media_handler_inner(state, headers, path, body, Some(fwd_auth), Some(ctx), request_id, None).await;
+    if decides { Ok(super::decide::to_client(answer, request_id)) } else { answer }
 }
 
 // ---------------------------------------------------------------------------
 // Inner implementation
 // ---------------------------------------------------------------------------
 
+/// A request the gateway makes itself as `ctx`: the one a client would send to
+/// `endpoint`, through the same checks, routing, bill and row. The answer's
+/// body, or why there is none.
+pub(super) async fn ask_in_process(
+    state: Arc<AppState>,
+    ctx: TenantRequestCtx,
+    endpoint: MediaEndpoint,
+    body: bytes::Bytes,
+    called: &super::decide::Called,
+) -> Result<bytes::Bytes, AppError> {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("content-type", axum::http::HeaderValue::from_static("application/json"));
+    headers.insert("x-app-id", axum::http::HeaderValue::from_static(crate::auth::AGENT_APP_ID));
+    let path = endpoint.upstream_path().to_string();
+    let answer =
+        media_handler_inner(state, headers, path, Body::from(body), None, Some(ctx), called.request_id, Some(called)).await?;
+    axum::body::to_bytes(answer.into_body(), MAX_MEDIA_RESPONSE_SIZE)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to read an answer held in memory: {e}")))
+}
+
 /// Shared media handler implementation: auth -> rate limit -> route -> forward -> audit.
+/// Its row, if it writes one, is `request_id`'s.
+#[expect(clippy::too_many_arguments)]
 async fn media_handler_inner(
     state: Arc<AppState>,
     headers: axum::http::HeaderMap,
     path: String,
     body: Body,
-    _http_version: axum::http::Version,
     fwd_auth: Option<ForwardAuthContext>,
     pre_authenticated: Option<TenantRequestCtx>,
+    request_id: uuid::Uuid,
+    called: Option<&super::decide::Called>,
 ) -> Result<Response, AppError> {
-    let request_id = crate::ids::mint_request_id();
     let request_started_at = std::time::Instant::now();
     state.proxy_stats.count_model_request();
 
@@ -1424,6 +1511,7 @@ async fn media_handler_inner(
         endpoint: Some(endpoint),
         attempted: super::AttemptedUpstream::default(),
         attempts: super::AttemptLog::default(),
+        called,
     };
 
     // --- Auth --- the key and its tenant's configuration, from one registry load.
@@ -1478,7 +1566,15 @@ async fn media_handler_inner(
     }
 
     // --- Buffer request body ---
-    let body_bytes = match crate::error::read_request_body(body, MAX_MEDIA_BODY_SIZE).await {
+    // A decision request is text a model reads, held against the request memory
+    // budget like any other until it is answered.
+    let read = if endpoint == MediaEndpoint::Decisions {
+        let limit = super::request_memory::body_limit(MAX_MEDIA_BODY_SIZE);
+        super::request_memory::read_request_body_held(&headers, body, limit).await.map(|(b, hold)| (b, Some(hold)))
+    } else {
+        crate::error::read_request_body(body, MAX_MEDIA_BODY_SIZE).await.map(|b| (b, None))
+    };
+    let (body_bytes, _hold) = match read {
         Ok(b) => b,
         Err(err) => {
             send_media_error_audit(&state, &err_ctx, &err).await;
@@ -1559,6 +1655,7 @@ async fn media_handler_inner(
     let resolved = super::routing::origin_host(&headers, &ctx.user).and_then(|origin_host| {
         super::routing::resolve_all_upstreams_by_model(
             &model_requested,
+            endpoint.model_kind(),
             &ctx.user,
             &ctx.config.credentials,
             &state.lb_counters,
@@ -1708,7 +1805,11 @@ async fn media_handler_inner(
                         "media upstream target failed, trying next"
                     );
                 }
+                let the_callers = endpoint == MediaEndpoint::Decisions && super::decide::is_the_callers(&e);
                 last_err = Some(e);
+                if the_callers {
+                    break;
+                }
             }
         }
     }
@@ -1756,8 +1857,8 @@ async fn media_handler_inner(
         .unwrap_or("application/octet-stream")
         .to_string();
     let resp_headers = upstream_resp.headers().clone();
-    let resp_bytes = crate::http_body::read_body_capped(upstream_resp, MAX_MEDIA_RESPONSE_SIZE as u64)
-        .await;
+    let most = if endpoint == MediaEndpoint::Decisions { super::decide::MAX_ANSWER_BYTES } else { MAX_MEDIA_RESPONSE_SIZE as u64 };
+    let resp_bytes = crate::http_body::read_body_capped(upstream_resp, most).await;
     let resp_bytes = match resp_bytes {
         Ok(b) => b,
         Err(e) => {
@@ -1819,7 +1920,8 @@ async fn media_handler_inner(
             MediaEndpoint::VideosGenerations
             | MediaEndpoint::AudioTranscriptions
             | MediaEndpoint::AudioTranslations
-            | MediaEndpoint::Embeddings => Vec::new(),
+            | MediaEndpoint::Embeddings
+            | MediaEndpoint::Decisions => Vec::new(),
         }
     };
 
@@ -1922,6 +2024,7 @@ async fn media_handler_inner(
         request_blob: request_blob_meta,
         response_blobs: response_blobs_meta,
         max_artifact_bytes: max_blob_bytes,
+        keep_content: ctx.config.content_logging_enabled,
     });
 
     // --- Build audit record ---
@@ -2041,6 +2144,11 @@ async fn media_handler_inner(
     // --- Calculate media cost from resolved pricing ---
     if upstream_status.is_success() {
         let measured = extract_billable_units(&result_bytes, &body_bytes, endpoint);
+        if endpoint == MediaEndpoint::Decisions && !measured.is_empty() {
+            let count = |unit| i32::try_from(measured.get(unit)).unwrap_or(i32::MAX).unsigned_abs();
+            record.prompt_tokens = count(crate::pricing::Unit::InputToken);
+            record.completion_tokens = count(crate::pricing::Unit::OutputToken);
+        }
         media_charge(&actual_target.pricing, endpoint, measured, &body_bytes, &content_type, &ctx.config.pricing).stamp(&mut record);
     }
 
@@ -2051,7 +2159,7 @@ async fn media_handler_inner(
     // The budget moves before the row is sent, since the send may wait for
     // room and a caller gone then must not take the charge with it.
     accrue_media_cost(&ctx, &state, record.cost);
-    send_audit(&state.audit_tx, record, &request_id.to_string()).await;
+    send_row(&state, record, called).await;
 
     // --- Validate response Content-Type for binary endpoints (audio/speech) ---
     let sanitized_resp_content_type = if endpoint == MediaEndpoint::AudioSpeech
@@ -2788,6 +2896,33 @@ async fn catchall_handler_inner(
 mod tests {
     use super::*;
 
+    /// A decision request's row holds its text, questions and answers, unless
+    /// the tenant keeps no content: then none of them, in any part of it.
+    #[test]
+    fn a_decision_row_holds_no_content_when_none_is_kept() {
+        let request = br#"{"model":"d","state":"SECRET text","questions":{"q":{"type":"noul","instructions":"SECRET question"}},"other":"SECRET"}"#;
+        let response = br#"{"model":"d-1","answers":{"q":{"type":"noul","noul":0.9,"note":"SECRET"}}}"#;
+        let row = |keep_content| {
+            let call = build_media_call(MediaCaptureCtx {
+                endpoint: MediaEndpoint::Decisions,
+                model: "d-1",
+                request_bytes: request,
+                request_content_type: "application/json",
+                response_bytes: response,
+                upstream_success: true,
+                request_blob: None,
+                response_blobs: Vec::new(),
+                max_artifact_bytes: 1 << 20,
+                keep_content,
+            });
+            assert_eq!((call.endpoint.as_str(), call.output_units), ("decision", Some(1)));
+            serde_json::to_string(&call).unwrap()
+        };
+        assert!(!row(false).contains("SECRET"), "{}", row(false));
+        assert_eq!(row(true).matches("SECRET text").count(), 1);
+        assert!(row(true).contains("SECRET question") && row(true).contains("yes 0.90"));
+    }
+
     #[test]
     fn endpoint_from_path_standard() {
         assert_eq!(
@@ -2822,6 +2957,9 @@ mod tests {
             MediaEndpoint::from_path("/fwd/vk-abc123/v1/audio/transcriptions"),
             Some(MediaEndpoint::AudioTranscriptions)
         );
+        for path in ["/v1/systemone", "/fwd/vk-abc123/v1/systemone"] {
+            assert_eq!(MediaEndpoint::from_path(path), Some(MediaEndpoint::Decisions));
+        }
     }
 
     #[test]
@@ -2961,6 +3099,7 @@ mod tests {
             request_blob: None,
             response_blobs: Vec::new(),
             max_artifact_bytes: 10 * 1024 * 1024,
+            keep_content: true,
         });
         let json = serde_json::to_value(&call).unwrap();
         assert_eq!(json["endpoint"], "embeddings");
@@ -3384,6 +3523,7 @@ data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":3}}\n\n",
             request_blob: None,
             response_blobs: Vec::new(),
             max_artifact_bytes: 10 * 1024 * 1024,
+            keep_content: true,
         });
         let job = call.job.expect("video job");
         assert_eq!(job.job_id, "job_123");

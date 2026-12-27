@@ -368,7 +368,7 @@
           <option value="follow">Follow the Default</option>
         {/if}
         <option value="observe">Observe — record only, change nothing</option>
-        <option value="enforce">Enforce — block, ask and rewrite</option>
+        <option value="enforce">Block — apply the block, ask and rewrite rules</option>
       </SelectInput>
     </FormField>
     {/if}
@@ -407,7 +407,7 @@
   title="Set as default"
   message={isClientAccess
     ? `Make ${confirmDefault?.name ?? 'this profile'} the Default? Every workspace with no profile of its own, and the Agent and Inline AI workspaces, follow its clients and sandbox rules at their developers' next provision, sync or run; the portal Quickstart follows on its next load.`
-    : `Make ${confirmDefault?.name ?? 'this profile'} the Default? The Default keeps its mode, so ${confirmDefault?.name ?? 'this profile'} will run in ${promotionMode === 'observe' ? 'Observe — its block, ask and rewrite rules recorded, not applied' : 'Enforce — its block, ask and rewrite rules applied'} in the workspaces that use it.`}
+    : `Make ${confirmDefault?.name ?? 'this profile'} the Default? The Default keeps its mode, so ${confirmDefault?.name ?? 'this profile'} will run in ${promotionMode === 'observe' ? 'Observe — its block, ask and rewrite rules recorded, not applied' : 'Block — its block, ask and rewrite rules applied'} in the workspaces that use it.`}
   confirmLabel="Set as default"
   onconfirm={() => confirmDefault && setDefault(confirmDefault)}
   oncancel={() => (confirmDefault = null)}

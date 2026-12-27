@@ -5,7 +5,7 @@
   import type { BadgeCode } from '#lib/badges.js';
   import { runTitle } from '#lib/browse/sessionTree.js';
   import { m } from '#lib/paraglide/messages.js';
-  import AlertTag from '#lib/components/browse/AlertTag.svelte';
+  import SignalBadge from '#lib/components/findings/SignalBadge.svelte';
   import SandboxTag from '#lib/components/browse/SandboxTag.svelte';
   import SessionBadges from '#lib/components/browse/SessionBadges.svelte';
   import SessionLine from '#lib/components/browse/SessionLine.svelte';
@@ -40,10 +40,10 @@
     explore={explorePlace ? null : undefined}
   >
     {#snippet meta()}
+      <SignalBadge signal={group.finding} />
       {#if !selfScoped}<span class="truncate">{session.user_email || session.user_id?.slice(0, 8) || m.session_row_unknown()}</span>{/if}
       {#if group.workspace_names.length}<span class="truncate">{group.workspace_names.join(', ')}</span>{/if}
       <SandboxTag {run} />
-      {#if group.alert_level}<AlertTag level={group.alert_level} />{/if}
       <SessionBadges codes={group.badge_codes} {onbadge} {filtered} />
     {/snippet}
   </SessionLine>

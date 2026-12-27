@@ -15,6 +15,7 @@ use axum::extract::State;
 use axum::{Extension, Json};
 use serde::Deserialize;
 use std::sync::Arc;
+use streamscope_core::config::model_map::DECISION_FORMAT;
 use streamscope_core::config::upstream_transport::UpstreamTransport;
 use streamscope_core::credential_header::CredentialHeader;
 use streamscope_core::pricing::{Rates, Unit};
@@ -280,7 +281,7 @@ async fn probe_one_target(
             0,
         );
     }
-    if matches!(row.api_format.as_str(), "google_gemini" | "anthropic_messages") {
+    if matches!(row.api_format.as_str(), "google_gemini" | "anthropic_messages" | DECISION_FORMAT) {
         return (
             false,
             "provider_protocol_unsupported".into(),

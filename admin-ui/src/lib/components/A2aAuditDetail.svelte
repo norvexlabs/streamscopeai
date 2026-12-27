@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import { formatErrorCategory } from '#lib/failures.js';
   import { isSelfScoped, portalWorkspace, sessionHref, workspaceQuery } from '#lib/selfScoped.js';
   import { pageHidden } from '#lib/portalPages.svelte.js';
@@ -16,7 +17,7 @@
   import { page } from '$app/state';
   import { thref } from '#lib/tenant.js';
   import Badge from '#lib/components/Badge.svelte';
-  import { dedupeBadgesByCode } from '#lib/badges.js';
+  import { detailBadges } from '#lib/badges.js';
   import CopyButton from '#lib/components/CopyButton.svelte';
   import RunField from '#lib/components/audit/RunField.svelte';
   import DetailField from '#lib/components/audit/DetailField.svelte';
@@ -37,14 +38,17 @@
     onfilteruser?: (email: string) => void;
     /** Shown beside its session's conversation: no link leaves for it. */
     besideSession?: boolean;
+    /** What was found in it, at the head of its content. */
+    found?: Snippet;
   }
 
-  let { row, onfilteruser, besideSession = false }: Props = $props();
+  let { row, onfilteruser, besideSession = false, found }: Props = $props();
   let slug = $derived(page.params.slug ?? '');
   // On the portal: the trace is read through the portal (the caller's own,
   // or a sharing workspace's), and the gateway and policy pages do not exist.
   const selfScoped = isSelfScoped();
 
+  const badgesShown = $derived(detailBadges(row, { listed: !!found }));
   let policyFindings = $derived(row.transform_diff?.policy_findings ?? []);
   let guardrails = $derived(row.transform_diff?.guardrail_steps ?? []);
 
@@ -187,9 +191,9 @@
   </div>
 
   <!-- ─── Badges ───────────────────────────────────────────────────── -->
-  {#if row.badges && row.badges.length > 0}
+  {#if badgesShown.length > 0}
     <div class="flex flex-wrap gap-1.5 pt-2 border-t border-(--border)">
-      {#each dedupeBadgesByCode(row.badges) as badge (badge.code)}
+      {#each badgesShown as badge (badge.code)}
         <Badge {badge} />
       {/each}
     </div>
@@ -248,6 +252,7 @@
       {/if}
     </div>
 
+    {@render found?.()}
     {#if showRaw}
       <!-- The payloads verbatim, as they crossed the wire. -->
       <div class="space-y-2">

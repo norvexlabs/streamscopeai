@@ -17,7 +17,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::analytics::{ToolCallKind, ToolCallOutcome, ToolRiskFilter};
-use super::audit::{AuditCacheFilter, AuditCacheMode, AuditKind, SessionAlertFilter};
+use super::audit::{AuditCacheFilter, AuditCacheMode, AuditKind, LevelFilter};
 
 /// A figure's link: the list it opens and how many rows that list holds.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
@@ -116,7 +116,8 @@ impl DrillScope {
             app_id: self.app_id.clone(),
             user_id: self.user_id,
             user_email: self.user_email.clone(),
-            alert_level: None,
+            level: None,
+            blocked: None,
         }
     }
 
@@ -167,6 +168,13 @@ pub struct AuditDrill {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub has_guardrail: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<LevelFilter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<bool>,
+    /// Comma-separated badge codes, any of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badges: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache: Option<AuditCacheFilter>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_mode: Option<AuditCacheMode>,
@@ -202,7 +210,9 @@ pub struct SessionsDrill {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub alert_level: Option<SessionAlertFilter>,
+    pub level: Option<LevelFilter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<bool>,
 }
 
 /// A query of the console's Tool Calls list. Unset fields are absent.
@@ -344,6 +354,9 @@ mod tests {
             media_type: s("image_input"),
             has_blocked: Some(true),
             has_guardrail: Some(true),
+            level: Some(LevelFilter::Any),
+            blocked: Some(false),
+            badges: s("tool_blocked,web_blocked"),
             cache: Some(AuditCacheFilter::LookedUp),
             cache_mode: Some(AuditCacheMode::Semantic),
             upstream_server_id: id,
@@ -362,7 +375,7 @@ mod tests {
 
     #[test]
     fn every_sessions_field_is_a_parameter_the_sessions_list_parses() {
-        let drill = SessionsDrill { alert_level: Some(SessionAlertFilter::MajorOrMinor), ..scope().sessions() };
+        let drill = SessionsDrill { level: Some(LevelFilter::Any), blocked: Some(true), ..scope().sessions() };
         assert_every_field_set::<SessionsDrill, _>(&drill);
         assert_parses_as::<super::super::audit::SessionListQuery, _>(&drill, "sessions");
     }
@@ -421,11 +434,11 @@ mod tests {
 
     #[test]
     fn the_target_names_its_list_beside_the_query() {
-        let d = DrillDown::sessions(4, SessionsDrill { alert_level: Some(SessionAlertFilter::Major), ..scope().sessions() });
+        let d = DrillDown::sessions(4, SessionsDrill { level: Some(LevelFilter::Major), ..scope().sessions() });
         let v = serde_json::to_value(&d).expect("serialises");
         assert_eq!(v["count"], 4);
         assert_eq!(v["target"]["type"], "sessions");
-        assert_eq!(v["target"]["alert_level"], "major");
+        assert_eq!(v["target"]["level"], "major");
         assert!(v["target"].get("workspace_ids").is_none(), "the workspace scope is the link's, never the drill's");
     }
 }

@@ -137,7 +137,7 @@
         Skip a backlog by restarting from today, which means from now, or pick an earlier date to
         analyze sessions with activity since then again, for every enabled expert this profile runs.
         Add a time to restart from that minute, in your own time zone: just after a session the
-        judge model's provider refuses, for one. A disabled expert keeps its own position.
+        LLM's provider refuses, for one. A disabled expert keeps its own position.
       </p>
       {#if unsaved}
         <p class="text-xs text-(--warning) mt-1.5">Save or discard your expert changes first: a restart moves the saved experts.</p>

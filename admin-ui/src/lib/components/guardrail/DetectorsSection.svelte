@@ -5,7 +5,7 @@
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
-  import { canBeDefault, typeLabel, usesText, whyNotDeletable, type Detector } from '#lib/guardrailDetectors.js';
+  import { typeLabel, usesText, whyNotDeletable, type Detector } from '#lib/guardrailDetectors.js';
   import Callout from '#lib/components/Callout.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
@@ -75,8 +75,7 @@
     <h3 class="text-sm font-semibold text-(--text-primary)">Detectors</h3>
     <p class="text-xs text-(--text-secondary) mt-1">
       A detector is a service that reads a text and says whether it holds a prompt injection. A check asks the default
-      detector, unless its profile under <span class="text-(--text-primary)">Governance → Guardrail</span> chooses another.
-      A detector of the type Decision model also answers your own questions.
+      detector, unless a profile chooses another for it.
     </p>
   </div>
   <button onclick={() => (editing = { saved: null })} class="btn-primary shrink-0">+ New detector</button>
@@ -115,7 +114,7 @@
             </div>
             <div class="flex items-center gap-3 shrink-0 text-xs">
               <button onclick={() => test(d)} disabled={busy !== null} class="text-(--accent) hover:underline disabled:opacity-50">{busy === d.id ? 'Working…' : 'Test'}</button>
-              {#if !d.is_guardrail_default && canBeDefault(d)}
+              {#if !d.is_guardrail_default}
                 <button onclick={() => makeDefault(d)} disabled={busy !== null} class="text-(--text-secondary) hover:text-(--text-primary) hover:underline disabled:opacity-50">Make default</button>
               {/if}
               <button onclick={() => (editing = { saved: d })} class="text-(--accent) hover:underline">Edit</button>

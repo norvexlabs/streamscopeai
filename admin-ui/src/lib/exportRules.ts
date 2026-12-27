@@ -3,6 +3,7 @@
  * starts as, what each says in words, and what keeps one from being saved.
  */
 import type { components } from '#lib/generated/api-types.js';
+import { expertTitle } from './colormaps/experts.js';
 
 export type ExportRule = components['schemas']['ExportRule'];
 export type ExportTrigger = components['schemas']['ExportTrigger'];
@@ -90,7 +91,7 @@ const list = (words: string[]): string =>
 export function triggerText(t: ExportTrigger): string {
 	switch (t.type) {
 		case 'alert': {
-			const who = t.experts?.length ? `the ${list(t.experts)} expert` : 'an expert';
+			const who = t.experts?.length ? `the ${list(t.experts.map(expertTitle))} expert` : 'an expert';
 			const level = t.min_level === 'major' ? 'major' : `${t.min_level} or more severe`;
 			return `${who} raises an alert (${level})`;
 		}

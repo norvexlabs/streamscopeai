@@ -327,34 +327,6 @@ export function formatPrice(price: number | null | undefined, currency?: string 
   return withSymbol(s, price.toFixed(2));
 }
 
-/** Parse alert note lines into structured entries with per-line severity.
- * Format: "[axis:level] text" — sorted major > minor > info.
- * Unrecognized lines get empty axis and inherit session-level severity.
- */
-type AlertSeverity = 'major' | 'minor' | 'info';
-
-export interface AlertLine {
-  axis: string;
-  level: AlertSeverity;
-  text: string;
-}
-
-const SEVERITY_RANK: Record<AlertSeverity, number> = { major: 0, minor: 1, info: 2 };
-
-export function parseAlertLines(note: string | null | undefined, sessionLevel?: string | null): AlertLine[] {
-  if (!note) return [];
-  const lines = note.split('\n').filter(l => l.trim());
-  const parsed: AlertLine[] = lines.map(line => {
-    const match = line.match(/^\[([\w_]+):(major|minor|info)\]\s*(.*)$/);
-    if (match) {
-      return { axis: match[1], level: match[2] as AlertSeverity, text: match[3] };
-    }
-    return { axis: '', level: (sessionLevel as AlertSeverity) || 'minor', text: line };
-  });
-  parsed.sort((a, b) => SEVERITY_RANK[a.level] - SEVERITY_RANK[b.level]);
-  return parsed;
-}
-
 /** Human-readable labels for finish_reason values */
 const FINISH_REASON_LABELS: Record<string, string> = {
   stop: 'Completed',

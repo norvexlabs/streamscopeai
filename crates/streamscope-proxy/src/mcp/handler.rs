@@ -3079,12 +3079,12 @@ async fn handle_authenticated_request(
     let mut answered = None;
     // So is the result of a tool that ran as a task, asked for afterwards.
     let read_as = if request.method == "tasks/result" { McpScope::ToolCall } else { scope };
-    if !on_connection && let Some(guard) = Guard::of(&auth_ctx.guardrail, guardrail_reader(&identity), read_as, false) {
+    if !on_connection && let Some(guard) = Guard::of(&auth_ctx.guardrail, guardrail_reader(&state.app, &identity), read_as, false) {
         (screening, answered) = screen_one_shot(&guard, &mut resp_value).await;
     }
     let mut unread = false;
     if !on_connection
-        && let Some(guard) = ListGuard::of(&auth_ctx.guardrail, guardrail_reader(&identity), &request.method)
+        && let Some(guard) = ListGuard::of(&auth_ctx.guardrail, guardrail_reader(&state.app, &identity), &request.method)
         && let Some(result) = resp_value.result.as_mut()
     {
         let source =
@@ -3682,7 +3682,7 @@ async fn handle_method_streaming(
             // guardrail let through.
             let guard = Guard::of(
                 &auth.guardrail,
-                guardrail_reader(&identity),
+                guardrail_reader(&state.app, &identity),
                 scope,
                 super::virtual_servers::is_internal(&upstream),
             );
@@ -4603,7 +4603,7 @@ fn stream_method_response(
     // graceful shutdown waits on the tracker before draining the audit
     // writers so the row is never lost.
     let audit_tracker = state.app.audit_task_tracker.clone();
-    let mut screen = Guard::of(guardrail, guardrail_reader(&identity), scope, false).map(StreamScreen::new);
+    let mut screen = Guard::of(guardrail, guardrail_reader(&state.app, &identity), scope, false).map(StreamScreen::new);
     // The pump writes the request's row from here, however its client ends.
     super::left_row::written();
     // The request ends when this pump has reported how: it holds the outcome
@@ -5283,6 +5283,7 @@ fn stream_method_response(
         let rpc_err_code = rpc_err.map(|c| c.code);
         let now = chrono::Utc::now();
         let mut record = McpAuditRecord {
+            expert_results: Default::default(),
             request_id,
             timestamp: now,
             tenant_id: identity.tenant_id,
@@ -5356,6 +5357,7 @@ fn stream_method_response(
             let said = screen.said_by(&state_for_task.app.late_rows.due).await;
             record.badges.extend(said.badges);
             add_guardrail_steps(&mut record.transform_diff, &identity, said.steps);
+            record.expert_results = said.experts;
         }
         if let Err(e) = state_for_task.mcp.mcp_audit_tx.deliver(record).await {
             tracing::error!("mcp audit channel send failed (stream): {e}");
@@ -5457,6 +5459,7 @@ async fn emit_server_initiated_audit_to(
         );
     }
     let record = McpAuditRecord {
+        expert_results: Default::default(),
         request_id: streamscope_core::ids::mint_request_id(),
         timestamp: now,
         tenant_id,
@@ -5629,6 +5632,7 @@ async fn emit_sampling_intercept_audit(
         outcome.audit_outcome.to_diff_value(),
     );
     let record = McpAuditRecord {
+        expert_results: Default::default(),
         request_id: streamscope_core::ids::mint_request_id(),
         timestamp: now,
         tenant_id: identity.tenant_id,
@@ -5753,6 +5757,7 @@ async fn emit_list_changed_audit_to(
         }),
     );
     let record = McpAuditRecord {
+        expert_results: Default::default(),
         request_id: streamscope_core::ids::mint_request_id(),
         timestamp: now,
         tenant_id,
@@ -5855,6 +5860,7 @@ async fn emit_elicitation_complete_audit_to(
         }),
     );
     let record = McpAuditRecord {
+        expert_results: Default::default(),
         request_id: streamscope_core::ids::mint_request_id(),
         timestamp: now,
         tenant_id,
@@ -7701,7 +7707,7 @@ async fn handle_modern_discover(
     // let through.
     let source = Source { description: virtual_server.description.as_deref(), routes, upstreams };
     let Screened { screening, original, unread } =
-        match ListGuard::of(&auth.guardrail, guardrail_reader(&identity), &request.method) {
+        match ListGuard::of(&auth.guardrail, guardrail_reader(&state.app, &identity), &request.method) {
             Some(guard) => guard.screen(&mut result, &source).await,
             None => Screened::nothing(),
         };
@@ -10436,6 +10442,7 @@ impl BusAuditEventSink {
             self.session_map.protocol_version(self.tenant_id, self.account, sid)
         });
         McpAuditRecord {
+            expert_results: Default::default(),
             request_id: streamscope_core::ids::mint_request_id(),
             timestamp: now,
             tenant_id: self.tenant_id,
@@ -10674,6 +10681,7 @@ async fn emit_unauthenticated_audit(
     let now = chrono::Utc::now();
     let total_ms = started.elapsed().as_millis() as u64;
     let record = McpAuditRecord {
+        expert_results: Default::default(),
         request_id,
         timestamp: now,
         // SYSTEM-tenant audit (no customer workspace), but for a caller who
@@ -11111,9 +11119,10 @@ async fn screen_one_shot(guard: &Guard, resp: &mut JsonRpcResponse) -> (Screenin
     (screening, answered)
 }
 
-/// Whose texts the guardrail reads in a request's answer.
-fn guardrail_reader(identity: &Identity) -> streamscope_core::guardrail::Reader {
-    streamscope_core::guardrail::Reader { tenant: identity.tenant_id, user: identity.user_id }
+/// Whose texts the guardrail reads in a request's answer, and who asks the
+/// experts about them.
+fn guardrail_reader(app: &Arc<AppState>, identity: &Identity) -> streamscope_core::guardrail::Reader {
+    streamscope_core::proxy::decide::reader(app, &identity.config, identity.user.workspace_id, identity.tenant_id, identity.user_id)
 }
 
 /// Write an answer's row with `write`, given what the guardrail says: now when
@@ -11210,6 +11219,7 @@ async fn emit_screened_audit(
     badges.extend(screened.badges);
 
     let record = McpAuditRecord {
+        expert_results: screened.experts,
         request_id,
         timestamp: now,
         tenant_id: identity.tenant_id,

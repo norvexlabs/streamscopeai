@@ -6,8 +6,8 @@
   import { formatClockTooltip } from '#lib/chartHelpers.js';
   import { kindOf } from '#lib/activity/kinds.js';
   import { neighbour, type Ev, type Lane } from '#lib/activity/model.js';
-  import { BADGE_REGISTRY } from '#lib/badges.js';
-  import { alertTone, SIGNALS } from '#lib/activity/signals.js';
+  import { SIGNALS } from '#lib/activity/signals.js';
+  import { signalTitle } from '#lib/findings.js';
   import Icon from '#lib/components/Icon.svelte';
   import type { Span } from '#lib/activity/window.js';
   import { m } from '#lib/paraglide/messages.js';
@@ -27,7 +27,7 @@
   let { lanes, span, focus, keeps, range, current, onrange, onevent, onlane }: Props = $props();
 
   const LEFT = 300;
-  const DRAWN = ['failed', 'guardrail', 'policy'] as const;
+  const DRAWN = ['failed', 'major', 'minor'] as const;
   const LANE = 34;
   const TOP = 20;
 
@@ -49,7 +49,7 @@
   const tickText = $derived(x.tickFormat());
   const height = $derived(TOP + lanes.length * LANE);
   const requests = (n: number) => (n === 1 ? m.activity_requests_one() : m.activity_requests_many({ count: n.toLocaleString() }));
-  const says = (e: Ev) => [formatClockTooltip(new Date(e.t)), e.title, e.what, e.error, ...e.marks.map((c) => BADGE_REGISTRY[c].label)].filter(Boolean).join(' · ');
+  const says = (e: Ev) => [formatClockTooltip(new Date(e.t)), e.title, e.what, e.error, e.finding && signalTitle(e.finding)].filter(Boolean).join(' · ');
 
   let drag = $state<{ a: number; b: number } | null>(null);
   const shown = $derived(drag ? ([Math.min(drag.a, drag.b), Math.max(drag.a, drag.b)] as const) : range ? ([x(range[0]), x(range[1])] as const) : null);
@@ -127,7 +127,7 @@
           title={lane.hint}
         >
           <span class="flex items-center gap-1 leading-tight text-(--text-primary)">
-            {#if lane.alert}<span class="shrink-0" title={SIGNALS.alert.label()} data-testid="activity-lane-alert"><Icon name={SIGNALS.alert.icon} size="xs" tone={alertTone(lane.alert)} /></span>{/if}
+            {#if lane.finding}<span class="shrink-0" title={signalTitle(lane.finding)} data-testid="activity-lane-finding"><Icon name={SIGNALS[lane.finding.level].icon} size="xs" tone={SIGNALS[lane.finding.level].tone} /></span>{/if}
             <span class="truncate">{lane.id === focus ? '★ ' : ''}{lane.label}</span>
           </span>
           <span class="block truncate text-[10px] leading-tight text-(--text-tertiary)">{lane.sub ? `${lane.sub} · ` : ''}{requests(lane.events.length)}</span>
@@ -155,16 +155,16 @@
           onkeydown={(k) => key(e, k)}
           onfocus={() => (reached = e.id)}
         ><title>{says(e)}</title></rect>
-        {#if e.marks.length || e.failed}
+        {#if e.signals.size > 0}
           <!-- Above a model's bar, below a call's: never on another bar. A
-               triangle is a failure, a dot a guardrail's, a square a rule's. -->
+               triangle is a failure, a dot something major, a ring something minor. -->
           {const [mx, my] = $derived([LEFT + x(e.t) + 1.5, y + (llm ? 2.5 : 29)])}
           <g pointer-events="none" opacity={keeps(e) ? 1 : 0.15} data-mark={e.id}>
             {#each DRAWN.filter((s) => e.signals.has(s)) as s, at (s)}
               {const cx = $derived(mx + at * 6)}
               {#if s === 'failed'}<path d="M{cx - 2.5} {my + 2}h5l-2.5 -4.5z" fill={SIGNALS.failed.color} />
-              {:else if s === 'guardrail'}<circle {cx} cy={my} r="2" fill={SIGNALS.guardrail.color} />
-              {:else}<rect x={cx - 2} y={my - 2} width="4" height="4" fill={SIGNALS.policy.color} />{/if}
+              {:else if s === 'major'}<circle {cx} cy={my} r="2.25" fill={SIGNALS[s].color} />
+              {:else}<circle {cx} cy={my} r="1.75" fill="none" stroke={SIGNALS[s].color} stroke-width="1.25" />{/if}
             {/each}
           </g>
         {/if}

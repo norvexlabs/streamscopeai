@@ -30,7 +30,7 @@ const MAX_SERVICE_ACCOUNT_BYTES: usize = 16 * 1024;
 #[derive(Clone, PartialEq, Eq)]
 pub enum VendorSecret {
     /// A key sent as a header: Lakera (with the project whose policy screens),
-    /// Azure, Bedrock, a decision model.
+    /// Azure, Bedrock.
     ApiKey { key: String, project_id: Option<String> },
     /// A Google service-account key file, exchanged for an access token
     /// ([`crate::proxy::google_sa`]).
@@ -172,7 +172,6 @@ fn protocol_token(p: ClassifierProtocol) -> Option<&'static str> {
         ClassifierProtocol::AzurePromptShields => Some("azure_prompt_shields"),
         ClassifierProtocol::GoogleModelArmor => Some("google_model_armor"),
         ClassifierProtocol::AwsBedrockGuardrails => Some("aws_bedrock_guardrails"),
-        ClassifierProtocol::Decision => Some("decision"),
     }
 }
 
@@ -217,8 +216,7 @@ pub fn parse_input(protocol: ClassifierProtocol, input: &Value) -> Result<Vendor
         }
         ClassifierProtocol::LakeraGuard
         | ClassifierProtocol::AzurePromptShields
-        | ClassifierProtocol::AwsBedrockGuardrails
-        | ClassifierProtocol::Decision => {
+        | ClassifierProtocol::AwsBedrockGuardrails => {
             let key = text(obj, "api_key")?.ok_or("credential.api_key is required")?;
             if key.len() > MAX_KEY_BYTES || !key.bytes().all(|b| b.is_ascii_graphic()) {
                 return Err("credential.api_key must be printable ASCII without spaces");

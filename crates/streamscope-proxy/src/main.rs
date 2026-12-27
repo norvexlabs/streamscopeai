@@ -1092,6 +1092,7 @@ fn endpoint_by_suffix(t: &str) -> Option<String> {
         ("images/edits", "v1/images/edits"),
         ("images/variations", "v1/images/variations"),
         ("videos/generations", "v1/videos/generations"),
+        ("systemone", "v1/systemone"),
         ("models", "v1/models"),
     ];
     for (suf, canon) in MAP {
@@ -1223,6 +1224,7 @@ fn build_app(
         .route("/v1/images/edits", post(proxy::media::media_handler))
         .route("/v1/images/variations", post(proxy::media::media_handler))
         .route("/v1/videos/generations", post(proxy::media::media_handler))
+        .route("/v1/systemone", post(proxy::media::media_handler))
         // BYOK forward-auth media routes
         .route("/fwd/{key}/v1/embeddings", post(proxy::media::fwd_media_handler))
         .route("/fwd/{key}/v1/audio/speech", post(proxy::media::fwd_media_handler))
@@ -1232,6 +1234,7 @@ fn build_app(
         .route("/fwd/{key}/v1/images/edits", post(proxy::media::fwd_media_handler))
         .route("/fwd/{key}/v1/images/variations", post(proxy::media::fwd_media_handler))
         .route("/fwd/{key}/v1/videos/generations", post(proxy::media::fwd_media_handler))
+        .route("/fwd/{key}/v1/systemone", post(proxy::media::fwd_media_handler))
         // Catch-all: forward unmatched /v1/* paths as-is
         .route("/v1/{*path}", any(proxy::media::catchall_handler))
         .route("/fwd/{key}/v1/{*path}", any(proxy::media::fwd_catchall_handler))

@@ -131,6 +131,7 @@
       subtitle2: summary && summary.blocked > 0 ? 'among other reasons' : undefined,
       icon: 'filtered' as const,
       valueColor: summary && summary.blocked > 0 ? 'var(--warning)' : 'var(--text-primary)',
+      href: drillLink(summary?.blocked_drill_down),
       trendValue: summary?.blocked,
     },
   ]);

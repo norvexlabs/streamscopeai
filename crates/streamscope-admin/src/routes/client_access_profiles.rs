@@ -156,8 +156,9 @@ pub struct ClientAccessResponse {
     /// for a member only when every workspace they belong to hides it.
     pub hidden_pages: Vec<PortalPage>,
     /// Whether the portal shows the experts' alerts on the sessions of the
-    /// workspaces on this profile: a session's alert, its requests'
-    /// `session_alert` badge and, on its parent, its alert as a sub-agent.
+    /// workspaces on this profile: that one found something in a session, or an
+    /// administrator flagged it, never which one nor what it wrote. What the
+    /// guardrail and the tool rules found is always shown.
     /// Decided per session, by the profile of the session's own workspace —
     /// never by the viewer's other workspaces. Shown by default.
     pub alerts_shown: bool,
@@ -647,8 +648,6 @@ pub(crate) const SESSION_ALERTS_SHOWN: &str = alerts_shown_sql!("s.workspace_id"
 pub(crate) const CHILD_ALERTS_SHOWN: &str = alerts_shown_sql!("cs.workspace_id");
 /// [`alerts_shown_sql`] for the parent `ps` of a listed sub-agent.
 pub(crate) const PARENT_ALERTS_SHOWN: &str = alerts_shown_sql!("ps.workspace_id");
-/// [`alerts_shown_sql`] for the session `sa` an audit row belongs to.
-pub(crate) const AUDIT_SESSION_ALERTS_SHOWN: &str = alerts_shown_sql!("sa.workspace_id");
 
 /// The profile of kind `$2` workspace `$1` resolves to, for a kind of
 /// [`ProfileKind::always_one_whole_profile`].
@@ -1115,7 +1114,7 @@ async fn lock_profile(conn: &mut Scoped, profile_id: Uuid) -> Result<(), ApiErro
 /// read `before` under it. A field absent leaves its column as it is (a new row:
 /// NULL, the default); the default image's four columns are written together,
 /// all NULL when it is removed.
-pub(super) async fn write_settings(
+async fn write_settings(
     conn: &mut Scoped,
     tenant_id: Uuid,
     id: Uuid,

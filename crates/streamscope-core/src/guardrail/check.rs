@@ -111,7 +111,7 @@ pub(super) fn answered_with(url: &str, sent: Option<&str>, model: String) {
 /// answers that time ran out left those texts unread, and no other; so did one
 /// that answered a request of this scan and had no time for the next.
 pub(super) async fn check(client: &reqwest::Client, cfg: &ClassifierConfig, texts: &[&str], surface: GuardrailSurface) -> Round {
-    let unread = ScanResult { verdict: Verdict::clean(GuardrailCategory::PromptInjection), fully_scanned: false, repeat: false };
+    let unread = ScanResult { verdict: Verdict::clean(GuardrailCategory::PromptInjection), fully_scanned: false, repeat: false, decision: None };
     let mut results = vec![unread; texts.len()];
     let mut cut_short: Vec<Option<GuardrailError>> = vec![None; texts.len()];
     let mut stopped: Option<GuardrailError> = None;
@@ -238,13 +238,12 @@ fn read(answer: ItemAnswer, cfg: &ClassifierConfig) -> (ScanResult, Option<Guard
         (Status::Unchecked, Some(Unchecked::Error) | None) => Some(GuardrailError::Refused),
     };
     let verdicts: Vec<Verdict> = answer.findings.iter().map(|f| verdict(f, cfg.threshold)).collect();
-    (ScanResult { verdict: fold_windows(&verdicts), fully_scanned: answer.status == Status::Checked, repeat: false }, cut)
+    (ScanResult { verdict: fold_windows(&verdicts), fully_scanned: answer.status == Status::Checked, repeat: false, decision: None }, cut)
 }
 
 /// A finding against the caller's threshold. A category this gateway does not
 /// know counts as a prompt injection: a detector's new category is never
-/// dropped. So does `policy`, which is for a question the organisation asks and
-/// no detector is asked one.
+/// dropped. So does `policy`, which is what an expert finds and no detector does.
 fn verdict(f: &Finding, threshold: f32) -> Verdict {
     let flagged = f.score >= threshold;
     let known = GuardrailCategory::ALL.iter().copied().find(|c| *c != GuardrailCategory::Policy && c.badge_str() == f.category);

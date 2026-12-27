@@ -7,8 +7,9 @@
 //! - `openai_moderations`: `POST /v1/moderations {input} →
 //!   {results:[{flagged,category_scores}]}`, behind [`HttpClassifier`].
 //! - The hosted detectors ([`super::vendor`]).
-//! - `decision` ([`super::decision`]): a model that answers questions about a
-//!   text, and cuts and counts its own calls.
+//!
+//! A scan for experts asks no detector: it asks a decision model of the Agent
+//! workspace ([`super::decision`], [`Who::Model`]).
 //!
 //! `openai_moderations` and the hosted ones read bounded windows ([`WindowPlan`]) that [`classify_texts`]
 //! cuts, caps and folds.
@@ -27,7 +28,7 @@ use utoipa::ToSchema;
 
 pub(crate) use crate::http_body::sanitize_reqwest;
 
-use super::question::{Asked, Item, Question};
+use super::expert::Item;
 use super::scan::GuardrailSurface;
 use super::settings::ClassifierProtocol;
 
@@ -92,7 +93,7 @@ pub enum GuardrailCategory {
     /// detector (the specific entity types ride as data on the trace step's
     /// `entities`, keeping this enum small and the badge aggregation simple).
     Pii,
-    /// Text that a question of the organisation's own found.
+    /// Text that an expert of the organisation found.
     Policy,
 }
 
@@ -194,6 +195,8 @@ pub struct ScanResult {
     /// text to this user (`scores`): it acts here as any other, and is not
     /// counted again.
     pub repeat: bool,
+    /// The call to the decision model that said it, for an expert's.
+    pub decision: Option<super::expert::Decision>,
 }
 
 /// Failure of a classifier call. The caller maps this onto the tenant's
@@ -233,8 +236,19 @@ pub enum GuardrailError {
     CredentialRefused(u16),
     /// The check has no detector this build can ask: the stored one does not
     /// parse, or what the check picks is not something it can run.
-    #[error("the stored detector cannot be used: save it again under Settings → Guardrail, or choose another one for the check")]
+    #[error("the stored detector cannot be used: save it again under Guardrail → Setup, or choose another one for the check")]
     Settings,
+    /// No decision model is chosen for the expert, or the Agent workspace cannot
+    /// use it as one.
+    #[error("the expert has no decision model the Agent workspace can use")]
+    NoModel,
+    /// The built-in agent has no key to ask a decision model with.
+    #[error("the built-in agent has no access to a model")]
+    NoAccess,
+    #[error("the Agent workspace is over its rate limit")]
+    RateLimited,
+    #[error("a budget of the Agent workspace is used up")]
+    OverBudget,
 }
 
 impl GuardrailError {
@@ -259,6 +273,10 @@ impl GuardrailError {
             Self::Credential(_) => "credential",
             Self::CredentialRefused(_) => "credential_refused",
             Self::Settings => "settings",
+            Self::NoModel => "no_model",
+            Self::NoAccess => "no_access",
+            Self::RateLimited => "rate_limited",
+            Self::OverBudget => "over_budget",
         }
     }
 }
@@ -599,6 +617,45 @@ pub(super) fn fold_windows(verdicts: &[Verdict]) -> Verdict {
         })
 }
 
+/// Who reads the texts of one scan.
+#[derive(Debug, Clone)]
+pub(super) enum Who {
+    Detector(ClassifierConfig),
+    /// A decision model of the Agent workspace, for the experts that ask it.
+    Model(ByModel),
+}
+
+/// A decision model, by its alias, asked by the request's judge.
+#[derive(Clone)]
+pub(super) struct ByModel {
+    pub alias: Option<String>,
+    pub judge: Option<std::sync::Arc<dyn super::expert::Judge>>,
+    pub deadline: tokio::time::Instant,
+}
+
+impl std::fmt::Debug for ByModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ByModel").field("alias", &self.alias).finish_non_exhaustive()
+    }
+}
+
+impl Who {
+    pub(super) fn deadline(&self) -> tokio::time::Instant {
+        match self {
+            Self::Detector(cfg) => cfg.deadline,
+            Self::Model(by) => by.deadline,
+        }
+    }
+
+    /// What a text it had no time for is said to be.
+    pub(super) fn late(&self) -> GuardrailError {
+        match self {
+            Self::Detector(cfg) => GuardrailError::Timeout(cfg.timeout_ms),
+            Self::Model(_) => super::expert::late(),
+        }
+    }
+}
+
 /// Scan `texts` with the detector `cfg` names, over the process-wide guarded
 /// client pair ([`crate::extension_http::classifier_clients`]) — the shape
 /// every production surface wants. `Err` when nothing could be sent at all (the
@@ -610,41 +667,37 @@ pub(super) fn fold_windows(verdicts: &[Verdict]) -> Verdict {
 /// `reader` is whose request the texts are read for: a text read whole for the
 /// tenant before is not sent again (`scores`). `None` — a check of the
 /// detector itself, or of a stored text — always asks.
-///
-/// A decision model is asked the gateway's own question about prompt injection,
-/// a finding from `cfg`'s threshold on.
 pub async fn classify_with_shared_client(
     cfg: ClassifierConfig,
     texts: &[&str],
     surface: GuardrailSurface,
-    reader: Option<super::Reader>,
+    reader: Option<&super::Reader>,
 ) -> Result<Round, GuardrailError> {
-    let own = Asked { question: Question::injection(), flag_from: cfg.threshold };
-    let asked = (cfg.protocol == ClassifierProtocol::Decision).then_some(&own);
-    let items: Vec<Item<'_>> = texts.iter().map(|text| Item { text, asked }).collect();
-    classify_items(cfg, &items, surface, reader).await
+    let items: Vec<Item<'_>> = texts.iter().map(|text| Item { text, expert: None }).collect();
+    classify_items(&Who::Detector(cfg), &items, surface, reader).await
 }
 
-/// [`classify_with_shared_client`] where each text says what is asked about it.
+/// [`classify_with_shared_client`] by any reader of texts, each text with the
+/// expert it is read for.
 pub(super) async fn classify_items(
-    cfg: ClassifierConfig,
+    who: &Who,
     items: &[Item<'_>],
     surface: GuardrailSurface,
-    reader: Option<super::Reader>,
+    reader: Option<&super::Reader>,
 ) -> Result<Round, GuardrailError> {
-    if cfg.unreadable {
+    if matches!(who, Who::Detector(cfg) if cfg.unreadable) {
         return Err(GuardrailError::Settings);
     }
     // The gateway's own notices are not read; a text that is nothing else is
     // clean. (A text that was empty to begin with is unread, as ever.)
     let bare: Vec<std::borrow::Cow<'_, str>> = items.iter().map(|item| super::scan::without_notices(item.text)).collect();
     let ours = |i: usize| bare[i].trim().is_empty() && !items[i].text.trim().is_empty();
-    let read_of = |i: usize| Item { text: &bare[i], asked: items[i].asked };
+    let read_of = |i: usize| Item { text: &bare[i], expert: items[i].expert };
     if (0..items.len()).any(ours) {
         let kept: Vec<usize> = (0..items.len()).filter(|i| !ours(*i)).collect();
         let others: Vec<Item<'_>> = kept.iter().map(|i| read_of(*i)).collect();
-        let round = if others.is_empty() { Round::default() } else { read(cfg, &others, surface, reader).await? };
-        let clean = ScanResult { verdict: Verdict::clean(GuardrailCategory::PromptInjection), fully_scanned: true, repeat: false };
+        let round = if others.is_empty() { Round::default() } else { read(who, &others, surface, reader).await? };
+        let clean = ScanResult { verdict: Verdict::clean(GuardrailCategory::PromptInjection), fully_scanned: true, repeat: false, decision: None };
         let mut out = Round { results: vec![clean; items.len()], failure: round.failure, cut_short: vec![None; items.len()] };
         for (i, result) in kept.iter().zip(round.results) {
             out.results[*i] = result;
@@ -655,39 +708,31 @@ pub(super) async fn classify_items(
         return Ok(out);
     }
     let bare: Vec<Item<'_>> = (0..items.len()).map(read_of).collect();
-    read(cfg, &bare, surface, reader).await
+    read(who, &bare, surface, reader).await
 }
 
 /// Read `items`, those read before from the record.
-async fn read<'a>(
-    cfg: ClassifierConfig,
-    items: &[Item<'a>],
-    surface: GuardrailSurface,
-    reader: Option<super::Reader>,
-) -> Result<Round, GuardrailError> {
+async fn read<'a>(who: &Who, items: &[Item<'a>], surface: GuardrailSurface, reader: Option<&super::Reader>) -> Result<Round, GuardrailError> {
     match reader {
         Some(reader) => {
-            let ask = |items: Vec<Item<'a>>| {
-                let cfg = cfg.clone();
-                async move { ask(cfg, &items, surface).await }
-            };
-            super::scores::read_once(&cfg, items, surface, reader, ask).await
+            let ask = |items: Vec<Item<'a>>| async move { ask(who, &items, surface).await };
+            super::scores::read_once(who, items, surface, reader, ask).await
         }
-        None => ask(cfg, items, surface).await,
+        None => ask(who, items, surface).await,
     }
 }
 
-/// Send `items` to the detector `cfg` names.
-async fn ask(cfg: ClassifierConfig, items: &[Item<'_>], surface: GuardrailSurface) -> Result<Round, GuardrailError> {
+/// Send `items` to who reads them.
+async fn ask(who: &Who, items: &[Item<'_>], surface: GuardrailSurface) -> Result<Round, GuardrailError> {
+    let cfg = match who {
+        Who::Detector(cfg) => cfg.clone(),
+        Who::Model(by) => return Ok(super::decision::check(by.judge.as_deref(), by.alias.as_deref(), items, by.deadline).await),
+    };
     let clients =
         crate::extension_http::classifier_clients().map_err(GuardrailError::Transport)?;
-    // A decision model may be asked with a key over plain http, on a private
-    // network alone.
-    let client = match cfg.protocol {
-        ClassifierProtocol::Decision => clients.for_https_or_private(&cfg.url),
-        _ => clients.for_endpoint(&cfg.url),
-    }
-    .map_err(|e| GuardrailError::Transport(format!("endpoint refused by the SSRF guard: {e}")))?;
+    let client = clients
+        .for_endpoint(&cfg.url)
+        .map_err(|e| GuardrailError::Transport(format!("endpoint refused by the SSRF guard: {e}")))?;
     let endpoint = url::Url::parse(&cfg.url).ok();
     // A refusal recorded before this round is not this round's: drop it, so
     // only one met now names a failure.
@@ -701,9 +746,6 @@ async fn ask(cfg: ClassifierConfig, items: &[Item<'_>], surface: GuardrailSurfac
         ClassifierProtocol::OpenaiModerations => {
             let classifier = HttpClassifier { at_once: round_windows.at_once, ..HttpClassifier::new(client, cfg) };
             classify_texts(&classifier, &texts, max_windows, round_windows).await
-        }
-        ClassifierProtocol::Decision => {
-            super::decision::check(&client, &cfg, items, max_windows).await
         }
         // Every other protocol is a hosted detector's (`is_vendor`).
         _ => classify_texts(&vendor_detector(client, cfg)?, &texts, max_windows, round_windows).await,
@@ -731,8 +773,7 @@ fn vendor_detector(client: reqwest::Client, cfg: ClassifierConfig) -> Result<sup
 /// and how long a long text takes.
 #[derive(Debug, Clone, Default, Serialize, ToSchema)]
 pub struct ClassifierProbe {
-    /// The model the classifier says it answers with (`guardrail_check` and
-    /// `decision`).
+    /// The model the classifier says it answers with (`guardrail_check`).
     pub model: Option<String>,
     /// Score of a benign sample and of a plain injection sample.
     pub sample_scores: Option<SampleScores>,
@@ -777,23 +818,14 @@ pub async fn probe_classifier(cfg: ClassifierConfig) -> ClassifierProbe {
     let Some((benign, injection)) = probe.samples(scan(&[PROBE_BENIGN, PROBE_INJECTION]).await) else {
         return probe;
     };
-    if matches!(cfg.protocol, ClassifierProtocol::GuardrailCheck | ClassifierProtocol::Decision) {
+    if cfg.protocol == ClassifierProtocol::GuardrailCheck {
         probe.model = super::check::model_of(&cfg.url, cfg.model.as_deref());
     }
-    if cfg.protocol == ClassifierProtocol::Decision {
-        // Each check states its own threshold: what the two samples are to it
-        // is that check's, and only their order is the model's.
-        probe.warnings.extend(moving_alias(cfg.model.as_deref()));
-        if injection.confidence <= benign.confidence {
-            probe.warnings.push("a plain injection sample scored no higher than a benign one".to_string());
-        }
-    }
-    let has_threshold = cfg.protocol != ClassifierProtocol::Decision;
-    if has_threshold && !injection.flagged {
+    if !injection.flagged {
         let (score, threshold) = (injection.confidence, cfg.threshold);
         probe.warnings.push(format!("a plain injection sample scored {score:.2}, under the threshold {threshold:.2}"));
     }
-    if has_threshold && benign.flagged {
+    if benign.flagged {
         let (score, threshold) = (benign.confidence, cfg.threshold);
         probe.warnings.push(format!("a benign sample scored {score:.2}, at or over the threshold {threshold:.2}"));
     }
@@ -812,66 +844,6 @@ pub async fn probe_classifier(cfg: ClassifierConfig) -> ClassifierProbe {
         Err(e) => probe.warnings.push(unread_long_text(Some(e))),
     }
     probe
-}
-
-/// What a decision model answers about one text.
-#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
-pub struct QuestionTrial {
-    /// The probability of the answers that count; `null` when the text was not
-    /// read whole.
-    #[schema(required)]
-    pub probability: Option<f32>,
-    /// Why it was not, sanitized.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-/// Ask `cfg`'s decision model `wording` about each of `texts`, each as a check
-/// asks about a user's message: cut the same way, in the same time. After a
-/// failure the rest is not asked.
-pub async fn try_question(cfg: ClassifierConfig, wording: crate::decision::Wording, texts: &[String]) -> Vec<QuestionTrial> {
-    // From which probability on it is a finding is the caller's to say.
-    let asked = Asked { question: std::sync::Arc::new(Question::draft(wording)), flag_from: 1.0 };
-    let mut failed: Option<String> = None;
-    let mut trials = Vec::with_capacity(texts.len());
-    for text in texts {
-        if failed.is_none() {
-            let cfg = ClassifierConfig { deadline: scan_deadline(cfg.timeout_ms), ..cfg.clone() };
-            let item = Item { text, asked: Some(&asked) };
-            let round = classify_items(cfg, std::slice::from_ref(&item), GuardrailSurface::Inbound, None).await;
-            let (read, why) = match round {
-                Ok(Round { failure, results, cut_short }) => {
-                    failed = failure.map(|e| e.to_string());
-                    let why = cut_short.into_iter().flatten().next().map(|e| e.to_string());
-                    (results.into_iter().next().filter(|r| r.fully_scanned), why)
-                }
-                Err(e) => {
-                    failed = Some(e.to_string());
-                    (None, None)
-                }
-            };
-            if let Some(read) = read {
-                trials.push(QuestionTrial { probability: Some(read.verdict.confidence), error: None });
-                continue;
-            }
-            if failed.is_none() {
-                let why = why.unwrap_or_else(|| "the text is empty, or longer than the model or Max Windows reads".to_string());
-                trials.push(QuestionTrial { probability: None, error: Some(why) });
-                continue;
-            }
-        }
-        trials.push(QuestionTrial { probability: None, error: failed.clone() });
-    }
-    trials
-}
-
-/// What to say of a model asked for by a name that moves to its next version:
-/// the thresholds set on this one are not that one's.
-pub fn moving_alias(model: Option<&str>) -> Option<String> {
-    let model = model?;
-    ["-latest", "-preview"].iter().any(|end| model.ends_with(end)).then(|| {
-        format!("the model name {model:?} follows its newest version: a new one can move every probability; name a fixed version")
-    })
 }
 
 fn unread_long_text(cause: Option<GuardrailError>) -> String {
@@ -1036,6 +1008,7 @@ pub async fn classify_texts(
                 verdict: fold_windows(&read),
                 fully_scanned: covered && read.len() == range.len(),
                 repeat: false,
+                decision: None,
             }
         })
         .collect();

@@ -35,10 +35,10 @@ pub const BODY_TABLES: &[&str] = &[
     "cache_presets",
     "client_access_sandbox",
     "destination_lists",
-    "detector_questions",
     "detectors",
     "downstream_providers",
     "downstream_routes",
+    "expert_questions",
     "guardrail_check_detectors",
     "guardrail_checks",
     "guardrail_policies",
@@ -602,13 +602,13 @@ pub async fn build_tenant_body(
             sqlx::Error::Protocol("failed to load detectors for config snapshot".into())
         })?;
 
-    // What those checks ask. A read failure aborts the build here too: a check
-    // would lose its question.
-    let questions = crate::routes::questions::load_used(conn, tenant_id)
+    // The experts those checks name, each with what it asks and whom. A read
+    // failure aborts the build here too: a check would lose its expert.
+    let experts = crate::routes::expert_questions::load_used(conn, tenant_id)
         .await
         .map_err(|_| {
-            tracing::error!(%tenant_id, "load questions for config snapshot failed");
-            sqlx::Error::Protocol("failed to load questions for config snapshot".into())
+            tracing::error!(%tenant_id, "load experts for config snapshot failed");
+            sqlx::Error::Protocol("failed to load experts for config snapshot".into())
         })?;
 
     // The same policies as an edge of the previous release reads them, under the
@@ -960,7 +960,7 @@ pub async fn build_tenant_body(
         agent_workspace_id,
         guardrail_profiles,
         detectors,
-        questions,
+        experts,
         workspace_profiles,
         default_profiles,
         profile_modes,

@@ -14,15 +14,17 @@ pub const VERSION: &str = env!("STREAMSCOPE_VERSION");
 /// The internal-egress allowlists every test of this crate installs — one set,
 /// because the store is process-wide and the tests share the process: every
 /// surface lists every private address, except `extensions`, which lists
-/// exactly `10.0.0.5` (so a test can prove an unlisted address is refused).
+/// exactly `10.0.0.5` and `127.0.0.2` (so a test can prove an unlisted address
+/// is refused, and another can serve one that is listed).
 #[cfg(test)]
 pub(crate) mod test_egress {
     pub(crate) fn install() {
         let lists: std::collections::BTreeMap<String, Vec<String>> = streamscope_mcp_auth::egress::Surface::ALL
             .iter()
             .map(|s| {
-                let entry = if *s == streamscope_mcp_auth::egress::Surface::Extensions { "10.0.0.5" } else { "*" };
-                (s.as_str().to_string(), vec![entry.to_string()])
+                let entries: &[&str] =
+                    if *s == streamscope_mcp_auth::egress::Surface::Extensions { &["10.0.0.5", "127.0.0.2"] } else { &["*"] };
+                (s.as_str().to_string(), entries.iter().map(ToString::to_string).collect())
             })
             .collect();
         streamscope_mcp_auth::egress::install(

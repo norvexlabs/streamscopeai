@@ -204,7 +204,9 @@ impl Reason {
             .map_or(Self::Unclassified, Self::of_gate_refusal),
             // The gateway's own request memory was full: it is saturated.
             AppError::RequestMemoryBusy { .. } => Self::GatewaySaturated,
-            AppError::BadRequest(_) | AppError::PayloadTooLarge { .. } | AppError::UnsupportedFeature { .. } => Self::BadRequest,
+            AppError::BadRequest(_) | AppError::PayloadTooLarge { .. } | AppError::UnsupportedFeature { .. } | AppError::ModelKind { .. } => {
+                Self::BadRequest
+            },
             AppError::GuardrailRefused { reason: crate::guardrail::Withheld::Unavailable } => Self::GuardrailUnavailable,
             AppError::GuardrailRefused { .. } => Self::PolicyBlock,
             AppError::ModelNotFound { .. } => Self::ModelNotFound,

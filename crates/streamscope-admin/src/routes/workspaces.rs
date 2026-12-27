@@ -198,6 +198,9 @@ pub struct WorkspaceDetail {
     pub a2a_agents: Vec<WorkspaceA2aAgent>,
     /// Per-kind profile selections (`workspace_profile_assignments` → `profiles`).
     pub assigned_profiles: Vec<AssignedProfile>,
+    /// Whether its Portal & clients profile lets people make no API key of
+    /// their own; an administrator still can.
+    pub no_personal_keys: bool,
     #[schema(inline)]
     pub rate_limits: WorkspaceRateLimits,
     #[schema(inline)]
@@ -902,6 +905,8 @@ pub async fn get_workspace(
         .await?
         .remove(&id)
         .unwrap_or_default();
+    let no_personal_keys =
+        super::client_access_profiles::workspaces_without_personal_keys(db.conn()).await?.contains(&id);
 
     Ok(Json(WorkspaceDetail {
         workspace,
@@ -910,6 +915,7 @@ pub async fn get_workspace(
         mcp_servers,
         a2a_agents,
         assigned_profiles,
+        no_personal_keys,
         rate_limits,
         usage,
     }))
@@ -3110,7 +3116,6 @@ pub fn workspaces_router() -> axum::Router<Arc<AdminState>> {
         .route("/{id}/rate-limits", get(get_rate_limits).put(put_rate_limits))
         .route("/{id}/member-defaults", get(get_member_defaults).put(put_member_defaults))
         .route("/{id}/limits", get(get_limits_overview))
-        .route("/{id}/access-level", get(super::access_level::get_level).put(super::access_level::set_level))
         // A sub-resource, as `/member-defaults` is: `/rate-limits` is a full
         // replace whose absent field means "no limit", so a field there would
         // be cleared by every rate-limit save.

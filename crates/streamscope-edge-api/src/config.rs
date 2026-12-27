@@ -113,10 +113,10 @@ pub struct ConfigResponse {
     /// a check whose detector did not answer. Each credential is sealed.
     /// Required, as the profiles are.
     pub detectors: Vec<streamscope_core::guardrail::StoredDetector>,
-    /// The organisation's questions that a guardrail check asks; no other. A
-    /// check that asks one absent here is a check whose detector did not
-    /// answer. Required, as the profiles are.
-    pub questions: Vec<streamscope_core::decision::StoredQuestion>,
+    /// The experts that a guardrail check names, each with the model it asks; no
+    /// other. A check that names one absent here reads nothing. Required, as the
+    /// profiles are.
+    pub experts: Vec<streamscope_core::guardrail::StoredExpert>,
     /// `(workspace_id, kind, profile_id)` — explicit per-(workspace, kind)
     /// profile choices (`workspace_profile_assignments`). Only workspaces with a
     /// row for a kind appear; the rest inherit [`Self::default_profiles`].
@@ -529,7 +529,7 @@ impl ConfigResponse {
             }
         }
         self.detectors.sort_by_key(|d| d.id);
-        self.questions.sort_by_key(|q| q.id);
+        self.experts.sort_by_key(|e| e.id);
         for classes in self.qos.route_classes.values_mut() {
             classes.sort();
         }
@@ -611,10 +611,10 @@ mod tests {
                 "timeout_ms": 2000, "max_windows": 6, "max_windows_content": 32, "revision": 1, "is_guardrail_default": id == 1,
             })
         };
-        let question = |id: u8| {
+        let expert = |id: u8| {
             serde_json::json!({
-                "id": uuid(id), "name": format!("q{id}"), "type": "score", "instructions": "How bad is it?",
-                "criteria": ["fail", "partial", "pass"], "counts": [0],
+                "id": uuid(id), "name": format!("e{id}"), "type": "score", "instructions": "How bad is it?",
+                "criteria": ["fail", "partial", "pass"], "counts": [0], "flag_from": 0.5, "model": "decider",
             })
         };
         let step = |step: i32, id: u8| serde_json::json!({ "step": step, "detector_id": uuid(id) });
@@ -679,7 +679,7 @@ mod tests {
         });
         // Set apart: one literal of every field passes the macro's recursion limit.
         body["detectors"] = serde_json::json!([detector(3), detector(1), detector(2)]);
-        body["questions"] = serde_json::json!([question(2), question(1)]);
+        body["experts"] = serde_json::json!([expert(2), expert(1)]);
         serde_json::from_value(body).expect("fixture parses")
     }
 
@@ -724,7 +724,7 @@ mod tests {
                 }
             }
             shuffle(&mut shuffled.detectors, seed ^ 18);
-            shuffle(&mut shuffled.questions, seed ^ 19);
+            shuffle(&mut shuffled.experts, seed ^ 19);
             for classes in shuffled.qos.route_classes.values_mut() {
                 shuffle(classes, seed ^ 8);
             }

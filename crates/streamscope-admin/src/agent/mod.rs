@@ -59,7 +59,7 @@ pub const AGENT_TOOL_CHOICE: &str = "required";
 /// Agent service account email. Stamped onto `gateway_audit.source` /
 /// `sessions.source` as `'agent'` at ingestion; the agent-traffic filter reads
 /// that column rather than resolving this account per query.
-pub const AGENT_EMAIL: &str = "agent@streamscope.internal";
+pub use streamscope_core::auth::AGENT_EMAIL;
 
 /// Agent configuration — read from DB (system_settings) each cycle.
 #[derive(Debug, Clone)]
@@ -205,7 +205,7 @@ impl AgentConfig {
             proxy_url: get("agent_proxy_url")
                 .unwrap_or_else(|| crate::settings::admin_settings().agent_proxy_url.clone()),
             api_key,
-            app_id: "streamscope-agent".to_string(),
+            app_id: streamscope_core::auth::AGENT_APP_ID.to_string(),
             interval_secs: get("agent_interval_secs")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(DEFAULT_AGENT_INTERVAL_SECS),

@@ -8,7 +8,8 @@
   import { COLUMNS, type ColumnId } from '#lib/activity/columns.js';
   import { kindOf } from '#lib/activity/kinds.js';
   import type { Graph, GraphNode } from '#lib/activity/model.js';
-  import { alertTone, SIGNALS } from '#lib/activity/signals.js';
+  import { SIGNALS } from '#lib/activity/signals.js';
+  import { signalTitle } from '#lib/findings.js';
   import Icon from '#lib/components/Icon.svelte';
   import { m } from '#lib/paraglide/messages.js';
 
@@ -31,7 +32,7 @@
   const LINK_ROOM = 44;
   /** A card narrower than this keeps its room for the name; its tooltip says the rest. */
   const ROOMY = 150;
-  const MARKED = ['guardrail', 'policy'] as const;
+  const MARKED = ['major', 'minor'] as const;
   /** The room of the names over the flow. */
   const HEAD = 24;
   /** Above this share of failures a link is drawn as failing. */
@@ -59,7 +60,7 @@
   const stroke = (l: { active: number; failed: number }, to: GraphNode) =>
     !l.active ? 'var(--border)' : l.failed / l.active > FAILING ? 'var(--error)' : color(to);
   const hint = (n: GraphNode) =>
-    n.folded ? m.activity_more_hint() : `${n.hint ?? n.label}\n${m.activity_node_hint({ active: n.active, count: n.count, failed: n.failed })}${MARKED.filter((s) => n[s]).map((s) => `\n${SIGNALS[s].label()}: ${n[s]}`).join('')}${n.alert ? `\n${SIGNALS.alert.label()}` : ''}`;
+    n.folded ? m.activity_more_hint() : `${n.hint ?? n.label}\n${m.activity_node_hint({ active: n.active, count: n.count, failed: n.failed })}${MARKED.filter((s) => n[s]).map((s) => `\n${SIGNALS[s].label()}: ${n[s]}`).join('')}${n.finding ? `\n${signalTitle(n.finding)}` : ''}`;
 
   // The flow draws what is active alone, so it counts its own columns: one that
   // a selection empties takes no room.
@@ -131,10 +132,10 @@
             <span class="block truncate text-(--text-primary)">{n.id === focus ? '★ ' : ''}{n.label}</span>
             {#if n.sub}<span class="block truncate text-[10px] text-(--text-tertiary)">{n.sub}</span>{/if}
           </span>
-          {#if n.alert}<Icon name={SIGNALS.alert.icon} size="xs" tone={alertTone(n.alert)} class="shrink-0" />{/if}
+          {#if n.finding}<Icon name={SIGNALS[n.finding.level].icon} size="xs" tone={SIGNALS[n.finding.level].tone} class="shrink-0" />{/if}
           {#if widths[n.col] >= ROOMY}
-            {#each MARKED.filter((s) => n[s]) as s (s)}
-              <span class="flex shrink-0 items-center text-[10px] font-semibold text-(--warning-text)">{n[s]}<Icon name={SIGNALS[s].icon} size="xs" tone="warning" /></span>
+            {#each MARKED.filter((s) => n[s] && n.column !== 'session') as s (s)}
+              <span class="flex shrink-0 items-center text-[10px] font-semibold {s === 'major' ? 'text-(--error-text)' : 'text-(--warning-text)'}">{n[s]}<Icon name={SIGNALS[s].icon} size="xs" tone={SIGNALS[s].tone} /></span>
             {/each}
           {/if}
           {#if n.failed}<span class="shrink-0 text-[10px] font-semibold text-(--error)">{n.failed}✖</span>{/if}

@@ -36,7 +36,8 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use super::checks::{Checkpoint, PiiRules};
-use super::{ClassifierProtocol, GuardrailSettings, InjectionCheck};
+use super::settings::By;
+use super::{ClassifierProtocol, ExpertResult, GuardrailSettings, InjectionCheck, Reader};
 use crate::audit::badge::AuditBadge;
 
 /// How many bytes of memory the record holds, every entry weighed by
@@ -55,7 +56,9 @@ fn weight(key: &String, screened: &Screened) -> u32 {
     let texts: usize = screened.texts.capacity() * std::mem::size_of::<(usize, String)>()
         + screened.texts.iter().map(|(_, t)| t.capacity()).sum::<usize>();
     let badges = screened.badges.capacity() * std::mem::size_of::<AuditBadge>();
-    u32::try_from(key.capacity() + texts + badges + ENTRY_OVERHEAD_BYTES).unwrap_or(u32::MAX)
+    let words = |r: &ExpertResult| r.expert.capacity() + r.question.capacity() + [&r.model_alias, &r.model].into_iter().flatten().map(String::capacity).sum::<usize>();
+    let experts = screened.experts.capacity() * std::mem::size_of::<ExpertResult>() + screened.experts.iter().map(words).sum::<usize>();
+    u32::try_from(key.capacity() + texts + badges + experts + ENTRY_OVERHEAD_BYTES).unwrap_or(u32::MAX)
 }
 
 /// How long an entry is kept, read or not: a verdict outlives no detector
@@ -70,8 +73,11 @@ pub struct Screened {
     /// Its messages' texts, by their place among the item's messages, as an
     /// enforce check wrote them; none when it goes out as sent.
     pub texts: Vec<(usize, String)>,
-    /// The badges those texts carry, and an incomplete scan's.
+    /// The badges those texts carry, and an incomplete scan's: a detector's.
     pub badges: Vec<AuditBadge>,
+    /// What the experts one of them was withheld for said of it, as every later
+    /// request carrying it says again.
+    pub experts: Vec<ExpertResult>,
     /// Whether a check found something in it — reported in the conversation
     /// it was found in, so the record holds it for that conversation alone,
     /// even when nothing about it is done again (an observe finding).
@@ -115,22 +121,42 @@ struct Treated {
     by: ReadBy,
 }
 
-/// A detector, by what its verdict on a text depends on. Its name and its
-/// timeout are not in it, so neither is its revision.
+/// Who reads, by what its verdict on a text depends on.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
-struct ReadBy {
+enum ReadBy {
+    Detector(ByDetector),
+    Expert(ByExpert),
+}
+
+/// Its name and its timeout are not in it, so neither is its revision.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct ByDetector {
     detector: uuid::Uuid,
     protocol: ClassifierProtocol,
     url: String,
     /// The model asked for.
     model: Option<String>,
     threshold: f32,
-    /// What a decision model is asked, by its digest.
-    question: Option<[u8; 32]>,
     max_windows: u32,
     unreadable: bool,
     /// Whose account it is read with; `None` with no credential.
     credential: Option<[u8; 32]>,
+}
+
+/// Its name is not in it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct ByExpert {
+    /// Which expert, though two may ask the same: each has its own findings.
+    expert: super::CheckKind,
+    /// What it asks, by its digest.
+    question: [u8; 32],
+    flag_from: f32,
+    /// How serious its finding is: a later request says it again as it was found.
+    level: crate::audit::FindingLevel,
+    model: Option<String>,
+    /// What serves the model now.
+    served: Option<String>,
+    unreadable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -140,25 +166,37 @@ struct Masking {
 }
 
 impl Deciding {
-    pub fn of(settings: &GuardrailSettings) -> Self {
+    /// `reader` says what serves the experts' models.
+    pub fn of(settings: &GuardrailSettings, reader: &Reader) -> Self {
         let checks = settings.request_checks();
-        let treated = |check: &InjectionCheck| {
-            let cfg = check.classifier();
-            Treated {
-                enforces: check.enforces(),
-                withholds_unread: check.withholds_unread(),
-                by: ReadBy {
+        let by = |check: &InjectionCheck| match check.by() {
+            By::Expert(expert) => ReadBy::Expert(ByExpert {
+                expert: expert.kind(),
+                question: *expert.digest(),
+                flag_from: expert.flag_from(),
+                level: expert.level(),
+                model: expert.model().map(str::to_string),
+                served: reader.judge().zip(expert.model()).map(|(judge, model)| judge.served_by(model)),
+                unreadable: !expert.is_readable(),
+            }),
+            By::Detector(detector, threshold) => {
+                let cfg = detector.config(*threshold);
+                ReadBy::Detector(ByDetector {
                     detector: cfg.detector,
                     credential: cfg.credential.get().ok().map(|c| c.fingerprint),
                     protocol: cfg.protocol,
                     url: cfg.url,
                     model: cfg.model,
                     threshold: cfg.threshold,
-                    question: check.asked().map(|asked| *asked.question.digest()),
                     max_windows: cfg.max_windows,
                     unreadable: cfg.unreadable,
-                },
+                })
             }
+        };
+        let treated = |check: &InjectionCheck| Treated {
+            enforces: check.enforces(),
+            withholds_unread: check.withholds_unread(),
+            by: by(check),
         };
         Self {
             user: checks.reads(Checkpoint::UserMessages).iter().map(treated).collect(),
@@ -187,7 +225,10 @@ impl Deciding {
     }
 
     fn models(&self) -> impl Iterator<Item = Option<String>> + '_ {
-        self.user.iter().chain(&self.tools).map(|t| super::check::model_of(&t.by.url, t.by.model.as_deref()))
+        self.user.iter().chain(&self.tools).filter_map(|t| match &t.by {
+            ReadBy::Detector(by) => Some(super::check::model_of(&by.url, by.model.as_deref())),
+            ReadBy::Expert(_) => None,
+        })
     }
 }
 
@@ -339,6 +380,10 @@ mod tests {
     use crate::guardrail::detector::{Detector, Detectors};
     use crate::guardrail::{GuardrailFailMode, GuardrailFlags, VendorCredential};
 
+    fn nobody() -> Reader {
+        Reader::new(uuid::Uuid::nil(), uuid::Uuid::nil())
+    }
+
     /// Asked together, over and over: a look and an insert that are two steps
     /// let two in only now and then.
     #[test]
@@ -416,7 +461,7 @@ mod tests {
             Checkpoint::UserMessages,
             CheckMode::Observe,
             GuardrailFailMode::Open,
-        )]));
+        )]), &nobody());
         let serve = |model: &str| {
             crate::guardrail::check::answered_with(url, None, model.to_string());
             (deciding.fingerprint(), deciding.claims())
@@ -440,7 +485,7 @@ mod tests {
         ];
         let detector = fixture::at("http://deciding.test:8000");
         let keys = |settings: &GuardrailSettings| {
-            let deciding = Deciding::of(settings);
+            let deciding = Deciding::of(settings, &nobody());
             (deciding.fingerprint(), deciding.claims())
         };
         let same = keys(&fixture::only(&detector, &base));
@@ -513,23 +558,33 @@ mod tests {
     }
 
     #[test]
-    fn a_question_asked_of_a_request_decides_what_was_read() {
+    fn an_expert_that_reads_a_request_decides_what_was_read() {
+        use crate::guardrail::expert::testing::Scripted;
         use CheckMode::{Enforce, Observe};
-        let model = fixture::decision_at("http://deciding-questions.test");
-        let on = |n: u128, at, mode| (CheckKind::Question(uuid::Uuid::from_u128(n)), at, mode, GuardrailFailMode::Open);
-        let keys = |on: &[fixture::On]| Deciding::of(&fixture::decided(&model, on)).fingerprint();
-        let one = keys(&[on(1, Checkpoint::UserMessages, Observe)]);
-        assert_eq!(one, keys(&[on(1, Checkpoint::UserMessages, Observe), on(1, Checkpoint::McpResults, Enforce)]));
+        let judge = Scripted::new(|_, _, _| Ok(0.0));
+        let reader = judge.reader(uuid::Uuid::nil(), uuid::Uuid::nil());
+        let detector = fixture::at("http://deciding-experts.test");
+        let on = |n: u128, at, mode| (CheckKind::Expert(uuid::Uuid::from_u128(n)), at, mode, GuardrailFailMode::Open);
+        let keys = |on: &[fixture::On]| {
+            let deciding = Deciding::of(&fixture::with_experts(&detector, on), &reader);
+            assert!(deciding.model_known(), "no detector reads");
+            deciding.fingerprint()
+        };
+        let alone = [on(1, Checkpoint::UserMessages, Observe)];
+        let one = keys(&alone);
+        assert_eq!(one, keys(&[alone[0], on(1, Checkpoint::McpResults, Enforce)]));
         for other in [
             vec![],
             vec![on(1, Checkpoint::UserMessages, Enforce)],
             vec![on(1, Checkpoint::ClientToolResults, Observe)],
-            // Another question has another wording.
+            // Another expert has another wording.
             vec![on(2, Checkpoint::UserMessages, Observe)],
-            vec![on(1, Checkpoint::UserMessages, Observe), on(2, Checkpoint::UserMessages, Observe)],
+            vec![alone[0], on(2, Checkpoint::UserMessages, Observe)],
         ] {
             assert_ne!(keys(&other), one, "{other:?}");
         }
+        *judge.serves.lock().unwrap() = "another".to_string();
+        assert_ne!(keys(&alone), one, "another model behind the alias");
     }
 
     #[test]

@@ -139,6 +139,12 @@ pub struct SessionExportHeader {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub end_user_groups: Vec<String>,
     pub summary: ConversationSummary,
+    /// The most serious thing found in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finding: Option<crate::routes::audit::Found>,
+    /// What an administrator flagged it as.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flag: Option<crate::routes::session_flag::SessionFlag>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alert_level: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -169,6 +175,9 @@ impl SessionExportHeader {
             events,
             raw_turns: _,
             gaps: _,
+            finding,
+            finding_request_id: _,
+            flag,
             alert_level,
             alert_expert_axis,
             alert_note,
@@ -196,6 +205,8 @@ impl SessionExportHeader {
                 end_user,
                 end_user_groups,
                 summary,
+                finding,
+                flag,
                 alert_level,
                 alert_expert_axis,
                 alert_note,
@@ -524,6 +535,8 @@ impl Redactor {
             end_user,
             end_user_groups,
             summary,
+            finding: _,
+            flag,
             alert_level: _,
             alert_expert_axis: _,
             alert_note,
@@ -551,7 +564,7 @@ impl Redactor {
             let SessionLink { session_id: _, kind: _, evidence: _, spawned_at: _ } = l;
         });
         links.iter().for_each(|l| {
-            let LinkedCounts { sub_agents: _, continued_in: _, sub_agent_alert: _ } = l;
+            let LinkedCounts { sub_agents: _, continued_in: _, sub_agent_finding: _ } = l;
         });
         self.identity(USER, user_email);
         self.workspace(workspace_name);
@@ -563,8 +576,12 @@ impl Redactor {
                 *g = self.pseudonym(GROUP, g);
             }
         }
-        // An expert's note quotes the conversation.
+        // An expert's note quotes the conversation, and an administrator's may.
         self.opt_text(alert_note);
+        if let Some(flag) = flag {
+            self.identity(USER, &mut flag.by);
+            self.opt_text(&mut flag.note);
+        }
         for tp in turn_params.iter_mut() {
             let TurnParams { turn: _, params, tools_hash: _, protocol: _ } = tp;
             self.request_meta(params);
@@ -658,7 +675,7 @@ impl Redactor {
                 tool_use_id: _,
                 name: _,
                 detector: _,
-                question: _,
+                expert: _,
                 phase: _,
                 target: _,
                 category: _,

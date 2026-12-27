@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
+use super::expert_results::{ExpertResultIs, REMEMBERED_WITHIN};
 use super::filters::app_matches_sql;
 use super::scope::AuditScope;
 use super::search::{SearchRows, SearchWalk};
@@ -16,13 +17,14 @@ use crate::sql_pattern::{contains_pattern, search_pattern};
 use crate::db::tenant::Scoped;
 use crate::routes::{ApiError, SpendTotal, spend_total};
 use streamscope_core::pricing::Currency;
+use crate::routes::session_flag::{flag_level, SessionFlag};
 use crate::routes::audit::{
+    Found, finding_sql,
     LINKED_SESSIONS_MAX_LIMIT, LinkedCounts, LinkedSessions, LinkedSessionsQuery, SessionLink, SessionLinkEvidence, SessionLinkKind, SessionLinkage,
     RunGroup, SessionListQuery, SessionRun, SessionSort, SessionSummary, SpawnAnchor,
 };
 use crate::routes::client_access_profiles::{CHILD_ALERTS_SHOWN, PARENT_ALERTS_SHOWN, SESSION_ALERTS_SHOWN};
 use crate::routes::portal::PortalDataScope;
-use streamscope_core::audit::AlertLevel;
 use streamscope_core::auth::provenance::RecordedAttestation;
 
 /// The page size of a session list that names none.
@@ -98,6 +100,11 @@ impl LinkedView {
         if self.confined { SESSION_ALERTS_SHOWN } else { "true" }
     }
 
+    /// [`Self::alerts_shown`] of the session `ps` that `s` can fold under.
+    fn parent_alerts_shown(self) -> &'static str {
+        if self.confined { PARENT_ALERTS_SHOWN } else { "true" }
+    }
+
     /// The lateral joins carrying session `s`'s links, read once per row:
     /// - `lk`, its own link ([`Self::as_linked`]): the session it is linked
     ///   to, the link's kind, its confidence as stored (`'content'` for a link
@@ -112,7 +119,7 @@ impl LinkedView {
     /// - `av`, whether `s`'s own alert is shown: always to a tenant-wide view,
     ///   to a confined one where `s`'s workspace shows it.
     ///
-    /// Every read of [`LINKAGE_COLUMNS`] or [`ALERT_COLUMNS`] joins it after
+    /// Every read of [`LINKAGE_COLUMNS`], [`FINDING_COLUMNS`] or [`ALERT_COLUMNS`] joins it after
     /// `sessions s`.
     fn join(self) -> String {
         let (shown, child_shown) = (self.alerts_shown(), if self.confined { CHILD_ALERTS_SHOWN } else { "true" });
@@ -125,13 +132,14 @@ impl LinkedView {
                (array_agg(cm.session_id ORDER BY r.created_at, r.id) \
                   FILTER (WHERE r.kind = 'continuation'))[1] AS continued_in \
                {linked_from}) lf ON true \
-             LEFT JOIN LATERAL (SELECT (array_agg(cs.alert_level ORDER BY {ALERT_RANK_CS}))[1] AS sub_agent_alert \
+             LEFT JOIN LATERAL (SELECT MAX({child_finding}) AS sub_agent_finding \
                FROM cross_session_relation_members m \
                JOIN cross_session_relation_members cm ON cm.relation_id = m.relation_id AND cm.role = 'child' \
                JOIN cross_session_relations r ON r.id = m.relation_id AND r.kind = 'linkage' \
-               JOIN sessions cs ON cs.session_id = cm.session_id AND cs.alert_level IN {ALERT_LEVELS} \
-               WHERE m.session_id = s.session_id AND m.role = 'parent' AND {admits} AND {child_shown}) la ON true \
+               JOIN sessions cs ON cs.session_id = cm.session_id \
+               WHERE m.session_id = s.session_id AND m.role = 'parent' AND {admits}) la ON true \
              CROSS JOIN LATERAL (SELECT {shown} AS alerts_shown) av",
+            child_finding = shown_finding("cs", child_shown),
             linked = self.as_linked("s.session_id"),
             linked_from = self.linked_from(),
             admits = self.admits_row("cs"),
@@ -152,13 +160,12 @@ impl LinkedView {
     }
 }
 
-/// The alert levels a session stores, and their order, most severe first, for
-/// the sub-agent `cs`.
-const ALERT_LEVELS: &str = "('major', 'minor', 'info')";
-const ALERT_RANK_CS: &str = "CASE cs.alert_level WHEN 'major' THEN 0 WHEN 'minor' THEN 1 ELSE 2 END";
-
-/// A session's own alert as [`LinkedView::join`]'s `av` admits it, named as
+/// What was found in a session as [`LinkedView::join`]'s `av` admits it, named as
 /// [`SessionSummary`]'s fields.
+const FINDING_COLUMNS: &str = "CASE WHEN av.alerts_shown THEN s.signal ELSE s.rule_finding END AS finding, \
+     CASE WHEN NOT av.alerts_shown THEN s.rule_finding_request_id WHEN s.signal = s.finding THEN s.finding_request_id END AS finding_request_id";
+
+/// The experts' own text of a session, which its exports carry.
 const ALERT_COLUMNS: &str = "CASE WHEN av.alerts_shown THEN s.alert_level END AS alert_level, \
      CASE WHEN av.alerts_shown THEN s.alert_expert_axis END AS alert_expert_axis, \
      CASE WHEN av.alerts_shown THEN s.alert_note END AS alert_note";
@@ -179,7 +186,7 @@ const LINKAGE_COLUMNS: &str = "lk.parent_session_id AS link_session_id, lk.linka
      lk.linkage_confidence AS link_confidence, lk.linkage_spawn_turn AS link_spawn_turn, \
      lk.linkage_spawn_tool_call_id AS link_spawn_tool_call_id, \
      lf.sub_agents AS links_sub_agents, \
-     lf.continued_in AS links_continued_in, la.sub_agent_alert AS links_sub_agent_alert";
+     lf.continued_in AS links_continued_in, la.sub_agent_finding AS links_sub_agent_finding";
 
 /// A session's links as [`LINKAGE_COLUMNS`] reads them: its own link and the
 /// sessions linked to it, in the store's vocabulary until [`Self::link`] and
@@ -193,7 +200,7 @@ pub(crate) struct LinkColumns {
     link_spawn_tool_call_id: Option<String>,
     links_sub_agents: Option<i64>,
     links_continued_in: Option<Uuid>,
-    links_sub_agent_alert: Option<String>,
+    links_sub_agent_finding: Option<Found>,
 }
 
 impl LinkColumns {
@@ -221,7 +228,7 @@ impl LinkColumns {
         let counts = LinkedCounts {
             sub_agents: self.links_sub_agents.unwrap_or(0),
             continued_in: self.links_continued_in,
-            sub_agent_alert: self.links_sub_agent_alert.as_deref().and_then(AlertLevel::parse),
+            sub_agent_finding: self.links_sub_agent_finding,
         };
         (counts.sub_agents > 0 || counts.continued_in.is_some()).then_some(counts)
     }
@@ -309,6 +316,14 @@ fn session_run(run_id: Option<Uuid>, attestation: Option<sqlx::types::Json<Recor
     run_id.map(|run_id| SessionRun { run_id, attestation: attestation.map(|a| a.0) })
 }
 
+/// The finding a reader is shown of the `sessions` row aliased `row`, as a SQL
+/// expression: the worst of all of them where alerts are `shown`, else what the
+/// guardrail and the tool rules found. Every list, filter, order and count of
+/// what was found reads this one.
+pub(crate) fn shown_finding(row: &'static str, shown: &'static str) -> String {
+    format!("CASE WHEN {shown} THEN {row}.signal ELSE {row}.rule_finding END")
+}
+
 /// Whether the alert of the `sessions` row aliased `s` is shown to a reader of
 /// `scope` (`None`: the whole tenant), as a SQL condition.
 pub(crate) fn alerts_shown(scope: Option<&AuditScope>) -> &'static str {
@@ -347,7 +362,7 @@ fn summary_columns() -> &'static str {
              s.total_cache_creation_tokens, s.total_cache_read_tokens, s.total_reasoning_tokens, \
              s.total_cost, s.cost_currency, s.cost_currency_count, s.badge_codes, s.created_at AS first_timestamp, s.updated_at AS last_timestamp, \
              s.run_id, s.run_attestation, s.last_latency_ms, s.model_used, s.user_id, s.user_email, s.key_id, s.app_id, \
-             {ALERT_COLUMNS}, s.first_user_prompt, \
+             {FINDING_COLUMNS}, s.first_user_prompt, \
              {LINKAGE_COLUMNS}"
         )
     });
@@ -464,6 +479,9 @@ async fn linked_sessions(
 /// A session's alert, links and `app_id`, for its conversation.
 #[derive(Default)]
 pub(crate) struct ConversationSessionRow {
+    pub finding: Option<Found>,
+    pub finding_request_id: Option<Uuid>,
+    pub flag: Option<SessionFlag>,
     pub alert_level: Option<String>,
     pub alert_expert_axis: Option<String>,
     pub alert_note: Option<String>,
@@ -495,6 +513,12 @@ pub(crate) struct SessionIdentity {
 /// [`ConversationSessionRow`] as the row states it.
 #[derive(sqlx::FromRow)]
 struct ConversationSessionColumns {
+    finding: Option<Found>,
+    finding_request_id: Option<Uuid>,
+    flag: Option<i16>,
+    flag_note: Option<String>,
+    flagged_by: Option<String>,
+    flagged_at: Option<chrono::DateTime<chrono::Utc>>,
     alert_level: Option<String>,
     alert_expert_axis: Option<String>,
     alert_note: Option<String>,
@@ -524,7 +548,9 @@ pub(crate) async fn conversation_session(
     // stated.
     let (_, workspaces) = scope.calls_view();
     let row = sqlx::query_as::<_, ConversationSessionColumns>(sqlx::AssertSqlSafe(&*format!(
-        "SELECT {ALERT_COLUMNS}, {LINKAGE_COLUMNS}, s.app_id, \
+        "SELECT {FINDING_COLUMNS}, {ALERT_COLUMNS}, {LINKAGE_COLUMNS}, s.app_id, \
+                CASE WHEN av.alerts_shown THEN s.flag END AS flag, s.flagged_at, \
+                CASE WHEN {shows_who} THEN s.flag_note END AS flag_note, CASE WHEN {shows_who} THEN s.flagged_by END AS flagged_by, \
                 CASE WHEN $4::uuid[] IS NULL OR s.workspace_id = ANY($4) THEN s.run_id END AS run_id, \
                 CASE WHEN $4::uuid[] IS NULL OR s.workspace_id = ANY($4) THEN s.run_attestation END AS run_attestation, \
                 CASE WHEN $4::uuid[] IS NULL OR s.workspace_id = ANY($4) THEN s.badge_codes ELSE '{{}}' END AS badge_codes, \
@@ -539,6 +565,7 @@ pub(crate) async fn conversation_session(
                     AND cs.turn_count = 0 AND {admits}) \
                   AS client_session \
          FROM sessions s {join} {WORKSPACE_JOIN} WHERE s.session_id = $1",
+        shows_who = !scope.confined(),
         join = linked.join(),
         admits = linked.admits_row("cs"),
     )))
@@ -551,6 +578,9 @@ pub(crate) async fn conversation_session(
     Ok(row.map(|r| ConversationSessionRow {
         link: r.links.link(),
         links: r.links.links(),
+        finding: r.finding,
+        finding_request_id: r.finding_request_id,
+        flag: r.flag.and_then(flag_level).zip(r.flagged_at).map(|(level, at)| SessionFlag { level, note: r.flag_note, by: r.flagged_by, at }),
         alert_level: r.alert_level,
         alert_expert_axis: r.alert_expert_axis,
         alert_note: r.alert_note,
@@ -859,11 +889,7 @@ async fn list_sessions_page(
         // one; a figure negated, so the largest comes first; 0 under the
         // orders by time.
         let rank_sql = match sort {
-            SessionSort::Alerts => format!(
-                "CASE WHEN s.alert_level IS NULL OR NOT ({shown}) THEN 2 WHEN s.alert_level = 'major' THEN 0 \
-                 WHEN s.alert_level = 'minor' THEN 1 ELSE 2 END",
-                shown = linked.alerts_shown(),
-            ),
+            SessionSort::Alerts => format!("-COALESCE({}, 0)", shown_finding("s", linked.alerts_shown())),
             SessionSort::Turns => "-s.turn_count::float8".to_string(),
             SessionSort::Cost => "-s.total_cost".to_string(),
             SessionSort::Tokens => "-(s.total_prompt_tokens + s.total_completion_tokens)::float8".to_string(),
@@ -888,14 +914,14 @@ async fn list_sessions_page(
             };
             format!(
                 "WITH ranked AS MATERIALIZED (SELECT s.tenant_id, s.session_id, s.user_id, s.workspace_id, s.run_id, \
-                   s.turn_count, CASE WHEN s.alert_level IS NOT NULL AND ({shown}) THEN s.alert_level END AS alert_level, \
+                   s.turn_count, {finding} AS signal, s.rule_finding, \
                    s.correlation_id, s.updated_at, {rank_of_row} AS rank FROM sessions s WHERE 1=1{filters}), \
                  page AS MATERIALIZED (SELECT s.session_id, s.updated_at, s.rank FROM ( \
-                   SELECT r.tenant_id, r.session_id, r.user_id, r.workspace_id, r.run_id, r.turn_count, r.alert_level, \
+                   SELECT r.tenant_id, r.session_id, r.user_id, r.workspace_id, r.run_id, r.turn_count, r.signal, r.rule_finding, \
                      r.updated_at, {rank} AS rank FROM ranked r{runs} \
                    ORDER BY rank, r.updated_at DESC, r.session_id DESC OFFSET 0) s WHERE 1=1",
                 rank_of_row = rank_sql,
-                shown = linked.alerts_shown(),
+                finding = shown_finding("s", linked.alerts_shown()),
             )
         } else {
             format!(
@@ -1016,7 +1042,7 @@ const RUN_RANK: &str = "CASE WHEN g.held >= 2 THEN g.rank ELSE r.rank END";
 /// The rank of each run of `ranked` (a figure's sum, the most severe alert), and
 /// how many rows it holds, by the list's own rule worked out over the whole
 /// window at once: `folded` are the sub-agents whose parent is in the window and
-/// the calls of a conversation in it, and a run's calls count only beside no
+/// the calls of a conversation in it that found nothing worse than it did, and a run's calls count only beside no
 /// conversation, or with an alert the view is shown (`ranked` carries no other).
 /// A link cycle is not looked for: it costs a run its place, never its row.
 fn run_ranks_sql(sort: SessionSort) -> String {
@@ -1024,7 +1050,7 @@ fn run_ranks_sql(sort: SessionSort) -> String {
     format!(
         "SELECT k.user_id, k.run_id, {total}(k.rank) AS rank, \
            CASE WHEN BOOL_OR(k.turn_count > 0 AND f.session_id IS NULL) \
-             THEN COUNT(*) FILTER (WHERE (k.turn_count > 0 OR k.alert_level IS NOT NULL) AND f.session_id IS NULL) \
+             THEN COUNT(*) FILTER (WHERE (k.turn_count > 0 OR k.signal IS NOT NULL) AND f.session_id IS NULL) \
              ELSE COUNT(*) FILTER (WHERE f.session_id IS NULL) END AS held \
          FROM ranked k LEFT JOIN ( \
              SELECT cm.session_id FROM cross_session_relation_members cm \
@@ -1032,7 +1058,7 @@ fn run_ranks_sql(sort: SessionSort) -> String {
                JOIN cross_session_relation_members pm ON pm.relation_id = cm.relation_id AND pm.role = 'parent' \
                JOIN ranked p ON p.session_id = pm.session_id WHERE cm.role = 'child' \
              UNION SELECT t.session_id FROM ranked t JOIN ranked n ON n.correlation_id = t.session_id AND n.turn_count > 0 \
-               WHERE t.turn_count = 0 AND t.alert_level IS NULL) f ON f.session_id = k.session_id \
+               WHERE t.turn_count = 0 AND COALESCE(t.signal, 0) <= COALESCE(n.signal, 0)) f ON f.session_id = k.session_id \
          WHERE k.run_id IS NOT NULL GROUP BY k.user_id, k.run_id"
     )
 }
@@ -1053,7 +1079,7 @@ struct RunGroupRow {
     app_ids: Vec<String>,
     workspace_names: Vec<String>,
     badge_codes: Vec<String>,
-    alert_level: Option<String>,
+    finding: Option<Found>,
 }
 
 /// [`read_run_groups`]' statement: the runs' people at `$1` and ids at `$2`, the
@@ -1079,14 +1105,13 @@ fn run_groups_sql(query: &SessionListQuery, scope: &AuditScope) -> String {
              ARRAY(SELECT w.name FROM workspaces w WHERE w.id = ANY(ARRAY_AGG(m.workspace_id)) ORDER BY w.name) AS workspace_names, \
              ARRAY(SELECT DISTINCT c FROM unnest(string_to_array(STRING_AGG(array_to_string(m.badge_codes, ','), ',') \
                FILTER (WHERE m.badge_codes <> '{{}}'), ',')) AS c ORDER BY c) AS badge_codes, \
-             (ARRAY_AGG(m.alert ORDER BY CASE m.alert WHEN 'major' THEN 0 WHEN 'minor' THEN 1 ELSE 2 END) \
-               FILTER (WHERE m.alert IS NOT NULL))[1] AS alert_level \
+             MAX(m.alert) AS finding \
            FROM (SELECT s.turn_count, s.total_prompt_tokens + s.total_completion_tokens AS tokens, s.total_cost, \
                    s.cost_currency, s.cost_currency_count, s.created_at, s.updated_at, s.app_id, s.workspace_id, s.badge_codes, \
-                   CASE WHEN {shown} THEN s.alert_level END AS alert, (true{folds}) AS listed \
+                   {finding} AS alert, (true{folds}) AS listed \
                  FROM sessions s WHERE s.user_id = me.user_id AND s.run_id = me.run_id{filters} OFFSET 0) m) rg \
          WHERE rg.session_count >= 2",
-        shown = view.alerts_shown(),
+        finding = shown_finding("s", view.alerts_shown()),
         folds = pushed.folds,
     )
 }
@@ -1127,7 +1152,7 @@ async fn read_run_groups(
                 app_ids: g.app_ids,
                 workspace_names: g.workspace_names,
                 badge_codes: stored_badge_codes(g.badge_codes),
-                alert_level: g.alert_level.as_deref().and_then(AlertLevel::parse),
+                finding: g.finding,
             })
         })
         .collect();
@@ -1195,15 +1220,35 @@ fn push_session_filters(
         both(sql, &|a| format!("{a}.updated_at < ${bind_idx}"));
         bind_idx += 1;
     }
-    if query.alert_level.is_some() {
-        // A confined view matches only an alert it is shown, as its rows read it.
-        let (own, parents) = if view.confined {
-            (format!(" AND {SESSION_ALERTS_SHOWN}"), format!(" AND {PARENT_ALERTS_SHOWN}"))
+    if query.level.is_some() || query.blocked.is_some() {
+        // Of the finding the view is shown, as its rows read it ([`shown_finding`]).
+        let found = |column| finding_sql(column, query.level, query.blocked).unwrap_or_default();
+        let (session, parent) = if view.confined {
+            (
+                format!("CASE WHEN {SESSION_ALERTS_SHOWN} THEN {} ELSE {} END", found("s.signal"), found("s.rule_finding")),
+                format!("CASE WHEN {PARENT_ALERTS_SHOWN} THEN {} ELSE {} END", found("ps.signal"), found("ps.rule_finding")),
+            )
         } else {
-            (String::new(), String::new())
+            (found("s.signal"), found("ps.signal"))
         };
-        both(sql, &|a| format!("{a}.alert_level = ANY(${bind_idx}::text[]){}", if a == "s" { &own } else { &parents }));
-        bind_idx += 1;
+        both(sql, &|a| if a == "s" { session.clone() } else { parent.clone() });
+        post_filtered = true;
+    }
+    if query.expert_id.is_some() || query.expert_result.is_some() {
+        let by = |row: &str| if query.expert_id.is_some() { format!(" AND {row}.expert_id = ${bind_idx}") } else { String::new() };
+        let (of_session, of_text) = (by("sa"), by("x"));
+        let session = query.expert_result.map_or("", ExpertResultIs::session_predicate);
+        let text = query.expert_result.map_or("", ExpertResultIs::predicate);
+        // What passed in a session did while it lasted, which spares the other
+        // weeks of the results.
+        both(sql, &|a| format!(
+            "(EXISTS (SELECT 1 FROM session_answers sa \
+                WHERE sa.tenant_id = {a}.tenant_id AND sa.session_id = {a}.session_id{of_session}{session}) \
+              OR EXISTS (SELECT 1 FROM expert_results x \
+                WHERE x.tenant_id = {a}.tenant_id AND x.session_id = {a}.session_id \
+                  AND x.timestamp >= {a}.created_at - {REMEMBERED_WITHIN} AND x.timestamp <= {a}.updated_at + {REMEMBERED_WITHIN}{of_text}{text}))"
+        ));
+        bind_idx += u32::from(query.expert_id.is_some());
         post_filtered = true;
     }
     if query.updated_since.is_some() {
@@ -1344,20 +1389,22 @@ fn push_session_filters(
     // calls a client made under it) whose id a conversation of this same list
     // names (`correlation_id`): the calls replay in that conversation, which
     // links to this session (`ConversationSessionRow::client_session`), so it
-    // folds there rather than list the conversation twice. Never one carrying
-    // an alert the view is shown: that stays a row (a hidden alert folds like
-    // none, so the fold says nothing of it). The conversation passes every
+    // folds there rather than list the conversation twice. Never one whose
+    // finding, as the view is shown it, is worse than the conversation's: that
+    // stays a row, else the list would show it nowhere. The conversation passes every
     // filter above and the view admits it, so nothing is folded under a
     // session outside the list — though a conversation that is itself a
     // sub-agent folds under its parent, its client session one level further.
     // Only a turn's upsert writes `correlation_id`, so the conversation has a
     // turn. `OFFSET 0` fences the probe as above.
     let correlated = format!(
-        "(s.turn_count = 0 AND (s.alert_level IS NULL OR NOT ({shown})) \
+        "(s.turn_count = 0 \
            AND EXISTS (SELECT 1 FROM sessions ps \
              WHERE ps.tenant_id = s.tenant_id AND ps.correlation_id = s.session_id \
+               AND COALESCE({finding}, 0) <= COALESCE({of_conversation}, 0) \
                AND {admits}{parent} OFFSET 0))",
-        shown = view.alerts_shown(),
+        finding = shown_finding("s", view.alerts_shown()),
+        of_conversation = shown_finding("ps", view.parent_alerts_shown()),
         admits = view.admits_row("ps"),
     );
     let own = if view.confined { format!(" AND {}", view.admits_row("s")) } else { String::new() };
@@ -1370,11 +1417,11 @@ fn push_session_filters(
     // an alert the view is shown. The conversation is named `s` too, as in `ByRun`
     // below.
     let run_calls = format!(
-        "(s.turn_count = 0 AND s.run_id IS NOT NULL AND (s.alert_level IS NULL OR NOT ({shown})) \
+        "(s.turn_count = 0 AND s.run_id IS NOT NULL AND ({finding}) IS NULL \
            AND EXISTS (SELECT 1 FROM (SELECT s.tenant_id, s.user_id, s.run_id) me \
              JOIN sessions s ON s.tenant_id = me.tenant_id AND s.user_id = me.user_id AND s.run_id = me.run_id \
              WHERE s.turn_count > 0{own}{filters} AND NOT {folded_in_any} OFFSET 0))",
-        shown = view.alerts_shown(),
+        finding = shown_finding("s", view.alerts_shown()),
         folded_in_any = folded_under(&parent[..any_run]),
     );
     let (mut linkage, mut folds) = (String::new(), String::new());
@@ -1421,8 +1468,8 @@ fn bind_session_filters<'q, O>(
     if let Some(end_ts) = query.end {
         q = q.bind(end_ts);
     }
-    if let Some(alert_level) = query.alert_level {
-        q = q.bind(alert_level.levels());
+    if let Some(expert_id) = query.expert_id {
+        q = q.bind(expert_id);
     }
     if let Some(updated_since) = query.updated_since {
         q = q.bind(updated_since);
@@ -1485,6 +1532,53 @@ mod spend_tests {
             let got = session_spend(count, currency.map(str::to_string), total, eur());
             assert_eq!(got.map(|s| (s.currency, s.amount)), expect, "count {count:?} currency {currency:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod expert_filter_tests {
+    use super::*;
+
+    fn filters(expert_id: Option<Uuid>, expert_result: Option<ExpertResultIs>) -> (String, PushedFilters) {
+        let scope = AuditScope::tenant(None, None);
+        let mut query = SessionListQuery::default();
+        (query.expert_id, query.expert_result) = (expert_id, expert_result);
+        query.linked = Some(SessionLinkage::TopLevel);
+        let mut sql = String::new();
+        let pushed = push_session_filters(&mut sql, &query, &scope, LinkedView::at(1, 2, &scope), 3);
+        (sql, pushed)
+    }
+
+    /// A row and the parent it can fold under are held to the same answer, each
+    /// in its own tenant: else a sub-agent the expert flagged would hide behind a
+    /// parent that is not listed.
+    #[test]
+    fn a_row_and_its_parent_are_held_to_what_the_expert_said() {
+        for verdict in [ExpertResultIs::Flagged, ExpertResultIs::Clean, ExpertResultIs::Checked, ExpertResultIs::NotChecked] {
+            let (sql, pushed) = filters(Some(Uuid::nil()), Some(verdict));
+            let of = |row: &str| format!(
+                "WHERE sa.tenant_id = {row}.tenant_id AND sa.session_id = {row}.session_id AND sa.expert_id = $3{})",
+                verdict.session_predicate(),
+            );
+            assert!(sql.contains(&of("s")), "{sql}");
+            assert!(pushed.linkage.contains(&of("ps")), "{}", pushed.linkage);
+            // What an expert read as it passed counts as much, within the time of the session.
+            let passed = |row: &str| format!(
+                "x.session_id = {row}.session_id AND x.timestamp >= {row}.created_at - interval '1 day' \
+                 AND x.timestamp <= {row}.updated_at + interval '1 day' AND x.expert_id = $3{}))",
+                verdict.predicate(),
+            );
+            assert!(sql.contains(&passed("s")), "{sql}");
+            assert!(pushed.linkage.contains(&passed("ps")), "{}", pushed.linkage);
+            assert_eq!(pushed.next, 4);
+        }
+        // Any expert that said it, and an expert whatever it said.
+        let (sql, pushed) = filters(None, Some(ExpertResultIs::Flagged));
+        assert!(sql.contains("sa.session_id = s.session_id AND sa.status = 'flagged')"), "{sql}");
+        assert!(sql.contains(&format!("{}))", ExpertResultIs::Flagged.predicate())), "{sql}");
+        assert_eq!(pushed.next, 3);
+        assert!(filters(Some(Uuid::nil()), None).0.contains("AND sa.expert_id = $3)"));
+        assert!(!filters(None, None).0.contains("session_answers"));
     }
 }
 
@@ -1554,14 +1648,12 @@ mod link_tests {
         let continued = LinkColumns { links_continued_in: Some(Uuid::nil()), ..zero };
         assert_eq!(
             continued.links(),
-            Some(LinkedCounts { sub_agents: 0, continued_in: Some(Uuid::nil()), sub_agent_alert: None })
+            Some(LinkedCounts { sub_agents: 0, continued_in: Some(Uuid::nil()), sub_agent_finding: None })
         );
         let sub = LinkColumns { links_sub_agents: Some(2), ..LinkColumns::default() };
         assert_eq!(sub.links().map(|c| c.sub_agents), Some(2));
-        // A sub-agent's alert as stored; a value no writer stores is none.
-        for (stored, expect) in [("major", Some(AlertLevel::Major)), ("info", Some(AlertLevel::Info)), ("bogus", None)] {
-            let alerted = LinkColumns { links_sub_agents: Some(1), links_sub_agent_alert: Some(stored.to_string()), ..LinkColumns::default() };
-            assert_eq!(alerted.links().and_then(|c| c.sub_agent_alert), expect, "{stored}");
-        }
+        let found = Found(streamscope_core::audit::Signal::ALL[3]);
+        let alerted = LinkColumns { links_sub_agents: Some(1), links_sub_agent_finding: Some(found), ..LinkColumns::default() };
+        assert_eq!(alerted.links().and_then(|c| c.sub_agent_finding), Some(found));
     }
 }

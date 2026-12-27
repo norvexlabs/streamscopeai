@@ -6,6 +6,7 @@ import {
   failureColor,
   failureFilter,
   formatErrorCategory,
+  refusalText,
 } from './failures';
 
 describe('failures', () => {
@@ -22,5 +23,13 @@ describe('failures', () => {
     expect(errorCategoryColor('client_disconnect')).toBe(failureColor('stopped'));
     expect(formatErrorCategory('constructor')).toBe('constructor');
     expect(formatErrorCategory(null)).toBe('--');
+  });
+
+  it('says a refusal of the guardrail in a sentence, and any other cause as it was recorded', () => {
+    expect(refusalText('guardrail: policy')).toContain('not sent to the model');
+    expect(refusalText('guardrail: classifier_unavailable')).toBe(refusalText('guardrail: incomplete_scan'));
+    expect(refusalText('upstream status 500')).toBe('upstream status 500');
+    expect(refusalText('constructor')).toBe('constructor');
+    expect(refusalText(null)).toBeUndefined();
   });
 });

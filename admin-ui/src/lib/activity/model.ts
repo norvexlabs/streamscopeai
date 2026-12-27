@@ -8,8 +8,8 @@ import type { FailureClass } from '#lib/failures.js';
 import { m } from '#lib/paraglide/messages.js';
 import { COLUMN_IDS, COLUMNS, type ColumnContext, type ColumnId } from './columns.js';
 import { kindOf } from './kinds.js';
-import { isAlert, signalOf, SIGNAL_IDS, type Signal } from './signals.js';
-import type { BadgeCode } from '#lib/badges.js';
+import { SIGNAL_IDS, type Signal } from './signals.js';
+import type { Signal as Found } from '#lib/findings.js';
 
 /** One request as the explorer draws it. */
 export interface Ev {
@@ -28,10 +28,10 @@ export interface Ev {
   /** What became of a request that failed; null for one that did not. */
   failure: FailureClass | null;
   error: string | null;
-  /** What points it out, its session's alert included. */
+  /** What points it out. */
   signals: ReadonlySet<Signal>;
-  /** The badges behind its guardrail and policy signals. */
-  marks: BadgeCode[];
+  /** The most serious thing found in it. */
+  finding: Found | null;
   latency: number;
   tokens: number;
   cost: number;
@@ -49,8 +49,8 @@ export interface NodeInfo {
   /** The whole of what `label` shortens, with the id. */
   hint?: string;
   kind?: string;
-  /** A session's alert, where someone should look at it. */
-  alert?: 'major' | 'minor';
+  /** The most serious thing found in a session. */
+  finding?: Found;
 }
 
 export interface Activity {
@@ -74,18 +74,17 @@ export function promptTitle(text: string | null | undefined): string {
 /** The answer's events and their nodes, oldest first. */
 export function toActivity({ events: rows, sessions }: Pick<ActivityResponse, 'events' | 'sessions'>, ctx: ColumnContext): Activity {
   const nodes = new Map<string, NodeInfo>();
-  const alerted = new Map(sessions.flatMap((s) => (isAlert(s.alert_level) ? [[s.session_id, s.alert_level] as const] : [])));
-  const events = rows.map((r) => toEvent(r, ctx, nodes, alerted));
+  const events = rows.map((r) => toEvent(r, ctx, nodes));
   events.sort((a, b) => a.t - b.t);
-  for (const [id, alert] of alerted) {
-    const n = nodes.get(sessionNode(id));
-    if (n) nodes.set(n.id, { ...n, alert });
+  for (const { session_id, finding } of sessions) {
+    const n = nodes.get(sessionNode(session_id));
+    if (n && finding) nodes.set(n.id, { ...n, finding });
   }
   nameSessions(events, nodes, new Map(sessions.map((s) => [s.session_id, promptTitle(s.first_user_prompt)])));
   return { events, nodes };
 }
 
-function toEvent(r: ActivityEvent, ctx: ColumnContext, nodes: Map<string, NodeInfo>, alerted: ReadonlyMap<string, unknown>): Ev {
+function toEvent(r: ActivityEvent, ctx: ColumnContext, nodes: Map<string, NodeInfo>): Ev {
   const at: Ev['at'] = {};
   for (const column of COLUMN_IDS) {
     const entry = COLUMNS[column].of(r, ctx);
@@ -98,10 +97,8 @@ function toEvent(r: ActivityEvent, ctx: ColumnContext, nodes: Map<string, NodeIn
   const spec = kindOf(r.kind);
   // A request is recorded when it ends.
   const end = Date.parse(r.timestamp);
-  const marks = r.badge_codes.filter((c) => signalOf(c));
-  const signals = new Set<Signal>(marks.flatMap((c) => signalOf(c) ?? []));
+  const signals = new Set<Signal>(r.finding ? [r.finding.level] : []);
   if (r.failed) signals.add('failed');
-  if (r.session_id && alerted.has(r.session_id)) signals.add('alert');
   return {
     id: r.request_id,
     kind: r.kind,
@@ -114,7 +111,7 @@ function toEvent(r: ActivityEvent, ctx: ColumnContext, nodes: Map<string, NodeIn
     failure: r.failure_class ?? null,
     error: r.error ?? null,
     signals,
-    marks,
+    finding: r.finding ?? null,
     latency: r.latency_ms,
     tokens: r.tokens,
     cost: r.cost,
@@ -154,9 +151,9 @@ export interface GraphNode extends NodeInfo {
   count: number;
   active: number;
   failed: number;
-  /** Those kept that a guardrail, and that a rule, pointed out. */
-  guardrail: number;
-  policy: number;
+  /** Those kept in which something was found, by its level. */
+  major: number;
+  minor: number;
   /** A fold of the column's smaller nodes: how many it stands for. */
   folded?: number;
   col: number;
@@ -202,10 +199,10 @@ export function buildGraph(
     const cut = all.length <= o.limits[c] + 1 ? all.length : o.limits[c];
     all.forEach((n, i) => {
       drawn.set(n.id, i < cut ? n.id : `${c}:fold`);
-      if (i < cut) out.set(n.id, { ...n, count: 0, active: 0, failed: 0, guardrail: 0, policy: 0, col, row: i });
+      if (i < cut) out.set(n.id, { ...n, count: 0, active: 0, failed: 0, major: 0, minor: 0, col, row: i });
     });
     const folded = all.length - cut;
-    if (folded > 0) out.set(`${c}:fold`, { id: `${c}:fold`, column: c, value: null, label: m.activity_more({ count: folded }), folded, count: 0, active: 0, failed: 0, guardrail: 0, policy: 0, col, row: cut });
+    if (folded > 0) out.set(`${c}:fold`, { id: `${c}:fold`, column: c, value: null, label: m.activity_more({ count: folded }), folded, count: 0, active: 0, failed: 0, major: 0, minor: 0, col, row: cut });
   });
   const links = new Map<string, GraphLink>();
   const count = (to: { count: number; active: number; failed: number }, active: boolean, failed: boolean) => {
@@ -221,8 +218,7 @@ export function buildGraph(
       const n = id && out.get(id);
       if (!n) continue;
       count(n, active, e.failed);
-      if (active && e.signals.has('guardrail')) n.guardrail++;
-      if (active && e.signals.has('policy')) n.policy++;
+      if (active && e.finding) n[e.finding.level]++;
       if (before) {
         const key = `${before}>${n.id}`;
         const link = links.get(key) ?? { source: before, target: n.id, count: 0, active: 0, failed: 0 };
@@ -265,15 +261,10 @@ function untangle(nodes: readonly GraphNode[], links: readonly GraphLink[], colu
   }
 }
 
-/** How many requests each signal points out; for the alert, how many sessions. */
+/** How many requests each signal points out. */
 export function signalCounts(events: readonly Ev[]): Record<Signal, number> {
-  const counts = { failed: 0, guardrail: 0, policy: 0, alert: 0 };
-  const alerted = new Set<string>();
-  for (const e of events) {
-    for (const s of e.signals) if (s !== 'alert') counts[s]++;
-    if (e.signals.has('alert') && e.at.session) alerted.add(e.at.session);
-  }
-  counts.alert = alerted.size;
+  const counts = { failed: 0, major: 0, minor: 0 };
+  for (const e of events) for (const s of e.signals) counts[s]++;
   return counts;
 }
 
@@ -288,7 +279,7 @@ export interface Lane {
   hint?: string;
   /** Whether the lane is one node, which can be picked. */
   node: boolean;
-  alert?: 'major' | 'minor';
+  finding?: Found;
   events: Ev[];
 }
 
@@ -302,8 +293,8 @@ export function toLanes({ events, nodes }: Activity, focus: string | null, max: 
   by.delete(none);
   const focused = (a: [string, Ev[]], b: [string, Ev[]]) => Number(b[0] === focus) - Number(a[0] === focus);
   const lane = (id: string, own: Ev[]): Lane => {
-    const { label = '', sub, hint, alert } = nodes.get(id) ?? {};
-    return { id, label, sub, hint, alert, node: true, events: own };
+    const { label = '', sub, hint, finding } = nodes.get(id) ?? {};
+    return { id, label, sub, hint, finding, node: true, events: own };
   };
   const sessions = [...by].sort((a, b) => focused(a, b) || b[1].length - a[1].length);
   // Never a shared lane of one.

@@ -42,6 +42,8 @@
   // kind with no Off reads a stored "off" as the Default, as the server does.
   let sel = $derived(!current || (current === 'off' && !allowOff) ? 'inherit' : current);
   let saving = $state(false);
+  /** The profile that applies: the Default for a workspace with none of its own. */
+  const applied = $derived(sel === 'off' ? undefined : sel === 'inherit' ? profiles.find((p) => p.is_default)?.id : sel);
 
   async function assign(value: string) {
     // Map the picker value to the tagged ProfileAssignmentChoice.
@@ -82,10 +84,10 @@
     </SelectInput>
   </FormField>
   {#if allowOff && offRefused}<p class="text-xs text-(--text-secondary)" data-testid="off-refused">{offRefused}</p>{/if}
-  {#if manageHref && sel !== 'inherit' && sel !== 'off'}
+  {#if manageHref && applied}
     <a
-      href={scopeHref(page.params.slug ?? '', page.url.pathname, manageHref(sel))}
+      href={scopeHref(page.params.slug ?? '', page.url.pathname, manageHref(applied))}
       class="inline-block text-xs text-(--accent) hover:underline"
-    >Manage this profile →</a>
+    >{sel === 'inherit' ? 'Open the Default profile' : 'Open this profile'} →</a>
   {/if}
 </section>

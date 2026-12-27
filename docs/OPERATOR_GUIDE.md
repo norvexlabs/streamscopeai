@@ -1687,7 +1687,7 @@ Once the service is running, connect it in the console.
 2. For a private endpoint, ask the platform super-admin to add its hostname, address or prefix to
    `extensions` under **Settings → Egress**. Public endpoints need no entry.
 3. Ask each organisation administrator to choose SearXNG under **MCP Gateway → Web**, or to add the
-   classifier as a detector under **Settings → Guardrail**. There is no platform default. Grant workspace access to the
+   classifier as a detector under **Governance → Guardrail → Setup**. There is no platform default. Grant workspace access to the
    built-in web tool in the console.
 
 **Hosted web search.** An organisation can enter its own **Staan** API key in the console to use this
@@ -1723,7 +1723,7 @@ the classifier extension 2026.12.9 or later.
 Your own text-classification server (Hugging Face Text Embeddings Inference, for example) no longer works
 as a classifier. Install the extension in its place.
 
-**Hosted detection.** Every screened text goes to the vendor. Under **Settings → Guardrail**, add a
+**Hosted detection.** Every screened text goes to the vendor. Under **Governance → Guardrail → Setup**, add a
 detector for Lakera Guard, Azure AI Content Safety Prompt Shields, Google Cloud Model Armor or AWS
 Bedrock Guardrails. See the [Admin Guide](ADMIN_GUIDE.md) for each service. No extension is required.
 
@@ -2402,7 +2402,7 @@ The check runs at most every 30 seconds. A timeout leaves the series absent.
 A session normally waits through its organisation's cooldown and up to one interval. Age alone
 triggers no alert. If it grows beyond the interval, check
 `streamscope_admin_agent_calls_total{result}`. Results include `ok`, `refused`, `model_unavailable`
-and `failed`. A rise in the last two suggests the agent cannot reach its judge model. See
+and `failed`. A rise in the last two suggests the agent cannot reach its model. See
 [StreamscopeAgentCallsFailing](#streamscopeagentcallsfailing).
 
 For notifications, compare `delivered` and `failed` in
@@ -2666,7 +2666,7 @@ model unchecked, or are withheld if the guardrail profile says so.
 1. Look at **Guardrail check p95 by outcome** on the Gateway dashboard. Checks that end at the longest
    wait of the detector (2 seconds by default) mean a slow detector. Checks that end at once mean one that cannot
    be reached or refuses the call.
-2. In the console, open **Settings → Guardrail** and press **Test** on each detector. It shows the error, or
+2. In the console, open **Governance → Guardrail → Setup** and press **Test** on each detector. It shows the error, or
    how long 8 KB of text takes. "Too old: upgrade it" means that the classifier extension must be
    [upgraded](#extensions-web-search-and-the-prompt-injection-classifier).
 3. For a slow detector, run it on a GPU or add replicas. A detector on a CPU is for tests only.
@@ -2813,8 +2813,8 @@ startup seed sync and the upgrade check outside the VM.
 
 ##### StreamscopeAgentCallsFailing
 
-For 15 minutes, more than half of the previous hour's judge calls have failed or found the model
-unavailable. Check the judge model in each expert profile. Verify that the gateway routes requests to
+For 15 minutes, more than half of the experts' LLM calls of the previous hour have failed or found
+the model unavailable. Check the LLM of each expert profile. Verify that the gateway routes requests to
 it.
 
 ##### StreamscopeNotificationsFailing

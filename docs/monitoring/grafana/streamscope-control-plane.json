@@ -2274,7 +2274,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Calls the analysis agent made to its judge model through the gateway, by result: ok, refused (the gateway answered a client error that a retry would repeat; the input is skipped), model_unavailable (the model is not served) or failed (a timeout, a refused key, or a server error left after the retries; the input is tried again next cycle). Counted by the replica that ran the call.",
+      "description": "Calls the analysis agent made to the LLM of the experts through the gateway, by result: ok, refused (the gateway answered a client error that a retry would repeat; the input is skipped), model_unavailable (the model is not served) or failed (a timeout, a refused key, or a server error left after the retries; the input is tried again next cycle). Counted by the replica that ran the call.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -2386,7 +2386,7 @@
           "refId": "A"
         }
       ],
-      "title": "Agent judge calls by result",
+      "title": "Calls to the LLM of the experts by result",
       "type": "timeseries"
     },
     {

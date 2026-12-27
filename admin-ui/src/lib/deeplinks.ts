@@ -25,7 +25,7 @@ import type { components } from '#lib/generated/api-types.js';
 export const AUDIT_FILTER_KEYS = [
   // Cross-kind (applied on every arm).
   'user_email', 'user_id', 'workspace_ids', 'app_id', 'app', 'error_category',
-  'search', 'kind', 'jti', 'has_guardrail', 'badges', 'key_id', 'run_id',
+  'search', 'kind', 'jti', 'has_guardrail', 'level', 'blocked', 'sandboxed', 'badges', 'key_id', 'run_id',
   // The page's order (`latency` under one kind; `cost` / `tokens` under `llm`).
   'sort',
   // LLM-only.
@@ -37,13 +37,17 @@ export const AUDIT_FILTER_KEYS = [
   'tool_id', 'resource_uri', 'resource', 'prompt_id', 'virtual_server_id', 'upstream_server_id',
   // A2A-only, but `methods`: an MCP or an A2A method.
   'agent_slug', 'task_state', 'methods',
+  // An expert that gives a score, and what it said: of the request, or under
+  // `decision` in the call to its model.
+  'expert_id', 'expert_result',
 ] as const;
 
 type AuditFilterKey = (typeof AUDIT_FILTER_KEYS)[number];
 
-/** The audit keys only the console reads: they name whose rows are shown,
- *  which the portal's server decides. The portal plane drops them. */
-export const CONSOLE_ONLY_AUDIT_KEYS = ['user_id', 'workspace_ids', 'jti', 'key_id'] as const;
+/** The audit keys only the console reads: they name whose rows are shown, which
+ *  the portal's server decides, or an expert, which is an administrator's. The
+ *  portal plane drops them. */
+export const CONSOLE_ONLY_AUDIT_KEYS = ['user_id', 'workspace_ids', 'jti', 'key_id', 'expert_id', 'expert_result'] as const;
 
 /** Period keys carried by a scoped deep-link so the target window matches the
  *  originating dashboard (a bare deep-link would otherwise fall back to the
@@ -51,11 +55,8 @@ export const CONSOLE_ONLY_AUDIT_KEYS = ['user_id', 'workspace_ids', 'jti', 'key_
  *  filter key. See `dashboardScopeParams`. */
 type PeriodLinkKey = 'days' | 'start' | 'end';
 
-/** Non-filter deep-link key the /audit page understands specially:
- *  `request_id` focuses + auto-expands a single row (bypasses the period
- *  window). */
 /** `workspace_id` is the portal's: the workspace a team view reads. */
-type AuditLinkKey = AuditFilterKey | PeriodLinkKey | 'request_id' | 'workspace_id';
+type AuditLinkKey = AuditFilterKey | PeriodLinkKey | 'workspace_id';
 
 /** Build a tenant-relative `/audit` deep-link. Only keys the page honours are
  *  accepted (compile-checked); empty/nullish values are omitted; values are
@@ -64,14 +65,21 @@ export function auditHref(params: Partial<Record<AuditLinkKey, string | null>>):
   return buildHref('/audit', params);
 }
 
+/** The page of one request, whatever its kind and its age. */
+export function requestHref(id: string, workspaceId?: string | null): string {
+  return buildHref(`/audit/${encodeURIComponent(id)}`, { workspace_id: workspaceId });
+}
+
 // ── /sessions ─────────────────────────────────────────────────────────────────
 
 /** Filter keys the /sessions page reads from the URL. Single source of truth,
  *  mirrored into the page's `FilterKey` union + `UrlFilters` array. Period keys
  *  come from `PERIOD_FILTER_KEYS`. */
 export const SESSIONS_FILTER_KEYS = [
-  'user_email', 'user_id', 'workspace_ids', 'app_id', 'model', 'search', 'alert_level', 'linked',
+  'user_email', 'user_id', 'workspace_ids', 'app_id', 'model', 'search', 'level', 'blocked', 'linked',
   'badges', 'sort', 'run_id',
+  // An expert that gives a score, and what it said of the session.
+  'expert_id', 'expert_result',
 ] as const;
 
 export type SessionsFilterKey = (typeof SESSIONS_FILTER_KEYS)[number];
@@ -163,7 +171,7 @@ export function activityAroundHref(v: ActivityView, reach: ActivityReach): strin
 /** The explorer around one request of an audit list: from its user, else the
  *  closest thing the row names; `null` for a row with nothing to start from. */
 export function activityOfRow(row: AuditLogRow, reach: ActivityReach, workspaceId?: string): string | null {
-  const model = row.kind === 'llm' ? row.model_used || row.model_requested : null;
+  const model = row.kind === 'llm' || row.kind === 'decision' ? row.model_used || row.model_requested : null;
   const from = ([
     ['user', row.user_id],
     ['client', row.app_id],
@@ -173,7 +181,7 @@ export function activityOfRow(row: AuditLogRow, reach: ActivityReach, workspaceI
   ] as const).find(([by, id]) => id && reach.starts.includes(by));
   const at = Date.parse(row.timestamp);
   if (!from?.[1] || !Number.isFinite(at)) return null;
-  const session = (row.kind === 'llm' ? row.conversation_session_id : null) ?? row.session_id;
+  const session = (row.kind === 'llm' || row.kind === 'decision' ? row.conversation_session_id : null) ?? row.session_id;
   // A long request is seen whole: it is recorded when it ends.
   const span = { start: at - (row.latency_total_ms ?? 0), end: at };
   return activityAroundHref({ by: from[0], id: from[1], span, at, session, request: row.request_id, workspaceId }, reach);

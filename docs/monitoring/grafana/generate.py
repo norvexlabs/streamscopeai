@@ -625,7 +625,7 @@ def admin_sections(cat):
         ts("Oldest activity the agent has yet to read",
            [tgt(f"max({s('streamscope_admin_agent_backlog_oldest_seconds')})", "age")], unit="s", w=6,
            thresholds=[(10800, WARN)], description=cat.fam(A, "streamscope_admin_agent_backlog_oldest_seconds")["help"]),
-        counter(cat, A, "streamscope_admin_agent_calls_total", "Agent judge calls by result", label="result",
+        counter(cat, A, "streamscope_admin_agent_calls_total", "Calls to the LLM of the experts by result", label="result",
                 unit="ops", bars=True, w=6),
         counter(cat, A, "streamscope_admin_notifications_dispatched_total", "Notifications dispatched", label="result",
                 unit="ops", bars=True, w=6),

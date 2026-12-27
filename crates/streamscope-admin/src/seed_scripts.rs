@@ -711,7 +711,8 @@ pub(crate) async fn ensure_default_expert_profile(
 }
 
 /// Seed the Default expert profile's membership with every enabled, non-suppressed
-/// expert (the shared base). Called ONCE at tenant creation — NOT on restart sync,
+/// expert (the shared base), but those that read while a request passes: a
+/// guardrail profile runs these. Called ONCE at tenant creation — NOT on restart sync,
 /// because the Default is admin-editable and re-seeding would silently revert a
 /// trim. Idempotent (`ON CONFLICT DO NOTHING`). To stop an expert everywhere,
 /// disable it (`agent_experts.enabled = false`); a builtin shipped after a tenant
@@ -724,7 +725,7 @@ pub(crate) async fn seed_default_expert_membership(
         "INSERT INTO expert_profile_members (profile_id, expert_id, tenant_id) \
          SELECT p.id, e.id, $1 FROM profiles p, agent_experts e \
          WHERE p.tenant_id = $1 AND p.kind = 'expert' AND p.is_default \
-           AND e.tenant_id = $1 AND e.enabled AND NOT e.suppressed \
+           AND e.tenant_id = $1 AND e.enabled AND NOT e.suppressed AND NOT 'live_question' = ANY(e.input_types) \
          ON CONFLICT DO NOTHING",
     )
     .bind(tenant_id)
@@ -1020,7 +1021,7 @@ async fn seed_expert_enhancements(conn: &mut Scoped) -> bool {
         if *is_builtin {
             let expected = default_snippet_keys(input_types, output_types);
             let has_unknown = prompt_snippets.iter().any(|k| !expected.contains(k));
-            if prompt_snippets.is_empty() || has_unknown {
+            if (prompt_snippets.is_empty() || has_unknown) && *prompt_snippets != expected {
                 new_snippets = expected;
                 snippets_changed = true;
             }
@@ -1383,6 +1384,19 @@ pub(crate) const EXPERT_UPSERT: &str = "INSERT INTO agent_experts (tenant_id, ax
                AND (agent_experts.description, agent_experts.prompt, agent_experts.input_types, agent_experts.output_types) \
                    IS DISTINCT FROM (EXCLUDED.description, EXCLUDED.prompt, EXCLUDED.input_types, EXCLUDED.output_types)";
 
+/// The builtin upsert for what a seeded expert asks, on the row [`EXPERT_UPSERT`]
+/// left: one the user edited, deleted, or named so themselves is not touched.
+pub(crate) const EXPERT_QUESTION_UPSERT: &str = "INSERT INTO expert_questions (tenant_id, expert_id, name, reads, type, instructions, flag_from, level) \
+             SELECT e.tenant_id, e.id, e.axis, $3, 'noul', $4, $5, $6 FROM agent_experts e \
+              WHERE e.tenant_id = $1 AND e.axis = $2 AND e.is_builtin AND NOT e.suppressed \
+             ON CONFLICT (tenant_id, expert_id) DO UPDATE SET \
+               reads = EXCLUDED.reads, \
+               instructions = EXCLUDED.instructions, \
+               flag_from = EXCLUDED.flag_from, \
+               level = EXCLUDED.level \
+             WHERE (expert_questions.reads, expert_questions.instructions, expert_questions.flag_from, expert_questions.level) \
+                   IS DISTINCT FROM (EXCLUDED.reads, EXCLUDED.instructions, EXCLUDED.flag_from, EXCLUDED.level)";
+
 async fn sync_experts(
     tenant_id: uuid::Uuid,
     conn: &mut Scoped,
@@ -1404,6 +1418,18 @@ async fn sync_experts(
         .execute(&mut *conn)
         .await
         .inspect_err(|e| tracing::error!(axis = %expert.axis, error = %e, "failed to sync expert"))?;
+        if let Some(q) = &expert.question {
+            sqlx::query(EXPERT_QUESTION_UPSERT)
+                .bind(tenant_id)
+                .bind(&expert.axis)
+                .bind(&q.reads)
+                .bind(&q.instructions)
+                .bind(q.flag_from)
+                .bind(q.level.as_str())
+                .execute(&mut *conn)
+                .await
+                .inspect_err(|e| tracing::error!(axis = %expert.axis, error = %e, "failed to sync what the expert asks"))?;
+        }
         synced += 1;
     }
     tracing::debug!(%tenant_id, synced, "synced experts");
@@ -2147,7 +2173,7 @@ mod tests {
                 }
             })
             .collect();
-        let guard = update.split(" WHERE ").nth(1).unwrap_or_default();
+        let guard = format!(" AND {}", update.split(" WHERE ").nth(1).unwrap_or_default());
         let tuple = |s: &str, prefix: &str| -> Vec<String> {
             s.split(", ").map(|c| c.strip_prefix(prefix).unwrap_or("<unprefixed>").to_string()).collect()
         };
@@ -2172,6 +2198,7 @@ mod tests {
             ("transform_programs", SCRIPT_UPSERT),
             ("mcp_catalog", MCP_CATALOG_UPSERT),
             ("agent_experts", EXPERT_UPSERT),
+            ("expert_questions", EXPERT_QUESTION_UPSERT),
             ("prompt_snippets", SNIPPET_UPSERT),
             ("qos_classes", QOS_CLASS_UPSERT),
             ("apps", APP_UPSERT),

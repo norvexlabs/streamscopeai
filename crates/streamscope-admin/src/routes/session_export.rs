@@ -329,7 +329,7 @@ impl ExportSource for DbSource<'_> {
         // A sub-agent of another workspace is not this one's to tell about; one
         // that travels states its own alert.
         if let (Reader::Workspace(_), Some(links)) = (self.reader, &mut header.0.links) {
-            links.sub_agent_alert = None;
+            links.sub_agent_finding = None;
         }
         Ok(Some(header))
     }
@@ -584,6 +584,8 @@ mod tests {
                 started_at: None,
                 ended_at: None,
             },
+            finding: None,
+            flag: None,
             alert_level: None,
             alert_expert_axis: None,
             alert_note: None,
@@ -591,7 +593,7 @@ mod tests {
             links: (sub_agents > 0).then(|| LinkedCounts {
                 sub_agents: i64::try_from(sub_agents).unwrap_or(i64::MAX),
                 continued_in: None,
-                sub_agent_alert: None,
+                sub_agent_finding: None,
             }),
             client_session_id: None,
             turn_params: Vec::new(),

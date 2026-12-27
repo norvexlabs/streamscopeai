@@ -939,6 +939,7 @@ pub(crate) const ADMIN_ACTION_OVERRIDES: &[(Method, &str, &str)] = &[
     (Method::GET, "/sessions/{session_id}/export", "session.export"),
     // The same, to a destination.
     (Method::POST, "/sessions/{session_id}/actions/export", "session.send"),
+    (Method::PATCH, "/sessions/{session_id}", "session.flag"),
     (Method::POST, "/audit/{request_id}/actions/export", "audit.send"),
     (Method::POST, "/export/destinations", "export.create_destination"),
     (Method::PATCH, "/export/destinations/{id}", "export.update_destination"),
@@ -1223,7 +1224,6 @@ fn diff_target_table(base: &str) -> Option<(&'static str, &'static str)> {
         "/destination-lists" => row("destination_lists"),
         "/export/destinations" => row("export_destinations"),
         "/detectors" => row("detectors"),
-        "/questions" => row("detector_questions"),
         "/qos-classes" => row("qos_classes"),
         "/catalog" => row("model_catalog"),
         // Keyed by `profile_key`, which is what the `{id}` path segment

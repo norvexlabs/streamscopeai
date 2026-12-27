@@ -1,6 +1,9 @@
 <script lang="ts">
   import Icon from '#lib/components/Icon.svelte';
+  import { causeText } from '#lib/expertResults.js';
   import { m } from '#lib/paraglide/messages.js';
+  import { getLocale } from '#lib/paraglide/runtime.js';
+  import { isSelfScoped } from '#lib/selfScoped.js';
   import {
     foundTexts,
     severityBucket,
@@ -22,6 +25,8 @@
 
   let { guardrail, onToolCall = false, text = '' }: Props = $props();
 
+  // Why a check failed is the administrator's to repair.
+  const selfScoped = isSelfScoped();
   const QUOTED = 5;
   const found = $derived(foundTexts(guardrail, text));
 
@@ -72,7 +77,7 @@
       return m.event_pii_detected_in({ subject });
     }
     if (guardrail.outcome === 'blocked' && guardrail.error)
-      return guardrail.question ? m.event_content_withheld_unread() : m.event_content_withheld_injection();
+      return guardrail.expert ? m.event_content_withheld_unread() : m.event_content_withheld_injection();
     if (guardrail.category === 'policy') {
       if (guardrail.outcome !== 'blocked') return m.event_policy_detected_in({ subject });
       if (described) return m.event_policy_blocked_description();
@@ -123,8 +128,8 @@
         <span class="opacity-80">({m.event_already_reported_on_call()})</span>
       {/if}
     {/if}
-    {#if guardrail.question}
-      <span class="opacity-80">— {guardrail.question}</span>
+    {#if guardrail.expert}
+      <span class="opacity-80">— {guardrail.expert}</span>
     {/if}
     {#if guardrail.detector}
       <span class="opacity-80">({guardrail.detector})</span>
@@ -134,10 +139,8 @@
     {/if}
     {#if guardrail.error}
       <div class="text-[10px] opacity-70 mt-0.5 wrap-break-word">
-        {guardrail.error}
-        {guardrail.outcome === 'error'
-          ? m.event_failed_open()
-          : m.event_failed_closed()}
+        {guardrail.outcome === 'error' ? m.event_failed_open() : m.event_failed_closed()}
+        {#if !selfScoped}{m.event_check_why({ cause: causeText(guardrail.error, getLocale()) })}{/if}
       </div>
     {/if}
   </div>

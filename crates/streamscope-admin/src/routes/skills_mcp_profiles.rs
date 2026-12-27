@@ -328,7 +328,7 @@ pub struct UpdateSkillsMcpContent {
     pub revision: Option<String>,
 }
 
-pub(super) async fn modes(conn: &mut Scoped, profile: Option<Uuid>, what: &'static str) -> Result<(TrustMode, TrustMode), ApiError> {
+async fn modes(conn: &mut Scoped, profile: Option<Uuid>, what: &'static str) -> Result<(TrustMode, TrustMode), ApiError> {
     let stored: Option<(String, String)> =
         sqlx::query_as("SELECT skills_mode, local_mcp_mode FROM skills_mcp_settings WHERE profile_id = $1")
             .bind(profile)
@@ -579,7 +579,7 @@ pub(super) async fn approve_in(
 }
 
 /// Write both modes. The caller holds [`lock_profile`].
-pub(super) async fn write_modes(
+async fn write_modes(
     conn: &mut Scoped,
     tenant_id: Uuid,
     profile: Uuid,
@@ -604,7 +604,7 @@ pub(super) async fn write_modes(
 /// Take the profile's row before reading what a write replaces: two writes of
 /// one profile go one after the other, so each one's audited "before" is what
 /// the other left.
-pub(super) async fn lock_profile(conn: &mut Scoped, id: Uuid) -> Result<(), ApiError> {
+async fn lock_profile(conn: &mut Scoped, id: Uuid) -> Result<(), ApiError> {
     sqlx::query("SELECT 1 FROM profiles WHERE id = $1 FOR NO KEY UPDATE")
         .bind(id)
         .execute(&mut *conn)

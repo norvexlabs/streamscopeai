@@ -109,18 +109,19 @@ fn unwritable() -> AppError {
 pub async fn screen(
     check: Option<InjectionCheck>,
     tools: Vec<Described>,
-    reader: Reader,
+    reader: &Reader,
     conversation: Option<uuid::Uuid>,
     observing: Observing,
 ) -> ToolsRead {
     let Some(check) = check.filter(|_| !tools.is_empty()) else { return ToolsRead::default() };
     let began = Instant::now();
-    let deadline = check.classifier().deadline;
+    let deadline = check.deadline();
     let (enforces, withholds_unread) = (check.enforces(), check.withholds_unread());
     // The definitions' texts, those the scan makes of them, and the call that
     // carries them.
     let bytes = 3 * tools.iter().map(|t| (t.text.main.len() + t.text.extra.len()) as u64).sum::<u64>();
-    let mut reading = Box::pin(async move { reported::scan(&check, &tools, reader, conversation, deadline).await });
+    let reader = reader.clone();
+    let mut reading = Box::pin(async move { reported::scan(&check, &tools, &reader, conversation, deadline).await });
     let at_once = std::future::poll_fn(|cx| Poll::Ready(reading.as_mut().poll(cx))).await;
     let asked = at_once.is_pending();
     let found = match (at_once, observing) {
@@ -678,7 +679,7 @@ mod tests {
             let detector = Detector { timeout_ms: 1_000, ..fixture::at("http://descriptions.test") };
             Self {
                 settings: fixture::only(&detector, &[(CheckKind::Injection, Checkpoint::ToolDescriptions, mode, on_error)]),
-                me: Reader { tenant: Uuid::new_v4(), user: Uuid::new_v4() },
+                me: Reader::new(Uuid::new_v4(), Uuid::new_v4()),
             }
         }
 
@@ -690,7 +691,7 @@ mod tests {
             let tools: Vec<Value> = texts.iter().map(|t| json!({"name": "a", "description": t})).collect();
             let body = json!({"model": "m", "max_tokens": 16, "messages": [], "tools": tools});
             let tools = collect(&mut parse(ApiVersion::AnthropicMessages, &body)).unwrap();
-            screen(self.settings.injection(Checkpoint::ToolDescriptions), tools, self.me, None, observing).await
+            screen(self.settings.injection(Checkpoint::ToolDescriptions), tools, &self.me, None, observing).await
         }
     }
 
@@ -749,7 +750,7 @@ mod tests {
         let (one, other) = (Uuid::new_v4(), Uuid::new_v4());
         for (conversation, steps) in [(one, 1), (one, 0), (other, 1), (other, 0)] {
             let check = on.settings.injection(Checkpoint::ToolDescriptions);
-            let read = screen(check, tools(), on.me, Some(conversation), BESIDE).await;
+            let read = screen(check, tools(), &on.me, Some(conversation), BESIDE).await;
             assert_eq!(read.steps.len(), steps);
             read.told.written();
         }

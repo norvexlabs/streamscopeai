@@ -20,17 +20,17 @@ export const MAX_DEPTH = 3;
  *  list), else one row per run (`by_run`), or, for one run (`runId`), what it
  *  holds — except when the list finds rows rather
  *  than browses them: under a search (whose lookup walks the matching
- *  sessions themselves) or an alert filter, a match inside a sub-agent would
+ *  sessions themselves), an alert filter or an expert's, a match inside a sub-agent would
  *  sit behind its parent's badge, and the rows would not add up to the count
- *  that linked there, so both list flat. */
+ *  that linked there, so all list flat. */
 export function listLinkage(
   choice: SessionLinkage | undefined,
   search: string | undefined,
-  alertLevel?: string,
+  finds?: string,
   runId?: string,
 ): SessionLinkage | undefined {
   if (choice) return choice;
-  if (search || alertLevel) return undefined;
+  if (search || finds) return undefined;
   return runId ? 'top_level' : 'by_run';
 }
 

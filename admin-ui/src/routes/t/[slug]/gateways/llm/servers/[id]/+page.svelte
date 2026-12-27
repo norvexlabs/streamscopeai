@@ -10,7 +10,7 @@
   import { toast } from '#lib/toast.svelte.js';
   import { formatDuration, formatTimeAgo } from '#lib/formatters.js';
   import { ENDPOINT_STATUS, breakerTitle, endpointStatus, isOutOfRotation, moveEndpoint, removalSummary } from '#lib/endpoints.js';
-  import { API_FORMATS, UPSTREAM_TRANSPORTS } from '#lib/constants.js';
+  import { DECISION_FORMAT, UPSTREAM_FORMATS, UPSTREAM_TRANSPORTS } from '#lib/constants.js';
   import { PROVIDER_DEFAULTS } from '#lib/generated/providers.js';
   import { providerSeeds } from '#lib/provider-seeds.js';
   import { syncStatus } from '#lib/sync-status.js';
@@ -796,13 +796,13 @@
               <TransportHelp transport={form.transport} />
             </FormField>
 
-            <FormField label="Upstream protocol" for="srv-format" help="The wire this server speaks natively. The gateway translates every client protocol onto it.">
+            <FormField label="Upstream protocol" for="srv-format" help={form.upstream_api_format === DECISION_FORMAT ? 'It answers questions about a text with probabilities. Clients call it at /v1/systemone; no chat request reaches it.' : 'The wire this server speaks natively. The gateway translates every client protocol onto it.'}>
               <SelectInput id="srv-format" bind:value={form.upstream_api_format} disabled={savingSettings}>
-                {#each API_FORMATS as f (f.value)}<option value={f.value}>{f.label}</option>{/each}
+                {#each UPSTREAM_FORMATS as f (f.value)}<option value={f.value}>{f.label}</option>{/each}
               </SelectInput>
             </FormField>
 
-            {#if !ownsUrl}
+            {#if !ownsUrl && form.upstream_api_format !== DECISION_FORMAT}
               <FormField
                 label="Chat endpoint path"
                 for="srv-path"

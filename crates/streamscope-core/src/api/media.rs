@@ -76,6 +76,7 @@ pub enum MediaType {
     Audio,
     Image,
     Video,
+    Decision,
 }
 
 impl MediaType {
@@ -87,6 +88,7 @@ impl MediaType {
             Self::Audio => "audio",
             Self::Image => "image",
             Self::Video => "video",
+            Self::Decision => "decision",
         }
     }
 
@@ -97,7 +99,7 @@ impl MediaType {
             Self::Audio => "audio/mpeg",
             Self::Image => "image/png",
             Self::Video => "video/mp4",
-            Self::Embedding => "application/json",
+            Self::Embedding | Self::Decision => "application/json",
             Self::Text => "text/plain",
         }
     }
@@ -110,6 +112,7 @@ impl MediaType {
             "audio" => Some(Self::Audio),
             "image" => Some(Self::Image),
             "video" => Some(Self::Video),
+            "decision" => Some(Self::Decision),
             _ => None,
         }
     }
@@ -413,6 +416,7 @@ mod tests {
             MediaType::Audio,
             MediaType::Image,
             MediaType::Video,
+            MediaType::Decision,
         ] {
             let s = mt.as_str();
             let parsed = MediaType::parse(s).expect("should parse");

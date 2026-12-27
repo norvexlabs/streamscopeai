@@ -38,7 +38,7 @@
     <h3 class="text-sm font-semibold text-(--text-primary)">For every profile</h3>
     <ToggleSetting
       label="Notify on Detection"
-      description="Sends a notification when a check in Observe finds something. What a check in Enforce stops is always notified."
+      description="Sends a notification when a check in Observe finds something. What a check in Block stops is always notified."
       value={flags?.notify_on_detection ?? false}
       save={(v) => set({ notify_on_detection: v })}
     />

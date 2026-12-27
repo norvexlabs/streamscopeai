@@ -55,6 +55,14 @@ export const KINDS: Readonly<Record<KnownKind, KindSpec>> = {
     targetStart: 'model',
     what: (e) => (e.requested_tools.length ? askedFor(e.requested_tools) : finish(e.finish_reason)),
   },
+  decision: {
+    label: m.browse_kind_decision,
+    color: 'var(--chart-5)',
+    icon: 'checkCircle',
+    target: (e) => ({ value: e.target_id ?? null, label: e.target || m.activity_no_model() }),
+    targetStart: 'model',
+    what: () => '',
+  },
   mcp: {
     label: m.activity_kind_mcp,
     color: 'var(--chart-3)',

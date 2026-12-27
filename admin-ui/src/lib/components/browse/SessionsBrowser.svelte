@@ -1,17 +1,17 @@
 <script lang="ts">
   // The session list, on both planes: the console's Sessions page and the
   // portal's. `plane` (`#lib/browse/planes.js`) decides which API answers, the
-  // scope controls and the period default. Expert alerts reach a portal member
-  // only where the profile of each session's workspace shows them — the
-  // server masks them, and the alert filter matches only what it shows.
+  // scope controls and the period default. What experts found reaches a portal
+  // member only where the profile of each session's workspace shows it — the
+  // server masks it, and the level filter matches only what it shows.
   //
   // The list is a tree (`#lib/browse/sessionTree.js`): one row per run of
   // `ssai run`, or per conversation; opening a run lists its conversations, and
-  // opening a conversation its sub-agents. A search, an alert filter or a Linked
+  // opening a conversation its sub-agents. A search, a level or action filter or a Linked
   // choice lists flat — each sub-agent then carries its parent chip.
   import type { RunGroup, SessionRun, SessionSummary } from '#lib/api-types.js';
   import type { BrowsePlane, SessionFilterQuery } from '#lib/browse/planes.js';
-  import { ALERT_LEVELS, LINKAGE_CHOICES, oneOf } from '#lib/filter-values.js';
+  import { LEVELS, LINKAGE_CHOICES, oneOf, yesOrNo } from '#lib/filter-values.js';
   import { aroundRun, aroundSession, canExpand, EXPAND_LIMIT, listLinkage, nests, runKey, unlisted, type Around } from '#lib/browse/sessionTree.js';
   import { activityOfSummary, auditHref, sessionsHref } from '#lib/deeplinks.js';
   import { runLinkWindow } from '#lib/runOrigin.js';
@@ -41,8 +41,11 @@
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import ScopeFilters from '#lib/components/browse/ScopeFilters.svelte';
+  import FindingFilter from '#lib/components/filter/FindingFilter.svelte';
+  import ExpertFilter from '#lib/components/filter/ExpertFilter.svelte';
   import BadgePicker from '#lib/components/filter/BadgePicker.svelte';
   import { sentBadgeFilter } from '#lib/badges.js';
+  import { RESULT_FILTERS } from '#lib/expertResults.js';
   import { FIGURE_SORT_MAX_DAYS, figureSortFits } from '#lib/browse/sort.js';
   import { m } from '#lib/paraglide/messages.js';
 
@@ -68,6 +71,7 @@
   /** A row's key: the run it stands for, else its session. */
   const keyOf = (s: SessionSummary) => runKey(s) ?? s.session_id;
   let apps = $state<Map<string, { name?: string }>>(new Map());
+  let experts = $state<{ id: string; name: string }[]>([]);
   let loading = $state(true);
   // A refresh keeps what is shown; a filter or page change shows the skeleton.
   const view = useRefreshView(() => loading);
@@ -111,7 +115,7 @@
 
   usePeriodicLoad(async () => {
     try {
-      apps = await p.apps();
+      [apps, experts] = await Promise.all([p.apps(), p.experts()]);
     } catch (e) {
       toast.error(extractError(e));
     }
@@ -124,7 +128,10 @@
     const v = filters.values;
     const pv = period.value;
     const { start, end } = pv.kind === 'absolute' ? { start: pv.start, end: pv.end } : daysToDateRange(pv.days);
-    const alertLevel = oneOf(ALERT_LEVELS, v.alert_level);
+    const level = oneOf(LEVELS, v.level);
+    const blocked = yesOrNo(v.blocked);
+    const finds = level || v.blocked || v.expert_id || v.expert_result;
+    const expertResult = oneOf(RESULT_FILTERS, v.expert_result);
     return {
       app_id: v.app_id || undefined,
       model: v.model || undefined,
@@ -133,11 +140,14 @@
       search: shortSearch ? undefined : v.search?.trim() || undefined,
       start,
       end,
-      alert_level: alertLevel,
+      level,
+      blocked,
+      expert_id: v.expert_id || undefined,
+      expert_result: expertResult,
       badges: badgesSent || undefined,
       sort: sortSent,
       run_id: v.run_id?.trim() || undefined,
-      linked: listLinkage(oneOf(LINKAGE_CHOICES, v.linked), shortSearch ? undefined : v.search?.trim() || undefined, alertLevel, v.run_id?.trim()),
+      linked: listLinkage(oneOf(LINKAGE_CHOICES, v.linked), shortSearch ? undefined : v.search?.trim() || undefined, finds || undefined, v.run_id?.trim()),
       limit: pager.limit,
       offset: pager.offset,
     };
@@ -342,15 +352,7 @@
     <FilterField label={m.browse_filter_model()} class="min-w-30">
       <TextInput bind:value={filters.values.model} onkeydown={handleFilterKeydown} placeholder={m.browse_filter_model_placeholder()} />
     </FilterField>
-    <FilterField label={m.browse_filter_alert()} class="min-w-22.5">
-      <SelectInput bind:value={filters.values.alert_level} onchange={applyFilters}>
-        <option value="">{m.browse_all()}</option>
-        <option value="major_or_minor">{m.browse_alert_major_or_minor()}</option>
-        <option value="major">{m.browse_alert_major()}</option>
-        <option value="minor">{m.browse_alert_minor()}</option>
-        <option value="info">{m.browse_alert_info()}</option>
-      </SelectInput>
-    </FilterField>
+    <FindingFilter bind:values={filters.values} onchange={applyFilters} />
     <FilterField label={m.browse_filter_linked()} class="min-w-27.5">
       <SelectInput bind:value={filters.values.linked} onchange={applyFilters}>
         <option value="">{m.browse_all()}</option>
@@ -361,6 +363,7 @@
     </FilterField>
     <!-- The badges a session's LLM turns carried, any of them. -->
     <BadgePicker bind:value={filters.values.badges} surfaces={['llm']} onchange={applyFilters} />
+    <ExpertFilter bind:values={filters.values} {experts} onchange={applyFilters} />
     <FilterField label={m.browse_sort()} class="min-w-32.5">
       <SelectInput
         bind:value={filters.values.sort}
@@ -402,7 +405,7 @@
       </div>
       <!-- A cut search found nothing yet: the notice below says why. -->
       {#if sessions.length === 0 && !pager.scanCut}
-        <EmptyState title={m.browse_sessions_empty_title()} body={m.browse_sessions_empty_body()}>
+        <EmptyState title={filters.values.expert_id || filters.values.expert_result ? m.browse_expert_empty_title() : m.browse_sessions_empty_title()} body={m.browse_sessions_empty_body()}>
           {#snippet icon()}
             <Icon name="chat" size="lg" tone="neutral" />
           {/snippet}

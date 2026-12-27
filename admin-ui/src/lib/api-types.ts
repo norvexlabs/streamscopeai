@@ -73,15 +73,10 @@ export type ConversationResponse = components['schemas']['ConversationResponse']
  * across all events without narrowing. */
 export type ConversationEvent = components['schemas']['ConversationEvent'];
 export type Citation = components['schemas']['Citation'];
-/** Metadata is present on message, tool_call, and media_api_call variants —
- * this guard lets cross-variant scans (e.g. building a turn → metadata map)
- * pull it safely. Dropping `media_api_call` silently loses model/cost/latency
- * for media-only turns in session replay. */
+/** The metadata of an event's turn, whichever event of the turn carries it: its
+ * answer, or its `turn_boundary` when it ended with none (refused, failed). */
 export function eventMetadata(ev: ConversationEvent): components['schemas']['TurnMetadata'] | null {
-  if ((ev.type === 'message' || ev.type === 'tool_call' || ev.type === 'media_api_call') && ev.metadata) {
-    return ev.metadata;
-  }
-  return null;
+  return 'metadata' in ev ? (ev.metadata ?? null) : null;
 }
 /** Raw wire payload — present on most variants. Returns `null` when absent. */
 export function eventRaw(ev: ConversationEvent): unknown {

@@ -539,8 +539,6 @@ async fn advance_cors_origins(
         routes::workspaces::get_limits_overview,
         routes::workspaces::get_loop_guard,
         routes::workspaces::update_loop_guard,
-        routes::access_level::get_level,
-        routes::access_level::set_level,
         routes::personal_keys::list,
         routes::personal_keys::revoke_all,
         routes::workspaces::get_member_effective_limits,
@@ -731,6 +729,8 @@ async fn advance_cors_origins(
         routes::portal::my_sessions,
         routes::portal::my_session_conversation,
         routes::portal::my_session_linked,
+        routes::portal::my_session_findings,
+        routes::portal::my_request_findings,
         routes::activity::my_activity,
         routes::session_export::my_session_export,
         routes::portal::my_audit,
@@ -905,15 +905,13 @@ async fn advance_cors_origins(
         routes::detectors::delete_detector,
         routes::detectors::set_default_detector,
         routes::detectors::test_detector,
-        routes::questions::list_questions,
-        routes::questions::get_question,
-        routes::questions::create_question,
-        routes::questions::update_question,
-        routes::questions::delete_question,
-        routes::questions::test_question,
+        routes::expert_questions::get_expert_settings,
+        routes::expert_questions::update_expert_settings,
+        routes::expert_results::list_expert_results,
+        routes::expert_results::summarize_expert_results,
+        routes::expert_results::list_found_by_experts,
         routes::session_answers::list_session_answers,
         routes::session_answers::summarize_session_answers,
-        routes::session_answers::try_session_question,
         routes::settings::get_db_stats,
         routes::settings::wipe_audit_sessions,
         // Audit
@@ -923,6 +921,9 @@ async fn advance_cors_origins(
         routes::audit::get_tool_definition_blob,
         routes::audit::get_trace,
         routes::audit::get_session,
+        routes::session_flag::update_session,
+        routes::session_flag::list_session_findings,
+        routes::session_flag::list_request_findings,
         routes::audit::get_session_conversation,
         routes::audit::list_sessions,
         routes::audit::get_session_linked,
@@ -1103,14 +1104,6 @@ async fn advance_cors_origins(
         routes::workspaces::MemberLimitDefaults,
         routes::workspaces::WorkspaceLimitsOverview,
         routes::workspaces::WorkspaceLoopGuard,
-        routes::access_level::AccessLevel,
-        routes::access_level::AccessLineKind,
-        routes::access_level::AccessValue,
-        routes::access_level::AccessTargets,
-        routes::access_level::AccessLine,
-        routes::access_level::LevelProfile,
-        routes::access_level::WorkspaceAccessLevel,
-        routes::access_level::SetAccessLevel,
         routes::personal_keys::PersonalKey,
         routes::workspaces::UpdateWorkspaceLoopGuard,
         streamscope_core::config::loop_guard::LoopGuardSettings,
@@ -1765,27 +1758,31 @@ async fn advance_cors_origins(
         routes::detectors::DetectorCredentialState,
         routes::detectors::CreateDetectorRequest,
         routes::detectors::UpdateDetectorRequest,
-        routes::questions::QuestionResponse,
-        routes::questions::QuestionUse,
-        routes::questions::CreateQuestionRequest,
-        routes::questions::UpdateQuestionRequest,
-        routes::questions::QuestionDraft,
-        routes::questions::TestQuestionRequest,
-        routes::questions::TestQuestionResponse,
-        routes::session_answers::QuestionAlert,
-        routes::session_answers::SessionQuestionSettings,
-        routes::session_answers::SessionQuestionResponse,
+        routes::expert_questions::ExpertReads,
+        streamscope_core::audit::FindingLevel,
+        streamscope_core::audit::Signal,
+        routes::expert_questions::ExpertQuestionSettings,
+        routes::expert_questions::ExpertQuestion,
+        routes::expert_questions::ExpertUse,
+        routes::expert_questions::ExpertSettings,
+        routes::expert_questions::UpdateExpertSettingsRequest,
+        routes::expert_results::ExpertResultEntry,
+        routes::expert_results::ExpertNotChecked,
+        routes::expert_results::ExpertCounts,
+        routes::expert_results::ExpertResultsSummary,
+        routes::expert_results::FoundByExperts,
+        audit_store::expert_results::ExpertVerdict,
+        audit_store::expert_results::ExpertResultIs,
+        audit_store::expert_results::ExpertTally,
+        audit_store::expert_results::DecisionExpert,
         routes::session_answers::AnswerStatus,
         routes::session_answers::AnswerCause,
         routes::session_answers::AnswerShare,
         routes::session_answers::SessionAnswer,
         routes::session_answers::SessionAnswersSummary,
         routes::session_answers::WordingSummary,
-        routes::session_answers::TrySessionQuestionRequest,
-        routes::session_answers::SessionQuestionTrial,
         streamscope_core::decision::Answers,
         streamscope_core::decision::ChoiceOption,
-        streamscope_core::guardrail::QuestionTrial,
         streamscope_core::guardrail::ClassifierProbe,
         streamscope_core::guardrail::SampleScores,
         routes::guardrail::GuardrailPolicyResponse,
@@ -1919,7 +1916,12 @@ async fn advance_cors_origins(
         routes::audit::SpawnAnchor,
         routes::audit::LinkedCounts,
         routes::audit::SessionSort,
-        routes::audit::SessionAlertFilter,
+        routes::audit::LevelFilter,
+        routes::session_flag::UpdateSessionRequest,
+        routes::session_flag::SessionFlagSettings,
+        routes::session_flag::SessionFlag,
+        audit_store::findings::Finding,
+        audit_store::findings::FoundBy,
         routes::audit::AuditCacheFilter,
         streamscope_core::audit::ErrorCategory,
         streamscope_core::audit::StoppedCategory,
@@ -1936,7 +1938,8 @@ async fn advance_cors_origins(
         routes::drill::ToolCallsDrill,
         routes::drill::PortalRequestsDrill,
         routes::analytics::ToolDrillDowns,
-        routes::transforms::AlertDrillDowns,
+        routes::transforms::FindingCounts,
+        routes::transforms::FindingDrillDowns,
         routes::analytics::AppInfo,
         // Tool Risk Rules request/response types
         routes::tool_rules::CreateToolRule,
@@ -2000,11 +2003,29 @@ async fn advance_cors_origins(
 )]
 struct ApiDoc;
 
-/// The spec `/api/docs` serves: [`ApiDoc`] minus the routes this deployment
+/// The stack of the thread that builds the API document.
+const API_DOC_STACK: usize = 16 << 20;
+
+/// The whole API document. The derive makes one function of every route and
+/// type, whose frame grows with each (some 2 MB unoptimised, all a runtime's or
+/// a test's thread has), so it is built on a thread of [`API_DOC_STACK`] and
+/// never on the caller's.
+fn api_doc() -> utoipa::openapi::OpenApi {
+    std::thread::Builder::new()
+        .name("api-doc".into())
+        .stack_size(API_DOC_STACK)
+        .spawn(ApiDoc::openapi)
+        .map_or_else(
+            |_| ApiDoc::openapi(),
+            |built| built.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        )
+}
+
+/// The spec `/api/docs` serves: [`api_doc`] minus the routes this deployment
 /// does not mount, so a switched-off surface is absent from the spec as it is
 /// from the router.
 fn published_api_doc() -> utoipa::openapi::OpenApi {
-    let mut doc = ApiDoc::openapi();
+    let mut doc = api_doc();
     if !crate::settings::admin_settings().allow_oidc_claim_exchange {
         doc.paths.paths.remove("/api/v1/auth/oidc-exchange");
     }
@@ -2032,7 +2053,7 @@ fn main() -> anyhow::Result<()> {
     // or not a deployment mounts it, unlike the one `/api/docs` serves — and
     // exits before anything reads the environment.
     if std::env::args().nth(1).as_deref() == Some("--print-openapi") {
-        println!("{}", ApiDoc::openapi().to_json()?);
+        println!("{}", api_doc().to_json()?);
         return Ok(());
     }
     // Size the Tokio runtime canonically (cgroup-aware in K8s; on a shared host

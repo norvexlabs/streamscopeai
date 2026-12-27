@@ -659,6 +659,53 @@ pub enum ConversationEvent {
     },
 }
 
+/// Every copy an event holds of what the guardrail and the experts found: a
+/// reader that must not see one of them takes it out of each.
+#[derive(Default)]
+pub(crate) struct GuardrailCopies<'a> {
+    /// Those shown on the event itself.
+    pub own: Option<&'a mut Vec<streamscope_core::proxy::content::GuardrailStepDiff>>,
+    /// Those of the call's own record.
+    pub call: Option<&'a mut Vec<streamscope_core::proxy::content::GuardrailStepDiff>>,
+    /// The record of the turn the event carries.
+    pub turn: Option<&'a mut streamscope_core::proxy::content::TransformDiff>,
+}
+
+impl TurnMetadata {
+    fn diff_mut(&mut self) -> Option<&mut streamscope_core::proxy::content::TransformDiff> {
+        self.transform_diff.as_mut().map(|j| &mut j.0)
+    }
+}
+
+impl ConversationEvent {
+    pub(crate) fn guardrail_copies(&mut self) -> GuardrailCopies<'_> {
+        match self {
+            Self::Message { guardrails, metadata, .. } => {
+                GuardrailCopies { own: Some(guardrails), turn: metadata.as_mut().and_then(TurnMetadata::diff_mut), call: None }
+            }
+            Self::McpCall { guardrails, transform_diff, .. } => {
+                GuardrailCopies { own: Some(guardrails), call: transform_diff.as_mut().map(|d| &mut d.guardrail_steps), turn: None }
+            }
+            Self::ToolResult { guardrails, .. } | Self::Web { guardrails, .. } | Self::A2aCall { guardrails, .. } => {
+                GuardrailCopies { own: Some(guardrails), ..Default::default() }
+            }
+            Self::ToolCall { metadata, .. } | Self::MediaApiCall { metadata, .. } => {
+                GuardrailCopies { turn: metadata.as_mut().and_then(TurnMetadata::diff_mut), ..Default::default() }
+            }
+            Self::TurnBoundary { metadata, .. } => {
+                GuardrailCopies { turn: metadata.as_deref_mut().and_then(TurnMetadata::diff_mut), ..Default::default() }
+            }
+            Self::SystemPrompt { .. }
+            | Self::Compaction { .. }
+            | Self::ContextReset { .. }
+            | Self::TimeGap { .. }
+            | Self::ToolsChanged { .. }
+            | Self::Media { .. }
+            | Self::FrameworkReminder { .. } => GuardrailCopies::default(),
+        }
+    }
+}
+
 /// How the message that stands for a turn that did not build begins.
 pub(crate) const UNRENDERED_TURN: &str = "[corrupt turn ";
 

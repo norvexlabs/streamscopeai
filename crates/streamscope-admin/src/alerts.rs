@@ -545,7 +545,7 @@ enum GuardrailAlarm {
     Injection,
     /// Sensitive-data (PII) detections.
     Pii,
-    /// What a question of the organisation's own found.
+    /// What the organisation's experts found while requests passed.
     Policy,
 }
 
@@ -569,7 +569,7 @@ impl GuardrailAlarm {
         match self {
             GuardrailAlarm::Injection => "Prompt-injection detected",
             GuardrailAlarm::Pii => "Sensitive data (PII) detected",
-            GuardrailAlarm::Policy => "Policy violation detected",
+            GuardrailAlarm::Policy => "Experts found something",
         }
     }
 
@@ -578,7 +578,7 @@ impl GuardrailAlarm {
         match self {
             GuardrailAlarm::Injection => "prompt-injection",
             GuardrailAlarm::Pii => "PII",
-            GuardrailAlarm::Policy => "policy violation",
+            GuardrailAlarm::Policy => "expert",
         }
     }
 
@@ -587,9 +587,22 @@ impl GuardrailAlarm {
         match self {
             GuardrailAlarm::Injection => "guardrail_detection",
             GuardrailAlarm::Pii => "pii_detection",
-            GuardrailAlarm::Policy => "policy_detection",
+            GuardrailAlarm::Policy => "expert_detection",
         }
     }
+}
+
+/// The detections of `cats` since `since`, and the latest row that carries one of
+/// them: what the notification opens is of the category it names.
+async fn detected_by_guardrail(
+    conn: &mut crate::db::tenant::Scoped,
+    tenant_id: Uuid,
+    since: DateTime<Utc>,
+    cats: &[&'static str],
+) -> sqlx::Result<(crate::audit_store::guardrail::Detections, Option<Uuid>)> {
+    let found = crate::audit_store::guardrail::detection_counts(conn, tenant_id, since, cats).await?;
+    let latest = crate::audit_store::guardrail::latest_detection(conn, tenant_id, since, cats).await?;
+    Ok((found, latest))
 }
 
 /// Emit one category-scoped guardrail-detection notification (see
@@ -611,8 +624,12 @@ async fn emit_guardrail_alarm(
     let noun = alarm.noun();
 
     // Counts since the day boundary.
-    let found = match crate::audit_store::guardrail::detection_counts(db.conn(), tenant_id, day_start, cats).await {
-        Ok(found) => found,
+    let counted = match alarm {
+        GuardrailAlarm::Policy => crate::audit_store::expert_results::detected(db.conn(), tenant_id, day_start).await,
+        _ => detected_by_guardrail(db.conn(), tenant_id, day_start, cats).await,
+    };
+    let (found, target_id) = match counted {
+        Ok(counted) => counted,
         Err(e) => {
             tracing::warn!(tenant_id = %tenant_id, "alert: guardrail detection query failed: {e}");
             return;
@@ -622,16 +639,6 @@ async fn emit_guardrail_alarm(
     if total == 0 {
         return;
     }
-
-    // Deep-link target: the most-recent flagged row OF THIS CATEGORY of any
-    // kind, so the notification focuses the exact audit row (a
-    // `request_id` deep-link bypasses the /audit period window) and the row's
-    // category matches the notification's title.
-    let target_id: Option<Uuid> =
-        crate::audit_store::guardrail::latest_detection(db.conn(), tenant_id, day_start, cats)
-            .await
-            .ok()
-            .flatten();
 
     let dedup_key = format!("{}:{}", alarm.dedup_prefix(), day_start.timestamp());
     let breakdown = match (found.requests > 0, found.calls > 0) {
@@ -643,9 +650,9 @@ async fn emit_guardrail_alarm(
         (false, _) => format!("{total} {noun} detection(s) in tool and agent calls today"),
     };
     let summary = if found.blocked > 0 {
-        format!("{breakdown} ({} withheld). Review the guardrail audit trail.", found.blocked)
+        format!("{breakdown} ({} withheld). Review the audit log.", found.blocked)
     } else {
-        format!("{breakdown}. Review the guardrail audit trail.")
+        format!("{breakdown}. Review the audit log.")
     };
     let n = NewNotification {
         workspace_id: None,

@@ -19,9 +19,11 @@
   // handed to the title (`toTitle`).
   import type { Snippet } from 'svelte';
   import type { IconName, Tone } from '#lib/icons.js';
-  import type { AlertLine, Spend } from '#lib/formatters.js';
+  import type { Spend } from '#lib/formatters.js';
   import { formatSpend, formatTimeAgo, formatTokens } from '#lib/formatters.js';
   import { m } from '#lib/paraglide/messages.js';
+  import { ABOVE_COVER, COVER, coverLink } from '#lib/coverLink.js';
+  import ExploreLink from '#lib/components/activity/ExploreLink.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import IconTile from '#lib/components/IconTile.svelte';
 
@@ -33,11 +35,11 @@
     href?: string;
     /** What the row holds, shown under it. */
     expand?: { open: boolean; toggle: () => void; label: string };
-    alert?: AlertLine;
     turns: number;
     tokens: number;
     tokensTitle?: string;
-    /** `null`: booked in more than one currency; absent: not priced. */
+    /** `null`: booked in more than one currency; absent: no price is known, and
+     *  the place stays empty. */
     spend: Spend | null | undefined;
     at: string;
     /** The activity explorer around it; `null` leaves its place empty, absent has none. */
@@ -46,23 +48,13 @@
     meta: Snippet;
   }
 
-  let { icon, tone, title, href, expand, alert, turns, tokens, tokensTitle, spend, at, explore, meta }: Props = $props();
+  let { icon, tone, title, href, expand, turns, tokens, tokensTitle, spend, at, explore, meta }: Props = $props();
 
-  const cover = 'line-clamp-2 text-left @2xl:line-clamp-1 text-sm text-(--text-primary) after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-(--accent)';
+  const cover = `line-clamp-2 text-left @2xl:line-clamp-1 text-sm text-(--text-primary) ${COVER}`;
   const NONE = '–';
-  const hinted = '**:[[title]]:relative **:[[title]]:z-10';
-
-  function toTitle(row: HTMLElement) {
-    const click = (e: MouseEvent) => {
-      if (!(e.target instanceof Element) || e.target.closest('a, button')) return;
-      row.querySelector('[data-cover]')?.dispatchEvent(new MouseEvent('click', e));
-    };
-    row.addEventListener('click', click);
-    return () => row.removeEventListener('click', click);
-  }
 </script>
 
-<div {@attach toTitle} class="relative flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-(--bg-elevated)">
+<div {@attach coverLink} class="relative flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-(--bg-elevated)">
   <span class="w-5 shrink-0">
     {#if expand && href}
       <button
@@ -86,28 +78,21 @@
     {:else}
       <button type="button" class={cover} data-cover aria-expanded={expand?.open} title={expand?.label} onclick={expand?.toggle}>{title}</button>
     {/if}
-    {#if alert}
-      <p class="line-clamp-1 text-xs {alert.level === 'major' ? 'text-(--error)' : alert.level === 'minor' ? 'text-(--warning-text)' : 'text-(--text-secondary)'}">{alert.text}</p>
-    {/if}
-    <div class="{hinted} mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-(--text-secondary)">
+    <div class="{ABOVE_COVER} mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-(--text-secondary)">
       {@render meta()}
     </div>
   </div>
-  <div class="{hinted} flex shrink-0 items-center gap-3 text-sm tabular-nums text-(--text-primary)">
+  <div class="{ABOVE_COVER} flex shrink-0 items-center gap-3 text-sm tabular-nums text-(--text-primary)">
     <span class={COL.turns}>{turns > 0 ? turns.toLocaleString() : NONE}</span>
     <span class={COL.tokens} title={tokensTitle}>{tokens > 0 ? formatTokens(tokens) : NONE}</span>
-    <span class={COL.cost} title={spend === null ? m.spend_not_stated_hint() : undefined}>
-      {spend === undefined ? NONE : formatSpend(spend, m.spend_not_stated_short)}
-    </span>
+    {#if spend === undefined}
+      <span class={COL.cost}></span>
+    {:else}
+      <span class={COL.cost} title={spend === null ? m.spend_not_stated_hint() : undefined}>{formatSpend(spend, m.spend_not_stated_short)}</span>
+    {/if}
     <span class="{COL.last} text-xs text-(--text-secondary)">{formatTimeAgo(at)}</span>
     {#if explore !== undefined}
-      <span class={COL.explore}>
-        {#if explore}
-          <a href={explore} class="flex justify-center rounded-sm p-1 hover:bg-(--bg-secondary)" title={m.activity_open()} aria-label={m.activity_open()} data-testid="session-row-explore">
-            <Icon name="compass" size="sm" tone="neutral" />
-          </a>
-        {/if}
-      </span>
+      <ExploreLink href={explore} />
     {/if}
   </div>
 </div>

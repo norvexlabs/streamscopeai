@@ -150,7 +150,7 @@ fn apply_rewrites(
 /// forwarded body.
 pub async fn screen_request(
     settings: &GuardrailSettings,
-    reader: Reader,
+    reader: &Reader,
     slots: &mut [PartsSlot],
     texts: &mut [TextSlot],
     agent_slug: &str,
@@ -172,7 +172,7 @@ pub async fn screen_request(
 /// path — the bytes are gone; the verdict can only be recorded.
 pub async fn screen_reply(
     settings: &GuardrailSettings,
-    reader: Reader,
+    reader: &Reader,
     slots: &mut [PartsSlot],
     texts: &mut [TextSlot],
     agent_slug: &str,
@@ -196,7 +196,7 @@ async fn screen(
     read_surface: GuardrailSurface,
     pii: Option<PiiCheck>,
     pii_surface: GuardrailSurface,
-    reader: Reader,
+    reader: &Reader,
     slots: &mut [PartsSlot],
     texts: &mut [TextSlot],
     agent_slug: &str,
@@ -306,7 +306,7 @@ pub fn incomplete_capture(agent_slug: &str) -> GuardrailOutcome {
         steps: vec![GuardrailStepDiff {
             call_id: None,
             detector: None,
-            question: None,
+            expert: None,
             tool_use_id: String::new(),
             name: "guardrail:classifier".to_string(),
             phase: streamscope_core::audit::Phase::Response,
@@ -400,7 +400,7 @@ mod tests {
         let mut t = Vec::new();
         // No detector ⇒ no injection check; the PII one, on by
         // default, scans the request but finds nothing in this prose.
-        let out = screen_request(&settings, Reader { tenant: uuid::Uuid::nil(), user: uuid::Uuid::nil() }, &mut s, &mut t, "agent-x").await;
+        let out = screen_request(&settings, &Reader::new(uuid::Uuid::nil(), uuid::Uuid::nil()), &mut s, &mut t, "agent-x").await;
         assert!(out.badges.is_empty());
         assert!(out.steps.is_empty());
         assert!(!out.modified);
@@ -426,7 +426,7 @@ mod tests {
             };
             GuardrailSettings::resolve(&Default::default(), &settle(Some(&own), None, Place::Standalone), &Default::default())
         };
-        let reader = Reader { tenant: uuid::Uuid::nil(), user: uuid::Uuid::nil() };
+        let reader = Reader::new(uuid::Uuid::nil(), uuid::Uuid::nil());
         for (at, enforce_allowed, found, masked) in [
             (Checkpoint::AgentContent, true, true, true),
             (Checkpoint::AgentContent, false, true, false),
@@ -434,7 +434,7 @@ mod tests {
         ] {
             let settings = with(at);
             let mut s = slots("write to jane.doe@example.com");
-            let out = screen_reply(&settings, reader, &mut s, &mut Vec::new(), "agent-x", enforce_allowed).await;
+            let out = screen_reply(&settings, &reader, &mut s, &mut Vec::new(), "agent-x", enforce_allowed).await;
             assert_eq!((screens_reply(&settings), !out.steps.is_empty()), (found, found), "{at:?}");
             assert_eq!(out.modified, masked, "{at:?} {enforce_allowed}");
             assert_eq!(domain::slots_text(&s).contains("REDACTED"), masked, "{at:?} {enforce_allowed}");

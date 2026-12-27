@@ -11,6 +11,7 @@
   import { adminApi } from '#lib/api-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
   import { guardUnsaved } from '#lib/draft.svelte.js';
+  import { expertName } from '#lib/expertQuestions.js';
   import { toast } from '#lib/toast.svelte.js';
   import { thref } from '#lib/tenant.js';
   import { KeyedContent } from '#lib/keyedContent.svelte.js';
@@ -34,7 +35,7 @@
   const slug = $derived(page.params.slug ?? '');
   const layered = $derived(!isDefault && !standalone);
 
-  type Content = { destinations: Destination[]; experts: string[]; inherited: ExportRule[]; saved: ExportRule[] };
+  type Content = { destinations: Destination[]; experts: { value: string; label: string }[]; inherited: ExportRule[]; saved: ExportRule[] };
   const shown = new KeyedContent<Content>();
   const content = $derived(shown.value);
   let rules = $state<ExportRule[]>([]);
@@ -66,7 +67,7 @@
       const inherited = base ? await rulesOf(base.id) : [];
       if (!shown.isCurrent(visit)) return;
       rules = structuredClone(saved);
-      shown.land(visit, { destinations, experts: experts.map((e) => e.axis).sort(), inherited, saved });
+      shown.land(visit, { destinations, experts: experts.map((e) => ({ value: e.axis, label: expertName(e) })).sort((a, b) => a.label.localeCompare(b.label)), inherited, saved });
     } catch (e: unknown) {
       if (visit === shown.visit) loadError = e instanceof Error ? e.message : String(e);
     }
@@ -192,7 +193,7 @@
                 </SelectInput>
               </FormField>
               <FormField label="Experts" help="None chosen: every expert.">
-                <ChipMultiSelect options={content.experts.map((e) => ({ value: e, label: e }))} disabled={saving}
+                <ChipMultiSelect options={content.experts} disabled={saving}
                   bind:selected={() => t.experts ?? [], (v) => edit(i, { ...rule, trigger: { ...t, experts: v } })} />
               </FormField>
             {:else if t.type === 'guardrail'}

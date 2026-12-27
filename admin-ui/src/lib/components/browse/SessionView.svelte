@@ -3,9 +3,8 @@
   // the portal's render this one component through `plane`
   // (`#lib/browse/planes.js`). The portal reads within the workspace named by
   // `?workspace_id` (a teammate's session in a sharing workspace); the server
-  // re-checks sharing and membership, and sends a member a session's expert
-  // findings only where its workspace's profile shows them — otherwise the
-  // alert chips and banner below render nothing.
+  // re-checks sharing and membership, and sends a member what experts found
+  // only where the workspace's profile shows it.
   import FormError from '#lib/components/forms/FormError.svelte';
   import { onMount, tick, untrack } from 'svelte';
   import { page } from '$app/state';
@@ -18,8 +17,8 @@
   import { toast } from '#lib/toast.svelte.js';
   import { onRefresh } from '#lib/hooks.svelte.js';
   import { scopeHref } from '#lib/tenant.js';
-  import { sessionsHref } from '#lib/deeplinks.js';
-  import { formatDateTime, formatDuration, formatTimeSpan, formatTokens, formatSpend, formatTimeAgo, parseAlertLines } from '#lib/formatters.js';
+  import { requestHref, sessionsHref } from '#lib/deeplinks.js';
+  import { formatDateTime, formatDuration, formatTimeSpan, formatTokens, formatSpend, formatTimeAgo } from '#lib/formatters.js';
   import { setPortalWorkspace, setSelfScoped, sessionHref } from '#lib/selfScoped.js';
   import SegmentedControl from '#lib/components/forms/SegmentedControl.svelte';
   import Copyable from '#lib/components/Copyable.svelte';
@@ -28,15 +27,22 @@
   import { linkageTag, linkBackLabel, linkEvidenceLabel, linkedSessionLabel } from '#lib/colormaps/linkage.js';
   import ConversationView from '#lib/components/ConversationView.svelte';
   import SessionAnswers from '#lib/components/experts/SessionAnswers.svelte';
-  import type { SessionAnswer } from '#lib/sessionQuestions.js';
-  import SessionAlertBanner from '#lib/components/SessionAlertBanner.svelte';
+  import FindingsList from '#lib/components/findings/FindingsList.svelte';
+  import SessionFlagModal from '#lib/components/findings/SessionFlagModal.svelte';
+  import SignalBadge from '#lib/components/findings/SignalBadge.svelte';
+  import type { Finding } from '#lib/findings.js';
+  import type { SessionAnswer } from '#lib/expertResults.js';
+  import IssueLevel from '#lib/components/findings/IssueLevel.svelte';
   import SessionLinkList from '#lib/components/SessionLinkList.svelte';
+  import ViewHead from '#lib/components/browse/ViewHead.svelte';
   import SandboxTag from '#lib/components/browse/SandboxTag.svelte';
   import SessionBadges from '#lib/components/browse/SessionBadges.svelte';
   import DiffPanel, { type DiffDetail } from '#lib/components/browse/DiffPanel.svelte';
   import SessionExportModal from '#lib/components/SessionExportModal.svelte';
   import ExportSendPanel from '#lib/components/export/ExportSendPanel.svelte';
+  import { pageHidden } from '#lib/portalPages.svelte.js';
   import { m } from '#lib/paraglide/messages.js';
+  import { pointAt, SPOTS, spotOf } from '#lib/pointAt.js';
 
   type WebAuditLogEntry = components['schemas']['WebAuditLogEntry'];
 
@@ -77,6 +83,16 @@
   let placedInline = $state(new Set<string>());
   let sessionIssues = $state<CrossSessionIssue[]>([]);
   let answers = $state<SessionAnswer[]>([]);
+  // A cost of zero because no price is known is not a cost of zero.
+  const unpriced = $derived(conversation?.summary.spend?.amount === 0 && conversation.badge_codes.includes('unpriced'));
+  let findings = $state<Finding[]>([]);
+  let moreFindings = $state(false);
+  /** Reads that failed: said, never shown as "nothing". */
+  let findingsUnread = $state(false);
+  let findingsRead = $state(false);
+  let answersUnread = $state(false);
+  let flagging = $state(false);
+  const canFlag = $derived(p.flags && page.data.user?.role !== 'read_only');
   let loading = $state(true);
   let error = $state('');
   let renderMode = $state<'rendered' | 'raw'>('rendered');
@@ -149,12 +165,17 @@
     });
   });
 
-  // Once loaded, and at each other request; a refresh moves nothing. The box
-  // alone scrolls, never the page around it.
+  /** The request whose row is marked: the one open beside this view, or the one
+   *  a link to this page names. */
+  const shownRequest = $derived(currentRequest ?? (onopen ? undefined : (page.url.searchParams.get('request') ?? undefined)));
+
+  // Once loaded, and at each other request; a refresh moves nothing. Beside
+  // another view the box alone scrolls, never the page around it.
   $effect(() => {
-    const [id, box] = [currentRequest, scroller];
-    if (!id || !box || loading) return;
+    const [id, box] = [shownRequest, scroller];
+    if (!id || loading) return;
     void tick().then(() => {
+      if (!box) return void goToRequest(id);
       const row = box.querySelector(`[data-requests~="${CSS.escape(id)}"]`);
       if (row) box.scrollTop += row.getBoundingClientRect().top - box.getBoundingClientRect().top - 12;
     });
@@ -182,14 +203,20 @@
       linkedData = null;
       sessionIssues = [];
       answers = [];
+      findings = [];
+      moreFindings = false;
+      findingsUnread = false;
+      findingsRead = false;
+      answersUnread = false;
     }
     const ws = viewedWorkspace();
     try {
-      const [convRes, linkedRes, issuesRes, answersRes] = await Promise.all([
+      const [convRes, linkedRes, issuesRes, answersRes, findingsRes] = await Promise.all([
         p.conversation(sessionId, ws),
         p.linked(sessionId, ws).then((r) => r.data ?? null).catch(() => null),
         p.issues(sessionId).catch(() => null),
         p.answers(sessionId).catch(() => null),
+        p.findings({ session: sessionId }, ws).then((r) => r.data ?? null).catch(() => null),
       ]);
       if (gen !== loadGen) return;
       if (convRes.error) {
@@ -206,6 +233,13 @@
       if (linkedRes || !reload) linkedData = linkedRes;
       if (issuesRes || !reload) sessionIssues = issuesRes ?? [];
       if (answersRes || !reload) answers = answersRes ?? [];
+      if (findingsRes || !reload) {
+        findings = findingsRes?.items ?? [];
+        moreFindings = findingsRes?.has_more ?? false;
+      }
+      findingsUnread = findingsRes === null;
+      findingsRead = findingsRes !== null;
+      answersUnread = answersRes === null;
     } catch (e: unknown) {
       if (gen !== loadGen) return;
       const message = extractError(e, m.browse_session_err_load());
@@ -216,6 +250,27 @@
     }
   }
 
+  const TURN = '[id^="turn-"]';
+
+  /** To what was found in one request (`f`), else to the request: `false` when it
+   *  is not in the conversation. */
+  function goToRequest(id: string, f?: Finding): boolean {
+    const head = document.querySelector<HTMLElement>(`[data-requests~="${CSS.escape(id)}"]`);
+    // A call to a tool or an agent has its own box: that is the place.
+    if (!f || !head?.matches(TURN)) return pointAt(head);
+    // A turn goes on to the next one, past the calls it made.
+    const all = [...document.querySelectorAll<HTMLElement>(`${TURN}, ${SPOTS}`)];
+    const from = all.indexOf(head) + 1;
+    const next = all.findIndex((e, i) => i >= from && e.matches(TURN));
+    return pointAt(spotOf(all.slice(from, next < 0 ? undefined : next), f) ?? head);
+  }
+
+  const goToFinding = (f: Finding): boolean => f.request_id !== null && goToRequest(f.request_id, f);
+  const findingHref = (f: Finding): string | null =>
+    f.request_id === null || pageHidden('requests', page.data)
+      ? null
+      : scopeHref(slug, page.url.pathname, requestHref(f.request_id, viewedWorkspace()));
+
   function setRenderMode(mode: 'rendered' | 'raw') {
     renderMode = mode;
     try {
@@ -224,31 +279,16 @@
       // No storage: the choice lasts the visit.
     }
   }
-
-  const alertTone = (level: string | null | undefined) =>
-    level === 'major'
-      ? 'bg-(--error-bg) text-(--error) border border-(--error)/30'
-      : level === 'minor'
-        ? 'bg-(--warning-bg) text-(--warning) border border-(--warning-border)'
-        : 'bg-(--tag-neutral-bg) text-(--tag-neutral-text) border border-(--border)';
-  const alertMark = (level: string | null | undefined) => (level === 'major' ? '!!' : level === 'minor' ? '!' : '·');
 </script>
 
 <div>
   <div class="card mb-6 overflow-hidden">
-    <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-5 py-3 border-b border-(--border) bg-(--bg-secondary)/50">
-      <div class="flex items-center gap-3 min-w-0">
-        {#if !onopen}
-          <a href={sessionsList} aria-label={m.browse_session_back()} class="text-(--text-secondary) hover:text-(--text-primary) transition-colors shrink-0">
-            <Icon name="arrowLeft" tone="neutral" />
-          </a>
-        {/if}
-        <h2 class="text-lg font-bold shrink-0">{m.browse_session_title()}</h2>
+    <ViewHead title={m.browse_session_title()} back={onopen ? undefined : { href: sessionsList, label: m.browse_session_back() }}>
         <span class="text-xs text-(--text-secondary)">
           <Copyable value={sessionId} label={`${sessionId.substring(0, 8)}...`} />
         </span>
-      </div>
-      <div class="flex flex-wrap items-center gap-2 ml-auto">
+        <SignalBadge signal={conversation?.finding} />
+        {#snippet actions()}
         <label class="flex items-center gap-1.5 text-xs text-(--text-secondary) cursor-pointer select-none">
           <input type="checkbox" bind:checked={showPrior} class="rounded-sm border-(--border) bg-(--bg-secondary)" />
           {m.browse_session_prior_context()}
@@ -271,6 +311,18 @@
             { value: 'rendered', label: m.browse_session_rendered() },
             { value: 'raw', label: m.browse_session_raw() },
           ]} />
+        {#if canFlag && conversation}
+          <button
+            type="button"
+            onclick={() => (flagging = true)}
+            class="inline-flex items-center gap-1.5 rounded-lg border border-(--border) px-2.5 py-1 text-xs text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors"
+            title={conversation.flag ? 'Change or remove your organization’s flag' : 'Say that this session needs a look'}
+            data-testid="session-flag-button"
+          >
+            <Icon name="bell" size="sm" tone="neutral" />
+            {conversation.flag ? 'Flagged' : 'Flag'}
+          </button>
+        {/if}
         {#if exportAllowed}
           <button
             type="button"
@@ -282,8 +334,8 @@
             {m.session_export_button()}
           </button>
         {/if}
-      </div>
-    </div>
+        {/snippet}
+    </ViewHead>
 
     {#if conversation}
       <div class="px-5 py-3">
@@ -319,7 +371,11 @@
             {m.browse_session_turns({ count: conversation.summary.total_turns })}
           </span>
           <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-(--bg-primary) text-xs">
-            <span class="text-(--text-primary) font-medium font-mono">{formatSpend(conversation.summary.spend)}</span>
+            {#if unpriced}
+              <span class="text-(--text-secondary)" title={m.badge_help_unpriced()}>{m.cost_unpriced()}</span>
+            {:else}
+              <span class="text-(--text-primary) font-medium font-mono">{formatSpend(conversation.summary.spend)}</span>
+            {/if}
           </span>
           <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-(--bg-primary) text-xs text-(--text-secondary)">
             {m.browse_session_tokens({ count: formatTokens(conversation.summary.total_tokens) })}{#if conversation.summary.total_input_tokens || conversation.summary.total_output_tokens}
@@ -348,29 +404,18 @@
             {/if}
             <span class="text-(--text-primary) font-medium">{formatDuration(conversation.summary.duration_ms)}</span>
           </span>
-
-          <!-- Expert alert chips, beside the figures. -->
-          {#if conversation.alert_level}
-            {const alerts = $derived(parseAlertLines(conversation.alert_note, conversation.alert_level))}
-            {#each alerts as alert, i (i)}
-              <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold {alertTone(alert.level)}">
-                {alertMark(alert.level)} {alert.axis || alert.level}
-              </span>
-            {:else}
-              <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold {alertTone(conversation.alert_level)}">
-                {alertMark(conversation.alert_level)} {conversation.alert_level}
-              </span>
-            {/each}
-          {/if}
         </div>
       </div>
     {/if}
   </div>
 
-  <!-- The session-level expert signal, stated once. -->
-  <SessionAlertBanner level={conversation?.alert_level} note={conversation?.alert_note} />
+  <FindingsList {findings} failed={findingsUnread && !!conversation} gone={findingsRead && !!conversation?.finding} more={moreFindings} ongo={goToFinding} hrefOf={findingHref} class="mb-4" />
 
-  <SessionAnswers {answers} />
+  {#if answersUnread}
+    <FormError class="mb-4" message="What the experts said of the whole session could not be read. Reload the page to try again." />
+  {:else}
+    <SessionAnswers {answers} />
+  {/if}
 
   {#if conversation?.link}
     {const link = $derived(conversation.link)}
@@ -431,7 +476,7 @@
       <div class="space-y-2">
         {#each sessionIssues as issue (issue.id)}
           <div class="flex items-start gap-2.5">
-            <span class="shrink-0 mt-0.5 px-1.5 py-0.5 text-[10px] font-semibold rounded uppercase {alertTone(issue.level)}">{issue.axis ?? issue.level ?? 'issue'}</span>
+            <IssueLevel {issue} />
             <div class="flex-1 min-w-0">
               <p class="text-sm text-(--text-primary)">{issue.note}</p>
               <div class="mt-1">
@@ -468,11 +513,12 @@
       {renderMode}
       {viewMode}
       {showPrior}
-      {currentRequest}
+      currentRequest={shownRequest}
       selfScoped={p.portal}
       ondiff={(d) => (diff = d)}
       webSearches={webSearchesByRequest}
       onLoadWeb={loadWebCalls}
+      {findings}
     />
 
     <div class="card max-w-full mt-6 px-6 py-3">
@@ -492,7 +538,7 @@
         {#if (conversation.summary.total_reasoning_tokens ?? 0) > 0}
           <div><span class="text-(--text-secondary)">{m.browse_session_sum_reasoning()} </span><span class="font-mono text-(--text-primary)">{formatTokens(conversation.summary.total_reasoning_tokens)}</span></div>
         {/if}
-        <div><span class="text-(--text-secondary)">{m.browse_session_sum_cost()} </span><span class="font-mono text-(--text-primary)">{formatSpend(conversation.summary.spend)}</span></div>
+        <div><span class="text-(--text-secondary)">{m.browse_session_sum_cost()} </span>{#if unpriced}<span class="text-(--text-secondary)" title={m.badge_help_unpriced()}>{m.cost_unpriced()}</span>{:else}<span class="font-mono text-(--text-primary)">{formatSpend(conversation.summary.spend)}</span>{/if}</div>
         <div><span class="text-(--text-secondary)">{m.browse_session_sum_duration()} </span><span class="font-mono text-(--text-primary)">{formatDuration(conversation.summary.duration_ms)}</span></div>
       </div>
     </div>
@@ -547,6 +593,10 @@
 </div>
 
 <DiffPanel {diff} onclose={() => (diff = null)} />
+
+{#if flagging && conversation}
+  <SessionFlagModal {sessionId} flag={conversation.flag ?? null} onclose={() => (flagging = false)} onsaved={() => loadConversation(true)} />
+{/if}
 
 {#if exporting}
   <SessionExportModal

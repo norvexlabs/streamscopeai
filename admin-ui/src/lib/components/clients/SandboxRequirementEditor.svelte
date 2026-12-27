@@ -109,7 +109,7 @@
 <ConfirmDialog
   open={confirming}
   title="Refuse requests from outside the sandbox"
-  message="In the workspaces on this profile, the gateway refuses a person's request unless it comes from `ssai run` in a sandbox, and any app that sends each person's own sign-in. Observe first: when no request is marked “Outside the sandbox” any more, nobody is cut off."
+  message="In the workspaces on this profile, the gateway refuses a person's request unless it comes from ssai run in a sandbox, and any app that sends each person's own sign-in. Observe first: when the filter “Outside a sandbox” of the Audit Log lists no request of a person any more, nobody is cut off."
   confirmLabel="Enforce"
   destructive
   onconfirm={() => {

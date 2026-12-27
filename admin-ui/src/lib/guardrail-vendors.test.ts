@@ -9,7 +9,6 @@ describe('isVendor', () => {
     expect(isVendor('aws_bedrock_guardrails')).toBe(true);
     expect(isVendor('guardrail_check')).toBe(false);
     expect(isVendor('openai_moderations')).toBe(false);
-    expect(isVendor('decision')).toBe(false);
   });
 });
 
@@ -22,11 +21,6 @@ describe('credentialBody', () => {
   it('never sends a credential for a self-hosted classifier', () => {
     expect(credentialBody('guardrail_check', { ...empty, apiKey: 'k' }, false)).toBeUndefined();
     expect(credentialBody('openai_moderations', { ...empty, apiKey: 'k' }, false)).toBeUndefined();
-  });
-
-  it('sends a key a decision model asks for, and nothing without one', () => {
-    expect(credentialBody('decision', { ...empty, apiKey: ' k ', projectId: 'p' }, false)).toEqual({ api_key: 'k' });
-    expect(credentialBody('decision', empty, false)).toBeUndefined();
   });
 
   it('clears on request, also once back on a self-hosted classifier', () => {

@@ -767,7 +767,7 @@ async fn run_cluster_group_turn(
 
                             // Write single-session outlier alerts immediately.
                             for (sid, level, note) in &res.alerts {
-                                write_session_alert(pool, tenant_id, sid, &axis, level, note)
+                                write_session_alert(pool, tenant_id, sid, &axis, level, note, None)
                                     .await;
                             }
 
@@ -821,7 +821,7 @@ async fn run_cluster_group_turn(
                 tracing::error!(
                     key_id = %key_id,
                     app_id,
-                    "cluster analysis held, the judge model is unavailable: {e}"
+                    "cluster analysis held, the LLM of the experts is unavailable: {e}"
                 );
                 run.model_unavailable = model_unavailable(&e).map(str::to_string);
                 run.refused_through = run.refused_through.or(cluster_last_at);
@@ -1273,7 +1273,13 @@ pub async fn run_analysis_cycle(
             })
         })
         .collect();
-    session_questions::run(pool, tenant_id, cooldown, askers).await;
+    let gateway = streamscope_core::proxy::decide::Gateway {
+        client,
+        url: &config.proxy_url,
+        key: &config.api_key,
+        app_id: &config.app_id,
+    };
+    session_questions::run(pool, tenant_id, cooldown, &gateway, askers).await;
 
     for input in &mut inputs {
         let key = (profiles[input.profile_idx].id, experts[input.expert_idx].id);
@@ -1519,14 +1525,14 @@ async fn notify_model_unavailable(
         Some(profile) => format!(
             "Expert profile {profile} is waiting: {model} answered not found. It is not granted \
              to the Agent workspace, its route is gone, or its provider refused it. No session \
-             is skipped: analysis resumes once it can be called or another judge model is \
+             is skipped: analysis resumes once it can be called or another LLM is \
              chosen. If one session's request is what the provider refuses, restart that \
              profile's analysis from just after it.{refused}"
         ),
         None => format!(
             "Tool inventory analysis could not run: {model} answered not found. It is not \
              granted to the Agent workspace, its route is gone, or its provider refused it. It \
-             runs again once it can be called or another judge model is chosen."
+             runs again once it can be called or another LLM is chosen."
         ),
     };
     let Ok(mut db) = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await else {
@@ -1544,7 +1550,7 @@ async fn notify_model_unavailable(
                 profile.unwrap_or_default(),
                 wait.position.map_or_else(String::new, |at| at.key.to_string()),
             ),
-            title: "Expert analysis is paused: its judge model is unavailable".to_string(),
+            title: "Expert analysis is paused: the LLM of the experts is unavailable".to_string(),
             summary,
             target_kind: Some("agent_experts"),
             target_id: None,
@@ -3708,8 +3714,9 @@ fn render_spend(spend: Option<crate::routes::SpendTotal>, decimals: usize) -> St
     }
 }
 
-/// Write a session alert via `sessions.alert_level` / `alert_expert_axis` /
-/// `alert_note` — the one place an alert is stored. A note already held word for
+/// Write a session alert: its text (`sessions.alert_level` / `alert_expert_axis` /
+/// `alert_note`), and what it finds (`findings::keep_afterwards`), which an `info`
+/// remark is not. `score`: that of an expert that gives one, and its limit. A note already held word for
 /// word (each starts a line with its `[axis:level]` tag) adds nothing: a session analyzed again by a model saying the same
 /// thing. Anything else is appended, because a differently worded note may be a
 /// different finding.
@@ -3720,6 +3727,7 @@ async fn write_session_alert(
     axis: &str,
     level: &str,
     note: &str,
+    score: Option<(f32, f32)>,
 ) {
     let Ok(sid) = uuid::Uuid::parse_str(session_id) else {
         return;
@@ -3729,13 +3737,21 @@ async fn write_session_alert(
         return;
     };
 
-    // The audit list reads the alert from the session (`session_alert` on each
-    // of its LLM rows): audit rows are facts and are never rewritten here.
+    use crate::audit_store::findings::{NewFinding, keep_afterwards};
+    use streamscope_core::audit::FindingLevel;
+
     let prefixed_note = format!("[{axis}:{level}] {note}");
     // Severity ordering: major > minor > info. A lower-severity write must
     // never overwrite a higher-severity existing level on the same session.
     let stored: Result<(), sqlx::Error> = async {
         let mut tx = db.conn().begin().await?;
+        if sqlx::query("SELECT 1 FROM sessions WHERE session_id = $1 FOR UPDATE").bind(sid).fetch_optional(&mut *tx).await?.is_none() {
+            return Ok(());
+        }
+        if let Some(level) = FindingLevel::named(level) {
+            let note = Some(note.trim()).filter(|said| !said.is_empty() && score.is_none());
+            keep_afterwards(&mut tx, tenant_id, sid, NewFinding { expert: axis, level, note, score }).await?;
+        }
         let noted = sqlx::query(
         "UPDATE sessions SET \
          alert_level = CASE \
@@ -3762,7 +3778,7 @@ async fn write_session_alert(
         if noted > 0 && let Some(level) = streamscope_core::audit::AlertLevel::parse(level) {
             // Under a savepoint: whatever becomes of the send, the alert stays.
             let mut export = tx.begin().await?;
-            match crate::export::triggers::on_alert(&mut export, tenant_id, sid, axis, level).await {
+            match crate::export::triggers::on_alert(&mut export, tenant_id, sid, Some(axis), level).await {
                 Ok(()) => export.commit().await?,
                 Err(e) => {
                     tracing::error!(session_id, "session export: queueing an alerted session failed: {e}");
@@ -4594,7 +4610,7 @@ async fn parse_and_write_session_alert(
         tracing::warn!(axis, session_id, level = %alert_level, "alert emitted without note — agent should describe");
     }
 
-    write_session_alert(pool, tenant_id, session_id, axis, alert_level, &alert_note_clean).await;
+    write_session_alert(pool, tenant_id, session_id, axis, alert_level, &alert_note_clean, None).await;
     Some((alert_level.to_string(), alert_note_clean))
 }
 
@@ -5856,7 +5872,7 @@ mod tests {
             first_user_prompt: None,
             pos: None,
         };
-        let parent = meta(1, None, Some(LinkedCounts { sub_agents: 2, continued_in: Some(uuid::Uuid::from_u128(9)), sub_agent_alert: None }));
+        let parent = meta(1, None, Some(LinkedCounts { sub_agents: 2, continued_in: Some(uuid::Uuid::from_u128(9)), sub_agent_finding: None }));
         let child = meta(
             2,
             Some(SessionLink {

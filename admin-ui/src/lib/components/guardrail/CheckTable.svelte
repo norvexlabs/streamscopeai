@@ -1,11 +1,11 @@
 <script lang="ts">
-  /** The checks of one kind, or of one question, in the server's order: a table, or one block for
+  /** The checks of one kind, in the server's order: a table, or one block for
    *  each check on a narrow screen. */
-  import { checkKey, looksForNoneOf, type Cell, type DetectorName, type Draft, type Saved } from '#lib/guardrailPolicy.js';
+  import { checkKey, looksForNoneOf, type Cell, type DetectorName, type Draft, type Kind, type Saved } from '#lib/guardrailPolicy.js';
   import CheckRow from '#lib/components/guardrail/CheckRow.svelte';
 
   interface Props {
-    kind: string;
+    kind: Kind;
     saved: Saved;
     draft: Draft;
     defaultId: string | null;
@@ -31,7 +31,7 @@
     <span>Check</span>
     <span>Mode</span>
     <span>When the check fails</span>
-    <span>What Enforce does</span>
+    <span>What Block does</span>
     {#if isDefault}<span>Lock</span>{/if}
   </div>
   {#each rows as check (checkKey(check))}

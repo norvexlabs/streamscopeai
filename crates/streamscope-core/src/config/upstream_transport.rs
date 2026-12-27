@@ -732,8 +732,8 @@ mod tests {
     /// widened rule has to be written down rather than fall out of a `_` arm.
     #[test]
     fn protocol_matrix_is_exhaustive() {
-        const PROTOCOLS: [&str; 4] =
-            ["chat_completions", "responses", "anthropic_messages", "google_gemini"];
+        const PROTOCOLS: [&str; 5] =
+            ["chat_completions", "responses", "anthropic_messages", "google_gemini", "systemone"];
         let allowed = |t: UpstreamTransport| {
             PROTOCOLS.into_iter().filter(|p| t.allows_format(p)).collect::<Vec<_>>()
         };

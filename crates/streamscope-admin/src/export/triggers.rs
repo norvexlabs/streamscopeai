@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
-use streamscope_core::audit::AlertLevel;
+use streamscope_core::audit::{AlertLevel, FindingLevel, Signal};
 use uuid::Uuid;
 
 use super::queue::{self, Request, SecurityEvent};
@@ -48,9 +48,9 @@ impl Matched {
     }
 }
 
-/// An expert raised an alert on `session`. Called in the transaction that
-/// stores it.
-pub async fn on_alert(conn: &mut Scoped, tenant_id: Uuid, session: Uuid, axis: &str, level: AlertLevel) -> sqlx::Result<()> {
+/// An alert was raised on `session`, by the expert of `axis` or, with none, by an
+/// administrator. Called in the transaction that stores it.
+pub async fn on_alert(conn: &mut Scoped, tenant_id: Uuid, session: Uuid, axis: Option<&str>, level: AlertLevel) -> sqlx::Result<()> {
     let rules = TenantRules::load(&mut *conn).await?;
     if !rules.automatic() {
         return Ok(());
@@ -66,7 +66,7 @@ pub async fn on_alert(conn: &mut Scoped, tenant_id: Uuid, session: Uuid, axis: &
                 at: Utc::now(),
                 severity: level,
                 request_id: None,
-                axis: Some(axis.into()),
+                axis: axis.map(str::to_string),
                 category: None,
                 blocked: false,
             };
@@ -106,13 +106,13 @@ async fn on_landing(conn: &mut Scoped, tenant_id: Uuid, rules: &TenantRules, ses
             .of(found.workspace_id)
             .into_iter()
             .filter(|r| r.created_at <= found.timestamp)
-            .flat_map(|r| found.findings.iter().filter(|f| r.trigger.on_finding(f)).map(move |f| (r, *f)))
+            .flat_map(|r| found.findings.iter().filter(|f| r.trigger.on_finding(f)).map(move |f| (r, f.clone())))
             .collect();
         if hits.is_empty() {
             continue;
         }
         for (rule, finding) in hits.iter().filter(|(r, _)| r.sends.event()) {
-            let event = event_of(rule.trigger.name(), found, *finding);
+            let event = event_of(rule.trigger.name(), found, finding.clone());
             queue::request_event(&mut *conn, tenant_id, rule.destination_id, session.session_id, rule.id, &event).await?;
         }
         // A call is shown in the conversation under way when it was made, not
@@ -159,19 +159,20 @@ async fn on_landing(conn: &mut Scoped, tenant_id: Uuid, rules: &TenantRules, ses
 
 /// One event per finding.
 fn event_of(trigger: &str, found: &Detection, finding: Finding) -> SecurityEvent {
-    let (category, blocked) = match finding {
-        Finding::Guardrail { category, blocked } => (Some(category), blocked),
-        Finding::ToolBlocked => (None, true),
+    let (axis, category, signal) = match finding {
+        Finding::Guardrail { category, blocked } => (None, Some(category), Signal { level: FindingLevel::of_category(category), blocked }),
+        Finding::ToolBlocked => (None, None, Signal { level: FindingLevel::Major, blocked: true }),
+        Finding::Expert { axis, signal } => (Some(axis), None, signal),
     };
     SecurityEvent {
         trigger: trigger.into(),
         workspace_id: found.workspace_id,
         at: found.timestamp,
-        severity: AlertLevel::Minor,
+        severity: signal.level.into(),
         request_id: Some(found.request_id),
-        axis: None,
+        axis,
         category,
-        blocked,
+        blocked: signal.blocked,
     }
 }
 
@@ -252,7 +253,7 @@ pub async fn discover(tx: &mut TenantTx<'_>, tenant_id: Uuid, rules: &TenantRule
         // The session says whether there is anything to read on it.
         let marked: Vec<Uuid> = sessions
             .iter()
-            .filter(|s| !s.by_agent && s.badge_codes.iter().any(|c| exports::MARKS.contains(&c.as_str())))
+            .filter(|s| !s.by_agent && (s.found || s.badge_codes.iter().any(|c| exports::MARKS.contains(&c.as_str()))))
             .map(|s| s.session_id)
             .collect();
         for d in exports::detections(&mut *tx, &marked, since.max(read_at - LATE)).await? {

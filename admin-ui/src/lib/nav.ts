@@ -257,6 +257,14 @@ export function scopeNav(nav: NavCluster[], scope: (href: string) => string): Na
 	}));
 }
 
+/** The menu entry a pathname belongs to: its own, else the deepest one above it
+ *  (the page of one session or one request is under its list). */
+export function activeLeafHref(nav: NavCluster[], pathname: string): string | null {
+	const leaves = nav.flatMap((c) => c.items.flatMap((i) => (i.kind === 'subtree' ? i.children : [i])));
+	const above = leaves.map((l) => l.href).filter((h) => pathname === h || pathname.startsWith(h + '/'));
+	return above.reduce<string | null>((best, h) => (best === null || h.length > best.length ? h : best), null);
+}
+
 /** Find which subtree (if any) contains the given pathname. Returns the subtree
  *  href so the renderer can auto-expand the right group. Exact match wins;
  *  prefix matches handle nested routes (`/dashboard/llm` → `/dashboard`). */

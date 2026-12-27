@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { formatAge, formatAmount, formatDateTime, formatTimeAgo, formatCost, formatKeyLabel, formatPrice, formatShare, formatSpend, formatTimeSpan, formatCount,
-  formatRate, formatTokens, parseAlertLines } from '#lib/formatters.js';
+  formatRate, formatTokens } from '#lib/formatters.js';
 import { setAccountingCurrency } from '#lib/currency.svelte.js';
 
 /**
@@ -133,34 +133,6 @@ describe('formatPrice', () => {
 
 	it('renders an absent price as missing', () => {
 		expect(formatPrice(null)).toBe('--');
-	});
-});
-
-describe('parseAlertLines', () => {
-	it('parses the tagged form and sorts major before minor before info', () => {
-		const out = parseAlertLines('[cost:info] c\n[security:major] a\n[quality:minor] b');
-		expect(out.map((l) => l.level)).toEqual(['major', 'minor', 'info']);
-		expect(out[0]).toEqual({ axis: 'security', level: 'major', text: 'a' });
-	});
-
-	it('gives an untagged line the session severity', () => {
-		const out = parseAlertLines('just prose', 'major');
-		expect(out).toEqual([{ axis: '', level: 'major', text: 'just prose' }]);
-	});
-
-	it('falls back to minor when the session severity is absent', () => {
-		expect(parseAlertLines('just prose')[0].level).toBe('minor');
-	});
-
-	it('drops blank lines and treats an absent note as empty', () => {
-		expect(parseAlertLines('a\n\n  \nb')).toHaveLength(2);
-		expect(parseAlertLines(null)).toEqual([]);
-		expect(parseAlertLines('')).toEqual([]);
-	});
-
-	it('leaves an unrecognised severity tag as prose rather than trusting it', () => {
-		const out = parseAlertLines('[cost:critical] x', 'info');
-		expect(out[0]).toEqual({ axis: '', level: 'info', text: '[cost:critical] x' });
 	});
 });
 

@@ -71,6 +71,11 @@
       total spend even when no individual workspace is over its own budget. Set either window to 0
       to leave it uncapped.
     </p>
+    <p class="text-sm text-(--text-secondary) mt-1">
+      Experts that give a score spend the budget of the Agent workspace. When that budget or
+      this ceiling refuses requests, the experts are not asked any more, and each guardrail profile
+      decides what happens without an answer.
+    </p>
   </div>
 
   <StoredForm {loading} error={loadError} onretry={loadConfig}>

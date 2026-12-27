@@ -103,11 +103,13 @@ pub struct SecurityEvent {
 
 impl SecurityEvent {
     /// What makes it one event however often it is found: the request it is
-    /// on and the category, or the expert and the level of an alert (whose
-    /// words an expert changes from one reading to the next).
+    /// on and the category, or the expert that found it there; else the expert and
+    /// the level of an alert (whose words an expert changes from one reading to
+    /// the next).
     pub fn key(&self) -> String {
         match (&self.request_id, &self.axis) {
-            (Some(request), _) => {
+            (Some(request), Some(expert)) => format!("{}:{request}::{expert}", self.trigger),
+            (Some(request), None) => {
                 format!("{}:{request}:{}", self.trigger, self.category.map(GuardrailCategory::badge_str).unwrap_or_default())
             }
             (None, axis) => format!("{}:{}:{}", self.trigger, axis.as_deref().unwrap_or_default(), self.severity.as_str()),
@@ -340,4 +342,38 @@ pub async fn forget_old_events(conn: &mut Scoped) -> sqlx::Result<u64> {
         .execute(&mut *conn)
         .await?
         .rows_affected())
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    /// One event for each finding of a request, and the same one when the
+    /// request is read again.
+    #[test]
+    fn a_request_has_one_event_for_each_expert_and_each_category() {
+        let request = Uuid::new_v4();
+        let event = |axis: Option<&str>, category, severity| SecurityEvent {
+            trigger: "guardrail".into(),
+            workspace_id: Uuid::nil(),
+            at: Utc::now(),
+            severity,
+            request_id: Some(request),
+            axis: axis.map(str::to_string),
+            category,
+            blocked: false,
+        };
+        let one = event(Some("Billing"), None, AlertLevel::Minor).key();
+        let all = [
+            one.clone(),
+            event(Some("Tone"), None, AlertLevel::Minor).key(),
+            event(Some("pii"), None, AlertLevel::Minor).key(),
+            event(None, Some(GuardrailCategory::Pii), AlertLevel::Minor).key(),
+            event(None, None, AlertLevel::Minor).key(),
+        ];
+        assert_eq!(all.iter().collect::<std::collections::BTreeSet<_>>().len(), all.len(), "{all:?}");
+        assert_eq!(event(Some("Billing"), None, AlertLevel::Major).key(), one);
+        // An event stored by the previous release is not sent again.
+        assert_eq!(all[3], format!("guardrail:{request}:pii"));
+    }
 }

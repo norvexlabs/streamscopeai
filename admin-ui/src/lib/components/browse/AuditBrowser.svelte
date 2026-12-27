@@ -4,15 +4,8 @@
   // is the only thing that differs — which API answers, the scope controls
   // (console: user + workspaces; portal: Me/Team + a teammate in a team view),
   // and the period default. Every kind (LLM, MCP, A2A, web) lists as one card
-  // per row and expands into its detail component.
-  //
-  // `request_id` in the URL focuses one row: the list narrows to it, skips the
-  // window (the row may be older), and expands it. The focus is sticky until
-  // the viewer leaves it — collapsing the row, opening another, or changing a
-  // filter — so a reload right after mount cannot strand them on an unfiltered
-  // list.
+  // per row, a link to that request's own page (`RequestView`).
   import { page } from '$app/state';
-  import { goto } from '$app/navigation';
   import type { AuditLogRow, AuditKind } from '#lib/api-types.js';
   import type { AuditFilterQuery, AuditOptions, BrowsePlane } from '#lib/browse/planes.js';
   import { extractError } from '#lib/api-helpers.js';
@@ -26,27 +19,26 @@
   import { useRefreshView } from '#lib/loadView.svelte.js';
   import { setPortalWorkspace, setSelfScoped } from '#lib/selfScoped.js';
   import { searchTooShort, MIN_SEARCH_CHARS } from '#lib/browse/search.js';
-  import { auditFilterFields, AUDIT_CACHE_FILTERS, AUDIT_CACHE_MODES } from '#lib/browse/auditFilters.js';
-  import { activityOfRow } from '#lib/deeplinks.js';
+  import { auditFilterFields, AUDIT_CACHE_FILTERS, AUDIT_CACHE_MODES, MODEL_KINDS } from '#lib/browse/auditFilters.js';
+  import { activityOfRow, requestHref } from '#lib/deeplinks.js';
   import { pageHidden } from '#lib/portalPages.svelte.js';
   import Page from '#lib/components/page/Page.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import PeriodSelector from '#lib/components/PeriodSelector.svelte';
   import Pagination from '#lib/components/Pagination.svelte';
-  import AuditRowDetail from '#lib/components/audit/AuditRowDetail.svelte';
   import AuditRowCard from '#lib/components/audit/AuditRowCard.svelte';
-  import Icon from '#lib/components/Icon.svelte';
   import FilterBar from '#lib/components/filter/FilterBar.svelte';
   import FilterField from '#lib/components/filter/FilterField.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import AppFilter from '#lib/components/filter/AppFilter.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import ScopeFilters from '#lib/components/browse/ScopeFilters.svelte';
+  import FindingFilter from '#lib/components/filter/FindingFilter.svelte';
+  import ExpertFilter from '#lib/components/filter/ExpertFilter.svelte';
   import BadgePicker from '#lib/components/filter/BadgePicker.svelte';
   import { sentBadgeFilter, type BadgeSurface } from '#lib/badges.js';
   import { FIGURE_SORT_MAX_DAYS, figureSortFits } from '#lib/browse/sort.js';
-  import DiffPanel, { type DiffDetail } from '#lib/components/browse/DiffPanel.svelte';
   import { m } from '#lib/paraglide/messages.js';
 
   interface Props {
@@ -73,18 +65,14 @@
     a2aAgents: [],
     qosClassNames: new Map(),
     keys: [],
+    experts: [],
   });
   let loading = $state(true);
   // A refresh keeps what is shown, so a refresh never blanks it; a filter or
   // page change shows the skeleton (`useRefreshView`).
   const view = useRefreshView(() => loading);
-  let expandedId = $state<string | null>(null);
-  let focusedRid = $state<string | null>(page.url.searchParams.get('request_id'));
-  let diff = $state<DiffDetail | null>(null);
 
   // `kind: 'all'` is the default; the helper omits defaults from the URL.
-  // `request_id` stays OUTSIDE the filters: it is the expanded row (selection
-  // state), synced by hand in `syncExpansionUrl`.
   const filters = new UrlFilters<string>([...p.auditKeys, ...PERIOD_FILTER_KEYS], { kind: 'all', ...p.periodDefaults });
   const period = useAuditPeriod(filters, applyFilters, { persist: p.persistPeriod });
   const filterKind = $derived<AuditKind>(filters.values.kind as AuditKind);
@@ -101,13 +89,11 @@
   // so a row does not open, and the search and the filters on what is
   // withheld — which the gateway would ignore — are not offered.
   const contentHidden = $derived(pageHidden('sessions', page.data));
-  $effect(() => {
-    if (contentHidden) expandedId = null;
-  });
 
-  /** The activity explorer around a row; `null` where it is hidden for the viewer. */
+  const activityHidden = $derived(pageHidden('activity', page.data));
+
+  /** The activity explorer around a row; `null` for a row that has none. */
   function exploreHref(row: AuditLogRow): string | null {
-    if (pageHidden('activity', page.data)) return null;
     const href = activityOfRow(row, p.activity, filters.values.workspace_id || undefined);
     return href && scopeHref(slug, page.url.pathname, href);
   }
@@ -122,22 +108,24 @@
   // any, cost and tokens an LLM request's — and none takes a search term. An
   // order the view cannot serve is not sent (the server would refuse it).
   type Sort = 'latency' | 'cost' | 'tokens';
-  const sorts = $derived<Sort[]>(filterKind === 'llm' ? ['cost', 'tokens', 'latency'] : filterKind === 'all' ? [] : ['latency']);
+  const sorts = $derived<Sort[]>(MODEL_KINDS.includes(filterKind) ? ['cost', 'tokens', 'latency'] : filterKind === 'all' ? [] : ['latency']);
   const sortLabel: Record<Sort, () => string> = {
     cost: m.browse_sort_cost,
     tokens: m.browse_sort_tokens,
     latency: m.browse_sort_latency,
   };
   // A figure sorts every row of the window: offered only over a window the
-  // server serves it on (`figureSortFits`), never on a deep-linked request,
-  // which is read without one.
-  const sortWindow = $derived(figureSortFits(period.value) && !focusedRid && !filters.values.jti);
+  // server serves it on (`figureSortFits`), never on an MCP token's calls,
+  // which are read without one.
+  const sortWindow = $derived(figureSortFits(period.value) && !filters.values.jti);
   const sortSent = $derived.by(() => {
     const v = filters.values.sort as Sort | undefined;
     return v && !searching && sortWindow && sorts.includes(v) ? v : undefined;
   });
   /** The row kinds the badge filter's choices are narrowed to. */
-  const badgeSurfaces = $derived<BadgeSurface[]>(filterKind === 'all' ? ['llm', 'mcp', 'web', 'a2a'] : [filterKind]);
+  const badgeSurfaces = $derived<BadgeSurface[]>(
+    filterKind === 'all' ? ['llm', 'mcp', 'web', 'a2a'] : filterKind === 'decision' || filterKind === 'model' ? ['llm'] : [filterKind],
+  );
   /** The badge codes the list sends. */
   const badgesSent = $derived(sentBadgeFilter(filters.values.badges, badgeSurfaces));
 
@@ -158,9 +146,9 @@
     const v = filters.values;
     const pv = period.value;
     const { start, end } = pv.kind === 'absolute' ? { start: pv.start, end: pv.end } : daysToDateRange(pv.days);
-    // A deep-linked request (or an MCP token, console) is found whatever its
-    // age: the window is skipped.
-    const narrowed = !!focusedRid || !!v.jti;
+    // An MCP token's calls (console) are found whatever their age: the window
+    // is skipped.
+    const narrowed = !!v.jti;
     return {
       kind: filterKind,
       ...auditFilterFields(v, filterKind, contentHidden),
@@ -171,7 +159,6 @@
       // A term too short to search is left out (the API refuses it): the bar
       // says why, and every other filter still applies.
       search: shortSearch || contentHidden ? undefined : v.search?.trim() || undefined,
-      request_id: focusedRid ?? undefined,
       limit: pager.limit,
       offset: pager.offset,
     };
@@ -192,8 +179,6 @@
         if (!view.refreshing) { logs = []; }
       } else {
         logs = pager.absorbOffset(data);
-        // A deep link selecting one row lands with it open.
-        if (focusedRid && logs.length > 0 && !view.refreshing && !contentHidden) expandedId = focusedRid;
       }
     } catch (e) {
       toast.error(extractError(e));
@@ -205,14 +190,6 @@
 
   function handleFilterKeydown(e: KeyboardEvent) {
     if (e.key === 'Enter') void applyFilters();
-  }
-
-  /** Releasing the deep-link focus re-syncs the URL, so a refresh cannot
-   *  re-seed it from a stale `request_id`. */
-  function releaseFocus() {
-    const wasFocused = focusedRid !== null;
-    focusedRid = null;
-    if (wasFocused) syncExpansionUrl();
   }
 
   /** A cache filter value, as the bar names it. */
@@ -259,17 +236,19 @@
   // until Enter reloads the list.
   const EXACT_FILTERS = [
     'app', 'model_used', 'model_requested', 'host', 'web_query', 'resource', 'cache', 'cache_mode',
-    'upstream_server_id', 'methods', 'run_id',
+    'upstream_server_id', 'methods', 'run_id', 'has_guardrail', 'has_blocked',
   ] as const;
   const exactSet = () => EXACT_FILTERS.filter((k) => !!filters.values[k]);
   let exactShown = $state<string[]>(exactSet());
 
   async function applyFilters() {
     exactShown = exactSet();
-    releaseFocus();
     pager.reset();
     await loadLogs();
   }
+
+  /** The experts whose results this kind of request can hold. */
+  const experts = $derived(filterKind === 'decision' ? options.experts : options.experts.filter((e) => e.live));
 
   /** The kind changed: an order the new kind cannot serve is dropped, so the
    *  URL and the sort control never name one the list does not apply. */
@@ -282,6 +261,13 @@
     // they would empty the new kind's list.
     filters.values.upstream_server_id = '';
     filters.values.methods = '';
+    // Nor a filter a link set that this kind's list does not send.
+    if (auditFilterFields(filters.values, filterKind, contentHidden).has_blocked === undefined) filters.values.has_blocked = '';
+    // Nor an expert this kind's list does not offer.
+    if (filters.values.expert_id && !experts.some((e) => e.id === filters.values.expert_id)) {
+      filters.values.expert_id = '';
+      filters.values.expert_result = '';
+    }
     await applyFilters();
   }
 
@@ -291,33 +277,8 @@
     filters.clear();
     filters.values = { ...filters.values, ...keep };
     exactShown = [];
-    focusedRid = null;
-    expandedId = null;
-    syncExpansionUrl();
     pager.reset();
     await loadLogs();
-  }
-
-  function toggleExpand(id: string) {
-    expandedId = expandedId === id ? null : id;
-    // Leaving the deep-linked row releases its narrowing: the full list loads.
-    const released = focusedRid !== null && expandedId !== focusedRid;
-    if (released) focusedRid = null;
-    syncExpansionUrl();
-    if (released) {
-      pager.reset();
-      void loadLogs();
-    }
-  }
-
-  /** Mirror the open row onto the URL (`?request_id=`), replacing the entry so
-   *  Back does not walk every row opened. Keeps every other key. */
-  function syncExpansionUrl() {
-    const params = new URLSearchParams(page.url.search);
-    if (expandedId) params.set('request_id', expandedId);
-    else params.delete('request_id');
-    const qs = params.toString();
-    void goto(scopeHref(slug, page.url.pathname, `/audit${qs ? '?' + qs : ''}`), { replace: true, reset: false });
   }
 
   function filterByUser(email: string) {
@@ -325,8 +286,7 @@
     void applyFilters();
   }
 
-  /** Me/Team changed — by the viewer, or following the header. A focused
-   *  request stays focused: it is read in the new scope. */
+  /** Me/Team changed — by the viewer, or following the header. */
   function changeTeam(id: string | undefined) {
     filters.values = { ...filters.values, workspace_id: id ?? '', user_email: '' };
     pager.reset();
@@ -342,6 +302,11 @@
       <SelectInput bind:value={filters.values.kind} onchange={changeKind}>
         <option value="all">{m.browse_kind_all()}</option>
         <option value="llm">LLM</option>
+        <option value="decision">{m.browse_kind_decision()}</option>
+        <!-- Both together, set by a figure over every model call: listed while set. -->
+        {#if filterKind === 'model'}
+          <option value="model">{m.browse_kind_model()}</option>
+        {/if}
         <option value="mcp">MCP</option>
         <option value="a2a">A2A</option>
         <option value="web">{m.browse_kind_web()}</option>
@@ -386,16 +351,34 @@
         </optgroup>
       </SelectInput>
     </FilterField>
-    <!-- A badge on every arm: findings and scans that could
-         not cover the content. -->
-    <FilterField label={m.browse_filter_guardrail()} class="min-w-32.5">
-      <SelectInput bind:value={filters.values.has_guardrail} onchange={applyFilters}>
+    <FindingFilter bind:values={filters.values} onchange={applyFilters} />
+    <FilterField label={m.browse_filter_sandbox()} class="min-w-32.5">
+      <SelectInput bind:value={filters.values.sandboxed} onchange={applyFilters} data-testid="filter-sandbox">
         <option value="">{m.browse_all()}</option>
-        <option value="true">{m.browse_filter_guardrail_flagged()}</option>
+        <option value="true">{m.browse_filter_sandbox_inside()}</option>
+        <option value="false">{m.browse_filter_sandbox_outside()}</option>
       </SelectInput>
     </FilterField>
+    <!-- What a figure of the guardrail or of the tool rules counted: shown while set. -->
+    {#if exactShown.includes('has_guardrail')}
+      <FilterField label={m.browse_filter_guardrail()} class="min-w-32.5">
+        <SelectInput bind:value={filters.values.has_guardrail} onchange={applyFilters}>
+          <option value="">{m.browse_all()}</option>
+          <option value="true">{m.browse_filter_guardrail_flagged()}</option>
+        </SelectInput>
+      </FilterField>
+    {/if}
+    {#if exactShown.includes('has_blocked')}
+      <FilterField label={filterKind === 'a2a' ? m.browse_filter_blocked() : m.browse_filter_blocked_tools()} class="min-w-32.5">
+        <SelectInput bind:value={filters.values.has_blocked} onchange={applyFilters}>
+          <option value="">{m.browse_all()}</option>
+          <option value="true">{m.browse_filter_blocked_only()}</option>
+        </SelectInput>
+      </FilterField>
+    {/if}
     <!-- Any of the picked badges, on every arm the kind lists. -->
     <BadgePicker bind:value={filters.values.badges} surfaces={badgeSurfaces} onchange={applyFilters} />
+    <ExpertFilter bind:values={filters.values} {experts} onchange={applyFilters} />
     {#if !p.portal && options.keys.length > 0}
       <FilterField label={m.browse_filter_key()} class="min-w-40">
         <SelectInput bind:value={filters.values.key_id} onchange={applyFilters}>
@@ -428,7 +411,7 @@
       </SelectInput>
     </FilterField>
 
-    {#if filterKind === 'llm'}
+    {#if MODEL_KINDS.includes(filterKind)}
       <FilterField label={m.browse_filter_model()} class="min-w-30">
         <TextInput bind:value={filters.values.model} onkeydown={handleFilterKeydown} placeholder={m.browse_filter_model_placeholder()} />
       </FilterField>
@@ -450,6 +433,11 @@
           <TextInput bind:value={filters.values.upstream_server_id} onkeydown={handleFilterKeydown} mono data-testid="filter-server-id" />
         </FilterField>
       {/if}
+      <FilterField label={m.browse_filter_upstream()} class="min-w-35">
+        <TextInput bind:value={filters.values.upstream_server} onkeydown={handleFilterKeydown} placeholder={m.browse_filter_upstream_placeholder()} mono />
+      </FilterField>
+    {/if}
+    {#if filterKind === 'llm' || filterKind === 'model'}
       {#if exactShown.includes('cache')}
         <FilterField label={m.browse_filter_cache()} class="min-w-32.5">
           <SelectInput bind:value={filters.values.cache} onchange={applyFilters} data-testid="filter-cache">
@@ -478,9 +466,6 @@
           {/each}
         </SelectInput>
       </FilterField>
-      <FilterField label={m.browse_filter_upstream()} class="min-w-35">
-        <TextInput bind:value={filters.values.upstream_server} onkeydown={handleFilterKeydown} placeholder={m.browse_filter_upstream_placeholder()} mono />
-      </FilterField>
       <FilterField label={m.browse_filter_protocol()} class="min-w-35">
         <SelectInput bind:value={filters.values.api_version} onchange={applyFilters}>
           <option value="">{m.browse_filter_protocol_all()}</option>
@@ -508,12 +493,6 @@
           </SelectInput>
         </FilterField>
       {/if}
-      <FilterField label={m.browse_filter_blocked_tools()} class="min-w-32.5">
-        <SelectInput bind:value={filters.values.has_blocked} onchange={applyFilters}>
-          <option value="">{m.browse_all()}</option>
-          <option value="true">{m.browse_filter_blocked_only()}</option>
-        </SelectInput>
-      </FilterField>
     {/if}
 
     {#if filterKind === 'web'}
@@ -579,12 +558,6 @@
           {/if}
         </SelectInput>
       </FilterField>
-      <FilterField label={m.browse_filter_blocked()} class="min-w-32.5">
-        <SelectInput bind:value={filters.values.has_blocked} onchange={applyFilters}>
-          <option value="">{m.browse_all()}</option>
-          <option value="true">{m.browse_filter_blocked_only()}</option>
-        </SelectInput>
-      </FilterField>
     {/if}
 
     {#if filterKind === 'mcp'}
@@ -647,44 +620,21 @@
       <Skeleton variant="row" count={10} height="2.75rem" />
     </div>
   {:else}
-    {#if focusedRid}
-      <div class="flex items-center gap-2 px-3 py-2 rounded-lg bg-(--accent)/10 border border-(--accent)/30 text-sm">
-        <Icon name="filtered" size="sm" tone="info" />
-        <span class="text-(--text-primary)">{m.browse_focus_one()}</span>
-        <span class="font-mono text-xs text-(--text-secondary)">{focusedRid}</span>
-        <button
-          type="button"
-          class="ml-auto text-xs font-medium text-(--accent) hover:underline"
-          onclick={() => { focusedRid = null; expandedId = null; syncExpansionUrl(); void loadLogs(); }}
-        >{m.browse_focus_clear()}</button>
-      </div>
-    {/if}
     <!-- One card per row, every kind; the kind chip only when kinds mix. -->
     <div class="card overflow-hidden">
       {#each logs as row (row.request_id)}
         <AuditRowCard
           {row}
-          expanded={expandedId === row.request_id}
-          onToggle={contentHidden ? undefined : () => toggleExpand(row.request_id)}
+          href={contentHidden ? undefined : scopeHref(slug, page.url.pathname, requestHref(row.request_id, filters.values.workspace_id))}
           onFilterUser={userFilter ? filterByUser : undefined}
-          showKindChip={filterKind === 'all'}
+          showKindChip={filterKind === 'all' || filterKind === 'model'}
           filtered={badgesSent ? badgesSent.split(',') : []}
+          explore={activityHidden ? undefined : exploreHref(row)}
         />
-        {#if expandedId === row.request_id && !contentHidden}
-          {const explore = $derived(exploreHref(row))}
-          <div class="bg-(--bg-elevated) px-5 py-4">
-            {#if explore}
-              <a href={explore} class="float-right ml-4 inline-flex items-center gap-1.5 rounded-lg border border-(--border) bg-(--bg-card) px-2.5 py-1 text-xs text-(--text-secondary) hover:text-(--text-primary) transition-colors" data-testid="audit-explore">
-                <Icon name="compass" size="sm" tone="neutral" />{m.activity_open()}
-              </a>
-            {/if}
-            <AuditRowDetail {row} apps={options.apps} qosClassNames={options.qosClassNames} onfilteruser={userFilter ? filterByUser : undefined} ondiff={(d) => (diff = d)} />
-          </div>
-        {/if}
       {/each}
       <!-- A cut search found nothing yet: the notice below says why. -->
       {#if logs.length === 0 && !pager.scanCut}
-        <EmptyState title={m.browse_audit_empty_title()} body={m.browse_audit_empty_body()}>
+        <EmptyState title={filters.values.expert_id || filters.values.expert_result ? m.browse_expert_empty_title() : m.browse_audit_empty_title()} body={m.browse_audit_empty_body()}>
           {#snippet action()}
             <button
               onclick={clearFilters}
@@ -699,5 +649,3 @@
     <Pagination state={pager} onchange={loadLogs} itemsShown={logs.length} />
   {/if}
 </Page>
-
-<DiffPanel {diff} onclose={() => (diff = null)} />

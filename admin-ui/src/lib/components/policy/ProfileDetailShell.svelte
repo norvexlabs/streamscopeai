@@ -1,6 +1,6 @@
 <script lang="ts">
   import { adminApi } from '#lib/api-client.js';
-  import { extractError } from '#lib/api-helpers.js';
+  import { extractError, fetchAllPages } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
   import { page } from '$app/state';
   import { thref } from '#lib/tenant.js';
@@ -11,6 +11,7 @@
   import type { components } from '#lib/generated/api-types.js';
   import { profileLists, type ProfileListKind } from '#lib/scope.svelte.js';
   import { PROFILE_KINDS } from '#lib/profileKinds.js';
+  import { firstNames, profileUsage } from '#lib/profileUsage.js';
   import { KeyedContent } from '#lib/keyedContent.svelte.js';
 
   type Profile = components['schemas']['Profile'];
@@ -93,6 +94,25 @@
     if (id) load();
   });
 
+  /** The workspaces an edit here reaches; `null` until read, or when the read
+   *  failed: then nothing is said rather than "no workspace". */
+  let usedBy = $state<string[] | null>(null);
+  let usageGen = 0;
+  async function loadUsage(p: Profile) {
+    const gen = ++usageGen;
+    usedBy = null;
+    try {
+      const workspaces = await fetchAllPages((offset, limit) =>
+        adminApi.GET('/api/v1/admin/workspaces', { params: { query: { offset, limit } } }));
+      if (gen === usageGen) usedBy = profileUsage(kind, [p], workspaces).get(p.id) ?? [];
+    } catch {
+      // The line is left out.
+    }
+  }
+  $effect(() => {
+    if (profile && info.standaloneOnly) void loadUsage(profile);
+  });
+
   const name = $derived(profile?.name ?? '');
   const isDefault = $derived(profile?.is_default ?? false);
   const standalone = $derived(profile?.standalone ?? false);
@@ -159,6 +179,11 @@
       {isDefault
         ? 'Applies to every workspace with no profile of its own, and to the Agent and Inline AI workspaces.'
         : 'Applies to the workspaces it is assigned to. An edit to the Default does not reach it.'}
+      {#if usedBy}<span class="block mt-1" data-testid="profile-reach" title={usedBy.join(', ')}>{usedBy.length === 0
+        ? 'No workspace uses it now.'
+        : usedBy.length === 1
+          ? `One workspace uses it: ${usedBy[0]}.`
+          : `${usedBy.length} workspaces use it: ${firstNames(usedBy)}. A change here reaches all of them.`}</span>{/if}
     </p>
   {:else if isDefault}
     <p class="text-sm text-(--text-secondary) mb-4">The shared defaults every Layered profile builds on.</p>
@@ -176,7 +201,9 @@
 <ConfirmDialog
   open={confirmReset}
   title="Reset to seed"
-  message={info.standaloneOnly
+  message={kind === 'skills_mcp'
+    ? 'Remove every approved skill and local MCP server from this profile, and put both modes back to Guided?'
+    : info.standaloneOnly
     ? 'Offer every client again, and put the sandbox back to a new profile\'s: only the Internet list attached, allowed (nothing, so the gateway only, if that list was deleted), no preset, and its other settings at their defaults?'
     : isDefault
     ? `Restore this Default profile to the built-in defaults? Your changes to it will be lost.${kind === 'guardrail' ? ' Its locks are removed too.' : ''}`

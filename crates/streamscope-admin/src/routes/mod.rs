@@ -6,7 +6,6 @@
 //! - **edge nodes**: the edge node registry (the edge protocol itself is `edge_v2`)
 
 pub mod a2a;
-pub mod access_level;
 pub mod access_requests;
 pub mod activity;
 pub mod admin_audit;
@@ -58,6 +57,7 @@ pub mod portal_pages;
 pub mod run_keys;
 pub mod export;
 pub mod session_export;
+pub mod session_flag;
 pub mod cli_dist;
 pub mod cli_floor;
 pub mod provision;
@@ -78,7 +78,8 @@ pub mod tenants;
 pub mod tool_field_profiles;
 pub mod profiles;
 pub mod qos_classes;
-pub mod questions;
+pub mod expert_questions;
+pub mod expert_results;
 pub mod session_answers;
 pub mod tool_rules;
 pub mod transforms;
@@ -873,7 +874,7 @@ pub enum ApiErrorCode {
     /// characters once trimmed): it would read every row in the window.
     /// Append-only.
     SearchTermTooShort,
-    /// A judge model the analysis agent could not call: no enabled text route
+    /// A model for the experts that the analysis agent could not call: no enabled text route
     /// serves it on a provider granted to the Agent workspace. Append-only.
     JudgeModelNotGranted,
     /// A `server.json` document, a remote's header declaration, its fillers or
@@ -1086,13 +1087,9 @@ pub enum ApiErrorCode {
     /// The detector cannot be deleted: something uses it, which the message
     /// names, or it is the default while there are others. Append-only.
     DetectorInUse,
-    /// No question with that id in this organisation. Append-only.
-    QuestionNotFound,
-    /// Another question of the organisation has this name. Append-only.
-    QuestionNameTaken,
-    /// The question cannot be deleted: something asks it, which the message
-    /// names. Append-only.
-    QuestionInUse,
+    /// A profile uses the expert, which the message names: it cannot be deleted
+    /// or switched off, or stop reading where a guardrail profile runs it. Append-only.
+    ExpertInUse,
     /// No access request with that id the caller may see. Append-only.
     AccessRequestNotFound,
     /// What is asked for, or its reason or answer, cannot be sent. Append-only.
@@ -1797,9 +1794,10 @@ pub(crate) fn spend_rank_order_sql(current_bind: u32) -> String {
 /// response-cache embedding share, and the per-unit lines. Shared by the
 /// grouped and ungrouped select lists below so the two cannot drift.
 fn spend_decomposition_columns() -> &'static str {
+    use crate::audit_store::filters::MEDIA_CALL_SQL;
     static COLUMNS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
-            ", COALESCE(SUM(CASE WHEN a.media_call IS NOT NULL THEN a.cost ELSE 0 END), 0.0)::double precision AS media\
+            ", COALESCE(SUM(CASE WHEN {MEDIA_CALL_SQL} THEN a.cost ELSE 0 END), 0.0)::double precision AS media\
              , COALESCE(SUM(a.embedding_cost), 0.0)::double precision AS embedding{}",
             billed_unit_columns()
         )
@@ -2210,9 +2208,8 @@ pub struct AnalyticsScope {
 /// when it carries ANY of them. A token that is not a badge code refuses the
 /// request — dropping it would widen the filter, to every row when no token is
 /// left. Empty tokens are no filter of their own; an empty value is none. The
-/// alert codes are refused too: no stored badge can match them (a row's
-/// session alert is added when it is read, a session's alert is its
-/// `alert_level`, masked per profile) — the alert filter is `alert_level`.
+/// alert codes are refused too: no stored badge can match them (a
+/// session's own finding is masked per profile) — the filter for them is `level`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BadgeCodes(pub Vec<streamscope_core::audit::AuditBadgeCode>);
 
@@ -2235,7 +2232,7 @@ impl std::str::FromStr for BadgeCodes {
                 match code {
                     streamscope_core::audit::AuditBadgeCode::SessionAlert
                     | streamscope_core::audit::AuditBadgeCode::AgentAlert => {
-                        Err(format!("`badges`: `{t}` is an alert; filter by `alert_level` instead"))
+                        Err(format!("`badges`: `{t}` is an alert; filter by `level` instead"))
                     }
                     _ => Ok(code),
                 }
@@ -2342,7 +2339,7 @@ mod badge_codes_tests {
     fn an_alert_code_is_refused_for_the_alert_filter() {
         for alert in ["session_alert", "agent_alert", "tool_blocked,session_alert"] {
             let err = alert.parse::<BadgeCodes>().unwrap_err();
-            assert!(err.contains("alert_level"), "{alert}: {err}");
+            assert!(err.contains("`level`"), "{alert}: {err}");
         }
         // Positive control: the code beside it alone is accepted.
         assert!("tool_blocked".parse::<BadgeCodes>().is_ok());
@@ -2559,6 +2556,29 @@ static USABLE_JUDGE_MODEL: std::sync::LazyLock<String> = std::sync::LazyLock::ne
     ))
 });
 
+/// Whether the analysis agent can call this model under this alias.
+pub(crate) async fn usable_judge_model(conn: &mut Scoped, model: &str) -> Result<bool, ApiError> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(USABLE_JUDGE_MODEL.as_str()))
+        .bind(model)
+        .fetch_one(conn)
+        .await
+        .map_err(|e| {
+            tracing::error!("judge model check: {e}");
+            ApiError::internal("failed to check the LLM of the experts")
+        })
+}
+
+/// Whether the agent can call what is stored as `model`: it reads one that is no
+/// alias as the name of an upstream model.
+pub(crate) async fn callable_judge_model(conn: &mut Scoped, model: &str) -> Result<bool, ApiError> {
+    static CALLABLE: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| USABLE_JUDGE_MODEL.replace("r.alias = $1", "(r.alias = $1 OR m.upstream_model = $1)"));
+    sqlx::query_scalar(sqlx::AssertSqlSafe(CALLABLE.as_str())).bind(model).fetch_one(conn).await.map_err(|e| {
+        tracing::error!("judge model check: {e}");
+        ApiError::internal("failed to check the LLM of the experts")
+    })
+}
+
 /// Refuse a judge model the analysis agent could not call. A write path checks
 /// this only when the value changes: a grant revoked later leaves a stored model
 /// that analysis holds on, and that model's row must stay editable.
@@ -2566,19 +2586,11 @@ pub(crate) async fn refuse_unusable_judge_model(
     conn: &mut Scoped,
     model: &str,
 ) -> Result<(), ApiError> {
-    let usable: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(USABLE_JUDGE_MODEL.as_str()))
-        .bind(model)
-        .fetch_one(conn)
-        .await
-        .map_err(|e| {
-            tracing::error!("judge model check: {e}");
-            ApiError::internal("failed to check the judge model")
-        })?;
-    if usable {
+    if usable_judge_model(conn, model).await? {
         return Ok(());
     }
     Err(ApiError::bad_request(format!(
-        "{model} cannot be a judge model: no enabled text route serves it on a provider granted to \
+        "{model} cannot be the LLM of the experts: no enabled text route serves it on a provider granted to \
          the Agent workspace. Grant one on that workspace's Access tab, or pick another model."
     ))
     .code(ApiErrorCode::JudgeModelNotGranted))
@@ -2590,12 +2602,52 @@ pub(crate) const JUDGE_CAPABLE_MARKER: &str = "--{judge_capable}";
 /// Model `m` can answer the judge — or serve as a client's chat model slot:
 /// its type is not one that produces no text reply (`model_type` is free
 /// text, so the known non-chat kinds are excluded rather than one spelling of
-/// "chat" required).
+/// "chat" required), and it is no decision model
+/// ([`streamscope_core::config::model_map::DECISION_FORMAT`]). The query joins
+/// its server as `s`.
 pub(crate) const JUDGE_CAPABLE: &str =
-    "COALESCE(m.model_type, 'text') NOT IN ('image', 'audio', 'video', 'embedding', 'rerank')";
+    "COALESCE(m.model_type, 'text') NOT IN ('image', 'audio', 'video', 'embedding', 'rerank') \
+     AND COALESCE(m.upstream_api_format, s.upstream_api_format) IS DISTINCT FROM 'systemone'";
+
+/// Marker a SQL literal carries on its own line where [`DECISION_CAPABLE`] belongs.
+pub(crate) const DECISION_CAPABLE_MARKER: &str = "--{decision_capable}";
+
+/// Model `m` is a decision model
+/// ([`streamscope_core::config::model_map::DECISION_FORMAT`]), what an expert
+/// that asks a question needs. The query joins its server as `s`.
+pub(crate) const DECISION_CAPABLE: &str = "COALESCE(m.upstream_api_format, s.upstream_api_format) = 'systemone'";
+
+/// The aliases an expert's question can be sent to: a live route to a decision
+/// model, on a provider the Agent workspace holds a live grant on.
+static USABLE_DECISION_MODELS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    with_agent_route_parts(concat!(
+        r#"SELECT DISTINCT r.alias
+             FROM downstream_routes r
+             JOIN upstream_models m ON m.id = r.model_id
+             JOIN upstream_servers s ON s.id = m.server_id
+            WHERE "#,
+        live_route_sql!(),
+        r#"
+              AND
+--{agent_granted}
+              AND
+--{decision_capable}"#
+    ))
+});
+
+pub(crate) async fn usable_decision_models(conn: &mut Scoped) -> Result<std::collections::HashSet<String>, ApiError> {
+    let aliases: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(USABLE_DECISION_MODELS.as_str()))
+        .fetch_all(conn)
+        .await
+        .map_err(|e| {
+            tracing::error!("decision models: {e}");
+            ApiError::internal("failed to load the decision models")
+        })?;
+    Ok(aliases.into_iter().collect())
+}
 
 /// Splice the agent-route fragments into a query over route `r` and its model
-/// `m`: [`AGENT_GRANTED`] and [`JUDGE_CAPABLE`]. Only constants are spliced,
+/// `m`: [`AGENT_GRANTED`], [`JUDGE_CAPABLE`] and [`DECISION_CAPABLE`]. Only constants are spliced,
 /// and the base query is `&'static str`, so no request-derived text can reach
 /// the SQL.
 pub fn with_agent_route_parts(sql: &'static str) -> String {
@@ -2604,6 +2656,7 @@ pub fn with_agent_route_parts(sql: &'static str) -> String {
         &with_live_provider_grants(AGENT_GRANTED),
     )
     .replace(JUDGE_CAPABLE_MARKER, JUDGE_CAPABLE)
+    .replace(DECISION_CAPABLE_MARKER, DECISION_CAPABLE)
 }
 
 pub fn catalog_join(model: &'static str, server: &'static str) -> String {
@@ -2832,7 +2885,9 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
         )
         // Traces + Sessions
         .route("/traces/{request_id}", get(audit::get_trace))
-        .route("/sessions/{session_id}", get(audit::get_session))
+        .route("/sessions/{session_id}", get(audit::get_session).patch(session_flag::update_session))
+        .route("/sessions/{session_id}/findings", get(session_flag::list_session_findings))
+        .route("/audit/{request_id}/findings", get(session_flag::list_request_findings))
         .route(
             "/sessions/{session_id}/conversation",
             get(audit::get_session_conversation),
@@ -3270,8 +3325,8 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
         // Session export: destinations and deliveries.
         .nest("/export", export::export_router())
         .nest("/detectors", detectors::detectors_router())
-        .nest("/questions", questions::questions_router())
         .nest("/session-answers", session_answers::session_answers_router())
+        .nest("/expert-results", expert_results::expert_results_router())
         // Config sync status (tenant-scoped)
         .route("/config-sync/tenant-status", get(crate::edge_v2::status::tenant_sync_status))
         // Changelog
@@ -3461,6 +3516,7 @@ pub fn portal_sessions_router() -> Router<Arc<AdminState>> {
     Router::new()
         .route("/sessions", get(portal::my_sessions))
         .route("/sessions/{id}/conversation", get(portal::my_session_conversation))
+        .route("/sessions/{id}/findings", get(portal::my_session_findings))
         .route("/sessions/{id}/linked", get(portal::my_session_linked))
         .route("/sessions/{id}/export", session_export::portal_export_route())
         .route_layer(axum::middleware::from_fn(portal_pages::sessions_fence))
@@ -3476,6 +3532,7 @@ pub fn portal_content_router() -> Router<Arc<AdminState>> {
         .route("/audit/media/{hash}", get(portal::my_media))
         .route("/audit/tool-definitions/{hash}", get(portal::my_tool_definition_blob))
         .route("/audit/{request_id}", get(portal::my_trace))
+        .route("/audit/{request_id}/findings", get(portal::my_request_findings))
         .route("/audit/{request_id}/web", get(portal::my_web_calls_for_request))
         .route_layer(axum::middleware::from_fn(portal_pages::content_fence))
 }

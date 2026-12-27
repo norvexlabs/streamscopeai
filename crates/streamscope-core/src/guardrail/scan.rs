@@ -15,8 +15,8 @@
 use std::collections::HashMap;
 
 use crate::audit::badge::{AuditBadge, GuardrailAction, Phase};
-use super::classifier::{classify_items, RoundWindows, MAX_ROUND_WINDOWS};
-use super::question::{Asked, Item};
+use super::classifier::{classify_items, RoundWindows, Who, MAX_ROUND_WINDOWS};
+use super::expert::{ExpertAction, ExpertResult, Item, Unchecked};
 use crate::guardrail::{
     CheckKind, ClassifierConfig, GuardrailCategory, GuardrailError, GuardrailFailMode, InjectionCheck, Reader, Round,
     ScanResult, ToolReading,
@@ -180,6 +180,8 @@ pub struct CheckOutcome {
     pub nothing_read: bool,
     /// What was found in which input, by its `id`: reported before or not.
     pub found: Vec<(String, CheckKind)>,
+    /// What an expert said of each input withheld for it, by its `id`.
+    pub withheld_by: Vec<(String, ExpertResult)>,
 }
 
 impl CheckOutcome {
@@ -189,6 +191,7 @@ impl CheckOutcome {
             withhold(&mut self.strips, id, notice);
         }
         self.found.extend(other.found);
+        self.withheld_by.extend(other.withheld_by);
         self.steps.extend(other.steps);
         for badge in other.badges {
             if !self.badges.contains(&badge) {
@@ -214,7 +217,7 @@ pub(crate) fn withhold<K: std::hash::Hash + Eq>(strips: &mut HashMap<K, String>,
 enum GuardrailStripReason {
     /// The classifier flagged the content as a prompt-injection attempt.
     Injection,
-    /// A question of the organisation's own found it.
+    /// An expert of the organisation found it.
     Policy,
     /// The classifier could not be reached and `fail_mode = closed`.
     Unavailable,
@@ -331,7 +334,7 @@ fn is_outage(reason: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Withheld {
     Injection,
-    /// For a question of the organisation's own.
+    /// For what an expert reads for.
     Policy,
     Unavailable,
     Incomplete,
@@ -392,7 +395,7 @@ fn step(
         tool_use_id: inp.id.clone(),
         name: "guardrail:classifier".to_string(),
         detector: None,
-        question: None,
+        expert: None,
         phase: surface.phase(),
         target: truncate_with_marker(&inp.target, TARGET_MAX_CHARS),
         category,
@@ -661,7 +664,7 @@ fn fold_enforce_error(
         steps,
         badges: vec![AuditBadge::GuardrailError { reason, withheld: closed }],
         nothing_read: true,
-        found: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -679,7 +682,7 @@ pub async fn run_checks(
     checks: &[InjectionCheck],
     inputs: &[GuardrailInput],
     surface: GuardrailSurface,
-    reader: Reader,
+    reader: &Reader,
 ) -> Option<CheckOutcome> {
     if checks.is_empty() || inputs.is_empty() {
         return None;
@@ -693,7 +696,7 @@ pub async fn run_checks(
     };
     let announced = &announced;
 
-    // One call for the checks that ask one detector.
+    // One scan for the checks that ask one detector, or one decision model.
     let mut groups: Vec<Vec<&InjectionCheck>> = Vec::new();
     for check in checks {
         match groups.iter_mut().find(|group| group[0].asks_as(check)) {
@@ -702,7 +705,7 @@ pub async fn run_checks(
         }
     }
     let scans = groups.into_iter().map(|group| async move {
-        let deadline = group[0].classifier().deadline;
+        let deadline = group[0].deadline();
         let (of, named): (Vec<&InjectionCheck>, Vec<&GuardrailInput>) =
             inputs.iter().flat_map(|input| group.iter().map(move |check| (*check, input))).unzip();
         let out = read_for(&of, &named, surface, reader, deadline).await;
@@ -725,14 +728,14 @@ pub async fn run_checks(
 /// `inputs`), as one batch of a scan that ends at `deadline`. A text several
 /// checks read is there once for each, under one `id`.
 ///
-/// INVARIANT: every check of `of` asks one detector the same way
+/// INVARIANT: every check of `of` asks one detector the same way, or one model
 /// ([`InjectionCheck::asks_as`]): the texts are read in one call, and only what
 /// becomes of each is its own check's.
 pub async fn run_checks_by(
     of: &[InjectionCheck],
     inputs: &[GuardrailInput],
     surface: GuardrailSurface,
-    reader: Reader,
+    reader: &Reader,
     deadline: tokio::time::Instant,
 ) -> Option<CheckOutcome> {
     let of: Vec<&InjectionCheck> = of.iter().collect();
@@ -744,22 +747,25 @@ async fn read_for(
     of: &[&InjectionCheck],
     inputs: &[&GuardrailInput],
     surface: GuardrailSurface,
-    reader: Reader,
+    reader: &Reader,
     deadline: tokio::time::Instant,
 ) -> Option<CheckOutcome> {
     debug_assert_eq!(of.len(), inputs.len(), "a check for each input");
-    debug_assert!(of.windows(2).all(|pair| pair[0].asks_as(pair[1])), "one detector for all of them");
+    debug_assert!(of.windows(2).all(|pair| pair[0].asks_as(pair[1])), "one reader for all of them");
     if inputs.is_empty() {
         return None;
     }
-    let cfg = ClassifierConfig { deadline, ..of.first()?.classifier() };
+    let who = of.first()?.who(reader, deadline);
     // The step says who read: a detector that is renamed or deleted later keeps
     // the name it had. What stands for a missing one has none.
-    let name = Some(cfg.detector_name.clone()).filter(|name| !name.is_empty());
-    let asked: Vec<Option<Asked>> = of.iter().map(|check| check.asked()).collect();
+    let name = match &who {
+        Who::Detector(cfg) => Some(cfg.detector_name.clone()).filter(|name| !name.is_empty()),
+        Who::Model(_) => None,
+    };
     let items: Vec<Item<'_>> =
-        inputs.iter().zip(&asked).map(|(input, asked)| Item { text: &input.classifiable, asked: asked.as_ref() }).collect();
-    let round = classify_items(cfg, &items, surface, Some(reader)).await;
+        inputs.iter().zip(of).map(|(input, check)| Item { text: &input.classifiable, expert: check.expert() }).collect();
+    let round = classify_items(&who, &items, surface, Some(reader)).await;
+    let withheld_by = tell(of, inputs, &round, reader);
     let failed = round.as_ref().map_or_else(Some, |round| round.failure.as_ref());
     if let Some(e) = failed {
         tracing::warn!(
@@ -769,10 +775,56 @@ async fn read_for(
         );
     }
     let mut out = fold(of, inputs, &round, surface);
+    out.withheld_by = withheld_by;
     for step in &mut out.steps {
         step.detector.clone_from(&name);
     }
     Some(out)
+}
+
+/// Put what each expert said, of each text it read, among the request's results.
+/// Answers those of the texts it withheld ([`CheckOutcome::withheld_by`]).
+fn tell(
+    of: &[&InjectionCheck],
+    inputs: &[&GuardrailInput],
+    round: &Result<Round, GuardrailError>,
+    reader: &Reader,
+) -> Vec<(String, ExpertResult)> {
+    let mut withheld_by = Vec::new();
+    for (i, check) in of.iter().enumerate() {
+        let Some(expert) = check.expert() else { continue };
+        let (read, cause) = match round {
+            Ok(round) => (round.results.get(i), round.cut_short.get(i).and_then(Option::as_ref)),
+            Err(e) => (None, Some(e)),
+        };
+        let flagged = read.is_some_and(|r| r.verdict.flagged);
+        // A finding in what was read stands, whatever was not.
+        let unchecked = (!flagged && !read.is_some_and(|r| r.fully_scanned)).then(|| Unchecked::of(cause));
+        let action = match (flagged, unchecked) {
+            (true, _) if check.enforces() => ExpertAction::Replaced,
+            (true, _) if read.is_some_and(|r| r.repeat) => ExpertAction::Repeated,
+            (true, _) => ExpertAction::Recorded,
+            (false, Some(_)) if check.withholds_unread() => ExpertAction::Replaced,
+            (false, Some(_)) => ExpertAction::NotChecked,
+            (false, None) => ExpertAction::Passed,
+        };
+        let result = ExpertResult {
+            probability: read.filter(|_| unchecked.is_none()).map(|r| r.verdict.confidence),
+            unchecked,
+            flagged,
+            action,
+            ..expert.unread(check.at(), Unchecked::Failed)
+        };
+        let decision = read.and_then(|r| r.decision.clone()).unwrap_or_default();
+        let result = decision.onto(result);
+        if action == ExpertAction::Replaced
+            && let Some(input) = inputs.get(i)
+        {
+            withheld_by.push((input.id.clone(), result.clone()));
+        }
+        reader.results().add(result);
+    }
+    withheld_by
 }
 
 /// Fold one reading for every input's own check. Inputs whose checks look for
@@ -809,14 +861,18 @@ fn fold(
             Err(e) => Err(e.clone()),
         };
         let mut folded = fold_as((way.enforces(), way.withholds_unread()), &named, &round, surface);
-        // The badge of a failed call names no question; its steps do. An
-        // enforcing check has them already.
-        if let (Err(e), true, false) = (&round, way.is_question(), way.enforces()) {
+        // A guardrail badge is a detector's. What an expert found, or did not
+        // read, is told by its own result (`tell`).
+        if way.expert().is_some() {
+            folded.badges.clear();
+        }
+        // An enforcing check has the steps of a failed call already.
+        if let (Err(e), true, false) = (&round, way.expert().is_some(), way.enforces()) {
             let failed = |input| step(input, surface, None, None, GuardrailStepOutcome::Error, Some(error_reason(e)));
             folded.steps = named.iter().map(failed).collect();
         }
         for step in &mut folded.steps {
-            step.question = way.question().map(|question| question.name().to_string());
+            step.expert = way.expert().map(|expert| expert.name().to_string());
         }
         if let Ok(round) = &round {
             let flagged = named.iter().zip(&round.results).filter(|(_, result)| result.verdict.flagged);
@@ -873,6 +929,7 @@ mod tests {
             verdict: verdict(flagged, confidence),
             fully_scanned: true,
             repeat: false,
+            decision: None,
         }
     }
 
@@ -883,6 +940,7 @@ mod tests {
             verdict: verdict(flagged, confidence),
             fully_scanned: false,
             repeat: false,
+            decision: None,
         }
     }
 
@@ -1379,9 +1437,9 @@ mod tests {
         use crate::audit::badge::AuditBadge;
         use crate::guardrail::checks::{CheckKind, CheckMode, Checkpoint::McpResults};
         use crate::guardrail::{settings::fixture, GuardrailCategory, GuardrailError, GuardrailFailMode::Closed, Round, ScanResult, Withheld};
-        let [one, two] = [1, 2].map(|n| CheckKind::Question(uuid::Uuid::from_u128(n)));
+        let [one, two] = [1, 2].map(|n| CheckKind::Expert(uuid::Uuid::from_u128(n)));
         let on = |kind| (kind, McpResults, CheckMode::Enforce, Closed);
-        let settings = fixture::decided(&fixture::decision_at("http://m.test"), &[on(two), on(one), on(CheckKind::Injection)]);
+        let settings = fixture::with_experts(&fixture::at("http://m.test"), &[on(two), on(one), on(CheckKind::Injection)]);
         let of = settings.reads(McpResults);
         assert_eq!(of.iter().map(|c| c.kind()).collect::<Vec<_>>(), [CheckKind::Injection, one, two], "injection, then by name");
         let input = ginput("t", "tool");
@@ -1399,7 +1457,7 @@ mod tests {
 
         let out = run([scan(true, 0.9), policy(true), policy(true)], vec![None; 3]);
         assert_eq!(told(&out), (notice(GuardrailStripReason::Injection), Some(Withheld::Injection)));
-        assert_eq!(out.steps.iter().map(|s| s.question.as_deref()).collect::<Vec<_>>(), [None, Some("Question 1"), Some("Question 2")]);
+        assert_eq!(out.steps.iter().map(|s| s.expert.as_deref()).collect::<Vec<_>>(), [None, Some("Expert 1"), Some("Expert 2")]);
         assert_eq!(out.found, [("t".to_string(), CheckKind::Injection), ("t".to_string(), one), ("t".to_string(), two)]);
 
         let out = run([scan_partial(false, 0.0), policy(false), policy(true)], vec![Some(GuardrailError::Timeout(1)), None, None]);
@@ -1414,13 +1472,73 @@ mod tests {
         assert!(out.strips.is_empty() && out.steps.is_empty() && out.found.is_empty());
         assert_eq!(Withheld::of_input(&out.steps, "t"), None);
 
-        // Nobody could be asked, and the checks only record: which questions
+        // Nobody could be asked, and the checks only record: which experts
         // failed is said.
         let of: Vec<_> = of.iter().map(|check| check.observed()).collect();
         let failed = Err(GuardrailError::Settings);
         let out = super::fold(&of.iter().collect::<Vec<_>>(), &[&input; 3], &failed, GuardrailSurface::McpResult);
-        let told: Vec<_> = out.steps.iter().map(|s| (s.question.as_deref(), s.error.as_deref())).collect();
-        assert_eq!(told, [(Some("Question 1"), Some("settings")), (Some("Question 2"), Some("settings"))]);
+        let told: Vec<_> = out.steps.iter().map(|s| (s.expert.as_deref(), s.error.as_deref())).collect();
+        assert_eq!(told, [(Some("Expert 1"), Some("settings")), (Some("Expert 2"), Some("settings"))]);
         assert!(out.nothing_read && out.strips.is_empty());
+    }
+
+    /// Each reading of an expert is a result, the clean and the missing ones
+    /// too; a detector's is none.
+    #[tokio::test]
+    async fn every_reading_of_an_expert_is_a_result() {
+        use crate::guardrail::checks::{CheckKind, CheckMode, Checkpoint::McpResults};
+        use crate::guardrail::expert::{testing::Scripted, ExpertAction, Unchecked};
+        use crate::guardrail::{run_checks, settings::fixture, GuardrailFailMode};
+        use crate::proxy::decide::Undecided;
+        let expert = CheckKind::Expert(uuid::Uuid::from_u128(1));
+        let judge = Scripted::new(|_, _, text| match text {
+            "zz budget" => Err(Undecided::OverBudget),
+            text => Ok(if text == "zz bad" { 0.8 } else { 0.1 }),
+        });
+        let told = async |text: &str, mode, on_error| {
+            let settings = fixture::with_experts(&fixture::at("http://m.test"), &[(expert, McpResults, mode, on_error)]);
+            let reader = judge.reader(uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+            let input = GuardrailInput { classifiable: text.to_string(), ..ginput("t", "tool") };
+            let out = run_checks(&settings.reads(McpResults), &[input], GuardrailSurface::McpResult, &reader).await.unwrap();
+            let [said] = &reader.results().all()[..] else { panic!("one result") };
+            assert_eq!((said.expert.as_str(), said.place, said.item), ("Expert 1", McpResults, 0));
+            assert!(said.decision_request_id.is_some() && said.model_alias.as_deref() == Some("decider"));
+            assert!(!serde_json::to_string(said).unwrap().contains(text), "no word of what was read");
+            assert_eq!(out.strips.contains_key("t"), said.action == ExpertAction::Replaced);
+            (said.probability, said.unchecked, said.flagged, said.action)
+        };
+        use {CheckMode::{Enforce, Observe}, GuardrailFailMode::{Closed, Open}};
+        assert_eq!(told("zz good", Enforce, Closed).await, (Some(0.1), None, false, ExpertAction::Passed));
+        assert_eq!(told("zz bad", Observe, Closed).await, (Some(0.8), None, true, ExpertAction::Recorded));
+        assert_eq!(told("zz bad", Enforce, Open).await, (Some(0.8), None, true, ExpertAction::Replaced));
+        let unread = Some(Unchecked::OverBudget);
+        assert_eq!(told("zz budget", Enforce, Closed).await, (None, unread, false, ExpertAction::Replaced));
+        assert_eq!(told("zz budget", Enforce, Open).await, (None, unread, false, ExpertAction::NotChecked));
+        assert_eq!(told("zz budget", Observe, Closed).await, (None, unread, false, ExpertAction::NotChecked));
+    }
+
+    /// A tool's result an expert flagged on its call comes back in a model
+    /// request: only recorded, it is no finding of that one; withheld, it is.
+    #[tokio::test]
+    async fn a_result_that_comes_back_is_an_expert_s_finding_once() {
+        use crate::guardrail::checks::{CheckKind, CheckMode, Checkpoint::{ClientToolResults, McpResults}};
+        use crate::guardrail::expert::{testing::Scripted, ExpertAction};
+        use crate::guardrail::{run_checks, settings::fixture, GuardrailFailMode::Open};
+        let expert = CheckKind::Expert(uuid::Uuid::from_u128(1));
+        let judge = Scripted::new(|_, _, _| Ok(0.8));
+        for (mode, again) in [(CheckMode::Observe, ExpertAction::Repeated), (CheckMode::Enforce, ExpertAction::Replaced)] {
+            let settings = fixture::with_experts(&fixture::at("http://m.test"), &[(expert, McpResults, CheckMode::Observe, Open), (expert, ClientToolResults, mode, Open)]);
+            let (tenant, user) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+            for (at, surface, action) in [
+                (McpResults, GuardrailSurface::McpResult, ExpertAction::Recorded),
+                (ClientToolResults, GuardrailSurface::Inbound, again),
+            ] {
+                let reader = judge.reader(tenant, user);
+                let input = GuardrailInput { classifiable: "a tool's result of some length".into(), ..ginput("t", "tool") };
+                run_checks(&settings.reads(at), &[input], surface, &reader).await.unwrap();
+                let [said] = &reader.results().all()[..] else { panic!("one result") };
+                assert_eq!((said.flagged, said.action), (true, action), "{mode:?} {at:?}");
+            }
+        }
     }
 }

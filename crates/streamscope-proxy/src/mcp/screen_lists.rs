@@ -251,23 +251,23 @@ impl ListGuard {
         if said.iter().all(|one| one.text.main.is_empty() && one.text.extra.is_empty()) {
             return settled(Found::default());
         }
-        let (check, reader) = (self.check.clone(), self.reader);
-        let deadline = check.classifier().deadline;
+        let (check, reader) = (self.check.clone(), self.reader.clone());
+        let deadline = check.deadline();
         if check.enforces() {
-            let mut found = reported::scan(&check, &said, reader, None, deadline).await;
+            let mut found = reported::scan(&check, &said, &reader, None, deadline).await;
             let row = row_of(&mut found);
             return Read { strips: found.strips, unread: found.unread.is_some(), ..settled(row) };
         }
         // Before the answer leaves: the request that carries it may come first.
-        let printed = printed.map(|text| ToolReading::announce(reader, text, [check.kind()]));
+        let printed = printed.map(|text| ToolReading::announce(&reader, text, [check.kind()]));
         let reading = tokio::spawn(async move {
-            let mut found = reported::scan(&check, &said, reader, None, deadline).await;
+            let mut found = reported::scan(&check, &said, &reader, None, deadline).await;
             if let Some(printed) = printed {
                 printed.settle(check.kind(), found.found.is_some());
             }
             row_of(&mut found)
         });
-        Read { screening: Screening::Underway(reading), ..settled(Found::default()) }
+        Read { screening: Screening::Underway(reading.into()), ..settled(Found::default()) }
     }
 }
 
@@ -279,7 +279,7 @@ fn row_of(found: &mut DescribedOutcome) -> Found {
     let mut steps = std::mem::take(&mut found.steps);
     steps.retain(|step| step.category.is_some());
     steps.iter_mut().for_each(|step| step.tool_use_id.insert_str(0, STEP_PREFIX));
-    Found { badges: std::mem::take(&mut found.badges), steps }
+    Found { badges: std::mem::take(&mut found.badges), steps, experts: Default::default() }
 }
 
 /// What stands between two servers' instructions, and after the administrator's.

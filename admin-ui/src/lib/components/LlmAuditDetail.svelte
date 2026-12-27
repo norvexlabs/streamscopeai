@@ -1,12 +1,13 @@
 <script lang="ts">
-  // Expanded LLM audit row body. Owns trace + media-blob lifecycle for a
+  // The detail of an LLM request, and of a decision's: the same fields, then
+  // the content (of a decision, what was asked and answered: `DecisionCall`). Owns trace + media-blob lifecycle for a
   // single LLM row — the parent only feeds in the row + app registry and
   // receives an `ondiff` callback when the operator clicks "Show diff",
   // since the diff side-sheet is a viewport-scoped overlay anchored to the
   // page.
-  import { onMount } from 'svelte';
+  import { onMount, type Snippet } from 'svelte';
   import { sentBefore } from '#lib/traceEvents.js';
-  import { formatErrorCategory } from '#lib/failures.js';
+  import { formatErrorCategory, refusalText } from '#lib/failures.js';
   import type { components } from '#lib/generated/api-types.js';
   import { adminApi } from '#lib/api-client.js';
   import { portalApi } from '#lib/portal-client.js';
@@ -21,6 +22,7 @@
   import Icon from '#lib/components/Icon.svelte';
   import RequestParamsPanel from '#lib/components/RequestParamsPanel.svelte';
   import RunField from '#lib/components/audit/RunField.svelte';
+  import DecisionCall from '#lib/components/audit/DecisionCall.svelte';
   import DetailField from '#lib/components/audit/DetailField.svelte';
   import MetricChip from '#lib/components/audit/MetricChip.svelte';
   import {
@@ -37,7 +39,7 @@
   import McpCallEvent from '#lib/components/events/McpCallEvent.svelte';
   import CitationList from '#lib/components/events/CitationList.svelte';
   import StoredMedia from '#lib/components/events/StoredMedia.svelte';
-  import { guardrailsTone, dedupeBadgesByCode } from '#lib/badges.js';
+  import { guardrailsTone, detailBadges } from '#lib/badges.js';
   import { isNestedCall, programCalls } from '#lib/programCalls.js';
   import { m } from '#lib/paraglide/messages.js';
   import type { DiffDetail } from '#lib/components/browse/DiffPanel.svelte';
@@ -53,7 +55,7 @@
   const viewedWorkspace = portalWorkspace();
 
   type AuditLogRow = components['schemas']['AuditLogRow'];
-  type LlmRow = Extract<AuditLogRow, { kind: 'llm' }>;
+  type LlmRow = Extract<AuditLogRow, { kind: 'llm' | 'decision' }>;
   type TraceResponse = components['schemas']['TraceResponse'];
 
   interface Props {
@@ -65,13 +67,14 @@
      *  the row must never hold a class back from being changed. */
     qosClassNames?: Map<string, string>;
     ondiff?: (detail: DiffDetail) => void;
-    /** Beside its session's conversation (the activity explorer): the content
-     *  is open from the start, at what this request added (what was sent before
-     *  is folded), and no link leaves for the session. */
+    /** Beside its session's conversation (the activity explorer): what was asked
+     *  and answered comes first, and no link leaves for the session. */
     besideSession?: boolean;
+    /** What was found in it, at the head of its content. */
+    found?: Snippet;
   }
 
-  let { row, appRegistry, qosClassNames, ondiff, besideSession = false }: Props = $props();
+  let { row, appRegistry, qosClassNames, ondiff, besideSession = false, found }: Props = $props();
 
   /** The class's name, when this reader knows it. */
   const className = $derived(
@@ -93,17 +96,13 @@
   let trace = $state<TraceResponse | null>(null);
   let traceError = $state(false);
   let loadingTrace = $state(false);
-  let showTrace = $state(false);
   let traceJsonMode = $state(false);
   let showBefore = $state(false);
   let traceViewMode = $state<'effective' | 'original'>('effective');
 
   let viewingBlob = $state(false);
 
-  async function viewTrace() {
-    if (showTrace) { showTrace = false; return; }
-    showTrace = true;
-    if (trace) return;
+  async function loadTrace() {
     loadingTrace = true;
     // Member plane fetches its own request through the ownership-gated portal
     // route; admin uses the tenant-scoped trace route (with raw payloads).
@@ -122,7 +121,8 @@
     loadingTrace = false;
   }
   onMount(() => {
-    if (besideSession) void viewTrace();
+    // A decision is shown whole by `DecisionCall`: it has no conversation to read.
+    if (row.kind === 'llm') void loadTrace();
   });
 
 
@@ -139,6 +139,8 @@
   // Six significant digits, trailing zeros trimmed — enough to reproduce the
   // conversion by hand without printing a float's full binary tail.
   const fxRateLabel = $derived(String(Number(row.fx_rate.toPrecision(6))));
+
+  const badgesShown = $derived(detailBadges(row, { listed: !!found, turn: row.kind === 'llm' }));
 
   /** Whether the trace's events already show its response as the assistant's message. */
   function responseInEvents(t: TraceResponse): boolean {
@@ -175,11 +177,16 @@
 {/snippet}
 
 {#snippet failure()}
-  <!-- ─── Error Detail (multi-line) ───────────────────────────────── -->
-  {#if row.error_detail}
+  <!-- ─── Why it failed: told here once, its content does not repeat it ─ -->
+  {#if row.error_detail || row.error_category}
     <div class="space-y-1">
-      <span class="block text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.audit_detail_error_detail()}</span>
-      <pre class="text-xs font-mono text-(--error) whitespace-pre-wrap p-2 rounded-sm bg-(--error)/5 border border-(--error) max-h-32 overflow-y-auto">{row.error_detail}</pre>
+      <div class="flex flex-wrap items-baseline gap-2 text-xs text-(--text-secondary)">
+        <h4 class="text-[10px] font-semibold uppercase tracking-wider">{m.audit_detail_error_detail()}</h4>
+        <span>{[row.error_category && formatErrorCategory(row.error_category), row.status_code && row.status_code >= 400 && `HTTP ${row.status_code}`].filter(Boolean).join(' · ')}</span>
+      </div>
+      {#if row.error_detail}
+      <pre class="text-xs font-mono text-(--error) whitespace-pre-wrap p-2 rounded-sm bg-(--error)/5 border border-(--error) max-h-32 overflow-y-auto">{refusalText(row.error_detail)}</pre>
+      {/if}
     </div>
   {/if}
 {/snippet}
@@ -206,7 +213,9 @@
         </span>
       </DetailField>
     {/if}
-    <DetailField label={m.audit_detail_api_version()} value={(row.api_version || '--').replace(/^"|"$/g, '')} />
+    {#if row.kind !== 'decision'}
+      <DetailField label={m.audit_detail_api_version()} value={(row.api_version || '--').replace(/^"|"$/g, '')} />
+    {/if}
     <DetailField label={m.audit_detail_app()}>
       {#if row.app_id && selfScoped}
         <span class="ml-2 text-(--text-primary)">{appName(appRegistry, row.app_id)}</span>
@@ -260,7 +269,9 @@
   </div>
 
   <!-- ─── Media Details ──────────────────────────────────────────── -->
-  {#if row.media_call}
+  {#if row.kind === 'decision'}
+    <!-- Shown whole as its content. -->
+  {:else if row.media_call}
     {const mcall = $derived(row.media_call)}
     {const mcat = $derived(mediaCallCategory(mcall))}
     {const mparams = $derived(mcall.params ?? {})}
@@ -329,10 +340,14 @@
       <h4 class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">
         {m.audit_detail_cost()}
       </h4>
-      <span class="font-mono text-sm text-(--text-primary)">
-        {formatPrice(row.cost, row.cost_currency)}
-      </span>
-      <span class="text-[10px] text-(--text-tertiary)">{row.cost_currency}</span>
+      {#if !row.cost && (row.badges ?? []).some((b) => b.code === 'unpriced')}
+        <span class="text-sm text-(--text-secondary)" title={m.badge_help_unpriced()} data-testid="cost-unpriced">{m.cost_unpriced()}</span>
+      {:else}
+        <span class="font-mono text-sm text-(--text-primary)">
+          {formatPrice(row.cost, row.cost_currency)}
+        </span>
+        <span class="text-[10px] text-(--text-tertiary)">{row.cost_currency}</span>
+      {/if}
       {#if converted}
         <!-- The provider quotes in its own currency; both figures belong on the
              row, or the total looks unrelated to what the provider charges. -->
@@ -371,13 +386,8 @@
     {/if}
   </div>
 
-  <!-- ─── Extended Metrics ─────────────────────────────────────────
-       Renders when there's at least one chip to show, or when there's
-       nothing else to say AND no error_detail follows (the explicit "No
-       extended metrics" fallback). When error_detail is the only follow-up,
-       we skip the strip entirely so the operator doesn't see an empty
-       bordered band floating above the error block. -->
-  {#if row.reasoning_tokens || row.cache_read_tokens || row.cache_creation_tokens || row.embedding_cost || row.embedding_tokens || row.zero_completion || (row.native_finish_reason && row.native_finish_reason !== row.finish_reason) || !row.error_detail}
+  <!-- ─── Extended Metrics ───────────────────────────────────────── -->
+  {#if row.reasoning_tokens || row.cache_read_tokens || row.cache_creation_tokens || row.embedding_cost || row.embedding_tokens || row.zero_completion || (row.native_finish_reason && row.native_finish_reason !== row.finish_reason)}
     <div class="flex flex-wrap items-center gap-3 text-[11px] pt-2 border-t border-(--border)">
       {#if row.reasoning_tokens}
         <MetricChip label={m.audit_detail_reasoning_tokens()} value={formatTokens(row.reasoning_tokens)} />
@@ -409,9 +419,6 @@
       {/if}
       {#if row.native_finish_reason && row.native_finish_reason !== row.finish_reason}
         <MetricChip label={m.audit_detail_native_finish_reason()} value={row.native_finish_reason} />
-      {/if}
-      {#if !row.reasoning_tokens && !row.cache_read_tokens && !row.cache_creation_tokens && !row.embedding_cost && !row.embedding_tokens && !row.zero_completion && !(row.native_finish_reason && row.native_finish_reason !== row.finish_reason)}
-        <p class="text-(--text-secondary) italic">{m.audit_detail_no_extended_metrics()}</p>
       {/if}
     </div>
   {/if}
@@ -449,24 +456,15 @@
   {#if !besideSession}{@render failure()}{/if}
 
   <!-- ─── Actions ─────────────────────────────────────────────────── -->
-  {#if !besideSession}
+  {#if !besideSession && row.conversation_session_id && !pageHidden('sessions', page.data)}
   <div class="flex flex-wrap gap-2 pt-2 border-t border-(--border)">
-    <button
-      onclick={(e) => { e.stopPropagation(); viewTrace(); }}
-      class="inline-flex items-center gap-1.5 px-3 py-1.5 border border-(--accent) rounded-lg text-xs font-medium text-(--accent) hover:bg-(--accent)/10 transition-colors"
-    >
-      <Icon name="chat" size="sm" color="var(--accent)" />
-      {showTrace ? m.audit_detail_hide_content() : m.audit_detail_view_content()}
-    </button>
-    {#if row.conversation_session_id && !pageHidden('sessions', page.data)}
       <a
         href={sessionHref(slug, page.url.pathname, row.conversation_session_id, viewedWorkspace())}
         class="inline-flex items-center gap-1.5 px-3 py-1.5 border border-(--accent) rounded-lg text-xs font-medium text-(--accent) hover:bg-(--accent)/10 transition-colors"
         onclick={(e) => e.stopPropagation()}
       >
-        {m.audit_detail_view_session()}
+        {row.kind === 'decision' && row.experts.length > 0 ? 'Session of the expert agent' : m.audit_detail_view_session()}
       </a>
-    {/if}
   </div>
   {/if}
 </div>
@@ -474,7 +472,7 @@
 
 {#snippet badges()}
 <!-- Bottom: typed audit badges (one chip per AuditBadge variant) -->
-{#if row.badges && row.badges.length > 0}
+{#if badgesShown.length > 0}
   {const td = $derived(row.transform_diff as { injection_blocks?: { transform: string }[]; messages_original_count?: number; messages_after_count?: number } | null | undefined)}
   {const modifyingTransforms = $derived(Array.from(new Set((td?.injection_blocks ?? []).map(b => b.transform).filter(Boolean))))}
   {const messageCount = $derived(td && typeof td.messages_original_count === 'number' && typeof td.messages_after_count === 'number'
@@ -484,7 +482,7 @@
   <div class={{ 'mt-4 pt-3 border-t border-(--border)': !besideSession }}>
     {#if !besideSession}<h4 class="text-xs uppercase tracking-wider text-(--text-secondary) font-medium mb-2.5">{m.audit_detail_badges()}</h4>{/if}
     <div class="flex flex-wrap gap-1.5">
-      {#each dedupeBadgesByCode(row.badges) as badge (badge.code)}
+      {#each badgesShown as badge (badge.code)}
         <Badge {badge} context={{ modifyingTransforms, messageCount, catchall }} />
       {/each}
     </div>
@@ -494,8 +492,14 @@
 
 {#snippet content()}
 <!-- Trace Viewer Panel -->
-{#if showTrace}
+{#if row.kind === 'decision'}
   <div class={{ 'mt-4 pt-4 border-t border-(--border)': !besideSession }}>
+    {@render found?.()}
+    {#if !pageHidden('sessions', page.data)}<DecisionCall call={row.media_call} />{/if}
+  </div>
+{:else}
+  <div class={{ 'mt-4 pt-4 border-t border-(--border)': !besideSession }}>
+    {@render found?.()}
     {#if loadingTrace}
       <div class="flex items-center gap-2 text-xs text-(--text-secondary) py-4 justify-center">
         <div class="w-3 h-3 border border-(--accent) border-t-transparent rounded-full animate-spin"></div>
@@ -510,49 +514,11 @@
         || trace.params
         || trace.system_prompt)}
       <div class="space-y-2">
-        <!-- Error envelope — surfaced for any audit row that carries an
-             error_detail / error_category. Always rendered first when the
-             row is an error so an operator sees the failure context up top,
-             even when there's also a partial trace (upstream 4xx/5xx with
-             captured content). For pre-pipeline errors this is the entire
-             "content". -->
-        {#if trace.error_detail || trace.error_category || (trace.status_code && trace.status_code >= 400)}
-          <div class="rounded-lg border border-(--error-border) bg-(--error-bg) p-3 space-y-2">
-            <div class="flex items-center gap-2 flex-wrap">
-              <span class="text-[10px] font-semibold uppercase tracking-wider text-(--error-text)">{m.audit_detail_error()}</span>
-              {#if trace.status_code}
-                <span class="px-1.5 py-0.5 text-[10px] font-mono rounded-sm bg-(--error)/15 text-(--error-text)">HTTP {trace.status_code}</span>
-              {/if}
-              {#if trace.error_category}
-                <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--error)/10 text-(--error-text)">{formatErrorCategory(trace.error_category)}</span>
-              {/if}
-              {#if trace.model_used}
-                <span class="text-[10px] font-mono text-(--text-secondary)">{trace.model_used}</span>
-              {/if}
-              {#if trace.provider}
-                <span class="text-[10px] text-(--text-secondary)">via {trace.provider}</span>
-              {/if}
-            </div>
-            {#if trace.error_detail}
-              <pre class="text-xs font-mono text-(--error-text) whitespace-pre-wrap wrap-break-word">{trace.error_detail}</pre>
-            {/if}
-            {#if !hasContent}
-              <p class="text-[10px] text-(--text-secondary) italic">
-                {m.audit_detail_request_failed_no_content()}
-              </p>
-            {/if}
-          </div>
+        {#if !hasContent && (row.error_detail || row.error_category)}
+          <p class="text-xs text-(--text-secondary)">{m.audit_detail_request_failed_no_content()}</p>
         {/if}
         <div class="flex items-center gap-2 mb-3">
           {#if trace.session_id}
-            {#if !besideSession}<span class="text-xs text-(--text-secondary)">{m.audit_detail_session_label()}</span>{/if}
-            {#if besideSession}
-              <!-- Its conversation is beside this. -->
-            {:else if pageHidden('sessions', page.data)}
-              <span class="text-xs font-mono text-(--text-secondary)">{trace.session_id.substring(0, 8)}...</span>
-            {:else}
-              <a href={sessionHref(slug, page.url.pathname, trace.session_id, viewedWorkspace())} class="text-xs font-mono text-(--accent) hover:underline">{trace.session_id.substring(0, 8)}...</a>
-            {/if}
             <span class="text-xs text-(--text-secondary)">{m.audit_detail_turn({ n: (trace.turn_number || 0) + 1 })}</span>
           {/if}
           {#if trace.events}
@@ -599,7 +565,7 @@
             {const sysBlocks = $derived((trace.transform_diff?.injection_blocks ?? []).filter((b: InjectionBlock) => b.field === 'system_prompt'))}
             {const injectedSP = $derived(trace.transform_diff?.injected_system_prompt)}
             {const callsByProgram = $derived(programCalls(trace.events))}
-            {const before = $derived(besideSession ? sentBefore(trace.events) : new Set<number>())}
+            {const before = $derived(sentBefore(trace.events))}
             {#if before.size > 0}
               <button
                 type="button"
@@ -647,6 +613,7 @@
               {:else if ev.type === 'message'}
                 {const gs = $derived(ev.guardrails ?? [])}
                 <div
+                  data-said={ev.role === 'user' ? 'user' : undefined}
                   class="rounded-lg border-l-2 {gs.length > 0 ? 'border overflow-hidden' : ''}"
                   style="background: {roleBg(ev.role || 'user')}; border-color: {gs.length > 0 ? `var(--${guardrailsTone(gs)})` : roleMark(ev.role || 'user')}"
                 >
@@ -668,7 +635,7 @@
                   {/each}
                 </div>
               {:else if ev.type === 'tool_call'}
-                <div class="rounded-lg px-3 py-2 border-l-2" style="background: var(--tag-orange-bg); border-color: {tagMarkColor('orange')}">
+                <div data-tool-call={before.has(i) ? undefined : ev.id} class="rounded-lg px-3 py-2 border-l-2" style="background: var(--tag-orange-bg); border-color: {tagMarkColor('orange')}">
                   <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tag-orange-text)">tool_call: {ev.name}</span>
                   <pre class="text-xs font-mono text-(--text-primary) whitespace-pre-wrap mt-1">{JSON.stringify(ev.arguments, null, 2)}</pre>
                 </div>
@@ -677,9 +644,20 @@
               {:else if ev.type === 'mcp_call'}
                 <McpCallEvent event={ev} calls={callsByProgram.get(ev.request_id)} />
               {:else if ev.type === 'tool_result'}
-                <div class="rounded-lg px-3 py-2 border-l-2" style="background: var(--tag-cyan-bg); border-color: {tagMarkColor('cyan')}">
-                  <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tag-cyan-text)">tool_result</span>
-                  <pre class="text-xs font-mono text-(--text-primary) whitespace-pre-wrap mt-1">{ev.content}</pre>
+                {const gs = $derived(ev.guardrails ?? [])}
+                <div
+                  data-tool-result={before.has(i) ? undefined : ev.tool_call_id}
+                  class="rounded-lg border-l-2 {gs.length > 0 ? 'border overflow-hidden' : ''}"
+                  style="background: var(--tag-cyan-bg); border-color: {gs.length > 0 ? `var(--${guardrailsTone(gs)})` : tagMarkColor('cyan')}"
+                >
+                  <div class="px-3 py-2">
+                    <div class="flex items-center gap-2">
+                      <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tag-cyan-text)">tool_result</span>
+                      {#each gs as g}<GuardrailPill guardrail={g} />{/each}
+                    </div>
+                    <pre class="text-xs font-mono text-(--text-primary) whitespace-pre-wrap mt-1">{ev.content}</pre>
+                  </div>
+                  {#each gs as g}<GuardrailBanner guardrail={g} />{/each}
                 </div>
               {:else if ev.type === 'media'}
                 <div class="rounded-lg px-3 py-2 border-l-2" style="background: var(--tag-violet-bg); border-color: {tagMarkColor('violet')}">

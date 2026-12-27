@@ -10843,7 +10843,7 @@ zabbix_export:
           delay: "0"
           value_type: "FLOAT"
           units: "/s"
-          description: "Calls the analysis agent made to its judge model through the gateway, by result: ok, refused (the gateway answered a client error that a retry would repeat; the input is skipped), model_unavailable (the model is not served) or failed (a timeout, a refused key, or a server error left after the retries; the input is tried again next cycle). Counted by the replica that ran the call."
+          description: "Calls the analysis agent made to the LLM of the experts through the gateway, by result: ok, refused (the gateway answered a client error that a retry would repeat; the input is skipped), model_unavailable (the model is not served) or failed (a timeout, a refused key, or a server error left after the retries; the input is tried again next cycle). Counted by the replica that ran the call."
           preprocessing:
             - type: "PROMETHEUS_PATTERN"
               parameters:
@@ -10866,7 +10866,7 @@ zabbix_export:
           delay: "0"
           value_type: "FLOAT"
           units: "/s"
-          description: "Calls the analysis agent made to its judge model through the gateway, by result: ok, refused (the gateway answered a client error that a retry would repeat; the input is skipped), model_unavailable (the model is not served) or failed (a timeout, a refused key, or a server error left after the retries; the input is tried again next cycle). Counted by the replica that ran the call."
+          description: "Calls the analysis agent made to the LLM of the experts through the gateway, by result: ok, refused (the gateway answered a client error that a retry would repeat; the input is skipped), model_unavailable (the model is not served) or failed (a timeout, a refused key, or a server error left after the retries; the input is tried again next cycle). Counted by the replica that ran the call."
           preprocessing:
             - type: "PROMETHEUS_PATTERN"
               parameters:
@@ -10889,7 +10889,7 @@ zabbix_export:
           delay: "0"
           value_type: "FLOAT"
           units: "/s"
-          description: "Calls the analysis agent made to its judge model through the gateway, by result: ok, refused (the gateway answered a client error that a retry would repeat; the input is skipped), model_unavailable (the model is not served) or failed (a timeout, a refused key, or a server error left after the retries; the input is tried again next cycle). Counted by the replica that ran the call."
+          description: "Calls the analysis agent made to the LLM of the experts through the gateway, by result: ok, refused (the gateway answered a client error that a retry would repeat; the input is skipped), model_unavailable (the model is not served) or failed (a timeout, a refused key, or a server error left after the retries; the input is tried again next cycle). Counted by the replica that ran the call."
           preprocessing:
             - type: "PROMETHEUS_PATTERN"
               parameters:
@@ -10912,7 +10912,7 @@ zabbix_export:
           delay: "0"
           value_type: "FLOAT"
           units: "/s"
-          description: "Calls the analysis agent made to its judge model through the gateway, by result: ok, refused (the gateway answered a client error that a retry would repeat; the input is skipped), model_unavailable (the model is not served) or failed (a timeout, a refused key, or a server error left after the retries; the input is tried again next cycle). Counted by the replica that ran the call."
+          description: "Calls the analysis agent made to the LLM of the experts through the gateway, by result: ok, refused (the gateway answered a client error that a retry would repeat; the input is skipped), model_unavailable (the model is not served) or failed (a timeout, a refused key, or a server error left after the retries; the input is tried again next cycle). Counted by the replica that ran the call."
           preprocessing:
             - type: "PROMETHEUS_PATTERN"
               parameters:
@@ -10935,7 +10935,7 @@ zabbix_export:
           delay: "0"
           value_type: "FLOAT"
           units: "/s"
-          description: "Calls the analysis agent made to its judge model through the gateway, by result: ok, refused (the gateway answered a client error that a retry would repeat; the input is skipped), model_unavailable (the model is not served) or failed (a timeout, a refused key, or a server error left after the retries; the input is tried again next cycle). Counted by the replica that ran the call."
+          description: "Calls the analysis agent made to the LLM of the experts through the gateway, by result: ok, refused (the gateway answered a client error that a retry would repeat; the input is skipped), model_unavailable (the model is not served) or failed (a timeout, a refused key, or a server error left after the retries; the input is tried again next cycle). Counted by the replica that ran the call."
           preprocessing:
             - type: "PROMETHEUS_PATTERN"
               parameters:
@@ -10958,7 +10958,7 @@ zabbix_export:
           delay: "0"
           value_type: "FLOAT"
           units: "/s"
-          description: "Calls the analysis agent made to its judge model through the gateway, by result: ok, refused (the gateway answered a client error that a retry would repeat; the input is skipped), model_unavailable (the model is not served) or failed (a timeout, a refused key, or a server error left after the retries; the input is tried again next cycle). Counted by the replica that ran the call."
+          description: "Calls the analysis agent made to the LLM of the experts through the gateway, by result: ok, refused (the gateway answered a client error that a retry would repeat; the input is skipped), model_unavailable (the model is not served) or failed (a timeout, a refused key, or a server error left after the retries; the input is tried again next cycle). Counted by the replica that ran the call."
           preprocessing:
             - type: "PROMETHEUS_PATTERN"
               parameters:
@@ -11500,14 +11500,14 @@ zabbix_export:
             - tag: "component"
               value: "admin_http"
         - uuid: "45c12abb45234661a2e738e1d807afa2"
-          name: "Analysis agent judge calls failing (1h)"
+          name: "Calls to the LLM of the experts failing (1h)"
           type: "CALCULATED"
           key: "streamscope.admin.calc.agent_calls_failing_share"
           delay: "{$STREAMSCOPE.METRICS.INTERVAL}"
           value_type: "FLOAT"
           units: "%"
           params: "100*(avg(//streamscope.admin.agent_calls.rate[\"result=~failed|model_unavailable\"],1h))/(avg(//streamscope.admin.agent_calls.rate,1h)+(avg(//streamscope.admin.agent_calls.rate,1h)=0))/(count(//streamscope.admin.agent_calls.rate,5m)>0)"
-          description: "Share of the agent's judge calls in the last hour that failed or found the model unavailable."
+          description: "Share of the calls to the LLM of the experts in the last hour that failed or found the model unavailable."
           tags:
             - tag: "component"
               value: "leader_workers"
@@ -15407,7 +15407,7 @@ zabbix_export:
                       name: "legend_columns"
                       value: "1"
                 - type: "svggraph"
-                  name: "Agent judge calls by result"
+                  name: "Calls to the LLM of the experts by result"
                   x: "36"
                   y: "12"
                   width: "18"
@@ -16306,11 +16306,11 @@ zabbix_export:
           value: "StreamscopeProgramsRefused"
         - tag: "scope"
           value: "capacity"
-    - uuid: "b6ee9e48f2f24bd58cd0b137ced2965a"
+    - uuid: "fdcc8c842e2548fe8e129baf5ac9ab57"
       expression: "min(/Streamscope AI Control plane by HTTP/streamscope.admin.calc.agent_calls_failing_share,15m)>50"
-      name: "Streamscope: Most of the analysis agent's judge calls fail"
+      name: "Streamscope: Most calls to the LLM of the experts fail"
       priority: "WARNING"
-      description: "Most of the agent's calls to its judge model failed or found the model unavailable in the last hour; sessions are not being analysed."
+      description: "Most of the agent's calls to the LLM of the experts failed or found the model unavailable in the last hour; sessions are not being analysed."
       url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeagentcallsfailing"
       tags:
         - tag: "alert"

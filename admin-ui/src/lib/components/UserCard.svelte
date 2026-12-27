@@ -106,10 +106,10 @@
   });
 
   /** An administrator can still make a key where people cannot. A read that
-   *  fails (the Agent workspace has no level) warns of nothing. */
+   *  fails warns of nothing. */
   async function keyWarning(workspaceId: string): Promise<string> {
-    const { data } = await adminApi.GET('/api/v1/admin/workspaces/{id}/access-level', { params: { path: { id: workspaceId } } });
-    return data?.lines.some((l) => l.line === 'personal_keys' && l.value === 'refused')
+    const { data } = await adminApi.GET('/api/v1/admin/workspaces/{id}', { params: { path: { id: workspaceId } } });
+    return data?.no_personal_keys
       ? 'This workspace has no personal API keys. This key stays in the list of personal keys until it is revoked. A BYOK key works anywhere; any other works only inside `ssai run`.'
       : '';
   }

@@ -129,11 +129,19 @@
       href: drillLink(summary?.errors_drill_down),
       totalRequests: summary?.calls ?? 0,
       errorCount: summary?.errors ?? 0,
-      slowCount: summary?.blocked ?? 0,
-      slowLabel: 'blocked by policy',
       periodDays: consoleScope.periodDays,
       previous: summary?.previous && { requests: summary.previous.calls, errors: summary.previous.errors },
     }),
+    {
+      label: 'Blocked',
+      period: `${consoleScope.periodDays}d`,
+      value: summary ? formatCount(summary.blocked) : '--',
+      subtitle: 'by a tool rule, before the agent was called',
+      icon: 'blocked' as const,
+      valueColor: summary && summary.blocked > 0 ? 'var(--error)' : 'var(--text-primary)',
+      href: drillLink(summary?.blocked_drill_down),
+      trendValue: summary?.blocked,
+    },
     {
       // Screening results are the reason this surface exists — a peer agent's
       // reply lands in your own model's context. Keep them at eye level as a

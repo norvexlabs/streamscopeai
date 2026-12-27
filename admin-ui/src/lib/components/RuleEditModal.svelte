@@ -695,9 +695,9 @@
           <span class="text-sm">Only outside the sandbox</span>
         </label>
         <p id="rule-outside-sandbox-help" class="mt-1.5 text-xs text-(--text-secondary)">
-          Block a request only when it is marked <strong>Outside the sandbox</strong>. It needs the workspace's Sandbox
-          setting on Observe or Enforce: where it is Off, this rule blocks nothing. Service accounts and MCP sign-ins are
-          never marked; pass-through keys (<code>vk-</code>) always are, even in a sandboxed run.
+          Block a request only when it comes from outside the sandbox. It needs the workspace's Sandbox setting on Observe
+          or Enforce: where it is Off, this rule blocks nothing. Service accounts and MCP sign-ins never count as outside;
+          pass-through keys (<code>vk-</code>) always do, even in a sandboxed run.
         </p>
       </div>
     {/if}

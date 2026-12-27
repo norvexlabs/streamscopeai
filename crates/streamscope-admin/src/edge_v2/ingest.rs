@@ -414,15 +414,6 @@ fn badge_content_unavailable(record: &mut serde_json::Value) {
     add_badge(record, &streamscope_core::audit::AuditBadge::ContentUnavailable);
 }
 
-/// Badge an audit record whose request named no sandboxed run in a workspace
-/// that asks for one. Here, and not at the gateway's many producers, so that
-/// `gateway_audit.attestation` and the badge cannot disagree.
-fn badge_unattested(record: &mut serde_json::Value) {
-    if record.pointer("/provenance/attestation/kind").and_then(|k| k.as_str()) == Some("unattested") {
-        add_badge(record, &streamscope_core::audit::AuditBadge::Unattested);
-    }
-}
-
 /// Add `badge` to a record's JSON body, once.
 fn add_badge(record: &mut serde_json::Value, badge: &streamscope_core::audit::AuditBadge) {
     let (Ok(value), Some(fields)) = (serde_json::to_value(badge), record.as_object_mut()) else {
@@ -780,7 +771,7 @@ async fn write_share_alone(
 
 /// A record's body in the JSON shape its writer reads.
 fn record_value(record: &Record) -> Result<serde_json::Value, serde_json::Error> {
-    let mut value = match record {
+    match record {
         Record::LlmAudit(r) => serde_json::to_value(r),
         // Its payloads are JSON text (`JsonText`): read from the record's text
         // under the edge wire's nesting bound, as the share itself was —
@@ -791,9 +782,7 @@ fn record_value(record: &Record) -> Result<serde_json::Value, serde_json::Error>
         Record::WebAudit(r) => serde_json::to_value(r),
         Record::McpSseEvent(r) => serde_json::to_value(r),
         Record::CredentialRotation(r) => serde_json::to_value(r),
-    }?;
-    badge_unattested(&mut value);
-    Ok(value)
+    }
 }
 
 /// The `mcp_audit` rows the writer inserted, by `request_id`. A row inserted by

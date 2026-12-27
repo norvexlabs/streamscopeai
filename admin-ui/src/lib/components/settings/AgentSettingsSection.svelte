@@ -135,7 +135,7 @@
 <section>
   <div class="mb-4">
     <h3 class="text-lg font-semibold text-(--text-primary)">Agent Settings</h3>
-    <p class="text-xs text-(--text-secondary) mt-0.5">Configure the background agent that analyzes sessions and proposes transform programs. The judge model is set per expert profile (Experts → Profiles).</p>
+    <p class="text-xs text-(--text-secondary) mt-0.5">Configure the background agent that analyzes sessions and proposes transform programs. Its default models are on the Experts page (Experts → Definitions).</p>
   </div>
 
   <StoredForm loading={settingsLoading} error={loadError} onretry={loadSettings}>

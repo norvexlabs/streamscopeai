@@ -321,7 +321,7 @@ pub async fn home(
         last_7_days_drill_down: (!hidden.hides(super::portal_pages::PortalPage::Requests)).then(|| {
             super::drill::DrillDown::portal_requests(
                 strip.total.requests,
-                super::drill::PortalRequestsDrill { start: strip_start, end: now, kind: super::audit::AuditKind::Llm },
+                super::drill::PortalRequestsDrill { start: strip_start, end: now, kind: super::audit::AuditKind::Model },
             )
         }),
         last_7_days: strip.total,

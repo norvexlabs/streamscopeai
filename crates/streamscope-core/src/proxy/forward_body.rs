@@ -141,19 +141,61 @@ fn prepare_json(body: &Bytes, target_model: Option<&str>) -> Result<ForwardBody,
         .into_iter()
         .map(|(f, v)| (f, capture_json(&v)))
         .collect();
-    let mut changed = !removed.is_empty();
-    if let (Some(model), Some(obj)) = (target_model, value.as_object_mut())
-        && obj.get("model").and_then(Value::as_str) != Some(model)
-    {
-        obj.insert("model".to_string(), Value::String(model.to_string()));
-        changed = true;
-    }
-    if !changed {
+    let renamed = target_model.filter(|m| value.is_object() && value.get("model").and_then(Value::as_str) != Some(m));
+    if removed.is_empty() && renamed.is_none() {
         return Ok(ForwardBody::unchanged(body));
     }
-    let bytes = serde_json::to_vec(&value)
-        .map_err(|e| AppError::Internal(format!("re-encode forward body: {e}")))?;
+    let reencode = |e: serde_json::Error| AppError::Internal(format!("re-encode forward body: {e}"));
+    let Members(mut members) = serde_json::from_slice(body).map_err(reencode)?;
+    members.retain(|(name, _)| !GATEWAY_OWNED_WIRE_FIELDS.contains(&name.as_str()));
+    let model = renamed.map(serde_json::value::to_raw_value).transpose().map_err(reencode)?;
+    if let Some(model) = &model {
+        match members.iter_mut().find(|(name, _)| name == "model") {
+            Some((_, value)) => *value = model,
+            None => members.push(("model".to_string(), model)),
+        }
+    }
+    let bytes = serde_json::to_vec(&Members(members)).map_err(reencode)?;
     Ok(ForwardBody { bytes: Bytes::from(bytes), removed })
+}
+
+/// A JSON object's members in the order it states them, each value as it was
+/// written: a member changed or removed leaves every other as the client sent it.
+/// The order can be part of what is asked (the answers a decision model chooses
+/// from), and a parsed [`Value`] sorts it. A name stated twice is one member, with
+/// its last value, as every parser of the parsed form reads it.
+struct Members<'a>(Vec<(String, &'a serde_json::value::RawValue)>);
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for Members<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Read;
+        impl<'de> serde::de::Visitor<'de> for Read {
+            type Value = Vec<(String, &'de serde_json::value::RawValue)>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut members: Self::Value = Vec::new();
+                let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+                while let Some((name, value)) = map.next_entry::<String, &'de serde_json::value::RawValue>()? {
+                    if let Some(&i) = at.get(&name) {
+                        members[i].1 = value;
+                    } else {
+                        at.insert(name.clone(), members.len());
+                        members.push((name, value));
+                    }
+                }
+                Ok(members)
+            }
+        }
+        deserializer.deserialize_map(Read).map(Members)
+    }
+}
+
+impl serde::Serialize for Members<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(name, value)| (name, value)))
+    }
 }
 
 fn prepare_urlencoded(body: &Bytes, target_model: Option<&str>) -> Result<ForwardBody, AppError> {
@@ -678,6 +720,26 @@ mod tests {
         assert_eq!(out.bytes, body);
         let out = prepare(&body, "application/json; charset=utf-8", None).unwrap();
         assert_eq!(out.bytes, body);
+    }
+
+    #[test]
+    fn a_changed_member_leaves_every_other_as_the_client_wrote_it() {
+        let forward = |body: &str| {
+            let out = prepare(&Bytes::from(body.to_string()), "application/json", Some("target")).unwrap();
+            String::from_utf8(out.bytes.to_vec()).unwrap()
+        };
+        // The order of the members, at every depth, and how a number is spelled.
+        assert_eq!(
+            forward(r#"{"z": {"calm": 1, "angry": 1.50}, "model":"alias", "priority": 3, "a": "\u00e9"}"#),
+            r#"{"z":{"calm": 1, "angry": 1.50},"model":"target","a":"\u00e9"}"#
+        );
+        // Without a model of its own the body is given one, after what it states.
+        assert_eq!(forward(r#"{"z":1,"a":2}"#), r#"{"z":1,"a":2,"model":"target"}"#);
+        // A name stated twice, and one spelled with an escape, is one member.
+        assert_eq!(forward(r#"{"a":1,"b":2,"a":3,"mod\u0065l":"x","model":"y"}"#), r#"{"a":3,"b":2,"model":"target"}"#);
+        assert_eq!(forward(r#"{"a":1,"pri\u006frity":9,"model":"y"}"#), r#"{"a":1,"model":"target"}"#);
+        // Controls: what is no object has no model to name.
+        assert_eq!(forward("[1, 2]"), "[1, 2]");
     }
 
     #[test]

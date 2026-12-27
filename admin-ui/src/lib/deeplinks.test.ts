@@ -12,7 +12,7 @@ describe('drillTargetHref', () => {
   it('opens each list at its own path', () => {
     const cases: [DrillDown, string][] = [
       [{ count: 1, target: { type: 'audit', ...WINDOW, kind: 'llm' } }, '/audit'],
-      [{ count: 1, target: { type: 'sessions', ...WINDOW, alert_level: 'major' } }, '/sessions'],
+      [{ count: 1, target: { type: 'sessions', ...WINDOW, level: 'major', blocked: true } }, '/sessions'],
       [{ count: 1, target: { type: 'tool_calls', ...WINDOW, kind: 'mcp', tool_id: 't' } }, '/tool-calls'],
       [{ count: 1, target: { type: 'portal_requests', ...WINDOW, kind: 'llm' } }, '/portal/audit'],
     ];

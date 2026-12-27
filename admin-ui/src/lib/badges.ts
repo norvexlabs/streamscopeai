@@ -29,6 +29,8 @@ export type BadgeContext = {
  *  poll still moving) are recorded, not flagged. */
 export function needsAttention(b: AuditBadge): boolean {
   if (!ATTENTION_BADGE_CODES.has(b.code)) return false;
+  // Refused because nobody could be asked: the row's `Blocked` says it.
+  if (b.code === 'tool_asked') return b.outcome !== 'cannot_ask';
   if (b.code === 'tool_loop') return b.action !== 'detected' || b.streak >= 2;
   return true;
 }
@@ -77,6 +79,7 @@ const PROTOCOL_LABELS: Record<string, string> = {
   responses: 'OpenAI Responses',
   anthropic_messages: 'Anthropic Messages',
   google_gemini: 'Google Gemini',
+  systemone: 'System One',
 };
 
 function prettyProtocol(p: string): string {
@@ -181,34 +184,22 @@ export function severityBucket(confidence: number): string {
 
 /** Badge codes worth surfacing on the collapsed audit row — the security,
  *  policy, and failure signals an operator scanning the list must spot at a
- *  glance (a guardrail flag, a blocked tool, an SSRF refusal, a script error).
+ *  glance (an SSRF refusal, a loop, a script error). What a check found is not
+ *  here: the row's `finding` says it, in one badge.
  *  Informational / benign badges (protocol translation, cache, sanitised tool
  *  names, …) stay in the expanded detail only so the list keeps scanning fast.
  *  Append-only alongside the registry — every code here MUST exist in
  *  BADGE_REGISTRY below. */
 const ATTENTION_BADGE_CODES: ReadonlySet<AuditBadge['code']> = new Set([
-  // An unpriced row records a floor of zero, which in a list of costs is
-  // indistinguishable from a request that was genuinely free — the one place
-  // the difference has to be visible without opening the row.
-  'unpriced',
   // A cost the gateway estimated: the provider counted nothing it could bill.
   'cost_estimated',
-  // The workspace asks for the sandbox and this request did not confirm one.
-  'unattested',
   // An agent stuck repeating the same tool calls burns turns until something
   // stops it.
   'tool_loop',
-  'guardrail',
-  'guardrail_error',
   'modified_not_applied',
-  'tool_blocked',
-  'tool_block_not_applied',
   'tool_asked',
-  'tool_blocked_overflow',
   'block_overflow',
   'script_error',
-  'agent_alert',
-  'session_alert',
   // The row is missing what it was too large to deliver.
   'record_stripped',
   // The row names a body (a message, tool set, system prompt, media) that
@@ -366,10 +357,34 @@ const SESSION_SCOPED_BADGE_CODES: ReadonlySet<AuditBadge['code']> = new Set([
 ]);
 
 /** Drop the session-scoped badges from a row's list, leaving only what the
- *  pipeline established while serving that one request. For the conversation
- *  renderer, whose page header carries the session alert banner already. */
+ *  pipeline established while serving that one request, and `unpriced`, which
+ *  the missing cost says already. For the conversation renderer, whose page
+ *  tells the session's alert itself. */
 export function turnScopedBadges(badges: readonly AuditBadge[] | null | undefined): AuditBadge[] {
-  return (badges ?? []).filter((b) => !SESSION_SCOPED_BADGE_CODES.has(b.code));
+  return (badges ?? []).filter((b) => b.code !== 'unpriced' && !SESSION_SCOPED_BADGE_CODES.has(b.code));
+}
+
+/** What `finding` says of a row already, with its place, in "What was found". */
+const FOUND_CODES: ReadonlySet<BadgeCode> = new Set([
+  'guardrail',
+  'tool_blocked',
+  'tool_blocked_overflow',
+  'tool_block_not_applied',
+]);
+
+/** The chips of a request's own page: what neither its cost line nor "What was
+ *  found" says. A row with no finding (one from before they were recorded)
+ *  keeps them all, and so does a page without that list (`listed`). `turn`: the
+ *  request is a model's turn, not a call. */
+export function detailBadges(
+  row: { badges?: readonly AuditBadge[] | null; finding?: unknown },
+  { listed, turn = false }: { listed: boolean; turn?: boolean },
+): AuditBadge[] {
+  // A tool a rule took out of a model's request was called by nobody: no
+  // finding (`Signal::of_badges`), so only its chip says it.
+  const onlyRemoved = (b: AuditBadge) => turn && b.code !== 'guardrail' && 'phase' in b && b.phase === 'request';
+  const said = (b: AuditBadge) => b.code === 'unpriced' || (listed && !!row.finding && FOUND_CODES.has(b.code) && !onlyRemoved(b));
+  return dedupeBadgesByCode((row.badges ?? []).filter((b) => !said(b)));
 }
 
 /** Why a text was not screened, and what became of it. */
@@ -379,7 +394,7 @@ function guardrailErrorText(reason: string): string {
   // truncated stream capture), so the rest was never screened
   // either way. A transient cause carries its own reason.
   if (reason === 'incomplete_scan') {
-    return 'Injection guardrail could not screen the content in full — it exceeded the scan window cap, was too long for the classifier, yielded no readable text, or was captured only in part. The unscreened remainder was never classified: in observe mode it was delivered and only recorded; in enforce mode the per-profile fail-mode decided whether it passed.';
+    return 'Injection guardrail could not screen the content in full — it exceeded the scan window cap, was too long for the classifier, yielded no readable text, or was captured only in part. The unscreened remainder was never classified: in Observe it was delivered and only recorded; in Block the choice for a failed check decided whether it passed.';
   }
   // A part the classifier could not read: over its token limit, or an error on it.
   if (reason === 'refused') {
@@ -392,14 +407,14 @@ function guardrailErrorText(reason: string): string {
   }
   // A hosted classifier's credential: none usable here, or refused by it.
   if (reason === 'credential') {
-    return 'Injection guardrail could not call the hosted classifier — no usable credential (none set, entered for another endpoint, or undecryptable). Set it under Settings → Guardrail. The per-profile fail-mode decided the outcome; content went unscored.';
+    return 'Injection guardrail could not call the hosted classifier — no usable credential (none set, entered for another endpoint, or undecryptable). Set it under Guardrail → Setup. The per-profile fail-mode decided the outcome; content went unscored.';
   }
   if (reason === 'credential_refused') {
-    return 'Injection guardrail was refused by the hosted classifier (HTTP 401/403) — its credential was rejected (revoked, rotated or lacking a role) or its quota is spent. Check it under Settings → Guardrail. The per-profile fail-mode decided the outcome; content went unscored.';
+    return 'Injection guardrail was refused by the hosted classifier (HTTP 401/403) — its credential was rejected (revoked, rotated or lacking a role) or its quota is spent. Check it under Guardrail → Setup. The per-profile fail-mode decided the outcome; content went unscored.';
   }
   // The stored classifier settings do not parse: no classifier was asked.
   if (reason === 'settings') {
-    return 'Injection guardrail could not run — the stored classifier settings cannot be read. Save them again under Settings → Guardrail. The per-profile fail-mode decided the outcome; content went unscored.';
+    return 'Injection guardrail could not run — the stored classifier settings cannot be read. Save them again under Guardrail → Setup. The per-profile fail-mode decided the outcome; content went unscored.';
   }
   // The personal-information detector runs in the gateway: it asks no classifier
   // and has no fail mode.
@@ -1026,7 +1041,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       const verb =
         b.action === 'block'
           ? 'blocked (content stripped to a placeholder)'
-          : 'flagged (content left untouched — observe mode)';
+          : 'flagged (content left untouched: the check observes)';
       return `Injection guardrail ${verb}: ${cats} — ${severityBucket(b.max_confidence)} confidence`;
     },
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
@@ -1177,7 +1192,8 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     label: 'Sandbox not confirmed',
     help: () => m.badge_help_unattested(),
     family: 'policy',
-    surfaces: ['llm', 'mcp', 'web', 'a2a'],
+    // No longer recorded: where a request was sent from is its own filter.
+    surfaces: [],
     tooltip: () => m.badge_help_unattested(),
     classes: 'bg-(--tag-amber-bg) text-(--tag-amber-text) border border-(--warning)/30',
     iconName: 'sandboxOff',

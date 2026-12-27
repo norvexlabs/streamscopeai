@@ -2,7 +2,7 @@
   import FormError from '#lib/components/forms/FormError.svelte';
 	import { adminApi } from '#lib/api-client.js';
 	import { thref } from '#lib/tenant.js';
-	import { auditHref } from '#lib/deeplinks.js';
+	import { auditHref, requestHref } from '#lib/deeplinks.js';
 	import { drillHref, drillLink } from '#lib/drillLinks.svelte.js';
 	import type { PageProps } from './$types';
 
@@ -420,13 +420,13 @@
 				return thref(
 					slug,
 					n.target_id
-						? auditHref({ request_id: n.target_id })
+						? requestHref(n.target_id)
 						: auditHref({ has_guardrail: 'true', ...linkWorkspace }) // drilldown-ok: a notification, no figure: every flagged row of the workspaces
 				);
-			// Systematic expert-analysis failures are acted on from the Experts page
-			// (judge model / routing configuration).
+			// A model of the experts fails: both defaults are set where they are defined.
 			case 'agent_experts':
-				return thref(slug, '/experts');
+			case 'expert_questions':
+				return thref(slug, '/experts?tab=experts');
 			// Org-total budget ceiling: the scope IS the tenant, so there is no
 			// per-row detail to open — the cap is edited on the settings page's
 			// Budget tab, which the `?tab=` deep-link selects directly.
@@ -448,6 +448,16 @@
 	<MetricGrid class="mb-8">
 		<AttentionCard
 			{loading}
+			label="Found in sessions"
+			period={attentionPeriod}
+			count={attention?.alerts.total}
+			severity={alertsSeverity}
+			subtitle={alertsSubtitle}
+			icon="alert"
+			href={alertsHref}
+		/>
+		<AttentionCard
+			{loading}
 			label="Access requests"
 			period="now"
 			count={attention?.access_requests.pending}
@@ -465,16 +475,6 @@
 			subtitle={upstreams?.subtitle}
 			icon="edge"
 			href={thref(slug, upstreams?.href ?? '/dashboard/servers')}
-		/>
-		<AttentionCard
-			{loading}
-			label="Alerts"
-			period={attentionPeriod}
-			count={attention?.alerts.total}
-			severity={alertsSeverity}
-			subtitle={alertsSubtitle}
-			icon="alert"
-			href={alertsHref}
 		/>
 		<AttentionCard
 			{loading}

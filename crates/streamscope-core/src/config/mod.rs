@@ -842,8 +842,8 @@ impl ProfileRules {
     }
 
     /// The rules a request from `provenance` meets. Outside is what
-    /// [`crate::auth::provenance::settle`] calls unattested, the same requests
-    /// the `unattested` badge marks: a request that was asked nothing is not.
+    /// [`crate::auth::provenance::settle`] calls unattested: a request that was
+    /// asked nothing is not.
     pub fn for_request(&self, provenance: crate::auth::provenance::Provenance) -> &[crate::config::tool_rules::Rule] {
         use crate::auth::provenance::Provenance;
         match provenance {

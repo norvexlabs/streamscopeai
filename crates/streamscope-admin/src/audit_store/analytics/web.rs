@@ -69,7 +69,7 @@ pub(crate) async fn web_dashboard_summary(
         ApiError::internal("failed to query the previous window")
     })?;
 
-    let (requests, errors) = (row.requests.unwrap_or(0), row.errors.unwrap_or(0));
+    let (requests, errors, blocked) = (row.requests.unwrap_or(0), row.errors.unwrap_or(0), row.blocked.unwrap_or(0));
     Ok(WebDashboardSummary {
         requests,
         searches: row.searches.unwrap_or(0),
@@ -78,7 +78,9 @@ pub(crate) async fn web_dashboard_summary(
         unique_hosts: row.unique_hosts.unwrap_or(0),
         errors,
         errors_drill_down: DrillDown::audit(requests, web_drill(query, start, end)()).failed(errors),
-        blocked: row.blocked.unwrap_or(0),
+        blocked,
+        blocked_drill_down: (blocked > 0)
+            .then(|| DrillDown::audit(blocked, AuditDrill { badges: Some(BLOCKED_CODES.join(",")), ..web_drill(query, start, end)() })),
         ssrf_blocks: row.ssrf_blocks.unwrap_or(0),
         domain_filter_denies: row.domain_filter_denies.unwrap_or(0),
         p50_latency_ms: row.p50_latency_ms.unwrap_or(0.0),
@@ -354,6 +356,27 @@ const BADGE_BLOCKED_ANY: &str = "(\
  OR w.badges @> '[{\"code\":\"web_all_results_filtered\"}]'::jsonb \
  OR w.badges @> '[{\"code\":\"web_rate_limited\"}]'::jsonb\
 )";
+
+/// The codes `BADGE_BLOCKED_ANY` looks for, as the list's `badges` filter names them.
+const BLOCKED_CODES: [&str; 6] =
+    ["web_blocked", "web_ssrf_refused", "web_scheme_refused", "web_url_filtered", "web_all_results_filtered", "web_rate_limited"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The figure and the list it opens are of the same badges, each one the
+    /// list accepts.
+    #[test]
+    fn the_blocked_figure_opens_the_list_it_counts() {
+        assert_eq!(BADGE_BLOCKED_ANY.matches("\"code\"").count(), BLOCKED_CODES.len());
+        for code in BLOCKED_CODES {
+            assert!(BADGE_BLOCKED_ANY.contains(&format!("\"{code}\"")), "{code}");
+        }
+        let listed: crate::routes::BadgeCodes = BLOCKED_CODES.join(",").parse().unwrap();
+        assert_eq!(listed.0.len(), BLOCKED_CODES.len());
+    }
+}
 
 #[derive(sqlx::FromRow)]
 struct WebSummaryRow {

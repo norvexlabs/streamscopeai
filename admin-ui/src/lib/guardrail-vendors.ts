@@ -49,12 +49,6 @@ export function isVendor(p: ClassifierProtocol): boolean {
   return VENDORS[p] !== undefined;
 }
 
-/** Whether a credential can be stored for it: a decision model's server may ask
- *  for a key, or not. */
-export function takesCredential(p: ClassifierProtocol): boolean {
-  return isVendor(p) || p === 'decision';
-}
-
 export interface CredentialForm {
   apiKey: string;
   projectId: string;
@@ -73,7 +67,7 @@ export function credentialBody(
 ): Record<string, string> | '' | undefined {
   // A stored credential can be cleared whatever the protocol now is.
   if (clear) return '';
-  if (!takesCredential(p)) return undefined;
+  if (!isVendor(p)) return undefined;
   const vendor = VENDORS[p];
   if (vendor?.credential === 'service_account') {
     const file = form.serviceAccount.trim();

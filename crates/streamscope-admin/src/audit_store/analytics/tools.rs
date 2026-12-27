@@ -19,7 +19,7 @@ use crate::audit_store::filters::{
 };
 use crate::db::tenant::{Scoped, TenantConn};
 use crate::sql_pattern::contains_pattern;
-use crate::routes::audit::{AuditKind, SessionAlertFilter};
+use crate::routes::audit::{AuditKind, LevelFilter};
 use crate::routes::drill::{AuditDrill, DrillDown, DrillScope, SessionsDrill, ToolCallsDrill};
 use crate::routes::{AnalyticsScope, ApiError, parse_workspace_ids};
 use crate::routes::analytics::{
@@ -483,6 +483,12 @@ pub(crate) async fn tool_inventory_impl(
         total_tools: tools.len(),
         total_calls: total_calls + total_blocked,
         blocked_count: total_blocked,
+        blocked_drill_down: (total_blocked > 0).then(|| {
+            DrillDown::tool_calls(
+                total_blocked,
+                ToolCallsDrill { risk: Some(ToolRiskFilter::Blocked), ..drill.tool_calls(ToolCallKind::Llm) },
+            )
+        }),
         not_applied_count: total_not_applied,
         removed_count: total_removed,
         would_remove_count: total_would_remove,
@@ -959,17 +965,16 @@ pub(crate) async fn cross_attention(
     let turn_window = window_sql(&["ct.timestamp"], 2, 3);
     let own_window = window_sql(&["timestamp"], 2, 3);
 
-    // 1. Alerts — sessions flagged by the agent in the activity window.
-    //    Uses the partial index idx_sessions_alert WHERE alert_level IN
-    //    ('minor','major').
+    // 1. Alerts — sessions of the window something was found in (`Signal::rank`:
+    //    3 and 4 are major).
     let alerts_sql = format!(
         "SELECT \
             COUNT(*)::bigint AS total, \
-            COUNT(*) FILTER (WHERE alert_level = 'major')::bigint AS major, \
-            COUNT(*) FILTER (WHERE alert_level = 'minor')::bigint AS minor \
+            COUNT(*) FILTER (WHERE signal >= 3)::bigint AS major, \
+            COUNT(*) FILTER (WHERE signal < 3)::bigint AS minor \
          FROM sessions \
          WHERE tenant_id = $1 \
-           AND alert_level IN ('minor', 'major') \
+           AND signal IS NOT NULL \
            {sessions_window}{ws_alerts}"
     );
     let alerts: (Option<i64>, Option<i64>, Option<i64>) = {
@@ -991,7 +996,7 @@ pub(crate) async fn cross_attention(
         "SELECT \
             COUNT(*)::bigint AS total, \
             ( \
-                SELECT (elem->>'id')::text \
+                SELECT (elem->>'rule_id')::text \
                 FROM {AUDIT_LOG_JOIN} \
                 LEFT JOIN conversation_turns ct \
                     ON ct.request_id = a.request_id AND ct.timestamp = a.timestamp \
@@ -1002,8 +1007,8 @@ pub(crate) async fn cross_attention(
                 WHERE g.tenant_id = $1 \
                   {audit_window} \
                   AND {blocked_filter}{ws_blocked} \
-                GROUP BY elem->>'id' \
-                ORDER BY COUNT(*) DESC, elem->>'id' \
+                GROUP BY elem->>'rule_id' \
+                ORDER BY COUNT(*) DESC, elem->>'rule_id' \
                 LIMIT 1 \
             ) AS top_rule_id \
          FROM {AUDIT_LOG_JOIN} \
@@ -1262,7 +1267,7 @@ pub(crate) async fn cross_attention(
             minor: alerts.2.unwrap_or(0),
             drill_down: DrillDown::sessions(
                 alerts_total,
-                SessionsDrill { alert_level: Some(SessionAlertFilter::MajorOrMinor), ..drill.sessions() },
+                SessionsDrill { level: Some(LevelFilter::Any), ..drill.sessions() },
             ),
         },
         blocked: AttentionBlocked {

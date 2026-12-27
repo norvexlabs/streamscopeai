@@ -203,7 +203,7 @@
             <div class="min-w-0">
               <p class="text-sm text-(--text-primary)">{s.name}</p>
               <p class="text-xs font-mono text-(--text-tertiary) break-all">{s.command_line}</p>
-              {#if !s.enabled}<p class="text-xs text-(--warning-text)">Switched off under Gateways › MCP: nobody gets it.</p>{/if}
+              {#if !s.enabled}<p class="text-xs text-(--warning-text)">Switched off in the MCP library: nobody gets it.</p>{/if}
             </div>
             <div class="flex items-center gap-3 shrink-0">
               {@render delivery(s)}

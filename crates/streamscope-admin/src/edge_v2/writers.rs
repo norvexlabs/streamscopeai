@@ -1602,7 +1602,7 @@ async fn insert_audit_jsonb(
 ) -> Result<(), sqlx::Error> {
     insert_gateway_audit_jsonb(conn, payload, "llm").await?;
     insert_llm_audit_jsonb(conn, payload).await?;
-    Ok(())
+    insert_expert_results_jsonb(conn, payload).await
 }
 
 /// UPSERT the materialized `sessions` row for gateway traffic that carries a
@@ -1782,6 +1782,7 @@ fn marked_calls(payload: &serde_json::Value) -> std::collections::BTreeSet<(uuid
 /// [`upsert_gateway_only_sessions`] wrote (and locked) just before. A payload
 /// with none, which most are, costs no statement.
 async fn mark_sessions(conn: &mut IngestConn, payload: &serde_json::Value) -> Result<(), sqlx::Error> {
+    raise_findings(conn, payload).await?;
     let marked = marked_calls(payload);
     if marked.is_empty() {
         return Ok(());
@@ -1804,6 +1805,65 @@ async fn mark_sessions(conn: &mut IngestConn, payload: &serde_json::Value) -> Re
     Ok(())
 }
 
+/// Raise each session to the worst its calls of `payload` found: the client's
+/// session they were made under, and the conversation of the same workspace that
+/// was under way then, which shows them (`exports::conversation_at` reads it the
+/// same way). A payload with no finding, which most are, costs no statement.
+async fn raise_findings(conn: &mut IngestConn, payload: &serde_json::Value) -> Result<(), sqlx::Error> {
+    // Of a client session with no turn of its own it is the latest of the worst: a
+    // conversation that opens later is raised by the one nearest to it.
+    let every = "finding = w.found, finding_request_id = w.request, finding_at = w.at FROM shown w \
+                  WHERE (COALESCE(s.finding, 0) < w.found OR (s.turn_count = 0 AND s.finding = w.found AND s.finding_at < w.at))";
+    let rules = "rule_finding = w.found, rule_finding_request_id = w.request, rule_finding_at = w.at FROM shown w \
+                  WHERE (COALESCE(s.rule_finding, 0) < w.found OR (s.turn_count = 0 AND s.rule_finding = w.found AND s.rule_finding_at < w.at))";
+    raise(conn, payload, |stamp| stamp.finding, every).await?;
+    raise(conn, payload, |stamp| stamp.rules, rules).await
+}
+
+/// [`raise_findings`] of one of a [`Stamp`]'s two, `raised` being the columns that hold it.
+async fn raise(conn: &mut IngestConn, payload: &serde_json::Value, which: fn(Stamp) -> Option<i16>, raised: &'static str) -> Result<(), sqlx::Error> {
+    let text = |call: &serde_json::Value, key: &str| call.get(key)?.as_str().map(str::to_string);
+    let id = |call: &serde_json::Value, key: &str| text(call, key)?.parse::<uuid::Uuid>().ok();
+    // Each of them: which one a conversation shows depends on when it was under way.
+    let (mut tenants, mut sessions, mut ranks, mut requests, mut times, mut workspaces) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+    for call in payload.as_array().into_iter().flatten() {
+        let (Some(tenant), Some(session), Some(request)) = (id(call, "tenant_id"), id(call, "session_id"), id(call, "request_id")) else { continue };
+        let (Some(found), Some(at)) = (which(stamp_of(call, false)), text(call, "timestamp")) else { continue };
+        tenants.push(tenant);
+        sessions.push(session);
+        ranks.push(found);
+        requests.push(request);
+        times.push(at);
+        workspaces.push(id(call, "workspace_id"));
+    }
+    if tenants.is_empty() {
+        return Ok(());
+    }
+    let sql = format!(
+        "WITH u AS (SELECT tid, sid, found, request, at::timestamptz AS at, ws \
+                      FROM unnest($1::uuid[], $2::uuid[], $3::smallint[], $4::uuid[], $5::text[], $6::uuid[]) AS x(tid, sid, found, request, at, ws)), \
+              shown AS (SELECT DISTINCT ON (tid, id) tid, id, found, request, at FROM ( \
+                      SELECT u.tid, u.sid AS id, u.found, u.request, u.at, c.turn_count = 0 AS latest FROM u \
+                        JOIN sessions c ON c.tenant_id = u.tid AND c.session_id = u.sid \
+                      UNION ALL \
+                      SELECT u.tid, c.session_id, u.found, u.request, u.at, false FROM u \
+                        JOIN sessions c ON c.tenant_id = u.tid AND c.correlation_id = u.sid AND c.turn_count > 0 AND c.workspace_id = u.ws \
+                         AND c.created_at <= u.at + INTERVAL '30 minutes' AND c.updated_at >= u.at - INTERVAL '30 minutes') each_of \
+                      ORDER BY tid, id, found DESC, CASE WHEN latest THEN at END DESC, at) \
+         UPDATE sessions s SET {raised} AND s.tenant_id = w.tid AND s.session_id = w.id"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(&*sql))
+    .bind(tenants)
+    .bind(sessions)
+    .bind(ranks)
+    .bind(requests)
+    .bind(times)
+    .bind(workspaces)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// The parent `gateway_audit` insert for every record in the JSONB array (`$1`),
 /// `$2` the kind discriminator (`"llm"`, `"mcp"`, `"web"`, `"a2a"`) — one writer
 /// serves every protocol. `$3` is the agent's email.
@@ -1818,7 +1878,7 @@ macro_rules! gateway_audit_insert {
         "INSERT INTO gateway_audit (
         request_id, timestamp, tenant_id, workspace_id, user_id, key_id, app_id, session_id,
         user_agent, ip, client_ip, end_user, end_user_groups, detection_method, kind, source,
-        latency_total_ms, status_code, error_category, error_detail, limit_bucket, run_id, attestation
+        latency_total_ms, status_code, error_category, error_detail, limit_bucket, run_id, attestation, finding, rule_finding
     )
     SELECT
         (j->>'request_id')::uuid,
@@ -1846,8 +1906,10 @@ macro_rules! gateway_audit_insert {
         j->>'error_detail',
         j->>'limit_bucket',
         (j->'provenance'->>'run_id')::uuid,
-        j->'provenance'->'attestation'
-    FROM jsonb_array_elements($1) AS j
+        j->'provenance'->'attestation',
+        ($4::smallint[])[n],
+        ($5::smallint[])[n]
+    FROM jsonb_array_elements($1) WITH ORDINALITY AS r(j, n)
     ON CONFLICT (tenant_id, request_id, timestamp) DO NOTHING"
     };
 }
@@ -1855,16 +1917,47 @@ const GATEWAY_AUDIT_INSERT: &str = gateway_audit_insert!();
 /// [`GATEWAY_AUDIT_INSERT`], returning each row it inserted.
 const GATEWAY_AUDIT_INSERT_RETURNING: &str = concat!(gateway_audit_insert!(), " RETURNING tenant_id, request_id");
 
+/// What a record's checks come to (`Signal::rank`); `None`: they found nothing.
+#[derive(Clone, Copy)]
+struct Stamp {
+    /// Every check, the experts included.
+    finding: Option<i16>,
+    /// The same without what an expert only recorded: what a member is shown.
+    rules: Option<i16>,
+}
+
+/// The [`Stamp`] of a record, from its badges and its experts' results.
+fn stamp_of(record: &serde_json::Value, turn: bool) -> Stamp {
+    fn each<T: serde::de::DeserializeOwned>(list: Option<&serde_json::Value>) -> Vec<T> {
+        // One this build cannot read does not hide the others.
+        list.and_then(|l| l.as_array()).into_iter().flatten().filter_map(|one| T::deserialize(one).ok()).collect()
+    }
+    stamp(&each(record.get("badges")), &each(record.get("expert_results")), turn)
+}
+
+fn stamp(badges: &[streamscope_core::audit::AuditBadge], experts: &[streamscope_core::guardrail::ExpertResult], turn: bool) -> Stamp {
+    use streamscope_core::audit::Signal;
+    Stamp { finding: Signal::of(badges, experts, turn).map(Signal::rank), rules: Signal::of_own(badges, experts, turn).map(Signal::rank) }
+}
+
+/// The [`Stamp`]s of `payload`'s records, in their order, column by column.
+fn stamps(payload: &serde_json::Value, turn: bool) -> (Vec<Option<i16>>, Vec<Option<i16>>) {
+    payload.as_array().into_iter().flatten().map(|record| stamp_of(record, turn)).map(|s| (s.finding, s.rules)).unzip()
+}
+
 /// Insert the parent `gateway_audit` row for every record in the JSONB array.
 async fn insert_gateway_audit_jsonb(
     conn: &mut IngestConn,
     payload: &serde_json::Value,
     kind: &str,
 ) -> Result<(), sqlx::Error> {
+    let (found, by_rules) = stamps(payload, kind == "llm");
     sqlx::query(GATEWAY_AUDIT_INSERT)
         .bind(payload)
         .bind(kind)
         .bind(crate::agent::AGENT_EMAIL)
+        .bind(found)
+        .bind(by_rules)
         .execute(&mut *conn)
         .await
         .map_err(|e| {
@@ -1882,10 +1975,13 @@ async fn insert_gateway_audit_jsonb_fresh(
     payload: &serde_json::Value,
     kind: &str,
 ) -> Result<Vec<(uuid::Uuid, uuid::Uuid)>, sqlx::Error> {
+    let (found, by_rules) = stamps(payload, kind == "llm");
     sqlx::query_as(GATEWAY_AUDIT_INSERT_RETURNING)
         .bind(payload)
         .bind(kind)
         .bind(crate::agent::AGENT_EMAIL)
+        .bind(found)
+        .bind(by_rules)
         .fetch_all(&mut *conn)
         .await
         .map_err(|e| {
@@ -1924,6 +2020,8 @@ pub async fn insert_mcp_audit_jsonb(
     let fresh = insert_gateway_audit_jsonb_fresh(conn, payload, "mcp").await?;
     upsert_gateway_only_sessions(&mut *conn, payload, &fresh).await?;
     mark_sessions(&mut *conn, payload).await?;
+
+    insert_expert_results_jsonb(&mut *conn, payload).await?;
 
     let inserted: Vec<(uuid::Uuid,)> = sqlx::query_as(
         // Cross-instance protocol_version recovery happens in two layers:
@@ -2120,6 +2218,7 @@ pub async fn insert_a2a_audit_jsonb(
     let fresh = insert_gateway_audit_jsonb_fresh(conn, payload, "a2a").await?;
     upsert_gateway_only_sessions(&mut *conn, payload, &fresh).await?;
     mark_sessions(&mut *conn, payload).await?;
+    insert_expert_results_jsonb(&mut *conn, payload).await?;
 
     sqlx::query(
         "INSERT INTO a2a_audit (
@@ -2261,6 +2360,68 @@ pub async fn insert_mcp_sse_events_jsonb(
     .await
     .map_err(|e| {
         tracing::debug!("bulk insert mcp_sse_events via jsonb: {e}");
+        e
+    })?;
+    Ok(())
+}
+
+/// What [`insert_expert_results_jsonb`] reads of a record, each result with what it
+/// comes to (`Signal::of_expert`) as `finding`.
+fn with_stamped_results(record: &serde_json::Value) -> serde_json::Value {
+    use serde::Deserialize;
+    const KEPT: [&str; 8] =
+        ["tenant_id", "request_id", "timestamp", "workspace_id", "user_id", "conversation_session_id", "conversation_id", "session_id"];
+    let mut kept: serde_json::Map<String, serde_json::Value> =
+        KEPT.into_iter().filter_map(|key| Some((key.to_string(), record.get(key)?.clone()))).collect();
+    let mut results = record.get("expert_results").cloned().unwrap_or_default();
+    for result in results.as_array_mut().into_iter().flatten() {
+        let found = streamscope_core::guardrail::ExpertResult::deserialize(&*result).ok();
+        let rank = found.as_ref().and_then(streamscope_core::audit::Signal::of_expert).map(|signal| signal.rank());
+        if let Some(fields) = result.as_object_mut() {
+            fields.insert("finding".to_string(), serde_json::json!(rank));
+        }
+    }
+    kept.insert("expert_results".to_string(), results);
+    serde_json::Value::Object(kept)
+}
+
+/// Insert what the experts said while the requests passed, which their records
+/// carry (`streamscope_core::guardrail::ExpertResult`), a row for each. The
+/// session is the one the request's own row is read in.
+async fn insert_expert_results_jsonb(conn: &mut IngestConn, payload: &serde_json::Value) -> Result<(), sqlx::Error> {
+    let carries = |item: &&serde_json::Value| item.get("expert_results").and_then(|r| r.as_array()).is_some_and(|r| !r.is_empty());
+    let read: Vec<serde_json::Value> = payload.as_array().into_iter().flatten().filter(carries).map(with_stamped_results).collect();
+    if read.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO expert_results (
+            tenant_id, request_id, timestamp, workspace_id, user_id, session_id,
+            expert_id, place, item, expert, tool_use_id, tool, probability, unchecked, flag_from, level, flagged, action,
+            question, model_alias, model, duration_ms, decision_request_id, decision_at, finding
+        )
+        SELECT
+            (j->>'tenant_id')::uuid,
+            (j->>'request_id')::uuid,
+            (j->>'timestamp')::timestamptz,
+            COALESCE((j->>'workspace_id')::uuid, '00000000-0000-0000-0000-000000000000'::uuid),
+            (j->>'user_id')::uuid,
+            COALESCE((j->>'conversation_session_id')::uuid, (j->>'conversation_id')::uuid, (j->>'session_id')::uuid),
+            r.expert_id, r.place, r.item, r.expert, r.tool_use_id, r.tool, r.probability, r.unchecked, r.flag_from, r.level, r.flagged, r.action,
+            r.question, r.model_alias, r.model, r.duration_ms, r.decision_request_id, r.decision_at, r.finding
+        FROM jsonb_array_elements($1) AS j
+        CROSS JOIN LATERAL jsonb_to_recordset(j->'expert_results') AS r(
+            expert_id uuid, place text, item int, expert text, tool_use_id text, tool text, probability real, unchecked text,
+            flag_from real, level text, flagged boolean, action text, question text, model_alias text, model text, duration_ms int,
+            decision_request_id uuid, decision_at timestamptz, finding smallint
+        )
+        ON CONFLICT (tenant_id, request_id, timestamp, expert_id, place, item) DO NOTHING",
+    )
+    .bind(serde_json::Value::Array(read))
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| {
+        tracing::debug!("bulk insert expert_results via jsonb: {e}");
         e
     })?;
     Ok(())
@@ -2479,6 +2640,7 @@ async fn upsert_session_for_turn(
     record: &streamscope_core::audit::AuditRecord,
     session_id: uuid::Uuid,
 ) -> Result<(), sqlx::Error> {
+    let found = stamp(&record.badges, &record.expert_results.all(), true);
     // For media turns, fall back to the first text input block in the canonical
     // media_call when no chat prompt is set.
     let first_prompt: Option<String> = record.first_user_prompt.clone().or_else(|| {
@@ -2494,7 +2656,7 @@ async fn upsert_session_for_turn(
 
     let run = record.provenance.filter(|p| p.run_id.is_some());
 
-    sqlx::query(SESSION_TURN_UPSERT)
+    let opened: bool = sqlx::query_scalar(SESSION_TURN_UPSERT)
     .bind(session_id)            // $1
     .bind(record.tenant_id)      // $2
     .bind(record.user_id)        // $3
@@ -2531,16 +2693,23 @@ async fn upsert_session_for_turn(
     // $21, $22 — the run the turn was sent from, and the sandbox it stated.
     .bind(run.and_then(|r| r.run_id))
     .bind(run.map(|r| sqlx::types::Json(r.attestation)))
-    .execute(&mut *conn)
+    // $23 — the worst the turn's checks found: a session's is its turns' worst.
+    .bind(found.finding)
+    .bind(record.request_id) // $24 — where that is
+    .bind(found.rules) // $25 — the same without the experts
+    .fetch_one(&mut *conn)
     .await?;
+    if opened {
+        sqlx::query(RAISE_BY_EARLIER_CALLS).bind(record.tenant_id).bind(session_id).execute(&mut *conn).await?;
+    }
     Ok(())
 }
 
 
 /// The distinct codes of a request's badges, sorted: what its session's
-/// `badge_codes` gains, and what the activity explorer shows of it. The alert badges are left out: a session's alert is its
-/// own `alert_level`, which a confined (portal) read masks per profile, and a
-/// code here is read unmasked. So is a tool loop only recorded — the same calls
+/// `badge_codes` gains, and what the activity explorer shows of it. The alert badges are left out: what an
+/// expert found is the session's `finding`, which a confined (portal) read masks
+/// per profile, and a code here is read unmasked. So is a tool loop only recorded — the same calls
 /// with results that changed, once (a poll still moving): the audit row flags a
 /// loop only once it repeated with the same results or the gateway acted on it
 /// (`needsAttention` in the console), and the session keeps that rule.
@@ -2601,16 +2770,28 @@ const SESSION_TURN_UPSERT: &str = concat!(
          total_cache_creation_tokens, total_cache_read_tokens, total_reasoning_tokens, \
          total_cost, cost_currency, cost_currency_count, \
          first_user_prompt, created_at, updated_at, last_latency_ms, last_llm_at, first_prompt_at, landed_xid, \
-         correlation_id, badge_codes, run_id, run_attestation) \
+         correlation_id, badge_codes, run_id, run_attestation, finding, finding_request_id, finding_at, \
+         rule_finding, rule_finding_request_id, rule_finding_at) \
          VALUES ($1, $2, $3, (SELECT email FROM users WHERE tenant_id = $2 AND id = $3), \
                  CASE WHEN (SELECT email FROM users WHERE tenant_id = $2 AND id = $3) = $16 THEN 'agent' ELSE 'user' END, \
                  $14, $17, $4, $5, \
                  1, $6, $7, $12, $13, $15, $8, $18, 1, $9, $10::timestamptz, $10::timestamptz, $11, \
                  $10::timestamptz, CASE WHEN $9::text IS NULL THEN NULL ELSE $10::timestamptz END, \
-                 pg_current_xact_id()::text::bigint, $19, $20::text[], $21, $22) \
+                 pg_current_xact_id()::text::bigint, $19, $20::text[], $21, $22, $23, CASE WHEN $23::smallint IS NOT NULL THEN $24::uuid END, CASE WHEN $23::smallint IS NOT NULL THEN $10::timestamptz END, \
+                 $25, CASE WHEN $25::smallint IS NOT NULL THEN $24::uuid END, CASE WHEN $25::smallint IS NOT NULL THEN $10::timestamptz END) \
          ON CONFLICT (tenant_id, session_id) DO UPDATE SET \
              turn_count = sessions.turn_count + 1, \
              landed_xid = EXCLUDED.landed_xid, \
+             finding = GREATEST(sessions.finding, EXCLUDED.finding), \
+             finding_request_id = CASE WHEN EXCLUDED.finding > COALESCE(sessions.finding, 0) \
+                                       THEN EXCLUDED.finding_request_id ELSE sessions.finding_request_id END, \
+             finding_at = CASE WHEN EXCLUDED.finding > COALESCE(sessions.finding, 0) \
+                               THEN EXCLUDED.finding_at ELSE sessions.finding_at END, \
+             rule_finding = GREATEST(sessions.rule_finding, EXCLUDED.rule_finding), \
+             rule_finding_request_id = CASE WHEN EXCLUDED.rule_finding > COALESCE(sessions.rule_finding, 0) \
+                                            THEN EXCLUDED.rule_finding_request_id ELSE sessions.rule_finding_request_id END, \
+             rule_finding_at = CASE WHEN EXCLUDED.rule_finding > COALESCE(sessions.rule_finding, 0) \
+                                    THEN EXCLUDED.rule_finding_at ELSE sessions.rule_finding_at END, \
              correlation_id = COALESCE(sessions.correlation_id, EXCLUDED.correlation_id), \
              badge_codes = CASE WHEN EXCLUDED.badge_codes <@ sessions.badge_codes THEN sessions.badge_codes \
                                 ELSE ARRAY(SELECT DISTINCT c FROM unnest(sessions.badge_codes || EXCLUDED.badge_codes) AS c ORDER BY c) END, ",
@@ -2649,8 +2830,33 @@ const SESSION_TURN_UPSERT: &str = concat!(
              first_prompt_at = CASE WHEN EXCLUDED.first_user_prompt IS NOT NULL \
                                      AND (sessions.first_user_prompt IS NULL \
                                           OR EXCLUDED.first_prompt_at < sessions.first_prompt_at) \
-                               THEN EXCLUDED.first_prompt_at ELSE sessions.first_prompt_at END",
+                               THEN EXCLUDED.first_prompt_at ELSE sessions.first_prompt_at END \
+         RETURNING new.correlation_id IS NOT NULL \
+             AND (old.correlation_id IS NULL OR old.updated_at < new.updated_at - INTERVAL '30 minutes')",
 );
+
+/// Raise a conversation that a turn just opened, or took up again, to what its
+/// client session's calls found while it was under way: a call stored before that
+/// turn found no conversation to raise ([`raise_findings`]). One already under
+/// way is raised by each call as it is stored. The client session holds its worst
+/// alone: a lesser one made meanwhile is listed among the conversation's findings
+/// and does not raise it.
+const RAISE_BY_EARLIER_CALLS: &str = "\
+    UPDATE sessions s SET \
+        finding = CASE WHEN e.own THEN c.finding ELSE s.finding END, \
+        finding_request_id = CASE WHEN e.own THEN c.finding_request_id ELSE s.finding_request_id END, \
+        finding_at = CASE WHEN e.own THEN c.finding_at ELSE s.finding_at END, \
+        rule_finding = CASE WHEN e.rules THEN c.rule_finding ELSE s.rule_finding END, \
+        rule_finding_request_id = CASE WHEN e.rules THEN c.rule_finding_request_id ELSE s.rule_finding_request_id END, \
+        rule_finding_at = CASE WHEN e.rules THEN c.rule_finding_at ELSE s.rule_finding_at END \
+      FROM sessions me \
+      JOIN sessions c ON c.tenant_id = me.tenant_id AND c.session_id = me.correlation_id AND c.workspace_id = me.workspace_id \
+      CROSS JOIN LATERAL (SELECT \
+        COALESCE(c.finding > COALESCE(me.finding, 0) AND c.finding_at BETWEEN me.created_at - INTERVAL '30 minutes' \
+                 AND me.updated_at + INTERVAL '30 minutes', false) AS own, \
+        COALESCE(c.rule_finding > COALESCE(me.rule_finding, 0) AND c.rule_finding_at BETWEEN me.created_at - INTERVAL '30 minutes' \
+                 AND me.updated_at + INTERVAL '30 minutes', false) AS rules) e \
+     WHERE me.tenant_id = $1 AND me.session_id = $2 AND s.tenant_id = $1 AND s.session_id = $2 AND (e.own OR e.rules)";
 
 #[cfg(test)]
 mod session_spend_currency_tests {
@@ -2778,6 +2984,55 @@ mod permanent_rejection_tests {
 }
 
 #[cfg(test)]
+mod stamp_tests {
+    use serde_json::{json, Value};
+    use streamscope_core::guardrail::{Checkpoint, Expert, ExpertAction, ExpertResult, StoredExpert, Unchecked};
+
+    use super::{stamps, with_stamped_results};
+
+    fn result(flagged: bool, action: ExpertAction) -> Value {
+        let expert = Expert::open(&StoredExpert {
+            id: uuid::Uuid::nil(),
+            name: "Billing".into(),
+            kind: "noul".into(),
+            instructions: "Is it?".into(),
+            criteria: None,
+            counts: None,
+            flag_from: 0.5,
+            level: streamscope_core::audit::FindingLevel::Major,
+            model: None,
+        });
+        json!(ExpertResult { flagged, action, ..expert.unread(Checkpoint::UserMessages, Unchecked::Timeout) })
+    }
+
+    #[test]
+    fn a_member_s_stamp_holds_what_an_expert_stopped_and_never_what_it_only_recorded() {
+        let withheld = json!([{ "code": "guardrail_error", "reason": "timeout", "withheld": true }]);
+        let records = json!([
+            { "badges": [], "expert_results": [result(true, ExpertAction::Recorded)] },
+            { "badges": withheld, "expert_results": [result(true, ExpertAction::Refused)] },
+            { "badges": withheld },
+            { "badges": [] },
+        ]);
+        assert_eq!(stamps(&records, true), (vec![Some(3), Some(4), Some(2), None], vec![None, Some(4), Some(2), None]));
+    }
+
+    #[test]
+    fn each_result_is_stamped_with_what_it_comes_to_and_the_record_is_cut_to_what_is_read() {
+        let results = [
+            result(true, ExpertAction::Recorded),
+            result(false, ExpertAction::Refused),
+            result(false, ExpertAction::NotChecked),
+            json!({ "expert": "of a later build" }),
+        ];
+        let kept = with_stamped_results(&json!({ "tenant_id": "t", "badges": [], "expert_results": results }));
+        let found: Vec<_> = kept["expert_results"].as_array().unwrap().iter().map(|r| r["finding"].clone()).collect();
+        assert_eq!(found, [json!(3), json!(4), Value::Null, Value::Null]);
+        assert_eq!((kept.get("tenant_id"), kept.get("badges")), (Some(&json!("t")), None));
+    }
+}
+
+#[cfg(test)]
 mod marked_calls_tests {
     use serde_json::json;
 
@@ -2811,7 +3066,7 @@ mod turn_badge_codes_tests {
     use streamscope_core::audit::{AlertLevel, AuditBadge, ToolLoopAction};
 
     /// What a session's set gains from a turn: each code once, sorted, and
-    /// never an alert (a session's alert is its masked `alert_level`).
+    /// never an alert (what an expert found is the session's masked `finding`).
     #[test]
     fn a_turn_adds_its_codes_once_sorted_and_no_alert() {
         let badges = vec![

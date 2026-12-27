@@ -132,7 +132,7 @@
   // What following the Default means now.
   const followLabel = $derived(
     shown.value?.defaultMode
-      ? `Default (${shown.value.defaultMode === 'enforce' ? 'Enforce' : 'Observe'})`
+      ? `Default (${shown.value.defaultMode === 'enforce' ? 'Block' : 'Observe'})`
       : 'Follow the Default',
   );
 </script>
@@ -142,7 +142,7 @@
     <label class="block max-w-md">
       <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">Mode</span>
       <span class="block text-xs text-(--text-secondary) mt-0.5">
-        Observe records what block, ask and rewrite rules would do, without applying them. Switch to Enforce once you trust what they catch.
+        Observe records what block, ask and rewrite rules would do, without applying them. Switch to Block once you trust what they catch.
       </span>
       <SelectInput
         bind:value={selected}
@@ -153,7 +153,7 @@
         {#if canFollow}
           <option value="follow">{followLabel}</option>
         {/if}
-        <option value="enforce">Enforce — block, ask and rewrite</option>
+        <option value="enforce">Block — apply the block, ask and rewrite rules</option>
         <option value="observe">Observe — record only, change nothing</option>
       </SelectInput>
     </label>
@@ -169,9 +169,9 @@
 
 <ConfirmDialog
   open={confirmEnforce !== null}
-  title="Start enforcing"
+  title="Start blocking?"
   message={confirmMessage}
-  confirmLabel="Enforce"
+  confirmLabel="Start blocking"
   destructive
   onconfirm={() => confirmEnforce && void save(confirmEnforce)}
   oncancel={() => {

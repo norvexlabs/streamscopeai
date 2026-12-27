@@ -93,8 +93,8 @@ Learn more: [Sessions](docs/ADMIN_GUIDE.md#request-and-session-history) ·
   not run.
 - **A guardrail for text.** Web pages and tool results can hide instructions for the agent. The guardrail looks for
   them, and for personal data such as card numbers. You choose what happens then: only record it, or act.
-- **Your own questions.** Write in plain words what you do not want, for example "Does this text ask for legal
-  advice?". A model of your choice checks for it.
+- **Your own rules.** Write in plain words what you want to know, for example "Does this text ask for legal
+  advice?". A small model of your choice checks for it, and you see what it found.
 
 <p align="center">
   <a href="docs/img/console-session-blocked.png"><img src="docs/img/console-session-blocked.png" alt="A coding-agent session replayed in the console: the agent's attempts to read /etc/passwd and /etc/shadow are blocked by the tool policy, with the rule that fired" width="100%"></a>
@@ -104,7 +104,7 @@ Learn more: [Sessions](docs/ADMIN_GUIDE.md#request-and-session-history) ·
 
 Learn more: [Tool rules](docs/ADMIN_GUIDE.md#tool-rules) ·
 [Ask the user](docs/ADMIN_GUIDE.md#ask-the-user-before-a-tool-runs) ·
-[Guardrail](docs/ADMIN_GUIDE.md#screen-content) · [Your own questions](docs/ADMIN_GUIDE.md#your-own-questions)
+[Guardrail](docs/ADMIN_GUIDE.md#screen-content) · [Your own rules](docs/ADMIN_GUIDE.md#experts-that-give-a-score)
 
 ### Run coding agents safely
 
@@ -166,8 +166,8 @@ Learn more: [Workspaces](docs/ADMIN_GUIDE.md#3-workspaces--governance--workspace
 
 <table>
   <tr>
-    <td width="50%"><a href="docs/img/console-dashboard.png"><img src="docs/img/console-dashboard.png" alt="Overview dashboard: upstream health, alerts, blocked tools, guardrail hits, errors and budget breaches across LLM, MCP and A2A traffic"></a></td>
-    <td width="50%"><a href="docs/img/console-session-alert.png"><img src="docs/img/console-session-alert.png" alt="A session carrying a major alert raised by the AI experts, each finding labelled with the axis that raised it"></a></td>
+    <td width="50%"><a href="docs/img/console-dashboard.png"><img src="docs/img/console-dashboard.png" alt="Overview dashboard: what was found in sessions, upstream health, blocked tools, guardrail hits, errors and budget breaches across LLM, MCP and A2A traffic"></a></td>
+    <td width="50%"><a href="docs/img/console-session-alert.png"><img src="docs/img/console-session-alert.png" alt="A session with what was found in it at the top: a stopped tool call and what the experts found, each with how serious it is"></a></td>
   </tr>
   <tr>
     <td><b>Is everything fine?</b> Problems, alerts, blocked actions and budgets on one page.</td>

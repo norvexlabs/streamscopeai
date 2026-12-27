@@ -57,6 +57,8 @@
   <div class="flex justify-start {event.is_new === false ? 'opacity-40' : ''}">
     <div
       class="max-w-[85%] rounded-xl bg-(--bg-primary) border overflow-hidden"
+      data-tool-result={event.is_new === false ? undefined : event.tool_call_id}
+      tabindex="-1"
       style="border-color: {borderColor}"
     >
       <button

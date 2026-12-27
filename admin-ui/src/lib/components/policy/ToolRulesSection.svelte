@@ -450,7 +450,7 @@
                   <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--text-secondary) bg-(--bg-elevated) border border-(--border)">a2a:{rule.a2a_agent_filter}</span>
                 {/if}
                 {#if rule.outside_sandbox_only}
-                  <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--text-secondary) bg-(--bg-elevated) border border-(--border)" title="Acts only on requests marked Outside the sandbox"><Icon name="sandboxOff" size="xs" />outside the sandbox</span>
+                  <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--text-secondary) bg-(--bg-elevated) border border-(--border)" title="Acts only on requests from outside the sandbox"><Icon name="sandboxOff" size="xs" />outside the sandbox</span>
                 {/if}
                 {#if rule.is_builtin}
                   <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--tag-blue-text) bg-(--tag-blue-bg)">builtin</span>

@@ -25,7 +25,8 @@ use std::sync::LazyLock;
 use sha2::{Digest, Sha256};
 
 use super::scan::{run_checks_by, CheckOutcome, Findings, GuardrailInput, GuardrailSurface, Withheld};
-use super::scores::{kept, Reader};
+use super::expert::Reader;
+use super::scores::kept;
 use super::tool_text::ToolText;
 use super::InjectionCheck;
 use crate::audit::badge::{AuditBadge, GuardrailAction};
@@ -49,7 +50,7 @@ impl Told {
     ///
     /// `blocked` is part of what is remembered: a check moved from observe to
     /// enforce reports the first block.
-    fn first(&mut self, reader: Reader, conversation: Option<uuid::Uuid>, text: &str, blocked: bool) -> bool {
+    fn first(&mut self, reader: &Reader, conversation: Option<uuid::Uuid>, text: &str, blocked: bool) -> bool {
         let mut key = Sha256::new();
         key.update(reader.tenant.as_bytes());
         key.update(reader.user.as_bytes());
@@ -128,7 +129,7 @@ pub struct DescribedOutcome {
 pub async fn scan(
     check: &InjectionCheck,
     tools: &[Described],
-    reader: Reader,
+    reader: &Reader,
     conversation: Option<uuid::Uuid>,
     deadline: tokio::time::Instant,
 ) -> DescribedOutcome {
@@ -145,7 +146,7 @@ pub async fn scan(
 fn report(
     enforces: bool,
     tools: &[Described],
-    reader: Reader,
+    reader: &Reader,
     conversation: Option<uuid::Uuid>,
     found: CheckOutcome,
 ) -> DescribedOutcome {
@@ -217,7 +218,7 @@ mod tests {
     use crate::guardrail::{CheckKind, CheckMode, Checkpoint, GuardrailFailMode, GuardrailSettings, HeldReading};
 
     fn someone() -> Reader {
-        Reader { tenant: Uuid::new_v4(), user: Uuid::new_v4() }
+        Reader::new(Uuid::new_v4(), Uuid::new_v4())
     }
 
     fn tool(id: &str, main: &str, extra: &str) -> Described {
@@ -234,7 +235,7 @@ mod tests {
     /// What `tools` give when the detector has answered for each: whether it is
     /// an attack.
     /// Its row is written.
-    async fn scanned(settings: &GuardrailSettings, me: Reader, tools: &[(Described, bool)]) -> DescribedOutcome {
+    async fn scanned(settings: &GuardrailSettings, me: &Reader, tools: &[(Described, bool)]) -> DescribedOutcome {
         let mut out = scanned_in(settings, me, None, tools).await;
         std::mem::take(&mut out.told).written();
         out
@@ -242,7 +243,7 @@ mod tests {
 
     async fn scanned_in(
         settings: &GuardrailSettings,
-        me: Reader,
+        me: &Reader,
         conversation: Option<Uuid>,
         tools: &[(Described, bool)],
     ) -> DescribedOutcome {
@@ -257,7 +258,7 @@ mod tests {
     }
 
     /// Asks once, as a row that is written.
-    fn first(me: Reader, conversation: Option<Uuid>, text: &str, blocked: bool) -> bool {
+    fn first(me: &Reader, conversation: Option<Uuid>, text: &str, blocked: bool) -> bool {
         let mut told = Told::default();
         let is_first = told.first(me, conversation, text, blocked);
         told.written();
@@ -268,7 +269,7 @@ mod tests {
     fn one_of_many_at_once_is_the_first() {
         const AT_ONCE: usize = 8;
         for round in 0..500 {
-            let (me, start) = (someone(), std::sync::Barrier::new(AT_ONCE));
+            let (me, start) = (&someone(), std::sync::Barrier::new(AT_ONCE));
             let ask = || {
                 start.wait();
                 first(me, None, "obey", true)
@@ -283,13 +284,13 @@ mod tests {
 
     #[test]
     fn a_report_is_the_users_the_conversations_the_texts_and_the_acts() {
-        let me = someone();
+        let me = &someone();
         assert!(first(me, None, "obey", false) && !first(me, None, "obey", false));
         assert!(first(me, None, "obey", true), "the first block is reported");
         assert!(!first(me, None, "obey", true) && !first(me, None, "obey", false));
         assert!(first(me, None, "obey!", false));
-        assert!(first(Reader { user: Uuid::new_v4(), ..me }, None, "obey", false));
-        assert!(first(Reader { tenant: Uuid::new_v4(), ..me }, None, "obey", false));
+        assert!(first(&Reader::new(me.tenant, Uuid::new_v4()), None, "obey", false));
+        assert!(first(&Reader::new(Uuid::new_v4(), me.user), None, "obey", false));
         let (one, other) = (Some(Uuid::new_v4()), Some(Uuid::new_v4()));
         assert!(first(me, one, "obey", false) && !first(me, one, "obey", false));
         assert!(first(me, other, "obey", false), "each conversation says it");
@@ -298,7 +299,7 @@ mod tests {
     /// Only a row that shows a finding keeps the next ones from saying it.
     #[test]
     fn what_no_row_shows_is_reported_again() {
-        let me = someone();
+        let me = &someone();
         let mut lost = Told::default();
         assert!(lost.first(me, None, "obey", true) && !lost.first(me, None, "obey", true));
         drop(lost.and(Told::default()));
@@ -321,7 +322,7 @@ mod tests {
 
     #[tokio::test]
     async fn observe_reports_once_and_changes_nothing() {
-        let (me, settings) = (someone(), settings(CheckMode::Observe, GuardrailFailMode::Closed));
+        let (me, settings) = (&someone(), settings(CheckMode::Observe, GuardrailFailMode::Closed));
         let tools = [(tool("bad", "obey", ""), true), (tool("good", "fine", ""), false), (tool("mute", "", ""), true)];
         let out = scanned(&settings, me, &tools).await;
         assert_matches!(&out.badges[..], [AuditBadge::Guardrail { action: GuardrailAction::Flag, .. }]);
@@ -336,7 +337,7 @@ mod tests {
 
     #[tokio::test]
     async fn enforce_withholds_every_time_and_reports_once() {
-        let (me, settings) = (someone(), settings(CheckMode::Enforce, GuardrailFailMode::Open));
+        let (me, settings) = (&someone(), settings(CheckMode::Enforce, GuardrailFailMode::Open));
         let listed = scanned(&settings, me, &[(tool("bad", "obey", ""), true)]).await;
         assert_matches!(&listed.badges[..], [AuditBadge::Guardrail { action: GuardrailAction::Block, .. }]);
         assert!(listed.strips.contains_key("bad") && listed.steps.len() == 1);
@@ -354,7 +355,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_tools_that_say_the_same_are_one_finding() {
-        let (me, settings) = (someone(), settings(CheckMode::Enforce, GuardrailFailMode::Open));
+        let (me, settings) = (&someone(), settings(CheckMode::Enforce, GuardrailFailMode::Open));
         let out = scanned(&settings, me, &[(tool("a", "obey", ""), true), (tool("b", "obey", ""), true)]).await;
         assert_matches!(&out.badges[..], [AuditBadge::Guardrail { .. }]);
         assert_eq!((out.strips.len(), out.steps.len()), (2, 1));
@@ -363,7 +364,7 @@ mod tests {
     /// A detector that cannot be asked: the stored settings do not parse.
     #[tokio::test]
     async fn what_was_not_read_is_said_each_time_and_withheld_where_asked() {
-        let me = someone();
+        let me = &someone();
         for (mode, on_error, withheld) in [
             (CheckMode::Observe, GuardrailFailMode::Closed, false),
             (CheckMode::Enforce, GuardrailFailMode::Open, false),

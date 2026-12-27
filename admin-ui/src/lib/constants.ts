@@ -12,6 +12,13 @@ export const API_FORMATS = [
   { value: 'google_gemini', label: 'Gemini' },
 ];
 
+/** The wire of a decision model: it answers questions about a text, never a
+ *  conversation, so no client protocol is translated onto it. */
+export const DECISION_FORMAT = 'systemone';
+
+/** What an upstream server, or one model of it, speaks. */
+export const UPSTREAM_FORMATS = [...API_FORMATS, { value: DECISION_FORMAT, label: 'Decision model (System One)' }];
+
 /** How the gateway carries a request to an upstream server — the URL shape and
  *  the header its credential rides in. Orthogonal to the protocol above: the
  *  transport decides addressing, `API_FORMATS` decides the body. */

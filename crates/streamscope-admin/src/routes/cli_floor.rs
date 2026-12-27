@@ -246,7 +246,6 @@ mod tests {
     /// edit is not a change; a property so named has an object value and stays.
     fn cli_api_shape() -> serde_json::Value {
         use serde_json::{Map, Value};
-        use utoipa::OpenApi;
         const METHODS: [&str; 8] = ["get", "put", "post", "delete", "options", "head", "patch", "trace"];
 
         fn refs(v: &Value, out: &mut Vec<String>) {
@@ -288,7 +287,7 @@ mod tests {
             }
         }
 
-        let doc = serde_json::to_value(crate::ApiDoc::openapi()).expect("the spec serialises");
+        let doc = serde_json::to_value(crate::api_doc()).expect("the spec serialises");
         let mut ops = Map::new();
         let mut pending = Vec::new();
         for (path, item) in doc["paths"].as_object().expect("paths") {

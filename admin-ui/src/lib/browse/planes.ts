@@ -13,21 +13,25 @@ import type { components } from '#lib/generated/api-types.js';
 import { adminApi } from '#lib/api-client.js';
 import { portalApi } from '#lib/portal-client.js';
 import { fetchAllPages } from '#lib/api-helpers.js';
+import type { ExpertResult, SessionAnswer } from '#lib/expertResults.js';
+import type { Finding } from '#lib/findings.js';
+import { expertName, readsSessions } from '#lib/expertQuestions.js';
 import type { ExportLevel } from '#lib/sessionExport.js';
 import type { ActivityReach } from '#lib/deeplinks.js';
 import { AUDIT_FILTER_KEYS, CONSOLE_ONLY_AUDIT_KEYS, SESSIONS_FILTER_KEYS } from '#lib/deeplinks.js';
 import { PERIOD_FILTER_DEFAULTS, consoleScope, workspaceIdsQuery } from '#lib/scope.svelte.js';
 
-type SessionAnswer = components['schemas']['SessionAnswer'];
 type WebAuditLogEntry = components['schemas']['WebAuditLogEntry'];
 
 type PortalAuditQuery = NonNullable<paths['/api/v1/portal/audit']['get']['parameters']['query']>;
 type PortalSessionQuery = NonNullable<paths['/api/v1/portal/sessions']['get']['parameters']['query']>;
 
-/** The audit filters both planes apply: the portal's query without its scope. */
-export type AuditFilterQuery = Omit<PortalAuditQuery, 'workspace_id'>;
-/** The session filters both planes apply: the portal's query without its scope. */
-export type SessionFilterQuery = Omit<PortalSessionQuery, 'workspace_id'>;
+/** The audit filters both planes apply: the portal's query without its scope;
+ *  and those of the console alone, which the portal's plane never sends. */
+export type AuditFilterQuery = Omit<PortalAuditQuery, 'workspace_id'> & ExpertFilters;
+type ExpertFilters = Pick<NonNullable<paths['/api/v1/admin/audit']['get']['parameters']['query']>, 'expert_id' | 'expert_result'>;
+/** The session filters, the same way. */
+export type SessionFilterQuery = Omit<PortalSessionQuery, 'workspace_id'> & ExpertFilters;
 /** Which linked sessions a read returns beside the parent, on both planes. */
 type LinkedFilter = NonNullable<paths['/api/v1/admin/sessions/{session_id}/linked']['get']['parameters']['query']>;
 
@@ -55,7 +59,15 @@ export interface AuditOptions {
   qosClassNames: Map<string, string>;
   /** The API keys the key filter offers (console only; empty on the portal). */
   keys: { id: string; name: string }[];
+  /** The experts that give a score: an administrator's, empty on the portal. */
+  experts: ExpertOption[];
 }
+
+/** An expert of a filter; `live`: it reads while a request passes. */
+type ExpertOption = { id: string; name: string; live: boolean };
+
+/** One request, or the call to a model that an answer came from. */
+type ExpertResultsOf = { request_id: string } | { decision_request_id: string };
 
 export interface BrowsePlane {
   readonly portal: boolean;
@@ -72,8 +84,10 @@ export interface BrowsePlane {
   listAudit(q: AuditFilterQuery, scope: Record<string, string>): Promise<Answer<ListPage<AuditLogRow>>>;
   listSessions(q: SessionFilterQuery, scope: Record<string, string>): Promise<Answer<ListPage<SessionSummary>>>;
   auditOptions(): Promise<AuditOptions>;
-  /** app_id → display name: the Sessions list's one option. */
+  /** app_id → display name: an option of the Sessions list. */
   apps(): Promise<Map<string, { name?: string }>>;
+  /** The experts that give a score: an administrator's, empty on the portal. */
+  experts(): Promise<ExpertOption[]>;
   conversation(id: string, workspaceId: string | undefined): Promise<Answer<ConversationResponse>>;
   /** A session's export document at `level`, read like its conversation. */
   exportSession(id: string, workspaceId: string | undefined, level: ExportLevel): Promise<Answer<Blob>>;
@@ -86,6 +100,10 @@ export interface BrowsePlane {
    *  list row's expand reads its sub-agents, capped). */
   linked(id: string, workspaceId: string | undefined, which?: LinkedFilter): Promise<Answer<LinkedSessionsResponse>>;
   webCalls(requestId: string, workspaceId: string | undefined): Promise<Answer<{ items: WebAuditLogEntry[] }>>;
+  /** What was found in a session, or in one request, the most serious first. */
+  findings(of: { session: string } | { request: string }, workspaceId: string | undefined): Promise<Answer<{ items: Finding[]; has_more: boolean }>>;
+  /** Whether the viewer can flag a session (console only). */
+  readonly flags: boolean;
   /** The cross-session expert issues a session appears in, or `null` when
    *  the read failed. They name other users' sessions, so the portal never
    *  reads them: always empty there. */
@@ -93,6 +111,9 @@ export interface BrowsePlane {
   /** What the experts' questions were answered about a session, or `null` when
    *  the read failed. An administrator's: always empty on the portal. */
   answers(id: string): Promise<SessionAnswer[] | null>;
+  /** What experts said while requests passed, or `null` when the read failed.
+   *  An administrator's: always empty on the portal. */
+  expertResults(of: ExpertResultsOf): Promise<ExpertResult[] | null>;
   /** The activity explorer: where a read can start, how long a window it
    *  answers, and the read. */
   readonly activity: ActivityPlane;
@@ -142,6 +163,10 @@ export const consolePlane: BrowsePlane = {
   scopeKeys: CONSOLE_SCOPE_KEYS,
   auditKeys: AUDIT_FILTER_KEYS,
   sessionKeys: SESSIONS_FILTER_KEYS,
+  async experts() {
+    const { data } = await adminApi.GET('/api/v1/admin/experts', { params: { query: { limit: 200 } } });
+    return (data?.items ?? []).filter((e) => e.question).map((e) => ({ id: e.id, name: expertName(e), live: !readsSessions(e) }));
+  },
   periodDefaults: PERIOD_FILTER_DEFAULTS,
   persistPeriod: true,
   listAudit: (q, scope) =>
@@ -152,8 +177,9 @@ export const consolePlane: BrowsePlane = {
           user_email: blank(scope.user_email),
           user_id: blank(scope.user_id),
           // One request named by its id is shown whatever its workspace: the
-          // default leaves the Agent workspace out of the lists.
-          ...(q.request_id && !scope.workspace_ids ? {} : workspaceIdsQuery(scope.workspace_ids ?? '', consoleScope.workspaces)), // workspace-reload-ok: called only from the browse components' usePeriodicLoad loaders
+          // default leaves the Agent workspace out of the lists. An expert's
+          // calls are that workspace's.
+          ...((q.request_id || q.kind === 'decision') && !scope.workspace_ids ? {} : workspaceIdsQuery(scope.workspace_ids ?? '', consoleScope.workspaces)), // workspace-reload-ok: called only from the browse components' usePeriodicLoad loaders
           jti: blank(scope.jti),
           key_id: blank(scope.key_id),
         },
@@ -171,13 +197,14 @@ export const consolePlane: BrowsePlane = {
       },
     }),
   async auditOptions() {
-    const [apps, vs, up, agents, qos, keys] = await Promise.all([
+    const [apps, vs, up, agents, qos, keys, experts] = await Promise.all([
       this.apps(),
       adminApi.GET('/api/v1/admin/mcp/virtual-servers', { params: { query: { limit: 200 } } }),
       adminApi.GET('/api/v1/admin/mcp/upstream-servers', { params: { query: { limit: 200 } } }),
       adminApi.GET('/api/v1/admin/a2a/agents', { params: { query: { limit: 200 } } }),
       adminApi.GET('/api/v1/admin/qos-classes', {}),
       adminApi.GET('/api/v1/admin/keys', { params: { query: { plane: 'gateway', limit: 200 } } }),
+      this.experts(),
     ]);
     return {
       apps,
@@ -186,6 +213,7 @@ export const consolePlane: BrowsePlane = {
       a2aAgents: (agents.data?.items ?? []).map((a) => ({ id: a.slug, name: a.slug })),
       qosClassNames: new Map((qos.data?.items ?? []).map((c) => [c.id, c.name])),
       keys: (keys.data?.items ?? []).map((k) => ({ id: k.id, name: `${k.name || k.owner_email} (${k.key_prefix}…)` })),
+      experts,
     };
   },
   conversation: (id) =>
@@ -214,6 +242,11 @@ export const consolePlane: BrowsePlane = {
       adminApi.GET('/api/v1/admin/analytics/apps', { params: { query: { offset, limit } } }));
     return new Map(apps.map((a) => [a.id, { name: a.name }]));
   },
+  findings: (of) =>
+    'session' in of
+      ? adminApi.GET('/api/v1/admin/sessions/{session_id}/findings', { params: { path: { session_id: of.session }, query: { limit: 200 } } })
+      : adminApi.GET('/api/v1/admin/audit/{request_id}/findings', { params: { path: { request_id: of.request }, query: { limit: 200 } } }),
+  flags: true,
   issues: async (id) => {
     const { data, error } = await adminApi.GET('/api/v1/admin/experts/cross-session-issues', {
       params: { query: { session_id: id, days: 365, limit: 20 } },
@@ -222,6 +255,11 @@ export const consolePlane: BrowsePlane = {
   },
   answers: async (id) => {
     const { data, error } = await adminApi.GET('/api/v1/admin/session-answers', { params: { query: { session_id: id, limit: 50 } } });
+    return error ? null : (data?.items ?? []);
+  },
+  expertResults: async (of) => {
+    // One request is found whatever its age; the longest window covers what is kept.
+    const { data, error } = await adminApi.GET('/api/v1/admin/expert-results', { params: { query: { ...of, days: 365, limit: 200 } } });
     return error ? null : (data?.items ?? []);
   },
   activity: {
@@ -233,6 +271,7 @@ export const consolePlane: BrowsePlane = {
 };
 
 export const portalPlane: BrowsePlane = {
+  experts: async () => [],
   portal: true,
   scopeKeys: PORTAL_SCOPE_KEYS,
   auditKeys: [...AUDIT_FILTER_KEYS.filter((k) => !CONSOLE_ONLY.has(k)), 'workspace_id'],
@@ -256,6 +295,7 @@ export const portalPlane: BrowsePlane = {
       a2aAgents: data?.a2a_agents ?? [],
       qosClassNames: new Map((data?.qos_classes ?? []).map((c) => [c.id, c.name])),
       keys: [],
+      experts: [],
     };
   },
   async apps() {
@@ -276,8 +316,14 @@ export const portalPlane: BrowsePlane = {
     portalApi.GET('/api/v1/portal/audit/{request_id}/web', {
       params: { path: { request_id: requestId }, query: ws(workspaceId) },
     }),
+  findings: (of, workspaceId) =>
+    'session' in of
+      ? portalApi.GET('/api/v1/portal/sessions/{id}/findings', { params: { path: { id: of.session }, query: { limit: 200, ...ws(workspaceId) } } })
+      : portalApi.GET('/api/v1/portal/audit/{request_id}/findings', { params: { path: { request_id: of.request }, query: { limit: 200, ...ws(workspaceId) } } }),
+  flags: false,
   issues: async () => [],
   answers: async () => [],
+  expertResults: async () => [],
   activity: {
     starts: ['user'],
     maxWindow: 24 * HOUR,

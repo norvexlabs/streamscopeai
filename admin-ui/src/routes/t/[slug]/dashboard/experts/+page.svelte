@@ -1,88 +1,102 @@
 <script lang="ts">
+  import { page } from '$app/state';
   import { adminApi } from '#lib/api-client.js';
   import { sessionsHref } from '#lib/deeplinks.js';
   import { drillLink } from '#lib/drillLinks.svelte.js';
-  import type { ExpertDashboardResponse, SessionSummary, AppInfo, CrossSessionIssue } from '#lib/api-types.js';
-  import { fetchAllPages } from '#lib/api-helpers.js';
+  import { thref } from '#lib/tenant.js';
+  import type { components } from '#lib/generated/api-types.js';
+  import type { ExpertDashboardResponse, CrossSessionIssue } from '#lib/api-types.js';
+  import { extractError, fetchAllPages } from '#lib/api-helpers.js';
   import { consoleScope, currentPeriodQuery, currentWorkspaceQuery, dashboardScopeParams } from '#lib/scope.svelte.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import { LatestRead, readFailure } from '#lib/latestRead.js';
-  import { formatCount, appName, formatTimeAgo } from '#lib/formatters.js';
+  import { formatCount, formatTimeAgo } from '#lib/formatters.js';
   import DashboardScaffold from '#lib/components/dashboard/DashboardScaffold.svelte';
   import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
   import Panel from '#lib/components/dashboard/Panel.svelte';
-  import SessionRow from '#lib/components/SessionRow.svelte';
-  import SessionListHead from '#lib/components/browse/SessionListHead.svelte';
+  import ScoredExperts from '#lib/components/experts/ScoredExperts.svelte';
+  import { liveFigures, sessionFigures, type ExpertFigures } from '#lib/expertResults.js';
+  import { expertName, placesOf, readsLabel, readsSessions } from '#lib/expertQuestions.js';
+  import EmptyState from '#lib/components/EmptyState.svelte';
+  import Callout from '#lib/components/Callout.svelte';
+  import FoundRow from '#lib/components/experts/FoundRow.svelte';
+  import IssueLevel from '#lib/components/findings/IssueLevel.svelte';
   import SessionLinkList from '#lib/components/SessionLinkList.svelte';
 
+  type Found = components['schemas']['FoundByExperts'];
+
+  const slug = $derived(page.params.slug ?? '');
   let dashboard = $state<ExpertDashboardResponse | null>(null);
-  let flaggedSessions = $state<SessionSummary[]>([]);
+  let found = $state<Found[]>([]);
+  let foundMore = $state(false);
   let crossIssues = $state<CrossSessionIssue[]>([]);
-  // A failed fetch empties `crossIssues`, which is no reading for the trend chip.
-  let crossIssuesLoaded = $state(false);
   let crossIssuesHasMore = $state(false);
-  let appRegistry = $state<Map<string, AppInfo>>(new Map());
+  let scored = $state<ExpertFigures[]>([]);
+  let scoredError = $state('');
   let loading = $state(true);
   let dashboardError = $state('');
 
 
-  const flaggedTotal = $derived((dashboard?.total_alerts?.major ?? 0) + (dashboard?.total_alerts?.minor ?? 0));
   /** A figure of the dashboard read; `--` without one. */
   const shown = (n: number | undefined) => (dashboard ? formatCount(n ?? 0) : '--');
-  const metricCards = $derived([
-    {
-      label: 'Major Alerts',
-      value: shown(dashboard?.total_alerts?.major),
-      subtitle: 'flagged sessions',
-      icon: 'alert' as const,
-      iconTone: 'error' as const,
-      valueColor:
-        (dashboard?.total_alerts?.major ?? 0) > 0
-          ? 'var(--error)'
-          : 'var(--text-primary)',
-      trendValue: dashboard?.total_alerts?.major,
-      href: drillLink(dashboard?.total_alert_drill_downs.major),
-    },
-    {
-      label: 'Minor Alerts',
-      value: shown(dashboard?.total_alerts?.minor),
-      subtitle: 'flagged sessions',
-      icon: 'info' as const,
-      iconTone: 'warning' as const,
-      valueColor:
-        (dashboard?.total_alerts?.minor ?? 0) > 0
-          ? 'var(--warning)'
-          : 'var(--text-primary)',
-      trendValue: dashboard?.total_alerts?.minor,
-      href: drillLink(dashboard?.total_alert_drill_downs.minor),
-    },
-    {
-      label: 'Analyzed',
-      value: shown(dashboard?.total_sessions_analyzed),
-      subtitle: dashboard ? `by ${dashboard.active_experts ?? 0} active expert${(dashboard.active_experts ?? 0) !== 1 ? 's' : ''}` : undefined,
-      icon: 'clipboardCheck' as const,
-      trendValue: dashboard?.total_sessions_analyzed,
-    },
-    {
-      label: 'Suggestions',
-      value: shown(dashboard?.pending_suggestions),
-      subtitle: 'proposed transforms to review',
-      icon: 'lightbulb' as const,
-      href: '/transforms?tab=suggestions',
-      trendValue: dashboard?.pending_suggestions,
-    },
-    {
-      label: 'Cross-session issues',
-      value: !crossIssuesLoaded ? '--' : crossIssuesHasMore ? `${formatCount(crossIssues.length)}+` : formatCount(crossIssues.length),
-      subtitle: 'spanning multiple sessions',
-      icon: 'gitBranch' as const,
-      iconTone: (crossIssues.length > 0 ? 'warning' : 'info') as 'warning' | 'info',
-      valueColor: crossIssues.length > 0 ? 'var(--warning)' : 'var(--text-primary)',
-      trendValue: crossIssuesLoaded ? crossIssues.length : undefined,
-      href: '#cross-session-panel',
-    },
-  ]);
+  const BOXES = [
+    { key: 'major_blocked', label: 'Major, blocked', color: 'var(--error)' },
+    { key: 'major_observed', label: 'Major, observed', color: 'var(--error)' },
+    { key: 'minor_blocked', label: 'Minor, blocked', color: 'var(--warning-text)' },
+    { key: 'minor_observed', label: 'Minor, observed', color: 'var(--warning-text)' },
+  ] as const;
+  const metricCards = $derived(
+    BOXES.map(({ key, label, color }) => {
+      const count = dashboard?.found[key];
+      return {
+        label,
+        value: shown(count),
+        subtitle: count === 1 ? 'session' : 'sessions',
+        icon: key.endsWith('blocked') ? ('shield' as const) : ('bell' as const),
+        iconTone: key.startsWith('major') ? ('error' as const) : ('warning' as const),
+        valueColor: count ? color : 'var(--text-primary)',
+        trendValue: count,
+        href: drillLink(dashboard?.found_drill_downs[key]),
+      };
+    }),
+  );
+
+  /** The experts of the table: those a profile runs, and those that ran in the period. */
+  const running = $derived(scored.filter((e) => !e.nowhere || e.checked + e.not_checked > 0));
+  const idle = $derived(scored.length - running.length);
+  const suggestions = $derived(dashboard?.pending_suggestions ?? 0);
+
+  type Window = ReturnType<typeof currentPeriodQuery> & ReturnType<typeof currentWorkspaceQuery>;
+
+  /** The figures of every expert that gives a score, over the shown period. */
+  async function readScored(query: Window): Promise<ExpertFigures[]> {
+    const [all, summary] = await Promise.all([
+      fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/experts', { params: { query: { offset, limit } } })),
+      adminApi.GET('/api/v1/admin/expert-results/summary', { params: { query } }),
+    ]);
+    if (summary.error) throw new Error(extractError(summary.error));
+    return Promise.all(
+      all.filter((e) => e.question).map(async (e) => {
+        const live = !readsSessions(e);
+        const figures = live ? liveFigures(summary.data.experts, e.id) : sessionFigures(await readWordings(e.id, query));
+        return {
+          id: e.id,
+          name: expertName(e),
+          reads: (e.question?.reads ?? []).map(readsLabel).join(', '),
+          live,
+          nowhere: placesOf(e.used_by).length === 0,
+          ...figures,
+        };
+      }),
+    );
+  }
+
+  async function readWordings(expert_id: string, query: Window) {
+    const { data, error } = await adminApi.GET('/api/v1/admin/session-answers/summary', { params: { query: { ...query, expert_id } } });
+    if (error) throw new Error(extractError(error));
+    return data.wordings;
+  }
 
   const reads = new LatestRead();
   async function loadData() {
@@ -91,36 +105,33 @@
       const period = currentPeriodQuery();
       const workspaces = currentWorkspaceQuery();
       const settled = reads.begin({ ...period, ...workspaces });
-      const [dashboardRes, sessionsRes, issuesRes, appsList] = await Promise.all([
+      const [dashboardRes, foundRes, issuesRes, scoredRes] = await Promise.all([
         adminApi.GET('/api/v1/admin/experts/dashboard', {
           params: { query: { ...period, ...workspaces } },
         }),
-        adminApi.GET('/api/v1/admin/sessions', {
-          // The same window as the counts above: an absolute period is used
-          // as is, a rolling one as its lookback from now.
-          params: { query: { limit: 15, sort: 'alerts', alert_level: 'major_or_minor', ...workspaces, ...(period.start
-            ? { start: period.start, end: period.end }
-            : { start: new Date(Date.now() - (period.days ?? 1) * 86400000).toISOString() }) } },
+        adminApi.GET('/api/v1/admin/expert-results/found', {
+          params: { query: { ...period, ...workspaces, limit: 15 } },
         }),
         adminApi.GET('/api/v1/admin/experts/cross-session-issues', {
           // Narrowed only to a workspace the header pins: an issue that spans
           // workspaces belongs to none, and the "all" view must keep it.
           params: { query: { ...period, ...(consoleScope.workspace === 'all' ? {} : workspaces), limit: 100 } },
         }),
-        // Names only: without them a row shows the app's id.
-        fetchAllPages<AppInfo>((offset, limit) =>
-          adminApi.GET('/api/v1/admin/analytics/apps', { params: { query: { offset, limit } } }),
-        ).catch(() => null),
+        readScored({ ...period, ...workspaces }).then(
+          (data) => ({ data, error: undefined }),
+          (e: unknown) => ({ data: undefined, error: e instanceof Error ? e.message : String(e) }),
+        ),
       ]);
       const read = settled();
       if (!read) return;
       dashboard = read.settle(dashboardRes.data, dashboard, null);
-      flaggedSessions = read.settle(sessionsRes.data?.items, flaggedSessions, []);
+      found = read.settle(foundRes.data?.items, found, []);
+      foundMore = read.settle(foundRes.data?.has_more, foundMore, false);
       crossIssues = read.settle(issuesRes.data?.items, crossIssues, []);
-      crossIssuesLoaded = issuesRes.data != null || (read.kept && crossIssuesLoaded);
       crossIssuesHasMore = read.settle(issuesRes.data?.has_more, crossIssuesHasMore, false);
-      dashboardError = readFailure([dashboardRes, sessionsRes, issuesRes], read.kept);
-      if (appsList) appRegistry = new Map(appsList.map((a) => [a.id, a]));
+      dashboardError = readFailure([dashboardRes, foundRes, issuesRes], read.kept);
+      scored = read.settle(scoredRes.data, scored, []);
+      scoredError = scoredRes.error ? `The figures could not be read: ${scoredRes.error}` : '';
     } finally {
       loading = false;
     }
@@ -129,12 +140,20 @@
   usePeriodicLoad(loadData);
 </script>
 
-<DashboardScaffold error={dashboardError} title="Experts" subtitle="Agent alerts, sessions analyzed, pending suggestions">
+<DashboardScaffold error={dashboardError} title="Experts" subtitle="What was found in sessions, the most serious first">
+  {#if dashboard && !dashboard.agent.enabled}
+    <div class="mb-6">
+      <Callout severity="warning" title="No expert reads finished sessions">
+        The agent is switched off. <a href={thref(slug, '/settings?tab=agents')} class="underline">Switch it on in Settings</a>.
+      </Callout>
+    </div>
+  {/if}
+
   <MetricGrid class="mb-8">
     <!-- Placeholders until the first load only: a refresh keeps the real cards
          mounted, so they neither blink nor lose their trend baseline. -->
     {#if !dashboard && !dashboardError}
-      {#each Array(5) as _, i (i)}
+      {#each BOXES as box (box.key)}
         <MetricCard loading label="" value="" icon="info" />
       {/each}
     {:else}
@@ -144,81 +163,65 @@
     {/if}
   </MetricGrid>
 
-  <div id="cross-session-panel" class="scroll-mt-20 mb-6">
+  <div class="mb-6">
     <Panel
       flush
-      title="Cross-session issues"
-      subtitle="Findings that span several sessions"
+      title="What the experts found"
+      subtitle="The most serious first. The figures above also count what the guardrail, the tool rules and administrators found."
+      action={foundMore ? 'View all sessions' : undefined}
+      actionHref={sessionsHref({ level: 'any', ...dashboardScopeParams(consoleScope.period, consoleScope.workspace) }) /* drilldown-ok: the panel's own list, no figure; the four cards link theirs */}
       {loading}
-      empty={!loading && crossIssues.length === 0}
+      empty={!loading && found.length === 0}
     >
       {#snippet emptySlot()}
-        <div class="px-6 py-12 text-center">
-          <p class="text-sm text-(--text-secondary)">No cross-session issues in this period.</p>
-          <p class="text-xs text-(--text-secondary) mt-1">
-            Cluster experts raise these when a pattern spans multiple sessions.
-          </p>
-        </div>
+        <EmptyState compact title="The experts found nothing in this period" body="A session or a request shows here when an expert finds something in it." />
       {/snippet}
       <div class="divide-y divide-(--border)">
-        {#each crossIssues as issue (issue.id)}
-          <div class="px-6 py-3.5 flex items-start gap-3">
-            <span
-              class="shrink-0 mt-0.5 px-1.5 py-0.5 text-[10px] font-semibold rounded uppercase
-                {issue.level === 'major'
-                  ? 'bg-(--error-bg) text-(--error)'
-                  : issue.level === 'minor'
-                    ? 'bg-(--warning-bg) text-(--warning)'
-                    : 'bg-(--tag-neutral-bg) text-(--tag-neutral-text)'}"
-            >{issue.axis ?? issue.level ?? 'issue'}</span>
-            <div class="flex-1 min-w-0">
-              <p class="text-sm text-(--text-primary)">{issue.note}</p>
-              <div class="mt-1.5">
-                <SessionLinkList sessionIds={issue.source_session_ids} label="Sessions:" />
-              </div>
-            </div>
-            <span class="shrink-0 text-xs text-(--text-secondary)">{formatTimeAgo(issue.created_at)}</span>
-          </div>
-        {/each}
+        {#each found as item (`${item.session_id}:${item.request_id}`)}<FoundRow found={item} />{/each}
       </div>
     </Panel>
   </div>
 
+  {#if crossIssues.length > 0}
+    <div class="mb-6">
+      <Panel flush title="Across sessions" subtitle={`Patterns that several sessions share${crossIssuesHasMore ? `: the first ${crossIssues.length}` : ''}`}>
+        <div class="divide-y divide-(--border)">
+          {#each crossIssues as issue (issue.id)}
+            <div class="px-6 py-3 flex items-start gap-3">
+              <IssueLevel {issue} />
+              <div class="flex-1 min-w-0">
+                <p class="text-sm text-(--text-primary)">{issue.note}</p>
+                <div class="mt-1.5">
+                  <SessionLinkList sessionIds={issue.source_session_ids} label="Sessions:" />
+                </div>
+              </div>
+              <span class="shrink-0 text-xs text-(--text-secondary)">{formatTimeAgo(issue.created_at)}</span>
+            </div>
+          {/each}
+        </div>
+      </Panel>
+    </div>
+  {/if}
+
   <Panel
     flush
-    title="Flagged Sessions"
-    subtitle={flaggedTotal > flaggedSessions.length ? `The ${flaggedSessions.length} most serious of ${formatCount(flaggedTotal)}` : 'Most serious first'}
-    action="View all"
-    actionHref={sessionsHref({ alert_level: 'major_or_minor', ...dashboardScopeParams(consoleScope.period, consoleScope.workspace) }) /* drilldown-ok: the panel's own list, no figure; the Major and Minor cards link theirs */}
+    title="Experts that give a score"
+    subtitle="How many sessions, or texts and tool calls, each read and flagged. A number opens the sessions or the requests they are in."
+    action="Definitions"
+    actionHref="/experts?tab=experts"
     {loading}
-    empty={!loading && flaggedSessions.length === 0}
+    error={scoredError}
+    empty={!loading && running.length === 0}
   >
-    {#snippet skeleton()}
-      <div class="divide-y divide-(--border)">
-        {#each Array(5) as _, i (i)}
-          <div class="px-6 py-3.5 flex items-center gap-4">
-            <div class="w-14 h-5 rounded-sm bg-(--bg-primary) animate-pulse"></div>
-            <div class="flex-1">
-              <div class="w-48 h-3.5 bg-(--bg-primary) rounded-sm animate-pulse mb-2"></div>
-              <div class="w-32 h-3 bg-(--bg-primary) rounded-sm animate-pulse"></div>
-            </div>
-          </div>
-        {/each}
-      </div>
-    {/snippet}
     {#snippet emptySlot()}
-      <div class="px-6 py-12 text-center">
-        <p class="text-sm text-(--text-secondary)">No flagged sessions in this period.</p>
-        <p class="text-xs text-(--text-secondary) mt-1">
-          Experts will flag sessions when configured rules trigger.
-        </p>
-      </div>
+      <EmptyState compact title="No expert that gives a score runs" body="Create one under Experts, Definitions, then choose it in an expert profile or a guardrail profile." />
     {/snippet}
-    <div class="@container divide-y divide-(--border)">
-      <SessionListHead />
-      {#each flaggedSessions as session (session.session_id)}
-        <SessionRow {session} appName={(id) => appName(appRegistry, id)} />
-      {/each}
-    </div>
+    <ScoredExperts experts={running} />
   </Panel>
+  {#if idle > 0 || suggestions > 0}
+    <p class="mt-3 text-xs text-(--text-secondary)">
+      {#if idle > 0}{idle} more {idle === 1 ? 'expert runs' : 'experts run'} nowhere: <a href={thref(slug, '/experts?tab=experts')} class="text-(--accent) hover:underline">see them in Definitions</a>.{/if}
+      {#if suggestions > 0}{formatCount(suggestions)} proposed {suggestions === 1 ? 'transform waits' : 'transforms wait'} for a decision: <a href={thref(slug, '/transforms?tab=suggestions')} class="text-(--accent) hover:underline">review {suggestions === 1 ? 'it' : 'them'}</a>.{/if}
+    </p>
+  {/if}
 </DashboardScaffold>

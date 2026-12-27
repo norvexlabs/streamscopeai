@@ -3,8 +3,8 @@
 //! A **check** is a pair: where a text comes from ([`Checkpoint`]) and what is
 //! looked for in it ([`CheckKind`]). [`CHECKS`] is the closed list of the pairs
 //! this build has of its own, each with its built-in value; an organisation adds
-//! its own questions, which can be asked at [`QUESTIONS_AT`] and are off until a
-//! profile turns them on. A profile stores only the
+//! its experts, which can read at [`EXPERTS_AT`] and are off until a profile
+//! turns them on. A profile stores only the
 //! values it owns ([`GuardrailProfileOwn`]); [`settle`] gives every check its
 //! value and is the only place where a lock is applied.
 
@@ -26,15 +26,17 @@ pub enum CheckKind {
     Injection,
     /// Personal information.
     Pii,
-    /// What one of the organisation's own questions asks, by its id.
-    Question(Uuid),
+    /// What one of the organisation's experts asks, by its id.
+    Expert(Uuid),
 }
 
-/// Before a question's id in the name of its kind.
-const QUESTION: &str = "question:";
+/// Before an expert's id in the name of its kind.
+const EXPERT: &str = "expert:";
 
-/// Where the organisation's questions can be asked.
-pub const QUESTIONS_AT: [Checkpoint; 5] = [
+/// Where an expert can read. It records what it says of a tool call, and never
+/// acts on one.
+pub const EXPERTS_AT: [Checkpoint; 6] = [
+    Checkpoint::ToolCalls,
     Checkpoint::UserMessages,
     Checkpoint::ClientToolResults,
     Checkpoint::McpResults,
@@ -63,6 +65,8 @@ pub enum Checkpoint {
     ToolDescriptions,
     /// The arguments of a call to an MCP server.
     ToolArguments,
+    /// The tool calls a model asks for, the client to run them.
+    ToolCalls,
 }
 
 /// What a check does. The order is strictness.
@@ -78,12 +82,12 @@ pub enum CheckMode {
 }
 
 impl CheckKind {
-    /// The name it is stored under: `question:<id>` for a question.
+    /// The name it is stored under: `expert:<id>` for an expert.
     pub fn as_str(self) -> Cow<'static, str> {
         match self {
             Self::Injection => "injection".into(),
             Self::Pii => "pii".into(),
-            Self::Question(id) => format!("{QUESTION}{id}").into(),
+            Self::Expert(id) => format!("{EXPERT}{id}").into(),
         }
     }
 
@@ -92,7 +96,7 @@ impl CheckKind {
         let kind = match name {
             "injection" => Self::Injection,
             "pii" => Self::Pii,
-            _ => Self::Question(name.strip_prefix(QUESTION)?.parse().ok()?),
+            _ => Self::Expert(name.strip_prefix(EXPERT)?.parse().ok()?),
         };
         (kind.as_str() == name).then_some(kind)
     }
@@ -108,7 +112,7 @@ impl<'de> Deserialize<'de> for CheckKind {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let name = String::deserialize(d)?;
         Self::named(&name)
-            .ok_or_else(|| serde::de::Error::custom("unknown kind of check: `injection`, `pii` or `question:<id>` expected"))
+            .ok_or_else(|| serde::de::Error::custom("unknown kind of check: `injection`, `pii` or `expert:<id>` expected"))
     }
 }
 
@@ -118,7 +122,7 @@ impl utoipa::PartialSchema for CheckKind {
             .schema_type(utoipa::openapi::schema::SchemaType::new(utoipa::openapi::schema::Type::String))
             .description(Some(
                 "What is looked for in a text: `injection` (instructions that try to take control of the model), `pii` \
-                 (personal information), or `question:<id>`, one of the organisation's own questions",
+                 (personal information), or `expert:<id>`, what one of the organisation's experts asks",
             ))
             .into()
     }
@@ -137,12 +141,13 @@ impl Checkpoint {
             Self::ModelResponses => "model_responses",
             Self::ToolDescriptions => "tool_descriptions",
             Self::ToolArguments => "tool_arguments",
+            Self::ToolCalls => "tool_calls",
         }
     }
 
     /// Whether the release before the checks reads this kind of text.
     fn previous_release_has(self) -> bool {
-        !matches!(self, Self::ToolDescriptions | Self::ToolArguments)
+        !matches!(self, Self::ToolDescriptions | Self::ToolArguments | Self::ToolCalls)
     }
 }
 
@@ -206,9 +211,15 @@ pub(super) fn place_of(kind: CheckKind, at: Checkpoint) -> Option<usize> {
 /// Whether this build runs a pair.
 pub fn is_check(kind: CheckKind, at: Checkpoint) -> bool {
     match kind {
-        CheckKind::Question(_) => QUESTIONS_AT.contains(&at),
+        CheckKind::Expert(_) => EXPERTS_AT.contains(&at),
         CheckKind::Injection | CheckKind::Pii => place_of(kind, at).is_some(),
     }
+}
+
+/// Whether an unread text needs an answer from the profile there. The detector of
+/// personal information cannot fail, and a tool call goes on whatever is said of it.
+pub fn can_fail(kind: CheckKind, at: Checkpoint) -> bool {
+    kind != CheckKind::Pii && at != Checkpoint::ToolCalls
 }
 
 /// One detector a profile picks for a check, as it is stored. A check asks its
@@ -221,9 +232,6 @@ pub struct StoredStep {
     /// A score under this is clean, whatever a later step would say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clean_below: Option<f32>,
-    /// A score from this on is a finding, in place of the profile's sensitivity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub flag_from: Option<f32>,
 }
 
 /// One check as a profile stores it.
@@ -250,7 +258,7 @@ impl StoredCheck {
     pub fn known(&self) -> Option<(CheckKind, Checkpoint)> {
         let kind = CheckKind::named(&self.kind)?;
         let at = match kind {
-            CheckKind::Question(_) => QUESTIONS_AT.into_iter().find(|at| at.as_str() == self.check)?,
+            CheckKind::Expert(_) => EXPERTS_AT.into_iter().find(|at| at.as_str() == self.check)?,
             CheckKind::Injection | CheckKind::Pii => {
                 CHECKS.iter().find(|(k, at, _)| *k == kind && at.as_str() == self.check)?.1
             }
@@ -350,13 +358,12 @@ impl Checks {
     }
 }
 
-/// One of the organisation's questions, at one place, as a profile settles it.
+/// One of the organisation's experts, at one place, as a profile settles it.
 #[derive(Debug, Clone, PartialEq)]
-pub struct QuestionCheck {
-    pub question: Uuid,
+pub struct ExpertCheck {
+    pub expert: Uuid,
     pub at: Checkpoint,
     pub value: Check,
-    pub steps: Vec<StoredStep>,
 }
 
 /// A profile with every value settled.
@@ -366,9 +373,9 @@ pub struct ProfilePolicy {
     /// Who each entry of [`CHECKS`] asks, as it is stored; none: the tenant's
     /// default detector.
     steps: [Vec<StoredStep>; CHECKS.len()],
-    /// The questions some value is stored for, in the order of their ids. One
+    /// The experts some value is stored for, in the order of their ids. One
     /// that is not here is off.
-    questions: Vec<QuestionCheck>,
+    experts: Vec<ExpertCheck>,
     /// Score at or above which a text counts as an injection.
     pub threshold: f32,
     pub pii: PiiRules,
@@ -379,7 +386,7 @@ impl Default for ProfilePolicy {
         Self {
             checks: Checks::built_in(),
             steps: Default::default(),
-            questions: Vec::new(),
+            experts: Vec::new(),
             threshold: default_threshold(),
             pii: PiiRules::default(),
         }
@@ -390,34 +397,34 @@ impl ProfilePolicy {
     /// The value of a check; off for a pair that is none.
     pub fn value(&self, kind: CheckKind, at: Checkpoint) -> Check {
         match kind {
-            CheckKind::Question(id) => self.question(id, at).map_or(Check::OFF, |q| q.value),
+            CheckKind::Expert(id) => self.expert(id, at).map_or(Check::OFF, |e| e.value),
             CheckKind::Injection | CheckKind::Pii => self.checks.get(kind, at),
         }
     }
 
-    /// What is picked for a check; empty: the tenant's default detector for
-    /// prompt injection, and nobody for a question.
+    /// The detector picked for a check of prompt injection; empty: the tenant's
+    /// default. No other check asks one.
     pub fn steps(&self, kind: CheckKind, at: Checkpoint) -> &[StoredStep] {
         match kind {
-            CheckKind::Question(id) => self.question(id, at).map_or(&[], |q| &q.steps),
+            CheckKind::Expert(_) => &[],
             CheckKind::Injection | CheckKind::Pii => place_of(kind, at).map_or(&[], |i| &self.steps[i]),
         }
     }
 
-    pub fn questions(&self) -> impl Iterator<Item = &QuestionCheck> {
-        self.questions.iter()
+    pub fn experts(&self) -> impl Iterator<Item = &ExpertCheck> {
+        self.experts.iter()
     }
 
-    fn question(&self, id: Uuid, at: Checkpoint) -> Option<&QuestionCheck> {
-        self.questions.iter().find(|q| q.question == id && q.at == at)
+    fn expert(&self, id: Uuid, at: Checkpoint) -> Option<&ExpertCheck> {
+        self.experts.iter().find(|e| e.expert == id && e.at == at)
     }
 
     /// Settle one check.
     fn set(&mut self, kind: CheckKind, at: Checkpoint, value: Check, steps: Vec<StoredStep>) {
-        if let CheckKind::Question(question) = kind {
-            self.questions.retain(|q| !(q.question == question && q.at == at));
-            self.questions.push(QuestionCheck { question, at, value, steps });
-            self.questions.sort_by_key(|q| (q.question, q.at.as_str()));
+        if let CheckKind::Expert(expert) = kind {
+            self.experts.retain(|e| !(e.expert == expert && e.at == at));
+            self.experts.push(ExpertCheck { expert, at, value });
+            self.experts.sort_by_key(|e| (e.expert, e.at.as_str()));
         } else if let Some(i) = place_of(kind, at) {
             self.checks.0[i] = value;
             self.steps[i] = steps;
@@ -456,7 +463,7 @@ pub fn unlocked(own: Option<&GuardrailProfileOwn>, default: Option<&GuardrailPro
     let mut policy = ProfilePolicy {
         checks: if place == Place::OffUnderLocks { Checks::ALL_OFF } else { Checks::built_in() },
         steps: Default::default(),
-        questions: Vec::new(),
+        experts: Vec::new(),
         threshold: values().find_map(|p| score(p.threshold)).unwrap_or_else(default_threshold),
         pii: PiiRules {
             entities: values().find_map(|p| p.pii_entities.clone()).unwrap_or_else(default_pii_entities),
@@ -465,9 +472,9 @@ pub fn unlocked(own: Option<&GuardrailProfileOwn>, default: Option<&GuardrailPro
         },
     };
     let own_checks: Vec<(CheckKind, Checkpoint, Check)> = policy.checks.iter().collect();
-    let asked = sources().flat_map(|p| p.checks.iter().filter_map(StoredCheck::known));
-    let questions = asked.filter(|(kind, _)| matches!(kind, CheckKind::Question(_))).map(|(kind, at)| (kind, at, Check::OFF));
-    for (kind, at, built_in) in own_checks.into_iter().chain(questions) {
+    let named = sources().flat_map(|p| p.checks.iter().filter_map(StoredCheck::known));
+    let experts = named.filter(|(kind, _)| matches!(kind, CheckKind::Expert(_))).map(|(kind, at)| (kind, at, Check::OFF));
+    for (kind, at, built_in) in own_checks.into_iter().chain(experts) {
         let (value, steps) = settled(kind, at, built_in);
         policy.set(kind, at, value, steps);
     }
@@ -539,8 +546,7 @@ pub fn promoted(own: &GuardrailProfileOwn, old: &GuardrailProfileOwn, place: Pla
     for lock in old.checks.iter().filter(|c| c.locked) {
         let Some((kind, at)) = lock.known() else { continue };
         let Check { mode, on_error } = held.value(kind, at);
-        // A personal-information check has no on-error choice to own.
-        let on_error = (kind != CheckKind::Pii).then_some(on_error);
+        let on_error = can_fail(kind, at).then_some(on_error);
         // Its steps are the lock's, as they were.
         let row = StoredCheck { mode: Some(mode), on_error, locked: true, ..lock.clone() };
         match new.checks.iter_mut().find(|c| c.known() == Some((kind, at))) {
@@ -895,7 +901,7 @@ mod tests {
     }
 
     fn asking(mut c: StoredCheck, detector: u128) -> StoredCheck {
-        c.steps = vec![StoredStep { step: 1, detector_id: uuid::Uuid::from_u128(detector), clean_below: None, flag_from: None }];
+        c.steps = vec![StoredStep { step: 1, detector_id: uuid::Uuid::from_u128(detector), clean_below: None }];
         c
     }
 
@@ -974,20 +980,20 @@ mod tests {
         assert!(!new.locks_any());
     }
 
-    const BILLING: CheckKind = CheckKind::Question(Uuid::from_u128(7));
+    const BILLING: CheckKind = CheckKind::Expert(Uuid::from_u128(7));
 
     #[test]
-    fn a_question_is_named_by_its_id_in_one_spelling() {
-        let name = "question:00000000-0000-0000-0000-000000000007";
+    fn an_expert_is_named_by_its_id_in_one_spelling() {
+        let name = "expert:00000000-0000-0000-0000-000000000007";
         assert_eq!((&*BILLING.as_str(), CheckKind::named(name)), (name, Some(BILLING)));
         assert_eq!(serde_json::from_value::<CheckKind>(name.into()).unwrap(), BILLING);
         assert_eq!(serde_json::to_value(BILLING).unwrap(), name);
-        let upper = "question:0000000A-0000-0000-0000-000000000007";
-        for bad in ["question", "question:", "question:7", "question:00000000000000000000000000000007", upper, "Injection", ""] {
+        let upper = "expert:0000000A-0000-0000-0000-000000000007";
+        for bad in ["expert", "expert:", "expert:7", "expert:00000000000000000000000000000007", upper, "Injection", ""] {
             assert_eq!(CheckKind::named(bad), None, "{bad}");
             assert!(serde_json::from_value::<CheckKind>(bad.into()).is_err(), "{bad}");
         }
-        for at in [UserMessages, ClientToolResults, McpResults, WebPages, AgentContent] {
+        for at in [UserMessages, ClientToolResults, McpResults, WebPages, AgentContent, Checkpoint::ToolCalls] {
             assert_eq!(row(BILLING, at, None, None).known(), Some((BILLING, at)));
         }
         for at in [ModelResponses, ToolDescriptions, ToolArguments] {
@@ -995,32 +1001,32 @@ mod tests {
         }
     }
 
-    /// A question inherits, is locked and moves with a promotion as every other
+    /// An expert inherits, is locked and moves with a promotion as every other
     /// check, and no other check changes for it.
     #[test]
-    fn a_question_is_settled_as_every_check() {
-        let value = |policy: &ProfilePolicy, at| (policy.value(BILLING, at), policy.steps(BILLING, at).iter().map(|s| s.detector_id.as_u128()).collect::<Vec<_>>());
-        let theirs = own(vec![asking(row(BILLING, McpResults, Some(Observe), Some(Closed)), 1)]);
-        let mine = own(vec![asking(row(BILLING, McpResults, Some(Enforce), None), 2)]);
+    fn an_expert_is_settled_as_every_check() {
+        let value = |policy: &ProfilePolicy, at| policy.value(BILLING, at);
+        let theirs = own(vec![row(BILLING, McpResults, Some(Observe), Some(Closed))]);
+        let mine = own(vec![row(BILLING, McpResults, Some(Enforce), None)]);
         let nothing = own(vec![]);
-        assert_eq!(value(&settle(Some(&nothing), Some(&theirs), Place::Layered), McpResults), (Check { mode: Observe, on_error: Closed }, vec![1]));
-        assert_eq!(value(&settle(Some(&nothing), Some(&theirs), Place::Standalone), McpResults), (Check::OFF, vec![]));
-        assert_eq!(value(&settle(Some(&mine), Some(&theirs), Place::Layered), McpResults), (Check { mode: Enforce, on_error: Closed }, vec![2]));
-        assert_eq!(value(&settle(Some(&mine), Some(&theirs), Place::Layered), WebPages), (Check::OFF, vec![]));
-        // Another question is another check.
-        assert_eq!(settle(Some(&mine), None, Place::Standalone).value(CheckKind::Question(Uuid::from_u128(8)), McpResults), Check::OFF);
+        assert_eq!(value(&settle(Some(&nothing), Some(&theirs), Place::Layered), McpResults), Check { mode: Observe, on_error: Closed });
+        assert_eq!(value(&settle(Some(&nothing), Some(&theirs), Place::Standalone), McpResults), Check::OFF);
+        assert_eq!(value(&settle(Some(&mine), Some(&theirs), Place::Layered), McpResults), Check { mode: Enforce, on_error: Closed });
+        assert_eq!(value(&settle(Some(&mine), Some(&theirs), Place::Layered), WebPages), Check::OFF);
+        // Another expert is another check.
+        assert_eq!(settle(Some(&mine), None, Place::Standalone).value(CheckKind::Expert(Uuid::from_u128(8)), McpResults), Check::OFF);
 
         let lock = own(vec![locked(theirs.checks[0].clone())]);
         for (own, mode) in [(&nothing, Observe), (&mine, Enforce)] {
             for place in [Place::Standalone, Place::Layered] {
                 let held = settle(Some(own), Some(&lock), place);
-                assert_eq!(value(&held, McpResults), (Check { mode, on_error: Closed }, vec![1]), "{place:?}");
+                assert_eq!(value(&held, McpResults), Check { mode, on_error: Closed }, "{place:?}");
                 assert_eq!(settle(Some(&promoted(own, &lock, place)), None, Place::Default), held, "{place:?}");
             }
         }
         let off = settle(None, Some(&lock), Place::OffUnderLocks);
-        assert_eq!((value(&off, McpResults), off.checks), ((Check { mode: Observe, on_error: Closed }, vec![1]), Checks::ALL_OFF));
-        assert!(settle(None, Some(&theirs), Place::OffUnderLocks).questions().next().is_none());
+        assert_eq!((value(&off, McpResults), off.checks), (Check { mode: Observe, on_error: Closed }, Checks::ALL_OFF));
+        assert!(settle(None, Some(&theirs), Place::OffUnderLocks).experts().next().is_none());
 
         let with = settle(Some(&mine), None, Place::Standalone);
         assert_eq!((with.checks, previous_release_view(&with)), (Checks::built_in(), GuardrailPolicy::default()));

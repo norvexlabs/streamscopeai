@@ -399,7 +399,7 @@ fn vendor_origin(channel: &VendorChannel, set: &[ByokPassthrough], origin_host: 
         return None;
     }
     let protocol: ApiVersion = backend.protocol.parse().ok()?;
-    let url = super::routing::select_byok_passthrough(&on_backend, protocol, origin_host)?.upstream_url.clone();
+    let url = super::routing::select_byok_passthrough(&on_backend, crate::config::model_map::ModelKind::General, protocol, origin_host)?.upstream_url.clone();
     if !backend.admits_url(&url) {
         return None;
     }

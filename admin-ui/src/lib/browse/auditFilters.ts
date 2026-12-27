@@ -7,10 +7,15 @@
 
 import type { AuditKind } from '#lib/api-types.js';
 import type { AuditFilterQuery } from '#lib/browse/planes.js';
-import { oneOf } from '#lib/filter-values.js';
+import { RESULT_FILTERS } from '#lib/expertResults.js';
+import { LEVELS, oneOf, yesOrNo } from '#lib/filter-values.js';
 
 export const AUDIT_CACHE_FILTERS = ['hit', 'not_hit', 'looked_up'] as const;
 export const AUDIT_CACHE_MODES = ['exact', 'semantic', 'observe'] as const;
+
+/** The kinds of a call to a model: a request, a decision, and `model`, both
+ *  together, which a figure over every model call links. */
+export const MODEL_KINDS: readonly AuditKind[] = ['llm', 'decision', 'model'];
 
 type FilterValues = Readonly<Record<string, string | undefined>>;
 
@@ -30,21 +35,26 @@ export function auditFilterFields(v: FilterValues, kind: AuditKind, contentHidde
     kinds.includes(kind) && value ? value : undefined;
   const content = (value: string | undefined) => (contentHidden ? undefined : value);
   return {
-    model: when(['llm'], v.model),
-    model_used: when(['llm'], v.model_used),
-    model_requested: when(['llm'], v.model_requested),
-    finish_reason: when(['llm'], v.finish_reason),
-    upstream_server: when(['llm'], v.upstream_server),
-    api_version: when(['llm'], v.api_version),
-    media_type: content(when(['llm'], v.media_type)),
-    cache: kind === 'llm' ? oneOf(AUDIT_CACHE_FILTERS, v.cache) : undefined,
-    cache_mode: kind === 'llm' ? oneOf(AUDIT_CACHE_MODES, v.cache_mode) : undefined,
+    model: when([...MODEL_KINDS], v.model),
+    model_used: when([...MODEL_KINDS], v.model_used),
+    model_requested: when([...MODEL_KINDS], v.model_requested),
+    finish_reason: when(['llm', 'model'], v.finish_reason),
+    upstream_server: when([...MODEL_KINDS], v.upstream_server),
+    api_version: when(['llm', 'model'], v.api_version),
+    media_type: content(when(['llm', 'model'], v.media_type)),
+    cache: kind === 'llm' || kind === 'model' ? oneOf(AUDIT_CACHE_FILTERS, v.cache) : undefined,
+    cache_mode: kind === 'llm' || kind === 'model' ? oneOf(AUDIT_CACHE_MODES, v.cache_mode) : undefined,
     // A policy refusal is badged on an LLM row (a suppressed tool call) and on
     // an A2A row (a refused agent call).
-    has_blocked: (kind === 'llm' || kind === 'a2a') && v.has_blocked === 'true' ? true : undefined,
+    has_blocked: (kind === 'llm' || kind === 'model' || kind === 'a2a') && v.has_blocked === 'true' ? true : undefined,
     // Cross-kind: a gateway column, or a badge on several arms.
     error_category: v.error_category || undefined,
     has_guardrail: v.has_guardrail === 'true' ? true : undefined,
+    level: oneOf(LEVELS, v.level),
+    blocked: yesOrNo(v.blocked),
+    sandboxed: yesOrNo(v.sandboxed),
+    expert_id: v.expert_id || undefined,
+    expert_result: oneOf(RESULT_FILTERS, v.expert_result),
     app_id: v.app_id || undefined,
     app: v.app || undefined,
     run_id: v.run_id || undefined,
@@ -58,7 +68,7 @@ export function auditFilterFields(v: FilterValues, kind: AuditKind, contentHidde
     prompt_id: when(['mcp'], v.prompt_id),
     virtual_server_id: when(['mcp'], v.virtual_server_id),
     // An LLM server's id, or an MCP upstream's.
-    upstream_server_id: when(['llm', 'mcp'], v.upstream_server_id),
+    upstream_server_id: when([...MODEL_KINDS, 'mcp'], v.upstream_server_id),
     agent_slug: when(['a2a'], v.agent_slug),
     task_state: when(['a2a'], v.task_state),
     // MCP and A2A methods.

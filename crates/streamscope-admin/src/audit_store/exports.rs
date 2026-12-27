@@ -2,13 +2,14 @@
 //! the detections on them.
 
 use chrono::{DateTime, Utc};
-use streamscope_core::audit::{AuditBadge, GuardrailAction, Phase};
+use streamscope_core::audit::{AuditBadge, FindingLevel, GuardrailAction, Phase, Signal};
 use streamscope_core::guardrail::GuardrailCategory;
 use streamscope_core::proxy::content::{GuardrailStepDiff, GuardrailStepOutcome};
 use uuid::Uuid;
 
 use super::filters::{window_sql, A2A_AUDIT_JOIN, A2A_AUDIT_WINDOW, AUDIT_LOG_TURN_WINDOW, MCP_AUDIT_JOIN, MCP_AUDIT_WINDOW};
 use crate::db::tenant::Scoped;
+use crate::routes::audit::Found;
 
 /// A session as the export decides on it.
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -20,12 +21,16 @@ pub(crate) struct ExportSession {
     /// 0 for the MCP and agent calls a client made under its session id.
     pub turn_count: i32,
     pub badge_codes: Vec<String>,
+    /// Something was found in it (`sessions.finding`), or an expert found what a call
+    /// in no session of its own reports.
+    pub found: bool,
     pub user_email: Option<String>,
 }
 
 macro_rules! export_session {
     () => {
-        "SELECT s.session_id, s.workspace_id, s.source = 'agent' AS by_agent, s.turn_count, s.badge_codes, \
+        "SELECT s.session_id, s.workspace_id, s.source = 'agent' AS by_agent, s.turn_count, s.badge_codes, (s.finding IS NOT NULL OR EXISTS (SELECT 1 FROM expert_results x WHERE x.session_id = s.session_id AND x.action = 'repeated' \
+                 AND x.timestamp >= s.created_at - INTERVAL '30 minutes' AND x.timestamp <= s.updated_at + INTERVAL '30 minutes')) AS found, \
                 s.user_email FROM sessions s "
     };
 }
@@ -75,11 +80,13 @@ pub(crate) async fn linked_to(conn: &mut Scoped, id: Uuid) -> sqlx::Result<Optio
 /// The badge codes that say a session has something for [`detections`].
 pub(crate) const MARKS: [&str; 4] = ["guardrail", "guardrail_repeat", "tool_blocked", "tool_blocked_overflow"];
 
-/// One thing the guardrail or the tool policy did on a request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One thing found on a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Finding {
     Guardrail { category: GuardrailCategory, blocked: bool },
     ToolBlocked,
+    /// What an expert found, by its name.
+    Expert { axis: String, signal: Signal },
 }
 
 /// A request and what was found on it, each once.
@@ -112,8 +119,8 @@ impl MarkedRow {
     /// reading of everything that lands after it.
     ///
     /// On a turn:
-    /// - a guardrail finding is read from its own step. The badge sums the
-    ///   request up — every category beside the strongest action — and comes
+    /// - a guardrail finding is read from its own step. The badge sums up
+    ///   what the request was stopped for, or only recorded, and comes
     ///   back on each later request that resends an edited message; a step is
     ///   recorded once, on the request it was found on. One a tool call
     ///   reported before (`repeat`) is a finding here too: the call may be in
@@ -147,13 +154,15 @@ impl MarkedRow {
             }
         }
         let steps = self.steps.map(|s| s.0).unwrap_or_default().into_iter();
-        findings.extend(steps.filter_map(|s| serde_json::from_value::<GuardrailStepDiff>(s).ok()).filter_map(|s| {
+        // What an expert found is read from its result (`experts_found`).
+        let detectors = steps.filter_map(|s| serde_json::from_value::<GuardrailStepDiff>(s).ok()).filter(|s| s.expert.is_none());
+        findings.extend(detectors.filter_map(|s| {
             Some(Finding::Guardrail { category: s.category?, blocked: s.outcome == GuardrailStepOutcome::Blocked })
         }));
         // Of one category, what was blocked says more than what passed.
         let key = |f: &Finding| match f {
             Finding::Guardrail { category, blocked } => (category.badge_str(), !blocked),
-            Finding::ToolBlocked => ("", false),
+            Finding::ToolBlocked | Finding::Expert { .. } => ("", false),
         };
         findings.sort_by_key(key);
         findings.dedup_by_key(|f| key(f).0);
@@ -207,7 +216,44 @@ pub(crate) async fn detections(conn: &mut Scoped, sessions: &[Uuid], since: Date
             .await?;
         found.extend(rows.into_iter().map(|r| r.detection(call)).filter(|d| !d.findings.is_empty()));
     }
+    for of_request in experts_found(conn, sessions, (since, until)).await? {
+        match found.iter_mut().find(|d| (d.request_id, d.timestamp) == (of_request.request_id, of_request.timestamp)) {
+            Some(held) => held.findings.extend(of_request.findings),
+            None => found.push(of_request),
+        }
+    }
     found.sort_by_key(|d| d.timestamp);
+    Ok(found)
+}
+
+/// What experts found in the requests of `sessions` as they passed, each expert
+/// once for a request, with the worst of it. What is withheld again on each later
+/// request was found on the first; what was withheld unread was not found, as of a
+/// detector. One a tool call reported before (`repeated`) is
+/// a finding here too, as a detector's is ([`MarkedRow::detection`]): the call may be in
+/// no session. It has no stored finding, and was only recorded.
+async fn experts_found(conn: &mut Scoped, sessions: &[Uuid], window: (DateTime<Utc>, DateTime<Utc>)) -> sqlx::Result<Vec<Detection>> {
+    type Row = (Uuid, Uuid, Uuid, DateTime<Utc>, bool, String, Found);
+    let sql = format!(
+        "SELECT x.session_id, x.workspace_id, x.request_id, x.timestamp, g.kind <> 'llm', x.expert, \
+                MAX(COALESCE(x.finding, CASE x.level WHEN 'major' THEN {major} ELSE {minor} END))::smallint \
+           FROM expert_results x JOIN gateway_audit g ON g.request_id = x.request_id AND g.timestamp = x.timestamp \
+          WHERE x.session_id = ANY($1) AND x.unchecked IS NULL \
+            AND (x.finding IS NOT NULL AND x.action <> 'replaced_again' OR x.action = 'repeated'){} \
+          GROUP BY x.session_id, x.workspace_id, x.request_id, x.timestamp, g.kind, x.expert ORDER BY x.timestamp, x.request_id, x.expert",
+        window_sql(&["x.timestamp", "g.timestamp"], 2, 3),
+        major = Signal { level: FindingLevel::Major, blocked: false }.rank(),
+        minor = Signal { level: FindingLevel::Minor, blocked: false }.rank(),
+    );
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(sessions).bind(window.0).bind(window.1).fetch_all(&mut *conn).await?;
+    let mut found: Vec<Detection> = Vec::new();
+    for (session_id, workspace_id, request_id, timestamp, call, axis, found_by) in rows {
+        let finding = Finding::Expert { axis, signal: found_by.0 };
+        match found.last_mut().filter(|d| (d.request_id, d.timestamp) == (request_id, timestamp)) {
+            Some(held) => held.findings.push(finding),
+            None => found.push(Detection { session_id, workspace_id, request_id, timestamp, call, findings: vec![finding] }),
+        }
+    }
     Ok(found)
 }
 
@@ -278,6 +324,9 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert!(got.contains(&Finding::Guardrail { category: PromptInjection, blocked: false }));
         assert!(got.contains(&Finding::Guardrail { category: Pii, blocked: true }));
+        // An expert's step is no guardrail finding: its result says it.
+        let by_expert = |mut s: serde_json::Value| { s["expert"] = "Legal advice?".into(); s };
+        assert_eq!(found(false, badge.clone(), json!([step("pii", "flagged"), by_expert(step("policy", "flagged"))])), [Finding::Guardrail { category: Pii, blocked: false }]);
         // An edited message sent back carries the badge again, and no step.
         assert!(found(false, badge, json!([])).is_empty());
     }

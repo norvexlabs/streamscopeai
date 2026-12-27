@@ -1022,7 +1022,7 @@ def admin_sections(t):
         one(t, "Analysis agent backlog", t.gauge("streamscope_admin_agent_backlog_sessions"), w=18),
         one(t, "Oldest activity the agent has yet to read", t.gauge("streamscope_admin_agent_backlog_oldest_seconds"),
             ALERT, w=18),
-        rates_by(t, "Agent judge calls by result", "streamscope_admin_agent_calls_total", "result", bars=True, w=18),
+        rates_by(t, "Calls to the LLM of the experts by result", "streamscope_admin_agent_calls_total", "result", bars=True, w=18),
         rates_by(t, "Notifications dispatched", "streamscope_admin_notifications_dispatched_total", "result",
                  bars=True, w=18),
         rates_by(t, "Sessions sent to destinations", "streamscope_admin_export_deliveries_total", "result",
@@ -1342,15 +1342,15 @@ def admin_triggers(t):
                               f"after a run for {STALL_FACTOR} times the wait its loop chose: the worker is stuck or "
                               "not running.")
     calls = "streamscope_admin_agent_calls_total"
-    failing = t.calc("agent_calls_failing_share", "Analysis agent judge calls failing (1h)",
+    failing = t.calc("agent_calls_failing_share", "Calls to the LLM of the experts failing (1h)",
                      f"100*(avg(//{t.rate(calls, ('result', '=~', 'failed|model_unavailable'))},1h))"
                      f"/(avg(//{t.rate(calls)},1h)+(avg(//{t.rate(calls)},1h)=0))"
                      f"/(count(//{t.rate(calls)},{RECENT})>0)", units="%",
-                     description="Share of the agent's judge calls in the last hour that failed or found the model "
+                     description="Share of the calls to the LLM of the experts in the last hour that failed or found the model "
                                  "unavailable.", category="leader_workers")
-    t.trigger("StreamscopeAgentCallsFailing", "Most of the analysis agent's judge calls fail",
+    t.trigger("StreamscopeAgentCallsFailing", "Most calls to the LLM of the experts fail",
               f"min({t.ref(failing)},15m)>50", priority="WARNING", anchor="streamscopeagentcallsfailing",
-              description="Most of the agent's calls to its judge model failed or found the model unavailable in the "
+              description="Most of the agent's calls to the LLM of the experts failed or found the model unavailable in the "
                           "last hour; sessions are not being analysed.")
     t.trigger("StreamscopeNotificationsFailing", "Notifications failed to reach their channel",
               f"max({t.ref(t.rate('streamscope_admin_notifications_dispatched_total', ('result', '=', 'failed')))},30m)>0",

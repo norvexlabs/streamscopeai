@@ -157,7 +157,6 @@
     return from && from !== sessionNode(null) ? from : null;
   });
   const counts = $derived(signalCounts(all.events));
-  const major = $derived([...all.nodes.values()].some((n) => n.alert === 'major'));
   const signalled = $derived(hasSignal(wanted));
   // The graph is redrawn from the wanted requests; the timeline keeps the others
   // faded around them, for what happened before and after.
@@ -319,8 +318,8 @@
             {#if narrowed}<button type="button" class="ml-auto {btn}" onclick={clear}>{m.activity_clear()}</button>{/if}
             <div class="{narrowed ? '' : 'ml-auto'} flex flex-wrap gap-1" role="group" aria-label={m.activity_signals()}>
               {#each SIGNAL_IDS.filter((s) => counts[s] > 0 || wanted.has(s)) as s (s)}
-                <button type="button" aria-pressed={wanted.has(s)} title={s === 'alert' ? m.activity_signal_alert_hint() : m.activity_signal_hint()} onclick={() => toggleSignal(s)} data-testid="activity-signal" data-signal={s} class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] hover:bg-(--bg-elevated) {wanted.has(s) ? 'border-(--accent) bg-(--accent)/15 text-(--text-primary)' : 'border-(--border) text-(--text-secondary)'}">
-                  <Icon name={SIGNALS[s].icon} size="xs" tone={s === 'failed' || (s === 'alert' && major) ? 'error' : 'warning'} />{SIGNALS[s].label()} <span class="font-mono">{counts[s].toLocaleString()}</span>
+                <button type="button" aria-pressed={wanted.has(s)} title={m.activity_signal_hint()} onclick={() => toggleSignal(s)} data-testid="activity-signal" data-signal={s} class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] hover:bg-(--bg-elevated) {wanted.has(s) ? 'border-(--accent) bg-(--accent)/15 text-(--text-primary)' : 'border-(--border) text-(--text-secondary)'}">
+                  <Icon name={SIGNALS[s].icon} size="xs" tone={SIGNALS[s].tone} />{SIGNALS[s].label()} <span class="font-mono">{counts[s].toLocaleString()}</span>
                 </button>
               {/each}
             </div>
@@ -336,8 +335,8 @@
             <h2 class="font-semibold text-(--text-primary)">{m.activity_timeline()}</h2>
             {#each KIND_ORDER as k (k)}{@render swatch(KINDS[k].color, KINDS[k].label())}{/each}
             {@render swatch('var(--error)', m.activity_failed())}
-            {#if counts.guardrail}<span><i class="mr-1 inline-block h-1.5 w-1.5 rounded-full align-middle" style:background={SIGNALS.guardrail.color}></i>{SIGNALS.guardrail.label()}</span>{/if}
-            {#if counts.policy}<span><i class="mr-1 inline-block h-1.5 w-1.5 align-middle" style:background={SIGNALS.policy.color}></i>{SIGNALS.policy.label()}</span>{/if}
+            {#if counts.major}<span><i class="mr-1 inline-block h-1.5 w-1.5 rounded-full align-middle" style:background={SIGNALS.major.color}></i>{SIGNALS.major.label()}</span>{/if}
+            {#if counts.minor}<span><i class="mr-1 inline-block h-1.5 w-1.5 rounded-full align-middle" style:background={SIGNALS.minor.color}></i>{SIGNALS.minor.label()}</span>{/if}
             <span class="ml-auto">{m.activity_timeline_hint()}</span>
           </div>
           <ActivityTimeline {lanes} {span} {focus} keeps={lit} {range} current={currentId} onrange={(r) => (range = r)} onevent={openFromTimeline} onlane={(l) => pick(l, false)} />

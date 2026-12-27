@@ -117,7 +117,7 @@
     />
   </div>
 
-  <FormField label="Mask text" for={`${uid}-mask`} help={'Enforce writes it in place of a value. {entity} becomes the type that was found.'}>
+  <FormField label="Mask text" for={`${uid}-mask`} help={'Block writes it in place of a value. {entity} becomes the type that was found.'}>
     {#if layered}
       {@render source(`${uid}-mask-source`, 'Mask text: source', followsMask, (v) =>
         onchange({ ...value, redaction_placeholder: v === FOLLOW ? null : (pii.redaction_placeholder ?? pii.inherited.redaction_placeholder) }))}

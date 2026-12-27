@@ -1,6 +1,6 @@
 //! A decision model: one that answers questions about a text with
-//! probabilities. What a question is ([`Wording`]), and how a model is asked it
-//! ([`ask`]): `POST {url}/v1/systemone`.
+//! probabilities. What a question is ([`Wording`]), and what a call to
+//! `/v1/systemone` says and answers. [`crate::proxy::decide`] makes the call.
 //!
 //! Several servers speak it and their answers differ, so only what they share
 //! is read: a yes/no question's `noul`, and the `probabilities` of a choice or
@@ -21,11 +21,6 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
-use uuid::Uuid;
-
-use crate::credential_header::CredentialHeader;
-use crate::guardrail::{ClassifierProtocol, CredentialMiss, Detector, VendorSecret};
-use crate::http_body::{read_body_capped, sanitize_reqwest, CappedReadError};
 
 /// How many options a choice may have.
 pub const OPTIONS: std::ops::RangeInclusive<usize> = 2..=26;
@@ -35,21 +30,6 @@ pub const LEVELS: std::ops::RangeInclusive<usize> = 2..=10;
 
 /// Most characters of a question: its instructions, options and levels.
 pub const MAX_WORDING_CHARS: usize = 2000;
-
-/// A question as it is stored and as a configuration body carries it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StoredQuestion {
-    pub id: Uuid,
-    pub name: String,
-    /// The name of one of [`Answers`]' forms, or one a later release wrote.
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub instructions: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub criteria: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub counts: Option<Value>,
-}
 
 /// One answer a model can choose.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -187,11 +167,10 @@ pub struct Wording {
 }
 
 impl Wording {
-    /// The question `stored` holds; `None` when its form is not one this build
-    /// knows.
-    pub fn stored(stored: &StoredQuestion) -> Option<Self> {
-        let answers = Answers::stored(&stored.kind, stored.criteria.as_ref(), stored.counts.as_ref())?;
-        Some(Self { instructions: stored.instructions.clone(), answers })
+    /// The question of these stored parts; `None` when its form is not one this
+    /// build knows.
+    pub fn stored(kind: &str, instructions: &str, criteria: Option<&Value>, counts: Option<&Value>) -> Option<Self> {
+        Some(Self { instructions: instructions.to_string(), answers: Answers::stored(kind, criteria, counts)? })
     }
 
     /// Of all that is asked: another wording is another question.
@@ -205,9 +184,6 @@ impl Wording {
         h.finalize().into()
     }
 }
-
-/// Most of an answer read.
-const MAX_ANSWER_BYTES: u64 = 1024 * 1024;
 
 /// How far from 1 the probabilities of one answer may add up to.
 const SUM_TOLERANCE: f64 = 0.02;
@@ -330,12 +306,16 @@ fn answers<'a>(answer: &Value, asked: impl Iterator<Item = &'a Wording>) -> Vec<
         .collect()
 }
 
-/// Where a model is, and what it is asked for by.
-pub(crate) struct Model<'a> {
-    pub url: &'a str,
-    /// Its name, where the address serves several.
-    pub name: Option<&'a str>,
-    pub key: Option<&'a str>,
+/// What is sent to ask `questions` about `state`.
+pub(crate) fn request_body(model: Option<&str>, state: &str, questions: &[&Wording]) -> Vec<u8> {
+    // Strings under string keys: nothing here can fail to serialise.
+    serde_json::to_vec(&Body { model, state, questions: Questions(questions) }).unwrap_or_default()
+}
+
+/// The answer to each of `questions` in the body a model answered with.
+pub(crate) fn read_answer(body: &[u8], questions: &[&Wording]) -> Result<Vec<Result<Reading, NoReading>>, NoAnswer> {
+    let answered = Answered::read(body, questions)?;
+    Ok(questions.iter().enumerate().map(|(at, question)| answered.reading(at, question)).collect())
 }
 
 /// What a model answered.
@@ -354,8 +334,6 @@ pub(crate) struct Answered {
 pub(crate) enum NoAnswer {
     /// The text is too long for the model, and will be the next time.
     TooLong,
-    /// Not before the deadline.
-    Late,
     /// The credential, by the status of its refusal.
     Refused(u16),
     /// This request, by the status: the server is there, and may answer another.
@@ -369,53 +347,37 @@ pub(crate) enum NoAnswer {
     Unreadable(String),
 }
 
-/// Ask `questions` about `state`, one text, in one call: a text put beside
-/// another could move the answer about it. No retry. `client` holds the egress
-/// guard. A text longer than the model reads is the caller's to cut: some
-/// models drop what is past their limit and say nothing of it.
-pub(crate) async fn ask(
-    client: &reqwest::Client,
-    model: &Model<'_>,
-    state: &str,
-    questions: &[&Wording],
-    deadline: tokio::time::Instant,
-) -> Result<Answered, NoAnswer> {
-    let body = Body { model: model.name, state, questions: Questions(questions) };
-    let attempt = async {
-        let mut request = client.post(format!("{}/v1/systemone", model.url)).json(&body);
-        if let Some(key) = model.key {
-            request = request.bearer_credential(key);
-        }
-        // Once connected, a lost connection may be this text's doing: a model
-        // server that dies on it closes every one.
-        let lost = |e: &reqwest::Error| {
-            let what = sanitize_reqwest(e);
-            if e.is_connect() { NoAnswer::Transport(what) } else { NoAnswer::Failed(what) }
-        };
-        let resp = request.send().await.map_err(|e| lost(&e))?;
-        let status = resp.status().as_u16();
-        let bytes = read_body_capped(resp, MAX_ANSWER_BYTES).await.map_err(|e| match e {
-            CappedReadError::Oversized { limit_bytes } => NoAnswer::Failed(format!("the answer exceeds {limit_bytes} bytes")),
-            CappedReadError::Transport(e) => lost(&e),
-        })?;
-        if !(200..300).contains(&status) {
-            return Err(refusal(status, &bytes));
-        }
+impl Answered {
+    fn read(body: &[u8], questions: &[&Wording]) -> Result<Self, NoAnswer> {
         // The place of the error only: its text may quote the answer.
-        serde_json::from_slice::<Value>(&bytes)
-            .map_err(|e| NoAnswer::Unreadable(format!("not a decision model's answer (line {}, column {})", e.line(), e.column())))
-    };
-    let answer = tokio::time::timeout_at(deadline, attempt).await.map_err(|_| NoAnswer::Late)??;
-    Ok(Answered {
-        model: answer.get("model").and_then(Value::as_str).map(str::to_string),
-        probabilities: answers(&answer, questions.iter().copied()),
-        whole: answer,
-    })
+        let whole: Value = serde_json::from_slice(body)
+            .map_err(|e| NoAnswer::Unreadable(format!("not a decision model's answer (line {}, column {})", e.line(), e.column())))?;
+        Ok(Self {
+            model: whole.get("model").and_then(Value::as_str).map(str::to_string),
+            probabilities: answers(&whole, questions.iter().copied()),
+            whole,
+        })
+    }
+
+    /// The answer to the question asked in place `at`.
+    fn reading(&self, at: usize, question: &Wording) -> Result<Reading, NoReading> {
+        let probability = match self.probabilities.get(at) {
+            Some(Ok(p)) => *p,
+            Some(Err(Unanswered::TooLong)) => return Err(NoReading::TooLong),
+            Some(Err(Unanswered::Missing)) | None => return Err(NoReading::Missing),
+        };
+        let of = |member: &str| self.whole.get(member).and_then(|m| m.get(wire_id(at)));
+        let each = of("answers").and_then(|answer| shares(question, answer, of("diagnostics"))).unwrap_or_default();
+        #[expect(clippy::cast_possible_truncation)]
+        let each = each.into_iter().map(|(name, p, _)| (name, p as f32)).collect();
+        let input_tokens = self.whole.get("usage").and_then(|u| u.get("input_tokens")).and_then(Value::as_i64).filter(|n| *n >= 0);
+        Ok(Reading { probability, each, model: self.model.clone(), input_tokens })
+    }
 }
 
 /// A non-2xx answer. The body is read only to tell a text that is too long from
 /// any other bad request; it is never logged or returned.
-fn refusal(status: u16, body: &[u8]) -> NoAnswer {
+pub(crate) fn refusal(status: u16, body: &[u8]) -> NoAnswer {
     let says = |what: &str| String::from_utf8_lossy(body).contains(what);
     match status {
         401 | 403 => NoAnswer::Refused(status),
@@ -459,7 +421,7 @@ pub enum NoReading {
     Unreadable(String),
     /// The server took the request and failed on it. In words that quote no body.
     Failed(String),
-    /// The detector cannot be asked now, about any text. In words that quote no
+    /// The model cannot be asked now, about any text. In words that quote no
     /// body.
     Away(String),
 }
@@ -469,62 +431,12 @@ impl From<NoAnswer> for NoReading {
         match why {
             NoAnswer::TooLong => Self::TooLong,
             NoAnswer::Rejected(status) => Self::Rejected(status),
-            NoAnswer::Late => Self::Late,
             NoAnswer::Unreadable(what) => Self::Unreadable(what),
             NoAnswer::Failed(what) => Self::Failed(what),
             NoAnswer::Refused(status) => Self::Away(format!("it refused the credential (HTTP {status})")),
             NoAnswer::Transport(what) => Self::Away(what),
         }
     }
-}
-
-/// Ask `detector` one question about `state`, whole, in one call, for `within`
-/// at most: not the detector's own timeout, which is a request's. `state` is
-/// already no longer than the model reads: it is not cut here.
-pub async fn ask_whole(detector: &Detector, question: &Wording, state: &str, within: std::time::Duration) -> Result<Reading, NoReading> {
-    if !detector.is_readable() || detector.protocol() != ClassifierProtocol::Decision {
-        return Err(NoReading::Away("it is no decision model this version can ask".to_string()));
-    }
-    let key = match detector.credential.get() {
-        Ok(opened) => match &opened.secret {
-            VendorSecret::ApiKey { key, .. } => Some(key.as_str()),
-            VendorSecret::ServiceAccount { .. } => None,
-        },
-        // A server of one's own may ask for none.
-        Err(CredentialMiss::Absent) => None,
-        Err(miss) => return Err(NoReading::Away(format!("its credential cannot be used: {}", miss.as_str()))),
-    };
-    let clients = crate::extension_http::classifier_clients().map_err(NoReading::Away)?;
-    let refused = |e: &dyn std::fmt::Display| NoReading::Away(format!("endpoint refused by the SSRF guard: {e}"));
-    let client = clients.for_https_or_private(&detector.url).map_err(|e| refused(&e))?;
-    let endpoint = url::Url::parse(&detector.url).ok();
-    // One recorded before this call is not this call's.
-    let refusal = || endpoint.as_ref().and_then(|u| clients.take_refusal(u));
-    let _ = refusal();
-    let model = Model { url: &detector.url, name: detector.model.as_deref(), key };
-    let answered = match ask(&client, &model, state, &[question], tokio::time::Instant::now() + within).await {
-        Ok(answered) => answered,
-        // The resolver's refusal reaches the client as a connect error: name it.
-        Err(why @ NoAnswer::Transport(_)) => return Err(refusal().map_or_else(|| why.into(), |e| refused(&e))),
-        Err(why) => return Err(why.into()),
-    };
-    read_whole(question, answered)
-}
-
-/// The one answer of [`ask_whole`]'s call.
-fn read_whole(question: &Wording, answered: Answered) -> Result<Reading, NoReading> {
-    let Answered { model, probabilities, whole } = answered;
-    let probability = match probabilities.into_iter().next() {
-        Some(Ok(p)) => p,
-        Some(Err(Unanswered::TooLong)) => return Err(NoReading::TooLong),
-        Some(Err(Unanswered::Missing)) | None => return Err(NoReading::Missing),
-    };
-    let of = |member: &str| whole.get(member).and_then(|m| m.get(wire_id(0)));
-    let each = of("answers").and_then(|answer| shares(question, answer, of("diagnostics"))).unwrap_or_default();
-    #[expect(clippy::cast_possible_truncation)]
-    let each = each.into_iter().map(|(name, p, _)| (name, p as f32)).collect();
-    let input_tokens = whole.get("usage").and_then(|u| u.get("input_tokens")).and_then(Value::as_i64).filter(|n| *n >= 0);
-    Ok(Reading { probability, each, model, input_tokens })
 }
 
 #[cfg(test)]
@@ -729,7 +641,7 @@ mod tests {
         let question = score(3, &[0, 1]);
         let read = |whole: Value| {
             let probabilities = answers(&whole, std::iter::once(&question));
-            read_whole(&question, Answered { model: Some("m".into()), probabilities, whole })
+            Answered { model: Some("m".into()), probabilities, whole }.reading(0, &question)
         };
         let given = json!({ "probabilities": { "0": 0.1, "1": 0.2, "2": 0.7 } });
         let reading = read(json!({ "answers": { "q0": given }, "usage": { "input_tokens": 812 } })).unwrap();
@@ -741,12 +653,12 @@ mod tests {
         assert_eq!(read(json!({ "answers": { "q0": { "error": "max_length_exceeded" } } })), Err(NoReading::TooLong));
     }
 
-    /// What is one text's lets the next be asked; what is the detector's does not.
+    /// What is one text's lets the next be asked; what is the model's does not.
     /// A server that failed on one text is told from one that cannot be asked: a
     /// proxy answers 502 and 504 when the text killed the server, or took it too
     /// long.
     #[test]
-    fn a_text_s_failure_is_told_from_the_detector_s() {
+    fn a_text_s_failure_is_told_from_the_model_s() {
         for status in [408, 500, 502, 504] {
             let why = format!("the decision model returned HTTP {status}");
             assert_eq!(NoReading::from(refusal(status, b"")), NoReading::Failed(why));
@@ -757,26 +669,6 @@ mod tests {
         assert_eq!(NoReading::from(refusal(401, b"")), NoReading::Away("it refused the credential (HTTP 401)".into()));
         assert_eq!(NoReading::from(refusal(422, b"")), NoReading::Rejected(422));
         assert_eq!(NoReading::from(refusal(500, b"input (9 tokens) is too large to process")), NoReading::TooLong);
-    }
-
-    /// No answer after the connection is the text's, and no connection is not.
-    #[tokio::test]
-    async fn a_lost_connection_is_told_from_none() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let asked = async || {
-            let model = Model { url: &url, name: None, key: None };
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-            ask(&reqwest::Client::new(), &model, "x", &[&noul("Is it?")], deadline).await.err()
-        };
-        let died = async {
-            use tokio::io::AsyncReadExt;
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let _ = socket.read(&mut [0; 64]).await;
-        };
-        assert!(matches!(tokio::join!(asked(), died).0, Some(NoAnswer::Failed(_))));
-        drop(listener);
-        assert!(matches!(asked().await, Some(NoAnswer::Transport(_))));
     }
 
     fn any_json() -> impl Strategy<Value = Value> {

@@ -26,7 +26,7 @@ use crate::api::ApiRequest;
 use crate::audit::badge::{AuditBadge, BadgeBuilder};
 use crate::auth::UserContext;
 use crate::error::AppError;
-use crate::guardrail::{Checkpoint, GuardrailSettings};
+use crate::guardrail::{Checkpoint, ExpertResult, GuardrailSettings, Unchecked, Withheld};
 use crate::scripting::{ScriptEngine, TransformProgram};
 
 pub use request::{
@@ -45,13 +45,16 @@ impl RequestPhaseOutcome {
     /// The combined badge set for the audit row: the transform chain's badges
     /// with the guardrail's merged in, and the unified `Modified` chip stamped
     /// when guardrail enforce mutated a message. Drains both badge sources;
-    /// call once.
-    pub fn merged_badges(&mut self) -> BadgeBuilder {
+    /// call once. `refused`: the caller forwards nothing of this request, so
+    /// nothing went out changed. Not every caller refuses what
+    /// [`InboundGuardrailOutcome::refuse`] names: one that waits
+    /// ([`inbound_scan::Observing::Waits`]) answers with what was replaced.
+    pub fn merged_badges(&mut self, refused: bool) -> BadgeBuilder {
         let mut badges = std::mem::take(&mut self.transform.badges);
         for badge in std::mem::take(&mut self.guardrail.badges) {
             badges.add(badge);
         }
-        if self.guardrail.messages_modified {
+        if self.guardrail.messages_modified && !refused {
             badges.add_modified();
         }
         badges
@@ -88,6 +91,7 @@ impl From<AppError> for Box<RequestPhaseFailure> {
 pub async fn run_request_phase(
     request: &mut ApiRequest,
     user: &UserContext,
+    reader: &crate::guardrail::Reader,
     script_engine: &ScriptEngine,
     active_programs: &[TransformProgram],
     guardrail: &GuardrailSettings,
@@ -144,7 +148,6 @@ pub async fn run_request_phase(
             _ => crate::proxy::content::screen_keys_of(request),
         }
     });
-    let reader = crate::guardrail::Reader { tenant: user.tenant_id, user: user.user_id };
     // The tools as they are forwarded: policy, scripts and substitutions are done.
     let of_tools = guardrail.injection(Checkpoint::ToolDescriptions);
     let tools = match of_tools {
@@ -159,6 +162,13 @@ pub async fn run_request_phase(
         Ok(inbound) => inbound,
         Err(error) => return Err(Box::new(RequestPhaseFailure { error, badges: tools.badges, beside: tools.beside })),
     };
+    // One that waits is refused by its caller, or by nobody.
+    if guardrail.refuse.is_some() && matches!(observing, inbound_scan::Observing::Beside { .. }) {
+        // When a check gave no answer, the request is refused for whatever it did not read.
+        let unanswered = guardrail.refuse == Some(Withheld::Unavailable);
+        let of_it = |r: &ExpertResult| r.place == Checkpoint::UserMessages || (unanswered && r.unchecked.is_some_and(|why| why != Unchecked::TooLong));
+        reader.results().refused(of_it);
+    }
     let strips = std::mem::take(&mut tools.strips);
     guardrail.join(tools);
     if !strips.is_empty() {

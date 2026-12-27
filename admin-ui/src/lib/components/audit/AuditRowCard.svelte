@@ -5,19 +5,22 @@
   // view so LLM / MCP / Web / A2A rows render with consistent chrome and
   // chronological sort isn't broken by per-kind table headers.
   //
-  // Expansion is owned by the parent — AuditRowCard signals via onToggle
-  // and lets the page mount the appropriate detail component below. Without
-  // an onToggle the row has no detail to open: it is a plain line, not a
-  // button.
+  // The whole row is one link, to the request's page. Without an `href` it is a
+  // plain line: the head of that page, and a list whose requests do not open.
 
   import type { AuditLogRow } from '#lib/api-types.js';
   import { formatDuration, formatTokens, formatCost, formatDateTime, formatFinishReason, finishReasonColor, formatTaskState } from '#lib/formatters.js';
-  import { errorCategoryColor, failureColor, failureHint, failureLabel, formatErrorCategory } from '#lib/failures.js';
+  import { errorCategoryColor, failureColor, failureHint, failureLabel, formatErrorCategory, refusalText } from '#lib/failures.js';
   import TagBadge from '#lib/components/TagBadge.svelte';
+  import SignalBadge from '#lib/components/findings/SignalBadge.svelte';
+  import { scoreText, VERDICTS } from '#lib/expertResults.js';
+  import { readsLabel } from '#lib/expertQuestions.js';
+  import { ABOVE_COVER, COVER, coverLink } from '#lib/coverLink.js';
   import Badge from '#lib/components/Badge.svelte';
+  import ExploreLink from '#lib/components/activity/ExploreLink.svelte';
   import { m } from '#lib/paraglide/messages.js';
   import { page } from '$app/state';
-  import { auditHref } from '#lib/deeplinks.js';
+  import { requestHref } from '#lib/deeplinks.js';
   import { pageHidden } from '#lib/portalPages.svelte.js';
   import { portalWorkspace } from '#lib/selfScoped.js';
   import { scopeHref } from '#lib/tenant.js';
@@ -28,9 +31,8 @@
 
   interface Props {
     row: AuditLogRow;
-    expanded: boolean;
-    /** Opens or closes the row's detail; omitted when the row has none. */
-    onToggle?: () => void;
+    /** The request's page; omitted when the row does not open. */
+    href?: string;
     /**
      * Cross-user pivot — filter the list to this user. Omitted in the portal
      * member plane (the row is always the caller), where the user identity
@@ -46,23 +48,31 @@
     /** The badge codes the list is filtered on: shown on the collapsed row
      *  too, attention codes or not, so the row says why it matched. */
     filtered?: readonly string[];
+    /** The activity explorer around it (`ExploreLink`). */
+    explore?: string | null;
   }
 
-  let { row, expanded, onToggle, onFilterUser, showKindChip = true, filtered = [] }: Props = $props();
+  let { row, href, onFilterUser, showKindChip = true, filtered = [], explore }: Props = $props();
 
   const viewedWorkspace = portalWorkspace();
   const kind = $derived(row.kind as AuditKind);
   const latencyMs = $derived(row.latency_total_ms ?? null);
-  // Surface the security/policy/failure badges (guardrail, blocked tool, SSRF,
-  // …) on the collapsed row so a flagged record is visible without expanding.
+  // What was found has its own badge (`finding`). These are the other marks
+  // worth seeing on the collapsed row: a failure, a loop, a record cut short.
   // The full badge set still renders in the kind-specific detail below.
   const attentionBadges = $derived(
     dedupeBadgesByCode((row.badges ?? []).filter((b) => needsAttention(b) || filtered.includes(b.code)))
   );
 
+  // A cost of zero because no price is known is not a cost of zero.
+  const unpriced = $derived((row.kind === 'llm' || row.kind === 'decision') && !row.cost && (row.badges ?? []).some((b) => b.code === 'unpriced'));
+
   /** Why the request failed: its category and the code it ended on. Empty for
-   *  one that did not. */
+   *  one that did not, and for one its own finding stopped: that badge says so,
+   *  and the detail has the code. */
+  const stopped = $derived(!!row.finding?.blocked && row.error_category === 'policy');
   const causeText = $derived.by(() => {
+    if (stopped) return '';
     const status = row.status_code != null && row.status_code >= 400 ? row.status_code : null;
     const rpc = (row.kind === 'mcp' || row.kind === 'a2a') && row.error_code ? `rpc ${row.error_code}` : null;
     if (row.error_category) return [formatErrorCategory(row.error_category), rpc ?? status].filter(Boolean).join(' · ');
@@ -75,7 +85,7 @@
   <span
     class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border whitespace-nowrap"
     style="color: {color}; border-color: color-mix(in srgb, {color} 19%, transparent); background-color: color-mix(in srgb, {color} 6%, transparent)"
-    title={detail || ''}
+    title={refusalText(detail) ?? ''}
   >
     <span class="w-1.5 h-1.5 rounded-full" style="background-color: {color}"></span>
     {causeText}
@@ -83,23 +93,24 @@
 {/snippet}
 
 {#snippet line()}
-  <!-- Header strip: chevron + kind chip + time + user + latency + status -->
+  <!-- Header strip: kind chip + time + user + latency + status -->
   <div class="flex items-center gap-3 px-4 py-2.5 text-sm">
-    <span class="text-(--text-secondary) w-4 inline-block transition-transform {expanded ? 'rotate-90' : ''}">{#if onToggle}&#9654;{/if}</span>
     {#if showKindChip}
       <TagBadge color={auditKindColor[kind]} class="uppercase tracking-wider">
         {auditKindLabel(kind)}
       </TagBadge>
     {/if}
-    <span class="text-(--text-secondary) whitespace-nowrap font-mono text-xs">
-      {formatDateTime(row.timestamp)}
-    </span>
+    {#if href}
+      <a {href} data-cover class="text-(--text-secondary) whitespace-nowrap font-mono text-xs {COVER}">{formatDateTime(row.timestamp)}</a>
+    {:else}
+      <span class="text-(--text-secondary) whitespace-nowrap font-mono text-xs">{formatDateTime(row.timestamp)}</span>
+    {/if}
     <div class="flex-1 min-w-0">
       {#if !row.user_id || row.user_id === NIL_UUID}
         <span class="text-sm text-(--text-secondary)">&mdash;</span>
       {:else if onFilterUser}
         <button
-          onclick={(e) => { e.stopPropagation(); onFilterUser?.(row.user_email || ''); }}
+          onclick={() => { onFilterUser?.(row.user_email || ''); }}
           class="text-sm text-(--accent) hover:text-(--accent-hover) transition-colors truncate max-w-50 block text-left"
           title={row.user_email || row.user_id}
         >
@@ -112,6 +123,7 @@
         </span>
       {/if}
     </div>
+    <SignalBadge signal={row.finding} />
     {#if attentionBadges.length > 0}
       <div class="flex items-center gap-1.5 shrink-0">
         {#each attentionBadges as badge (badge.code)}
@@ -132,7 +144,7 @@
         >
           {row.finish_reason_display || formatFinishReason(row.finish_reason)}
         </span>
-        {#if row.error_category}
+        {#if row.error_category && !stopped}
           {@render cause(row.failure_class ? failureColor(row.failure_class) : errorCategoryColor(row.error_category), row.error_detail)}
           {#if row.failure_class === 'retried'}
             <span class="text-[10px]" style="color: {failureColor('retried')}" title={failureHint('retried')}>{failureLabel('retried')}</span>
@@ -140,14 +152,24 @@
         {/if}
       </div>
     {:else if causeText}
-      {@render cause(row.error_category ? errorCategoryColor(row.error_category) : 'var(--error)', row.kind === 'web' ? row.error_detail : row.error_message)}
-    {:else}
+      {@render cause(row.error_category ? errorCategoryColor(row.error_category) : 'var(--error)', row.kind === 'web' || row.kind === 'decision' ? row.error_detail : row.error_message)}
+    {:else if !stopped}
       <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium border border-(--success) bg-(--success)/10 text-(--success)">ok</span>
     {/if}
+    {#if explore !== undefined}<ExploreLink href={explore} />{/if}
   </div>
   <!-- Body line: kind-specific summary -->
-  <div class="pl-12 pr-4 pb-2.5 text-xs text-(--text-secondary) flex items-center gap-2 flex-wrap">
-    {#if row.kind === 'llm'}
+  <div class="px-4 pb-2.5 text-xs text-(--text-secondary) flex items-center gap-2 flex-wrap">
+    {#if row.kind === 'decision'}
+      {#each row.experts as said, at (at)}
+        <span class="text-(--text-primary)">{said.expert}</span>
+        <TagBadge color={VERDICTS[said.result].color} class="text-[10px]">{VERDICTS[said.result].label}</TagBadge>
+        {#if said.probability !== null && said.probability !== undefined}<span class="font-mono">{scoreText({ probability: said.probability, flag_from: said.flag_from })}</span>{/if}
+        <span>{said.tool ? `${readsLabel(said.place)}: ${said.tool}` : readsLabel(said.place)}</span>
+        <span>&middot;</span>
+      {/each}
+    {/if}
+    {#if row.kind === 'llm' || row.kind === 'decision'}
       <span class="font-mono text-(--text-primary)">{row.model_requested || '--'}</span>
       {#if row.model_used && row.model_used !== row.model_requested}
         <span class="font-mono">&rarr; {row.model_used}</span>
@@ -157,10 +179,13 @@
       {/if}
       <span>&middot;</span>
       <span class="font-mono">{formatTokens((row.prompt_tokens || 0) + (row.completion_tokens || 0))} tok ({formatTokens(row.prompt_tokens)}/{formatTokens(row.completion_tokens)})</span>
-      <span>&middot;</span>
       <!-- The row's own currency, not the tenant's current one: an audit row
-           records what the ledger said when it was written. -->
-      <span class="font-mono">{formatCost(row.cost, row.cost_currency)}</span>
+           records what the ledger said when it was written. Left out where no
+           price is known: the detail says so. -->
+      {#if !unpriced}
+        <span>&middot;</span>
+        <span class="font-mono">{formatCost(row.cost, row.cost_currency)}</span>
+      {/if}
     {:else if row.kind === 'mcp'}
       {#if row.virtual_server_slug}
         <span class="font-mono text-(--text-primary)">{row.virtual_server_slug}</span>
@@ -173,15 +198,13 @@
       {/if}
       {#if row.program_request_id}
         <span>&middot;</span>
-        {#if pageHidden('requests', page.data)}
+        {#if pageHidden('requests', page.data) || pageHidden('sessions', page.data)}
           <span>{m.audit_row_in_program()}</span>
         {:else}
-          <!-- A full load: the page reads its focus once, on load. -->
           <a
             class="text-(--accent) hover:text-(--accent-hover) hover:underline"
-            data-sveltekit-reload
             data-testid="audit-row-program"
-            href={scopeHref(page.params.slug ?? '', page.url.pathname, auditHref({ kind: 'mcp', request_id: row.program_request_id, workspace_id: viewedWorkspace() }))}
+            href={scopeHref(page.params.slug ?? '', page.url.pathname, requestHref(row.program_request_id, viewedWorkspace()))}
             title={m.browse_detail_program_title()}
             onclick={(e) => e.stopPropagation()}
           >{m.audit_row_in_program()}</a>
@@ -218,20 +241,10 @@
   </div>
 {/snippet}
 
-{#if onToggle}
-  <div
-    class="border-b border-(--border) hover:bg-(--bg-elevated) transition-colors cursor-pointer"
-    data-testid="audit-row"
-    onclick={onToggle}
-    role="button"
-    tabindex="0"
-    aria-expanded={expanded}
-    onkeydown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); onToggle(); } }}
-  >
-    {@render line()}
-  </div>
-{:else}
-  <div class="border-b border-(--border)" data-testid="audit-row">
-    {@render line()}
-  </div>
-{/if}
+<div
+  {@attach coverLink}
+  class={['border-b border-(--border)', ABOVE_COVER, href && 'relative transition-colors hover:bg-(--bg-elevated)']}
+  data-testid="audit-row"
+>
+  {@render line()}
+</div>

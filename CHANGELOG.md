@@ -5,6 +5,106 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.86]
+
+### Changed
+
+- The catalogs are up to date: the prices of the models, the MCP servers, the local MCP servers and the skills. A price
+  that you changed yourself stays.
+- Built with Stowage 0.76.1 (was 0.76.0).
+
+## [2026.12.85]
+
+### Before you upgrade
+
+**BREAKING: decision models have been reworked, and are now used through experts.** This version is not compatible with the
+earlier setup, and nothing of it is converted. If you do not use decision models, there is nothing to do.
+
+- **BREAKING: the earlier setup of decision models is deleted.** The upgrade removes the detectors of the type **Decision
+  model**, your **Questions**, the guardrail checks that ask them, the experts that ask a question about each session, and
+  their answers. Your other detectors, checks and experts stay.
+- **BREAKING: a question in Enforce stops protecting** until you set it up again:
+  1. Write down your questions and their limits **before** the upgrade.
+  2. Under **Gateways → LLM**, add the decision model as a server, and give the **Agent** workspace access to it.
+  3. Under **Experts**, choose the default decision model, and write each question as an expert.
+  4. Choose the expert in a guardrail profile, or in an expert profile for finished sessions.
+- **BREAKING: a decision model no longer looks for prompt injections in the check Prompt injection.** A check that chose one
+  now asks the default detector. With no default detector, its texts are not read.
+- **BREAKING: a decision model on a private address needs a new permission.** The platform administrator adds the address
+  to the internal addresses allowed for LLM servers. The permission for extensions no longer covers it.
+- **BREAKING: there is no way back to the previous version without a backup.** `ssai-stow rollback` refuses it and says so.
+  To go back, restore the backup taken before the upgrade.
+- **BREAKING (admin API):** `/api/v1/admin/questions`, `/api/v1/admin/session-answers/actions/try`, the detector protocol
+  `decision`, the check kind `question:<id>` and the field `session_question` of an expert are gone.
+- **BREAKING (admin and portal API):** the filter `alert_level` of the session lists is now `level` (`major`, `minor` or
+  `any`) and `blocked`. Rows and sessions carry `finding`, with a level and whether it was stopped. The rows of a session
+  list no longer carry `alert_level`, `alert_expert_axis` and `alert_note`; one session's own page does. A parent session has
+  `sub_agent_finding` in place of `sub_agent_alert`. The experts dashboard gives `found` in place of `total_alerts`.
+- **Requests and sessions from before this version have no level.** They show no **Major**, **Minor** or **Blocked** badge,
+  and the new filters do not list them. Open one to see what the guardrail and the rules did.
+
+### Added
+
+- **Experts that give a score.** Write a question in plain words, and a decision model answers it with a number from 0 to
+  1. You choose from which number the answer is flagged. An expert reads finished sessions, tool calls, or texts such as
+  user messages and tool results.
+- **Two experts are ready to use.** **Outside the request?** flags a tool call that goes beyond what the user asked for or
+  allowed. **Task done?** flags a session where the agent did not do what the user asked.
+- **A decision model is set up like any other model.** Add it as a server, give it to workspaces, and set its price. Your
+  own programs can ask it too, at `/v1/systemone`. Each call is in the audit log, under the new kind **Decision**.
+- **See what the experts did.** **Dashboard → Experts** counts what each one checked and flagged, and each number opens
+  the list behind it.
+- **One badge says if something needs you.** Requests and sessions show **Major**, **Minor** or **Blocked**, whatever found
+  it: a detector, an expert or a tool rule. Open one, and **What was found** lists each finding with a link to the exact
+  place.
+- **Flag a session yourself.** An administrator can mark a session as major or minor, with a note. A flag never hides what
+  a check found. The export rule **An expert raises an alert** sends a flagged session too, unless the rule names experts.
+- **New filters**: **Level** and **Action** in **Sessions** and **Audit Log**, and **Sandbox** in **Audit Log**: in a
+  sandbox, or outside one.
+
+### Changed
+
+- **A request opens on its own page, like a session.** One click on a row of the **Audit Log**, or of **Requests** in the
+  portal, shows its data, what was found in it, and its content. The button **View Content** is gone. The arrow at the top
+  goes back to the list with your filters. Old links to a request lead to its page.
+- **The guardrail has its own setup page.** The detectors and the alert switches moved from **Settings** to
+  **Governance → Guardrail → Setup**. Old links lead there.
+- **One badge replaces several.** **Guardrail**, **Tool Blocked**, **Session Alert** and similar badges are now the one
+  word above. Their details are one click away.
+- **The badge "Sandbox not confirmed" is gone.** A request from a sandbox says so. Use the filter **Sandbox** to list the
+  others.
+- **Guardrail checks and tool policy profiles now say "Block" where they said "Enforce".** What it does is the same.
+- **The dashboard of the experts starts with what matters**: what was found, and in which session.
+- **The model that analyses sessions is now called "Default LLM".** You choose it beside the default decision model, under
+  **Experts → Definitions**. Before, it was the "judge model" of a profile.
+- **An expert that a profile uses cannot be deleted or switched off.** The message names the profile.
+- **An expert needs a model before a profile can use it.** It uses its own model, or the default decision model.
+
+### Fixed
+
+- **The Overview names the tool rule that blocked the most calls.** The figure showed no name before.
+- **An inline gateway is told to block a text that could not be checked**, when the check is set to block it and the gateway
+  cannot change the request. Before, the answer was "flag", and the text could go through.
+
+## [2026.12.84]
+
+### Changed
+
+- **BREAKING: a workspace has no access level any more.** The card at the top of its **Access** tab is gone, with **By the
+  user**, **Balanced** and **By request**. A level changed several settings at once, and other workspaces with them. You
+  now set each one where it lives: skills and local MCP servers in the **Skills & local MCP** profile; network profiles,
+  personal API keys and AI clients in the **Portal & clients** profile; LLM providers and MCP servers in the workspace.
+  Your settings and grants do not change. The API `/api/v1/admin/workspaces/{id}/access-level` is removed.
+- **See the ones used**, the list of the network profiles that developers made and used, is now in the **Portal & clients**
+  profile, tab **Sandbox**. It lists those of every workspace.
+- **A profile page names the workspaces that a change reaches**, for **Portal & clients** and **Skills & local MCP**. A
+  workspace on the Default profile now has a link that opens it. The texts beside these settings are shorter and clearer.
+
+### Fixed
+
+- **Reset to seed** of a **Skills & local MCP** profile described what a **Portal & clients** profile resets. It now says
+  what it does: it removes what the profile approves, and puts both modes back to Guided.
+
 ## [2026.12.83]
 
 ### Changed

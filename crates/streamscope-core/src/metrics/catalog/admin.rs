@@ -230,7 +230,7 @@ pub const ADMIN_AGENT_CALLS_TOTAL: Family = Family {
     name: "streamscope_admin_agent_calls_total",
     kind: Kind::Counter,
     unit: "calls",
-    help: "Calls the analysis agent made to its judge model through the gateway, by result: ok, refused (the gateway answered a client error that a retry would repeat; the input is skipped), model_unavailable (the model is not served) or failed (a timeout, a refused key, or a server error left after the retries; the input is tried again next cycle). Counted by the replica that ran the call.",
+    help: "Calls the analysis agent made to the LLM of the experts through the gateway, by result: ok, refused (the gateway answered a client error that a retry would repeat; the input is skipped), model_unavailable (the model is not served) or failed (a timeout, a refused key, or a server error left after the retries; the input is tried again next cycle). Counted by the replica that ran the call.",
     labels: &[Label { name: "result", values: &AGENT_CALL_RESULTS }],
     category: LeaderWorkers,
     canonical: "OTel GenAI: gen_ai.client.operation.duration count by error.type",

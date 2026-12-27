@@ -117,6 +117,7 @@ async fn embed_inner(
     // the workspace is not allowed to use.
     let targets = super::routing::resolve_all_upstreams_by_model(
         alias,
+        crate::config::model_map::ModelKind::General,
         user,
         &config.credentials,
         &state.lb_counters,

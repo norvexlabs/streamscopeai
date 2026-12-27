@@ -57,6 +57,20 @@ pub(crate) async fn expired_turns(
     .await
 }
 
+/// Delete the tenant's `expert_results` rows older than `cutoff`, `batch_size` at a
+/// time; their number.
+pub(crate) async fn expired_expert_results(conn: &mut Scoped, cutoff: &DateTime<Utc>, batch_size: i64) -> sqlx::Result<u64> {
+    // Same PK-batching + outer-pruning shape as `expired_audit`.
+    batch_delete_conn(
+        conn,
+        "DELETE FROM expert_results WHERE timestamp < $1 AND (tenant_id, request_id, timestamp, expert_id, place, item) IN \
+         (SELECT tenant_id, request_id, timestamp, expert_id, place, item FROM expert_results WHERE timestamp < $1 LIMIT $2)",
+        cutoff,
+        batch_size,
+    )
+    .await
+}
+
 /// Delete every fact row of `tenant_id`, before the tenant row itself: the
 /// partitioned tables are not reached by the `tenants` CASCADE. Turns first,
 /// then `gateway_audit` (its children cascade from it).
@@ -67,6 +81,11 @@ pub(crate) async fn delete_tenant_facts(conn: &mut Scoped, tenant_id: Uuid) -> s
         .await?;
 
     sqlx::query("DELETE FROM gateway_audit WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&mut *conn)
+        .await?;
+
+    sqlx::query("DELETE FROM expert_results WHERE tenant_id = $1")
         .bind(tenant_id)
         .execute(&mut *conn)
         .await?;
@@ -85,5 +104,7 @@ pub(crate) async fn wipe_facts(conn: &mut Scoped) -> sqlx::Result<()> {
     sqlx::query("DELETE FROM gateway_audit")
         .execute(&mut *conn)
         .await?;
+
+    sqlx::query("DELETE FROM expert_results").execute(&mut *conn).await?;
     Ok(())
 }

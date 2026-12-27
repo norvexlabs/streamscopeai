@@ -7,9 +7,6 @@
   import AgentSettingsSection from '#lib/components/settings/AgentSettingsSection.svelte';
   import CacheSettingsSection from '#lib/components/settings/CacheSettingsSection.svelte';
   import QosSettingsSection from '#lib/components/settings/QosSettingsSection.svelte';
-  import DetectorsSection from '#lib/components/guardrail/DetectorsSection.svelte';
-  import QuestionsSection from '#lib/components/guardrail/QuestionsSection.svelte';
-  import GuardrailTenantSettings from '#lib/components/guardrail/GuardrailTenantSettings.svelte';
   import AdvancedSettingsSection from '#lib/components/settings/AdvancedSettingsSection.svelte';
   import EgressSettingsSection from '#lib/components/settings/EgressSettingsSection.svelte';
   import DefaultsSettingsSection from '#lib/components/settings/DefaultsSettingsSection.svelte';
@@ -19,10 +16,12 @@
   import PlatformStorageSection from '#lib/components/settings/PlatformStorageSection.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractInheritedDefaults } from '#lib/api-helpers.js';
+  import { goto } from '$app/navigation';
   import { page } from '$app/state';
+  import { thref } from '#lib/tenant.js';
   import { onMount } from 'svelte';
 
-  type Tab = 'system' | 'egress' | 'storage' | 'defaults' | 'budget' | 'accounting' | 'proxy' | 'audit-retention' | 'scripts' | 'agents' | 'guardrail' | 'cache' | 'priority';
+  type Tab = 'system' | 'egress' | 'storage' | 'defaults' | 'budget' | 'accounting' | 'proxy' | 'audit-retention' | 'scripts' | 'agents' | 'cache' | 'priority';
   type Audience = 'system' | 'tenant' | 'both';
 
   const isSuperAdmin = !!page.data?.user?.is_super_admin;
@@ -39,7 +38,6 @@
     { id: 'scripts',         label: 'Scripts',         audience: 'tenant' },
     { id: 'audit-retention', label: 'Audit Retention', audience: 'tenant' },
     { id: 'agents',          label: 'Agent',           audience: 'tenant' },
-    { id: 'guardrail',       label: 'Guardrail',       audience: 'tenant' },
     { id: 'cache',           label: 'Response Cache',  audience: 'tenant' },
     { id: 'priority',        label: 'Priority',        audience: 'tenant' },
   ];
@@ -61,6 +59,11 @@
   // never triggers the banner.
   let missingKeys = $state<string[]>([]);
   onMount(async () => {
+    // The guardrail is set up on its own page; saved links still name this one.
+    if (page.url.searchParams.get('tab') === 'guardrail') {
+      await goto(thref(page.params.slug ?? '', '/guardrail?tab=setup'), { replaceState: true });
+      return;
+    }
     const { data } = await adminApi.GET('/api/v1/admin/settings');
     if (data) {
       const inh = extractInheritedDefaults(data);
@@ -113,12 +116,6 @@
       <AuditRetentionSettingsSection />
     {:else if active === 'agents'}
       <AgentSettingsSection />
-    {:else if active === 'guardrail'}
-      <div class="space-y-8 max-w-4xl">
-        <section><DetectorsSection /></section>
-        <section><QuestionsSection /></section>
-        <GuardrailTenantSettings />
-      </div>
     {:else if active === 'cache'}
       <CacheSettingsSection />
     {:else if active === 'priority'}

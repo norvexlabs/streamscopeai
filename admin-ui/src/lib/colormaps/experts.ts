@@ -24,14 +24,21 @@ const INPUT_TYPES: Record<string, ExpertTypeInfo> = {
   memory: { color: 'violet', label: 'memory', hint: 'Reads the notes it kept from earlier analysis cycles.' },
   session_question: {
     color: 'teal',
-    label: 'one session',
-    hint: 'Sends each finished conversation to a decision model, with one question.',
+    label: 'finished session',
+    hint: 'Asks a decision model one question about each finished session.',
+  },
+  live_question: {
+    color: 'teal',
+    label: 'texts or tool calls',
+    hint: 'Asks a decision model one question about each text or tool call as it passes.',
   },
 };
 
-/** What an expert that runs a prompt can read: a question is chosen in a form
- *  of its own. */
-export const PROMPT_INPUT_TYPES: readonly string[] = Object.keys(INPUT_TYPES).filter((t) => t !== 'session_question');
+/** What an expert that asks a question is stored with, in place of what a prompt is given. */
+const QUESTION_TYPES = ['session_question', 'live_question'];
+
+/** What an expert that runs a prompt can be given. */
+export const PROMPT_INPUT_TYPES: readonly string[] = Object.keys(INPUT_TYPES).filter((t) => !QUESTION_TYPES.includes(t));
 
 const OUTPUT_TYPES: Record<string, ExpertTypeInfo> = {
   alert: { color: 'amber', label: 'alerts', hint: 'Flags a session minor or major for human review.' },

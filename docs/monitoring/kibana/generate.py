@@ -1074,7 +1074,7 @@ def admin_sections(cat):
            [gauge("streamscope_admin_agent_backlog_oldest_seconds", "age", fmt=F_SECONDS)],
            query=exists(field("streamscope_admin_agent_backlog_oldest_seconds", "value")), colours=[WARN], w=12, h=10,
            description=cat.fam(A, "streamscope_admin_agent_backlog_oldest_seconds")["help"]),
-        counter_chart(cat, A, "streamscope_admin_agent_calls_total", "Agent judge calls by result", label="result",
+        counter_chart(cat, A, "streamscope_admin_agent_calls_total", "Calls to the LLM of the experts by result", label="result",
                       series="bar_stacked", w=12, h=10),
         counter_chart(cat, A, "streamscope_admin_notifications_dispatched_total", "Notifications dispatched",
                       label="result", series="bar_stacked", w=12, h=10, fmt=F_SMALL),

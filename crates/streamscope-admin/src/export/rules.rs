@@ -16,7 +16,7 @@ use crate::db::tenant::Scoped;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExportTrigger {
-    /// An expert raised an alert on the session.
+    /// An expert, or an administrator, raised an alert on the session.
     Alert {
         /// This level or a more severe one.
         min_level: AlertLevel,
@@ -64,11 +64,12 @@ impl ExportTrigger {
     }
 
     /// Whether an alert of `level` raised by the expert of `axis` is one it
-    /// sends on.
-    pub fn on_alert(&self, axis: &str, level: AlertLevel) -> bool {
+    /// sends on. One an administrator raised has no axis: a rule for named
+    /// experts leaves it out.
+    pub fn on_alert(&self, axis: Option<&str>, level: AlertLevel) -> bool {
         match self {
             Self::Alert { min_level, experts } => {
-                severity(level) >= severity(*min_level) && (experts.is_empty() || experts.iter().any(|e| e == axis))
+                severity(level) >= severity(*min_level) && (experts.is_empty() || axis.is_some_and(|axis| experts.iter().any(|e| e == axis)))
             }
             _ => false,
         }
@@ -81,6 +82,7 @@ impl ExportTrigger {
                 (*blocked || !blocked_only) && (categories.is_empty() || categories.contains(category))
             }
             (Self::ToolBlocked {}, Finding::ToolBlocked) => true,
+            (Self::Alert { .. }, Finding::Expert { axis, signal }) => self.on_alert(Some(axis), signal.level.into()),
             _ => false,
         }
     }
@@ -256,8 +258,7 @@ impl TenantRules {
     /// When the first of the rules that look for a finding was made, if there
     /// is one: nothing before it is of interest.
     pub fn looking_since(&self) -> Option<chrono::DateTime<chrono::Utc>> {
-        let looks = |r: &&Rule| matches!(r.trigger, ExportTrigger::Guardrail { .. } | ExportTrigger::ToolBlocked {});
-        self.rules.iter().filter(looks).map(|r| r.created_at).min()
+        self.rules.iter().filter(|r| r.trigger.detects()).map(|r| r.created_at).min()
     }
 
     /// Whether any rule sends by itself.

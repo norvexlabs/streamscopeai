@@ -449,8 +449,8 @@ groups:
         labels:
           severity: "warning"
         annotations:
-          summary: "{{ $value | humanizePercentage }} of the analysis agent's judge calls fail"
-          description: "Most of the agent's calls to its judge model failed or found the model unavailable in the last hour; sessions are not being analysed."
+          summary: "{{ $value | humanizePercentage }} of the calls to the LLM of the experts fail"
+          description: "Most of the agent's calls to the LLM of the experts failed or found the model unavailable in the last hour; sessions are not being analysed."
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeagentcallsfailing"
       - alert: "StreamscopeNotificationsFailing"
         expr: "sum by (job) (increase(streamscope_admin_notifications_dispatched_total{result=\"failed\"}[30m])) > 0"

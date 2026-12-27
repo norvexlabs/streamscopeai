@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-	canBeDefault,
 	credentialNote,
 	detectorBody,
 	detectorState,
@@ -31,7 +30,7 @@ const detector = (over: Partial<Detector> = {}): Detector => ({
 	...over,
 });
 
-const use = (profile_name: string, check: string, question: string | null = null) => ({ type: 'guardrail_check' as const, profile_id: 'p', profile_name, check, question });
+const use = (profile_name: string, check: string) => ({ type: 'guardrail_check' as const, profile_id: 'p', profile_name, check });
 
 describe('detectorBody', () => {
 	it('an_unchanged_detector_keeps_every_value_and_its_credential', () => {
@@ -89,30 +88,6 @@ describe('detectorBody', () => {
 	});
 });
 
-describe('a decision model', () => {
-	it('takes_a_model_and_a_key_it_may_not_need', () => {
-		const form = { ...formOf(null), name: 'Judge', protocol: 'decision' as const, url: 'https://models.example.com', model: 'judge-1' };
-		expect(detectorBody(form, null)).toMatchObject({ protocol: 'decision', model: 'judge-1', credential: undefined });
-		expect(formProblem(form, null)).toBeNull();
-		expect(detectorBody({ ...form, apiKey: ' k ' }, null)?.credential).toEqual({ api_key: 'k' });
-		// A stored key stays, until the address is another host's.
-		const saved = detector({ protocol: 'decision', url: 'https://models.example.com' });
-		expect(detectorBody(formOf(saved), saved)?.credential).toBeUndefined();
-		expect(formProblem({ ...formOf(saved), url: 'https://other.example.com' }, saved)).toContain('again');
-	});
-
-	it('is_never_the_default_nor_the_reason_to_keep_one', () => {
-		const model = detector({ id: 'm', protocol: 'decision' });
-		const byDefault = detector({ id: 'd', is_guardrail_default: true });
-		expect([canBeDefault(model), canBeDefault(byDefault), canBeDefault({ protocol: null })]).toEqual([false, true, true]);
-		expect(whyNotDeletable(byDefault, [byDefault, model])).toBeNull();
-		expect(whyNotDeletable(byDefault, [byDefault, detector({ id: 'e' })])).not.toBeNull();
-		const asked = detector({ ...model, used_by: [use('Strict', 'mcp_results', 'Refund tone')] });
-		expect(whyNotDeletable(asked, [asked])).toMatch(/^Used by: Strict \/ .+ \/ Refund tone\./);
-		expect(detectorState([model])).toBe('set');
-	});
-});
-
 describe('formProblem', () => {
 	it('a_name_and_an_address_are_needed', () => {
 		const form = { ...formOf(null), name: 'Ours', url: 'https://classifier.example.com' };
@@ -150,7 +125,7 @@ describe('credentialNote', () => {
 describe('the list', () => {
 	it('names_every_type_and_one_it_does_not_know', () => {
 		expect(TYPES[0].value).toBe('guardrail_check');
-		expect(TYPES).toHaveLength(7);
+		expect(TYPES).toHaveLength(6);
 		for (const t of TYPES) expect(t.label).not.toBe(t.value);
 		expect(typeLabel(null)).toBe('Unknown type');
 	});

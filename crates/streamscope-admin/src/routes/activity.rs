@@ -97,6 +97,8 @@ pub struct PortalActivityQuery {
 pub enum ActivityKind {
     /// A model request.
     Llm,
+    /// A text asked about by a decision model.
+    Decision,
     Mcp,
     /// A web search or fetch.
     Web,
@@ -111,6 +113,7 @@ impl ActivityKind {
     pub(crate) fn of(stored: &str) -> Self {
         match stored {
             "llm" => Self::Llm,
+            "decision" => Self::Decision,
             "mcp" => Self::Mcp,
             "web" => Self::Web,
             "a2a" => Self::A2a,
@@ -161,8 +164,12 @@ pub struct ActivityEvent {
     pub tokens: i64,
     pub cost: f64,
     pub cost_currency: Option<String>,
-    /// The distinct codes of its audit badges, sorted; its session's alert is
-    /// `sessions[].alert_level`.
+    /// The most serious thing found in it; absent: nothing. Its session's is
+    /// `sessions[].finding`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<streamscope_core::audit::Signal>)]
+    pub finding: Option<super::audit::Found>,
+    /// The distinct codes of its audit badges, sorted.
     pub badge_codes: Vec<streamscope_core::audit::AuditBadgeCode>,
     /// The session id the client sent, which ties a call to its conversation.
     #[serde(skip)]
@@ -221,6 +228,7 @@ impl ActivityEvent {
             tokens: 0,
             cost: 0.0,
             cost_currency: None,
+            finding: None,
             badge_codes: Vec::new(),
             client_session_id: None,
             parent_request_id: None,
@@ -240,8 +248,10 @@ pub struct ActivitySession {
     pub session_id: Uuid,
     /// The beginning of its first message; none for a session of calls alone.
     pub first_user_prompt: Option<String>,
-    /// Its expert alert, where the caller may see it.
-    pub alert_level: Option<streamscope_core::audit::AlertLevel>,
+    /// The most serious thing found in it, where the caller may see it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<streamscope_core::audit::Signal>)]
+    pub finding: Option<super::audit::Found>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

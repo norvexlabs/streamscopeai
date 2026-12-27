@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::audit_store::filters::{
     A2A_AUDIT_JOIN, A2A_AUDIT_WINDOW, AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, AnalyticsFilterBuilder,
-    FAILED, MCP_AUDIT_JOIN, MCP_AUDIT_WINDOW, window_sql,
+    FAILED, MCP_AUDIT_JOIN, MCP_AUDIT_WINDOW, MEDIA_CALL_SQL, window_sql,
 };
 use crate::audit_store::begin_without_jit;
 use crate::audit_store::failures::{self, final_in};
@@ -219,7 +219,7 @@ pub(crate) async fn usage_summary(
             errors_drill_down: DrillDown::audit(
                 r.total_requests.unwrap_or(0),
                 AuditDrill {
-                    kind: Some(AuditKind::Llm),
+                    kind: Some(AuditKind::Model),
                     ..DrillScope { user_id: scope.user_id, ..DrillScope::window(start_ts, end_ts) }.audit()
                 },
             )
@@ -380,7 +380,7 @@ pub(crate) async fn usage_breakdown(
                 COALESCE(SUM(a.cost), 0.0)::double precision as cost,
                 {CURRENCIES_HELD}::bigint as currency_count,
                 {CURRENCY_HELD} as currency,
-                COALESCE(SUM(CASE WHEN a.media_call IS NOT NULL THEN a.cost ELSE 0 END), 0.0)::double precision as media_cost,
+                COALESCE(SUM(CASE WHEN {MEDIA_CALL_SQL} THEN a.cost ELSE 0 END), 0.0)::double precision as media_cost,
                 COALESCE(SUM(a.embedding_cost), 0.0)::double precision as embedding_cost{spend_units},
                 COALESCE(SUM(a.cache_creation_tokens), 0)::bigint as cache_creation_tokens,
                 COALESCE(SUM(a.cache_read_tokens), 0)::bigint as cache_read_tokens,
@@ -615,22 +615,22 @@ fn breakdown_drill(
     scope: &DrillScope,
 ) -> Option<DrillDown> {
     use sqlx::Row;
-    let llm = AuditDrill { kind: Some(AuditKind::Llm), ..scope.audit() };
+    let calls = AuditDrill { kind: Some(AuditKind::Model), ..scope.audit() };
     let filters = match group_by {
-        BreakdownBy::User => AuditDrill { user_id: Some(entry.user_id?), ..llm },
+        BreakdownBy::User => AuditDrill { user_id: Some(entry.user_id?), ..calls },
         BreakdownBy::Server => AuditDrill {
             upstream_server_id: Some(entry.server_id?),
             cache: Some(AuditCacheFilter::NotHit),
-            ..llm
+            ..calls
         },
         // `COALESCE(g.app_id, '_none')`: `_none` is the App filter's value for
         // the requests no client was detected on.
-        BreakdownBy::App => AuditDrill { app: Some(entry.key.clone()), ..llm },
+        BreakdownBy::App => AuditDrill { app: Some(entry.key.clone()), ..calls },
         BreakdownBy::Model => AuditDrill {
             // A request refused before any model served it has none: no list
             // filter names "no model".
             model_used: Some(row.try_get::<Option<String>, _>("key").ok().flatten().filter(|m| !m.is_empty())?),
-            ..llm
+            ..calls
         },
         BreakdownBy::ServerModel | BreakdownBy::Workspace | BreakdownBy::WorkspaceModel | BreakdownBy::Provider => {
             return None;
@@ -1093,7 +1093,7 @@ pub(crate) async fn users_keys_dashboard(
         .map(|r| TopUserEntry {
             drill_down: Some(DrillDown::audit(
                 r.request_count,
-                AuditDrill { kind: Some(AuditKind::Llm), user_id: Some(r.user_id), ..drill.audit() },
+                AuditDrill { kind: Some(AuditKind::Model), user_id: Some(r.user_id), ..drill.audit() },
             )),
             user_id: r.user_id,
             email: r.email,
@@ -1108,7 +1108,7 @@ pub(crate) async fn users_keys_dashboard(
         .map(|r| TopKeyEntry {
             drill_down: Some(DrillDown::audit(
                 r.request_count,
-                AuditDrill { kind: Some(AuditKind::Llm), key_id: Some(r.key_id), ..drill.audit() },
+                AuditDrill { kind: Some(AuditKind::Model), key_id: Some(r.key_id), ..drill.audit() },
             )),
             key_id: r.key_id,
             key_name: r.key_name,
@@ -1291,7 +1291,7 @@ pub(crate) async fn proxy_dashboard(
         entry.outbound_count = (entry.inbound_count + delta).max(0);
         entry.drill_down = Some(DrillDown::audit(
             entry.inbound_count,
-            AuditDrill { kind: Some(AuditKind::Llm), api_version: Some(ver.clone()), ..drill.audit() },
+            AuditDrill { kind: Some(AuditKind::Model), api_version: Some(ver.clone()), ..drill.audit() },
         ));
     }
     // Busiest first; equal traffic orders by name, so the order is the same on
@@ -1367,7 +1367,7 @@ pub(crate) async fn error_analytics(
 
     let drill = DrillScope::window(start_ts, end_ts);
     let failed = |category: &str| AuditDrill {
-        kind: Some(AuditKind::Llm),
+        kind: Some(AuditKind::Model),
         error_category: Some(category.to_owned()),
         ..drill.audit()
     };
@@ -1417,7 +1417,7 @@ pub(crate) async fn error_analytics(
             ApiError::internal("database query failed")
         })?;
 
-    let failures = failures::shares(&mut *conn, tenant_id, (start_ts, end_ts), &scope, AuditKind::Llm).await.map_err(|e| {
+    let failures = failures::shares(&mut *conn, tenant_id, (start_ts, end_ts), &scope, AuditKind::Model).await.map_err(|e| {
         tracing::error!("error analytics failures: {e}");
         ApiError::internal("database query failed")
     })?;
@@ -1495,7 +1495,7 @@ pub(crate) async fn media_analytics(
                 COALESCE(cost, 0) as cost, cost_currency, latency_total_ms as p95_val
             FROM {AUDIT_LOG_JOIN}
             WHERE tenant_id = $1{scope}
-                AND media_call IS NOT NULL
+                AND {MEDIA_CALL_SQL}
             UNION ALL
             -- A chat request counts once per kind of media it carried, by the
             -- recorded `blob_type` (as the audit's `image_input` / `image_output`
@@ -1624,7 +1624,7 @@ pub(crate) async fn media_analytics(
             COALESCE({doc}, 0)::bigint AS document_requests
         FROM {AUDIT_LOG_JOIN} LEFT JOIN users u ON g.user_id = u.id
         WHERE a.tenant_id = $1{scope}
-            AND (a.media_call IS NOT NULL OR a.chat_media_summary IS NOT NULL)
+            AND ({MEDIA_CALL_SQL} OR a.chat_media_summary IS NOT NULL)
         GROUP BY g.user_id, u.email ORDER BY {rank}, COUNT(*) DESC, 2 LIMIT 10"#,
         img = image_count,
         aud = audio_count,
@@ -1673,7 +1673,7 @@ pub(crate) async fn media_analytics(
     // kind of media it carried.
     let total_sql = format!(
         "SELECT COUNT(*)::bigint FROM {AUDIT_LOG_JOIN} \
-         WHERE a.tenant_id = $1{scope} AND (a.media_call IS NOT NULL OR a.chat_media_summary IS NOT NULL)"
+         WHERE a.tenant_id = $1{scope} AND ({MEDIA_CALL_SQL} OR a.chat_media_summary IS NOT NULL)"
     );
     let total_requests: i64 = {
         let q = filters.apply_query_scalar(sqlx::query_scalar(sqlx::AssertSqlSafe(&*total_sql)).bind(tenant_id));

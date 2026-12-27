@@ -271,7 +271,7 @@
     <!-- Page content, mounted afresh for each tenant: nothing a page set up
          for one tenant (its filters, the remembered lens it seeded) carries
          over to the next. -->
-    <main class="flex-1 p-8 overflow-hidden">
+    <main class="flex-1 p-8 overflow-x-clip">
       {#key slug}
         {@render children()}
       {/key}

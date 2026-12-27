@@ -2,14 +2,14 @@
   // A session in a list: a conversation, a sub-agent under its parent, or the
   // calls of a client that used tools and no model.
   import { portalWorkspace, sessionHref } from '#lib/selfScoped.js';
-  import { formatTokens, parseAlertLines } from '#lib/formatters.js';
+  import { formatTokens } from '#lib/formatters.js';
   import { m } from '#lib/paraglide/messages.js';
   import { linkChipLabel } from '#lib/colormaps/linkage.js';
   import type { SessionSummary } from '#lib/api-types.js';
   import type { BadgeCode } from '#lib/badges.js';
   import { sessionTitle, type Around } from '#lib/browse/sessionTree.js';
   import { page } from '$app/state';
-  import AlertTag from '#lib/components/browse/AlertTag.svelte';
+  import SignalBadge from '#lib/components/findings/SignalBadge.svelte';
   import SandboxTag from '#lib/components/browse/SandboxTag.svelte';
   import SessionBadges from '#lib/components/browse/SessionBadges.svelte';
   import SessionLine from '#lib/components/browse/SessionLine.svelte';
@@ -40,12 +40,11 @@
   // activity is being viewed rides along (`setPortalWorkspace` on the page): a
   // row may be a teammate's, and its detail narrows to the caller without it.
   const viewedWorkspace = portalWorkspace();
-  const hrefOf = (id: string) => sessionHref(page.params.slug ?? '', page.url.pathname, id, viewedWorkspace());
+  const hrefOf = (id: string, request?: string | null) => sessionHref(page.params.slug ?? '', page.url.pathname, id, viewedWorkspace(), request);
 
   const app = $derived(session.app_id ? appName(session.app_id) : '');
   const nestedAgent = $derived(around?.kind === 'session');
   const toolsOnly = $derived(session.turn_count === 0);
-  const alertLines = $derived(parseAlertLines(session.alert_note, session.alert_level));
   const subAgents = $derived(session.links?.sub_agents ?? 0);
   const parent = $derived(session.link && !(nestedAgent && session.link.kind === 'sub_agent') ? session.link : undefined);
   const cached = $derived((session.total_cache_creation_tokens || 0) + (session.total_cache_read_tokens || 0));
@@ -60,7 +59,6 @@
     title={sessionTitle(session, app)}
     href={hrefOf(session.session_id)}
     expand={expand ? { ...expand, label: expand.open ? m.session_hide_sub_agents() : m.session_show_sub_agents() } : undefined}
-    alert={alertLines[0]}
     turns={session.turn_count}
     tokens={session.total_tokens ?? 0}
     tokensTitle={cached > 0 ? `${formatTokens(cached)} ${m.session_row_cached()}` : undefined}
@@ -69,6 +67,8 @@
     {explore}
   >
     {#snippet meta()}
+      <SignalBadge signal={session.finding} href={hrefOf(session.session_id, session.finding_request_id)} />
+      {#if session.links?.sub_agent_finding}<SignalBadge signal={session.links.sub_agent_finding} subAgent />{/if}
       {#if nestedAgent}<span>{m.session_sub_agent()}</span>{/if}
       {#if !selfScoped && !around}
         <span class="truncate">{session.user_email || session.user_id?.slice(0, 8) || m.session_row_unknown()}</span>
@@ -77,11 +77,7 @@
       {#if session.workspace_name && !around?.workspaces.includes(session.workspace_name)}<span class="truncate">{session.workspace_name}</span>{/if}
       {#if session.model_used || session.model_requested}<span class="truncate">{session.model_used || session.model_requested}</span>{/if}
       {#if session.run && !around}<SandboxTag run={session.run} href={runRequests} />{/if}
-      {#if session.alert_level}
-        <AlertTag level={session.alert_level} axis={alertLines[0]?.axis} title={alertLines.map((l) => `${l.axis}: ${l.text}`).join('\n')} />
-      {/if}
       {#if subAgents > 0}<TagBadge>{subAgents} {subAgents === 1 ? m.session_row_child() : m.session_row_children()}</TagBadge>{/if}
-      {#if session.links?.sub_agent_alert}<AlertTag level={session.links.sub_agent_alert} subAgent />{/if}
       <SessionBadges codes={session.badge_codes ?? []} {onbadge} {filtered} />
       {#if session.links?.continued_in}{@render link(session.links.continued_in, `${m.session_row_continued_in()} →`)}{/if}
       {#if parent}{@render link(parent.session_id, `→ ${linkChipLabel(parent.kind)}`)}{/if}

@@ -27,7 +27,7 @@
    *  catalog owns its prices outright, so its editor is never in the inheriting
    *  state a `null` map would put it in. */
   const EMPTY_RATES: Rates = { currency: 'USD', units: {} };
-  import { API_FORMATS } from '#lib/constants.js';
+  import { UPSTREAM_FORMATS } from '#lib/constants.js';
   import {
     PROVIDERS as PROVIDER_ICONS,
     PROVIDER_DEFAULTS,
@@ -302,7 +302,7 @@
 
   function formatUpstreamApiFormat(f: string | null | undefined): string {
     if (!f) return 'Chat';
-    return f === 'chat_completions' ? 'Chat' : f === 'responses' ? 'Responses' : f === 'anthropic_messages' ? 'Anthropic' : f === 'google_gemini' ? 'Gemini' : f;
+    return f === 'chat_completions' ? 'Chat' : f === 'responses' ? 'Responses' : f === 'anthropic_messages' ? 'Anthropic' : f === 'google_gemini' ? 'Gemini' : f === 'systemone' ? 'Decision' : f;
   }
 
   const MODEL_TYPES = ['text', 'embedding', 'audio', 'image', 'video'] as const;
@@ -3006,7 +3006,7 @@
         </label>
         <label class="block text-xs text-(--text-secondary)">Upstream Protocol
           <SelectInput bind:value={modelModalForm.upstream_api_format} class="mt-1">
-            {#each API_FORMATS as f}<option value={f.value}>{f.label}</option>{/each}
+            {#each UPSTREAM_FORMATS as f}<option value={f.value}>{f.label}</option>{/each}
           </SelectInput>
         </label>
         <label class="block text-xs text-(--text-secondary)">Media Type

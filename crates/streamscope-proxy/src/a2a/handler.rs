@@ -32,6 +32,7 @@ use streamscope_core::a2a::wire::v1_0;
 use streamscope_core::audit::a2a::A2aAuditRecord;
 use streamscope_core::config::a2a::A2aUpstreamAgent;
 use streamscope_core::error::{AppError, AuthError};
+use streamscope_core::guardrail::{Checkpoint, Unchecked};
 use streamscope_core::proxy::AppState;
 use streamscope_core::proxy::outcome::{self, OutcomeCell, Reason};
 
@@ -438,7 +439,7 @@ pub async fn a2a_handler(
     }
     {
         let mut params = request.params.clone();
-        match screen_request(&identity, &mut params, &mut audit.screening).await {
+        match screen_request(&state.app, &identity, &mut params, &mut audit.screening).await {
             RequestScreen::Blocked { message } => {
                 let envelope = jsonrpc_error(&rpc_id, A2aErrorCode::BlockedByPolicy, &message);
                 return audit
@@ -576,6 +577,7 @@ pub async fn a2a_handler(
             .clone()
             .unwrap_or_else(|| response_json.clone());
         if screen_reply(
+            &state.app,
             &identity,
             &request.method,
             &mut response_json,
@@ -659,6 +661,8 @@ pub struct Screening {
     /// keeping one would let the later finding erase the earlier one's record.
     policy: Vec<(&'static str, streamscope_core::config::tool_rules::RiskResult)>,
     guardrail_steps: Vec<streamscope_core::proxy::content::GuardrailStepDiff>,
+    /// What each expert said of each text it read, on either phase.
+    experts: streamscope_core::guardrail::ExpertResults,
 }
 
 impl Screening {
@@ -714,9 +718,9 @@ impl Screening {
     }
 }
 
-/// Whose texts the guardrail reads.
-fn reader(identity: &A2aIdentity) -> streamscope_core::guardrail::Reader {
-    streamscope_core::guardrail::Reader { tenant: identity.tenant_id, user: identity.user.user_id }
+/// Whose texts the guardrail reads, and who asks the experts about them.
+fn reader(app: &Arc<AppState>, identity: &A2aIdentity) -> streamscope_core::guardrail::Reader {
+    streamscope_core::proxy::decide::reader(app, &identity.config, identity.workspace_id, identity.tenant_id, identity.user.user_id)
 }
 
 /// Resolve the workspace's effective tool rules + guardrail. Both go through the
@@ -749,6 +753,7 @@ struct ToolPolicy {
 /// call), then the guardrail. `params` is rewritten in place when either
 /// enforces.
 async fn screen_request(
+    app: &Arc<AppState>,
     identity: &A2aIdentity,
     params: &mut Value,
     screening: &mut Screening,
@@ -821,11 +826,13 @@ async fn screen_request(
         policy::PolicyDecision::Allow(None) => {}
     }
 
+    let reader = reader(app, identity);
     let outcome =
-        guardrail::screen_request(&guardrail, reader(identity), &mut slots, &mut texts, &identity.agent.slug).await;
+        guardrail::screen_request(&guardrail, &reader, &mut slots, &mut texts, &identity.agent.slug).await;
     rewritten |= outcome.modified;
     screening.badges.extend(outcome.badges);
     screening.guardrail_steps.extend(outcome.steps);
+    screening.experts.join(reader.results());
 
     if rewritten {
         for slot in &slots {
@@ -853,7 +860,7 @@ async fn screen_request(
 async fn screen_reply_slots(
     tool_policy: &ToolPolicy,
     guardrail: &streamscope_core::guardrail::GuardrailSettings,
-    reader: streamscope_core::guardrail::Reader,
+    reader: &streamscope_core::guardrail::Reader,
     agent_slug: &str,
     app_id: Option<&str>,
     mut slots: Vec<streamscope_core::a2a::domain::PartsSlot>,
@@ -876,9 +883,17 @@ async fn screen_reply_slots(
     // the pump could not read at all yields no slots, and an early return would
     // report the emptiest possible scan as the cleanest one.
     if truncated && (response_rules_apply || guardrail::screens_reply(guardrail)) {
-        let outcome = guardrail::incomplete_capture(agent_slug);
-        screening.badges.extend(outcome.badges);
-        screening.guardrail_steps.extend(outcome.steps);
+        let checks = guardrail.reads(Checkpoint::AgentContent);
+        // The marker is the tool policy's and a detector's; an expert's own result
+        // says the same of it.
+        let detects = checks.iter().any(|check| check.expert().is_none()) || guardrail.pii(Checkpoint::AgentContent).is_some();
+        if response_rules_apply || detects {
+            let outcome = guardrail::incomplete_capture(agent_slug);
+            screening.badges.extend(outcome.badges);
+            screening.guardrail_steps.extend(outcome.steps);
+        }
+        let unread = checks.into_iter().filter_map(|check| check.observed().unread(Unchecked::Incomplete));
+        unread.for_each(|result| screening.experts.add(result));
     }
     if slots.is_empty() && texts.is_empty() {
         return None;
@@ -931,6 +946,7 @@ async fn screen_reply_slots(
     rewritten |= outcome.modified;
     screening.badges.extend(outcome.badges);
     screening.guardrail_steps.extend(outcome.steps);
+    screening.experts.join(reader.results());
 
     rewritten.then_some(ScreenedReply { slots, texts })
 }
@@ -950,6 +966,7 @@ struct ScreenedReply {
 /// scheme, but a rewrite is not a screen — so the prose is classified like any
 /// other reply.
 async fn screen_reply(
+    app: &Arc<AppState>,
     identity: &A2aIdentity,
     method: &A2aMethod,
     envelope: &mut Value,
@@ -962,7 +979,7 @@ async fn screen_reply(
         screen_reply_slots(
             &rules,
             &guardrail,
-            reader(identity),
+            &reader(app, identity),
             &identity.agent.slug,
             identity.app_id.as_deref(),
             slots,
@@ -1171,6 +1188,7 @@ async fn stream_response(
                 if request.method.reply_carries_content() {
                     let before = original_envelope.clone().unwrap_or_else(|| envelope.clone());
                     if screen_reply(
+                        &state.app,
                         identity,
                         &request.method,
                         &mut envelope,
@@ -1233,7 +1251,7 @@ async fn stream_response(
                 audit.identity.app_id.clone(),
             )
         });
-    let read_for = reader(audit.identity);
+    let read_for = reader(&state.app, audit.identity);
     let mut screening = std::mem::take(&mut audit.screening);
 
     // Tracked, not a bare spawn: graceful shutdown waits on the tracker before
@@ -1366,7 +1384,7 @@ async fn stream_response(
             screen_reply_slots(
                 &rules,
                 &guardrail,
-                read_for,
+                &read_for,
                 &agent_slug,
                 app_id.as_deref(),
                 slots,
@@ -1390,6 +1408,7 @@ async fn stream_response(
         record.params = Some(params);
         record.badges = screening.badges.clone();
         record.transform_diff = screening.transform_diff();
+        record.expert_results = screening.experts.clone();
         record.a2a_context_id = capture.context_id;
         record.a2a_task_id = capture.task_id;
         record.task_state = capture.task_state;
@@ -1478,6 +1497,7 @@ impl AuditDraft<'_> {
             protocol_version: Some(SUPPORTED_VERSION.to_string()),
             badges: self.screening.badges.clone(),
             transform_diff: self.screening.transform_diff(),
+            expert_results: self.screening.experts.clone(),
         }
     }
 

@@ -253,7 +253,7 @@ mod tests {
                 agent_workspace_id: None,
                 guardrail_profiles: Vec::new(),
                 detectors: Vec::new(),
-                questions: Vec::new(),
+                experts: Vec::new(),
                 workspace_profiles: Vec::new(),
                 default_profiles: Vec::new(),
                 profile_modes: Vec::new(),

@@ -3,7 +3,7 @@ import type { components } from './generated/api-types';
 type SessionLinkage = components['schemas']['SessionLinkage'];
 type ToolCallOutcome = components['schemas']['ToolCallOutcome'];
 type ToolRiskFilter = components['schemas']['ToolRiskFilter'];
-type SessionAlertFilter = components['schemas']['SessionAlertFilter'];
+type LevelFilter = components['schemas']['LevelFilter'];
 
 /**
  * A filter value read from the URL or a select, narrowed to the set the API
@@ -24,7 +24,13 @@ export const SESSION_LINKAGE = members<SessionLinkage>({ has_children: true, has
 /** The linkage a viewer picks in the Linked filter. `top_level` and `by_run` are
  *  not: the session list sends them itself while it shows the list as a tree. */
 export const LINKAGE_CHOICES = SESSION_LINKAGE.filter((l) => l !== 'top_level' && l !== 'by_run');
-export const ALERT_LEVELS = members<SessionAlertFilter>({ major: true, minor: true, info: true, major_or_minor: true });
+export const LEVELS = members<LevelFilter>({ major: true, minor: true, any: true });
+
+/** A yes-or-no filter of the URL; anything else is no filter. */
+export function yesOrNo(value: string | null | undefined): boolean | undefined {
+  return value === 'true' ? true : value === 'false' ? false : undefined;
+}
+
 export const TOOL_RISKS = members<ToolRiskFilter>({ safe: true, caution: true, danger: true, unknown: true, blocked: true });
 export const TOOL_CALL_OUTCOMES = members<ToolCallOutcome>({ ok: true, blocked: true, not_applied: true, redacted: true, args_modified: true, would_block: true });
 

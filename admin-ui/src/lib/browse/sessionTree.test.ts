@@ -19,7 +19,7 @@ describe('listLinkage', () => {
     expect(nests(listLinkage(undefined, 'osprey'))).toBe(false);
   });
 
-  it('lists flat under an alert filter, and nests again without one', () => {
+  it('lists flat under an alert or an expert filter, and nests again without one', () => {
     expect(listLinkage(undefined, undefined, 'major')).toBeUndefined();
     expect(listLinkage(undefined, undefined, '')).toBe('by_run');
     expect(listLinkage(undefined, undefined, undefined)).toBe('by_run');

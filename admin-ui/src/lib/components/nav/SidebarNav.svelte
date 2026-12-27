@@ -3,7 +3,7 @@
 	import { tick } from 'svelte';
 	import { goto } from '$app/navigation';
 	import type { NavCluster, NavSubtree } from '#lib/nav.js';
-	import { activeSubtreeHref } from '#lib/nav.js';
+	import { activeLeafHref, activeSubtreeHref } from '#lib/nav.js';
 	import SidebarCluster from './SidebarCluster.svelte';
 	import SidebarLeaf from './SidebarLeaf.svelte';
 	import SidebarSubtree from './SidebarSubtree.svelte';
@@ -36,8 +36,9 @@
 	let closeTimer: ReturnType<typeof setTimeout> | null = null;
 	const FLYOUT_CLOSE_GRACE_MS = 200;
 
+	const activeLeaf = $derived(activeLeafHref(nav, page.url.pathname));
 	function isLeafActive(href: string): boolean {
-		return page.url.pathname === href;
+		return href === activeLeaf;
 	}
 	function isSubtreeActive(item: NavSubtree): boolean {
 		if (page.url.pathname === item.href) return true;

@@ -215,7 +215,8 @@ async fn fetch_and_validate_card(card_url: &str) -> Result<FetchedCard, ApiError
 async fn screen_card(mut db: TenantConn, pool: &Db, card: &serde_json::Value) -> Result<TenantConn, ApiError> {
     let tenant_id = db.tenant_uuid();
     let settings = super::guardrail::load_default_resolved(db.conn(), tenant_id).await?;
-    let Some(check) = settings.injection(Checkpoint::AgentContent) else {
+    // An injection check is a detector's, always.
+    let Some((check, detector)) = settings.injection(Checkpoint::AgentContent).and_then(|c| c.classifier().map(|by| (c, by))) else {
         return Ok(db);
     };
     let slots = card_text_slots(card);
@@ -229,7 +230,7 @@ async fn screen_card(mut db: TenantConn, pool: &Db, card: &serde_json::Value) ->
     crate::custom_ca::refresh_from_conn(db.conn()).await;
     // A failure mid-round is the classifier's, as one before it: the fail mode
     // decides — unless a slot read before it was flagged, which rejects anyway.
-    let asked = classify_with_shared_client(check.classifier(), &texts, GuardrailSurface::A2aAgent, None);
+    let asked = classify_with_shared_client(detector, &texts, GuardrailSurface::A2aAgent, None);
     let (db, round) = db.released_for(pool, asked).await?;
     match round.and_then(|round| card_round_outcome(round, &prose)) {
         Ok((results, cut_short)) => card_screen_decision(&prose, &results, &cut_short).map(|()| db),
@@ -784,6 +785,7 @@ mod tests {
             },
             fully_scanned,
             repeat: false,
+            decision: None,
         }
     }
 
@@ -796,6 +798,7 @@ mod tests {
             },
             fully_scanned: true,
             repeat: false,
+            decision: None,
         }
     }
 

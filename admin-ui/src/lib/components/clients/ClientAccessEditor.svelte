@@ -6,9 +6,11 @@
    * may reach besides the gateway. Every change saves at once.
    */
   import { untrack } from 'svelte';
+  import { page } from '$app/state';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
+  import { thref } from '#lib/tenant.js';
   import { useTabState } from '#lib/hooks.svelte.js';
   import { KeyedContent } from '#lib/keyedContent.svelte.js';
   import Tabs from '#lib/components/Tabs.svelte';
@@ -280,14 +282,14 @@
         {/each}
       </SettingRows>
       <div class="px-5 py-3 text-xs text-(--text-secondary) border-y border-(--border)">
-        Unlike the switches above, decided per session, by the profile of <strong>that session's</strong>
-        workspace: a member who also belongs to a workspace that shows alerts never sees one this profile hides.
+        This one follows the workspace of each session. Members do not see these alerts on the sessions of a workspace
+        with this profile, even when another of their workspaces shows them.
       </div>
       <SettingRows>
         <div data-testid="client-access-alerts">
           <ToggleSetting
             label="Show expert alerts"
-            description="A session's expert alert and its note, the alert badge on its requests, a sub-agent's alert on its parent, and the alert filter."
+            description="The level of a session and of its sub-agents counts what the experts found and what an administrator flagged. Members never see an expert's name, score or note. Off: only what the guardrail and the tool rules found counts."
             value={content.alerts_shown}
             disabled={saving}
             save={(v) => setAlertsShown(v)}
@@ -367,28 +369,37 @@
       <SettingRows>
         <ToggleSetting
           label="Let developers add their own network profiles"
-          description="A developer's own profiles, in network.json on their machine, beside the workspace's and the presets: each inherits one of them (a block always wins) or stands alone. Off, the file is not read. A convenience on a developer's machine, not a control over its owner."
+          description="On: a developer can write network profiles on their computer and choose one for a run. One that builds on a profile of yours keeps your blocks; one that stands alone can open more. Off: developers use only the profiles you offer."
           value={content.settings.local_profiles}
           disabled={saving}
           save={(v) => update({ settings: { local_profiles: v } }, 'Sandbox setting saved')}
         />
         <ToggleSetting
           label="Show me the network profiles developers make"
-          description="When a run uses one that opens more than the workspace's, `ssai` sends its name and destinations to the audit trail, once and again when it changes, and tells the developer."
+          description="When a run uses one that opens more than the workspace's profile, the audit trail records its name and what it opens. The developer is told. Needs the setting above."
           value={content.settings.own_profiles_shown}
           disabled={saving || !content.settings.local_profiles}
           save={(v) => update({ settings: { own_profiles_shown: v } }, 'Sandbox setting saved')}
-        />
+        >
+          {#snippet labelSuffix()}
+            {#if content.settings.local_profiles && content.settings.own_profiles_shown}
+              <a
+                class="shrink-0 text-xs font-normal text-(--accent) hover:underline"
+                href={thref(page.params.slug ?? '', '/admin-audit?tab=portal&action=portal_network_profile.use')}
+              >See the ones used</a>
+            {/if}
+          {/snippet}
+        </ToggleSetting>
         <ToggleSetting
-          label="Refuse `ssai run --sandbox off`"
-          description="`ssai run` starts a tool only in a sandbox in the workspaces on this profile; always on while the mode above is Enforce. On Windows a developer first runs `ssai sandbox setup` once. A guard against mistakes on a developer's machine, not against its owner."
+          label="Refuse ssai run --sandbox off"
+          description="On: ssai run starts a tool only in the sandbox. Off: a developer can turn the sandbox off for a run. Always on while “Ask for the sandbox” is at Enforce. On Windows, a developer first runs ssai sandbox setup once. This prevents mistakes; it does not stop the owner of the computer."
           value={content.settings.require_sandbox}
           disabled={saving || content.settings.requirement === 'enforce'}
           save={(v) => update({ settings: { require_sandbox: v } }, 'Sandbox setting saved')}
         />
         <ToggleSetting
           label="Allow the container sandbox"
-          description="Let developers run `ssai run --sandbox docker`: the agent in a rootless Podman container on Linux, with no network but the guard. Off, only the native sandbox runs."
+          description="On: on Linux, developers can run the agent in a container, with ssai run --sandbox docker. It needs rootless Podman, and its network is limited as in the native sandbox. Off: only the native sandbox runs."
           value={content.settings.docker_tier}
           disabled={saving}
           save={(v) => update({ settings: { docker_tier: v } }, 'Sandbox setting saved')}
@@ -400,14 +411,14 @@
         <ToggleSetting
           label="No personal API keys"
           description={content.settings.requirement === 'enforce'
-            ? 'Nobody makes an API key in the portal, and no manager makes one for a member. `ssai` obtains the keys tools need. Service accounts do not change.'
-            : 'Needs “Ask for the sandbox” at Enforce, above: below it, a key taken from `ssai` would work anywhere.'}
+            ? 'On: nobody makes an API key for themselves in the portal, and no manager makes one for a member. ssai gets the keys that tools need. Keys made before work until you revoke them. Service accounts do not change.'
+            : 'First set “Ask for the sandbox”, above, to Enforce. Without it, a key taken from ssai would work anywhere.'}
           value={content.settings.no_personal_keys}
           disabled={saving || content.settings.requirement !== 'enforce'}
           save={(v) => update({ settings: { no_personal_keys: v } }, 'API key setting saved')}
         />
         {#if content.settings.no_personal_keys && shown.key}
-          <div><PersonalKeys profileId={shown.key} version={content} /></div>
+          <PersonalKeys profileId={shown.key} version={content} />
         {/if}
       </SettingRows>
     </div>

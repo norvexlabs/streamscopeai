@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import * as fc from 'fast-check';
 import {
+	detailBadges,
 	BADGE_REGISTRY,
 	badgeFilterGroups,
 	dedupeBadgesByCode,
 	guardrailsOfCall,
+	isAttentionCode,
 	isToolDescription,
 	needsAttention,
 	offeredBadgeFilter,
@@ -122,13 +124,47 @@ describe('needsAttention', () => {
   });
 
   it('flags other attention codes and nothing else', () => {
-    expect(needsAttention({ code: 'unpriced' })).toBe(true);
+    // The row shows no cost in its place.
+    expect(needsAttention({ code: 'unpriced' })).toBe(false);
     expect(needsAttention({ code: 'spilled' })).toBe(false);
     expect(needsAttention({ code: 'over_limit_admitted', bucket: 'member' })).toBe(false);
   });
 });
 
 const CODES = Object.keys(BADGE_REGISTRY) as BadgeCode[];
+
+describe('the chips of a list row', () => {
+	it('never_repeat_what_a_check_found: the one badge of the row says it', () => {
+		const found = CODES.filter((c) => ['guardrail', 'alert'].includes(BADGE_REGISTRY[c].family) || c.startsWith('tool_block'));
+		expect(found).toEqual(expect.arrayContaining(['guardrail', 'guardrail_error', 'tool_blocked', 'tool_block_not_applied', 'session_alert']));
+		expect(found.filter(isAttentionCode)).toEqual([]);
+		// The positive control: a failure of the gateway's own is still shown.
+		expect(isAttentionCode('script_error')).toBe(true);
+	});
+});
+
+describe('detailBadges', () => {
+	const badges = [{ code: 'tool_block_not_applied' }, { code: 'guardrail' }, { code: 'unpriced' }, { code: 'spilled' }] as never;
+	it('says once what was found, and keeps the rest', () => {
+		const row = { badges, finding: { level: 'major', blocked: false } };
+		expect(detailBadges(row, { listed: true }).map((b) => b.code)).toEqual(['spilled']);
+		// Where "What was found" is not shown, the chips are all that says it.
+		expect(detailBadges(row, { listed: false }).map((b) => b.code)).toEqual(['tool_block_not_applied', 'guardrail', 'spilled']);
+	});
+	it('keeps a tool only taken out of a turn, which is no finding', () => {
+		const removed = [
+			{ code: 'tool_blocked', phase: 'response', count: 1, names: ['Bash'] },
+			{ code: 'tool_blocked', phase: 'request', count: 1, names: ['Write'] },
+		] as never;
+		const of = (turn: boolean) => detailBadges({ badges: removed, finding: { level: 'major', blocked: true } }, { listed: true, turn });
+		expect(of(true)).toMatchObject([{ phase: 'request' }]);
+		expect(of(false)).toEqual([]);
+	});
+	it('keeps a check of a row with no finding: nothing else says it', () => {
+		expect(detailBadges({ badges, finding: null }, { listed: true }).map((b) => b.code)).toEqual(['tool_block_not_applied', 'guardrail', 'spilled']);
+	});
+});
+
 const FILTERABLE = CODES.filter((c) => BADGE_REGISTRY[c].family !== 'alert');
 
 describe('parseBadgeFilter', () => {
@@ -160,10 +196,11 @@ describe('parseBadgeFilter', () => {
 });
 
 describe('badgeFilterGroups', () => {
-	it('offers every filterable code once across all kinds, and no alert', () => {
+	it('offers every filterable code that is still recorded once, and no alert', () => {
 		const offered = badgeFilterGroups(['llm', 'mcp', 'web', 'a2a']).flatMap((g) => g.codes);
 		expect(new Set(offered).size).toBe(offered.length);
-		expect([...offered].sort()).toEqual([...FILTERABLE].sort());
+		expect([...offered].sort()).toEqual(FILTERABLE.filter((c) => BADGE_REGISTRY[c].surfaces.length > 0).sort());
+		expect(FILTERABLE.filter((c) => !offered.includes(c))).toEqual(['unattested']);
 	});
 
 	it('narrows to the codes a kind can carry', () => {
@@ -227,7 +264,7 @@ describe('guardrail_error tooltip', () => {
 	});
 
 	it('sends an unreadable classifier setting to where it is saved again', () => {
-		expect(tooltip('settings')).toContain('Save them again under Settings → Guardrail');
+		expect(tooltip('settings')).toContain('Save them again under Guardrail → Setup');
 		expect(tooltip('settings')).not.toContain('detector errored');
 	});
 
@@ -266,6 +303,12 @@ describe('sentBadgeFilter', () => {
 		expect(sentBadgeFilter('unatested', ['llm'])).toBe('unatested');
 		expect(sentBadgeFilter(' nope, guardrail,nope,,constructor', ['llm'])).toBe('guardrail,nope,constructor');
 		expect(sentBadgeFilter('session_alert', ['llm'])).toBe('session_alert');
+	});
+
+	it('keeps every code a dashboard’s Blocked figure counts', () => {
+		const web = 'web_blocked,web_ssrf_refused,web_scheme_refused,web_url_filtered,web_all_results_filtered,web_rate_limited';
+		expect(sentBadgeFilter(web, ['web']).split(',').sort()).toEqual(web.split(',').sort());
+		expect(sentBadgeFilter('tool_blocked', ['a2a'])).toBe('tool_blocked');
 	});
 
 	it('leaves out a known code the listed kinds cannot carry', () => {

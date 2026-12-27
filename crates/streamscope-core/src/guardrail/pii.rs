@@ -297,7 +297,7 @@ fn pii_step(
     GuardrailStepDiff {
         call_id: None,
         detector: None,
-        question: None,
+        expert: None,
         tool_use_id: inp.id.clone(),
         name: "guardrail:pii".to_string(),
         phase: surface.phase(),

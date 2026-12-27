@@ -259,8 +259,8 @@
     "licence": "",
     "source": "github.com/vercel-labs/agent-browser",
     "warning": "It drives a browser, and needs the agent-browser program.",
-    "url": "https://github.com/vercel-labs/agent-browser/tree/4afc37cda839e2b6c6811c8967cfea98e8193492/skills/agent-browser",
-    "commit": "4afc37cda839e2b6c6811c8967cfea98e8193492",
+    "url": "https://github.com/vercel-labs/agent-browser/tree/e461e8e92fc8b90d1952259f52b0351045ee6594/skills/agent-browser",
+    "commit": "e461e8e92fc8b90d1952259f52b0351045ee6594",
     "hash": "sha256:767781978524a48f08df840ad386e47f6d3f5f6eb5594c4cc054591df8e63123",
     "file_count": 1,
     "has_scripts": false

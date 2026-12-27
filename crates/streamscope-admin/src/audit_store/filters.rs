@@ -114,6 +114,17 @@ macro_rules! chat_media_of {
 }
 pub(crate) use chat_media_of;
 
+/// A model call that asked a decision model: its own kind of audit row
+/// ([`crate::routes::audit::AuditKind::Decision`]), told from an LLM row, stored
+/// under the same `gateway_audit.kind`, by this predicate alone. Never NULL, so
+/// its negation holds for every other row; its first half is what lets a listing
+/// read the partial index of the rows with a media call.
+pub const DECISION_CALL_SQL: &str =
+    "(a.media_call IS NOT NULL AND COALESCE(a.media_call->>'endpoint', '') = 'decision')";
+
+/// A model call on a media endpoint. A decision model reads a text: none.
+pub const MEDIA_CALL_SQL: &str = "(a.media_call IS NOT NULL AND COALESCE(a.media_call->>'endpoint', '') <> 'decision')";
+
 /// The timestamp columns a window is stated on, one per partitioned table of
 /// the join. Postgres prunes a table's partitions only by a condition on that
 /// table: the join's equality does not carry a range across, and a bare

@@ -9,13 +9,13 @@ export const REQUIREMENTS: { value: Requirement; label: string; explained: strin
     value: 'observe',
     label: 'Observe',
     explained:
-      'Every request is accepted. One sent from outside `ssai run` is marked “Outside the sandbox” in Requests and Sessions.',
+      'Every request is accepted. To list those sent from outside ssai run, choose “Outside a sandbox” in the filter Sandbox of the Audit Log.',
   },
   {
     value: 'enforce',
     label: 'Enforce',
     explained:
-      'A person\u2019s request is refused unless it comes from `ssai run` in a sandbox. Service accounts are never refused. Pass-through keys are marked, not refused. Apps that send each person\u2019s own sign-in are refused.',
+      'A person\u2019s request is refused unless it comes from ssai run in a sandbox. Service accounts are never refused. Pass-through keys are not refused, and are listed as outside the sandbox. Apps that send each person\u2019s own sign-in are refused.',
   },
 ];
 

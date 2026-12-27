@@ -1,9 +1,10 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import { formatErrorCategory } from '#lib/failures.js';
   import type { components } from '#lib/generated/api-types.js';
   import { formatBytes, formatDateTime, formatDuration } from '#lib/formatters.js';
   import Badge from '#lib/components/Badge.svelte';
-  import { dedupeBadgesByCode } from '#lib/badges.js';
+  import { detailBadges } from '#lib/badges.js';
   import CopyButton from '#lib/components/CopyButton.svelte';
   import RunField from '#lib/components/audit/RunField.svelte';
   import DetailField from '#lib/components/audit/DetailField.svelte';
@@ -12,7 +13,7 @@
   import WebCallEvent from '#lib/components/events/WebCallEvent.svelte';
   import { page } from '$app/state';
   import { scopeHref } from '#lib/tenant.js';
-  import { auditHref } from '#lib/deeplinks.js';
+  import { requestHref } from '#lib/deeplinks.js';
   import { m } from '#lib/paraglide/messages.js';
   import { portalWorkspace } from '#lib/selfScoped.js';
   import { pageHidden } from '#lib/portalPages.svelte.js';
@@ -23,9 +24,13 @@
     row: WebAuditLogEntry;
     /** Filter the audit list by user email — wired by the parent. */
     onfilteruser?: (email: string) => void;
+    /** What was found in it, at the head of its content. */
+    found?: Snippet;
   }
 
-  let { row, onfilteruser }: Props = $props();
+  let { row, onfilteruser, found }: Props = $props();
+
+  const badgesShown = $derived(detailBadges(row, { listed: !!found }));
   // The portal workspace being viewed rides the link to the orchestrating row.
   const viewedWorkspace = portalWorkspace();
 </script>
@@ -64,15 +69,12 @@
     {/if}
     {#if row.parent_request_id}
       <DetailField label={m.browse_detail_orchestrator()} colSpan={2} flex>
-        <!-- A full load: from the audit page itself the link is a fresh deep
-             link (the page reads its filters and focus once, on load). -->
         {#if pageHidden('requests', page.data)}
           <span class="font-mono text-[11px] text-(--text-primary)">{row.parent_request_id.slice(-8)}</span>
         {:else}
           <a
             class="text-(--accent) hover:text-(--accent-hover) font-mono text-[11px]"
-            data-sveltekit-reload
-            href={scopeHref(page.params.slug ?? '', page.url.pathname, auditHref({ kind: row.surface === 'substitution' ? 'llm' : 'mcp', request_id: row.parent_request_id, workspace_id: viewedWorkspace() }))}
+            href={scopeHref(page.params.slug ?? '', page.url.pathname, requestHref(row.parent_request_id, viewedWorkspace()))}
             title={m.browse_detail_orchestrator_title()}
           >
             {row.parent_request_id.slice(-8)}
@@ -108,9 +110,9 @@
   </div>
 
   <!-- ─── Badges ───────────────────────────────────────────────────── -->
-  {#if row.badges && row.badges.length > 0}
+  {#if badgesShown.length > 0}
     <div class="flex flex-wrap gap-1.5 pt-2 border-t border-(--border)">
-      {#each dedupeBadgesByCode(row.badges) as badge (badge.code)}
+      {#each badgesShown as badge (badge.code)}
         <Badge {badge} />
       {/each}
     </div>
@@ -138,6 +140,7 @@
     <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-2">
       {m.browse_detail_call()}
     </p>
+    {@render found?.()}
     <WebCallEvent {row} defaultExpanded={true} />
   </div>
 </div>

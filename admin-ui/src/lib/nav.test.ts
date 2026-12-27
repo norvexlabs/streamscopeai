@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import * as fc from 'fast-check';
-import { adminNav, breadcrumbFor, buildPortalNav, filterNavForViewer } from '#lib/nav.js';
+import { activeLeafHref, adminNav, breadcrumbFor, buildPortalNav, filterNavForViewer } from '#lib/nav.js';
 
 const UUID = 'e380e405-a1cb-40ac-9959-a2ff5ae15e89';
 
@@ -87,6 +87,19 @@ describe('breadcrumbFor', () => {
       }),
     );
   });
+});
+
+describe('activeLeafHref', () => {
+	it('is the entry itself, or the deepest one above the page', () => {
+		expect(activeLeafHref(adminNav, '/audit')).toBe('/audit');
+		expect(activeLeafHref(adminNav, '/audit/r1')).toBe('/audit');
+		expect(activeLeafHref(adminNav, '/sessions/s1')).toBe('/sessions');
+		expect(activeLeafHref(adminNav, '/dashboard/llm')).toBe('/dashboard/llm');
+	});
+	it('is none for a page under no entry, a longer name included', () => {
+		expect(activeLeafHref(adminNav, '/auditor')).toBe(null);
+		expect(activeLeafHref(adminNav, '/nowhere')).toBe(null);
+	});
 });
 
 describe('portal nav', () => {

@@ -26,6 +26,7 @@ use super::{
 };
 use crate::AdminState;
 use crate::audit_store::AuditScope;
+use crate::audit_store::expert_results::{DecisionExpert, ExpertResultIs};
 use crate::audit_store::scope::TurnsView;
 use crate::sql_pattern::search_text;
 use crate::audit_store::asking;
@@ -76,17 +77,18 @@ fn turn_metadata(
     }
 }
 
-/// Discriminator for the `/audit` endpoint's row families. Defaults to
-/// [`AuditKind::Llm`] so callers that haven't migrated keep the existing
-/// shape; native MCP clients pass `kind=mcp`; `kind=web` returns
-/// rows from the `web_audit` partition (one per dispatched call,
-/// including substitution-loop children); `kind=all` runs every query
-/// server-side and merges by `timestamp DESC`.
+/// The kinds of audit row. `llm` (the default) is a model request, `decision`
+/// a text asked about by a decision model, `mcp`, `web` and `a2a` a call of
+/// that protocol. `model` lists `llm` and `decision` together: the rows a
+/// dashboard's figure over every model call counts. `all` merges every kind,
+/// newest first. A row states its own kind, never `model` or `all`.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditKind {
     #[default]
     Llm,
+    Decision,
+    Model,
     Mcp,
     Web,
     A2a,
@@ -94,10 +96,13 @@ pub enum AuditKind {
 }
 
 impl AuditKind {
-    /// The rows' `gateway_audit.kind`, `None` for every kind.
+    /// The rows' `gateway_audit.kind`, `None` for every kind. A decision is
+    /// stored as `llm` (the column's values are a closed list the previous
+    /// release shares), so this does not tell the two apart:
+    /// [`crate::audit_store::filters::DECISION_CALL_SQL`] does.
     pub(crate) const fn gateway_kind(self) -> Option<&'static str> {
         match self {
-            Self::Llm => Some("llm"),
+            Self::Llm | Self::Decision | Self::Model => Some("llm"),
             Self::Mcp => Some("mcp"),
             Self::Web => Some("web"),
             Self::A2a => Some("a2a"),
@@ -215,6 +220,15 @@ pub struct AuditQuery {
     /// every kind. Powers the Dashboard Overview's guardrail attention tile
     /// click-through.
     pub has_guardrail: Option<bool>,
+    /// Requests whose most serious finding is of this level. Every kind. A row
+    /// from before findings had a level matches none.
+    pub level: Option<LevelFilter>,
+    /// Requests whose most serious finding was stopped (`true`) or only recorded
+    /// (`false`).
+    pub blocked: Option<bool>,
+    /// Requests sent from a sandboxed run (`true`), or every other request
+    /// (`false`). Every kind.
+    pub sandboxed: Option<bool>,
     /// Web-side: filter to one dispatch surface. Whitelisted at the handler.
     pub surface: Option<String>,
     /// Web-side: filter to one operation kind. Whitelisted at the handler.
@@ -235,6 +249,16 @@ pub struct AuditQuery {
     pub key_id: Option<Uuid>,
     /// The `ssai run` the request was sent from. Applies to every `kind`.
     pub run_id: Option<Uuid>,
+    /// The requests in which this expert read something while they passed; with
+    /// `kind=decision`, the calls to the model it asked, about finished sessions
+    /// too.
+    pub expert_id: Option<Uuid>,
+    /// The requests in which an expert (`expert_id`, or any) said this:
+    /// `flagged`, `clean`, `checked` (either of the two), or `not_checked`,
+    /// what it could not check. With
+    /// `kind=decision`, the calls to the model that gave it: an expert that
+    /// asked nobody has none.
+    pub expert_result: Option<ExpertResultIs>,
     /// LLM-side: what the response cache did — a dashboard's cache figure.
     pub cache: Option<AuditCacheFilter>,
     /// LLM-side: the cache mode the request ran under.
@@ -342,12 +366,12 @@ impl AuditSort {
         let served = match sort {
             Self::Newest => true,
             Self::Latency => kind != AuditKind::All,
-            Self::Cost | Self::Tokens => kind == AuditKind::Llm,
+            Self::Cost | Self::Tokens => matches!(kind, AuditKind::Llm | AuditKind::Decision | AuditKind::Model),
         };
         if served {
             super::check_figure_window(window.0, window.1)
         } else {
-            Err(ApiError::bad_request("this sort needs a kind that records its figure: latency any one kind, cost and tokens `llm`")
+            Err(ApiError::bad_request("this sort needs a kind that records its figure: latency any one kind, cost and tokens `llm`, `decision` or `model`")
                 .code(super::ApiErrorCode::SortUnsupportedForKind))
         }
     }
@@ -487,25 +511,22 @@ pub struct AuditLogEntry {
     /// included.
     pub latency_total_ms: i64,
     /// Typed audit badges (`streamscope_core::audit::AuditBadge`, codes
-    /// append-only): the LLM row's own, plus a `session_alert` read from its session's
-    /// current alert (the agent writes the alert on the session, never on the
-    /// audit row).
+    /// append-only), the row's own.
     #[schema(value_type = Vec<streamscope_core::audit::AuditBadge>)]
     pub badges: sqlx::types::Json<Vec<streamscope_core::audit::AuditBadge>>,
+    /// The most serious thing the gateway's checks found in it, and whether it was
+    /// stopped for it; `null`: nothing. What an expert found is left out for a member.
+    #[schema(value_type = Option<streamscope_core::audit::Signal>)]
+    pub finding: Option<Found>,
+    /// The same without what an expert only recorded: what a member is shown as `finding`.
+    #[serde(skip)]
+    pub rule_finding: Option<Found>,
     /// The `ssai run` the request was sent from.
     pub run_id: Option<Uuid>,
     /// The sandbox that run stated, or that the workspace asks for one and the
     /// request named none. Null where nothing was asked.
     #[schema(value_type = Option<streamscope_core::auth::provenance::RecordedAttestation>)]
     pub attestation: Option<sqlx::types::Json<streamscope_core::auth::provenance::RecordedAttestation>>,
-    /// The row's session's alert level and the experts that raised it, folded
-    /// into `badges`.
-    #[serde(skip)]
-    #[sqlx(default)]
-    pub session_alert_level: Option<String>,
-    #[serde(skip)]
-    #[sqlx(default)]
-    pub session_alert_axis: Option<String>,
     /// Internal pipeline-path tag (`fastpath` | `buffered`). Analytics-only,
     /// not user-facing.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -852,6 +873,13 @@ pub struct McpAuditLogEntry {
     /// is `NOT NULL DEFAULT '[]'` so this is always present.
     #[schema(value_type = Vec<streamscope_core::audit::AuditBadge>)]
     pub badges: sqlx::types::Json<Vec<streamscope_core::audit::AuditBadge>>,
+    /// The most serious thing the gateway's checks found in it, and whether it was
+    /// stopped for it; `null`: nothing. What an expert found is left out for a member.
+    #[schema(value_type = Option<streamscope_core::audit::Signal>)]
+    pub finding: Option<Found>,
+    /// The same without what an expert only recorded: what a member is shown as `finding`.
+    #[serde(skip)]
+    pub rule_finding: Option<Found>,
     /// The `ssai run` the request was sent from.
     pub run_id: Option<Uuid>,
     /// The sandbox that run stated, or that the workspace asks for one and the
@@ -928,6 +956,13 @@ pub struct WebAuditLogEntry {
     pub parent_request_id: Option<Uuid>,
     #[schema(value_type = Vec<streamscope_core::audit::AuditBadge>)]
     pub badges: sqlx::types::Json<Vec<streamscope_core::audit::AuditBadge>>,
+    /// The most serious thing the gateway's checks found in it, and whether it was
+    /// stopped for it; `null`: nothing. What an expert found is left out for a member.
+    #[schema(value_type = Option<streamscope_core::audit::Signal>)]
+    pub finding: Option<Found>,
+    /// The same without what an expert only recorded: what a member is shown as `finding`.
+    #[serde(skip)]
+    pub rule_finding: Option<Found>,
     /// The `ssai run` the request was sent from.
     pub run_id: Option<Uuid>,
     /// The sandbox that run stated, or that the workspace asks for one and the
@@ -992,6 +1027,16 @@ pub enum AuditLogRow {
         #[schema(inline)]
         entry: Box<AuditLogEntry>,
     },
+    /// The same fields as an LLM row; `media_call` holds the text, the questions
+    /// and the answers.
+    Decision {
+        #[serde(flatten)]
+        #[schema(inline)]
+        entry: Box<AuditLogEntry>,
+        /// The experts that asked, and what each found. Empty for a call no expert
+        /// made, and always for a portal member.
+        experts: Vec<DecisionExpert>,
+    },
     Mcp {
         #[serde(flatten)]
         #[schema(inline)]
@@ -1007,6 +1052,27 @@ pub enum AuditLogRow {
         #[schema(inline)]
         entry: Box<A2aAuditLogEntry>,
     },
+}
+
+impl AuditLogRow {
+    pub(crate) fn key(&self) -> (Uuid, chrono::DateTime<chrono::Utc>) {
+        match self {
+            Self::Llm { entry } | Self::Decision { entry, .. } => (entry.request_id, entry.timestamp),
+            Self::Mcp { entry } => (entry.request_id, entry.timestamp),
+            Self::Web { entry } => (entry.request_id, entry.timestamp),
+            Self::A2a { entry } => (entry.request_id, entry.timestamp),
+        }
+    }
+
+    /// A row of `llm_audit`, as the kind it is.
+    pub(crate) fn of_model_call(entry: AuditLogEntry) -> Self {
+        use streamscope_core::api::domain_request::DomainMediaEndpoint;
+        let entry = Box::new(entry);
+        match entry.media_call.as_ref().map(|c| &c.endpoint) {
+            Some(DomainMediaEndpoint::Decision) => Self::Decision { entry, experts: Vec::new() },
+            _ => Self::Llm { entry },
+        }
+    }
 }
 
 /// A2A-side audit row exposed at `/audit?kind=a2a`. Per-call shape with the
@@ -1056,6 +1122,13 @@ pub struct A2aAuditLogEntry {
     /// Typed audit badges — same `AuditBadge` enum as LLM/MCP rows.
     #[schema(value_type = Vec<streamscope_core::audit::AuditBadge>)]
     pub badges: sqlx::types::Json<Vec<streamscope_core::audit::AuditBadge>>,
+    /// The most serious thing the gateway's checks found in it, and whether it was
+    /// stopped for it; `null`: nothing. What an expert found is left out for a member.
+    #[schema(value_type = Option<streamscope_core::audit::Signal>)]
+    pub finding: Option<Found>,
+    /// The same without what an expert only recorded: what a member is shown as `finding`.
+    #[serde(skip)]
+    pub rule_finding: Option<Found>,
     /// The `ssai run` the request was sent from.
     pub run_id: Option<Uuid>,
     /// The sandbox that run stated, or that the workspace asks for one and the
@@ -2094,26 +2167,42 @@ impl SessionSort {
     }
 }
 
-/// The session lists' alert filter: one stored level, or `major_or_minor`
-/// (an alert someone should look at, the Overview's Alerts figure).
+/// The lists' filter by how serious what was found is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum SessionAlertFilter {
+pub enum LevelFilter {
     Major,
     Minor,
-    Info,
-    MajorOrMinor,
+    /// Either of the two.
+    Any,
 }
 
-impl SessionAlertFilter {
-    /// The stored `sessions.alert_level` values it matches.
-    pub fn levels(self) -> &'static [&'static str] {
-        match self {
-            SessionAlertFilter::Major => &["major"],
-            SessionAlertFilter::Minor => &["minor"],
-            SessionAlertFilter::Info => &["info"],
-            SessionAlertFilter::MajorOrMinor => &["major", "minor"],
-        }
+/// The condition that the stored finding `column` is of `level`, and was stopped
+/// or not as `blocked` says; `None` when neither filters.
+pub(crate) fn finding_sql(column: &'static str, level: Option<LevelFilter>, blocked: Option<bool>) -> Option<String> {
+    use streamscope_core::audit::{FindingLevel, Signal};
+    if level.is_none() && blocked.is_none() {
+        return None;
+    }
+    let asked = |signal: &Signal| {
+        blocked.is_none_or(|blocked| signal.blocked == blocked)
+            && match level {
+                Some(LevelFilter::Major) => signal.level == FindingLevel::Major,
+                Some(LevelFilter::Minor) => signal.level == FindingLevel::Minor,
+                Some(LevelFilter::Any) | None => true,
+            }
+    };
+    let ranks: Vec<String> = Signal::ALL.iter().filter(|s| asked(s)).map(|s| s.rank().to_string()).collect();
+    Some(format!("{column} IN ({})", ranks.join(", ")))
+}
+
+/// [`finding_sql`] of the request `g`, of the finding a reader of `scope` is shown:
+/// a member's is `rule_finding`, set only where `finding`, which has the index, is.
+pub(crate) fn request_finding_sql(scope: &AuditScope, level: Option<LevelFilter>, blocked: Option<bool>) -> Option<String> {
+    if scope.confined() {
+        finding_sql("g.rule_finding", level, blocked).map(|found| format!("g.finding IS NOT NULL AND {found}"))
+    } else {
+        finding_sql("g.finding", level, blocked)
     }
 }
 
@@ -2141,9 +2230,19 @@ pub struct SessionListQuery {
     /// (comma-separated). An unknown code is a 400.
     #[param(value_type = Option<String>)]
     pub badges: Option<BadgeCodes>,
-    /// Sessions whose alert is this level — `major_or_minor` either of the
-    /// two, as the Overview's Alerts figure counts them.
-    pub alert_level: Option<SessionAlertFilter>,
+    /// Sessions whose most serious finding is of this level.
+    pub level: Option<LevelFilter>,
+    /// Sessions whose most serious finding was stopped (`true`) or only
+    /// recorded (`false`).
+    pub blocked: Option<bool>,
+    /// Sessions an expert that asks a question read, once they were finished or
+    /// a text or a tool call of them as it passed: with `expert_result`, those
+    /// it said this of.
+    pub expert_id: Option<Uuid>,
+    /// Sessions such an expert (`expert_id`, else any) said this of. One that
+    /// waits for its first answer is `not_checked`; one read only in part and not
+    /// flagged is `clean`.
+    pub expert_result: Option<ExpertResultIs>,
     /// Filter sessions updated after this timestamp (RFC3339).
     pub updated_since: Option<chrono::DateTime<chrono::Utc>>,
     /// Filter sessions updated before this timestamp (RFC3339).
@@ -2239,11 +2338,12 @@ pub struct LinkedCounts {
     /// The session that continues it after a compaction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continued_in: Option<Uuid>,
-    /// The most severe expert alert among its sub-agents the caller may see;
+    /// The most serious finding among its sub-agents the caller may see;
     /// absent when none has one. In the portal, a sub-agent's alert counts only
     /// where the profile of that sub-agent's own workspace shows alerts.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sub_agent_alert: Option<streamscope_core::audit::AlertLevel>,
+    #[schema(value_type = Option<streamscope_core::audit::Signal>)]
+    pub sub_agent_finding: Option<Found>,
 }
 
 /// The `ssai run` a session belongs to: the one its latest turn was sent from.
@@ -2279,7 +2379,27 @@ pub struct RunGroup {
     pub badge_codes: Vec<streamscope_core::audit::AuditBadgeCode>,
     /// The most severe alert among its sessions the caller may see.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub alert_level: Option<streamscope_core::audit::AlertLevel>,
+    #[schema(value_type = Option<streamscope_core::audit::Signal>)]
+    pub finding: Option<Found>,
+}
+
+/// A stored finding (`gateway_audit.finding`, `sessions.finding`), as its
+/// [`Signal`](streamscope_core::audit::Signal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Found(pub streamscope_core::audit::Signal);
+
+impl sqlx::Type<sqlx::Postgres> for Found {
+    fn type_info() -> sqlx::postgres::PgTypeInfo {
+        <i16 as sqlx::Type<sqlx::Postgres>>::type_info()
+    }
+}
+
+impl<'r> sqlx::Decode<'r, sqlx::Postgres> for Found {
+    fn decode(value: sqlx::postgres::PgValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
+        let rank = <i16 as sqlx::Decode<sqlx::Postgres>>::decode(value)?;
+        streamscope_core::audit::Signal::ranked(rank).map(Self).ok_or_else(|| format!("no finding is stored as {rank}").into())
+    }
 }
 
 /// Session summary for list view.
@@ -2311,16 +2431,18 @@ pub struct SessionSummary {
     pub key_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
+    /// The most serious thing found in it, while it happened or afterwards;
+    /// absent: nothing, or not for the caller to see.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub alert_level: Option<String>,
+    #[schema(value_type = Option<streamscope_core::audit::Signal>)]
+    pub finding: Option<Found>,
+    /// The request that is in; absent when it is of the whole session.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub alert_expert_axis: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub alert_note: Option<String>,
+    pub finding_request_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_user_prompt: Option<String>,
     /// The distinct badge codes the session's LLM turns carried (the alert
-    /// badges excepted: the session's alert is `alert_level`), sorted. Empty on
+    /// badges excepted: what an expert found is `finding`), sorted. Empty on
     /// a session no turn has landed on since the codes were recorded.
     #[sqlx(skip)]
     pub badge_codes: Vec<streamscope_core::audit::AuditBadgeCode>,
@@ -2501,6 +2623,17 @@ pub struct ConversationResponse {
     pub events: Option<Vec<ConversationEvent>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_turns: Option<Vec<RawTurn>>,
+    /// The most serious thing found in it, while it happened or afterwards;
+    /// absent: nothing, or not for the caller to see.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<streamscope_core::audit::Signal>)]
+    pub finding: Option<Found>,
+    /// The request that is in; absent when it is of the whole session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finding_request_id: Option<Uuid>,
+    /// What an administrator flagged it as.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flag: Option<super::session_flag::SessionFlag>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alert_level: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2803,6 +2936,9 @@ pub async fn get_session_conversation_impl(
     }
 
     let sessions::ConversationSessionRow {
+        finding,
+        finding_request_id,
+        flag,
         alert_level,
         alert_expert_axis,
         alert_note,
@@ -3030,6 +3166,9 @@ pub async fn get_session_conversation_impl(
             format: format_str.to_string(),
             events: None,
             raw_turns: Some(raw_turns),
+            finding,
+            finding_request_id,
+            flag: flag.clone(),
             alert_level: alert_level.clone(),
             alert_expert_axis: alert_expert_axis.clone(),
             alert_note: alert_note.clone(),
@@ -3593,6 +3732,9 @@ pub async fn get_session_conversation_impl(
             format: format_str.to_string(),
             events: Some(merged),
             raw_turns: None,
+            finding,
+            finding_request_id,
+            flag,
             alert_level,
             alert_expert_axis,
             alert_note,
@@ -3621,6 +3763,9 @@ pub async fn get_session_conversation_impl(
         format: format_str.to_string(),
         events: Some(events),
         raw_turns: None,
+        finding,
+        finding_request_id,
+        flag,
         alert_level,
         alert_expert_axis,
         alert_note,
@@ -3847,7 +3992,7 @@ fn badge_guardrail(
         AuditBadge::Guardrail { categories, max_confidence, action } => Some(GuardrailStepDiff {
             call_id: None,
             detector: None,
-            question: None,
+            expert: None,
             tool_use_id: String::new(),
             name: name(matches!(&categories[..], [Pii])),
             phase: streamscope_core::audit::Phase::Response,
@@ -3868,7 +4013,7 @@ fn badge_guardrail(
         AuditBadge::GuardrailError { reason, withheld } => Some(GuardrailStepDiff {
             call_id: None,
             detector: None,
-            question: None,
+            expert: None,
             tool_use_id: String::new(),
             name: name(reason.starts_with("pii_")),
             phase: streamscope_core::audit::Phase::Response,
@@ -4997,18 +5142,18 @@ mod tests {
         let week = (Some(now - chrono::Duration::days(7)), None);
         let ok = |sort, kind, search| AuditSort::check(Some(sort), kind, search, week).is_ok();
         // Newest is every listing's order, with or without a window.
-        for kind in [None, Some(Llm), Some(Mcp), Some(Web), Some(A2a), Some(All)] {
+        for kind in [None, Some(Llm), Some(Decision), Some(Model), Some(Mcp), Some(Web), Some(A2a), Some(All)] {
             assert!(ok(AuditSort::Newest, kind, Some("term")));
             assert!(AuditSort::check(Some(AuditSort::Newest), kind, None, (None, None)).is_ok());
         }
         // Latency: any one kind, never the interleaved `all`.
-        for kind in [None, Some(Llm), Some(Mcp), Some(Web), Some(A2a)] {
+        for kind in [None, Some(Llm), Some(Decision), Some(Model), Some(Mcp), Some(Web), Some(A2a)] {
             assert!(ok(AuditSort::Latency, kind, None));
         }
         assert!(!ok(AuditSort::Latency, Some(All), None));
-        // Cost and tokens: the LLM kind (the default) only.
+        // Cost and tokens: the kinds of a model call, `llm` being the default.
         for sort in [AuditSort::Cost, AuditSort::Tokens] {
-            assert!(ok(sort, None, None));
+            assert!(ok(sort, None, None) && ok(sort, Some(Decision), None) && ok(sort, Some(Model), None));
             assert!(ok(sort, Some(Llm), Some("  ")), "a blank term is no search");
             for kind in [Mcp, Web, A2a, All] {
                 let err = AuditSort::check(Some(sort), Some(kind), None, week).unwrap_err();

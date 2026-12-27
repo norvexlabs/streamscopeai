@@ -3,16 +3,16 @@
 //! The rows a member may read are decided by `PortalDataScope` alone; this
 //! module decides which FIELDS of those rows reach them. Two rules:
 //!
-//! - [`MemberView`], for every member. The experts' findings on a session (its
-//!   alert level, the experts that raised it and their note, its sub-agents'
-//!   alert on it, and the `session_alert` badge an audit row folds them into)
-//!   are NOT decided here: the store reads them for a portal scope only where
-//!   the profile of that session's own workspace shows alerts
+//! - [`MemberView`], for every member. A request's finding is that of the
+//!   guardrail and the tool rules (`rule_finding`), and what an expert stopped,
+//!   without saying that it was one; never what one only recorded. A
+//!   session's is chosen by the store (`sessions::shown_finding`): the worst of
+//!   all where the profile of that session's own workspace shows alerts
 //!   (`client_access_profiles::SESSION_ALERTS_SHOWN` and its siblings), per
 //!   row, so one workspace's choice is never overruled by another the member
-//!   belongs to. A `session_alert` badge on a non-LLM row is never the
-//!   session's (only the LLM row reads it) and is dropped. Session linkage is
-//!   not a finding and stays.
+//!   belongs to, else that of the guardrail and the tool rules. Which expert
+//!   raised it and what it wrote never reach a member. Session linkage is not a
+//!   finding and stays.
 //! - [`WithoutContent`], for a member whose conversation content is hidden
 //!   (`HiddenPages::content_hidden`): a request-list row keeps its metadata —
 //!   when, who, which model, server, tool or agent, how much, how long, what
@@ -34,6 +34,9 @@
 //! it for the scope, so a hidden alert neither matches nor ranks.
 
 use streamscope_core::audit::AuditBadge;
+use streamscope_core::proxy::content::{GuardrailStepDiff, TransformDiff};
+
+use crate::conversation::ConversationEvent;
 
 use super::audit::{
     A2aAuditLogEntry, AuditLogEntry, AuditLogRow, ConversationResponse, LinkedSessions, McpAuditLogEntry,
@@ -46,17 +49,61 @@ pub(crate) trait MemberView: Sized {
     fn for_member(self) -> Self;
 }
 
-/// Its alert was masked by the store, per the session's workspace.
+/// Its finding is the one the store shows a member, per the session's workspace,
+/// and it holds no word of an expert.
 impl MemberView for SessionSummary {
     fn for_member(self) -> Self {
         self
     }
 }
 
-/// Its alert was masked by the store, per the session's workspace.
+/// Its finding is chosen as [`SessionSummary`]'s; the experts' own text is not theirs.
 impl MemberView for ConversationResponse {
-    fn for_member(self) -> Self {
+    fn for_member(mut self) -> Self {
+        (self.alert_level, self.alert_expert_axis, self.alert_note) = (None, None, None);
+        drop_experts_from(&mut self.events);
+        for turn in self.raw_turns.iter_mut().flatten() {
+            drop_experts_of(&mut turn.transform_diff);
+            if let Some(metadata) = &mut turn.metadata {
+                drop_experts_of(&mut metadata.transform_diff);
+            }
+        }
         self
+    }
+}
+
+/// Leave out what the organisation's experts read: it is its administrators', as
+/// it is in the lists of what was found.
+fn drop_expert_steps(steps: &mut Vec<GuardrailStepDiff>) {
+    steps.retain(|step| step.expert.is_none());
+}
+
+fn drop_experts_from(events: &mut Option<Vec<ConversationEvent>>) {
+    for event in events.iter_mut().flatten() {
+        let copies = event.guardrail_copies();
+        for steps in [copies.own, copies.call].into_iter().flatten() {
+            drop_expert_steps(steps);
+        }
+        if let Some(diff) = copies.turn {
+            drop_experts_in(diff);
+        }
+    }
+}
+
+fn drop_experts_of(diff: &mut Option<sqlx::types::Json<TransformDiff>>) {
+    if let Some(diff) = diff {
+        drop_experts_in(&mut diff.0);
+    }
+}
+
+fn drop_experts_in(diff: &mut TransformDiff) {
+    for steps in [&mut diff.guardrail_steps, &mut diff.inbound_guardrail_steps] {
+        if let Some(found) = steps {
+            drop_expert_steps(found);
+            if found.is_empty() {
+                *steps = None;
+            }
+        }
     }
 }
 
@@ -68,18 +115,32 @@ impl MemberView for LinkedSessions {
     }
 }
 
-fn drop_session_alert(badges: &mut Vec<AuditBadge>) {
-    badges.retain(|b| !matches!(b, AuditBadge::SessionAlert { .. }));
-}
-
 impl MemberView for AuditLogRow {
     fn for_member(mut self) -> Self {
+        // What the organisation's experts say of it is its administrators'.
         match &mut self {
-            // Its session's alert, badge included, was masked by the store.
-            AuditLogRow::Llm { .. } => {}
-            AuditLogRow::Mcp { entry } => drop_session_alert(&mut entry.badges.0),
-            AuditLogRow::Web { entry } => drop_session_alert(&mut entry.badges.0),
-            AuditLogRow::A2a { entry } => drop_session_alert(&mut entry.badges.0),
+            Self::Llm { entry } | Self::Decision { entry, .. } => entry.finding = entry.rule_finding,
+            Self::Mcp { entry } => entry.finding = entry.rule_finding,
+            Self::Web { entry } => entry.finding = entry.rule_finding,
+            Self::A2a { entry } => entry.finding = entry.rule_finding,
+        }
+        match &mut self {
+            AuditLogRow::Llm { entry } => drop_experts_of(&mut entry.transform_diff),
+            AuditLogRow::Decision { entry, experts } => {
+                experts.clear();
+                drop_experts_of(&mut entry.transform_diff);
+            }
+            AuditLogRow::Mcp { entry } => {
+                if let Some(diff) = &mut entry.transform_diff {
+                    drop_expert_steps(&mut diff.0.guardrail_steps);
+                }
+            }
+            AuditLogRow::Web { .. } => {}
+            AuditLogRow::A2a { entry } => {
+                if let Some(diff) = &mut entry.transform_diff {
+                    drop_expert_steps(&mut diff.0.guardrail_steps);
+                }
+            }
         }
         self
     }
@@ -87,16 +148,15 @@ impl MemberView for AuditLogRow {
 
 impl MemberView for WebAuditLogEntry {
     fn for_member(mut self) -> Self {
-        drop_session_alert(&mut self.badges.0);
+        self.finding = self.rule_finding;
         self
     }
 }
 
 impl MemberView for TraceResponse {
-    /// A trace carries no expert finding today: it reaches a member whole.
-    /// Kept as the step every portal trace passes through, so what members
-    /// may not see of one is decided here, with the rest.
-    fn for_member(self) -> Self {
+    fn for_member(mut self) -> Self {
+        drop_experts_of(&mut self.transform_diff);
+        drop_experts_from(&mut self.events);
         self
     }
 }
@@ -227,6 +287,10 @@ impl WithoutContent for AuditLogEntry {
             detection_method: _,
             // Where it was sent from, never what it said.
             run_id: _,
+            // How serious what was found is, never what: a member's own.
+            finding: _,
+            rule_finding: _,
+            // Whether it ran in a sandbox: how, not what was said.
             attestation: _,
             client_ip: _,
             end_user: _,
@@ -255,8 +319,6 @@ impl WithoutContent for AuditLogEntry {
             zero_completion: _,
             latency_ttft_ms: _,
             latency_total_ms: _,
-            session_alert_level: _,
-            session_alert_axis: _,
             pipeline_path: _,
             catchall_path: _,
             catchall_method: _,
@@ -329,6 +391,10 @@ impl WithoutContent for McpAuditLogEntry {
             response_bytes: _,
             protocol_version: _,
             run_id: _,
+            // How serious what was found is, never what: a member's own.
+            finding: _,
+            rule_finding: _,
+            // Whether it ran in a sandbox: how, not what was said.
             attestation: _,
         } = &mut self;
         *resource_uri = None;
@@ -345,6 +411,10 @@ impl WithoutContent for WebAuditLogEntry {
     fn without_content(mut self) -> Self {
         let WebAuditLogEntry {
             run_id: _,
+            // How serious what was found is, never what: a member's own.
+            finding: _,
+            rule_finding: _,
+            // Whether it ran in a sandbox: how, not what was said.
             attestation: _,
             // CONTENT — withheld.
             // The search query or the URL fetched.
@@ -442,6 +512,10 @@ impl WithoutContent for A2aAuditLogEntry {
             response_bytes: _,
             protocol_version: _,
             run_id: _,
+            // How serious what was found is, never what: a member's own.
+            finding: _,
+            rule_finding: _,
+            // Whether it ran in a sandbox: how, not what was said.
             attestation: _,
         } = &mut self;
         *error_detail = None;
@@ -459,6 +533,10 @@ impl WithoutContent for AuditLogRow {
     fn without_content(self) -> Self {
         match self {
             AuditLogRow::Llm { entry } => AuditLogRow::Llm { entry: Box::new(entry.without_content()) },
+            // `experts` is for administrators, and none on a member's row.
+            AuditLogRow::Decision { entry, experts: _ } => {
+                AuditLogRow::Decision { entry: Box::new(entry.without_content()), experts: Vec::new() }
+            }
             AuditLogRow::Mcp { entry } => AuditLogRow::Mcp { entry: Box::new(entry.without_content()) },
             AuditLogRow::Web { entry } => AuditLogRow::Web { entry: Box::new(entry.without_content()) },
             AuditLogRow::A2a { entry } => AuditLogRow::A2a { entry: Box::new(entry.without_content()) },
@@ -475,16 +553,81 @@ impl<T: WithoutContent> WithoutContent for Vec<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use streamscope_core::audit::AlertLevel;
+    use streamscope_core::audit::Signal;
 
+    use crate::routes::audit::Found;
+
+    /// What an expert read reaches no member, in a call's details or in the
+    /// conversation; what the guardrail itself found does.
     #[test]
-    fn a_member_never_receives_a_session_alert_badge_and_keeps_every_other_badge() {
-        let mut badges = vec![
-            AuditBadge::SessionAlert { experts: vec!["anomaly".into()], level: AlertLevel::Major },
-            AuditBadge::Catchall,
-        ];
-        drop_session_alert(&mut badges);
-        assert_eq!(badges, vec![AuditBadge::Catchall]);
+    fn a_member_is_shown_no_expert_reading() {
+        let steps = |experts: &[Option<&str>]| -> serde_json::Value {
+            experts
+                .iter()
+                .map(|expert| {
+                    serde_json::json!({
+                        "tool_use_id": "", "name": "guardrail", "expert": expert, "phase": "request",
+                        "target": "t", "outcome": "flagged",
+                    })
+                })
+                .collect()
+        };
+        let names = |steps: &[GuardrailStepDiff]| steps.iter().map(|s| s.expert.clone()).collect::<Vec<_>>();
+
+        let diff = serde_json::json!({
+            "guardrail_steps": steps(&[Some("Legal")]),
+            "inbound_guardrail_steps": steps(&[None, Some("Legal")]),
+        });
+        let mut diff: Option<sqlx::types::Json<TransformDiff>> = Some(sqlx::types::Json(serde_json::from_value(diff).unwrap()));
+        assert_eq!(names(diff.as_ref().unwrap().inbound_guardrail_steps.as_ref().unwrap()), [None, Some("Legal".into())]);
+        drop_experts_of(&mut diff);
+        let diff = diff.unwrap().0;
+        assert!(diff.guardrail_steps.is_none(), "a list left empty is absent, as one never written");
+        assert_eq!(names(&diff.inbound_guardrail_steps.unwrap()), [None]);
+
+        let mut events = Some(vec![ConversationEvent::Message {
+            role: "user".into(),
+            content: "hello".into(),
+            client_text: None,
+            thinking: None,
+            turn: 1,
+            is_new: true,
+            is_from_history: false,
+            metadata: None,
+            raw: None,
+            citations: Vec::new(),
+            guardrails: serde_json::from_value(steps(&[Some("Legal"), None])).unwrap(),
+        }]);
+        drop_experts_from(&mut events);
+        assert_eq!(names(events.unwrap()[0].guardrail_copies().own.unwrap()), [None]);
+
+        // A call carries them twice: on itself, and in its own record.
+        let of_call = || steps(&[Some("Legal"), None]);
+        let mut call = Some(vec![ConversationEvent::McpCall {
+            request_id: uuid::Uuid::nil(),
+            timestamp: String::new(),
+            method: "tools/call".into(),
+            tool_id: None,
+            prompt_id: None,
+            resource_uri: None,
+            program_request_id: None,
+            virtual_server_slug: None,
+            upstream_server_name: None,
+            status_code: None,
+            error_code: None,
+            error_message: None,
+            latency_ms: None,
+            transform_diff: Some(serde_json::from_value(serde_json::json!({ "guardrail_steps": of_call() })).unwrap()),
+            params: None,
+            result: None,
+            blocked: None,
+            guardrails: serde_json::from_value(of_call()).unwrap(),
+            turn: 1,
+        }]);
+        assert!(serde_json::to_string(&call).unwrap().matches("Legal").count() == 2, "control");
+        drop_experts_from(&mut call);
+        let told = serde_json::to_string(&call).unwrap();
+        assert!(!told.contains("Legal") && told.matches("\"flagged\"").count() == 2, "{told}");
     }
 
     /// A row that records whether it was viewed as a member.
@@ -549,7 +692,9 @@ mod tests {
                                 "output_structured": { "text": SECRET } }),
         )
         .unwrap();
-        let entry = AuditLogEntry {
+        let mut asked = media_call.clone();
+        asked.endpoint = streamscope_core::api::domain_request::DomainMediaEndpoint::Decision;
+        let row = |media_call| AuditLogEntry {
             request_id: uuid::Uuid::from_u128(1),
             timestamp: chrono::DateTime::UNIX_EPOCH,
             user_id: uuid::Uuid::from_u128(2),
@@ -560,6 +705,8 @@ mod tests {
             user_agent: Some("agent/1".into()),
             detection_method: Some("header".into()),
             run_id: None,
+            finding: Some(Found(Signal { level: streamscope_core::audit::FindingLevel::Major, blocked: true })),
+            rule_finding: None,
             attestation: None,
             client_ip: None,
             end_user: None,
@@ -589,8 +736,6 @@ mod tests {
             latency_ttft_ms: 7,
             latency_total_ms: 9,
             badges: blocked_badges(),
-            session_alert_level: None,
-            session_alert_axis: None,
             pipeline_path: None,
             catchall_path: None,
             catchall_method: None,
@@ -606,7 +751,7 @@ mod tests {
                 media_type: "image/png".into(),
                 size_bytes: 1,
             }])),
-            transform_diff: Some(sqlx::types::Json(transform_diff)),
+            transform_diff: Some(sqlx::types::Json(transform_diff.clone())),
             user_email: Some("member@example.test".into()),
             upstream_server_name: Some("server".into()),
             endpoint_url: None,
@@ -616,7 +761,27 @@ mod tests {
             key_name: Some("key".into()),
             key_prefix: Some("sk-abc".into()),
         };
-        let json = sent(AuditLogRow::Llm { entry: Box::new(entry) });
+        // A decision holds the text it was asked about: withheld the same way,
+        // and still named as one.
+        let said = || crate::audit_store::expert_results::DecisionExpert {
+            expert_id: uuid::Uuid::from_u128(12),
+            expert: "Legal".into(),
+            place: "user_messages".into(),
+            tool: None,
+            result: crate::audit_store::expert_results::ExpertVerdict::Flagged,
+            probability: Some(0.9),
+            flag_from: 0.5,
+        };
+        let decision = || AuditLogRow::Decision { entry: Box::new(row(asked.clone())), experts: vec![said()] };
+        // An administrator's row names who asked; no member's does, with content or without.
+        assert_eq!(serde_json::to_value(decision()).unwrap()["experts"][0]["expert"], "Legal");
+        assert_eq!(serde_json::to_value(decision().for_member()).unwrap()["experts"], serde_json::json!([]));
+        assert_eq!(serde_json::to_value(decision().without_content()).unwrap()["experts"], serde_json::json!([]));
+        let json = sent(decision());
+        absent_or_null(&json, &["error_detail", "media_call", "chat_media_summary", "transform_diff"]);
+        assert_eq!(json["kind"], "decision");
+
+        let json = sent(AuditLogRow::of_model_call(row(media_call)));
         absent_or_null(&json, &["error_detail", "media_call", "chat_media_summary", "transform_diff"]);
         assert_badges(&json);
         // The metadata is as it was.
@@ -642,6 +807,8 @@ mod tests {
     fn an_mcp_row_without_content_keeps_the_tool_called_and_carries_none_of_its_arguments() {
         let entry = McpAuditLogEntry {
             run_id: None,
+            finding: Some(Found(Signal { level: streamscope_core::audit::FindingLevel::Major, blocked: true })),
+            rule_finding: None,
             attestation: None,
             request_id: uuid::Uuid::from_u128(1),
             timestamp: chrono::DateTime::UNIX_EPOCH,
@@ -698,6 +865,8 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "injected_system_prompt": SECRET })).unwrap();
         let entry = WebAuditLogEntry {
             run_id: None,
+            finding: Some(Found(Signal { level: streamscope_core::audit::FindingLevel::Major, blocked: true })),
+            rule_finding: None,
             attestation: None,
             request_id: uuid::Uuid::from_u128(1),
             timestamp: chrono::DateTime::UNIX_EPOCH,
@@ -756,6 +925,8 @@ mod tests {
     fn an_a2a_row_without_content_keeps_the_agent_and_carries_no_message_or_reply() {
         let entry = A2aAuditLogEntry {
             run_id: None,
+            finding: Some(Found(Signal { level: streamscope_core::audit::FindingLevel::Major, blocked: true })),
+            rule_finding: None,
             attestation: None,
             request_id: uuid::Uuid::from_u128(1),
             timestamp: chrono::DateTime::UNIX_EPOCH,
