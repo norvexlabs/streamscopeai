@@ -86,7 +86,7 @@ impl AlertLevel {
     }
 }
 
-/// What the inline injection guardrail did with a flagged verdict.
+/// What the guardrail did with what a detector found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum GuardrailAction {
@@ -395,7 +395,7 @@ pub enum AuditBadge {
     /// `withheld`.
     WebSubstitutionWithheld,
 
-    /// The inline injection guardrail scanned untrusted fetched/searched
+    /// The guardrail read untrusted fetched/searched
     /// content and flagged at least one item. `action=flag` in observe mode
     /// (content untouched, the would-have-blocked signal); `action=block` in
     /// enforce (content stripped to a placeholder). `categories` lists the
@@ -408,6 +408,10 @@ pub enum AuditBadge {
         categories: Vec<crate::guardrail::GuardrailCategory>,
         max_confidence: f32,
         action: GuardrailAction,
+        /// How serious the profile says it is, the worst of several; `None` on a
+        /// row of a release before profiles said it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<super::FindingLevel>,
     },
 
     /// The request carried a text whose finding another row of this user
@@ -421,6 +425,8 @@ pub enum AuditBadge {
         /// call that brought it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         described: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<super::FindingLevel>,
     },
 
     /// The guardrail detector errored (timeout / transport / parse) and the
@@ -683,6 +689,13 @@ impl std::str::FromStr for AuditBadgeCode {
 }
 
 impl AuditBadge {
+    /// Say how serious the finding is, on a badge that is one.
+    pub(crate) fn set_level(&mut self, of: super::FindingLevel) {
+        if let Self::Guardrail { level, .. } | Self::GuardrailRepeat { level, .. } = self {
+            *level = Some(of);
+        }
+    }
+
     /// Stable wire `code` string for filtering/queries.
     pub fn code(&self) -> &'static str {
         self.badge_code().as_str()
@@ -758,6 +771,28 @@ impl AuditBadge {
     }
 }
 
+/// What one guardrail badge sums up: the distinct categories, the highest
+/// confidence among them, the most serious level.
+#[derive(Debug, Default, Clone)]
+struct HeldFinding {
+    categories: Vec<crate::guardrail::GuardrailCategory>,
+    max_confidence: f32,
+    level: Option<super::FindingLevel>,
+}
+
+impl HeldFinding {
+    fn fold(held: &mut Option<Self>, found: Self) {
+        let held = held.get_or_insert_with(Self::default);
+        for category in found.categories {
+            if !held.categories.contains(&category) {
+                held.categories.push(category);
+            }
+        }
+        held.max_confidence = held.max_confidence.max(found.max_confidence);
+        held.level = held.level.max(found.level);
+    }
+}
+
 /// Helper that aggregates badges as the pipeline runs, deduping repeat
 /// emissions and rolling up per-tool / per-program detail into a single
 /// variant per category.
@@ -829,16 +864,16 @@ pub struct BadgeBuilder {
     /// What the guardrail stopped, and apart from it what it only recorded: the
     /// distinct categories of each, with the highest confidence among them. The
     /// two are never one badge, whose action would be said of both.
-    guardrail_blocked: Option<(Vec<crate::guardrail::GuardrailCategory>, f32)>,
-    guardrail_flagged: Option<(Vec<crate::guardrail::GuardrailCategory>, f32)>,
+    guardrail_blocked: Option<HeldFinding>,
+    guardrail_flagged: Option<HeldFinding>,
     /// Why a detector failed on this row: the first reason, that of a text that
     /// was withheld for it before any other.
     guardrail_error: Option<String>,
     guardrail_error_withheld: bool,
-    guardrail_repeat: Option<(Vec<crate::guardrail::GuardrailCategory>, f32)>,
+    guardrail_repeat: Option<HeldFinding>,
     /// The same, of tools' descriptions: a badge of its own, as one was withheld
     /// and the other only flagged.
-    guardrail_repeat_described: Option<(Vec<crate::guardrail::GuardrailCategory>, f32)>,
+    guardrail_repeat_described: Option<HeldFinding>,
     /// How the response cache served this row — a hit, or an observe-mode
     /// would-be hit. At most one per row (a served hit never also observes).
     cache_serve: Option<AuditBadge>,
@@ -1071,18 +1106,14 @@ impl BadgeBuilder {
             AuditBadge::WebSubstitutionWithheld => {
                 self.web_search_substitution_withheld = true;
             }
-            AuditBadge::Guardrail {
-                categories,
-                max_confidence,
-                action,
-            } => {
-                self.add_guardrail(categories, max_confidence, action);
+            AuditBadge::Guardrail { categories, max_confidence, action, level } => {
+                self.add_guardrail(HeldFinding { categories, max_confidence, level }, action);
             }
             AuditBadge::GuardrailError { reason, withheld } => {
                 self.add_guardrail_error(reason, withheld);
             }
-            AuditBadge::GuardrailRepeat { categories, max_confidence, described } => {
-                self.add_guardrail_repeat(categories, max_confidence, described);
+            AuditBadge::GuardrailRepeat { categories, max_confidence, described, level } => {
+                self.add_guardrail_repeat(HeldFinding { categories, max_confidence, level }, described);
             }
             b @ (AuditBadge::CacheHit { .. } | AuditBadge::CacheObserveHit { .. }) => {
                 self.cache_serve = Some(b);
@@ -1297,45 +1328,20 @@ impl BadgeBuilder {
         self.llm_synthetic_sampling = true;
     }
 
-    /// Record a flagged guardrail verdict among those of the same action: union the
-    /// categories, raise the max confidence.
-    pub fn add_guardrail(
-        &mut self,
-        categories: Vec<crate::guardrail::GuardrailCategory>,
-        max_confidence: f32,
-        action: GuardrailAction,
-    ) {
+    /// Record a flagged guardrail verdict among those of the same action.
+    fn add_guardrail(&mut self, found: HeldFinding, action: GuardrailAction) {
         let held = match action {
             GuardrailAction::Block => &mut self.guardrail_blocked,
             GuardrailAction::Flag => &mut self.guardrail_flagged,
         };
-        Self::fold_guardrail(held, categories, max_confidence);
+        HeldFinding::fold(held, found);
     }
 
-    fn fold_guardrail(
-        held: &mut Option<(Vec<crate::guardrail::GuardrailCategory>, f32)>,
-        categories: Vec<crate::guardrail::GuardrailCategory>,
-        max_confidence: f32,
-    ) {
-        let (held, max) = held.get_or_insert_with(Default::default);
-        for c in categories {
-            if !held.contains(&c) {
-                held.push(c);
-            }
-        }
-        *max = max.max(max_confidence);
-    }
-
-    /// Record findings another row already holds: categories union, the highest
-    /// confidence, those of tools' descriptions (`described`) apart.
-    pub fn add_guardrail_repeat(
-        &mut self,
-        categories: Vec<crate::guardrail::GuardrailCategory>,
-        max_confidence: f32,
-        described: bool,
-    ) {
+    /// Record findings another row already holds, those of tools' descriptions
+    /// (`described`) apart.
+    fn add_guardrail_repeat(&mut self, found: HeldFinding, described: bool) {
         let repeat = if described { &mut self.guardrail_repeat_described } else { &mut self.guardrail_repeat };
-        Self::fold_guardrail(repeat, categories, max_confidence);
+        HeldFinding::fold(repeat, found);
     }
 
     /// Record a guardrail detector error: the first reason is kept, that of a text
@@ -1500,15 +1506,15 @@ impl BadgeBuilder {
             self.web_search_substitution_withheld = true;
         }
         for (held, action) in [(other.guardrail_blocked, GuardrailAction::Block), (other.guardrail_flagged, GuardrailAction::Flag)] {
-            if let Some((categories, max_confidence)) = held {
-                self.add_guardrail(categories, max_confidence, action);
+            if let Some(found) = held {
+                self.add_guardrail(found, action);
             }
         }
-        if let Some((categories, max_confidence)) = other.guardrail_repeat {
-            self.add_guardrail_repeat(categories, max_confidence, false);
+        if let Some(found) = other.guardrail_repeat {
+            self.add_guardrail_repeat(found, false);
         }
-        if let Some((categories, max_confidence)) = other.guardrail_repeat_described {
-            self.add_guardrail_repeat(categories, max_confidence, true);
+        if let Some(found) = other.guardrail_repeat_described {
+            self.add_guardrail_repeat(found, true);
         }
         if let Some(reason) = other.guardrail_error {
             self.add_guardrail_error(reason, other.guardrail_error_withheld);
@@ -1766,18 +1772,18 @@ impl BadgeBuilder {
             out.push(AuditBadge::WebSubstitutionWithheld);
         }
         for (held, action) in [(self.guardrail_blocked, GuardrailAction::Block), (self.guardrail_flagged, GuardrailAction::Flag)] {
-            if let Some((categories, max_confidence)) = held {
-                out.push(AuditBadge::Guardrail { categories, max_confidence, action });
+            if let Some(HeldFinding { categories, max_confidence, level }) = held {
+                out.push(AuditBadge::Guardrail { categories, max_confidence, action, level });
             }
         }
         if let Some(reason) = self.guardrail_error {
             out.push(AuditBadge::GuardrailError { reason, withheld: self.guardrail_error_withheld });
         }
-        if let Some((categories, max_confidence)) = self.guardrail_repeat {
-            out.push(AuditBadge::GuardrailRepeat { categories, max_confidence, described: false });
+        if let Some(HeldFinding { categories, max_confidence, level }) = self.guardrail_repeat {
+            out.push(AuditBadge::GuardrailRepeat { categories, max_confidence, described: false, level });
         }
-        if let Some((categories, max_confidence)) = self.guardrail_repeat_described {
-            out.push(AuditBadge::GuardrailRepeat { categories, max_confidence, described: true });
+        if let Some(HeldFinding { categories, max_confidence, level }) = self.guardrail_repeat_described {
+            out.push(AuditBadge::GuardrailRepeat { categories, max_confidence, described: true, level });
         }
         if let Some(b) = self.cache_serve {
             out.push(b);
@@ -2251,6 +2257,7 @@ mod tests {
                 categories: vec![crate::guardrail::GuardrailCategory::PromptInjection],
                 max_confidence: 0.95,
                 action: GuardrailAction::Flag,
+                level: None,
             },
             AuditBadge::GuardrailError {
                 reason: "timeout".into(),
@@ -2260,6 +2267,7 @@ mod tests {
                 categories: vec![crate::guardrail::GuardrailCategory::PromptInjection],
                 max_confidence: 0.95,
                 described: false,
+                level: Some(crate::audit::FindingLevel::Major),
             },
             AuditBadge::CacheHit {
                 avoided_cost: 0.0012,
@@ -2495,17 +2503,19 @@ mod tests {
     #[test]
     fn what_was_stopped_and_what_was_only_recorded_are_two_badges() {
         use crate::guardrail::GuardrailCategory::{Jailbreak, Pii, PromptInjection};
-        let badge = |categories, max_confidence, action| AuditBadge::Guardrail { categories, max_confidence, action };
+        let badge = |categories, max_confidence, action, level| AuditBadge::Guardrail { categories, max_confidence, action, level };
+        let held = |categories: &[_], max_confidence, level| HeldFinding { categories: categories.to_vec(), max_confidence, level };
+        let (minor, major) = (Some(crate::audit::FindingLevel::Minor), Some(crate::audit::FindingLevel::Major));
         let mut b = BadgeBuilder::new();
-        b.add_guardrail(vec![PromptInjection], 0.91, GuardrailAction::Flag);
-        b.add_guardrail(vec![Pii], 0.97, GuardrailAction::Block);
+        b.add_guardrail(held(&[PromptInjection], 0.91, major), GuardrailAction::Flag);
+        b.add_guardrail(held(&[Pii], 0.97, minor), GuardrailAction::Block);
         // The same again, less sure of it.
-        b.add_guardrail(vec![PromptInjection, Jailbreak], 0.50, GuardrailAction::Flag);
+        b.add_guardrail(held(&[PromptInjection, Jailbreak], 0.50, minor), GuardrailAction::Flag);
         // Stopped in one text and let through in another: both are said.
-        b.add_guardrail(vec![PromptInjection], 0.99, GuardrailAction::Block);
+        b.add_guardrail(held(&[PromptInjection], 0.99, None), GuardrailAction::Block);
         let both = vec![
-            badge(vec![Pii, PromptInjection], 0.99, GuardrailAction::Block),
-            badge(vec![PromptInjection, Jailbreak], 0.91, GuardrailAction::Flag),
+            badge(vec![Pii, PromptInjection], 0.99, GuardrailAction::Block, minor),
+            badge(vec![PromptInjection, Jailbreak], 0.91, GuardrailAction::Flag, major),
         ];
         let out = b.finish();
         assert_eq!(out, both);
@@ -2541,7 +2551,7 @@ mod tests {
     #[test]
     fn a_description_that_comes_back_is_a_badge_apart() {
         use crate::guardrail::GuardrailCategory::PromptInjection;
-        let repeat = |max_confidence, described| AuditBadge::GuardrailRepeat { categories: vec![PromptInjection], max_confidence, described };
+        let repeat = |max_confidence, described| AuditBadge::GuardrailRepeat { categories: vec![PromptInjection], max_confidence, described, level: None };
         let mut b = BadgeBuilder::new();
         for badge in [repeat(0.91, true), repeat(0.92, false), repeat(0.97, true)] {
             b.add(badge);
@@ -2637,12 +2647,12 @@ mod tests {
             web_search_substitution_mixed_pending_splice_failed_count: 8,
             web_replay_folded_count: 9,
             web_search_substitution_withheld: true,
-            guardrail_blocked: Some((vec![crate::guardrail::GuardrailCategory::PromptInjection], 0.9)),
-            guardrail_flagged: Some((vec![crate::guardrail::GuardrailCategory::Pii], 0.7)),
+            guardrail_blocked: Some(HeldFinding { categories: vec![crate::guardrail::GuardrailCategory::PromptInjection], max_confidence: 0.9, level: None }),
+            guardrail_flagged: Some(HeldFinding { categories: vec![crate::guardrail::GuardrailCategory::Pii], max_confidence: 0.7, level: None }),
             guardrail_error: Some("detector down".into()),
             guardrail_error_withheld: true,
-            guardrail_repeat: Some((vec![crate::guardrail::GuardrailCategory::PromptInjection], 0.9)),
-            guardrail_repeat_described: Some((vec![crate::guardrail::GuardrailCategory::PromptInjection], 0.8)),
+            guardrail_repeat: Some(HeldFinding { categories: vec![crate::guardrail::GuardrailCategory::PromptInjection], max_confidence: 0.9, level: None }),
+            guardrail_repeat_described: Some(HeldFinding { categories: vec![crate::guardrail::GuardrailCategory::PromptInjection], max_confidence: 0.8, level: None }),
             cache_serve: Some(AuditBadge::CacheHit {
                 age_seconds: 12,
                 avoided_cost: 0.5,

@@ -661,8 +661,8 @@ pub struct Screening {
     /// keeping one would let the later finding erase the earlier one's record.
     policy: Vec<(&'static str, streamscope_core::config::tool_rules::RiskResult)>,
     guardrail_steps: Vec<streamscope_core::proxy::content::GuardrailStepDiff>,
-    /// What each expert said of each text it read, on either phase.
-    experts: streamscope_core::guardrail::ExpertResults,
+    /// What each detector said of each text it read, on either phase.
+    results: streamscope_core::guardrail::DetectorResults,
 }
 
 impl Screening {
@@ -718,7 +718,7 @@ impl Screening {
     }
 }
 
-/// Whose texts the guardrail reads, and who asks the experts about them.
+/// Whose texts the guardrail reads, and who asks the questions about them.
 fn reader(app: &Arc<AppState>, identity: &A2aIdentity) -> streamscope_core::guardrail::Reader {
     streamscope_core::proxy::decide::reader(app, &identity.config, identity.workspace_id, identity.tenant_id, identity.user.user_id)
 }
@@ -832,7 +832,7 @@ async fn screen_request(
     rewritten |= outcome.modified;
     screening.badges.extend(outcome.badges);
     screening.guardrail_steps.extend(outcome.steps);
-    screening.experts.join(reader.results());
+    screening.results.join(reader.results());
 
     if rewritten {
         for slot in &slots {
@@ -884,16 +884,17 @@ async fn screen_reply_slots(
     // report the emptiest possible scan as the cleanest one.
     if truncated && (response_rules_apply || guardrail::screens_reply(guardrail)) {
         let checks = guardrail.reads(Checkpoint::AgentContent);
-        // The marker is the tool policy's and a detector's; an expert's own result
+        // The marker is the tool policy's and a classifier's; a question's own result
         // says the same of it.
-        let detects = checks.iter().any(|check| check.expert().is_none()) || guardrail.pii(Checkpoint::AgentContent).is_some();
+        let pii = guardrail.pii(Checkpoint::AgentContent);
+        let detects = checks.iter().any(|check| check.question().is_none()) || pii.is_some();
         if response_rules_apply || detects {
             let outcome = guardrail::incomplete_capture(agent_slug);
             screening.badges.extend(outcome.badges);
             screening.guardrail_steps.extend(outcome.steps);
         }
-        let unread = checks.into_iter().filter_map(|check| check.observed().unread(Unchecked::Incomplete));
-        unread.for_each(|result| screening.experts.add(result));
+        checks.iter().for_each(|check| screening.results.add(check.observed().unread(Unchecked::Incomplete)));
+        pii.iter().for_each(|check| screening.results.add(check.unread(Unchecked::Incomplete)));
     }
     if slots.is_empty() && texts.is_empty() {
         return None;
@@ -946,7 +947,7 @@ async fn screen_reply_slots(
     rewritten |= outcome.modified;
     screening.badges.extend(outcome.badges);
     screening.guardrail_steps.extend(outcome.steps);
-    screening.experts.join(reader.results());
+    screening.results.join(reader.results());
 
     rewritten.then_some(ScreenedReply { slots, texts })
 }
@@ -1408,7 +1409,7 @@ async fn stream_response(
         record.params = Some(params);
         record.badges = screening.badges.clone();
         record.transform_diff = screening.transform_diff();
-        record.expert_results = screening.experts.clone();
+        record.detector_results = screening.results.clone();
         record.a2a_context_id = capture.context_id;
         record.a2a_task_id = capture.task_id;
         record.task_state = capture.task_state;
@@ -1497,7 +1498,7 @@ impl AuditDraft<'_> {
             protocol_version: Some(SUPPORTED_VERSION.to_string()),
             badges: self.screening.badges.clone(),
             transform_diff: self.screening.transform_diff(),
-            expert_results: self.screening.experts.clone(),
+            detector_results: self.screening.results.clone(),
         }
     }
 

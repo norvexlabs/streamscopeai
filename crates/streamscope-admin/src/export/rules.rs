@@ -63,7 +63,7 @@ impl ExportTrigger {
         matches!(self, Self::Alert { .. } | Self::Guardrail { .. } | Self::ToolBlocked {})
     }
 
-    /// Whether an alert of `level` raised by the expert of `axis` is one it
+    /// Whether an alert of `level` raised by the expert, or the question of the guardrail, named `axis` is one it
     /// sends on. One an administrator raised has no axis: a rule for named
     /// experts leaves it out.
     pub fn on_alert(&self, axis: Option<&str>, level: AlertLevel) -> bool {
@@ -78,8 +78,8 @@ impl ExportTrigger {
     /// Whether `found` is one it sends on.
     pub(crate) fn on_finding(&self, found: &Finding) -> bool {
         match (self, found) {
-            (Self::Guardrail { categories, blocked_only }, Finding::Guardrail { category, blocked }) => {
-                (*blocked || !blocked_only) && (categories.is_empty() || categories.contains(category))
+            (Self::Guardrail { categories, blocked_only }, Finding::Guardrail { category, signal }) => {
+                (signal.blocked || !blocked_only) && (categories.is_empty() || categories.contains(category))
             }
             (Self::ToolBlocked {}, Finding::ToolBlocked) => true,
             (Self::Alert { .. }, Finding::Expert { axis, signal }) => self.on_alert(Some(axis), signal.level.into()),

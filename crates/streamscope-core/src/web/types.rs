@@ -1167,7 +1167,7 @@ mod tests {
     #[test]
     fn every_short_field_is_inside_the_scan_window_of_a_long_page() {
         use crate::guardrail::settings::fixture;
-        let windows = fixture::at("http://c.test").config(0.9).max_windows_content;
+        let windows = fixture::at("http://c.test").config().max_windows_content;
         let r = untrusted_page(format!("{}BODY_TAIL", "lorem ipsum ".repeat(50_000)));
         let c = r.classifiable();
         let scanned = crate::guardrail::classifier::windows(&c, windows, crate::guardrail::WindowPlan::MODERATIONS).concat();

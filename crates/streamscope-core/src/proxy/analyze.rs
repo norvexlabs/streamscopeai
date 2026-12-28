@@ -33,7 +33,7 @@ use crate::audit::{BadgeBuilder, Signal};
 use crate::audit::badge::{AuditBadge, GuardrailAction};
 use crate::auth;
 use crate::error::AppError;
-use crate::guardrail::{ExpertResult, GuardrailCategory};
+use crate::guardrail::{DetectorKind, DetectorResult, GuardrailCategory};
 use crate::middleware::attribution;
 use crate::pipeline::TransformFlags;
 use crate::proxy::content::{self, GuardrailStepDiff};
@@ -249,7 +249,7 @@ pub struct VerdictOutcome {
 ///   set, as for a finding: the original still holds that text.
 pub fn derive_verdict(
     badges: &[AuditBadge],
-    experts: &[ExpertResult],
+    results: &[DetectorResult],
     steps: &[GuardrailStepDiff],
     modified: bool,
     hard_block: bool,
@@ -261,28 +261,30 @@ pub fn derive_verdict(
             categories,
             max_confidence,
             action,
+            ..
         } => Some((categories, *max_confidence, *action)),
         _ => None,
     });
     // One another row reported before is still in what this request carries: a
     // tool's description as withheld as the first time, a tool's result flagged.
     let repeats = badges.iter().filter_map(|b| match b {
-        AuditBadge::GuardrailRepeat { categories, max_confidence, described } => {
+        AuditBadge::GuardrailRepeat { categories, max_confidence, described, .. } => {
             let action = if *described { GuardrailAction::Block } else { GuardrailAction::Flag };
             Some((categories, *max_confidence, action))
         }
         _ => None,
     });
     let unread = badges.iter().any(|b| matches!(b, AuditBadge::GuardrailError { withheld: true, .. }))
-        || experts.iter().any(|r| !r.flagged && Signal::of_expert(r).is_some_and(|signal| signal.blocked));
-    // What an expert found is a finding of the caller's policy.
+        || results.iter().any(|r| !r.flagged && Signal::of_result(r).is_some_and(|signal| signal.blocked));
+    // What a question found is a finding of the caller's policy; what another
+    // detector found has its badge.
     let policy = vec![GuardrailCategory::Policy];
-    let experts = experts.iter().filter(|r| r.flagged).map(|r| {
-        let blocked = Signal::of_expert(r).is_some_and(|signal| signal.blocked);
+    let questions = results.iter().filter(|r| r.flagged && r.detector_kind == DetectorKind::Question).map(|r| {
+        let blocked = Signal::of_result(r).is_some_and(|signal| signal.blocked);
         (&policy, r.probability.unwrap_or_default(), if blocked { GuardrailAction::Block } else { GuardrailAction::Flag })
     });
     // The strongest action; of two alike, a detector's own finding.
-    let guardrail = guardrail.chain(repeats).chain(experts).reduce(|held, next| {
+    let guardrail = guardrail.chain(repeats).chain(questions).reduce(|held, next| {
         if next.2 == GuardrailAction::Block && held.2 != GuardrailAction::Block { next } else { held }
     });
 
@@ -714,7 +716,7 @@ async fn analyze_request(
             record.provider = "inline-ai".to_string();
             record.api_version = envelope.protocol;
             record.pipeline_path = Some("analyze".to_string());
-            record.expert_results = reader.results().clone();
+            record.detector_results = reader.results().clone();
             crate::pipeline::inbound_scan::add_badges(&mut record, failed.badges);
             send_audit(&state.audit_tx, record, &request_id.to_string()).await;
             return Err(e);
@@ -1184,6 +1186,7 @@ mod tests {
             categories: vec![GuardrailCategory::PromptInjection],
             max_confidence: confidence,
             action,
+            level: None,
         }
     }
 
@@ -1199,6 +1202,7 @@ mod tests {
             category,
             confidence,
             outcome: crate::proxy::content::GuardrailStepOutcome::Flagged,
+            level: None,
             error: None,
             repeat: false,
             found_at: None,
@@ -1240,6 +1244,7 @@ mod tests {
             categories: vec![GuardrailCategory::PromptInjection, GuardrailCategory::Jailbreak],
             max_confidence: 0.97,
             action: GuardrailAction::Block,
+            level: None,
         }];
         let steps = vec![step(Some(GuardrailCategory::Jailbreak), Some(0.97))];
         let out = derive_verdict(&badges, &[], &steps, true, true);
@@ -1253,25 +1258,23 @@ mod tests {
 
     #[test]
     fn a_text_withheld_unread_is_a_block_for_a_caller_that_forwards_the_original() {
-        use crate::guardrail::{Checkpoint, Expert, ExpertAction, StoredExpert, Unchecked};
+        use crate::guardrail::{Checkpoint, DetectorAction, Unchecked};
         let failed = |withheld| AuditBadge::GuardrailError { reason: "timeout".into(), withheld };
-        let expert = Expert::open(&StoredExpert {
-            id: uuid::Uuid::nil(), name: "Billing".into(), kind: "noul".into(), instructions: "Is it?".into(), criteria: None,
-            counts: None, flag_from: 0.5, level: Default::default(), model: None,
-        });
-        let unread = |action| ExpertResult { action, ..expert.unread(Checkpoint::UserMessages, Unchecked::Timeout) };
+        let kind = crate::guardrail::CheckKind::Question(uuid::Uuid::nil());
+        let value = crate::guardrail::checks::Check::built_in(kind, Checkpoint::UserMessages);
+        let unread = |action| DetectorResult { action, ..DetectorResult::unread(kind, "Billing".into(), Checkpoint::UserMessages, &value, Unchecked::Timeout) };
         let flagged = guardrail_badge(GuardrailAction::Flag, 0.88);
-        for (badges, experts, withheld) in [
+        for (badges, questions, withheld) in [
             (vec![failed(true)], vec![], true),
             (vec![failed(true), flagged], vec![], true),
-            (vec![], vec![unread(ExpertAction::Replaced)], true),
+            (vec![], vec![unread(DetectorAction::Replaced)], true),
             (vec![failed(false)], vec![], false),
-            (vec![], vec![unread(ExpertAction::NotChecked)], false),
+            (vec![], vec![unread(DetectorAction::NotChecked)], false),
         ] {
-            let out = derive_verdict(&badges, &experts, &[], withheld, true);
-            assert_eq!(out.verdict == AnalyzeVerdict::Block, withheld, "{badges:?} {experts:?}");
+            let out = derive_verdict(&badges, &questions, &[], withheld, true);
+            assert_eq!(out.verdict == AnalyzeVerdict::Block, withheld, "{badges:?} {questions:?}");
             // Given what is left to forward, it is flagged at most.
-            assert_ne!(derive_verdict(&badges, &experts, &[], withheld, false).verdict, AnalyzeVerdict::Block);
+            assert_ne!(derive_verdict(&badges, &questions, &[], withheld, false).verdict, AnalyzeVerdict::Block);
         }
     }
 
@@ -1296,6 +1299,7 @@ mod tests {
             categories: vec![GuardrailCategory::PromptInjection, GuardrailCategory::Pii],
             max_confidence: 0.95,
             action: GuardrailAction::Flag,
+            level: None,
         }];
         let steps = vec![
             step(Some(GuardrailCategory::PromptInjection), Some(0.60)),
@@ -1307,7 +1311,7 @@ mod tests {
 
     #[test]
     fn a_block_names_what_was_stopped_never_what_was_only_recorded() {
-        let badge = |category, max_confidence, action| AuditBadge::Guardrail { categories: vec![category], max_confidence, action };
+        let badge = |category, max_confidence, action| AuditBadge::Guardrail { categories: vec![category], max_confidence, action, level: None };
         let badges = [badge(GuardrailCategory::Pii, 0.7, GuardrailAction::Block), badge(GuardrailCategory::PromptInjection, 0.99, GuardrailAction::Flag)];
         let steps = [step(Some(GuardrailCategory::PromptInjection), Some(0.99)), step(Some(GuardrailCategory::Pii), Some(0.7))];
         let out = derive_verdict(&badges, &[], &steps, true, true);
@@ -1317,8 +1321,8 @@ mod tests {
     #[test]
     fn a_withheld_description_blocks_on_every_request() {
         let injection = || vec![crate::guardrail::GuardrailCategory::PromptInjection];
-        let repeat = |described| AuditBadge::GuardrailRepeat { categories: injection(), max_confidence: 0.95, described };
-        let flagged = AuditBadge::Guardrail { categories: injection(), max_confidence: 0.91, action: GuardrailAction::Flag };
+        let repeat = |described| AuditBadge::GuardrailRepeat { categories: injection(), max_confidence: 0.95, described, level: None };
+        let flagged = AuditBadge::Guardrail { categories: injection(), max_confidence: 0.91, action: GuardrailAction::Flag, level: None };
         let verdict = |badges: &[AuditBadge]| derive_verdict(badges, &[], &[], false, true);
         // The first request has the finding, the next ones only its repeat.
         assert_eq!(verdict(&[repeat(true)]).verdict, AnalyzeVerdict::Block);

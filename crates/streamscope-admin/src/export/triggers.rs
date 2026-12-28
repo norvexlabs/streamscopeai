@@ -160,7 +160,7 @@ async fn on_landing(conn: &mut Scoped, tenant_id: Uuid, rules: &TenantRules, ses
 /// One event per finding.
 fn event_of(trigger: &str, found: &Detection, finding: Finding) -> SecurityEvent {
     let (axis, category, signal) = match finding {
-        Finding::Guardrail { category, blocked } => (None, Some(category), Signal { level: FindingLevel::of_category(category), blocked }),
+        Finding::Guardrail { category, signal } => (None, Some(category), signal),
         Finding::ToolBlocked => (None, None, Signal { level: FindingLevel::Major, blocked: true }),
         Finding::Expert { axis, signal } => (Some(axis), None, signal),
     };

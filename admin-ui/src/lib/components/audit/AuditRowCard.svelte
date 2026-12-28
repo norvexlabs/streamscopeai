@@ -12,9 +12,10 @@
   import { formatDuration, formatTokens, formatCost, formatDateTime, formatFinishReason, finishReasonColor, formatTaskState } from '#lib/formatters.js';
   import { errorCategoryColor, failureColor, failureHint, failureLabel, formatErrorCategory, refusalText } from '#lib/failures.js';
   import TagBadge from '#lib/components/TagBadge.svelte';
+  import SandboxTag from '#lib/components/browse/SandboxTag.svelte';
   import SignalBadge from '#lib/components/findings/SignalBadge.svelte';
-  import { scoreText, VERDICTS } from '#lib/expertResults.js';
-  import { readsLabel } from '#lib/expertQuestions.js';
+  import { scoreText, VERDICTS } from '#lib/detectorResults.js';
+  import { checkLabel } from '#lib/guardrailPolicy.js';
   import { ABOVE_COVER, COVER, coverLink } from '#lib/coverLink.js';
   import Badge from '#lib/components/Badge.svelte';
   import ExploreLink from '#lib/components/activity/ExploreLink.svelte';
@@ -124,6 +125,7 @@
       {/if}
     </div>
     <SignalBadge signal={row.finding} />
+    {#if row.run_id}<SandboxTag run={{ run_id: row.run_id, attestation: row.attestation }} />{/if}
     {#if attentionBadges.length > 0}
       <div class="flex items-center gap-1.5 shrink-0">
         {#each attentionBadges as badge (badge.code)}
@@ -161,11 +163,11 @@
   <!-- Body line: kind-specific summary -->
   <div class="px-4 pb-2.5 text-xs text-(--text-secondary) flex items-center gap-2 flex-wrap">
     {#if row.kind === 'decision'}
-      {#each row.experts as said, at (at)}
-        <span class="text-(--text-primary)">{said.expert}</span>
+      {#each row.askers as said, at (at)}
+        <span class="text-(--text-primary)">{said.name}</span>
         <TagBadge color={VERDICTS[said.result].color} class="text-[10px]">{VERDICTS[said.result].label}</TagBadge>
-        {#if said.probability !== null && said.probability !== undefined}<span class="font-mono">{scoreText({ probability: said.probability, flag_from: said.flag_from })}</span>{/if}
-        <span>{said.tool ? `${readsLabel(said.place)}: ${said.tool}` : readsLabel(said.place)}</span>
+        {#if said.probability !== null}<span class="font-mono">{scoreText(said.answer, said.probability, said.flag_from)}</span>{/if}
+        <span>{[said.place === null ? 'Finished session' : checkLabel(said.place), said.tool].filter(Boolean).join(': ')}</span>
         <span>&middot;</span>
       {/each}
     {/if}

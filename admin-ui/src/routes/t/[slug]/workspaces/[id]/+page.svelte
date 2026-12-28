@@ -1133,7 +1133,7 @@
               <BudgetModeToggle bind:mode={pool.value.mode} />
               <p class="text-[10px] text-(--text-secondary) mt-1">{pool.value.mode === 'alert_only' ? 'Over the budget, a notification fires but nothing is refused.' : 'Over the budget, requests are refused.'}</p>
               {#if isAgent}
-                <p class="text-xs text-(--text-secondary) mt-1">Experts that give a score spend this budget. When it refuses requests, they are not asked any more, and each guardrail profile decides what happens without an answer.</p>
+                <p class="text-xs text-(--text-secondary) mt-1">The questions of the experts and of the guardrail spend this budget. When it refuses requests, they are not asked any more, and each guardrail profile decides what happens without an answer.</p>
               {/if}
             </FormField>
             {#if detail?.usage && (poolCaps.daily != null || poolCaps.monthly != null)}

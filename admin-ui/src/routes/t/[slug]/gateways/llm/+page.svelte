@@ -330,6 +330,8 @@
 
   // Servers + Models state
   let servers = $state<ServerResponse[]>([]);
+  const modelServer = $derived(servers.find((s) => s.id === modelModalServerId));
+  const modelServerFormat = $derived(UPSTREAM_FORMATS.find((f) => f.value === modelServer?.upstream_api_format)?.label ?? '');
   const serverOf = (p: DownstreamProvider) => servers.find((s) => s.id === p.upstream_server_id) ?? null;
   // The route destinations: the operator's own servers. A pass-through server
   // holds no key, so it is never where a route (or an override) sends traffic.
@@ -375,7 +377,8 @@
     upstream_model: '',
     context_window: undefined as number | undefined,
     max_output_tokens: undefined as number | undefined,
-    upstream_api_format: 'chat_completions' as string,
+    // '' = the server's.
+    upstream_api_format: '' as string,
     model_type: '' as string,
     enabled: true,
     // Explicit catalog link to inherit from (undefined = auto-match by name).
@@ -1241,6 +1244,7 @@
           supports_pdf_input: m.supports_pdf_input ?? undefined,
           supports_response_schema: m.supports_response_schema ?? undefined,
           supports_system_messages: m.supports_system_messages ?? undefined,
+          upstream_api_format: m.decision_model ? 'systemone' : undefined,
           // The discovered price list travels as one value — prices and the
           // currency they are quoted in are one provider's quote.
           rates: m.rates ?? undefined,
@@ -1324,7 +1328,7 @@
       upstream_model: model.upstream_model,
       context_window: model.context_window ?? undefined,
       max_output_tokens: model.max_output_tokens ?? undefined,
-      upstream_api_format: model.upstream_api_format || 'chat_completions',
+      upstream_api_format: model.own_api_format ?? '',
       model_type: model.model_type || '',
       enabled: model.enabled,
       catalog_model_id: model.catalog_model_id ?? undefined,
@@ -1352,7 +1356,7 @@
     modelPricingOpen = ratesAreEmpty(model.resolved_rates);
     syncSelectedCatalog();
     modelOrig = {};
-    for (const f of [...MODEL_CAP_FIELDS, 'context_window', 'max_output_tokens'] as const) {
+    for (const f of [...MODEL_CAP_FIELDS, 'context_window', 'max_output_tokens', 'upstream_api_format'] as const) {
       modelOrig[f] = modelModalForm[f];
     }
     modelError = '';
@@ -1367,7 +1371,7 @@
       upstream_model: '',
       context_window: undefined,
       max_output_tokens: undefined,
-      upstream_api_format: 'chat_completions',
+      upstream_api_format: '',
       model_type: '',
       enabled: true,
       catalog_model_id: undefined,
@@ -1447,7 +1451,10 @@
           params: { path: { id: editingModelData.id } },
           body: {
             ...limits,
-            upstream_api_format: (modelModalForm.upstream_api_format as ModelResponse['upstream_api_format']) || undefined,
+            // '' clears the model's own, and it follows its server again.
+            upstream_api_format: modelModalForm.upstream_api_format === modelOrig.upstream_api_format
+              ? undefined
+              : modelModalForm.upstream_api_format,
             model_type: modelModalForm.model_type || undefined,
             enabled: modelModalForm.enabled,
             // Only a changed link is sent: `null` clears one the model had, an
@@ -1869,6 +1876,9 @@
             <label class="flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-(--bg-elevated) transition-colors cursor-pointer">
               <input type="checkbox" checked={syncSelectedNew.has(model.id)} onchange={() => toggleSyncNew(model.id)} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" />
               <span class="font-mono text-sm text-(--text-primary) flex-1">{model.id}</span>
+              {#if model.decision_model}
+                <span class="text-xs text-(--text-secondary)">Decision model</span>
+              {/if}
               {#if model.context_window}
                 <span class="text-xs text-(--text-secondary)">{(model.context_window / 1000).toFixed(0)}k ctx</span>
               {/if}
@@ -3006,8 +3016,12 @@
         </label>
         <label class="block text-xs text-(--text-secondary)">Upstream Protocol
           <SelectInput bind:value={modelModalForm.upstream_api_format} class="mt-1">
+            <option value="">Same as the server</option>
             {#each UPSTREAM_FORMATS as f}<option value={f.value}>{f.label}</option>{/each}
           </SelectInput>
+          {#if modelModalForm.upstream_api_format === '' && modelServerFormat}
+            <span class="block mt-1">The server uses {modelServerFormat}.</span>
+          {/if}
         </label>
         <label class="block text-xs text-(--text-secondary)">Media Type
           <SelectInput bind:value={modelModalForm.model_type} class="mt-1">

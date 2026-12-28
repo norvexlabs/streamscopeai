@@ -1143,7 +1143,7 @@ pub async fn set_default_profile(
         ProfileKind::Guardrail => Some(super::guardrail::lock_profiles(&mut tx, tenant_id).await?),
         // The experts it takes over keep a model to ask until it holds them.
         ProfileKind::Expert => {
-            super::guardrail::lock_profiles(&mut tx, tenant_id).await?;
+            super::expert_profiles::lock_profiles(&mut tx, tenant_id).await?;
             None
         }
         _ => None,
@@ -1254,9 +1254,8 @@ pub async fn set_default_profile(
     if kind.always_one_whole_profile() {
         super::client_access_profiles::release_assignments(&mut tx, tenant_id, kind, id).await?;
     }
-    // After the Default has changed: the Layered profiles follow the new one.
     let guardrail_after = match kind {
-        ProfileKind::Guardrail => Some(super::guardrail::project_previous_release(&mut tx, tenant_id).await?),
+        ProfileKind::Guardrail => Some(super::guardrail::GuardrailProfiles::load(&mut tx, tenant_id).await?),
         _ => None,
     };
     tx.commit().await.map_err(|e| {

@@ -338,7 +338,7 @@
             <option value="redacted">Redacted</option>
             <option value="args_modified">Args modified</option>
             <option value="would_block">Would block</option>
-            <option value="not_applied">Not applied</option>
+            <option value="not_applied">Would change</option>
           </SelectInput>
         </FilterField>
       {/if}

@@ -22,11 +22,12 @@ const AUDIT_DEFAULT_LIMIT: i64 = 100;
 
 use super::{
     ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery, SpendTotal,
-    BadgeCodes, WorkspaceIds, spend_total,
+    BadgeFilter, WorkspaceIds, spend_total,
 };
 use crate::AdminState;
 use crate::audit_store::AuditScope;
-use crate::audit_store::expert_results::{DecisionExpert, ExpertResultIs};
+use crate::audit_store::detector_results::{DecisionAsker, DetectorResultIs};
+use super::session_answers::ExpertResultIs;
 use crate::audit_store::scope::TurnsView;
 use crate::sql_pattern::search_text;
 use crate::audit_store::asking;
@@ -215,20 +216,12 @@ pub struct AuditQuery {
     /// suppressed. Powers the Dashboard Overview's "Blocked tools" attention
     /// tile click-through. Ignored on MCP / web kinds.
     pub has_blocked: Option<bool>,
-    /// When true, restrict to rows whose `badges` carry a `guardrail` event —
-    /// the injection guardrail found something or could not read all of it. Applies to
-    /// every kind. Powers the Dashboard Overview's guardrail attention tile
-    /// click-through.
-    pub has_guardrail: Option<bool>,
     /// Requests whose most serious finding is of this level. Every kind. A row
     /// from before findings had a level matches none.
     pub level: Option<LevelFilter>,
     /// Requests whose most serious finding was stopped (`true`) or only recorded
     /// (`false`).
     pub blocked: Option<bool>,
-    /// Requests sent from a sandboxed run (`true`), or every other request
-    /// (`false`). Every kind.
-    pub sandboxed: Option<bool>,
     /// Web-side: filter to one dispatch surface. Whitelisted at the handler.
     pub surface: Option<String>,
     /// Web-side: filter to one operation kind. Whitelisted at the handler.
@@ -241,24 +234,25 @@ pub struct AuditQuery {
     /// A2A-side: filter to one `TASK_STATE_*`. Whitelisted at the handler, so an
     /// unknown value can't reach the inline SQL literal.
     pub task_state: Option<String>,
-    /// Rows carrying ANY of these badge codes (comma-separated). An unknown
-    /// code is a 400, never read as no filter. Applies to every `kind`.
+    /// Comma-separated badges: `code` for rows that carry it (of several, ANY),
+    /// `!code` for rows that do not (of several, NONE). `sandbox` is what was sent
+    /// from a sandboxed run. An unknown code is a 400, never read as no filter.
+    /// Applies to every `kind`.
     #[param(value_type = Option<String>)]
-    pub badges: Option<BadgeCodes>,
+    pub badges: Option<BadgeFilter>,
     /// The API key the request authenticated with. Applies to every `kind`.
     pub key_id: Option<Uuid>,
     /// The `ssai run` the request was sent from. Applies to every `kind`.
     pub run_id: Option<Uuid>,
-    /// The requests in which this expert read something while they passed; with
-    /// `kind=decision`, the calls to the model it asked, about finished sessions
-    /// too.
-    pub expert_id: Option<Uuid>,
-    /// The requests in which an expert (`expert_id`, or any) said this:
-    /// `flagged`, `clean`, `checked` (either of the two), or `not_checked`,
-    /// what it could not check. With
-    /// `kind=decision`, the calls to the model that gave it: an expert that
-    /// asked nobody has none.
-    pub expert_result: Option<ExpertResultIs>,
+    /// The requests in which this detector of the guardrail read something; with
+    /// `kind=decision`, the calls it made to a decision model.
+    pub detector_id: Option<Uuid>,
+    /// The requests in which a detector (`detector_id`, or any) said this:
+    /// `flagged`, `blocked` (flagged, and stopped), `clean`, `checked` (`flagged`
+    /// or `clean`), or `not_checked`, what it could not check. With
+    /// `kind=decision`, the calls to the model that gave it: a detector that asked
+    /// nobody has none.
+    pub detector_result: Option<DetectorResultIs>,
     /// LLM-side: what the response cache did — a dashboard's cache figure.
     pub cache: Option<AuditCacheFilter>,
     /// LLM-side: the cache mode the request ran under.
@@ -274,8 +268,6 @@ pub struct AuditQuery {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditCacheFilter {
-    /// Served from the cache.
-    Hit,
     /// Not served from the cache: a miss, an observed hit, a bypass, or a
     /// request on an alias with no cache.
     NotHit,
@@ -288,7 +280,6 @@ impl AuditCacheFilter {
     /// The filter's predicate over `llm_audit` aliased `a`.
     pub fn predicate(self) -> &'static str {
         match self {
-            AuditCacheFilter::Hit => "a.cache_outcome = 'hit'",
             AuditCacheFilter::NotHit => "a.cache_outcome IS DISTINCT FROM 'hit'",
             AuditCacheFilter::LookedUp => "a.cache_mode IS NOT NULL AND a.cache_outcome <> 'bypass'",
         }
@@ -1033,9 +1024,9 @@ pub enum AuditLogRow {
         #[serde(flatten)]
         #[schema(inline)]
         entry: Box<AuditLogEntry>,
-        /// The experts that asked, and what each found. Empty for a call no expert
-        /// made, and always for a portal member.
-        experts: Vec<DecisionExpert>,
+        /// The detectors, or the expert, that asked, and what each found. Empty for
+        /// a call that is of neither, and always for a portal member.
+        askers: Vec<DecisionAsker>,
     },
     Mcp {
         #[serde(flatten)]
@@ -1069,7 +1060,7 @@ impl AuditLogRow {
         use streamscope_core::api::domain_request::DomainMediaEndpoint;
         let entry = Box::new(entry);
         match entry.media_call.as_ref().map(|c| &c.endpoint) {
-            Some(DomainMediaEndpoint::Decision) => Self::Decision { entry, experts: Vec::new() },
+            Some(DomainMediaEndpoint::Decision) => Self::Decision { entry, askers: Vec::new() },
             _ => Self::Llm { entry },
         }
     }
@@ -2226,23 +2217,26 @@ pub struct SessionListQuery {
     /// `turns`, `cost` and `tokens` need a `start` within 31 days of its `end`
     /// (`sort_needs_window`).
     pub sort: Option<SessionSort>,
-    /// Sessions whose LLM turns carried ANY of these badge codes
-    /// (comma-separated). An unknown code is a 400.
+    /// Comma-separated badges: `code` for sessions whose LLM turns carried it (of several, ANY),
+    /// `!code` for those that did not (of several, NONE). `sandbox` is what was sent
+    /// from a sandboxed run. An unknown code is a 400, never read as no filter.
     #[param(value_type = Option<String>)]
-    pub badges: Option<BadgeCodes>,
+    pub badges: Option<BadgeFilter>,
     /// Sessions whose most serious finding is of this level.
     pub level: Option<LevelFilter>,
     /// Sessions whose most serious finding was stopped (`true`) or only
     /// recorded (`false`).
     pub blocked: Option<bool>,
-    /// Sessions an expert that asks a question read, once they were finished or
-    /// a text or a tool call of them as it passed: with `expert_result`, those
-    /// it said this of.
+    /// Finished sessions an expert that asks a question read: with
+    /// `expert_result`, those it said this of.
     pub expert_id: Option<Uuid>,
     /// Sessions such an expert (`expert_id`, else any) said this of. One that
     /// waits for its first answer is `not_checked`; one read only in part and not
     /// flagged is `clean`.
     pub expert_result: Option<ExpertResultIs>,
+    /// Sessions in which experts found something of this level at the most, once
+    /// they were finished: whatever else was found in them does not count.
+    pub expert_found: Option<LevelFilter>,
     /// Filter sessions updated after this timestamp (RFC3339).
     pub updated_since: Option<chrono::DateTime<chrono::Utc>>,
     /// Filter sessions updated before this timestamp (RFC3339).
@@ -3989,7 +3983,8 @@ fn badge_guardrail(
     use streamscope_core::proxy::content::{GuardrailStepDiff, GuardrailStepOutcome};
     let name = |pii: bool| if pii { PII_STEP } else { "guardrail:classifier" }.to_string();
     badges.iter().filter_map(|b| match b {
-        AuditBadge::Guardrail { categories, max_confidence, action } => Some(GuardrailStepDiff {
+        AuditBadge::Guardrail { categories, max_confidence, action, level } => Some(GuardrailStepDiff {
+            level: *level,
             call_id: None,
             detector: None,
             expert: None,
@@ -4011,6 +4006,7 @@ fn badge_guardrail(
             entities: None,
         }),
         AuditBadge::GuardrailError { reason, withheld } => Some(GuardrailStepDiff {
+            level: None,
             call_id: None,
             detector: None,
             expert: None,
@@ -4938,7 +4934,7 @@ mod tests {
     fn a_calls_findings_are_its_steps_and_the_badges_no_step_tells() {
         use streamscope_core::audit::badge::{AuditBadge, GuardrailAction};
         use streamscope_core::guardrail::GuardrailCategory::{Jailbreak, Pii, PromptInjection};
-        let badge = |category, action| AuditBadge::Guardrail { categories: vec![category], max_confidence: 1.0, action };
+        let badge = |category, action| AuditBadge::Guardrail { categories: vec![category], max_confidence: 1.0, action, level: None };
         let error = |reason: &str| AuditBadge::GuardrailError { reason: reason.into(), withheld: false };
         let step = |rest: serde_json::Value| {
             let mut step = serde_json::json!({ "tool_use_id": "", "name": "guardrail:pii", "phase": "request", "target": "pay" });
@@ -5004,6 +5000,7 @@ mod tests {
             categories: vec![PromptInjection, Jailbreak],
             max_confidence: 0.9,
             action: GuardrailAction::Flag,
+            level: None,
         }];
         assert_eq!(mcp_call_guardrails(&[step_of("prompt_injection"), step_of("jailbreak")], &both, &None).len(), 2);
         assert_eq!(mcp_call_guardrails(&[step_of("prompt_injection")], &both, &None).len(), 2, "the other is told by the badge");

@@ -55,9 +55,10 @@
     const visit = shown.show(id);
     loadError = '';
     try {
-      const [destinations, experts, saved, profiles] = await Promise.all([
+      const [destinations, experts, detectors, saved, profiles] = await Promise.all([
         fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/export/destinations', { params: { query: { offset, limit } } })),
         fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/experts', { params: { query: { offset, limit } } })),
+        fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/detectors', { params: { query: { offset, limit } } })),
         rulesOf(id),
         withDefault
           ? fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/profiles', { params: { query: { kind: 'export', offset, limit } } }))
@@ -67,7 +68,12 @@
       const inherited = base ? await rulesOf(base.id) : [];
       if (!shown.isCurrent(visit)) return;
       rules = structuredClone(saved);
-      shown.land(visit, { destinations, experts: experts.map((e) => ({ value: e.axis, label: expertName(e) })).sort((a, b) => a.label.localeCompare(b.label)), inherited, saved });
+      // A rule names either by its name alone: what a question of the guardrail flags is an alert too.
+      const raisers = [
+        ...experts.map((e) => ({ value: e.axis, label: expertName(e) })),
+        ...detectors.filter((d) => d.kind === 'question' && !experts.some((e) => e.axis === d.name)).map((d) => ({ value: d.name, label: `${d.name} (detector)` })),
+      ];
+      shown.land(visit, { destinations, experts: raisers.sort((a, b) => a.label.localeCompare(b.label)), inherited, saved });
     } catch (e: unknown) {
       if (visit === shown.visit) loadError = e instanceof Error ? e.message : String(e);
     }
@@ -192,7 +198,7 @@
                   <option value="major">Major only</option>
                 </SelectInput>
               </FormField>
-              <FormField label="Experts" help="None chosen: every expert.">
+              <FormField label="Experts and questions" help="Who raises the alert. None chosen: all of them.">
                 <ChipMultiSelect options={content.experts} disabled={saving}
                   bind:selected={() => t.experts ?? [], (v) => edit(i, { ...rule, trigger: { ...t, experts: v } })} />
               </FormField>

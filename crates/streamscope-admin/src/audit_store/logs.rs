@@ -12,7 +12,7 @@ use super::filters::chat_media_of;
 use super::filters::{
     A2A_AUDIT_WINDOW, AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, DECISION_CALL_SQL, MCP_AUDIT_WINDOW, WEB_AUDIT_WINDOW, since_sql, until_sql, app_is_sql, app_matches_sql, upstream_matches_sql, text_match_binds, TEXT_MATCH_BINDS,
 };
-use super::expert_results::{self, ExpertResultIs, REMEMBERED_WITHIN};
+use super::detector_results::{self, DetectorResultIs, REMEMBERED_WITHIN};
 use super::scope::AuditScope;
 use crate::audit_store::failures::{bound_category, class_column, push_failure_filter};
 use super::search::{SearchRows, SearchWalk};
@@ -23,7 +23,7 @@ use crate::routes::audit::{
     A2aAuditLogEntry, AuditKind, AuditLogEntry, AuditLogRow, AuditQuery, AuditSort, McpAuditLogEntry,
     WebAuditLogEntry,
 };
-use crate::routes::{ApiError, BadgeCodes, OffsetPage};
+use crate::routes::{ApiError, OffsetPage};
 
 /// The longest `a2a_audit.task_state` / `a2a_audit.method` value a filter
 /// names. Both are bound, never spliced, and stored as the agent or client
@@ -469,16 +469,17 @@ struct LlmFilters {
 }
 
 /// The filters every arm applies the same way, appended after its own and
-/// bound by [`bind_shared_filters`] in the same order: the badge codes (any of
-/// them, on the arm's `badges` column), the API key, the run, and what an expert
-/// said.
+/// bound by [`bind_shared_filters`] in the same order: the badges (on the arm's
+/// `badges` column, and the sandbox on the request), the API key, the run, and what
+/// a detector said.
 fn push_shared_filters(sql: &mut String, query: &AuditQuery, badges: &'static str, bind_idx: &mut u32) {
-    if BadgeCodes::codes(&query.badges).is_some() {
-        // One bound `jsonb[]` of `[{"code": …}]` probes: containment matches
-        // the code whatever the badge's other fields. Not an index condition
-        // under FORCE RLS (`@>` is not leakproof): a filter on the window's rows.
-        sql.push_str(&format!(" AND {badges} @> ANY(${}::jsonb[])", *bind_idx));
-        *bind_idx += 1;
+    // A bound `jsonb[]` of `[{"code": …}]` probes: containment matches the code
+    // whatever the badge's other fields. Not an index condition under FORCE RLS
+    // (`@>` is not leakproof): a filter on the window's rows.
+    let has = |n| format!("{badges} @> ANY(${n}::jsonb[])");
+    let sandboxed = "g.attestation->>'kind' IS NOT DISTINCT FROM 'sandbox'";
+    if let Some(matches) = query.badges.as_ref().and_then(|b| b.sql(bind_idx, has, sandboxed)) {
+        sql.push_str(&format!(" AND {matches}"));
     }
     if query.key_id.is_some() {
         sql.push_str(&format!(" AND g.key_id = ${}", *bind_idx));
@@ -488,21 +489,13 @@ fn push_shared_filters(sql: &mut String, query: &AuditQuery, badges: &'static st
         sql.push_str(&format!(" AND g.run_id = ${}", *bind_idx));
         *bind_idx += 1;
     }
-    if let Some(sandboxed) = query.sandboxed {
-        sql.push_str(if sandboxed {
-            " AND g.attestation->>'kind' = 'sandbox'"
-        } else {
-            " AND g.attestation->>'kind' IS DISTINCT FROM 'sandbox'"
-        });
-    }
-    push_expert_filter(sql, query, bind_idx);
+    push_detector_filter(sql, query, bind_idx);
 }
 
-/// The requests in which an expert (`expert_id`) said something, or said this
-/// (`expert_result`); of the kind `decision`, the calls to the model it said it
-/// by, about a text or about a finished session.
-fn push_expert_filter(sql: &mut String, query: &AuditQuery, bind_idx: &mut u32) {
-    if query.expert_id.is_none() && query.expert_result.is_none() {
+/// The requests in which a detector (`detector_id`) said something, or said this
+/// (`detector_result`); of the kind `decision`, the calls to the model it said it by.
+fn push_detector_filter(sql: &mut String, query: &AuditQuery, bind_idx: &mut u32) {
+    if query.detector_id.is_none() && query.detector_result.is_none() {
         return;
     }
     let mut bind = |on: bool, clause: &dyn Fn(u32) -> String| {
@@ -510,21 +503,19 @@ fn push_expert_filter(sql: &mut String, query: &AuditQuery, bind_idx: &mut u32) 
         *bind_idx += u32::from(on);
         clause
     };
-    let expert = bind(query.expert_id.is_some(), &|n| format!(" AND expert_id = ${n}"));
-    let result = query.expert_result.map_or("", ExpertResultIs::predicate);
+    let detector = bind(query.detector_id.is_some(), &|n| format!(" AND expert_id = ${n}"));
+    let result = query.detector_result.map_or("", DetectorResultIs::predicate);
     if query.kind == Some(AuditKind::Decision) {
         let from = bind(query.start.is_some(), &|n| format!(" AND x.timestamp >= ${n}::timestamptz - {REMEMBERED_WITHIN}"));
         let until = bind(query.end.is_some(), &|n| format!(" AND x.timestamp < ${n}::timestamptz + {REMEMBERED_WITHIN}"));
-        let of_session = query.expert_result.map_or("", ExpertResultIs::session_predicate);
         sql.push_str(&format!(
-            " AND (g.request_id IN (SELECT x.decision_request_id FROM expert_results x WHERE x.decision_request_id IS NOT NULL{expert}{from}{until}{result}) \
-              OR g.request_id IN (SELECT sa.decision_request_id FROM session_answers sa WHERE sa.decision_request_id IS NOT NULL{expert}{of_session}))"
+            " AND g.request_id IN (SELECT x.decision_request_id FROM expert_results x WHERE x.decision_request_id IS NOT NULL{detector}{from}{until}{result})"
         ));
     } else {
         let from = bind(query.start.is_some(), &|n| since_sql(&["x.timestamp"], n));
         let until = bind(query.end.is_some(), &|n| until_sql(&["x.timestamp"], n));
         sql.push_str(&format!(
-            " AND g.request_id IN (SELECT x.request_id FROM expert_results x WHERE true{expert}{from}{until}{result})"
+            " AND g.request_id IN (SELECT x.request_id FROM expert_results x WHERE true{detector}{from}{until}{result})"
         ));
     }
 }
@@ -534,10 +525,8 @@ fn bind_shared_filters<'q, T>(
     mut q: sqlx::query::QueryAs<'q, sqlx::Postgres, T, sqlx::postgres::PgArguments>,
     query: &AuditQuery,
 ) -> sqlx::query::QueryAs<'q, sqlx::Postgres, T, sqlx::postgres::PgArguments> {
-    if let Some(codes) = BadgeCodes::codes(&query.badges) {
-        let probes: Vec<serde_json::Value> =
-            codes.iter().map(|c| serde_json::json!([{ "code": c.as_str() }])).collect();
-        q = q.bind(probes);
+    for codes in query.badges.iter().flat_map(|b| b.binds()) {
+        q = q.bind(codes.into_iter().map(|c| serde_json::json!([{ "code": c }])).collect::<Vec<serde_json::Value>>());
     }
     if let Some(key_id) = query.key_id {
         q = q.bind(key_id);
@@ -545,11 +534,11 @@ fn bind_shared_filters<'q, T>(
     if let Some(run_id) = query.run_id {
         q = q.bind(run_id);
     }
-    if query.expert_id.is_none() && query.expert_result.is_none() {
+    if query.detector_id.is_none() && query.detector_result.is_none() {
         return q;
     }
-    if let Some(expert) = query.expert_id {
-        q = q.bind(expert);
+    if let Some(detector) = query.detector_id {
+        q = q.bind(detector);
     }
     if let Some(start) = query.start {
         q = q.bind(start);
@@ -702,14 +691,6 @@ fn llm_filters(query: &AuditQuery, scope: &AuditScope, mut bind_idx: u32) -> Llm
     }
     if let Some(found) = request_finding_sql(scope, query.level, query.blocked) {
         sql.push_str(&format!(" AND {found}"));
-    }
-    if query.has_guardrail == Some(true) {
-        // Static clause — no bind. The shared predicate is what keeps this list
-        // and the Dashboard Overview's guardrail tile counting the same rows.
-        sql.push_str(&format!(
-            " AND {}",
-            crate::audit_store::guardrail::guardrail_badge_predicate("a")
-        ));
     }
     push_shared_filters(&mut sql, query, "a.badges", &mut bind_idx);
     let post_filtered = sql.len() > selective_end;
@@ -914,10 +895,6 @@ fn mcp_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> St
     if let Some(found) = request_finding_sql(scope, query.level, query.blocked) {
         sql.push_str(&format!(" AND {found}"));
     }
-    if query.has_guardrail == Some(true) {
-        // Static clause — no bind: the predicate every arm shares.
-        sql.push_str(&format!(" AND {}", crate::audit_store::guardrail::guardrail_badge_predicate("m")));
-    }
     // `error_category` is a gateway-level filter shared across LLM and MCP, and
     // every arm of the `kind=all` merge must apply it: the Dashboard Overview's
     // "Errors" tile links to `?error_category=_any&kind=all`, so an arm that
@@ -1021,7 +998,7 @@ pub(crate) async fn read_mcp<T: ArmRow>(
 /// Build the web-side audit query. The user and the workspaces come from
 /// `scope`; from `query` it applies the filters with a web analog — `app_id`,
 /// the window, `user_email`, the search, `error_category`, `request_id`,
-/// `surface`, `operation`, `has_guardrail`. LLM/MCP-only filters do not apply.
+/// `surface`, `operation`. LLM/MCP-only filters do not apply.
 ///
 /// `parent_request_id_filter` scopes the result to substitution children of
 /// a single orchestrating LLM row — used by the
@@ -1166,14 +1143,6 @@ fn web_list_sql(
     if let Some(found) = request_finding_sql(scope, query.level, query.blocked) {
         sql.push_str(&format!(" AND {found}"));
     }
-    if query.has_guardrail == Some(true) {
-        // Static clause — no bind. Same shared predicate as the LLM listing: a
-        // web row's badge counts wherever it stands.
-        sql.push_str(&format!(
-            " AND {}",
-            crate::audit_store::guardrail::guardrail_badge_predicate("w")
-        ));
-    }
     push_shared_filters(&mut sql, query, "w.badges", &mut bind_idx);
     let figure = figure_order(query.sort, ArmFigures::GATEWAY);
     sql.push_str(&format!(
@@ -1258,8 +1227,8 @@ pub(crate) async fn read_web<T: ArmRow>(
 /// Build the A2A-side audit query. The user and the workspaces come from
 /// `scope`; from `query` it applies the gateway-level filters (`app_id`, the
 /// window, `user_email`, `error_category`, `request_id`), the search and the
-/// A2A ones (`agent_slug`, `task_state`, `methods`, `has_blocked`,
-/// `has_guardrail`). LLM/MCP-only filters do not apply.
+/// A2A ones (`agent_slug`, `task_state`, `methods`, `has_blocked`).
+/// LLM/MCP-only filters do not apply.
 pub(crate) async fn list_audit_logs_a2a(
     conn: &mut Scoped,
     query: &AuditQuery,
@@ -1364,16 +1333,6 @@ fn a2a_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> Re
     }
     if let Some(found) = request_finding_sql(scope, query.level, query.blocked) {
         sql.push_str(&format!(" AND {found}"));
-    }
-    if query.has_guardrail == Some(true) {
-        // Static clause — no bind. Same shared predicate as every other arm: a
-        // reply the gateway could not finish screening (a truncated stream, a
-        // classifier outage) badges `guardrail_error`, and that is the call an
-        // operator most needs to open.
-        sql.push_str(&format!(
-            " AND {}",
-            crate::audit_store::guardrail::guardrail_badge_predicate("a2")
-        ));
     }
     // A `methods` filter whose every value is too long to be a method is a
     // client error, never an invitation to answer with everything.
@@ -1501,11 +1460,11 @@ pub(crate) async fn list_audit_rows(
     let mut page = rows_of_kind(&mut tx, query, scope, limit, offset).await?;
     let is_call = |row: &&AuditLogRow| matches!(row, AuditLogRow::Decision { .. });
     let calls: Vec<(Uuid, chrono::DateTime<chrono::Utc>)> = page.items.iter().filter(is_call).map(AuditLogRow::key).collect();
-    let mut askers = expert_results::askers(&mut tx, &calls).await.map_err(failed)?;
+    let mut askers = detector_results::askers(&mut tx, &calls).await.map_err(failed)?;
     for row in &mut page.items {
         let id = row.key().0;
-        if let AuditLogRow::Decision { experts, .. } = row {
-            *experts = askers.remove(&id).unwrap_or_default();
+        if let AuditLogRow::Decision { askers: of_it, .. } = row {
+            *of_it = askers.remove(&id).unwrap_or_default();
         }
     }
     tx.commit().await.map_err(failed)?;
@@ -1845,10 +1804,9 @@ mod tests {
     #[test]
     fn every_arm_applies_the_badge_key_and_run_filters_on_its_own_columns_and_its_order() {
         let mut query = AuditQuery::default();
-        query.badges = Some("tool_blocked,guardrail".parse().expect("codes"));
+        query.badges = Some("tool_blocked,guardrail,!cache_hit,!sandbox".parse().expect("codes"));
         query.key_id = Some(Uuid::nil());
         query.run_id = Some(Uuid::nil());
-        query.sandboxed = Some(false);
         query.sort = Some(AuditSort::Latency);
         for (arm, sql, _) in arm_statements(ArmRead::Keys, &query) {
             let alias = match arm {
@@ -1857,10 +1815,11 @@ mod tests {
                 "web" => "w",
                 _ => "a2",
             };
-            assert!(sql.contains(&format!(" AND {alias}.badges @> ANY($")), "{arm}: {sql}");
+            assert!(sql.contains(&format!(" AND ({alias}.badges @> ANY($")), "{arm}: {sql}");
+            assert!(sql.contains(&format!(" AND NOT ({alias}.badges @> ANY($")), "{arm}: {sql}");
             assert!(sql.contains(" AND g.key_id = $"), "{arm}: {sql}");
             assert!(sql.contains(" AND g.run_id = $"), "{arm}: {sql}");
-            assert!(sql.contains(" AND g.attestation->>'kind' IS DISTINCT FROM 'sandbox'"), "{arm}: {sql}");
+            assert!(sql.contains(" OR g.attestation->>'kind' IS NOT DISTINCT FROM 'sandbox')"), "{arm}: {sql}");
             // The LLM statement stops before its ORDER BY: its read appends
             // `figure_order`, held by `an_arm_orders_by_the_figure_asked_then_newest_first`.
             if arm != "llm" {

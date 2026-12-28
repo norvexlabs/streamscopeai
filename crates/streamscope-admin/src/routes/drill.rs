@@ -11,6 +11,7 @@
 //! the tests below). The window is the figure's resolved `start`/`end`, never a
 //! day count, so "now" does not move between the load and the click.
 
+use crate::audit_store::detector_results::DetectorResultIs;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -118,6 +119,7 @@ impl DrillScope {
             user_email: self.user_email.clone(),
             level: None,
             blocked: None,
+            expert_found: None,
         }
     }
 
@@ -166,7 +168,9 @@ pub struct AuditDrill {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub has_blocked: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub has_guardrail: Option<bool>,
+    pub detector_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detector_result: Option<DetectorResultIs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub level: Option<LevelFilter>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -213,6 +217,8 @@ pub struct SessionsDrill {
     pub level: Option<LevelFilter>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expert_found: Option<LevelFilter>,
 }
 
 /// A query of the console's Tool Calls list. Unset fields are absent.
@@ -353,7 +359,8 @@ mod tests {
             api_version: s("chat"),
             media_type: s("image_input"),
             has_blocked: Some(true),
-            has_guardrail: Some(true),
+            detector_id: id,
+            detector_result: Some(DetectorResultIs::NotChecked),
             level: Some(LevelFilter::Any),
             blocked: Some(false),
             badges: s("tool_blocked,web_blocked"),
@@ -375,7 +382,8 @@ mod tests {
 
     #[test]
     fn every_sessions_field_is_a_parameter_the_sessions_list_parses() {
-        let drill = SessionsDrill { level: Some(LevelFilter::Any), blocked: Some(true), ..scope().sessions() };
+        let drill = SessionsDrill { level: Some(LevelFilter::Any), expert_found: Some(LevelFilter::Major),
+            blocked: Some(true), ..scope().sessions() };
         assert_every_field_set::<SessionsDrill, _>(&drill);
         assert_parses_as::<super::super::audit::SessionListQuery, _>(&drill, "sessions");
     }

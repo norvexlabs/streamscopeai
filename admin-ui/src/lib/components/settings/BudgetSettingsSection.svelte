@@ -72,9 +72,9 @@
       to leave it uncapped.
     </p>
     <p class="text-sm text-(--text-secondary) mt-1">
-      Experts that give a score spend the budget of the Agent workspace. When that budget or
-      this ceiling refuses requests, the experts are not asked any more, and each guardrail profile
-      decides what happens without an answer.
+      Questions to a decision model spend the budget of the Agent workspace: those of the experts and
+      those of the guardrail. When that budget or this ceiling refuses requests, they are not asked any
+      more, and each guardrail profile decides what happens without an answer.
     </p>
   </div>
 

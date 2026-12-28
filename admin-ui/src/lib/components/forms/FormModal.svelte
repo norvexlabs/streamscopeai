@@ -39,6 +39,8 @@
     saveDisabled?: boolean;
     /** Tooltip shown on the disabled Save button (validation hints). */
     saveDisabledHint?: string;
+    /** Shows the values to someone who cannot change them: nothing to save. */
+    readOnly?: boolean;
     maxWidth?: string;
     onclose: () => void;
     onsave: () => void | Promise<void>;
@@ -54,6 +56,7 @@
     saveLabel,
     saveDisabled = false,
     saveDisabledHint = '',
+    readOnly = false,
     maxWidth = 'max-w-2xl',
     onclose,
     onsave,
@@ -68,7 +71,11 @@
 <Modal {open} {title} {onclose} {maxWidth} onCloseRequest={form.confirmDiscard}>
   <div class="space-y-4 py-2">
     <FormError message={error} />
-    {@render children()}
+    {#if readOnly}
+      <fieldset disabled class="space-y-4 min-w-0">{@render children()}</fieldset>
+    {:else}
+      {@render children()}
+    {/if}
   </div>
 
   {#snippet footer()}
@@ -77,7 +84,8 @@
         type="button"
         onclick={cancel}
         class="px-4 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors"
-      >{m.form_cancel()}</button>
+      >{readOnly ? m.dialog_close() : m.form_cancel()}</button>
+      {#if !readOnly}
       <!-- Not `disabled` while it saves: that takes the focus out of the dialog,
            and Escape no longer reaches it. -->
       <button
@@ -90,6 +98,7 @@
       >
         {saving ? m.form_saving() : saveLabel}
       </button>
+      {/if}
     </div>
   {/snippet}
 </Modal>

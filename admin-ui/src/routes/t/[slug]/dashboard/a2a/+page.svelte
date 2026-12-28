@@ -143,12 +143,8 @@
       trendValue: summary?.blocked,
     },
     {
-      // Screening results are the reason this surface exists — a peer agent's
-      // reply lands in your own model's context. Keep them at eye level as a
-      // top card (calm at zero, warning when present) and link straight to the
-      // calls behind the count. Counts findings AND replies the gateway could
-      // not screen in full — unscreened content reaches the model just the same,
-      // so the card must not read as clean when coverage was incomplete.
+      // A peer agent's reply lands in your own model's context: the calls in
+      // which a detector found a problem have a card of their own, which opens them.
       // MetricCard scopes the href to the active tenant plane, so pass the
       // tenant-relative link as-is.
       label: 'Guardrail',
@@ -156,10 +152,10 @@
       value: summary ? formatCount(summary.guardrail_flagged) : '--',
       subtitle: summary
         ? summary.guardrail_flagged > 0
-          ? `${summary.guardrail_flagged === 1 ? 'call needs' : 'calls need'} a look`
+          ? summary.guardrail_flagged === 1 ? 'call with a problem' : 'calls with a problem'
           : // Neutral at zero: a tenant whose guardrail is off has no rows to
-            // count either, so this must not read as "screened, and clean".
-            'Nothing to review'
+            // count either, so this must not read as "checked, and clean".
+            'No problem found'
         : undefined,
       icon: 'shield' as const,
       valueColor:

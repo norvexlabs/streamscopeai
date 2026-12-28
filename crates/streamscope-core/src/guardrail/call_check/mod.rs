@@ -1,13 +1,13 @@
-//! What the experts say of the tool calls a model asks for.
+//! What the organisation's questions say of the tool calls a model asks for.
 //!
 //! A caller holds a [`CallCheck`] (from the workspace's guardrail), hands it the
-//! user's words and the calls ([`judge`]), and gets a result of each expert for
-//! each call. The text the experts read and the limits are this module's.
+//! user's words and the calls ([`judge`]), and gets a result of each question for
+//! each call. The text that is read and the limits are this module's.
 //!
-//! They read the user's words and the call, and nothing the model or a tool
+//! The model that is asked reads the user's words and the call, and nothing the model or a tool
 //! wrote beside it: neither can then talk them round.
 //!
-//! INVARIANT: every call handed in has a result of every expert, and one that was
+//! INVARIANT: every call handed in has a result of every question, and one that was
 //! not read says why ([`Unchecked`]): it never reads as clean.
 
 mod text;
@@ -19,8 +19,9 @@ use futures::StreamExt;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use super::checks::Checkpoint;
-use super::expert::{refusal, Decision, Expert, ExpertAction, ExpertResult, Reader, Unchecked, MOST_IN_A_CALL, WITHIN};
+use super::classifier::GuardrailCategory;
+use super::question::{refusal, Decision, DetectorAction, DetectorResult, Question, Reader, Unchecked, MOST_IN_A_CALL, WITHIN};
+use super::settings::DetectorCheck;
 use crate::decision::Wording;
 
 pub use text::{latest_words, MOST_REQUEST_CHARS};
@@ -38,10 +39,10 @@ const AT_ONCE_A_MODEL: usize = 16;
 
 static ASKING: LazyLock<DashMap<(Uuid, String), Arc<Semaphore>>> = LazyLock::new(DashMap::new);
 
-/// The experts that read tool calls.
+/// The questions asked about tool calls, each a check that records.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallCheck {
-    experts: Vec<Arc<Expert>>,
+    checks: Vec<DetectorCheck>,
 }
 
 /// A tool call the client is to run.
@@ -58,8 +59,8 @@ pub struct ProposedCall {
 }
 
 impl ProposedCall {
-    fn named(&self, result: ExpertResult) -> ExpertResult {
-        ExpertResult {
+    fn named(&self, result: DetectorResult) -> DetectorResult {
+        DetectorResult {
             item: i32::try_from(self.index).unwrap_or(i32::MAX),
             tool_use_id: Some(self.id.clone()).filter(|id| !id.is_empty()),
             tool: Some(self.tool.clone()),
@@ -69,42 +70,42 @@ impl ProposedCall {
 }
 
 impl CallCheck {
-    pub(super) fn new(experts: Vec<Arc<Expert>>) -> Self {
-        Self { experts }
+    pub(super) fn new(checks: Vec<DetectorCheck>) -> Self {
+        Self { checks }
     }
 
-    /// `calls`, read by none of the experts.
-    pub fn not_judged(&self, calls: &[ProposedCall], why: Unchecked) -> Vec<ExpertResult> {
-        calls.iter().flat_map(|call| unread(&self.experts, call, why)).collect()
+    /// `calls`, read for none of the questions.
+    pub fn not_judged(&self, calls: &[ProposedCall], why: Unchecked) -> Vec<DetectorResult> {
+        calls.iter().flat_map(|call| unread(&self.checks, call, why)).collect()
     }
 
-    /// The experts that are asked in one call: of one model, and so many.
-    fn together(&self) -> Vec<Vec<Arc<Expert>>> {
-        let mut groups: Vec<Vec<Arc<Expert>>> = Vec::new();
-        for expert in &self.experts {
-            let fits = |g: &&mut Vec<Arc<Expert>>| {
-                g.len() < MOST_IN_A_CALL && g[0].model() == expert.model() && g[0].is_readable() == expert.is_readable()
-            };
+    /// The questions that are asked in one call: of one model, and so many.
+    fn together(&self) -> Vec<Vec<DetectorCheck>> {
+        let asked = |check: &DetectorCheck| check.question().map(|q| (q.model().map(str::to_string), q.is_readable()));
+        let mut groups: Vec<Vec<DetectorCheck>> = Vec::new();
+        for check in &self.checks {
+            let fits = |g: &&mut Vec<DetectorCheck>| g.len() < MOST_IN_A_CALL && asked(&g[0]) == asked(check);
             match groups.iter_mut().find(fits) {
-                Some(group) => group.push(expert.clone()),
-                None => groups.push(vec![expert.clone()]),
+                Some(group) => group.push(check.clone()),
+                None => groups.push(vec![check.clone()]),
             }
         }
         groups
     }
 }
 
-fn unread(experts: &[Arc<Expert>], call: &ProposedCall, why: Unchecked) -> Vec<ExpertResult> {
-    experts.iter().map(|expert| call.named(expert.unread(Checkpoint::ToolCalls, why))).collect()
+fn unread(checks: &[DetectorCheck], call: &ProposedCall, why: Unchecked) -> Vec<DetectorResult> {
+    checks.iter().map(|check| call.named(check.unread(why))).collect()
 }
 
-/// Ask `experts`, all of one model, about one call.
-async fn ask(experts: &[Arc<Expert>], reader: &Reader, words: &str, call: &ProposedCall) -> Vec<ExpertResult> {
-    let none = |why| unread(experts, call, why);
-    if experts.iter().any(|expert| !expert.is_readable()) {
+/// Ask the questions of `checks`, all of one model, about one call.
+async fn ask(checks: &[DetectorCheck], reader: &Reader, words: &str, call: &ProposedCall) -> Vec<DetectorResult> {
+    let none = |why| unread(checks, call, why);
+    let asked: Vec<&Question> = checks.iter().filter_map(DetectorCheck::question).collect();
+    if asked.len() != checks.len() || asked.iter().any(|question| !question.is_readable()) {
         return none(Unchecked::Settings);
     }
-    let Some(alias) = experts.first().and_then(|expert| expert.model()) else { return none(Unchecked::NoModel) };
+    let Some(alias) = asked.first().and_then(|question| question.model()) else { return none(Unchecked::NoModel) };
     let Some(judge) = reader.judge() else { return none(Unchecked::NoAccess) };
     let turn = ASKING
         .entry((reader.tenant, alias.to_string()))
@@ -112,7 +113,7 @@ async fn ask(experts: &[Arc<Expert>], reader: &Reader, words: &str, call: &Propo
         .clone();
     let Ok(_turn) = turn.try_acquire() else { return none(Unchecked::Busy) };
     let began = std::time::Instant::now();
-    let questions: Vec<&Wording> = experts.iter().map(|expert| expert.wording()).collect();
+    let questions: Vec<&Wording> = asked.iter().map(|question| question.wording()).collect();
     let (text, whole) = text::of(words, &call.tool, &call.arguments);
     let decided = judge.ask(alias, &questions, &text, WITHIN).await;
     let took = began.elapsed();
@@ -120,26 +121,29 @@ async fn ask(experts: &[Arc<Expert>], reader: &Reader, words: &str, call: &Propo
         Ok(readings) => readings.get(at).cloned().unwrap_or(Err(crate::decision::NoReading::Missing)).map_err(crate::proxy::decide::Undecided::NoAnswer),
         Err(why) => Err(why.clone()),
     };
-    experts
+    checks
         .iter()
+        .zip(&asked)
         .enumerate()
-        .map(|(at, expert)| {
-            let empty = call.named(expert.unread(Checkpoint::ToolCalls, Unchecked::Failed));
+        .map(|(at, (check, question))| {
+            let empty = call.named(check.unread(Unchecked::Failed));
             match of(at) {
                 Ok(reading) => {
-                    let flagged = reading.probability >= expert.flag_from();
+                    let flagged = reading.decisive.is_problem();
                     // Nothing found in the parts that were read says nothing of the rest.
                     if !flagged && !whole {
-                        let result = ExpertResult { unchecked: Some(Unchecked::TooLong), ..empty };
+                        let result = DetectorResult { unchecked: Some(Unchecked::TooLong), ..empty };
                         return Decision::of(&decided, reading.model, took).onto(result);
                     }
-                    let action = if flagged { ExpertAction::Recorded } else { ExpertAction::Passed };
-                    let result = ExpertResult { probability: Some(reading.probability), unchecked: None, flagged, action, ..empty };
-                    Decision::of(&decided, reading.model, took).onto(result)
+                    let action = if flagged { DetectorAction::Recorded } else { DetectorAction::Passed };
+                    let category = flagged.then_some(GuardrailCategory::Policy);
+                    let result = DetectorResult { probability: Some(reading.decisive.probability), unchecked: None, category, flagged, action, ..empty };
+                    let by = Decision::of(&decided, reading.model, took);
+                    Decision { decisive: Some(reading.decisive), ..by }.onto(result)
                 }
                 Err(why) => {
-                    tracing::debug!(expert = %expert.name(), ?why, "a tool call was not read");
-                    let result = ExpertResult { unchecked: Some(Unchecked::of(refusal(&why).as_ref())), ..empty };
+                    tracing::debug!(question = %question.name(), ?why, "a tool call was not read");
+                    let result = DetectorResult { unchecked: Some(Unchecked::of(refusal(&why).as_ref())), ..empty };
                     Decision::of(&decided, None, took).onto(result)
                 }
             }
@@ -148,8 +152,8 @@ async fn ask(experts: &[Arc<Expert>], reader: &Reader, words: &str, call: &Propo
 }
 
 /// Read `calls`, the calls of one answer, against `words`, what the user asked
-/// for ([`latest_words`]). A result of each expert for each call, in their order.
-pub async fn judge(check: &CallCheck, reader: &Reader, words: Option<&str>, calls: &[ProposedCall]) -> Vec<ExpertResult> {
+/// for ([`latest_words`]). A result of each question for each call, in their order.
+pub async fn judge(check: &CallCheck, reader: &Reader, words: Option<&str>, calls: &[ProposedCall]) -> Vec<DetectorResult> {
     let words = words.filter(|w| !w.trim().is_empty());
     let groups = check.together();
     let mut said = Vec::new();
@@ -157,13 +161,13 @@ pub async fn judge(check: &CallCheck, reader: &Reader, words: Option<&str>, call
     for (place, call) in calls.iter().enumerate() {
         // Said before anyone is asked: neither is the model's doing.
         match words {
-            _ if call.incomplete => said.extend(unread(&check.experts, call, Unchecked::Incomplete)),
-            None => said.extend(unread(&check.experts, call, Unchecked::NoRequest)),
-            Some(_) if place >= MOST_CALLS => said.extend(unread(&check.experts, call, Unchecked::TooMany)),
+            _ if call.incomplete => said.extend(unread(&check.checks, call, Unchecked::Incomplete)),
+            None => said.extend(unread(&check.checks, call, Unchecked::NoRequest)),
+            Some(_) if place >= MOST_CALLS => said.extend(unread(&check.checks, call, Unchecked::TooMany)),
             Some(words) => asking.extend(groups.iter().map(|group| ask(group, reader, words, call))),
         }
     }
-    let read: Vec<Vec<ExpertResult>> = futures::stream::iter(asking).buffered(AT_ONCE).collect().await;
+    let read: Vec<Vec<DetectorResult>> = futures::stream::iter(asking).buffered(AT_ONCE).collect().await;
     said.extend(read.into_iter().flatten());
     said.sort_by_key(|result| result.item);
     said

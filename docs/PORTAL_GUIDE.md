@@ -1243,7 +1243,7 @@ message says: the Admin Guide's
 **What it is.** The gateway records every request your tools make. **Sessions**
 (`/portal/sessions`) shows them as conversations. **Requests** (`/portal/audit`) lists each request.
 They show the same filters and details as the admin console's Sessions and Audit pages (except the
-console's API-key filter), for your own traffic. With **Team** on a workspace that shares activity,
+console's filter **Found by**), for your own traffic. With **Team** on a workspace that shares activity,
 they show that workspace's traffic, with a teammate filter. The default period is the last 7 days.
 
 Your administrator can hide conversations (the Sessions page and the content of every request), or
@@ -1253,22 +1253,24 @@ tokens, cost and status, and you cannot open a request.
 - **Requests** lists every kind of request: model calls, questions to a decision model, MCP tool calls, agent (A2A) calls, and web
   searches and fetches. Click one to open its page, with its full content. The MCP server, service and agent
   filters offer only what your workspaces can use.
-  - **Badges** lists the requests with any of the badges you choose. The picker explains each badge.
+  - **Badges** lists the requests with or without a badge. Click a badge once for the requests **with** it, twice for
+    those **without** it, and a third time to stop. With several badges, a request needs at least one of those you
+    asked for, and none of those you excluded. The list explains each badge.
     It works with conversations hidden too: a badge says that something happened, never what.
   - **Sort** orders one kind by latency, and model calls by cost or tokens, largest first, over a
     period of 31 days at most.
 - **One word says that something needs a look.** A request or a session has the badge **Major** or **Minor** when the
   gateway found something in it, such as an attack hidden in a web page, and only recorded it. **Blocked** means that it
   was stopped. Open the session or the request: **What was found** says what it was, and leads you to the place. The
-  filters **Level** and **Action** list them.
+  filter **Found** lists them. **Not blocked** there means: found, but let through.
 - **Sessions** also shows each session's other badges (click one to filter by it). It filters and
-  sorts as the console does: by badge, and by the most turns, cost or tokens.
+  sorts as the console does: with or without a badge, and by the most turns, cost or tokens.
 - **A run of `ssai run` with several conversations is one row** of Sessions, for example
   `Claude Code run · 3 conversations`, with their total cost. Click it to see them, then **View the
   run's requests** to see everything the run sent (this link is not there when your administrator hides
   the Requests page). A conversation from a run has the tag **Sandboxed**. The gateway knows your runs
   only when your workspace asks for the sandbox. To list what you sent without one, open
-  **Requests** and choose **Outside a sandbox** in the filter **Sandbox**.
+  **Requests**, then **Badges**, and click **Sandbox** twice: the list shows the requests without it.
 - **Explore activity**, from the compass at the end of the row of a session or a request, shows what you did around it: the tools,
   sessions, models and servers, joined in a graph, with a timeline. For example, open it from a
   failed request to see what came just before. Click an item to select it, drag on the timeline to
@@ -1283,7 +1285,8 @@ tokens, cost and status, and you cannot open a request.
   model call.
 - **What experts and administrators found** also raises the level of a session, where its workspace's profile shows it
   (**Show expert alerts**, on by default). You see the level, not who raised it. In other workspaces, you do not see
-  this level, and the filters do not use it. What the guardrail and the tool rules found, and what was blocked, is always shown. The issues across sessions that an
+  this level, and the filters do not use it. What the guardrail and the tool rules found, and what was blocked, is always shown. A question that your organization asks about
+  your texts, and that only records, follows the same choice as the experts. The issues across sessions that an
   expert finds are shown only in the console, because they name other people's sessions.
 - The list is the console's tree: a sub-agent opens under its parent. Only a parent you may see
   groups its children; another member's session never does.

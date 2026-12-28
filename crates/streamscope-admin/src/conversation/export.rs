@@ -681,6 +681,7 @@ impl Redactor {
                 category: _,
                 confidence: _,
                 outcome: _,
+                level: _,
                 error: _,
                 entities: _,
                 repeat: _,

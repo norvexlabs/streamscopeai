@@ -243,7 +243,7 @@ fn read(answer: ItemAnswer, cfg: &ClassifierConfig) -> (ScanResult, Option<Guard
 
 /// A finding against the caller's threshold. A category this gateway does not
 /// know counts as a prompt injection: a detector's new category is never
-/// dropped. So does `policy`, which is what an expert finds and no detector does.
+/// dropped. So does `policy`, which is what a question finds and no detector does.
 fn verdict(f: &Finding, threshold: f32) -> Verdict {
     let flagged = f.score >= threshold;
     let known = GuardrailCategory::ALL.iter().copied().find(|c| *c != GuardrailCategory::Policy && c.badge_str() == f.category);

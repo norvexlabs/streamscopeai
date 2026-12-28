@@ -42,10 +42,11 @@
   import Icon from '#lib/components/Icon.svelte';
   import ScopeFilters from '#lib/components/browse/ScopeFilters.svelte';
   import FindingFilter from '#lib/components/filter/FindingFilter.svelte';
-  import ExpertFilter from '#lib/components/filter/ExpertFilter.svelte';
+  import ResultFilter from '#lib/components/filter/ResultFilter.svelte';
   import BadgePicker from '#lib/components/filter/BadgePicker.svelte';
-  import { sentBadgeFilter } from '#lib/badges.js';
-  import { RESULT_FILTERS } from '#lib/expertResults.js';
+  import { parseBadgeFilter, sentBadgeFilter } from '#lib/badges.js';
+  import { levelWord } from '#lib/findings.js';
+  import { RESULT_FILTERS, RESULT_IS } from '#lib/expertResults.js';
   import { FIGURE_SORT_MAX_DAYS, figureSortFits } from '#lib/browse/sort.js';
   import { m } from '#lib/paraglide/messages.js';
 
@@ -130,7 +131,7 @@
     const { start, end } = pv.kind === 'absolute' ? { start: pv.start, end: pv.end } : daysToDateRange(pv.days);
     const level = oneOf(LEVELS, v.level);
     const blocked = yesOrNo(v.blocked);
-    const finds = level || v.blocked || v.expert_id || v.expert_result;
+    const finds = level || v.blocked || v.expert_id || v.expert_result || v.expert_found;
     const expertResult = oneOf(RESULT_FILTERS, v.expert_result);
     return {
       app_id: v.app_id || undefined,
@@ -144,6 +145,7 @@
       blocked,
       expert_id: v.expert_id || undefined,
       expert_result: expertResult,
+      expert_found: oneOf(LEVELS, v.expert_found),
       badges: badgesSent || undefined,
       sort: sortSent,
       run_id: v.run_id?.trim() || undefined,
@@ -363,7 +365,17 @@
     </FilterField>
     <!-- The badges a session's LLM turns carried, any of them. -->
     <BadgePicker bind:value={filters.values.badges} surfaces={['llm']} onchange={applyFilters} />
-    <ExpertFilter bind:values={filters.values} {experts} onchange={applyFilters} />
+    <ResultFilter by="expert" bind:values={filters.values} readers={experts} results={RESULT_IS} onchange={applyFilters} />
+    <!-- Only a figure of the Experts dashboard sets it. -->
+    {#if filters.values.expert_found}
+      <FilterField label="Found by experts" class="min-w-32.5">
+        <SelectInput bind:value={filters.values.expert_found} onchange={applyFilters} data-testid="filter-expert-found">
+          <option value="">All</option>
+          <option value="any">Anything</option>
+          {#each ['major', 'minor'] as const as level (level)}<option value={level}>{levelWord(level)}</option>{/each}
+        </SelectInput>
+      </FilterField>
+    {/if}
     <FilterField label={m.browse_sort()} class="min-w-32.5">
       <SelectInput
         bind:value={filters.values.sort}
@@ -405,7 +417,7 @@
       </div>
       <!-- A cut search found nothing yet: the notice below says why. -->
       {#if sessions.length === 0 && !pager.scanCut}
-        <EmptyState title={filters.values.expert_id || filters.values.expert_result ? m.browse_expert_empty_title() : m.browse_sessions_empty_title()} body={m.browse_sessions_empty_body()}>
+        <EmptyState title={filters.values.expert_id || filters.values.expert_result || filters.values.expert_found ? m.browse_expert_empty_title() : m.browse_sessions_empty_title()} body={m.browse_sessions_empty_body()}>
           {#snippet icon()}
             <Icon name="chat" size="lg" tone="neutral" />
           {/snippet}
@@ -424,7 +436,7 @@
     selfScoped: p.portal && !userFilter,
     appName: (id: string | null) => appName(apps, id),
     onbadge: filterByBadge,
-    filtered: badgesSent ? badgesSent.split(',') : [],
+    filtered: parseBadgeFilter(badgesSent).with,
   })}
   {#if session.run && session.run_group}
     <RunRow {...row} run={session.run} group={session.run_group} {expand} explorePlace={explores} />

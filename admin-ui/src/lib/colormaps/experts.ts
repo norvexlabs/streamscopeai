@@ -27,15 +27,10 @@ const INPUT_TYPES: Record<string, ExpertTypeInfo> = {
     label: 'finished session',
     hint: 'Asks a decision model one question about each finished session.',
   },
-  live_question: {
-    color: 'teal',
-    label: 'texts or tool calls',
-    hint: 'Asks a decision model one question about each text or tool call as it passes.',
-  },
 };
 
 /** What an expert that asks a question is stored with, in place of what a prompt is given. */
-const QUESTION_TYPES = ['session_question', 'live_question'];
+const QUESTION_TYPES = ['session_question'];
 
 /** What an expert that runs a prompt can be given. */
 export const PROMPT_INPUT_TYPES: readonly string[] = Object.keys(INPUT_TYPES).filter((t) => !QUESTION_TYPES.includes(t));

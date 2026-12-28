@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isWorkspaceId, LEVELS, LINKAGE_CHOICES, oneOf, yesOrNo, SESSION_LINKAGE, TOOL_CALL_OUTCOMES, TOOL_RISKS } from './filter-values';
+import { FOUND, foundOf, foundValues, isWorkspaceId, LEVELS, LINKAGE_CHOICES, oneOf, yesOrNo, SESSION_LINKAGE, TOOL_CALL_OUTCOMES, TOOL_RISKS } from './filter-values';
 
 describe('oneOf', () => {
   it('keeps a value the API accepts', () => {
@@ -22,6 +22,31 @@ describe('the filter sets', () => {
     expect([...TOOL_RISKS].sort()).toEqual(['blocked', 'caution', 'danger', 'safe', 'unknown']);
     expect([...LEVELS].sort()).toEqual(['any', 'major', 'minor']);
     expect(['true', 'false', 'yes', '', undefined].map(yesOrNo)).toEqual([true, false, undefined, undefined, undefined]);
+  });
+});
+
+describe('the filter Found', () => {
+  it('gives each choice its two values, and reads them back', () => {
+    expect(FOUND.map((f) => [f, foundValues(f)])).toEqual([
+      ['any', { level: 'any', blocked: '' }],
+      ['major', { level: 'major', blocked: '' }],
+      ['minor', { level: 'minor', blocked: '' }],
+      ['blocked', { level: '', blocked: 'true' }],
+      ['not_blocked', { level: '', blocked: 'false' }],
+    ]);
+    for (const found of ['', ...FOUND]) expect(foundOf(foundValues(found))).toBe(found);
+  });
+
+  it('shows a value of a URL that the API would not take as no choice', () => {
+    expect(foundOf({ level: 'critical', blocked: 'yes' })).toBe('');
+    expect(foundValues('critical')).toEqual({ level: '', blocked: '' });
+    expect(foundOf({ level: 'any', blocked: 'true' })).toBe('blocked');
+  });
+
+  it('shows both values of a URL that narrows by both', () => {
+    const both = { level: 'major', blocked: 'false' };
+    expect(foundOf(both)).toBe('major,not_blocked');
+    expect(foundValues('major,not_blocked')).toEqual(both);
   });
 });
 

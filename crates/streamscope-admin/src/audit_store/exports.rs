@@ -21,7 +21,7 @@ pub(crate) struct ExportSession {
     /// 0 for the MCP and agent calls a client made under its session id.
     pub turn_count: i32,
     pub badge_codes: Vec<String>,
-    /// Something was found in it (`sessions.finding`), or an expert found what a call
+    /// Something was found in it (`sessions.finding`), or a question found what a call
     /// in no session of its own reports.
     pub found: bool,
     pub user_email: Option<String>,
@@ -29,7 +29,7 @@ pub(crate) struct ExportSession {
 
 macro_rules! export_session {
     () => {
-        "SELECT s.session_id, s.workspace_id, s.source = 'agent' AS by_agent, s.turn_count, s.badge_codes, (s.finding IS NOT NULL OR EXISTS (SELECT 1 FROM expert_results x WHERE x.session_id = s.session_id AND x.action = 'repeated' \
+        "SELECT s.session_id, s.workspace_id, s.source = 'agent' AS by_agent, s.turn_count, s.badge_codes, (s.finding IS NOT NULL OR EXISTS (SELECT 1 FROM expert_results x WHERE x.session_id = s.session_id AND x.detector_kind = 'question' AND x.action = 'repeated' \
                  AND x.timestamp >= s.created_at - INTERVAL '30 minutes' AND x.timestamp <= s.updated_at + INTERVAL '30 minutes')) AS found, \
                 s.user_email FROM sessions s "
     };
@@ -83,10 +83,19 @@ pub(crate) const MARKS: [&str; 4] = ["guardrail", "guardrail_repeat", "tool_bloc
 /// One thing found on a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Finding {
-    Guardrail { category: GuardrailCategory, blocked: bool },
+    /// What a classifier or the search for personal information found.
+    Guardrail { category: GuardrailCategory, signal: Signal },
     ToolBlocked,
-    /// What an expert found, by its name.
+    /// What a question asked while the request passed found, by its name.
     Expert { axis: String, signal: Signal },
+}
+
+impl Finding {
+    /// `level`: the one the profile gave it; `None` on a row of an earlier
+    /// release, which goes by its category.
+    fn guardrail(category: GuardrailCategory, level: Option<FindingLevel>, blocked: bool) -> Self {
+        Self::Guardrail { category, signal: Signal { level: level.unwrap_or_else(|| FindingLevel::of_category(category)), blocked } }
+    }
 }
 
 /// A request and what was found on it, each once.
@@ -136,14 +145,14 @@ impl MarkedRow {
         let mut findings: Vec<Finding> = Vec::new();
         for badge in badges {
             match badge {
-                AuditBadge::Guardrail { categories, action, .. } if call => {
+                AuditBadge::Guardrail { categories, action, level, .. } if call => {
                     let blocked = action == GuardrailAction::Block;
-                    findings.extend(categories.into_iter().map(|category| Finding::Guardrail { category, blocked }));
+                    findings.extend(categories.into_iter().map(|category| Finding::guardrail(category, level, blocked)));
                 }
                 // A list withholds a description each time it is asked for: the
                 // finding is the first one's.
-                AuditBadge::GuardrailRepeat { categories, described: false, .. } if call => {
-                    findings.extend(categories.into_iter().map(|category| Finding::Guardrail { category, blocked: false }));
+                AuditBadge::GuardrailRepeat { categories, described: false, level, .. } if call => {
+                    findings.extend(categories.into_iter().map(|category| Finding::guardrail(category, level, false)));
                 }
                 AuditBadge::ToolBlocked { phase, .. } | AuditBadge::ToolBlockedOverflow { phase, .. }
                     if call || phase == Phase::Response =>
@@ -154,15 +163,15 @@ impl MarkedRow {
             }
         }
         let steps = self.steps.map(|s| s.0).unwrap_or_default().into_iter();
-        // What an expert found is read from its result (`experts_found`).
+        // What a question found is read from its result (`questions_found`).
         let detectors = steps.filter_map(|s| serde_json::from_value::<GuardrailStepDiff>(s).ok()).filter(|s| s.expert.is_none());
         findings.extend(detectors.filter_map(|s| {
-            Some(Finding::Guardrail { category: s.category?, blocked: s.outcome == GuardrailStepOutcome::Blocked })
+            Some(Finding::guardrail(s.category?, s.level, s.outcome == GuardrailStepOutcome::Blocked))
         }));
         // Of one category, what was blocked says more than what passed.
         let key = |f: &Finding| match f {
-            Finding::Guardrail { category, blocked } => (category.badge_str(), !blocked),
-            Finding::ToolBlocked | Finding::Expert { .. } => ("", false),
+            Finding::Guardrail { category, signal } => (category.badge_str(), std::cmp::Reverse((signal.blocked, signal.level))),
+            Finding::ToolBlocked | Finding::Expert { .. } => ("", std::cmp::Reverse((false, FindingLevel::Minor))),
         };
         findings.sort_by_key(key);
         findings.dedup_by_key(|f| key(f).0);
@@ -216,7 +225,7 @@ pub(crate) async fn detections(conn: &mut Scoped, sessions: &[Uuid], since: Date
             .await?;
         found.extend(rows.into_iter().map(|r| r.detection(call)).filter(|d| !d.findings.is_empty()));
     }
-    for of_request in experts_found(conn, sessions, (since, until)).await? {
+    for of_request in questions_found(conn, sessions, (since, until)).await? {
         match found.iter_mut().find(|d| (d.request_id, d.timestamp) == (of_request.request_id, of_request.timestamp)) {
             Some(held) => held.findings.extend(of_request.findings),
             None => found.push(of_request),
@@ -226,19 +235,20 @@ pub(crate) async fn detections(conn: &mut Scoped, sessions: &[Uuid], since: Date
     Ok(found)
 }
 
-/// What experts found in the requests of `sessions` as they passed, each expert
-/// once for a request, with the worst of it. What is withheld again on each later
+/// What the questions found in the requests of `sessions` as they passed, each
+/// once for a request, with the worst of it; what another detector found is in
+/// the badges. An export rule names a question as it does an expert. What is withheld again on each later
 /// request was found on the first; what was withheld unread was not found, as of a
 /// detector. One a tool call reported before (`repeated`) is
 /// a finding here too, as a detector's is ([`MarkedRow::detection`]): the call may be in
 /// no session. It has no stored finding, and was only recorded.
-async fn experts_found(conn: &mut Scoped, sessions: &[Uuid], window: (DateTime<Utc>, DateTime<Utc>)) -> sqlx::Result<Vec<Detection>> {
+async fn questions_found(conn: &mut Scoped, sessions: &[Uuid], window: (DateTime<Utc>, DateTime<Utc>)) -> sqlx::Result<Vec<Detection>> {
     type Row = (Uuid, Uuid, Uuid, DateTime<Utc>, bool, String, Found);
     let sql = format!(
         "SELECT x.session_id, x.workspace_id, x.request_id, x.timestamp, g.kind <> 'llm', x.expert, \
                 MAX(COALESCE(x.finding, CASE x.level WHEN 'major' THEN {major} ELSE {minor} END))::smallint \
            FROM expert_results x JOIN gateway_audit g ON g.request_id = x.request_id AND g.timestamp = x.timestamp \
-          WHERE x.session_id = ANY($1) AND x.unchecked IS NULL \
+          WHERE x.session_id = ANY($1) AND x.detector_kind = 'question' AND x.unchecked IS NULL \
             AND (x.finding IS NOT NULL AND x.action <> 'replaced_again' OR x.action = 'repeated'){} \
           GROUP BY x.session_id, x.workspace_id, x.request_id, x.timestamp, g.kind, x.expert ORDER BY x.timestamp, x.request_id, x.expert",
         window_sql(&["x.timestamp", "g.timestamp"], 2, 3),
@@ -322,11 +332,11 @@ mod tests {
         let badge = json!([{ "code": "guardrail", "categories": ["prompt_injection", "pii"], "max_confidence": 0.9, "action": "block" }]);
         let got = found(false, badge.clone(), json!([step("prompt_injection", "flagged"), step("pii", "flagged"), step("pii", "blocked")]));
         assert_eq!(got.len(), 2);
-        assert!(got.contains(&Finding::Guardrail { category: PromptInjection, blocked: false }));
-        assert!(got.contains(&Finding::Guardrail { category: Pii, blocked: true }));
+        assert!(got.contains(&Finding::guardrail(PromptInjection, None, false)));
+        assert!(got.contains(&Finding::guardrail(Pii, None, true)));
         // An expert's step is no guardrail finding: its result says it.
         let by_expert = |mut s: serde_json::Value| { s["expert"] = "Legal advice?".into(); s };
-        assert_eq!(found(false, badge.clone(), json!([step("pii", "flagged"), by_expert(step("policy", "flagged"))])), [Finding::Guardrail { category: Pii, blocked: false }]);
+        assert_eq!(found(false, badge.clone(), json!([step("pii", "flagged"), by_expert(step("policy", "flagged"))])), [Finding::guardrail(Pii, None, false)]);
         // An edited message sent back carries the badge again, and no step.
         assert!(found(false, badge, json!([])).is_empty());
     }
@@ -343,10 +353,10 @@ mod tests {
     #[test]
     fn a_calls_badge_is_about_the_call_and_an_unknown_one_is_passed_over() {
         let badges = json!([{ "code": "from_a_later_release" }, { "code": "guardrail", "categories": ["pii"], "max_confidence": 1.0, "action": "flag" }]);
-        assert_eq!(found(true, badges, json!([])), [Finding::Guardrail { category: Pii, blocked: false }]);
+        assert_eq!(found(true, badges, json!([])), [Finding::guardrail(Pii, None, false)]);
         // Reported before by a call that may be in no session.
         let repeat = json!([{ "code": "guardrail_repeat", "categories": ["prompt_injection"], "max_confidence": 1.0 }]);
-        assert_eq!(found(true, repeat, json!([])), [Finding::Guardrail { category: PromptInjection, blocked: false }]);
+        assert_eq!(found(true, repeat, json!([])), [Finding::guardrail(PromptInjection, None, false)]);
         // A tool's description withheld again is the finding of the row that had it first.
         let described = json!([{ "code": "guardrail_repeat", "categories": ["prompt_injection"], "max_confidence": 1.0, "described": true }]);
         assert!(found(true, described, json!([])).is_empty());

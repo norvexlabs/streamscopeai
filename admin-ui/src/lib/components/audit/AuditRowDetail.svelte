@@ -8,7 +8,7 @@
   import WebAuditDetail from '#lib/components/WebAuditDetail.svelte';
   import { page } from '$app/state';
   import { consolePlane, portalPlane } from '#lib/browse/planes.js';
-  import ExpertActions from '#lib/components/experts/ExpertActions.svelte';
+  import DetectorScores from '#lib/components/guardrail/DetectorScores.svelte';
   import FindingsList from '#lib/components/findings/FindingsList.svelte';
   import type { Finding } from '#lib/findings.js';
   import { pageHidden } from '#lib/portalPages.svelte.js';
@@ -64,18 +64,18 @@
   }
 </script>
 
-<!-- What the checks and the experts said of it: the head of the request's own
+<!-- What the detectors said of it: the head of the request's own
      content, wherever its kind shows that. -->
 {#snippet found()}
   <div class="mb-3 empty:hidden" bind:this={box}>
     {#if listed && (failed || findings.length > 0)}
       <FindingsList {findings} {failed} {more} ongo={row.kind === 'llm' ? goTo : undefined} footer={selfScoped ? undefined : scores} />
     {:else if !selfScoped}
-      <ExpertActions {row} />
+      <DetectorScores {row} />
     {/if}
   </div>
 {/snippet}
-{#snippet scores()}<ExpertActions {row} within />{/snippet}
+{#snippet scores()}<DetectorScores {row} within />{/snippet}
 
 {#if row.kind === 'mcp'}
   <McpAuditDetail {row} {onfilteruser} found={head} />

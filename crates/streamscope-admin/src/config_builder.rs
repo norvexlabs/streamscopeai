@@ -38,8 +38,6 @@ pub const BODY_TABLES: &[&str] = &[
     "detectors",
     "downstream_providers",
     "downstream_routes",
-    "expert_questions",
-    "guardrail_check_detectors",
     "guardrail_checks",
     "guardrail_policies",
     "mcp_upstream_servers",
@@ -593,44 +591,15 @@ pub async fn build_tenant_body(
         })?
         .into_own();
 
-    // Who reads for those checks: the detectors they pick, and the default. A
-    // read failure aborts the build here too: a check would lose its detector.
-    let detectors = crate::routes::detectors::load_used(conn, tenant_id)
+    // The detectors those checks name: the classifiers, and the questions each
+    // with the model it asks. A read failure aborts the build here too: a check
+    // would lose its detector.
+    let (classifiers, questions) = crate::routes::detectors::load_used(conn, tenant_id)
         .await
         .map_err(|_| {
             tracing::error!(%tenant_id, "load detectors for config snapshot failed");
             sqlx::Error::Protocol("failed to load detectors for config snapshot".into())
         })?;
-
-    // The experts those checks name, each with what it asks and whom. A read
-    // failure aborts the build here too: a check would lose its expert.
-    let experts = crate::routes::expert_questions::load_used(conn, tenant_id)
-        .await
-        .map_err(|_| {
-            tracing::error!(%tenant_id, "load experts for config snapshot failed");
-            sqlx::Error::Protocol("failed to load experts for config snapshot".into())
-        })?;
-
-    // The same policies as an edge of the previous release reads them, under the
-    // settings key it knows (`{ "<profile_id>": <GuardrailPolicy> }`), so it goes
-    // on enforcing until it is upgraded. A read failure aborts the build here
-    // too; no policy omits the key, which that edge reads as "all default".
-    let guardrail_policies = crate::routes::guardrail::load_all_policies(conn, tenant_id)
-        .await
-        .map_err(|_| {
-            tracing::error!(%tenant_id, "load guardrail policies for config snapshot failed");
-            sqlx::Error::Protocol("failed to load guardrail policies for config snapshot".into())
-        })?;
-    if !guardrail_policies.is_empty() {
-        let map: serde_json::Map<String, serde_json::Value> = guardrail_policies
-            .into_iter()
-            .filter_map(|(pid, p)| Some((pid.to_string(), serde_json::to_value(p).ok()?)))
-            .collect();
-        settings.insert(
-            "guardrail_profiles".to_string(),
-            serde_json::Value::Object(map),
-        );
-    }
 
     // `app_registry` is no longer a `system_settings` row — it's the `apps`
     // table. Inject it under the same key + shape the proxy reads (an array of
@@ -959,8 +928,8 @@ pub async fn build_tenant_body(
         default_workspace_id,
         agent_workspace_id,
         guardrail_profiles,
-        detectors,
-        experts,
+        classifiers,
+        questions,
         workspace_profiles,
         default_profiles,
         profile_modes,

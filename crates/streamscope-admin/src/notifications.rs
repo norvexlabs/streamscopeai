@@ -27,12 +27,8 @@ pub enum NotificationKind {
     /// unrevoked). Auto-refreshing MCP OAuth credentials are intentionally not
     /// included — they rotate on their own and would be noise.
     CredentialExpiring,
-    /// The inline guardrail flagged untrusted content — emitted per category
-    /// class (prompt-injection / jailbreak, or PII) so the title and deep-link
-    /// match the detection, across both the inbound-prompt and fetched-web-content
-    /// surfaces. Observe-mode signal, gated behind the per-tenant
-    /// `notify_on_detection` toggle and deduped per category per day so the
-    /// false-positive-bake phase can't flood the operator.
+    /// A detector with Notify on in a guardrail profile found something: at most
+    /// one a day for each detector.
     GuardrailDetection,
     /// An upstream server stopped responding (the proxy's circuit breaker tripped
     /// it out of rotation after repeated transport failures). Deduped per outage

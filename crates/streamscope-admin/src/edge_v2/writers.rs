@@ -1602,7 +1602,7 @@ async fn insert_audit_jsonb(
 ) -> Result<(), sqlx::Error> {
     insert_gateway_audit_jsonb(conn, payload, "llm").await?;
     insert_llm_audit_jsonb(conn, payload).await?;
-    insert_expert_results_jsonb(conn, payload).await
+    insert_detector_results_jsonb(conn, payload).await
 }
 
 /// UPSERT the materialized `sessions` row for gateway traffic that carries a
@@ -1920,24 +1920,24 @@ const GATEWAY_AUDIT_INSERT_RETURNING: &str = concat!(gateway_audit_insert!(), " 
 /// What a record's checks come to (`Signal::rank`); `None`: they found nothing.
 #[derive(Clone, Copy)]
 struct Stamp {
-    /// Every check, the experts included.
+    /// Every check, the questions included.
     finding: Option<i16>,
-    /// The same without what an expert only recorded: what a member is shown.
+    /// The same without what a question only recorded: what a member is shown.
     rules: Option<i16>,
 }
 
-/// The [`Stamp`] of a record, from its badges and its experts' results.
+/// The [`Stamp`] of a record, from its badges and its detectors' results.
 fn stamp_of(record: &serde_json::Value, turn: bool) -> Stamp {
     fn each<T: serde::de::DeserializeOwned>(list: Option<&serde_json::Value>) -> Vec<T> {
         // One this build cannot read does not hide the others.
         list.and_then(|l| l.as_array()).into_iter().flatten().filter_map(|one| T::deserialize(one).ok()).collect()
     }
-    stamp(&each(record.get("badges")), &each(record.get("expert_results")), turn)
+    stamp(&each(record.get("badges")), &each(record.get("detector_results")), turn)
 }
 
-fn stamp(badges: &[streamscope_core::audit::AuditBadge], experts: &[streamscope_core::guardrail::ExpertResult], turn: bool) -> Stamp {
+fn stamp(badges: &[streamscope_core::audit::AuditBadge], results: &[streamscope_core::guardrail::DetectorResult], turn: bool) -> Stamp {
     use streamscope_core::audit::Signal;
-    Stamp { finding: Signal::of(badges, experts, turn).map(Signal::rank), rules: Signal::of_own(badges, experts, turn).map(Signal::rank) }
+    Stamp { finding: Signal::of(badges, results, turn).map(Signal::rank), rules: Signal::of_own(badges, results, turn).map(Signal::rank) }
 }
 
 /// The [`Stamp`]s of `payload`'s records, in their order, column by column.
@@ -2021,7 +2021,7 @@ pub async fn insert_mcp_audit_jsonb(
     upsert_gateway_only_sessions(&mut *conn, payload, &fresh).await?;
     mark_sessions(&mut *conn, payload).await?;
 
-    insert_expert_results_jsonb(&mut *conn, payload).await?;
+    insert_detector_results_jsonb(&mut *conn, payload).await?;
 
     let inserted: Vec<(uuid::Uuid,)> = sqlx::query_as(
         // Cross-instance protocol_version recovery happens in two layers:
@@ -2218,7 +2218,7 @@ pub async fn insert_a2a_audit_jsonb(
     let fresh = insert_gateway_audit_jsonb_fresh(conn, payload, "a2a").await?;
     upsert_gateway_only_sessions(&mut *conn, payload, &fresh).await?;
     mark_sessions(&mut *conn, payload).await?;
-    insert_expert_results_jsonb(&mut *conn, payload).await?;
+    insert_detector_results_jsonb(&mut *conn, payload).await?;
 
     sqlx::query(
         "INSERT INTO a2a_audit (
@@ -2365,31 +2365,32 @@ pub async fn insert_mcp_sse_events_jsonb(
     Ok(())
 }
 
-/// What [`insert_expert_results_jsonb`] reads of a record, each result with what it
-/// comes to (`Signal::of_expert`) as `finding`.
+/// What [`insert_detector_results_jsonb`] reads of a record, each result with what it
+/// comes to (`Signal::of_result`) as `finding`.
 fn with_stamped_results(record: &serde_json::Value) -> serde_json::Value {
     use serde::Deserialize;
     const KEPT: [&str; 8] =
         ["tenant_id", "request_id", "timestamp", "workspace_id", "user_id", "conversation_session_id", "conversation_id", "session_id"];
     let mut kept: serde_json::Map<String, serde_json::Value> =
         KEPT.into_iter().filter_map(|key| Some((key.to_string(), record.get(key)?.clone()))).collect();
-    let mut results = record.get("expert_results").cloned().unwrap_or_default();
+    let mut results = record.get("detector_results").cloned().unwrap_or_default();
     for result in results.as_array_mut().into_iter().flatten() {
-        let found = streamscope_core::guardrail::ExpertResult::deserialize(&*result).ok();
-        let rank = found.as_ref().and_then(streamscope_core::audit::Signal::of_expert).map(|signal| signal.rank());
+        let found = streamscope_core::guardrail::DetectorResult::deserialize(&*result).ok();
+        let rank = found.as_ref().and_then(streamscope_core::audit::Signal::of_result).map(|signal| signal.rank());
         if let Some(fields) = result.as_object_mut() {
             fields.insert("finding".to_string(), serde_json::json!(rank));
         }
     }
-    kept.insert("expert_results".to_string(), results);
+    kept.insert("detector_results".to_string(), results);
     serde_json::Value::Object(kept)
 }
 
-/// Insert what the experts said while the requests passed, which their records
-/// carry (`streamscope_core::guardrail::ExpertResult`), a row for each. The
+/// Insert what the detectors said while the requests passed, which their records
+/// carry (`streamscope_core::guardrail::DetectorResult`), a row for each, into
+/// `expert_results`: its `expert_id` and `expert` are the detector's. The
 /// session is the one the request's own row is read in.
-async fn insert_expert_results_jsonb(conn: &mut IngestConn, payload: &serde_json::Value) -> Result<(), sqlx::Error> {
-    let carries = |item: &&serde_json::Value| item.get("expert_results").and_then(|r| r.as_array()).is_some_and(|r| !r.is_empty());
+async fn insert_detector_results_jsonb(conn: &mut IngestConn, payload: &serde_json::Value) -> Result<(), sqlx::Error> {
+    let carries = |item: &&serde_json::Value| item.get("detector_results").and_then(|r| r.as_array()).is_some_and(|r| !r.is_empty());
     let read: Vec<serde_json::Value> = payload.as_array().into_iter().flatten().filter(carries).map(with_stamped_results).collect();
     if read.is_empty() {
         return Ok(());
@@ -2397,8 +2398,9 @@ async fn insert_expert_results_jsonb(conn: &mut IngestConn, payload: &serde_json
     sqlx::query(
         "INSERT INTO expert_results (
             tenant_id, request_id, timestamp, workspace_id, user_id, session_id,
-            expert_id, place, item, expert, tool_use_id, tool, probability, unchecked, flag_from, level, flagged, action,
-            question, model_alias, model, duration_ms, decision_request_id, decision_at, finding
+            expert_id, place, item, expert, tool_use_id, tool, answer, probability, unchecked, flag_from, level, flagged, action,
+            question, model_alias, model, duration_ms, decision_request_id, decision_at, finding,
+            detector_kind, category, notify, times
         )
         SELECT
             (j->>'tenant_id')::uuid,
@@ -2407,13 +2409,15 @@ async fn insert_expert_results_jsonb(conn: &mut IngestConn, payload: &serde_json
             COALESCE((j->>'workspace_id')::uuid, '00000000-0000-0000-0000-000000000000'::uuid),
             (j->>'user_id')::uuid,
             COALESCE((j->>'conversation_session_id')::uuid, (j->>'conversation_id')::uuid, (j->>'session_id')::uuid),
-            r.expert_id, r.place, r.item, r.expert, r.tool_use_id, r.tool, r.probability, r.unchecked, r.flag_from, r.level, r.flagged, r.action,
-            r.question, r.model_alias, r.model, r.duration_ms, r.decision_request_id, r.decision_at, r.finding
+            r.detector_id, r.place, r.item, r.detector, r.tool_use_id, r.tool, r.answer, r.probability, r.unchecked, r.flag_from, r.level, r.flagged, r.action,
+            r.question, r.model_alias, r.model, r.duration_ms, r.decision_request_id, r.decision_at, r.finding,
+            r.detector_kind, r.category, COALESCE(r.notify, false), r.times
         FROM jsonb_array_elements($1) AS j
-        CROSS JOIN LATERAL jsonb_to_recordset(j->'expert_results') AS r(
-            expert_id uuid, place text, item int, expert text, tool_use_id text, tool text, probability real, unchecked text,
+        CROSS JOIN LATERAL jsonb_to_recordset(j->'detector_results') AS r(
+            detector_id uuid, place text, item int, detector text, tool_use_id text, tool text, answer text, probability real, unchecked text,
             flag_from real, level text, flagged boolean, action text, question text, model_alias text, model text, duration_ms int,
-            decision_request_id uuid, decision_at timestamptz, finding smallint
+            decision_request_id uuid, decision_at timestamptz, finding smallint,
+            detector_kind text, category text, notify boolean, times int
         )
         ON CONFLICT (tenant_id, request_id, timestamp, expert_id, place, item) DO NOTHING",
     )
@@ -2640,7 +2644,7 @@ async fn upsert_session_for_turn(
     record: &streamscope_core::audit::AuditRecord,
     session_id: uuid::Uuid,
 ) -> Result<(), sqlx::Error> {
-    let found = stamp(&record.badges, &record.expert_results.all(), true);
+    let found = stamp(&record.badges, &record.detector_results.all(), true);
     // For media turns, fall back to the first text input block in the canonical
     // media_call when no chat prompt is set.
     let first_prompt: Option<String> = record.first_user_prompt.clone().or_else(|| {
@@ -2986,31 +2990,24 @@ mod permanent_rejection_tests {
 #[cfg(test)]
 mod stamp_tests {
     use serde_json::{json, Value};
-    use streamscope_core::guardrail::{Checkpoint, Expert, ExpertAction, ExpertResult, StoredExpert, Unchecked};
+    use streamscope_core::guardrail::{Checkpoint, DetectorAction, DetectorKind, Unchecked};
 
     use super::{stamps, with_stamped_results};
 
-    fn result(flagged: bool, action: ExpertAction) -> Value {
-        let expert = Expert::open(&StoredExpert {
-            id: uuid::Uuid::nil(),
-            name: "Billing".into(),
-            kind: "noul".into(),
-            instructions: "Is it?".into(),
-            criteria: None,
-            counts: None,
-            flag_from: 0.5,
-            level: streamscope_core::audit::FindingLevel::Major,
-            model: None,
-        });
-        json!(ExpertResult { flagged, action, ..expert.unread(Checkpoint::UserMessages, Unchecked::Timeout) })
+    fn result(flagged: bool, action: DetectorAction) -> Value {
+        json!({
+            "detector_id": uuid::Uuid::nil(), "detector_kind": DetectorKind::Question, "detector": "Billing",
+            "place": Checkpoint::UserMessages, "item": 0, "times": 1, "unchecked": Unchecked::Timeout,
+            "level": "major", "flagged": flagged, "action": action,
+        })
     }
 
     #[test]
-    fn a_member_s_stamp_holds_what_an_expert_stopped_and_never_what_it_only_recorded() {
+    fn a_member_s_stamp_holds_what_a_question_stopped_and_never_what_it_only_recorded() {
         let withheld = json!([{ "code": "guardrail_error", "reason": "timeout", "withheld": true }]);
         let records = json!([
-            { "badges": [], "expert_results": [result(true, ExpertAction::Recorded)] },
-            { "badges": withheld, "expert_results": [result(true, ExpertAction::Refused)] },
+            { "badges": [], "detector_results": [result(true, DetectorAction::Recorded)] },
+            { "badges": withheld, "detector_results": [result(true, DetectorAction::Refused)] },
             { "badges": withheld },
             { "badges": [] },
         ]);
@@ -3020,14 +3017,15 @@ mod stamp_tests {
     #[test]
     fn each_result_is_stamped_with_what_it_comes_to_and_the_record_is_cut_to_what_is_read() {
         let results = [
-            result(true, ExpertAction::Recorded),
-            result(false, ExpertAction::Refused),
-            result(false, ExpertAction::NotChecked),
-            json!({ "expert": "of a later build" }),
+            result(true, DetectorAction::Recorded),
+            result(false, DetectorAction::Refused),
+            result(false, DetectorAction::NotChecked),
+            json!({ "detector": "of a later build" }),
         ];
-        let kept = with_stamped_results(&json!({ "tenant_id": "t", "badges": [], "expert_results": results }));
-        let found: Vec<_> = kept["expert_results"].as_array().unwrap().iter().map(|r| r["finding"].clone()).collect();
-        assert_eq!(found, [json!(3), json!(4), Value::Null, Value::Null]);
+        let kept = with_stamped_results(&json!({ "tenant_id": "t", "badges": [], "detector_results": results }));
+        let found: Vec<_> = kept["detector_results"].as_array().unwrap().iter().map(|r| r["finding"].clone()).collect();
+        // Withheld because nobody read it: minor, whatever the level of a finding.
+        assert_eq!(found, [json!(3), json!(2), Value::Null, Value::Null]);
         assert_eq!((kept.get("tenant_id"), kept.get("badges")), (Some(&json!("t")), None));
     }
 }

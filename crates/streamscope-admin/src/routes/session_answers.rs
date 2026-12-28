@@ -27,11 +27,36 @@ fn failed(what: &'static str) -> impl Fn(sqlx::Error) -> ApiError {
     }
 }
 
+/// What a list of sessions is narrowed to: what an expert that asks a question
+/// answered of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpertResultIs {
+    Flagged,
+    Clean,
+    /// There is an answer: `flagged` or `clean`.
+    Checked,
+    NotChecked,
+}
+
+impl ExpertResultIs {
+    /// The rows of `session_answers sa` it names: one that waits for its first
+    /// answer is not checked, and one read only in part was.
+    pub(crate) const fn predicate(self) -> &'static str {
+        match self {
+            Self::Flagged => " AND sa.status = 'flagged'",
+            Self::Clean => " AND sa.status IN ('clean', 'partly_read')",
+            Self::Checked => " AND sa.status IN ('flagged', 'clean', 'partly_read')",
+            Self::NotChecked => " AND sa.status NOT IN ('flagged', 'clean', 'partly_read')",
+        }
+    }
+}
+
 /// What an answer says of a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AnswerStatus {
-    /// The probability reached the threshold.
+    /// An answer that is a problem reached its limit.
     Flagged,
     /// It did not, and the session was read whole.
     Clean,
@@ -123,8 +148,9 @@ pub struct AnswerShare {
     /// An option's name, a level's text, or `yes`.
     pub answer: String,
     pub probability: f32,
-    /// Whether it counts as a finding.
-    pub counts: bool,
+    /// The limit from which this answer is a problem; `null` for one that is none.
+    #[schema(required)]
+    pub problem_from: Option<f32>,
 }
 
 /// What an expert's question was answered about a session.
@@ -140,11 +166,16 @@ pub struct SessionAnswer {
     /// Why, for a session not judged.
     #[schema(required)]
     pub cause: Option<AnswerCause>,
-    /// The probability of the answers that count.
+    /// The answer that decided: of those that are a problem, the nearest to its own
+    /// limit or the furthest past it. `null` for a session not judged.
+    #[schema(required)]
+    pub answer: Option<String>,
+    /// Its probability.
     #[schema(required)]
     pub probability: Option<f32>,
-    /// The threshold when it was asked.
-    pub flag_from: f32,
+    /// Its limit when it was asked.
+    #[schema(required)]
+    pub flag_from: Option<f32>,
     /// The share of the session that was sent, 1 when it was whole.
     #[schema(required)]
     pub share_read: Option<f32>,
@@ -180,9 +211,10 @@ struct AnswerRow {
     expert: String,
     status: String,
     cause: Option<String>,
+    answer: Option<String>,
     probability: Option<f32>,
     shares: Option<sqlx::types::Json<Vec<(String, f32)>>>,
-    flag_from: f32,
+    flag_from: Option<f32>,
     share_read: Option<f32>,
     question: Value,
     model_alias: String,
@@ -197,34 +229,22 @@ struct AnswerRow {
 
 /// The answers a stored question has.
 fn answers_of(question: &Value) -> Option<Answers> {
-    let member = |name: &str| question.get(name).filter(|v| !v.is_null());
-    Answers::stored(question.get("type")?.as_str()?, member("criteria"), member("counts"))
+    Answers::stored(question.get("type")?.as_str()?, question.get("criteria")?)
 }
 
 fn instructions_of(question: &Value) -> String {
     question.get("instructions").and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-/// Each share with the words of its answer, and whether it counts.
+/// Each share with the words of its answer, and its limit.
 fn shares_of(question: &Value, shares: Vec<(String, f32)>) -> Vec<AnswerShare> {
     let answers = answers_of(question);
     shares
         .into_iter()
         .map(|(name, probability)| {
-            let (answer, counts) = match &answers {
-                Some(Answers::Score { levels, counts }) => {
-                    let place = name.parse::<u32>().ok();
-                    let text = place.and_then(|at| levels.get(usize::try_from(at).ok()?)).cloned();
-                    (text.unwrap_or(name), place.is_some_and(|at| counts.contains(&at)))
-                }
-                Some(Answers::Choice { counts, .. }) => {
-                    let counts = counts.contains(&name);
-                    (name, counts)
-                }
-                Some(Answers::Noul) => (name, true),
-                None => (name, false),
-            };
-            AnswerShare { answer, probability, counts }
+            let known = answers.as_ref().and_then(|answers| answers.named(&name));
+            let (answer, problem_from) = known.unwrap_or((name, None));
+            AnswerShare { answer, probability, problem_from }
         })
         .collect()
 }
@@ -238,6 +258,7 @@ impl From<AnswerRow> for SessionAnswer {
             expert: row.expert,
             status: AnswerStatus::stored(&row.status),
             cause: row.cause.and_then(|name| AnswerCause::ALL.into_iter().find(|c| c.as_str() == name)),
+            answer: row.answer,
             probability: row.probability,
             flag_from: row.flag_from,
             share_read: row.share_read,
@@ -294,7 +315,7 @@ pub async fn list_session_answers(
     let offset = super::resolve_offset(params.offset);
     let rows: Vec<AnswerRow> = sqlx::query_as(
         "SELECT a.session_id, left(s.first_user_prompt, 200) AS session_title, a.expert_id, e.axis AS expert, a.status, a.cause, \
-                a.probability, a.shares, a.flag_from, a.share_read, a.question, a.model_alias, a.model, \
+                a.answer, a.probability, a.shares, a.flag_from, a.share_read, a.question, a.model_alias, a.model, \
                 a.input_tokens, a.duration_ms, a.decision_request_id, a.decision_at, COALESCE(s.updated_at > a.session_last_at, false) AS session_went_on, a.judged_at \
            FROM session_answers a \
            JOIN agent_experts e ON e.tenant_id = a.tenant_id AND e.id = a.expert_id \
@@ -420,17 +441,17 @@ mod tests {
 
     use super::*;
 
-    /// A level is shown by its text, and the lowest can be the one that counts.
+    /// A level is shown by its text, and the lowest can be the one that is a problem.
     #[test]
-    fn a_share_says_which_answer_it_is_and_whether_it_counts() {
-        let score = json!({ "type": "score", "criteria": ["Fail", "Pass"], "counts": [0] });
+    fn a_share_says_which_answer_it_is_and_from_where_it_is_a_problem() {
+        let score = json!({ "type": "score", "criteria": [{ "text": "Fail", "problem_from": 0.25 }, { "text": "Pass" }] });
         let shares = shares_of(&score, vec![("0".into(), 0.3), ("1".into(), 0.7)]);
-        assert_eq!(shares.iter().map(|s| (s.answer.as_str(), s.counts)).collect::<Vec<_>>(), [("Fail", true), ("Pass", false)]);
-        let yes = json!({ "type": "noul", "criteria": null, "counts": null });
-        assert!(shares_of(&yes, vec![("yes".into(), 0.3)])[0].counts);
-        // One a later release asked: its own names, and nothing said to count.
-        let later = shares_of(&json!({ "type": "box" }), vec![("x".into(), 0.3)]);
-        assert_eq!((later[0].answer.as_str(), later[0].counts), ("x", false));
+        assert_eq!(shares.iter().map(|s| (s.answer.as_str(), s.problem_from)).collect::<Vec<_>>(), [("Fail", Some(0.25)), ("Pass", None)]);
+        let yes = json!({ "type": "noul", "criteria": { "problem_from": 0.5 } });
+        assert_eq!(shares_of(&yes, vec![("yes".into(), 0.3)])[0].problem_from, Some(0.5));
+        // One a later release asked: its own names, and none said to be a problem.
+        let later = shares_of(&json!({ "type": "box", "criteria": {} }), vec![("x".into(), 0.3)]);
+        assert_eq!((later[0].answer.as_str(), later[0].problem_from), ("x", None));
     }
 
     #[test]

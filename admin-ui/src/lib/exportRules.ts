@@ -12,7 +12,7 @@ export type ContentLevel = components['schemas']['ExportLevel'];
 export type Destination = components['schemas']['ExportDestination'];
 
 export const TRIGGERS: readonly { value: TriggerType; label: string }[] = [
-	{ value: 'alert', label: 'An expert raises an alert' },
+	{ value: 'alert', label: 'An expert or a question raises an alert' },
 	{ value: 'guardrail', label: 'The guardrail finds something' },
 	{ value: 'tool_blocked', label: 'The tool policy blocks a call' },
 	{ value: 'sample', label: 'A share of all sessions' },
@@ -91,7 +91,7 @@ const list = (words: string[]): string =>
 export function triggerText(t: ExportTrigger): string {
 	switch (t.type) {
 		case 'alert': {
-			const who = t.experts?.length ? `the ${list(t.experts.map(expertTitle))} expert` : 'an expert';
+			const who = t.experts?.length ? list(t.experts.map((e) => `“${expertTitle(e)}”`)) : 'an expert or a question of the guardrail';
 			const level = t.min_level === 'major' ? 'major' : `${t.min_level} or more severe`;
 			return `${who} raises an alert (${level})`;
 		}

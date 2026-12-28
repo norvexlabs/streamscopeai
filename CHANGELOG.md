@@ -5,6 +5,90 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.89]
+
+### Before you upgrade
+
+**You cannot go back to an earlier release after this upgrade**: it is refused. Take a backup first.
+
+**BREAKING: the guardrail and the experts are now two separate things.** The guardrail reads texts while a request passes. An
+expert reads a session after it is finished. The upgrade moves what you have, and each text is checked as before:
+
+- An expert that read messages, tool results or tool calls is now a **detector** of the guardrail, a question with the same
+  words, on the same texts. It keeps its results.
+- Each profile keeps its modes and locks. They are now set for each detector on each text.
+- **The sensitivity of a classifier is no longer in the profile, and what you had is not kept.** Each classifier has one number,
+  from which a text is a problem. All start at 0.90, the former **Medium**. If you used **Low** or **High**, open **Guardrail →
+  Definitions** after the upgrade and set it there. Personal information keeps its sensitivity in the profile.
+- **Each answer of a question has its own number, and answers are no longer added up.** A question with one answer that is a
+  problem works as before. If several options or levels were marked, each now has the number that the question had. Lower these
+  numbers, or the question finds less: two answers at 0.45 each no longer make 0.90.
+- **Notify on Detection** and **Spotlight Fetched Content** were for the whole organization. They are now set for each detector
+  on each text: **Notify**, and **Tell the model it is a web page**.
+
+**If you use the admin API**, change your scripts:
+
+- `/api/v1/admin/detectors` holds classifiers and questions. There is no default detector any more, and no `set-default` action.
+- `PATCH /api/v1/admin/profiles/{id}/guardrail` takes a list of `checks`, one for each detector on each text.
+- `/api/v1/admin/settings/guardrail` holds only the default decision model of the guardrail.
+- What the detectors found is at `/api/v1/admin/detector-results`.
+- A question has no `flag_from` and no `counts`. Each answer that is a problem has a `problem_from`: on `answer` for yes or no, on
+  an option or on a level for the others. A level is an object with a `text`.
+- A check of a guardrail profile has no `threshold`. A classifier has a `problem_from`, and no `uses_threshold`.
+- In results, `answer` names the answer that decided, and `flag_from` is `null` where there is no limit.
+- **BREAKING (admin and portal API):** the lists of requests and sessions take fewer filters, and links with the old ones no
+  longer filter:
+
+  | Removed | Use |
+  |---|---|
+  | `sandboxed=true`, `sandboxed=false` | `badges=sandbox`, `badges=!sandbox` |
+  | `cache=hit` | `badges=cache_hit` |
+  | `has_guardrail=true` | `badges=guardrail,guardrail_error`, or `detector_result=flagged` in the admin API |
+
+
+### Added
+
+- **One list of detectors.** Under **Guardrail → Definitions** you make a classifier or a question to a decision model, and give
+  it a name. Then you add it to the texts that it must read, in a profile. Several detectors can read the same text, and each
+  has its own mode, level and lock.
+- **You see every possible answer of a question, and what each one does.** A question has one of three kinds of answers:
+  **Yes / No**, **A list** or **A scale**. One table shows the answers, which are a problem, and from which number. It is the same
+  for a detector and for an expert. A result names the answer: "legal: 0.50 (a problem from 0.45)".
+- **You choose the level of what a detector finds**, Major or Minor, for each text. Before, a prompt injection was always
+  Major and personal information always Minor. They still start there.
+- **A notification for each detector.** Turn on **Notify** where you want it. The notification names the detector.
+- **Dashboard → Guardrail** shows what each detector found, blocked or could not check. Every number opens its requests. For
+  classifiers and personal information, the figures start at this upgrade.
+- **The filter Found by** in **Audit Log** and **Sessions**. In Audit Log it lists the requests in which a detector found
+  something, in Sessions the sessions in which an expert did. Choose one, or any of them.
+- **You can filter by a badge that is not there.** In **Badges**, click once for the rows with a badge, twice for the rows
+  without it. In the API, write `!` before the badge: `badges=!cache_hit`.
+- **Decision models are recognised on llama.cpp and llama-swap servers.** A model sync sets **Decision model (System One)**
+  on them, so an administrator no longer has to. A protocol already set on a model is never changed: if a decision model on
+  such a server still shows **Chat Completions**, set its protocol once by hand. Other servers do not say at which address
+  their decision models answer, so nothing changes for them.
+  **Before you upgrade:** if you also chat with a decision model of such a server, set its protocol to **Chat Completions**.
+  Otherwise the next sync makes it a decision model, and its chat requests are refused.
+
+### Changed
+
+- **Fewer filters in Audit Log and Sessions, and in the portal:**
+  - **Found** replaces **Level** and **Action**. **Not blocked** means: found, but let through.
+  - **Sandbox** is a badge, on each request sent from a sandbox and in **Badges**. The separate filter is gone.
+  - **API key**, **Cache** and **Cache mode** show only when you come from a number of a dashboard.
+  - **Guardrail** is no longer in **Badges**: **Found** and **Found by** say it.
+- **Two badges have a clearer name:** **Not Cached** is now **Answer not saved**, and **Not applied** is now **Would change**.
+- **Dashboard → Experts** shows finished sessions only.
+- **The guardrail has its own default decision model**, in **Guardrail → Definitions**. The upgrade copies the one that your
+  experts use.
+- **A new organization** has the question **Outside the request?** ready in the guardrail. No profile uses it until you add it.
+- **The form of a new expert** no longer offers a ready-made one.
+
+### Fixed
+
+- **Saving a model without touching its protocol no longer fixes the protocol on it.** The model keeps following its
+  server's, and its editor says so: **Same as the server**.
+
 ## [2026.12.88]
 
 ### Before you upgrade

@@ -22,6 +22,7 @@
 
 use uuid::Uuid;
 
+use streamscope_core::config::model_map::DECISION_FORMAT;
 use streamscope_core::config::upstream_transport::UpstreamTransport;
 
 use std::collections::HashMap;
@@ -621,7 +622,21 @@ pub(crate) async fn apply_sync(
             }
         }
     }
-    let discovered: Vec<DiscoveredModel> = fresh.iter().map(|(name, ds)| fold_answers(name, ds)).collect();
+    let mut discovered: Vec<DiscoveredModel> = fresh.iter().map(|(name, ds)| fold_answers(name, ds)).collect();
+    // The protocol is stored, by a sync or by a review's import, and no sync takes
+    // one away: an endpoint that did not answer now may serve something else under
+    // the name. A disabled one is held to what it last reported (`fold_members`),
+    // which a review does not read.
+    let silent = answers.iter().any(|a| match a.answer {
+        Discovery::Answered(_) => false,
+        Discovery::NotAsked => mode == SyncMode::Manual,
+        Discovery::Failed(_) | Discovery::Changed => true,
+    });
+    if silent {
+        for d in &mut discovered {
+            d.decision_model = d.decision_model.filter(|yes| !yes);
+        }
+    }
     let new_models: Vec<DiscoveredModel> =
         discovered.iter().filter(|d| plan.new_models.contains(&d.id)).cloned().collect();
 
@@ -772,13 +787,22 @@ pub(crate) async fn apply_sync(
     //    the membership rows just written, so a replica that did not answer
     //    this time still counts with what it last reported), the price from the
     //    first endpoint that published one, and a model that previously
-    //    vanished and has reappeared is reinstated.
+    //    vanished and has reappeared is reinstated. A new model was just
+    //    inserted with this sync's answers, so it needs the fold only to settle
+    //    whether every endpoint serves it as a decision model.
     for d in &discovered {
-        if !existing_names.contains(&d.id) {
+        let existing = existing_names.contains(&d.id);
+        if !existing && d.decision_model != Some(true) {
             continue;
         }
         let Some(model_id) = ids.get(&d.id) else { continue };
         let (mut folded, complete) = fold_members(conn, *model_id).await?;
+        if d.decision_model == Some(true) && complete && folded.decision_model == Some(true) {
+            mark_decision_model(conn, *model_id).await?;
+        }
+        if !existing {
+            continue;
+        }
         folded.id = d.id.clone();
         folded.rates = d.rates.clone();
         refresh_discovered(conn, server_id, &folded, !complete).await?;
@@ -821,6 +845,9 @@ pub(crate) async fn apply_sync(
     Ok(outcome)
 }
 
+/// The name [`ReportedFacts::capabilities`] keeps [`DiscoveredModel::decision_model`] under.
+const DECISION_MODEL: &str = "decision_model";
+
 /// What one endpoint's answer reported for a model, as stored on its row.
 fn reported_facts(d: &DiscoveredModel) -> ReportedFacts {
     let caps = [
@@ -834,6 +861,7 @@ fn reported_facts(d: &DiscoveredModel) -> ReportedFacts {
         ("supports_pdf_input", d.supports_pdf_input),
         ("supports_response_schema", d.supports_response_schema),
         ("supports_system_messages", d.supports_system_messages),
+        (DECISION_MODEL, d.decision_model),
     ];
     ReportedFacts {
         context_window: d.context_window,
@@ -848,9 +876,13 @@ fn reported_facts(d: &DiscoveredModel) -> ReportedFacts {
 /// denies it, unknown when none reports it. A member that reports nothing
 /// neither narrows nor widens — replicas of one engine report alike, and an
 /// engine that publishes no capabilities (vLLM) must not erase the catalog's.
+/// Only `decision_model` needs every member to say it: it says at which path the
+/// model is asked, and one that is silent may not answer there.
 pub(crate) fn fold_facts<'a>(members: impl IntoIterator<Item = &'a ReportedFacts>) -> ReportedFacts {
     let mut out = ReportedFacts::default();
+    let mut silent = false;
     for f in members {
+        silent |= !f.capabilities.contains_key(DECISION_MODEL);
         out.context_window = min_known(out.context_window, f.context_window);
         out.max_output_tokens = min_known(out.max_output_tokens, f.max_output_tokens);
         for (k, v) in &f.capabilities {
@@ -859,6 +891,9 @@ pub(crate) fn fold_facts<'a>(members: impl IntoIterator<Item = &'a ReportedFacts
                 .and_modify(|cur| *cur = *cur && *v)
                 .or_insert(*v);
         }
+    }
+    if silent && out.capabilities.get(DECISION_MODEL) == Some(&true) {
+        out.capabilities.remove(DECISION_MODEL);
     }
     out
 }
@@ -887,6 +922,7 @@ fn discovered_from_facts(name: &str, f: &ReportedFacts) -> DiscoveredModel {
         supports_pdf_input: cap("supports_pdf_input"),
         supports_response_schema: cap("supports_response_schema"),
         supports_system_messages: cap("supports_system_messages"),
+        decision_model: cap(DECISION_MODEL),
         ..Default::default()
     }
 }
@@ -1206,6 +1242,19 @@ async fn insert_discovered(
     Ok(())
 }
 
+/// Give a model its own protocol, the decision models' one, when it has none. A
+/// stored protocol is an administrator's and is never replaced, and nothing here
+/// ever takes one away.
+async fn mark_decision_model(conn: &mut Scoped, model_id: Uuid) -> Result<(), SyncError> {
+    sqlx::query("UPDATE upstream_models SET upstream_api_format = $2 WHERE id = $1 AND upstream_api_format IS NULL")
+        .bind(model_id)
+        .bind(DECISION_FORMAT)
+        .execute(&mut *conn)
+        .await
+        .map_err(SyncError::Db)?;
+    Ok(())
+}
+
 /// Reinstate a model that previously vanished and has now reappeared in
 /// discovery. A vanished model with hand-built routes was left disabled with its
 /// routes flagged `upstream_model_vanished` (a vanished model with no manual
@@ -1342,6 +1391,17 @@ mod tests {
         assert_eq!(f.capabilities.get("supports_reasoning"), Some(&true));
         // Reported by none: unknown, so the catalog's value stands.
         assert_eq!(f.capabilities.get("supports_caching"), None);
+    }
+
+    #[test]
+    fn a_decision_model_is_one_only_when_every_endpoint_says_so() {
+        let says = |decision_model| DiscoveredModel { id: "m".into(), decision_model, ..Default::default() };
+        let fold = |a, b| fold_answers("m", &[&says(a), &says(b)]).decision_model;
+        assert_eq!(fold(Some(true), Some(true)), Some(true));
+        assert_eq!(fold(Some(true), None), None);
+        assert_eq!(fold(None, Some(true)), None);
+        assert_eq!(fold(Some(true), Some(false)), Some(false));
+        assert_eq!(fold(None, None), None);
     }
 
     #[test]

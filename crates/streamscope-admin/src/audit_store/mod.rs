@@ -26,13 +26,12 @@
 pub(crate) mod activity;
 pub(crate) mod analytics;
 pub(crate) mod asking;
-pub(crate) mod expert_results;
+pub(crate) mod detector_results;
 pub(crate) mod exports;
 pub(crate) mod failures;
 pub(crate) mod filters;
 pub(crate) mod findings;
 pub(crate) mod grain;
-pub(crate) mod guardrail;
 pub(crate) mod logs;
 pub(crate) mod ownership;
 pub(crate) mod purge;

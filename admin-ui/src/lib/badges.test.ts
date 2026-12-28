@@ -4,6 +4,7 @@ import {
 	detailBadges,
 	BADGE_REGISTRY,
 	badgeFilterGroups,
+	cycleBadgeFilter,
 	dedupeBadgesByCode,
 	guardrailsOfCall,
 	isAttentionCode,
@@ -167,40 +168,55 @@ describe('detailBadges', () => {
 
 const FILTERABLE = CODES.filter((c) => BADGE_REGISTRY[c].family !== 'alert');
 
+const ALL = ['llm', 'mcp', 'web', 'a2a'] as const;
+const OFFERED = badgeFilterGroups(ALL).flatMap((g) => g.codes);
+
 describe('parseBadgeFilter', () => {
-	it('reads the known codes it names, in order, once each', () => {
-		expect(parseBadgeFilter(' guardrail,,tool_blocked,guardrail ')).toEqual(['guardrail', 'tool_blocked']);
-		expect(parseBadgeFilter('')).toEqual([]);
-		expect(parseBadgeFilter(undefined)).toEqual([]);
+	it('reads the codes asked for and those ruled out, in order, once each', () => {
+		expect(parseBadgeFilter(' cache_hit,,!tool_blocked,cache_hit,sandbox,!tool_blocked ')).toEqual({ with: ['cache_hit', 'sandbox'], without: ['tool_blocked'], unknown: [] });
+		for (const none of ['', undefined]) expect(parseBadgeFilter(none)).toEqual({ with: [], without: [], unknown: [] });
 	});
 
-	it('leaves out what is no filterable code: an unknown code, an alert, a prototype key', () => {
-		expect(parseBadgeFilter('nope,session_alert,agent_alert,constructor,toString,__proto__,tool_loop')).toEqual(['tool_loop']);
+	it('keeps apart what the filter never offers: an unknown code, an alert, a prototype key', () => {
+		const odd = 'nope,session_alert,!agent_alert,constructor,toString,__proto__,!,guardrail';
+		expect(parseBadgeFilter(`${odd},tool_loop`)).toEqual({ with: ['tool_loop'], without: [], unknown: odd.split(',') });
 	});
 
-	// The value comes from the URL: whatever it holds, the parse yields only
-	// filterable codes, never one twice, and every filterable code it names
-	// survives (positive control: the parse is not simply empty).
-	it('yields exactly the filterable codes a value names', () => {
+	// The value comes from the URL: whatever it holds, each token is in exactly
+	// one of the three, once (positive control: an offered code is never unknown).
+	it('puts every token of a value in one place', () => {
+		const token = fc.oneof(fc.constantFrom(...CODES, 'sandbox'), fc.constantFrom(...CODES, 'sandbox').map((c) => `!${c}`), fc.string());
 		fc.assert(
-			fc.property(fc.array(fc.oneof(fc.constantFrom(...CODES), fc.string())), (tokens) => {
-				const out = parseBadgeFilter(tokens.join(','));
-				expect(new Set(out).size).toBe(out.length);
-				for (const c of out) expect(FILTERABLE).toContain(c);
-				for (const t of tokens.map((x) => x.trim())) {
-					if ((FILTERABLE as string[]).includes(t)) expect(out).toContain(t);
-				}
+			fc.property(fc.array(token), (tokens) => {
+				const value = tokens.join(',');
+				const out = parseBadgeFilter(value);
+				const placed = [...out.with, ...out.without.map((c) => `!${c}`), ...out.unknown];
+				expect(new Set(placed).size).toBe(placed.length);
+				expect(new Set(placed)).toEqual(new Set(value.split(',').map((t) => t.trim()).filter((t) => t !== '')));
+				expect(out.unknown.filter((t) => (OFFERED as string[]).includes(t.replace(/^!/, '')))).toEqual([]);
 			}),
 		);
 	});
 });
 
+describe('cycleBadgeFilter', () => {
+	it('goes from not asked to with, to without, and back', () => {
+		const one = cycleBadgeFilter('', 'sandbox');
+		const two = cycleBadgeFilter(one, 'sandbox');
+		expect([one, two, cycleBadgeFilter(two, 'sandbox')]).toEqual(['sandbox', '!sandbox', '']);
+	});
+
+	it('changes no other token', () => {
+		expect(cycleBadgeFilter('cache_hit,!spilled,nope', 'cache_hit')).toBe('!spilled,!cache_hit,nope');
+		expect(cycleBadgeFilter('cache_hit,!spilled,nope', 'spilled')).toBe('cache_hit,nope');
+	});
+});
+
 describe('badgeFilterGroups', () => {
-	it('offers every filterable code that is still recorded once, and no alert', () => {
-		const offered = badgeFilterGroups(['llm', 'mcp', 'web', 'a2a']).flatMap((g) => g.codes);
-		expect(new Set(offered).size).toBe(offered.length);
-		expect([...offered].sort()).toEqual(FILTERABLE.filter((c) => BADGE_REGISTRY[c].surfaces.length > 0).sort());
-		expect(FILTERABLE.filter((c) => !offered.includes(c))).toEqual(['unattested']);
+	it('offers the sandbox and every badge once, but an alert, what `Found` says and one no longer recorded', () => {
+		expect(new Set(OFFERED).size).toBe(OFFERED.length);
+		expect(OFFERED).toContain('sandbox');
+		expect(FILTERABLE.filter((c) => !OFFERED.includes(c)).sort()).toEqual(['guardrail', 'unattested']);
 	});
 
 	it('narrows to the codes a kind can carry', () => {
@@ -216,10 +232,10 @@ describe('badgeFilterGroups', () => {
 
 describe('offeredBadgeFilter', () => {
 	it('keeps only the codes the listed kinds can carry', () => {
-		expect(offeredBadgeFilter('cache_hit,mcp_rpc_error', ['mcp'])).toEqual(['mcp_rpc_error']);
-		expect(offeredBadgeFilter('cache_hit,mcp_rpc_error', ['llm'])).toEqual(['cache_hit']);
-		expect(offeredBadgeFilter('cache_hit,mcp_rpc_error', ['llm', 'mcp'])).toEqual(['cache_hit', 'mcp_rpc_error']);
-		expect(offeredBadgeFilter('session_alert,nope', ['llm', 'mcp', 'web', 'a2a'])).toEqual([]);
+		const both = 'cache_hit,!mcp_rpc_error,nope';
+		expect(offeredBadgeFilter(both, ['mcp'])).toEqual({ with: [], without: ['mcp_rpc_error'], unknown: ['nope'] });
+		expect(offeredBadgeFilter(both, ['llm'])).toEqual({ with: ['cache_hit'], without: [], unknown: ['nope'] });
+		expect(offeredBadgeFilter(both, ['llm', 'mcp'])).toEqual({ with: ['cache_hit'], without: ['mcp_rpc_error'], unknown: ['nope'] });
 	});
 });
 
@@ -244,34 +260,34 @@ describe('guardrail_error tooltip', () => {
 		BADGE_REGISTRY.guardrail_error.tooltip({ code: 'guardrail_error', reason } as AuditBadge);
 
 	it('tells what reads the same every time from what is read again', () => {
-		expect(tooltip('incomplete_scan')).toContain('scan window cap');
-		expect(tooltip('incomplete_scan')).not.toContain('screened again');
-		expect(tooltip('round_budget')).toContain('screened again on the next request');
-		expect(tooltip('refused')).toContain('screened again on the next request');
+		expect(tooltip('incomplete_scan')).toContain('did not read all');
+		expect(tooltip('incomplete_scan')).not.toContain('read again');
+		expect(tooltip('round_budget')).toContain('read again with the next request');
+		expect(tooltip('refused')).toContain('read again with the next request');
 	});
 
-	it('names any other reason as the detector error it is', () => {
-		expect(tooltip('timeout')).toContain('detector errored (timeout)');
-		expect(tooltip('transport')).toContain('detector errored (transport)');
+	it('names_any_other_reason_as_a_detector_that_gave_no_answer', () => {
+		expect(tooltip('timeout')).toContain('gave no answer (timeout)');
+		expect(tooltip('transport')).toContain('gave no answer (transport)');
 	});
 
 	it('says_of_a_personal_information_check_that_no_fail_mode_decided', () => {
 		expect(tooltip('pii_incomplete')).toContain('too long or too deep');
 		expect(tooltip('pii_unfinished')).toContain('did not finish');
 		for (const reason of ['pii_incomplete', 'pii_unfinished']) {
-			expect(tooltip(reason)).not.toMatch(/Injection|fail-mode/);
+			expect(tooltip(reason)).not.toMatch(/classifier|If there is no answer/);
 		}
 	});
 
 	it('sends an unreadable classifier setting to where it is saved again', () => {
-		expect(tooltip('settings')).toContain('Save them again under Guardrail → Setup');
-		expect(tooltip('settings')).not.toContain('detector errored');
+		expect(tooltip('settings')).toContain('Save them again under Guardrail → Definitions');
+		expect(tooltip('settings')).not.toContain('gave no answer');
 	});
 
 	it('tells a missing credential from one the vendor refused', () => {
-		expect(tooltip('credential')).toContain('no usable credential');
-		expect(tooltip('credential_refused')).toContain('credential was rejected');
-		expect(tooltip('credential')).not.toContain('detector errored');
+		expect(tooltip('credential')).toContain('no credential that can be used');
+		expect(tooltip('credential_refused')).toContain('refused the credential');
+		expect(tooltip('credential')).not.toContain('gave no answer');
 	});
 });
 
@@ -293,15 +309,14 @@ describe('the two guardrail badges of an MCP call', () => {
 		const { tooltip } = BADGE_REGISTRY.guardrail;
 		expect(tooltip(pii)).toContain('only recorded');
 		expect(tooltip(badge('pii', 'block'))).toContain('refused');
-		expect(tooltip(pii)).not.toContain('Injection');
-		expect(tooltip(injection)).toContain('Injection guardrail blocked');
+		expect(tooltip(injection)).toContain('The guardrail found something and stopped it: prompt injection');
 	});
 });
 
 describe('sentBadgeFilter', () => {
 	it('sends a code no badge has, for the server to refuse, never nothing', () => {
 		expect(sentBadgeFilter('unatested', ['llm'])).toBe('unatested');
-		expect(sentBadgeFilter(' nope, guardrail,nope,,constructor', ['llm'])).toBe('guardrail,nope,constructor');
+		expect(sentBadgeFilter(' nope, spilled,!nope,,constructor', ['llm'])).toBe('spilled,nope,!nope,constructor');
 		expect(sentBadgeFilter('session_alert', ['llm'])).toBe('session_alert');
 	});
 
@@ -313,7 +328,7 @@ describe('sentBadgeFilter', () => {
 
 	it('leaves out a known code the listed kinds cannot carry', () => {
 		expect(sentBadgeFilter('cache_hit,mcp_rpc_error', ['mcp'])).toBe('mcp_rpc_error');
-		expect(sentBadgeFilter('cache_hit', ['mcp'])).toBe('');
+		expect(sentBadgeFilter('!cache_hit', ['mcp'])).toBe('');
 		expect(sentBadgeFilter('', ['llm'])).toBe('');
 	});
 });

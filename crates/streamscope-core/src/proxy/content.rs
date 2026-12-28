@@ -372,7 +372,7 @@ pub struct GuardrailStepDiff {
     /// had no detector to ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detector: Option<String>,
-    /// Which of the organisation's experts read it, by the name it had then. `None` on every other check.
+    /// Which of the organisation's questions read it, by the name it had then. `None` on every other check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expert: Option<String>,
     /// Pipeline phase the scan ran in (the web fold-back is `response`).
@@ -382,7 +382,7 @@ pub struct GuardrailStepDiff {
     /// (`choices[1]`, `candidates[1]`); on a tool call's arguments, the tool.
     pub target: String,
     /// Finding category as classified: prompt injection, personal information,
-    /// or `policy` for what an expert found.
+    /// or `policy` for what a question found.
     /// `None` on a no-verdict step (a detector `Error` / incomplete scan) — there
     /// is no classification to report; the paired `error` reason describes why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -394,6 +394,10 @@ pub struct GuardrailStepDiff {
     pub confidence: Option<f32>,
     /// What the guardrail did with the finding.
     pub outcome: GuardrailStepOutcome,
+    /// How serious the finding is, as the profile said then. `None` when nothing
+    /// was found, and on a step of an earlier release: the category says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<crate::audit::FindingLevel>,
     /// Sanitized, body-free reason token present on any step that was *not* a
     /// clean classifier verdict — a fail-open `Error` (content passed) or a
     /// fail-closed `Blocked` withhold driven by a detector error / incomplete
@@ -988,7 +992,7 @@ const VOLATILE_TAG_PREFIXES: &[(&str, VolatileLabel)] = &[
 /// Prefixes of a whole text a client injects with no closing form. Hashing
 /// alone reads them: a text part or message starting with one is left out of
 /// the session-link hashes. They are not blocks — the session view, the
-/// experts and the PII screen read such a text as the message it is.
+/// questions and the PII screen read such a text as the message it is.
 const BRACKET_PREFIXES: &[&str] = &[
     "[SUGGESTION MODE", // Claude Code inline suggestions
     "[SYSTEM",          // Generic system-injected prefix

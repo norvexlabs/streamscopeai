@@ -9,7 +9,7 @@ export const REQUIREMENTS: { value: Requirement; label: string; explained: strin
     value: 'observe',
     label: 'Observe',
     explained:
-      'Every request is accepted. To list those sent from outside ssai run, choose “Outside a sandbox” in the filter Sandbox of the Audit Log.',
+      'Every request is accepted. To list those sent from outside ssai run, open Badges in the Audit Log and click Sandbox twice: the list shows the requests without it.',
   },
   {
     value: 'enforce',

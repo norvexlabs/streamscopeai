@@ -26,7 +26,7 @@ use crate::api::ApiRequest;
 use crate::audit::badge::{AuditBadge, BadgeBuilder};
 use crate::auth::UserContext;
 use crate::error::AppError;
-use crate::guardrail::{Checkpoint, ExpertResult, GuardrailSettings, Unchecked, Withheld};
+use crate::guardrail::{Checkpoint, GuardrailSettings};
 use crate::scripting::{ScriptEngine, TransformProgram};
 
 pub use request::{
@@ -149,11 +149,8 @@ pub async fn run_request_phase(
         }
     });
     // The tools as they are forwarded: policy, scripts and substitutions are done.
-    let of_tools = guardrail.injection(Checkpoint::ToolDescriptions);
-    let tools = match of_tools {
-        Some(_) => tool_descriptions::collect(request)?,
-        None => Vec::new(),
-    };
+    let of_tools = guardrail.reads(Checkpoint::ToolDescriptions);
+    let tools = if of_tools.is_empty() { Vec::new() } else { tool_descriptions::collect(request)? };
     let (inbound, mut tools) = tokio::join!(
         request::scan_inbound_request(request, guardrail, reader, conversation, screen_keys.as_deref(), observing),
         tool_descriptions::screen(of_tools, tools, reader, conversation, observing),
@@ -162,15 +159,12 @@ pub async fn run_request_phase(
         Ok(inbound) => inbound,
         Err(error) => return Err(Box::new(RequestPhaseFailure { error, badges: tools.badges, beside: tools.beside })),
     };
-    // One that waits is refused by its caller, or by nobody.
-    if guardrail.refuse.is_some() && matches!(observing, inbound_scan::Observing::Beside { .. }) {
-        // When a check gave no answer, the request is refused for whatever it did not read.
-        let unanswered = guardrail.refuse == Some(Withheld::Unavailable);
-        let of_it = |r: &ExpertResult| r.place == Checkpoint::UserMessages || (unanswered && r.unchecked.is_some_and(|why| why != Unchecked::TooLong));
-        reader.results().refused(of_it);
-    }
     let strips = std::mem::take(&mut tools.strips);
     guardrail.join(tools);
+    // One that waits is refused by its caller, or by nobody.
+    if guardrail.refuse.is_some() && matches!(observing, inbound_scan::Observing::Beside { .. }) {
+        reader.results().refused(|said| guardrail.is_refused_for(said));
+    }
     if !strips.is_empty() {
         if let Err(error) = tool_descriptions::withhold(request, &strips) {
             return Err(Box::new(RequestPhaseFailure { error, badges: guardrail.badges, beside: guardrail.beside }));

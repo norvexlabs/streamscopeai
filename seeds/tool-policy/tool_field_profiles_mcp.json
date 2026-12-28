@@ -1970,7 +1970,7 @@
   {
     "id": "TFP-mcp-io-github-kajisho5-ffmpeg-skill-create_or_update_file-path",
     "description": "MCP io.github.kajisho5/ffmpeg-skill — create_or_update_file.path (path, write_file)",
-    "source": "mcp-registry:io.github.kajisho5/ffmpeg-skill@5.5.1",
+    "source": "mcp-registry:io.github.kajisho5/ffmpeg-skill@5.5.2",
     "tool_id": "write_file",
     "tool_pattern": "create_or_update_file",
     "mcp_server": "ffmpeg-skill",
@@ -1982,7 +1982,7 @@
   {
     "id": "TFP-mcp-io-github-kajisho5-ffmpeg-skill-delete_file-path",
     "description": "MCP io.github.kajisho5/ffmpeg-skill — delete_file.path (path, delete_file)",
-    "source": "mcp-registry:io.github.kajisho5/ffmpeg-skill@5.5.1",
+    "source": "mcp-registry:io.github.kajisho5/ffmpeg-skill@5.5.2",
     "tool_id": "delete_file",
     "tool_pattern": "delete_file",
     "mcp_server": "ffmpeg-skill",
@@ -1994,7 +1994,7 @@
   {
     "id": "TFP-mcp-io-github-kajisho5-ffmpeg-skill-get_file_contents-path",
     "description": "MCP io.github.kajisho5/ffmpeg-skill — get_file_contents.path (path, read_file)",
-    "source": "mcp-registry:io.github.kajisho5/ffmpeg-skill@5.5.1",
+    "source": "mcp-registry:io.github.kajisho5/ffmpeg-skill@5.5.2",
     "tool_id": "read_file",
     "tool_pattern": "get_file_contents",
     "mcp_server": "ffmpeg-skill",
@@ -2726,7 +2726,7 @@
   {
     "id": "TFP-mcp-io-github-getagentseal-codeburn-create_or_update_file-path",
     "description": "MCP io.github.getagentseal/codeburn — create_or_update_file.path (path, write_file)",
-    "source": "mcp-registry:io.github.getagentseal/codeburn@0.9.28",
+    "source": "mcp-registry:io.github.getagentseal/codeburn@0.10.1",
     "tool_id": "write_file",
     "tool_pattern": "create_or_update_file",
     "mcp_server": "codeburn",
@@ -2738,7 +2738,7 @@
   {
     "id": "TFP-mcp-io-github-getagentseal-codeburn-delete_file-path",
     "description": "MCP io.github.getagentseal/codeburn — delete_file.path (path, delete_file)",
-    "source": "mcp-registry:io.github.getagentseal/codeburn@0.9.28",
+    "source": "mcp-registry:io.github.getagentseal/codeburn@0.10.1",
     "tool_id": "delete_file",
     "tool_pattern": "delete_file",
     "mcp_server": "codeburn",
@@ -2750,7 +2750,7 @@
   {
     "id": "TFP-mcp-io-github-getagentseal-codeburn-get_file_contents-path",
     "description": "MCP io.github.getagentseal/codeburn — get_file_contents.path (path, read_file)",
-    "source": "mcp-registry:io.github.getagentseal/codeburn@0.9.28",
+    "source": "mcp-registry:io.github.getagentseal/codeburn@0.10.1",
     "tool_id": "read_file",
     "tool_pattern": "get_file_contents",
     "mcp_server": "codeburn",
@@ -2762,7 +2762,7 @@
   {
     "id": "TFP-mcp-io-github-kubeshark-mcp-create_or_update_file-path",
     "description": "MCP io.github.kubeshark/mcp — create_or_update_file.path (path, write_file)",
-    "source": "mcp-registry:io.github.kubeshark/mcp@53.6.0",
+    "source": "mcp-registry:io.github.kubeshark/mcp@53.7.0",
     "tool_id": "write_file",
     "tool_pattern": "create_or_update_file",
     "mcp_server": "mcp",
@@ -2774,7 +2774,7 @@
   {
     "id": "TFP-mcp-io-github-kubeshark-mcp-delete_file-path",
     "description": "MCP io.github.kubeshark/mcp — delete_file.path (path, delete_file)",
-    "source": "mcp-registry:io.github.kubeshark/mcp@53.6.0",
+    "source": "mcp-registry:io.github.kubeshark/mcp@53.7.0",
     "tool_id": "delete_file",
     "tool_pattern": "delete_file",
     "mcp_server": "mcp",
@@ -2786,7 +2786,7 @@
   {
     "id": "TFP-mcp-io-github-kubeshark-mcp-get_file_contents-path",
     "description": "MCP io.github.kubeshark/mcp — get_file_contents.path (path, read_file)",
-    "source": "mcp-registry:io.github.kubeshark/mcp@53.6.0",
+    "source": "mcp-registry:io.github.kubeshark/mcp@53.7.0",
     "tool_id": "read_file",
     "tool_pattern": "get_file_contents",
     "mcp_server": "mcp",
@@ -2832,6 +2832,42 @@
     "popularity_rank": 76
   },
   {
+    "id": "TFP-mcp-io-github-xiaoyang111222-cn-math-taxonomy-create_or_update_file-path",
+    "description": "MCP io.github.xiaoyang111222/cn-math-taxonomy — create_or_update_file.path (path, write_file)",
+    "source": "mcp-registry:io.github.xiaoyang111222/cn-math-taxonomy@0.1.0",
+    "tool_id": "write_file",
+    "tool_pattern": "create_or_update_file",
+    "mcp_server": "cn-math-taxonomy",
+    "field": "path",
+    "normalizer": "path",
+    "is_builtin": true,
+    "popularity_rank": 77
+  },
+  {
+    "id": "TFP-mcp-io-github-xiaoyang111222-cn-math-taxonomy-delete_file-path",
+    "description": "MCP io.github.xiaoyang111222/cn-math-taxonomy — delete_file.path (path, delete_file)",
+    "source": "mcp-registry:io.github.xiaoyang111222/cn-math-taxonomy@0.1.0",
+    "tool_id": "delete_file",
+    "tool_pattern": "delete_file",
+    "mcp_server": "cn-math-taxonomy",
+    "field": "path",
+    "normalizer": "path",
+    "is_builtin": true,
+    "popularity_rank": 77
+  },
+  {
+    "id": "TFP-mcp-io-github-xiaoyang111222-cn-math-taxonomy-get_file_contents-path",
+    "description": "MCP io.github.xiaoyang111222/cn-math-taxonomy — get_file_contents.path (path, read_file)",
+    "source": "mcp-registry:io.github.xiaoyang111222/cn-math-taxonomy@0.1.0",
+    "tool_id": "read_file",
+    "tool_pattern": "get_file_contents",
+    "mcp_server": "cn-math-taxonomy",
+    "field": "path",
+    "normalizer": "path",
+    "is_builtin": true,
+    "popularity_rank": 77
+  },
+  {
     "id": "TFP-mcp-io-github-superdesigndev-treg-create_or_update_file-path",
     "description": "MCP io.github.superdesigndev/treg — create_or_update_file.path (path, write_file)",
     "source": "mcp-registry:io.github.superdesigndev/treg@0.33.0",
@@ -2841,7 +2877,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 77
+    "popularity_rank": 78
   },
   {
     "id": "TFP-mcp-io-github-superdesigndev-treg-delete_file-path",
@@ -2853,7 +2889,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 77
+    "popularity_rank": 78
   },
   {
     "id": "TFP-mcp-io-github-superdesigndev-treg-get_file_contents-path",
@@ -2865,7 +2901,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 77
+    "popularity_rank": 78
   },
   {
     "id": "TFP-mcp-io-github-mutonby-openshorts-create_or_update_file-path",
@@ -2877,7 +2913,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 78
+    "popularity_rank": 79
   },
   {
     "id": "TFP-mcp-io-github-mutonby-openshorts-delete_file-path",
@@ -2889,7 +2925,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 78
+    "popularity_rank": 79
   },
   {
     "id": "TFP-mcp-io-github-mutonby-openshorts-get_file_contents-path",
@@ -2901,7 +2937,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 78
+    "popularity_rank": 79
   },
   {
     "id": "TFP-mcp-io-github-wonderwhy-er-desktop-commander-create_or_update_file-path",
@@ -2913,7 +2949,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 79
+    "popularity_rank": 80
   },
   {
     "id": "TFP-mcp-io-github-wonderwhy-er-desktop-commander-delete_file-path",
@@ -2925,7 +2961,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 79
+    "popularity_rank": 80
   },
   {
     "id": "TFP-mcp-io-github-wonderwhy-er-desktop-commander-get_file_contents-path",
@@ -2937,7 +2973,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 79
+    "popularity_rank": 80
   },
   {
     "id": "TFP-mcp-io-github-MervinPraison-praisonai-create_or_update_file-path",
@@ -2949,7 +2985,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 80
+    "popularity_rank": 81
   },
   {
     "id": "TFP-mcp-io-github-MervinPraison-praisonai-delete_file-path",
@@ -2961,7 +2997,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 80
+    "popularity_rank": 81
   },
   {
     "id": "TFP-mcp-io-github-MervinPraison-praisonai-get_file_contents-path",
@@ -2973,7 +3009,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 80
+    "popularity_rank": 81
   },
   {
     "id": "TFP-mcp-io-github-usekaneo-kaneo-create_or_update_file-path",
@@ -2985,7 +3021,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 81
+    "popularity_rank": 82
   },
   {
     "id": "TFP-mcp-io-github-usekaneo-kaneo-delete_file-path",
@@ -2997,7 +3033,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 81
+    "popularity_rank": 82
   },
   {
     "id": "TFP-mcp-io-github-usekaneo-kaneo-get_file_contents-path",
@@ -3009,7 +3045,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 81
+    "popularity_rank": 82
   },
   {
     "id": "TFP-mcp-io-github-getopenscreen-openscreen-create_or_update_file-path",
@@ -3021,7 +3057,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 82
+    "popularity_rank": 83
   },
   {
     "id": "TFP-mcp-io-github-getopenscreen-openscreen-delete_file-path",
@@ -3033,7 +3069,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 82
+    "popularity_rank": 83
   },
   {
     "id": "TFP-mcp-io-github-getopenscreen-openscreen-get_file_contents-path",
@@ -3045,7 +3081,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 82
+    "popularity_rank": 83
   },
   {
     "id": "TFP-mcp-io-github-irinabuht12-oss-google-meta-ads-ga4-mcp-create_or_update_file-path",
@@ -3057,7 +3093,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 83
+    "popularity_rank": 84
   },
   {
     "id": "TFP-mcp-io-github-irinabuht12-oss-google-meta-ads-ga4-mcp-delete_file-path",
@@ -3069,7 +3105,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 83
+    "popularity_rank": 84
   },
   {
     "id": "TFP-mcp-io-github-irinabuht12-oss-google-meta-ads-ga4-mcp-get_file_contents-path",
@@ -3081,7 +3117,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 83
+    "popularity_rank": 84
   },
   {
     "id": "TFP-mcp-io-github-JerBouma-financedatabase-create_or_update_file-path",
@@ -3093,7 +3129,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 84
+    "popularity_rank": 85
   },
   {
     "id": "TFP-mcp-io-github-JerBouma-financedatabase-delete_file-path",
@@ -3105,7 +3141,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 84
+    "popularity_rank": 85
   },
   {
     "id": "TFP-mcp-io-github-JerBouma-financedatabase-get_file_contents-path",
@@ -3117,7 +3153,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 84
+    "popularity_rank": 85
   },
   {
     "id": "TFP-mcp-io-github-xberg-io-xberg-create_or_update_file-path",
@@ -3129,7 +3165,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 85
+    "popularity_rank": 86
   },
   {
     "id": "TFP-mcp-io-github-xberg-io-xberg-delete_file-path",
@@ -3141,7 +3177,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 85
+    "popularity_rank": 86
   },
   {
     "id": "TFP-mcp-io-github-xberg-io-xberg-get_file_contents-path",
@@ -3153,7 +3189,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 85
+    "popularity_rank": 86
   },
   {
     "id": "TFP-mcp-io-github-nhost-mcp-create_or_update_file-path",
@@ -3165,7 +3201,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 86
+    "popularity_rank": 87
   },
   {
     "id": "TFP-mcp-io-github-nhost-mcp-delete_file-path",
@@ -3177,7 +3213,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 86
+    "popularity_rank": 87
   },
   {
     "id": "TFP-mcp-io-github-nhost-mcp-get_file_contents-path",
@@ -3189,7 +3225,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 86
+    "popularity_rank": 87
   },
   {
     "id": "TFP-mcp-io-github-apurvsinghgautam-robin-create_or_update_file-path",
@@ -3201,7 +3237,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 87
+    "popularity_rank": 88
   },
   {
     "id": "TFP-mcp-io-github-apurvsinghgautam-robin-delete_file-path",
@@ -3213,7 +3249,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 87
+    "popularity_rank": 88
   },
   {
     "id": "TFP-mcp-io-github-apurvsinghgautam-robin-get_file_contents-path",
@@ -3222,42 +3258,6 @@
     "tool_id": "read_file",
     "tool_pattern": "get_file_contents",
     "mcp_server": "robin",
-    "field": "path",
-    "normalizer": "path",
-    "is_builtin": true,
-    "popularity_rank": 87
-  },
-  {
-    "id": "TFP-mcp-io-github-plastic-labs-honcho-create_or_update_file-path",
-    "description": "MCP io.github.plastic-labs/honcho — create_or_update_file.path (path, write_file)",
-    "source": "mcp-registry:io.github.plastic-labs/honcho@3.0.0",
-    "tool_id": "write_file",
-    "tool_pattern": "create_or_update_file",
-    "mcp_server": "honcho",
-    "field": "path",
-    "normalizer": "path",
-    "is_builtin": true,
-    "popularity_rank": 88
-  },
-  {
-    "id": "TFP-mcp-io-github-plastic-labs-honcho-delete_file-path",
-    "description": "MCP io.github.plastic-labs/honcho — delete_file.path (path, delete_file)",
-    "source": "mcp-registry:io.github.plastic-labs/honcho@3.0.0",
-    "tool_id": "delete_file",
-    "tool_pattern": "delete_file",
-    "mcp_server": "honcho",
-    "field": "path",
-    "normalizer": "path",
-    "is_builtin": true,
-    "popularity_rank": 88
-  },
-  {
-    "id": "TFP-mcp-io-github-plastic-labs-honcho-get_file_contents-path",
-    "description": "MCP io.github.plastic-labs/honcho — get_file_contents.path (path, read_file)",
-    "source": "mcp-registry:io.github.plastic-labs/honcho@3.0.0",
-    "tool_id": "read_file",
-    "tool_pattern": "get_file_contents",
-    "mcp_server": "honcho",
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
@@ -3300,6 +3300,42 @@
     "popularity_rank": 89
   },
   {
+    "id": "TFP-mcp-io-github-plastic-labs-honcho-create_or_update_file-path",
+    "description": "MCP io.github.plastic-labs/honcho — create_or_update_file.path (path, write_file)",
+    "source": "mcp-registry:io.github.plastic-labs/honcho@3.0.0",
+    "tool_id": "write_file",
+    "tool_pattern": "create_or_update_file",
+    "mcp_server": "honcho",
+    "field": "path",
+    "normalizer": "path",
+    "is_builtin": true,
+    "popularity_rank": 90
+  },
+  {
+    "id": "TFP-mcp-io-github-plastic-labs-honcho-delete_file-path",
+    "description": "MCP io.github.plastic-labs/honcho — delete_file.path (path, delete_file)",
+    "source": "mcp-registry:io.github.plastic-labs/honcho@3.0.0",
+    "tool_id": "delete_file",
+    "tool_pattern": "delete_file",
+    "mcp_server": "honcho",
+    "field": "path",
+    "normalizer": "path",
+    "is_builtin": true,
+    "popularity_rank": 90
+  },
+  {
+    "id": "TFP-mcp-io-github-plastic-labs-honcho-get_file_contents-path",
+    "description": "MCP io.github.plastic-labs/honcho — get_file_contents.path (path, read_file)",
+    "source": "mcp-registry:io.github.plastic-labs/honcho@3.0.0",
+    "tool_id": "read_file",
+    "tool_pattern": "get_file_contents",
+    "mcp_server": "honcho",
+    "field": "path",
+    "normalizer": "path",
+    "is_builtin": true,
+    "popularity_rank": 90
+  },
+  {
     "id": "TFP-mcp-io-github-firecrawl-firecrawl-mcp-server-create_or_update_file-path",
     "description": "MCP io.github.firecrawl/firecrawl-mcp-server — create_or_update_file.path (path, write_file)",
     "source": "mcp-registry:io.github.firecrawl/firecrawl-mcp-server@3.47.0",
@@ -3309,7 +3345,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 90
+    "popularity_rank": 91
   },
   {
     "id": "TFP-mcp-io-github-firecrawl-firecrawl-mcp-server-delete_file-path",
@@ -3321,7 +3357,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 90
+    "popularity_rank": 91
   },
   {
     "id": "TFP-mcp-io-github-firecrawl-firecrawl-mcp-server-get_file_contents-path",
@@ -3333,7 +3369,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 90
+    "popularity_rank": 91
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-analytics-create_or_update_file-path",
@@ -3345,7 +3381,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 91
+    "popularity_rank": 92
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-analytics-delete_file-path",
@@ -3357,7 +3393,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 91
+    "popularity_rank": 92
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-analytics-get_file_contents-path",
@@ -3369,7 +3405,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 91
+    "popularity_rank": 92
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-assets-create_or_update_file-path",
@@ -3381,7 +3417,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 92
+    "popularity_rank": 93
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-assets-delete_file-path",
@@ -3393,7 +3429,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 92
+    "popularity_rank": 93
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-assets-get_file_contents-path",
@@ -3405,7 +3441,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 92
+    "popularity_rank": 93
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-brain-create_or_update_file-path",
@@ -3417,7 +3453,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 93
+    "popularity_rank": 94
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-brain-delete_file-path",
@@ -3429,7 +3465,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 93
+    "popularity_rank": 94
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-brain-get_file_contents-path",
@@ -3441,7 +3477,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 93
+    "popularity_rank": 94
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-calendar-create_or_update_file-path",
@@ -3453,7 +3489,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 94
+    "popularity_rank": 95
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-calendar-delete_file-path",
@@ -3465,7 +3501,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 94
+    "popularity_rank": 95
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-calendar-get_file_contents-path",
@@ -3477,7 +3513,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 94
+    "popularity_rank": 95
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-chat-create_or_update_file-path",
@@ -3489,7 +3525,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 95
+    "popularity_rank": 96
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-chat-delete_file-path",
@@ -3501,7 +3537,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 95
+    "popularity_rank": 96
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-chat-get_file_contents-path",
@@ -3513,7 +3549,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 95
+    "popularity_rank": 96
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-clips-create_or_update_file-path",
@@ -3525,7 +3561,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 96
+    "popularity_rank": 97
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-clips-delete_file-path",
@@ -3537,7 +3573,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 96
+    "popularity_rank": 97
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-clips-get_file_contents-path",
@@ -3549,7 +3585,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 96
+    "popularity_rank": 97
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-content-create_or_update_file-path",
@@ -3561,7 +3597,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 97
+    "popularity_rank": 98
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-content-delete_file-path",
@@ -3573,7 +3609,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 97
+    "popularity_rank": 98
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-content-get_file_contents-path",
@@ -3585,7 +3621,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 97
+    "popularity_rank": 98
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-design-create_or_update_file-path",
@@ -3597,7 +3633,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 98
+    "popularity_rank": 99
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-design-delete_file-path",
@@ -3609,7 +3645,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 98
+    "popularity_rank": 99
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-design-get_file_contents-path",
@@ -3621,7 +3657,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 98
+    "popularity_rank": 99
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-dispatch-create_or_update_file-path",
@@ -3633,7 +3669,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 99
+    "popularity_rank": 100
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-dispatch-delete_file-path",
@@ -3645,7 +3681,7 @@
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,
-    "popularity_rank": 99
+    "popularity_rank": 100
   },
   {
     "id": "TFP-mcp-io-github-BuilderIO-agent-native-dispatch-get_file_contents-path",
@@ -3654,42 +3690,6 @@
     "tool_id": "read_file",
     "tool_pattern": "get_file_contents",
     "mcp_server": "agent-native-dispatch",
-    "field": "path",
-    "normalizer": "path",
-    "is_builtin": true,
-    "popularity_rank": 99
-  },
-  {
-    "id": "TFP-mcp-io-github-BuilderIO-agent-native-forms-create_or_update_file-path",
-    "description": "MCP io.github.BuilderIO/agent-native-forms — create_or_update_file.path (path, write_file)",
-    "source": "mcp-registry:io.github.BuilderIO/agent-native-forms@1.0.0",
-    "tool_id": "write_file",
-    "tool_pattern": "create_or_update_file",
-    "mcp_server": "agent-native-forms",
-    "field": "path",
-    "normalizer": "path",
-    "is_builtin": true,
-    "popularity_rank": 100
-  },
-  {
-    "id": "TFP-mcp-io-github-BuilderIO-agent-native-forms-delete_file-path",
-    "description": "MCP io.github.BuilderIO/agent-native-forms — delete_file.path (path, delete_file)",
-    "source": "mcp-registry:io.github.BuilderIO/agent-native-forms@1.0.0",
-    "tool_id": "delete_file",
-    "tool_pattern": "delete_file",
-    "mcp_server": "agent-native-forms",
-    "field": "path",
-    "normalizer": "path",
-    "is_builtin": true,
-    "popularity_rank": 100
-  },
-  {
-    "id": "TFP-mcp-io-github-BuilderIO-agent-native-forms-get_file_contents-path",
-    "description": "MCP io.github.BuilderIO/agent-native-forms — get_file_contents.path (path, read_file)",
-    "source": "mcp-registry:io.github.BuilderIO/agent-native-forms@1.0.0",
-    "tool_id": "read_file",
-    "tool_pattern": "get_file_contents",
-    "mcp_server": "agent-native-forms",
     "field": "path",
     "normalizer": "path",
     "is_builtin": true,

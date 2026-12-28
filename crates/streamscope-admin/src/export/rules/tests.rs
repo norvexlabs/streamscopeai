@@ -105,7 +105,7 @@ fn an_alert_matches_by_level_and_expert() {
 #[test]
 fn a_finding_matches_by_category_and_outcome() {
     use GuardrailCategory::{Jailbreak, Pii, PromptInjection};
-    let hit = |category, blocked| Finding::Guardrail { category, blocked };
+    let hit = |category, blocked| Finding::Guardrail { category, signal: Signal { level: FindingLevel::of_category(category), blocked } };
     let any = ExportTrigger::Guardrail { categories: vec![], blocked_only: false };
     let injection = ExportTrigger::Guardrail { categories: vec![PromptInjection, Jailbreak], blocked_only: false };
     let blocked = ExportTrigger::Guardrail { categories: vec![], blocked_only: true };

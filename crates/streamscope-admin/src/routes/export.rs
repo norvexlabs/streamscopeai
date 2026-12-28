@@ -837,6 +837,24 @@ pub(super) async fn remove_rules(conn: &mut Scoped, profile: Uuid) -> Result<i64
     Ok(0)
 }
 
+/// A question of the guardrail has another name: the rules on its alerts name it by
+/// the new one. The old one stays where an expert has it too.
+pub(super) async fn rename_in_rules(conn: &mut Scoped, tenant_id: Uuid, from: &str, to: &str) -> Result<(), ApiError> {
+    sqlx::query(
+        "UPDATE export_rules SET trigger = jsonb_set(trigger, '{experts}', \
+                CASE WHEN EXISTS (SELECT 1 FROM agent_experts e WHERE e.tenant_id = $1 AND e.axis = $2) \
+                     THEN (trigger->'experts') - $3 ELSE (trigger->'experts') - $3 - $2 END || to_jsonb($3)) \
+          WHERE tenant_id = $1 AND trigger->>'type' = 'alert' AND trigger->'experts' ? $2",
+    )
+    .bind(tenant_id)
+    .bind(from)
+    .bind(to)
+    .execute(&mut *conn)
+    .await
+    .map(drop)
+    .map_err(failed("failed to rename the question in the export rules"))
+}
+
 /// The rules of the outgoing Default, moved to the profile promoted: they stay
 /// the same rules, so what they asked for goes on.
 pub(super) async fn move_rules(conn: &mut Scoped, from: Uuid, to: Uuid) -> Result<(), ApiError> {

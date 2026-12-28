@@ -1,6 +1,6 @@
 <script lang="ts">
-  /** What the personal-information checks look for, and what they write in its
-   *  place. */
+  /** What the search for personal information looks for, on every text of the
+   *  profile, and what it writes in its place. */
   import { FOLLOW, heldEntities, type Follow, type PiiDraft, type Policy } from '#lib/guardrailPolicy.js';
   import FormField from '#lib/components/forms/FormField.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
@@ -11,8 +11,8 @@
     policy: Policy;
     layered: boolean;
     value: PiiDraft;
-    /** A check runs with no type to look for. */
-    findsNothing: boolean;
+    /** Why the line that is open finds nothing, or `null`. */
+    findsNothing: string | null;
     /** Why the mask text cannot be saved, or `null`. */
     problem: string | null;
     onchange: (value: PiiDraft) => void;
@@ -63,9 +63,9 @@
   </SelectInput>
 {/snippet}
 
-<div class="card p-5 space-y-5">
+<div class="space-y-5">
   <div data-testid="pii-types">
-    <FormField label="What to find" help={`Every personal information check looks for these types. The check of tool-call arguments looks only for ${policy.pii_argument_entity_types.join(', ')}.`}>
+    <FormField label="What to find" help={`In tool-call arguments, only these are looked for: ${policy.pii_argument_entity_types.join(', ')}.`}>
       {#if layered}
         {@render source(`${uid}-types`, 'What to find', followsTypes, (v) =>
           onchange({ ...value, entities: v === FOLLOW ? null : (pii.entities ?? [...pii.inherited.entities]) }))}
@@ -103,13 +103,12 @@
       <p class="text-xs text-(--warning) mt-2" data-testid="types-held">The lock also looks for {held.join(', ')}.</p>
     {/if}
     {#if findsNothing}
-      <p class="text-xs text-(--warning) mt-2" role="status">Choose at least one type. With none, nothing is found.</p>
+      <p class="text-xs text-(--warning-text) mt-2" role="status">{findsNothing}</p>
     {/if}
   </div>
 
   <div>
     <SensitivitySelect
-      kind="pii"
       {layered}
       stored={{ own: pii.threshold, inherited: pii.inherited.threshold, effective: pii.effective.threshold }}
       value={value.threshold}

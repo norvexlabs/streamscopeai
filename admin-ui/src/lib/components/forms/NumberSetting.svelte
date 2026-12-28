@@ -58,15 +58,17 @@
   }
 </script>
 
-<label class="block">
-  <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider inline-flex items-center gap-1">
+<!-- Side by side in a grid, the inputs stay on one line whatever the length of the
+     descriptions: the label fills its cell, and the input sits at its foot. -->
+<label class="flex h-full flex-col">
+  <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider flex items-center gap-1">
     {label}
     {#if help}<HelpTooltip body={help} />{/if}
   </span>
   {#if description}
     <span class="block text-xs text-(--text-secondary) mt-0.5 normal-case tracking-normal">{description}</span>
   {/if}
-  <div class="flex items-center gap-2 mt-1.5">
+  <div class="flex items-center gap-2 mt-auto pt-1.5">
     <input
       type="number"
       {value}

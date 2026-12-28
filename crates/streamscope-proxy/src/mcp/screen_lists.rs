@@ -30,11 +30,11 @@ use serde_json::{Map, Value};
 use streamscope_core::config::mcp::{McpUpstreamServer, McpVirtualRoute};
 use streamscope_core::guardrail::reported::{self, Described, DescribedOutcome};
 use streamscope_core::guardrail::tool_text::{self, ToolKind, ToolText};
-use streamscope_core::guardrail::{Checkpoint, GuardrailSettings, InjectionCheck, Reader, ToolReading};
+use streamscope_core::guardrail::{Checkpoint, DetectorCheck, GuardrailSettings, Reader, ToolReading, by_mode};
 use streamscope_core::pipeline::tool_descriptions::STEP_PREFIX;
 
 use super::jsonrpc::{McpScope, classify_method};
-use super::screen::{Found, Screening};
+use super::screen::{Found, Reading, Screening};
 use super::virtual_servers::is_internal;
 use super::{modern, virtualize};
 
@@ -43,7 +43,10 @@ const INSTRUCTIONS: &str = "instructions";
 
 /// The guardrail over what one answer says of a server.
 pub(super) struct ListGuard {
-    check: InjectionCheck,
+    /// What is read for: those that enforce, and those that only record. One of
+    /// the two has something.
+    enforced: Vec<DetectorCheck>,
+    observed: Vec<DetectorCheck>,
     reader: Reader,
     said: Said,
 }
@@ -146,8 +149,8 @@ impl ListGuard {
     /// server, or is not screened.
     pub(super) fn of(settings: &GuardrailSettings, reader: Reader, method: &str) -> Option<Self> {
         let said = Said::by(method)?;
-        let check = settings.injection(Checkpoint::ToolDescriptions)?;
-        Some(Self { check, reader, said })
+        let (enforced, observed) = by_mode(settings.reads(Checkpoint::ToolDescriptions));
+        (!enforced.is_empty() || !observed.is_empty()).then_some(Self { enforced, observed, reader, said })
     }
 
     /// Screen `result`, withholding in it what the profile withholds.
@@ -166,7 +169,7 @@ impl ListGuard {
             .filter(|(_, entry)| self.said != Said::Tools || !source.lists_built_in_tool(entry))
             .map(|(at, entry)| self.described(at, entry))
             .collect();
-        let Read { screening, strips, unread } = self.read(read, None).await;
+        let Read { screening, strips, unread } = self.read(read).await;
         let original = (!strips.is_empty()).then(|| result.clone());
         if original.is_some()
             && let Some(entries) = result.get_mut(member).and_then(Value::as_array_mut)
@@ -182,15 +185,12 @@ impl ListGuard {
     /// What is read is the whole of each tool, as its server's list gives it, so
     /// a tool listed there and found here is one reading and one finding.
     pub(super) async fn screen_shown(&self, mut shown: Vec<Shown>, print: impl FnOnce(&[Shown]) -> String) -> (String, Screening) {
-        let read = shown.iter().enumerate().filter(|(_, s)| !s.built_in).map(|(at, s)| self.described(at, &s.tool)).collect();
-        if !self.check.enforces() {
-            let printed = print(&shown);
-            let screening = self.read(read, Some(&printed)).await.screening;
-            return (printed, screening);
-        }
-        let Read { screening, strips, .. } = self.read(read, None).await;
+        let read: Vec<Described> = shown.iter().enumerate().filter(|(_, s)| !s.built_in).map(|(at, s)| self.described(at, &s.tool)).collect();
+        let Read { screening, strips, .. } = self.enforce(&read).await;
         self.withhold(shown.iter_mut().map(|s| &mut s.tool).enumerate(), &strips);
-        (print(&shown), screening)
+        let printed = print(&shown);
+        let observing = self.observe(read, Some(&printed));
+        (printed, screening.and(observing))
     }
 
     /// The servers' instructions, joined: a finding in one withholds them all,
@@ -204,7 +204,7 @@ impl ListGuard {
         };
         let text = ToolText { main: theirs.to_string(), extra: String::new() };
         let one = Described { id: INSTRUCTIONS.to_string(), target: INSTRUCTIONS.to_string(), text };
-        let Read { screening, strips, unread } = self.read(vec![one], None).await;
+        let Read { screening, strips, unread } = self.read(vec![one]).await;
         let original = strips.get(INSTRUCTIONS).map(|notice| {
             let left = if own.is_empty() { notice.clone() } else { format!("{own}{BETWEEN}{notice}") };
             let original = result.clone();
@@ -243,43 +243,67 @@ impl ListGuard {
         }
     }
 
-    /// Read `said`: in enforce now, in observe on a task of its own, whose
+    /// Read `said` for every check: what the answer waits for, beside what it does
+    /// not.
+    async fn read(&self, said: Vec<Described>) -> Read {
+        let observing = self.observe(said.clone(), None);
+        let read = self.enforce(&said).await;
+        Read { screening: read.screening.and(observing), ..read }
+    }
+
+    /// Read `said` for the checks that enforce.
+    async fn enforce(&self, said: &[Described]) -> Read {
+        if self.enforced.is_empty() || said.iter().all(is_mute) {
+            return Read { screening: Screening::nothing(), strips: HashMap::new(), unread: false };
+        }
+        let reader = self.reader.apart();
+        let mut found = reported::scan(&self.enforced, said, &reader, None, tokio::time::Instant::now()).await;
+        let row = row_of(&mut found, &reader);
+        Read { screening: Screening::Done(row), strips: found.strips, unread: found.unread.is_some() }
+    }
+
+    /// Read `said` for the checks that only record, on a task of its own, whose
     /// badges the row waits for. `printed`: the tool result an observed search
     /// shows it in, which the client sends back in its next model request.
-    async fn read(&self, said: Vec<Described>, printed: Option<&str>) -> Read {
-        let settled = |said| Read { screening: Screening::Done(said), strips: HashMap::new(), unread: false };
-        if said.iter().all(|one| one.text.main.is_empty() && one.text.extra.is_empty()) {
-            return settled(Found::default());
+    fn observe(&self, said: Vec<Described>, printed: Option<&str>) -> Screening {
+        if self.observed.is_empty() || said.iter().all(is_mute) {
+            return Screening::nothing();
         }
-        let (check, reader) = (self.check.clone(), self.reader.clone());
-        let deadline = check.deadline();
-        if check.enforces() {
-            let mut found = reported::scan(&check, &said, &reader, None, deadline).await;
-            let row = row_of(&mut found);
-            return Read { strips: found.strips, unread: found.unread.is_some(), ..settled(row) };
-        }
+        let (checks, reader) = (self.observed.clone(), self.reader.apart());
+        let began = tokio::time::Instant::now();
+        let to_read = said.iter().filter(|one| !is_mute(one)).count();
+        let unread = checks.iter().flat_map(|check| check.unread_texts(to_read)).collect();
+        let results = reader.results().clone();
         // Before the answer leaves: the request that carries it may come first.
-        let printed = printed.map(|text| ToolReading::announce(&reader, text, [check.kind()]));
+        let printed = printed.map(|text| ToolReading::announce(&reader, text, checks.iter().map(DetectorCheck::kind)));
         let reading = tokio::spawn(async move {
-            let mut found = reported::scan(&check, &said, &reader, None, deadline).await;
+            let mut found = reported::scan(&checks, &said, &reader, None, began).await;
             if let Some(printed) = printed {
-                printed.settle(check.kind(), found.found.is_some());
+                let flagged = |check: &DetectorCheck| reader.results().all().iter().any(|r| r.flagged && Some(r.detector_id) == check.kind().detector());
+                for check in &checks {
+                    printed.settle(check.kind(), flagged(check));
+                }
             }
-            row_of(&mut found)
+            row_of(&mut found, &reader)
         });
-        Read { screening: Screening::Underway(reading.into()), ..settled(Found::default()) }
+        Screening::Underway(Reading::of(reading, results, unread, true))
     }
+}
+
+/// Whether there is nothing to read of it.
+fn is_mute(one: &Described) -> bool {
+    one.text.main.is_empty() && one.text.extra.is_empty()
 }
 
 /// What the row of the answer says of `found`: it follows the scan, whether its
 /// client still listens or not. A step for each entry found; those not read are
 /// as many as the list is long, and the badge says why.
-fn row_of(found: &mut DescribedOutcome) -> Found {
+fn row_of(found: &mut DescribedOutcome, reader: &Reader) -> Found {
     std::mem::take(&mut found.told).written();
     let mut steps = std::mem::take(&mut found.steps);
     steps.retain(|step| step.category.is_some());
     steps.iter_mut().for_each(|step| step.tool_use_id.insert_str(0, STEP_PREFIX));
-    Found { badges: std::mem::take(&mut found.badges), steps, experts: Default::default() }
+    Found { badges: std::mem::take(&mut found.badges), steps, results: reader.results().clone() }
 }
 
 /// What stands between two servers' instructions, and after the administrator's.

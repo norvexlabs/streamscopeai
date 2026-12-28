@@ -107,8 +107,8 @@ enum Outcome {
 }
 
 /// What an answer says of a session.
-pub(crate) fn status_of(probability: f32, flag_from: f32, share_read: f32) -> AnswerStatus {
-    if probability >= flag_from {
+pub(crate) fn status_of(is_problem: bool, share_read: f32) -> AnswerStatus {
+    if is_problem {
         AnswerStatus::Flagged
     } else if share_read < 1.0 {
         AnswerStatus::PartlyRead
@@ -468,7 +468,7 @@ impl<'a> Turn<'a> {
 
     async fn ask(&mut self, cycle: &Cycle<'_>, session_id: Uuid) -> Outcome {
         (self.began, self.row) = (Instant::now(), None);
-        let max_bytes = self.asker.question.question.max_bytes.and_then(|n| usize::try_from(n).ok()).unwrap_or_default();
+        let max_bytes = usize::try_from(self.asker.question.question.max_bytes).unwrap_or_default();
         let state = match read_state(cycle.pool, cycle.tenant_id, session_id, max_bytes).await {
             Ok(Some(state)) => state,
             Ok(None) => return Outcome::Passed,
@@ -528,15 +528,15 @@ struct Settled<'a> {
 impl Settled<'_> {
     async fn answered(&self, reading: &Reading, share_read: f32) -> anyhow::Result<()> {
         let asker = &self.turn.asker;
-        let status = status_of(reading.probability, asker.question.question.flag_from, share_read);
+        let status = status_of(reading.decisive.is_problem(), share_read);
         let stored = self.store(status, None, Some(reading), Some(share_read)).await?;
         if stored && status == AnswerStatus::Flagged {
             // The alert names the expert beside it. Without the probability: a note
             // is told from another by its words, and each new one is sent out again.
             let note = "Flagged this session.";
             let asked = &asker.question.question;
-            let score = Some((reading.probability, asked.flag_from));
-            write_session_alert(self.cycle.pool, self.cycle.tenant_id, &self.due.session_id.to_string(), asker.axis, asked.level.as_str(), note, score).await;
+            let said = Some(&reading.decisive);
+            write_session_alert(self.cycle.pool, self.cycle.tenant_id, &self.due.session_id.to_string(), asker.axis, asked.level().as_str(), note, said).await;
         }
         Ok(())
     }
@@ -551,8 +551,8 @@ impl Settled<'_> {
 
     /// The question as it is asked now.
     fn asked(&self) -> (String, serde_json::Value) {
-        let q = &self.turn.asker.question.question;
-        let asked = serde_json::json!({ "type": q.kind, "instructions": q.instructions, "criteria": q.criteria, "counts": q.counts });
+        let q = &self.turn.asker.question.question.asked;
+        let asked = serde_json::json!({ "type": q.kind, "instructions": q.instructions, "criteria": q.criteria });
         (hex::encode(self.turn.wording.digest()), asked)
     }
 
@@ -563,9 +563,9 @@ impl Settled<'_> {
         let asker = &self.turn.asker;
         let mut db = TenantConn::acquire(self.cycle.pool, TenantId::from_row(self.cycle.tenant_id)).await?;
         let marked = sqlx::query(
-            "INSERT INTO session_answers (tenant_id, session_id, expert_id, status, cause, attempts, flag_from, question_digest, \
+            "INSERT INTO session_answers (tenant_id, session_id, expert_id, status, cause, attempts, question_digest, \
                                           question, model_alias) \
-             VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9) \
+             VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8) \
              ON CONFLICT (tenant_id, session_id, expert_id) DO UPDATE SET attempts = 1, \
                 cause = CASE WHEN session_answers.status = EXCLUDED.status THEN EXCLUDED.cause ELSE session_answers.cause END",
         )
@@ -574,7 +574,6 @@ impl Settled<'_> {
         .bind(asker.expert_id)
         .bind(AnswerStatus::Waiting.as_str())
         .bind(cause.as_str())
-        .bind(asker.question.question.flag_from)
         .bind(digest)
         .bind(asked)
         .bind(self.cycle.model)
@@ -619,12 +618,12 @@ impl Settled<'_> {
         let asker = &self.turn.asker;
         let mut db = TenantConn::acquire(self.cycle.pool, TenantId::from_row(self.cycle.tenant_id)).await?;
         let written = sqlx::query(
-            "INSERT INTO session_answers (tenant_id, session_id, expert_id, status, cause, attempts, probability, shares, flag_from, \
+            "INSERT INTO session_answers (tenant_id, session_id, expert_id, status, cause, attempts, answer, probability, shares, flag_from, \
                                           share_read, question_digest, question, model_alias, model, input_tokens, \
                                           duration_ms, session_last_at, decision_request_id, decision_at, judged_at) \
-             VALUES ($1, $2, $3, $4, $5, 0, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, now()) \
+             VALUES ($1, $2, $3, $4, $5, 0, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, now()) \
              ON CONFLICT (tenant_id, session_id, expert_id) DO UPDATE SET \
-                status = EXCLUDED.status, cause = EXCLUDED.cause, attempts = 0, probability = EXCLUDED.probability, \
+                status = EXCLUDED.status, cause = EXCLUDED.cause, attempts = 0, answer = EXCLUDED.answer, probability = EXCLUDED.probability, \
                 shares = EXCLUDED.shares, flag_from = EXCLUDED.flag_from, share_read = EXCLUDED.share_read, \
                 question_digest = EXCLUDED.question_digest, question = EXCLUDED.question, \
                 model_alias = EXCLUDED.model_alias, model = EXCLUDED.model, input_tokens = EXCLUDED.input_tokens, \
@@ -636,9 +635,10 @@ impl Settled<'_> {
         .bind(asker.expert_id)
         .bind(status.as_str())
         .bind(cause.map(AnswerCause::as_str))
-        .bind(reading.map(|r| r.probability))
+        .bind(reading.map(|r| &r.decisive.answer))
+        .bind(reading.map(|r| r.decisive.probability))
         .bind(reading.map(|r| sqlx::types::Json(&r.each)))
-        .bind(asker.question.question.flag_from)
+        .bind(reading.map(|r| r.decisive.problem_from))
         .bind(share_read)
         .bind(digest)
         .bind(asked)
@@ -749,10 +749,13 @@ async fn tell(pool: &crate::db::Db, tenant_id: Uuid, model: &str, notices: Vec<N
 
 #[cfg(test)]
 mod tests {
+    use streamscope_core::decision::Decisive;
+
     use super::*;
 
     fn reading(probability: f32) -> Reading {
-        Reading { probability, each: vec![("yes".into(), probability)], model: None, input_tokens: None }
+        let decisive = Decisive { answer: "yes".into(), probability, problem_from: 0.5 };
+        Reading { decisive, each: vec![("yes".into(), probability)], model: None, input_tokens: None }
     }
 
     /// Both sides of the threshold, read whole and in part. INVARIANT: only a
@@ -766,7 +769,7 @@ mod tests {
             (0.49, 0.4, AnswerStatus::PartlyRead),
             (0.0, 1.0 - f32::EPSILON, AnswerStatus::PartlyRead),
         ] {
-            assert_eq!(status_of(p, 0.5, share), status, "{p} {share}");
+            assert_eq!(status_of(reading(p).decisive.is_problem(), share), status, "{p} {share}");
         }
     }
 

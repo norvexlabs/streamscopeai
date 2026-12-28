@@ -373,8 +373,8 @@ mod tests {
         for code in BLOCKED_CODES {
             assert!(BADGE_BLOCKED_ANY.contains(&format!("\"{code}\"")), "{code}");
         }
-        let listed: crate::routes::BadgeCodes = BLOCKED_CODES.join(",").parse().unwrap();
-        assert_eq!(listed.0.len(), BLOCKED_CODES.len());
+        let listed: crate::routes::BadgeFilter = BLOCKED_CODES.join(",").parse().unwrap();
+        assert_eq!(listed.with.codes.len(), BLOCKED_CODES.len());
     }
 }
 

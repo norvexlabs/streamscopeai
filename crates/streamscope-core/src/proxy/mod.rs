@@ -525,7 +525,7 @@ pub struct RequestMeta {
     /// The user's latest words, kept only where the answer's tool calls are
     /// judged against them ([`crate::guardrail::call_check`]).
     pub user_words: Option<Arc<str>>,
-    /// Whose texts the guardrail reads, and what its experts said of them.
+    /// Whose texts the guardrail reads, and what its questions said of them.
     pub reader: crate::guardrail::Reader,
 }
 
@@ -606,8 +606,8 @@ struct ErrorAuditContext<'a> {
     guardrail_badges: Vec<crate::audit::AuditBadge>,
     /// What the guardrail recorded as reported by this request.
     guardrail_reported: Vec<crate::guardrail::screened::Reported>,
-    /// What the experts said of the request.
-    expert_results: crate::guardrail::ExpertResults,
+    /// What the questions said of the request.
+    detector_results: crate::guardrail::DetectorResults,
     inbound_scan: Option<Arc<crate::pipeline::inbound_scan::InboundScan>>,
 }
 
@@ -747,7 +747,7 @@ fn error_row(state: &AppState, ctx: &ErrorAuditContext<'_>, error: &AppError) ->
     crate::pipeline::inbound_scan::add_badges(&mut record, ctx.guardrail_badges.clone());
     // This row is no turn: the client's next try, which may be one, reports
     // what was found again, on the message it is about.
-    record.expert_results = ctx.expert_results.clone();
+    record.detector_results = ctx.detector_results.clone();
     ctx.guardrail_reported.iter().for_each(crate::guardrail::screened::Reported::forget);
     record
 }
@@ -1469,7 +1469,7 @@ async fn proxy_request(
         attempted: AttemptedUpstream::default(),
         guardrail_badges: Vec::new(),
         guardrail_reported: Vec::new(),
-        expert_results: Default::default(),
+        detector_results: Default::default(),
         inbound_scan: None,
         pool_wait_ms: 0,
         attempts: AttemptLog::default(),
@@ -1838,7 +1838,7 @@ async fn proxy_request(
     let chat_usage_asked = api_request.chat_usage_asked();
     let chat_choices = api_request.chat_choices();
     let reader = decide::reader(&state, &ctx.config, ctx.user.workspace_id, ctx.user.tenant_id, ctx.user.user_id);
-    err_ctx.expert_results = reader.results().clone();
+    err_ctx.detector_results = reader.results().clone();
     let mut phase = match crate::pipeline::run_request_phase(
         &mut api_request,
         &ctx.user,

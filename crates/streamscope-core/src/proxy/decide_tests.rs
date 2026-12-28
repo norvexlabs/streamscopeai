@@ -192,7 +192,7 @@ async fn rig(paths: &[&str], change: impl FnOnce(&mut UserContext)) -> Rig {
 
 impl Rig {
     async fn ask_within(&self, alias: &str, within_ms: u64) -> Decided {
-        let question = Wording { instructions: "Is it about billing?".into(), answers: Answers::Noul };
+        let question = Wording { instructions: "Is it about billing?".into(), answers: Answers::Noul { problem_from: 0.5 } };
         decide(&self.state, &self.config, alias, &[&question], "a refund", Duration::from_millis(within_ms)).await
     }
 
@@ -240,7 +240,7 @@ async fn the_agent_asks_with_its_workspace_s_model_and_pays() {
     let readings = decided.readings.expect("an answer");
     assert_eq!(readings.len(), 1);
     let reading = readings[0].as_ref().expect("a reading");
-    assert!((reading.probability - 0.9).abs() < 1e-5);
+    assert!((reading.decisive.probability - 0.9).abs() < 1e-5);
     assert_eq!(reading.model.as_deref(), Some("decider-1.3"));
     assert!((decided.cost - 1.0).abs() < 1e-9 && !decided.unpriced);
     assert_eq!(rig.spent_micros(), 1_000_000);
@@ -388,13 +388,13 @@ async fn asking_over_http_says_what_asking_in_process_says() {
     .await;
     assert_eq!(asked.row, Some(id));
     let readings = asked.readings.expect("an answer");
-    assert_eq!(readings[0].as_ref().map(|r| r.probability), Ok(0.75));
+    assert_eq!(readings[0].as_ref().map(|r| r.decisive.probability), Ok(0.75));
 
     // Something else answers there, or nothing does: it says nothing of the text.
     let other = over_http(|| (axum::http::StatusCode::SERVICE_UNAVAILABLE, "away").into_response()).await;
     assert_matches!(other.readings, Err(Undecided::NoAnswer(NoReading::Away(_))));
     let gone = Gateway { client: &reqwest::Client::new(), url: "http://127.0.0.1:1", key: "k", app_id: "agent" };
-    let question = Wording { instructions: "Is it?".into(), answers: Answers::Noul };
+    let question = Wording { instructions: "Is it?".into(), answers: Answers::Noul { problem_from: 0.5 } };
     let gone = gone.ask("decider", &[&question], "a refund", Duration::from_secs(5)).await;
     assert_matches!(gone.readings, Err(Undecided::NoAnswer(NoReading::Away(_))));
 }
@@ -404,7 +404,7 @@ async fn over_http(answer: impl Fn() -> Response + Clone + Send + Sync + 'static
     let url = format!("http://{}", listener.local_addr().unwrap());
     let app = axum::Router::new().route("/v1/systemone", axum::routing::post(async move || answer()));
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
-    let question = Wording { instructions: "Is it about billing?".into(), answers: Answers::Noul };
+    let question = Wording { instructions: "Is it about billing?".into(), answers: Answers::Noul { problem_from: 0.5 } };
     let gateway = Gateway { client: &reqwest::Client::new(), url: &url, key: "ak-agent", app_id: "agent" };
     let asked = gateway.ask("decider", &[&question], "a refund", Duration::from_secs(5)).await;
     server.abort();

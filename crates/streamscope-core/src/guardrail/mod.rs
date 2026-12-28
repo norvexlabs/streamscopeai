@@ -1,21 +1,21 @@
-//! Inline guardrail — three kinds of check (prompt injection, personal
-//! information, what the organisation's experts ask) on the texts that cross the
-//! gateway. Where a text comes from is its [`Checkpoint`]; whether it is read there, and what is done about a
+//! Inline guardrail — the organisation's detectors (classifiers, and questions to
+//! a decision model) and the built-in search for personal information, on the
+//! texts that cross the gateway. Where a text comes from is its [`Checkpoint`]; whether it is read there, and what is done about a
 //! finding, is the pair's own choice.
 //!
 //! Module layout:
-//! - [`checks`] — the checks that exist, and a profile's settled value of each.
-//! - [`detector`] — who reads: the tenant's detectors, and the one each check asks.
+//! - [`checks`] — the checks that exist, and a profile's settled values of each.
+//! - [`detector`] — who reads: the tenant's detectors, opened.
 //! - [`settings`] — [`GuardrailSettings`], what a request holds: it gives each
-//!   site the check of its checkpoint, and nothing else.
+//!   site the checks of its checkpoint, and nothing else.
 //! - `check` — the `guardrail_check` protocol the classifier extension speaks:
 //!   one request per scan, whole texts.
 //! - [`classifier`] — which detector a scan calls, the [`Verdict`] type, and the
 //!   windowed detectors: the [`GuardrailDetector`] trait, the moderations
 //!   adapter ([`HttpClassifier`]) and the cut into windows.
-//! - [`expert`] — the organisation's experts, who asks for them, and what they
-//!   said of a request.
-//! - `decision` — the scan of texts by experts ([`crate::decision`]).
+//! - [`question`] — the organisation's questions, who asks them, and what every
+//!   detector said of a request.
+//! - `decision` — the scan of texts by a decision model ([`crate::decision`]).
 //! - [`vendor`] / [`vendor_credential`] — the commercial detectors (Lakera,
 //!   Azure Prompt Shields, Model Armor, Bedrock Guardrails) and their sealed,
 //!   endpoint-bound credential.
@@ -23,7 +23,7 @@
 //!   (observe + enforce) shared by both hops, parameterized by
 //!   [`scan::GuardrailSurface`].
 //! - [`arguments`] — payment and identity numbers in a tool call's arguments.
-//! - [`call_check`] — what the experts say of the tool calls a model asks for.
+//! - [`call_check`] — what the questions say of the tool calls a model asks for.
 //! - `scores` — one reading for one text, however often it crosses the gateway.
 //! - [`tool_text`] — the text a tool's definition holds, and the definition
 //!   without it.
@@ -42,9 +42,9 @@ pub mod checks;
 pub mod classifier;
 mod decision;
 pub mod detector;
-pub mod expert;
 pub mod pii;
 pub mod pii_recognizers;
+pub mod question;
 pub mod reported;
 pub mod scan;
 mod scores;
@@ -65,13 +65,15 @@ pub use scan::{
     run_checks, run_checks_by, unread_notice, CheckOutcome, GuardrailInput, GuardrailSurface, Withheld,
     ARGUMENTS_NOTICE, INCOMPLETE_SCAN_REASON,
 };
-pub use expert::{Expert, ExpertAction, ExpertResult, ExpertResults, Judge, Reader, StoredExpert, Unchecked, MOST_IN_A_CALL, MOST_RESULTS};
+pub use question::{
+    DetectorAction, DetectorKind, DetectorResult, DetectorResults, Judge, Question, Reader, ResultKey, StoredQuestion, Unchecked, MOST_IN_A_CALL,
+    MOST_RESULTS, PII_DETECTOR, PII_NAME,
+};
 pub use scores::ToolReading;
 #[cfg(test)]
 pub(crate) use scores::HeldReading;
-pub use detector::{Detector, Detectors, StoredDetector};
+pub use detector::{Classifier, Detectors, StoredClassifier};
 pub use vendor_credential::{CredentialMiss, VendorCredential, VendorSecret, GUARDRAIL_CREDENTIAL_KEY};
 pub use settings::{
-    by_mode, ClassifierProtocol, GuardrailFailMode, GuardrailFlags, GuardrailMode, GuardrailPolicy,
-    GuardrailSettings, InjectionCheck, PiiCheck, PiiSettings, RequestChecks, PII_ENTITY_TYPES,
+    by_mode, ClassifierProtocol, DetectorCheck, GuardrailFailMode, GuardrailSettings, PiiCheck, RequestChecks, PII_ENTITY_TYPES,
 };

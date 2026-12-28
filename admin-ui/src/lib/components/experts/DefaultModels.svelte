@@ -1,18 +1,16 @@
 <script lang="ts">
   /** The two models of the organisation's experts: the LLM of those that write
    *  findings, and the decision model of those that give a score. */
-  import { page } from '$app/state';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import { useDraft } from '#lib/draft.svelte.js';
   import type { AgentModels, DefaultModels } from '#lib/expertModels.js';
-  import { agentWorkspaceId } from '#lib/scope.svelte.js';
-  import { thref } from '#lib/tenant.js';
   import { toast } from '#lib/toast.svelte.js';
   import FormError from '#lib/components/forms/FormError.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import SaveRow from '#lib/components/forms/SaveRow.svelte';
-  import AgentModelSelect from './AgentModelSelect.svelte';
+  import DecisionModelField from '#lib/components/decision/DecisionModelField.svelte';
+  import AgentModelSelect from '#lib/components/decision/AgentModelSelect.svelte';
 
   interface Props {
     models: AgentModels;
@@ -24,15 +22,11 @@
   }
   let { models, stored, using, onsaved }: Props = $props();
 
-  const slug = $derived(page.params.slug ?? '');
   // svelte-ignore state_referenced_locally
   const draft = useDraft<DefaultModels>({ ...stored });
   let saving = $state(false);
 
   const uses = (n: number) => `${n} expert${n === 1 ? ' uses' : 's use'} it.`;
-  // Nothing to choose: how to get one, step by step.
-  const noDecisionModel = $derived(models.loaded && models.decision.length === 0 && !stored.decision);
-  const agent = $derived(agentWorkspaceId());
 
   /** Why the last save was refused. */
   let refused = $state('');
@@ -66,27 +60,15 @@
     <FormField label="LLM" for="default-llm" help={`For experts that write findings. ${uses(using.llm)} An expert profile can name another LLM.`}>
       <AgentModelSelect id="default-llm" bind:value={draft.value.llm} models={models.llm} loaded={models.loaded} disabled={saving} />
     </FormField>
-    <FormField label="Decision model" for="default-decision-model" help={`For experts that give a score, after the session and while it happens. ${stored.decision ? uses(using.decision) : ''}`}>
-      {#if noDecisionModel}
-        <ol class="list-decimal pl-5 text-sm text-(--text-primary) space-y-1" data-testid="decision-model-steps">
-          <li><a href={thref(slug, '/gateways/llm?tab=upstream')} class="text-(--accent) hover:underline">Add a decision model</a> as a server, with the protocol “Decision model”.</li>
-          <li><a href={thref(slug, agent ? `/workspaces/${agent}?tab=access` : '/workspaces')} class="text-(--accent) hover:underline">Give the Agent workspace access</a> to it.</li>
-          <li>Come back and choose it here.</li>
-        </ol>
-      {:else}
-        <AgentModelSelect
-          id="default-decision-model"
-          noun="decision model"
-          bind:value={draft.value.decision}
-          models={models.decision}
-          loaded={models.loaded}
-          disabled={saving}
-          emptyLabel={stored.decision ? 'None' : 'Choose a decision model'}
-        />
-        {#if !draft.value.decision}
-          <FormError severity="warning" class="mt-2" message="Experts that give a score do not run until you choose a model here, or one in the expert." />
-        {/if}
-      {/if}
+    <FormField label="Decision model" for="default-decision-model" help={`For experts that give a score. ${stored.decision ? uses(using.decision) : ''}`}>
+      <DecisionModelField
+        id="default-decision-model"
+        bind:value={draft.value.decision}
+        stored={stored.decision}
+        {models}
+        disabled={saving}
+        warning="Experts that give a score do not run until you choose a model here, or one in the expert."
+      />
     </FormField>
   </div>
   {#if refused}<FormError class="mt-3" message={refused} />{/if}

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use crate::audit::badge::{AuditBadge, GuardrailAction};
 use crate::guardrail::checks::PiiRules;
-use crate::guardrail::{GuardrailCategory, GuardrailInput, GuardrailSurface, PiiCheck};
+use crate::guardrail::{DetectorResult, GuardrailCategory, GuardrailInput, GuardrailSurface, PiiCheck};
 use crate::proxy::content::{FoundAt, FoundSpan, GuardrailStepDiff, GuardrailStepOutcome};
 
 use super::pii_recognizers::{engine, Processor};
@@ -292,6 +292,7 @@ fn pii_step(
     entities: Vec<String>,
     findings: &[PiiFinding],
     outcome: GuardrailStepOutcome,
+    level: crate::audit::FindingLevel,
 ) -> GuardrailStepDiff {
     let spans = findings.iter().take(FoundAt::MAX_SPANS);
     GuardrailStepDiff {
@@ -305,6 +306,7 @@ fn pii_step(
         category: Some(GuardrailCategory::Pii),
         confidence: Some(max_score(findings)),
         outcome,
+        level: Some(level),
         error: None,
         repeat: false,
         entities: Some(entities),
@@ -323,6 +325,9 @@ pub struct PiiOutcome {
     pub redactions: HashMap<String, String>,
     pub steps: Vec<GuardrailStepDiff>,
     pub badges: Vec<AuditBadge>,
+    /// What is said of each input it found something in, by the input's `id`: the
+    /// caller adds them to the request's results.
+    pub said: Vec<(String, DetectorResult)>,
 }
 
 /// Run a PII `check` over `inputs`: an enforcing one also gives each input with
@@ -340,12 +345,14 @@ pub fn run_pii(check: &PiiCheck, inputs: &[GuardrailInput], surface: GuardrailSu
     let mut steps = Vec::new();
     let mut entities: Vec<String> = Vec::new();
     let mut overall = 0.0f32;
+    let mut said = Vec::new();
     for inp in inputs {
         let findings = detect_inbound_aware(inp, rules, surface);
         if findings.is_empty() {
             continue;
         }
         overall = overall.max(max_score(&findings));
+        said.push((inp.id.clone(), check.found(max_score(&findings))));
         let ents = distinct_entities(&findings);
         for e in &ents {
             if !entities.contains(e) {
@@ -355,7 +362,7 @@ pub fn run_pii(check: &PiiCheck, inputs: &[GuardrailInput], surface: GuardrailSu
         if check.enforces() {
             redactions.insert(inp.id.clone(), redact(&inp.classifiable, &findings, &rules.redaction_placeholder));
         }
-        steps.push(pii_step(inp, surface, ents, &findings, outcome.clone()));
+        steps.push(pii_step(inp, surface, ents, &findings, outcome.clone(), check.level()));
     }
     if steps.is_empty() {
         return None;
@@ -367,7 +374,9 @@ pub fn run_pii(check: &PiiCheck, inputs: &[GuardrailInput], surface: GuardrailSu
             categories: vec![GuardrailCategory::Pii],
             max_confidence: overall,
             action,
+            level: Some(check.level()),
         }],
+        said,
     })
 }
 

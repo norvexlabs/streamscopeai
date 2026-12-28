@@ -1,60 +1,36 @@
 import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import {
-	bandOf,
-	BANDS,
-	canLock,
-	cellView,
-	changesText,
-	checkKey,
-	CHECK_INFO,
-	checkWords,
-	confirmText,
-	detectorChoice,
-	draftOf,
-	draftProblem,
-	findsNothing,
-	heldBand,
-	heldEntities,
-	expertOf,
-	kindOfExpert,
-	looksForNoneOf,
-	offRefusal,
-	patchOf,
-	rebase,
-	saveWarnings,
-	stepsOf,
-	thresholdOf,
-	unreadChecks,
-	type Check,
-	type CheckView,
-	type DetectorName,
-	type Kind,
-	type Place,
-	type Policy,
-	type Saved,
+	addable, addTo, bandOf, BANDS, changesText, checkKey, checkLabel, confirmText, draftOf, follows, heldBand, heldEntities, linesOf, lineView,
+	offRefusal, patchOf, piiProblem, rebase, removeFrom, runs, TEXTS, thresholdOf, whyFindsNothing,
+	type Check, type CheckView, type Draft, type Place, type Policy, type Saved,
 } from './guardrailPolicy.js';
 
-const OFF: Check = { mode: 'off', on_error: 'open' };
-const OBSERVE: Check = { mode: 'observe', on_error: 'open' };
-const HELD: Check = { mode: 'observe', on_error: 'closed' };
+const OFF: Check = { mode: 'off', on_error: 'open', level: 'major', notify: false, spotlight: false };
+const OBSERVE: Check = { ...OFF, mode: 'observe' };
+const BLOCK: Check = { ...OFF, mode: 'enforce' };
+/** A lock of Observe, stopping what goes unread. */
+const HELD: Check = { ...OBSERVE, on_error: 'closed' };
 
-/** A check with no value of its own: what it inherits is what runs. */
+const C = 'classifier:c1';
+const Q = 'question:q1';
+const NAMES: Record<string, string> = { [C]: 'Injection', [Q]: 'Too rude?' };
+
+/** A line with no value of its own: what it inherits is what runs. */
 const row = (check: CheckView['check'], kind: string, over: Partial<CheckView> = {}): CheckView => {
 	const inherited = over.inherited ?? OFF;
 	return {
-		check, kind, mode: null, on_error: null, inherited, locked: false, floor: null, effective: inherited,
-		steps: null, inherited_steps: [], effective_steps: [], expert: null, ...over,
+		check, kind, detector: NAMES[kind] ?? null, mode: null, on_error: null, level: null, notify: null, spotlight: null,
+		inherited, locked: false, floor: null, effective: inherited, ...over,
 	};
 };
+/** A line the profile runs in Observe. */
+const on = (check: CheckView['check'], kind: string, over: Partial<CheckView> = {}) => row(check, kind, { mode: 'observe', effective: OBSERVE, ...over });
 
 const policy = (checks: CheckView[], over: Partial<Policy> = {}): Policy => ({
 	checks,
-	injection: { threshold: null, inherited_threshold: 0.9, effective_threshold: 0.9 },
 	pii: {
-		entities: null,
-		threshold: null,
-		redaction_placeholder: null,
+		entities: null, threshold: null, redaction_placeholder: null,
 		inherited: { entities: ['EMAIL_ADDRESS', 'CREDIT_CARD'], threshold: 0.5, redaction_placeholder: '[REDACTED:{entity}]' },
 		effective: { entities: ['EMAIL_ADDRESS', 'CREDIT_CARD'], threshold: 0.5, redaction_placeholder: '[REDACTED:{entity}]' },
 	},
@@ -62,63 +38,198 @@ const policy = (checks: CheckView[], over: Partial<Policy> = {}): Policy => ({
 	pii_argument_entity_types: ['CREDIT_CARD', 'FR_NIR'],
 	...over,
 });
-
 const saved = (place: Place, checks: CheckView[], over: Partial<Policy> = {}): Saved => ({ policy: policy(checks, over), place });
 
-const MCP = 'injection:mcp_results';
+const MCP = checkKey({ check: 'mcp_results', kind: C });
 const values = (options: { value: string }[]) => options.map((o) => o.value);
-/** The MCP row's view on a profile, as saved. */
-const mcpView = (s: Saved) => cellView(s, s.policy.checks[0], draftOf(s.policy).checks[MCP]);
+/** The view of the first line, as saved. */
+const first = (s: Saved) => lineView(s, s.policy.checks[0], draftOf(s.policy).checks[checkKey(s.policy.checks[0])]);
+const names = (s: Saved, draft: Draft, text: CheckView['check']) => linesOf(s, draft, text).map((v) => v.kind);
+/** A line held by the Default's lock, with this value of the profile's own. */
+const lockedAt = (place: 'layered' | 'standalone', own: Partial<CheckView> = {}) =>
+	saved(place, [row('mcp_results', C, { inherited: place === 'layered' ? HELD : OFF, floor: HELD, effective: HELD, ...own })]);
 
-/** A locked MCP row on a profile that is not the Default, whose lock is Observe
- *  and Withhold, with this value of its own. */
-function lockedAt(place: 'layered' | 'standalone', own: Partial<Pick<CheckView, 'mode' | 'on_error'>>): Saved {
-	const inherited = place === 'layered' ? HELD : OFF;
-	return saved(place, [row('mcp_results', 'injection', { inherited, locked: true, floor: HELD, effective: HELD, ...own })]);
-}
+describe('which detectors read a text', () => {
+	it('those_the_profile_owns_a_value_of_and_those_the_default_runs_for_a_layered_one', () => {
+		const checks = [on('mcp_results', C), row('mcp_results', Q, { inherited: OBSERVE }), row('web_pages', C)];
+		const at = (place: Place) => { const s = saved(place, checks); return names(s, draftOf(s.policy), 'mcp_results'); };
+		expect(at('layered')).toEqual([C, Q]);
+		// The two others do not take the Default's: only what they own is there.
+		expect([at('standalone'), at('default')]).toEqual([[C], [C]]);
+		const s = saved('layered', checks);
+		expect(names(s, draftOf(s.policy), 'web_pages')).toEqual([]);
+	});
+
+	it('a_lock_puts_a_line_on_every_profile', () => {
+		const s = lockedAt('standalone');
+		expect(names(s, draftOf(s.policy), 'mcp_results')).toEqual([C]);
+	});
+
+	it('personal_information_shows_while_it_runs_whether_or_not_the_profile_owns_a_value', () => {
+		const at = (view: CheckView) => { const s = saved('standalone', [view]); return names(s, draftOf(s.policy), 'user_messages'); };
+		expect(at(row('user_messages', 'pii', { inherited: OBSERVE }))).toEqual(['pii']);
+		expect(at(row('user_messages', 'pii', { inherited: OBSERVE, mode: 'off', effective: OFF }))).toEqual([]);
+	});
+
+	it('every_text_takes_a_detector_and_an_unknown_one_keeps_its_raw_name', () => {
+		const s = saved('default', []);
+		const all = [{ id: 'c1', name: 'Injection', kind: 'classifier' as const }, { id: 'q1', name: 'Too rude?', kind: 'question' as const }];
+		const offered = Object.fromEntries(TEXTS.map((text) => [text, addable(s, draftOf(s.policy), text, all).map((d) => d.kind)]));
+		expect(offered).toEqual({
+			user_messages: [C, Q, 'pii'], client_tool_results: [C, Q], mcp_results: [C, Q], web_pages: [C, Q], agent_content: [C, Q, 'pii'],
+			tool_descriptions: [C], tool_calls: [Q], tool_arguments: ['pii'], model_responses: ['pii'],
+		});
+		expect(checkLabel('a_later_text')).toBe('a_later_text');
+	});
+});
+
+describe('adding and removing', () => {
+	const add = (s: Saved, draft: Draft, text: CheckView['check'], kind: string) => {
+		const found = addable(s, draft, text, [{ id: 'c1', name: 'Injection', kind: 'classifier' }, { id: 'q1', name: 'Too rude?', kind: 'question' }]).find((d) => d.kind === kind);
+		if (!found) throw new Error(`${kind} is not offered`);
+		addTo(s, draft, text, found);
+	};
+
+	it('a_new_line_starts_in_observe_and_is_taken_back_without_a_trace', () => {
+		const s = saved('standalone', []);
+		const draft = draftOf(s.policy);
+		add(s, draft, 'mcp_results', Q);
+		expect(names(s, draft, 'mcp_results')).toEqual([Q]);
+		expect(patchOf(s, draft)?.checks).toEqual([{ check: 'mcp_results', kind: Q, mode: 'observe' }]);
+		// It is there: not offered twice.
+		expect(() => add(s, draft, 'mcp_results', Q)).toThrow('not offered');
+		removeFrom(draft, linesOf(s, draft, 'mcp_results')[0]);
+		expect(patchOf(s, draft)).toBeNull();
+		expect(names(s, draft, 'mcp_results')).toEqual([]);
+	});
+
+	it('a_classifier_on_a_web_page_tells_the_model_from_the_start_and_no_other_does', () => {
+		const s = saved('standalone', []);
+		const draft = draftOf(s.policy);
+		add(s, draft, 'web_pages', C);
+		add(s, draft, 'web_pages', Q);
+		expect(patchOf(s, draft)?.checks).toEqual([
+			{ check: 'web_pages', kind: C, mode: 'observe', spotlight: true },
+			{ check: 'web_pages', kind: Q, mode: 'observe' },
+		]);
+	});
+
+	it('removing_a_detector_gives_up_every_value_it_had_and_its_lock', () => {
+		const s = saved('default', [on('mcp_results', C, { on_error: 'closed', notify: true, locked: true })]);
+		const draft = draftOf(s.policy);
+		removeFrom(draft, s.policy.checks[0]);
+		expect(patchOf(s, draft)?.checks).toEqual([{ check: 'mcp_results', kind: C, mode: null, on_error: null, notify: null, locked: false }]);
+		expect(names(s, draft, 'mcp_results')).toEqual([]);
+	});
+
+	it('removing_personal_information_turns_it_off_where_it_runs_unasked', () => {
+		const s = saved('standalone', [row('user_messages', 'pii', { inherited: OBSERVE })]);
+		const draft = draftOf(s.policy);
+		removeFrom(draft, s.policy.checks[0]);
+		expect(patchOf(s, draft)?.checks).toEqual([{ check: 'user_messages', kind: 'pii', mode: 'off' }]);
+		expect(names(s, draft, 'user_messages')).toEqual([]);
+		// And it can be put back.
+		add(s, draft, 'user_messages', 'pii');
+		expect(names(s, draft, 'user_messages')).toEqual(['pii']);
+		expect(patchOf(s, draft)).toBeNull();
+	});
+});
+
+describe('what a line offers', () => {
+	it('off_and_follow_only_over_a_line_the_default_runs', () => {
+		const checks = [on('mcp_results', C, { inherited: OBSERVE })];
+		const layered = first(saved('layered', checks));
+		expect(values(layered.modes)).toEqual(['follow', 'off', 'observe', 'enforce']);
+		expect(layered.modes[0].label).toBe('Follow the Default (Observe)');
+		expect(values(layered.levels)).toEqual(['follow', 'minor', 'major']);
+		// Elsewhere it is taken off the text instead.
+		for (const s of [saved('standalone', checks), saved('default', checks), saved('layered', [on('mcp_results', C)])]) {
+			expect(values(first(s).modes)).toEqual(['observe', 'enforce']);
+			expect(first(s).follow).toBeNull();
+		}
+	});
+
+	it('a_line_that_is_off_shows_off', () => {
+		const view = first(saved('standalone', [row('mcp_results', C, { mode: 'off', notify: true })]));
+		expect([view.mode, values(view.modes)]).toEqual(['off', ['off', 'observe', 'enforce']]);
+	});
+
+	it('what_to_do_without_an_answer_only_where_something_is_stopped', () => {
+		const onErrors = (check: CheckView['check'], kind: string, mode: Check['mode']) => values(first(saved('standalone', [row(check, kind, { mode })])).onErrors);
+		expect(onErrors('mcp_results', C, 'enforce')).toEqual(['open', 'closed']);
+		expect(onErrors('mcp_results', C, 'observe')).toEqual([]);
+		expect(onErrors('user_messages', 'pii', 'enforce')).toEqual([]);
+	});
+
+	it('a_tool_call_is_only_recorded', () => {
+		expect(values(first(saved('standalone', [on('tool_calls', Q)])).modes)).toEqual(['observe']);
+		expect(values(first(saved('layered', [row('tool_calls', Q, { inherited: OBSERVE })])).modes)).toEqual(['follow', 'off', 'observe']);
+		expect(values(first(saved('standalone', [row('tool_calls', Q, { floor: OBSERVE })])).modes)).toEqual(['follow', 'observe']);
+	});
+
+	it.each([
+		['below', { mode: 'off', on_error: 'open', level: 'minor' }, 'observe'],
+		['at', { mode: 'observe', on_error: 'closed', level: 'major' }, 'observe'],
+		['above', { mode: 'enforce', on_error: 'closed', level: 'major' }, 'enforce'],
+	] as const)('under_a_lock_nothing_below_it: own value %s the lock', (_, own, mode) => {
+		for (const place of ['layered', 'standalone'] as const) {
+			const view = first(lockedAt(place, own));
+			expect(values(view.modes), place).toEqual(['follow', 'observe', 'enforce']);
+			expect(values(view.levels), place).toEqual(['follow', 'major']);
+			expect(view.held, place).toBe(true);
+			expect(view.runs, place).toMatchObject({ mode, on_error: 'closed', level: 'major' });
+			expect(values(view.modes)).toContain(view.mode);
+			expect(values(view.levels)).toContain(view.level);
+		}
+	});
+
+	it('a_held_line_takes_from_the_default_what_the_profile_does_not_own_on_a_standalone_one_too', () => {
+		const floor: Check = { ...HELD, notify: true };
+		const s = saved('standalone', [row('mcp_results', C, { floor, effective: floor })]);
+		expect(first(s).runs).toEqual(floor);
+		expect(first(s).follow?.notify).toBe('Follow the Default (On)');
+		// To be told of nothing is no weakness: the lock leaves it.
+		expect(first(saved('standalone', [row('mcp_results', C, { floor, notify: false })])).runs.notify).toBe(false);
+	});
+
+	it('a_weaker_value_is_named_with_what_the_lock_makes_of_it', () => {
+		expect(first(lockedAt('layered', { mode: 'off' })).note).toBe('Mode: this profile says Off, the lock makes it Observe.');
+		expect(first(lockedAt('standalone', { mode: 'enforce', on_error: 'open' })).note).toBe('Without an answer: this profile says Send it anyway, the lock makes it Stop it.');
+		expect(first(lockedAt('standalone', { level: 'minor' })).note).toBe('Level: this profile says Minor, the lock makes it Major.');
+		// Nothing to say at the lock, above it, or without a value.
+		for (const own of [{ mode: 'observe' }, { mode: 'enforce', on_error: 'closed' }, {}] as const) expect(first(lockedAt('layered', own)).note).toBeNull();
+	});
+
+	it('the_default_must_unlock_before_off', () => {
+		const s = saved('default', [row('user_messages', 'pii', { mode: 'off', locked: true })]);
+		expect(values(first(s).modes)).toEqual(['observe', 'enforce']);
+		expect(first(s).held).toBe(false);
+	});
+});
 
 describe('what a save sends', () => {
-	it('nothing_when_nothing_changed_and_only_the_changed_check_otherwise', () => {
+	it('nothing_when_nothing_changed_and_only_the_changed_value_otherwise', () => {
 		for (const place of ['default', 'standalone', 'layered'] as const) {
-			const s = saved(place, [row('user_messages', 'injection'), row('mcp_results', 'injection')]);
+			const s = saved(place, [on('user_messages', C), on('mcp_results', C)]);
 			const draft = draftOf(s.policy);
 			expect(patchOf(s, draft), place).toBeNull();
-			draft.checks[MCP].mode = 'observe';
-			expect(patchOf(s, draft), place).toEqual({ checks: [{ check: 'mcp_results', kind: 'injection', mode: 'observe' }], injection: null, pii: null });
+			draft.checks[MCP].level = 'minor';
+			expect(patchOf(s, draft), place).toEqual({ checks: [{ check: 'mcp_results', kind: C, level: 'minor' }], pii: null });
 		}
 	});
 
 	it('following_the_default_again_is_null_and_not_left_out', () => {
-		const s = saved('layered', [row('mcp_results', 'injection', { mode: 'enforce', on_error: 'closed' })], {
-			injection: { threshold: 0.8, inherited_threshold: 0.9, effective_threshold: 0.8 },
-		});
+		const s = saved('layered', [row('mcp_results', C, { inherited: OBSERVE, mode: 'enforce', level: 'minor' })]);
 		const draft = draftOf(s.policy);
-		draft.checks[MCP].mode = null;
-		draft.threshold = null;
-		expect(patchOf(s, draft)).toEqual({ checks: [{ check: 'mcp_results', kind: 'injection', mode: null }], injection: { threshold: null }, pii: null });
+		Object.assign(draft.checks[MCP], { mode: null, level: null });
+		expect(patchOf(s, draft)).toEqual({ checks: [{ check: 'mcp_results', kind: C, mode: null, level: null }], pii: null });
 	});
 
-	it('a_threshold_set_by_the_api_is_not_sent_with_another_change', () => {
-		const s = saved('standalone', [row('mcp_results', 'injection')], {
-			injection: { threshold: 0.92, inherited_threshold: 0.9, effective_threshold: 0.92 },
-		});
-		const draft = draftOf(s.policy);
-		draft.checks[MCP].mode = 'observe';
-		expect(patchOf(s, draft)?.injection).toBeNull();
-		// Control: another band is sent.
-		draft.threshold = thresholdOf('injection', 'high', 0.92);
-		expect(patchOf(s, draft)?.injection).toEqual({ threshold: 0.5 });
-		// The band it is in already gives the stored number back.
-		draft.threshold = thresholdOf('injection', 'medium', 0.92);
-		expect(patchOf(s, draft)?.injection).toBeNull();
-	});
-
-	it('a_value_equal_to_the_inherited_one_is_a_choice_on_a_layered_profile_only', () => {
-		const checks = [row('mcp_results', 'injection', { inherited: OBSERVE })];
+	it('a_value_of_personal_information_equal_to_the_built_in_one_is_a_choice_on_a_layered_profile_only', () => {
 		for (const [place, sent] of [['layered', true], ['standalone', false], ['default', false]] as const) {
-			const s = saved(place, checks);
+			const s = saved(place, [row('user_messages', 'pii', { inherited: OBSERVE })]);
 			const draft = draftOf(s.policy);
-			draft.checks[MCP].mode = 'observe';
+			draft.checks['pii@user_messages'].mode = 'observe';
 			expect(patchOf(s, draft) !== null, place).toBe(sent);
 		}
 	});
@@ -135,11 +246,11 @@ describe('what a save sends', () => {
 	});
 
 	it('a_lock_is_sent_from_the_default_alone_and_states_its_mode', () => {
-		const checks = [row('mcp_results', 'injection', { inherited: OBSERVE })];
+		const checks = [row('user_messages', 'pii', { inherited: OBSERVE })];
 		const s = saved('default', checks);
 		const draft = draftOf(s.policy);
-		draft.checks[MCP].locked = true;
-		expect(patchOf(s, draft)?.checks).toEqual([{ check: 'mcp_results', kind: 'injection', locked: true, mode: 'observe' }]);
+		draft.checks['pii@user_messages'].locked = true;
+		expect(patchOf(s, draft)?.checks).toEqual([{ check: 'user_messages', kind: 'pii', locked: true, mode: 'observe' }]);
 		expect(patchOf(saved('standalone', checks), draft)).toBeNull();
 	});
 
@@ -148,250 +259,47 @@ describe('what a save sends', () => {
 		const draft = draftOf(s.policy);
 		expect(patchOf(s, draft)).toBeNull();
 		draft.checks[MCP].mode = 'enforce';
-		expect(patchOf(s, draft)?.checks).toEqual([{ check: 'mcp_results', kind: 'injection', mode: 'enforce' }]);
+		expect(patchOf(s, draft)?.checks).toEqual([{ check: 'mcp_results', kind: C, mode: 'enforce' }]);
 	});
 
-	it('the_save_bar_names_each_part_that_changed', () => {
-		const s = saved('standalone', [row('user_messages', 'injection'), row('mcp_results', 'injection')]);
+	it('the_save_bar_names_each_part_that_changed_once', () => {
+		const s = saved('standalone', [on('mcp_results', C), on('mcp_results', Q)]);
 		const draft = draftOf(s.policy);
-		draft.checks[MCP].mode = 'observe';
+		for (const cell of Object.values(draft.checks)) cell.notify = true;
 		draft.pii = { entities: [], threshold: 0.4, redaction_placeholder: '{entity}' };
 		const patch = patchOf(s, draft);
-		expect(patch && changesText(patch)).toBe('1 check, sensitivity, what to find, mask text');
-		draft.checks['injection:user_messages'].mode = 'observe';
-		const two = patchOf(s, draft);
-		expect(two && changesText(two)).toMatch(/^2 checks/);
-	});
-});
-
-describe('what a row offers', () => {
-	it('every_mode_without_a_lock_and_follow_to_a_layered_profile_only', () => {
-		const checks = [row('mcp_results', 'injection', { inherited: OBSERVE })];
-		expect(values(mcpView(saved('default', checks)).modes)).toEqual(['off', 'observe', 'enforce']);
-		expect(values(mcpView(saved('standalone', checks)).modes)).toEqual(['off', 'observe', 'enforce']);
-		const layered = mcpView(saved('layered', checks));
-		expect(values(layered.modes)).toEqual(['follow', 'off', 'observe', 'enforce']);
-		expect(values(layered.onErrors)).toEqual(['follow', 'open', 'closed']);
-		expect([layered.mode, layered.modes[0].label, layered.onErrors[0].label]).toEqual([
-			'follow', 'Default (Observe)', 'Default (Send it anyway)',
-		]);
-		// The two others show the built-in value they run with.
-		expect(mcpView(saved('standalone', checks)).mode).toBe('observe');
-	});
-
-	it.each([
-		['below', { mode: 'off', on_error: 'open' }, 'observe', 'closed'],
-		['at', { mode: 'observe', on_error: 'closed' }, 'observe', 'closed'],
-		['above', { mode: 'enforce', on_error: 'closed' }, 'enforce', 'closed'],
-	] as const)('under_a_lock_nothing_below_it: own value %s the lock', (_, own, mode, onError) => {
-		for (const place of ['layered', 'standalone'] as const) {
-			const view = mcpView(lockedAt(place, own));
-			const follow = place === 'layered' ? ['follow'] : [];
-			expect(values(view.modes), place).toEqual([...follow, 'observe', 'enforce']);
-			expect(values(view.onErrors), place).toEqual([...follow, 'closed']);
-			expect(view, place).toMatchObject({ held: true, mode, onError, runs: { mode, on_error: onError } });
-			// What is shown is always one of the choices.
-			expect(values(view.modes)).toContain(view.mode);
-			expect(values(view.onErrors)).toContain(view.onError);
-		}
-	});
-
-	it('a_weaker_value_is_named_with_what_the_lock_makes_of_it', () => {
-		expect(mcpView(lockedAt('layered', { mode: 'off', on_error: 'closed' })).note).toBe('This profile says Off. The lock makes it Observe.');
-		expect(mcpView(lockedAt('standalone', { mode: 'enforce', on_error: 'open' })).note).toBe(
-			'When the check fails, this profile says Send it anyway. The lock makes it Withhold it.',
-		);
-		// Nothing to say at the lock, above it, or without a value.
-		for (const own of [{ mode: 'observe', on_error: 'closed' }, { mode: 'enforce', on_error: 'closed' }, {}] as const) {
-			expect(mcpView(lockedAt('layered', own)).note).toBeNull();
-		}
-	});
-
-	it('the_default_is_not_held_by_its_own_lock_but_must_unlock_before_off', () => {
-		const s = saved('default', [row('mcp_results', 'injection', { mode: 'enforce', locked: true, effective: { mode: 'enforce', on_error: 'open' } })]);
-		const view = mcpView(s);
-		expect(view.held).toBe(false);
-		expect(values(view.modes)).toEqual(['observe', 'enforce']);
-		expect(values(view.onErrors)).toEqual(['open', 'closed']);
-		expect(values(cellView(s, s.policy.checks[0], { mode: 'enforce', on_error: null, locked: false, steps: null }).modes)).toEqual(['off', 'observe', 'enforce']);
-	});
-
-	it('the_floor_is_the_least_offered_whatever_runs', () => {
-		// What runs is stricter than the lock: going back down to it is allowed.
-		const strict: Check = { mode: 'enforce', on_error: 'closed' };
-		const own = row('mcp_results', 'injection', { ...strict, locked: true, floor: OBSERVE, effective: strict });
-		const view = mcpView(saved('standalone', [own]));
-		expect(values(view.modes)).toEqual(['observe', 'enforce']);
-		expect(values(view.onErrors)).toEqual(['open', 'closed']);
-	});
-
-	it('a_personal_information_check_has_no_failure_choice', () => {
-		const s = saved('layered', [row('user_messages', 'pii')]);
-		expect(cellView(s, s.policy.checks[0], draftOf(s.policy).checks['pii:user_messages']).onErrors).toEqual([]);
-	});
-
-	it('only_a_check_that_is_on_can_be_locked', () => {
-		const view = row('mcp_results', 'injection');
-		const cell = (mode: CheckView['mode']) => ({ mode, on_error: null, locked: false, steps: null });
-		expect([null, 'off', 'observe', 'enforce'].map((m) => canLock(view, cell(m as CheckView['mode'])))).toEqual([false, false, true, true]);
-		expect(canLock(row('web_pages', 'injection', { inherited: OBSERVE }), cell(null))).toBe(true);
-	});
-
-	it('every_check_has_words_for_a_kind_it_exists_for_and_an_unknown_one_its_raw_name', () => {
-		for (const [name, info] of Object.entries(CHECK_INFO)) {
-			expect(info.label, name).not.toBe('');
-			expect(Object.keys(info.enforce).length, name).toBeGreaterThan(0);
-		}
-		expect(checkWords({ check: 'a_later_check' as CheckView['check'], kind: 'injection' })).toEqual({ label: 'a_later_check', help: '', enforce: '' });
-	});
-});
-
-describe('who reads', () => {
-	const DETECTORS: DetectorName[] = [
-		{ id: 'a', name: 'Ours', protocol: 'guardrail_check', is_guardrail_default: true },
-		{ id: 'b', name: 'Hosted', protocol: 'openai_moderations', is_guardrail_default: false },
-	];
-	const pick = (id: string) => [{ step: 1, detector_id: id }];
-	const choice = (s: Saved, all = DETECTORS) => detectorChoice(s, s.policy.checks[0], draftOf(s.policy).checks[checkKey(s.policy.checks[0])], all);
-	const on = (over: Partial<CheckView> = {}) => row('mcp_results', 'injection', { mode: 'observe', effective: OBSERVE, ...over });
-
-	it('a_check_that_picks_none_names_the_default_detector', () => {
-		expect(choice(saved('standalone', [on()]))).toEqual({
-			value: 'follow',
-			options: [
-				{ value: 'follow', label: 'Default (Ours)' },
-				{ value: 'a', label: 'Ours' },
-				{ value: 'b', label: 'Hosted' },
-			],
-			held: null,
-			overridden: null,
-		});
-		// A Layered profile follows the Default profile's pick.
-		const layered = choice(saved('layered', [on({ inherited_steps: pick('b'), effective_steps: pick('b') })]));
-		expect(layered?.options[0].label).toContain('Hosted');
-	});
-
-	it('nothing_is_offered_where_there_is_nothing_to_choose', () => {
-		expect(choice(saved('standalone', [row('mcp_results', 'injection')]))).toBeNull();
-		expect(choice(saved('standalone', [row('mcp_results', 'pii', { mode: 'observe' })]))).toBeNull();
-		expect(choice(saved('standalone', [on()]), DETECTORS.slice(0, 1))).toBeNull();
-		// Control: a stored pick is shown, whatever the number of detectors.
-		expect(choice(saved('standalone', [on({ steps: pick('a'), effective_steps: pick('a') })]), DETECTORS.slice(0, 1))?.value).toBe('a');
-	});
-
-	it('a_stored_pick_can_be_removed_from_a_check_that_is_off', () => {
-		for (const all of [DETECTORS, DETECTORS.slice(1)]) {
-			const s = saved('standalone', [row('mcp_results', 'injection', { steps: pick('b'), effective_steps: pick('b') })]);
-			const draft = draftOf(s.policy);
-			const now = () => detectorChoice(s, s.policy.checks[0], draft.checks[MCP], all);
-			expect(now()?.value).toBe('b');
-			draft.checks[MCP].steps = stepsOf('follow', draft.checks[MCP]);
-			expect(patchOf(s, draft)?.checks).toEqual([{ check: 'mcp_results', kind: 'injection', steps: null }]);
-			// Shown until it is saved: it can still be put back.
-			expect(now()?.value).toBe('follow');
-		}
-		// Control: a pick the Default made holds nothing of this profile's.
-		const followed = row('mcp_results', 'injection', { inherited_steps: pick('b'), effective_steps: pick('b') });
-		expect(choice(saved('layered', [followed]))).toBeNull();
-	});
-
-	it('a_stored_pick_can_be_removed_under_a_lock', () => {
-		const held = on({ steps: pick('b'), floor: OBSERVE, effective_steps: [] });
-		const s = saved('standalone', [held]);
-		expect(choice(s)?.overridden).toBe('Hosted');
-		const draft = draftOf(s.policy);
-		draft.checks[MCP].steps = null;
-		expect(detectorChoice(s, held, draft.checks[MCP], DETECTORS)?.overridden).toBeNull();
-		expect(patchOf(s, draft)?.checks).toEqual([{ check: 'mcp_results', kind: 'injection', steps: null }]);
-		// Controls: with no pick there is nothing to remove, and with no lock the list does it.
-		expect(choice(saved('standalone', [on({ floor: OBSERVE })]))?.overridden).toBeNull();
-		expect(choice(saved('standalone', [on({ steps: pick('b'), effective_steps: pick('b') })]))?.overridden).toBeNull();
-	});
-
-	it('a_lock_shows_the_detector_it_imposes', () => {
-		const held = on({ steps: pick('a'), locked: true, floor: OBSERVE, inherited_steps: pick('b'), effective_steps: pick('b') });
-		expect(choice(saved('layered', [held]))?.held).toBe('Hosted');
-		expect(choice(saved('layered', [{ ...held, effective_steps: [] }]))?.held).toBe('Default (Ours)');
-	});
-
-	it('what_a_newer_version_stored_is_shown_and_never_rewritten', () => {
-		const newer = [
-			[{ step: 1, detector_id: 'a' }, { step: 2, detector_id: 'b' }],
-			[{ step: 1, detector_id: 'a', clean_below: 0.2 }],
-			[{ step: 2, detector_id: 'a' }],
-		];
-		for (const steps of newer) {
-			const s = saved('standalone', [on({ steps, effective_steps: steps })]);
-			const shown = choice(s);
-			expect(shown?.options.find((o) => o.value === shown.value)?.label).toBe('Set by a newer version');
-			const draft = draftOf(s.policy);
-			draft.checks[MCP].steps = stepsOf(shown?.value ?? '', draft.checks[MCP]);
-			expect(patchOf(s, draft)).toBeNull();
-			// Control: another detector replaces it.
-			draft.checks[MCP].steps = stepsOf('b', draft.checks[MCP]);
-			expect(patchOf(s, draft)?.checks).toEqual([{ check: 'mcp_results', kind: 'injection', steps: pick('b') }]);
-		}
-	});
-
-	it('a_deleted_detector_is_named_as_such', () => {
-		const shown = choice(saved('standalone', [on({ steps: pick('gone'), effective_steps: pick('gone') })]));
-		expect(shown?.options.find((o) => o.value === 'gone')?.label).toBe('A deleted detector');
-	});
-
-	it('picking_the_default_again_is_null', () => {
-		const s = saved('standalone', [on({ steps: pick('b'), effective_steps: pick('b') })]);
-		const draft = draftOf(s.policy);
-		draft.checks[MCP].steps = stepsOf('follow', draft.checks[MCP]);
-		expect(patchOf(s, draft)?.checks).toEqual([{ check: 'mcp_results', kind: 'injection', steps: null }]);
-	});
-
-	it('after_a_refused_save_a_pick_is_kept_unless_a_new_lock_holds_the_check', () => {
-		const was = saved('standalone', [on()]);
-		const draft = draftOf(was.policy);
-		draft.checks[MCP].steps = pick('b');
-		expect(rebase(draft, was, was).checks[MCP].steps).toEqual(pick('b'));
-		const locked = saved('standalone', [on({ locked: true, floor: OBSERVE })]);
-		expect(rebase(draft, was, locked).checks[MCP].steps).toBeNull();
-		// The removal of a pick is kept: no lock refuses it.
-		const picked = { steps: pick('b'), effective_steps: pick('b') };
-		const removal = draftOf(saved('standalone', [on(picked)]).policy);
-		removal.checks[MCP].steps = null;
-		const held = saved('standalone', [on({ ...picked, effective_steps: [], floor: OBSERVE })]);
-		expect(rebase(removal, saved('standalone', [on(picked)]), held).checks[MCP].steps).toBeNull();
+		expect(patch && changesText(patch)).toBe('MCP results, what to find, sensitivity, mask text');
 	});
 });
 
 describe('sensitivity', () => {
 	it.each([
-		['injection', 0.95, 'low'], ['injection', 0.9499, 'medium'], ['injection', 0.7, 'medium'], ['injection', 0.6999, 'high'],
-		['pii', 0.7, 'low'], ['pii', 0.6999, 'medium'], ['pii', 0.45, 'medium'], ['pii', 0.4499, 'high'],
-	] as const)('%s at %d is %s', (kind, threshold, band) => {
-		expect(bandOf(kind, threshold)).toBe(band);
+		[0.7, 'low'], [0.6999, 'medium'], [0.45, 'medium'], [0.4499, 'high'],
+	] as const)('%d is %s', (threshold, band) => {
+		expect(bandOf(threshold)).toBe(band);
 	});
 
 	it('a_picked_band_reads_back_as_itself_whatever_was_stored', () => {
 		fc.assert(
 			fc.property(
-				fc.constantFrom<Kind>('injection', 'pii'),
 				fc.constantFrom(...BANDS),
 				fc.option(fc.double({ min: 0, max: 1, noNaN: true })),
-				(kind, band, stored) => bandOf(kind, thresholdOf(kind, band, stored)) === band,
+				(band, stored) => bandOf(thresholdOf(band, stored)) === band,
 			),
 		);
 	});
 
-	it('a_threshold_near_medium_is_medium_and_picking_high_moves_it', () => {
-		// 0.8 was once saved as High; it finds hardly more than Medium.
-		expect(bandOf('injection', 0.8)).toBe('medium');
-		expect(thresholdOf('injection', 'high', 0.8)).toBe(0.5);
+	it('a_threshold_set_by_the_api_is_kept_by_picking_its_own_band', () => {
+		expect(thresholdOf('medium', 0.6)).toBe(0.6);
+		expect(thresholdOf('high', 0.6)).toBe(0.4);
 	});
 
-	it('what_the_lock_makes_of_it_is_said_where_it_differs_and_only_for_the_saved_value', () => {
-		const view = { own: 0.95, inherited: 0.9, effective: 0.9 };
-		expect(heldBand('injection', view, 0.95)).toBe('medium');
-		expect(heldBand('injection', view, 0.5)).toBeNull();
-		expect(heldBand('injection', { ...view, own: 0.92 }, 0.92)).toBeNull();
-		expect(heldBand('injection', { ...view, own: null }, null)).toBeNull();
+	it('what_the_lock_makes_of_personal_information_is_said_where_it_differs_and_only_for_the_saved_value', () => {
+		const view = { own: 0.7, inherited: 0.5, effective: 0.5 };
+		expect(heldBand(view, 0.7)).toBe('medium');
+		expect(heldBand(view, 0.4)).toBeNull();
+		expect(heldBand({ ...view, own: 0.6 }, 0.6)).toBeNull();
+		expect(heldBand({ ...view, own: null }, null)).toBeNull();
 	});
 
 	it('the_types_a_lock_adds_are_those_the_profile_does_not_name', () => {
@@ -405,125 +313,100 @@ describe('sensitivity', () => {
 });
 
 describe('what is asked before a save', () => {
-	it('a_check_that_starts_to_enforce_warns_and_one_that_already_does_not', () => {
-		const start = saved('standalone', [row('mcp_results', 'injection', { mode: 'observe', effective: OBSERVE })]);
+	it('a_line_that_starts_to_block_warns_and_one_that_already_does_not', () => {
+		const start = saved('standalone', [on('mcp_results', C)]);
 		const draft = draftOf(start.policy);
 		expect(confirmText(start, draft)).toBeNull();
 		draft.checks[MCP].mode = 'enforce';
-		expect(saveWarnings(start, draft).enforces.map((c) => c.check)).toEqual(['mcp_results']);
 		expect(confirmText(start, draft)).toEqual({
 			title: 'Start blocking?',
-			message: 'MCP results will be withheld when they are flagged, in every workspace that uses this profile.',
+			message: 'What “Injection” finds in MCP results will be stopped, in every workspace that uses this profile. A detector can be wrong: look first at what it finds in Observe.',
 		});
-
-		const enforcing: Check = { mode: 'enforce', on_error: 'open' };
-		const stop = saved('standalone', [row('mcp_results', 'injection', { mode: 'enforce', effective: enforcing })]);
-		const weaker = draftOf(stop.policy);
-		weaker.checks[MCP].mode = 'observe';
-		expect(confirmText(stop, weaker)).toBeNull();
-
-		// From following an enforcing Default to an Enforce of its own.
-		const follows = saved('layered', [row('mcp_results', 'injection', { inherited: enforcing })]);
-		const own = draftOf(follows.policy);
+		const already = saved('layered', [row('mcp_results', C, { inherited: BLOCK })]);
+		const own = draftOf(already.policy);
 		own.checks[MCP].mode = 'enforce';
-		expect(patchOf(follows, own)).not.toBeNull();
-		expect(confirmText(follows, own)).toBeNull();
+		expect([patchOf(already, own) !== null, confirmText(already, own)]).toEqual([true, null]);
 	});
 
-	it('following_an_enforcing_default_starts_to_enforce', () => {
-		const s = saved('layered', [row('mcp_results', 'injection', { mode: 'off', inherited: { mode: 'enforce', on_error: 'open' }, effective: OFF })]);
+	it('following_a_default_that_blocks_starts_to_block', () => {
+		const s = saved('layered', [row('mcp_results', C, { mode: 'off', inherited: BLOCK, effective: OFF })]);
 		const draft = draftOf(s.policy);
 		draft.checks[MCP].mode = null;
-		expect(saveWarnings(s, draft).enforces).toHaveLength(1);
+		expect(confirmText(s, draft)?.title).toBe('Start blocking?');
 	});
 
 	it('a_new_lock_says_what_it_does_to_everyone_else', () => {
-		const s = saved('default', [
-			row('mcp_results', 'injection', { mode: 'observe', effective: OBSERVE }),
-			row('web_pages', 'injection', { mode: 'observe', effective: OBSERVE, locked: true }),
-			row('user_messages', 'pii', { mode: 'observe', effective: OBSERVE }),
-		]);
+		const s = saved('default', [on('mcp_results', C), on('web_pages', C, { locked: true }), on('user_messages', 'pii')]);
 		const draft = draftOf(s.policy);
 		// A lock that is there already is not asked about again.
 		expect(confirmText(s, draft)).toBeNull();
 		draft.checks[MCP].locked = true;
 		const asked = confirmText(s, draft);
-		expect(asked?.title).toBe('Lock 1 check?');
+		expect(asked?.title).toBe('Lock 1 detector?');
 		expect(asked?.message).toContain('Every other profile will use at least these settings.');
-		expect(asked?.message).toContain('It also sets the lowest sensitivity for every check of this kind.');
-		draft.checks['pii:user_messages'].mode = 'enforce';
-		const both = confirmText(s, draft);
-		expect(both?.title).toBe('Start blocking?');
-		expect(both?.message).toContain('Personal information in User messages will be masked, in every workspace that uses this profile, and in every profile that follows it.');
-		expect(both?.message).toContain('Lock 1 check?');
+		expect(asked?.message).not.toContain('types of personal information');
+		draft.checks['pii@user_messages'].locked = true;
+		expect(confirmText(s, draft)?.message).toContain('the same types of personal information');
 	});
 
-	it('a_locked_check_that_starts_to_enforce_reaches_every_workspace', () => {
-		const s = saved('default', [
-			row('mcp_results', 'injection', { mode: 'observe', locked: true, effective: OBSERVE }),
-			row('web_pages', 'injection', { mode: 'observe', effective: OBSERVE }),
-		]);
+	it('a_locked_line_that_starts_to_block_reaches_every_workspace', () => {
+		const s = saved('default', [on('mcp_results', C, { locked: true }), on('web_pages', C)]);
 		const draft = draftOf(s.policy);
-		draft.checks[MCP].mode = 'enforce';
-		expect(confirmText(s, draft)).toEqual({
-			title: 'Start blocking?',
-			message:
-				'MCP results will be withheld when they are flagged, in every workspace, whatever its profile and also when its guardrail is Off, except the Agent workspace.',
-		});
-		// One that is not locked reaches the profile's own, beside it.
-		draft.checks['injection:web_pages'].mode = 'enforce';
-		expect(confirmText(s, draft)?.message).toMatch(/^Web pages will be withheld when they are flagged, in every workspace that uses this profile, .*MCP results/);
+		for (const cell of Object.values(draft.checks)) cell.mode = 'enforce';
+		const message = confirmText(s, draft)?.message;
+		expect(message).toContain('in Web pages will be stopped, in every workspace that uses this profile, and in every profile that follows it.');
+		expect(message).toContain('in MCP results will be stopped, in every workspace, whatever its profile and also when its guardrail is Off, except the Agent workspace.');
 	});
 
-	it('tool_call_arguments_are_said_to_be_refused_never_masked', () => {
+	it('tool_call_arguments_are_said_to_be_refused_never_hidden', () => {
 		const s = saved('standalone', [row('tool_arguments', 'pii'), row('user_messages', 'pii')]);
 		const draft = draftOf(s.policy);
-		draft.checks['pii:tool_arguments'].mode = 'enforce';
+		draft.checks['pii@tool_arguments'].mode = 'enforce';
 		const alone = confirmText(s, draft)?.message;
 		expect(alone).toContain('A call to an MCP server will be refused');
-		expect(alone).not.toContain('masked');
-		draft.checks['pii:user_messages'].mode = 'enforce';
-		const both = confirmText(s, draft)?.message;
-		expect(both).toContain('Personal information in User messages will be masked');
-		expect(both).toContain('A call to an MCP server will be refused');
-		draft.checks['pii:tool_arguments'].mode = 'observe';
-		expect(confirmText(s, draft)?.message).not.toContain('refused');
-		const onDefault = saved('default', [row('tool_arguments', 'pii', { mode: 'observe', locked: true, effective: OBSERVE })]);
-		const held = draftOf(onDefault.policy);
-		held.checks['pii:tool_arguments'].mode = 'enforce';
-		expect(confirmText(onDefault, held)?.message).toMatch(/^A call to an MCP server will be refused .*, in every workspace, whatever its profile/);
-		expect(checkWords(s.policy.checks[0]).enforce).toBe('The call is refused. Nothing is masked.');
+		expect(alone).not.toContain('hidden');
+		draft.checks['pii@user_messages'].mode = 'enforce';
+		expect(confirmText(s, draft)?.message).toContain('Personal information in User messages will be hidden');
 	});
 });
 
-describe('after a refused save', () => {
-	it('an_edit_is_kept_on_an_open_check_and_dropped_where_a_new_lock_forbids_it', () => {
-		const checks = [row('mcp_results', 'injection', { mode: 'observe', effective: OBSERVE }), row('web_pages', 'injection', { mode: 'observe', effective: OBSERVE })];
+describe('after_a_refused_save', () => {
+	it('an_edit_is_kept_on_an_open_line_and_dropped_where_a_new_lock_forbids_it', () => {
+		const checks = [on('mcp_results', C, { inherited: OBSERVE }), on('web_pages', C, { inherited: OBSERVE })];
 		const was = saved('layered', checks);
 		const draft = draftOf(was.policy);
-		draft.checks[MCP].mode = 'off';
-		draft.checks['injection:web_pages'].mode = 'enforce';
-		draft.threshold = 0.8;
-		const fresh = saved('layered', [{ ...checks[0], locked: true, floor: OBSERVE, inherited: OBSERVE }, { ...checks[1], locked: true, floor: OBSERVE, inherited: OBSERVE }]);
-		const next = rebase(draft, was, fresh);
-		expect(next.checks[MCP].mode).toBe('observe');
+		const WEB = checkKey(checks[1]);
+		Object.assign(draft.checks[MCP], { mode: 'off', on_error: 'closed', notify: true });
+		draft.checks[WEB].mode = 'enforce';
+		const next = rebase(draft, was, saved('layered', checks.map((c) => ({ ...c, floor: OBSERVE }))));
+		expect(next.checks[MCP]).toMatchObject({ mode: 'observe', on_error: 'closed', notify: true });
 		// Stricter than the new lock: allowed, so kept.
-		expect(next.checks['injection:web_pages'].mode).toBe('enforce');
-		expect(next.threshold).toBe(0.8);
+		expect(next.checks[WEB].mode).toBe('enforce');
 		// Control: with no lock the same edit stays.
-		expect(rebase(draft, was, was).checks[MCP].mode).toBe('off');
+		expect(rebase(draft, was, was).checks[MCP]).toMatchObject({ mode: 'off', on_error: 'closed' });
+	});
+
+	it('an_added_line_and_a_removed_one_are_kept_on_a_profile_of_any_place', () => {
+		const was = saved('standalone', [on('mcp_results', C)]);
+		const draft = draftOf(was.policy);
+		removeFrom(draft, was.policy.checks[0]);
+		addTo(was, draft, 'web_pages', { kind: Q, name: 'Too rude?', type: 'question' });
+		const next = rebase(draft, was, was);
+		expect(patchOf(was, next)).toEqual(patchOf(was, draft));
+		// Another administrator added the same one meanwhile: it is there once.
+		const fresh = saved('standalone', [on('mcp_results', C), on('web_pages', Q)]);
+		expect(names(fresh, rebase(draft, was, fresh), 'web_pages')).toEqual([Q]);
+		expect(patchOf(fresh, rebase(draft, was, fresh))?.checks).toEqual([{ check: 'mcp_results', kind: C, mode: null }]);
 	});
 
 	it('what_was_not_edited_takes_the_servers_value', () => {
-		const was = saved('standalone', [row('mcp_results', 'injection')]);
-		const fresh = saved('standalone', [row('mcp_results', 'injection', { mode: 'enforce' })], {
-			injection: { threshold: 0.8, inherited_threshold: 0.9, effective_threshold: 0.8 },
-		});
+		const was = saved('standalone', [on('mcp_results', C)]);
+		const fresh = saved('standalone', [row('mcp_results', C, { mode: 'enforce', level: 'minor' })]);
 		expect(rebase(draftOf(was.policy), was, fresh)).toEqual(draftOf(fresh.policy));
 	});
 
 	it('a_profile_that_is_no_longer_the_default_keeps_no_lock_edit', () => {
-		const checks = [row('mcp_results', 'injection', { mode: 'observe', effective: OBSERVE })];
+		const checks = [on('mcp_results', C)];
 		const was = saved('default', checks);
 		const draft = draftOf(was.policy);
 		draft.checks[MCP].locked = true;
@@ -532,59 +415,51 @@ describe('after a refused save', () => {
 	});
 
 	it('off_and_locked_never_meet', () => {
-		const checks = [row('mcp_results', 'injection', { mode: 'observe', effective: OBSERVE })];
-		const was = saved('default', checks);
+		const was = saved('default', [on('user_messages', 'pii')]);
 		const draft = draftOf(was.policy);
-		draft.checks[MCP].locked = true;
-		const off = saved('default', [row('mcp_results', 'injection', { mode: 'off' })]);
-		expect(rebase(draft, was, off).checks[MCP]).toEqual({ mode: 'off', on_error: null, locked: false, steps: null });
+		draft.checks['pii@user_messages'].locked = true;
+		const off = saved('default', [row('user_messages', 'pii', { mode: 'off' })]);
+		expect(rebase(draft, was, off).checks['pii@user_messages']).toMatchObject({ mode: 'off', locked: false });
 	});
 });
 
-describe('beside the table', () => {
+describe('beside_the_page', () => {
 	it('a_mask_text_must_keep_the_type', () => {
-		const s = saved('standalone', []);
-		const draft = draftOf(s.policy);
-		draft.pii.redaction_placeholder = '***';
-		expect(draftProblem(patchOf(s, draft))).toContain('{entity}');
-		draft.pii.redaction_placeholder = '';
-		expect(draftProblem(patchOf(s, draft))).not.toBeNull();
-		draft.pii.redaction_placeholder = '<{entity}>';
-		expect(draftProblem(patchOf(s, draft))).toBeNull();
-		expect(draftProblem(null)).toBeNull();
+		const pii = (redaction_placeholder: string | null) => piiProblem({ entities: null, threshold: null, redaction_placeholder });
+		expect(pii('***')).toContain('{entity}');
+		expect(pii('')).not.toBeNull();
+		expect([pii('<{entity}>'), pii(null)]).toEqual([null, null]);
 	});
 
-	it('no_type_is_a_warning_only_while_a_check_runs_and_no_lock_brings_types', () => {
-		const at = (view: CheckView, place: Place = 'standalone') => {
-			const s = saved(place, [view]);
-			const draft = draftOf(s.policy);
-			draft.pii.entities = [];
-			return findsNothing(s, draft);
-		};
-		expect(at(row('user_messages', 'pii', { inherited: OBSERVE }))).toBe(true);
-		expect(at(row('user_messages', 'pii'))).toBe(false);
-		expect(at(row('user_messages', 'pii', { inherited: OBSERVE, locked: true, floor: OBSERVE }), 'layered')).toBe(false);
-	});
-
-	it('the_check_of_arguments_says_when_it_looks_for_none_of_the_chosen_types', () => {
-		const says = (view: CheckView, entities: string[] | null, over: Partial<Policy> = {}) => {
+	it('a_search_that_can_find_nothing_says_so_and_only_while_it_runs', () => {
+		const why = (view: CheckView, entities: string[] | null, over: Partial<Policy> = {}) => {
 			const s = saved('standalone', [view], over);
 			const draft = draftOf(s.policy);
 			draft.pii.entities = entities;
-			return looksForNoneOf(s, draft, view);
+			return whyFindsNothing(s, draft, view);
 		};
-		const on = row('tool_arguments', 'pii', { mode: 'observe', effective: OBSERVE });
-		expect(says(on, ['EMAIL_ADDRESS'])).toBe(true);
-		expect(says(on, ['EMAIL_ADDRESS', 'FR_NIR'])).toBe(false);
-		expect(says(on, null)).toBe(false);
-		// No type at all is another warning's to give.
-		expect(says(on, [])).toBe(false);
-		expect(says(row('tool_arguments', 'pii'), ['EMAIL_ADDRESS'])).toBe(false);
-		expect(says(row('user_messages', 'pii', { mode: 'observe', effective: OBSERVE }), ['EMAIL_ADDRESS'])).toBe(false);
-		// A lock brings a type of its own.
-		const base = policy([on]).pii;
+		const args = on('tool_arguments', 'pii');
+		expect(why(on('user_messages', 'pii'), [])).toContain('No type is chosen');
+		expect(why(row('user_messages', 'pii'), [])).toBeNull();
+		expect(why(on('user_messages', C), [])).toBeNull();
+		expect(why(args, ['EMAIL_ADDRESS'])).toContain('looked for here');
+		expect([why(args, ['EMAIL_ADDRESS', 'FR_NIR']), why(args, null), why(on('user_messages', 'pii'), ['EMAIL_ADDRESS'])]).toEqual([null, null, null]);
+		// A lock brings types of its own.
+		const base = policy([]).pii;
 		const held = { ...base, entities: ['EMAIL_ADDRESS'], effective: { ...base.effective, entities: ['EMAIL_ADDRESS', 'CREDIT_CARD'] } };
-		expect(says(on, ['EMAIL_ADDRESS'], { pii: held })).toBe(false);
+		expect(why(args, ['EMAIL_ADDRESS'], { pii: held })).toBeNull();
+	});
+
+	it('a_line_follows_the_default_where_it_runs_it_or_locks_it', () => {
+		expect(follows(saved('layered', []), row('mcp_results', C, { inherited: OBSERVE }))).toBe(true);
+		expect(follows(saved('layered', []), row('mcp_results', C))).toBe(false);
+		expect(follows(saved('standalone', []), row('mcp_results', C, { inherited: OBSERVE }))).toBe(false);
+		expect(follows(saved('standalone', []), row('mcp_results', C, { floor: OBSERVE }))).toBe(true);
+	});
+
+	it('what_runs_without_a_lock_is_the_own_value_or_the_inherited_one', () => {
+		const view = row('mcp_results', C, { inherited: BLOCK });
+		expect(runs(view, { ...view, mode: 'observe', level: 'minor' })).toEqual({ ...BLOCK, mode: 'observe', level: 'minor' });
 	});
 
 	it('off_is_refused_for_a_workspace_while_the_default_holds_a_lock', () => {
@@ -594,52 +469,5 @@ describe('beside the table', () => {
 		expect(offRefusal([{ is_default: true, locked: false }], 'standard')).toBeUndefined();
 		expect(offRefusal([{ is_default: true, locked: false }, { is_default: false, locked: true }], 'standard')).toBeUndefined();
 		expect(offRefusal([], 'standard')).toBeUndefined();
-	});
-});
-
-describe('an expert', () => {
-	const ID = '0c1f';
-	const KIND = kindOfExpert(ID);
-	const asked = (check: CheckView['check'], over: Partial<CheckView> = {}) => row(check, KIND, { expert: 'Too rude?', ...over });
-	const viewOf = (place: Place, view: CheckView) => cellView(saved(place, [view]), view, draftOf(policy([view])).checks[checkKey(view)]);
-
-	it('is_named_by_the_kind_of_its_checks', () => {
-		expect([expertOf(KIND), expertOf('injection'), expertOf('pii')]).toEqual([ID, null, null]);
-		expect(checkWords(asked('mcp_results'))).toEqual(checkWords(row('mcp_results', 'injection')));
-		expect(checkWords(asked('agent_content')).help).toContain('do not read the card');
-		expect(checkWords(row('mcp_results', 'a_later_kind')).enforce).toBe('');
-	});
-
-	it('acts_on_a_text_and_only_records_a_tool_call', () => {
-		const text = viewOf('standalone', asked('mcp_results'));
-		expect([values(text.modes), values(text.onErrors)]).toEqual([['off', 'observe', 'enforce'], ['open', 'closed']]);
-		const call = viewOf('standalone', asked('tool_calls'));
-		expect([values(call.modes), call.onErrors]).toEqual([['off', 'observe'], []]);
-		// On a Layered profile it still follows, and a lock still takes Off away.
-		expect(values(viewOf('layered', asked('tool_calls')).modes)).toEqual(['follow', 'off', 'observe']);
-		expect(values(viewOf('standalone', asked('tool_calls', { floor: OBSERVE })).modes)).toEqual(['observe']);
-	});
-
-	it('asks_its_own_model_never_a_detector', () => {
-		const all: DetectorName[] = [
-			{ id: 'a', name: 'Ours', protocol: 'guardrail_check', is_guardrail_default: false },
-			{ id: 'b', name: 'Hosted', protocol: 'openai_moderations', is_guardrail_default: false },
-		];
-		const on = { mode: 'observe', effective: OBSERVE } as const;
-		const s = saved('standalone', [asked('mcp_results', on), row('web_pages', 'injection', on)]);
-		const draft = draftOf(s.policy);
-		const choices = s.policy.checks.map((view) => detectorChoice(s, view, draft.checks[checkKey(view)], all) !== null);
-		expect(choices).toEqual([false, true]);
-		// Only the injection check is said to ask nobody.
-		expect(unreadChecks(s, draft, all)).toEqual(['Web pages']);
-	});
-
-	it('is_confirmed_once_for_a_place_in_words_that_do_not_promise_it_is_right', () => {
-		const s = saved('default', [asked('mcp_results'), row('mcp_results', kindOfExpert('2d3e'))]);
-		const draft = draftOf(s.policy);
-		for (const cell of Object.values(draft.checks)) Object.assign(cell, { mode: 'enforce', locked: true });
-		const message = confirmText(s, draft)?.message;
-		expect(message).toMatch(/^MCP results will be withheld when an expert flags them, .*Observe\./);
-		expect(message).not.toContain('lowest sensitivity');
 	});
 });

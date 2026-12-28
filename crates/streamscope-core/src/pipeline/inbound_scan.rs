@@ -27,7 +27,7 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::audit::badge::{AuditBadge, BadgeBuilder, GuardrailAction};
 use crate::audit::AuditRecord;
 use crate::guardrail::call_check::{self, CallCheck, ProposedCall};
-use crate::guardrail::{ExpertAction, ExpertResult, Reader, Unchecked};
+use crate::guardrail::{DetectorAction, DetectorKind, DetectorResult, Reader, Unchecked};
 use crate::guardrail::reported::Told;
 use crate::guardrail::screened::{Claim, Screened};
 use crate::guardrail::{Withheld, INCOMPLETE_SCAN_REASON};
@@ -55,8 +55,8 @@ pub struct Findings {
     pub texts: Vec<(usize, String)>,
     /// Why one of its texts was withheld, and whether it is the user's own.
     pub withheld: Option<(Withheld, bool)>,
-    /// What the experts it was withheld for said.
-    pub experts: Vec<ExpertResult>,
+    /// What the detectors it was withheld or masked for said.
+    pub results: Vec<DetectorResult>,
 }
 
 impl Findings {
@@ -82,10 +82,11 @@ impl Findings {
         // The badges every later request carrying the item carries again: the
         // edits' finding, and an incomplete scan's — what was not read stays
         // visible. An observe finding was recorded once, on the request it was
-        // first seen in. A badge is a detector's: what an expert withheld it for
+        // first seen in. A badge is a classifier's, or personal information's: what a
+        // question withheld it for
         // is said by its own result.
-        let detectors = || self.steps.iter().filter(|s| s.expert.is_none());
-        let edits: Vec<_> = detectors().filter(|s| matches!(s.outcome, GuardrailStepOutcome::Blocked)).collect();
+        let badged = || self.steps.iter().filter(|s| s.expert.is_none());
+        let edits: Vec<_> = badged().filter(|s| matches!(s.outcome, GuardrailStepOutcome::Blocked)).collect();
         let mut categories: Vec<crate::guardrail::GuardrailCategory> = Vec::new();
         for c in edits.iter().filter_map(|s| s.category) {
             if !categories.contains(&c) {
@@ -93,11 +94,13 @@ impl Findings {
             }
         }
         let max_confidence = edits.iter().filter_map(|s| s.confidence).fold(0.0f32, f32::max);
+        // The worst its detectors give what they edited it for.
+        let level = self.results.iter().filter(|r| r.flagged && r.detector_kind != DetectorKind::Question).map(|r| r.level).max();
         let mut badges = Vec::new();
         if !self.texts.is_empty() && !categories.is_empty() {
-            badges.push(AuditBadge::Guardrail { categories, max_confidence, action: GuardrailAction::Block });
+            badges.push(AuditBadge::Guardrail { categories, max_confidence, action: GuardrailAction::Block, level });
         }
-        if detectors().any(|s| incomplete(&s)) {
+        if badged().any(|s| incomplete(&s)) {
             badges.push(AuditBadge::GuardrailError {
                 reason: INCOMPLETE_SCAN_REASON.to_string(),
                 withheld: edits.iter().any(incomplete),
@@ -106,7 +109,7 @@ impl Findings {
         Some(Screened {
             texts: self.texts.clone(),
             badges,
-            experts: self.experts.iter().map(|r| ExpertResult { action: ExpertAction::ReplacedAgain, ..r.clone() }).collect(),
+            results: self.results.iter().map(|r| DetectorResult { action: DetectorAction::ReplacedAgain, ..r.clone() }).collect(),
             found: !self.steps.is_empty(),
             withheld: self.withheld.map(|(why, _)| why),
             own: self.withheld.is_some_and(|(_, own)| own),
@@ -144,8 +147,8 @@ pub struct Scan {
     told: Told,
     /// Whether the row is a turn of its conversation ([`Self::of_a_failed_request`]).
     of_a_turn: bool,
-    /// What the experts say of the texts when the row leaves before they are read.
-    unread: Vec<ExpertResult>,
+    /// What the detectors say of the texts when the row leaves before they are read.
+    unread: Vec<DetectorResult>,
     /// The answer's tool calls, being judged.
     judging: Option<Judging>,
 }
@@ -153,8 +156,8 @@ pub struct Scan {
 /// The tool calls of an answer that has left, judged beside its row.
 pub struct Judging {
     /// What the row says of them when it leaves first, or there was no memory.
-    otherwise: Vec<ExpertResult>,
-    task: Option<AbortOnDropHandle<Vec<ExpertResult>>>,
+    otherwise: Vec<DetectorResult>,
+    task: Option<AbortOnDropHandle<Vec<DetectorResult>>>,
 }
 
 impl Judging {
@@ -177,7 +180,7 @@ impl Judging {
     }
 
     /// The results, waited for until `due`.
-    async fn end(self, due: &CancellationToken) -> Vec<ExpertResult> {
+    async fn end(self, due: &CancellationToken) -> Vec<DetectorResult> {
         let Some(task) = self.task else { return self.otherwise };
         tokio::select! {
             biased;
@@ -241,10 +244,10 @@ impl InboundScan {
         Self(Mutex::new(Some(Scan { began, works: Vec::new(), claims, told, of_a_turn: true, unread: Vec::new(), judging: None })))
     }
 
-    /// The same, with what the row says of the experts' texts when it leaves
+    /// The same, with what the row says of the texts when it leaves
     /// before they are read.
     #[must_use]
-    pub fn or_unread(self, unread: Vec<ExpertResult>) -> Self {
+    pub fn or_unread(self, unread: Vec<DetectorResult>) -> Self {
         if let Some(scan) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             scan.unread = unread;
         }
@@ -346,10 +349,10 @@ impl Scan {
             });
         }
         if cut_off {
-            record.expert_results.complete(self.unread);
+            record.detector_results.complete(self.unread);
         }
         if let Some(judging) = self.judging {
-            record.expert_results.add_calls(judging.end(due).await);
+            record.detector_results.add_calls(judging.end(due).await);
         }
         // The steps quote the request, so they are on a row that logs it.
         if record.conversation_session_id.is_some()

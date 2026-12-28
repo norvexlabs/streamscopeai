@@ -16,8 +16,8 @@
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
   import Panel from '#lib/components/dashboard/Panel.svelte';
   import ScoredExperts from '#lib/components/experts/ScoredExperts.svelte';
-  import { liveFigures, sessionFigures, type ExpertFigures } from '#lib/expertResults.js';
-  import { expertName, placesOf, readsLabel, readsSessions } from '#lib/expertQuestions.js';
+  import { sessionFigures, type ExpertFigures } from '#lib/expertResults.js';
+  import { expertName } from '#lib/expertQuestions.js';
   import EmptyState from '#lib/components/EmptyState.svelte';
   import Callout from '#lib/components/Callout.svelte';
   import FoundRow from '#lib/components/experts/FoundRow.svelte';
@@ -41,20 +41,18 @@
   /** A figure of the dashboard read; `--` without one. */
   const shown = (n: number | undefined) => (dashboard ? formatCount(n ?? 0) : '--');
   const BOXES = [
-    { key: 'major_blocked', label: 'Major, blocked', color: 'var(--error)' },
-    { key: 'major_observed', label: 'Major, observed', color: 'var(--error)' },
-    { key: 'minor_blocked', label: 'Minor, blocked', color: 'var(--warning-text)' },
-    { key: 'minor_observed', label: 'Minor, observed', color: 'var(--warning-text)' },
+    { key: 'major', label: 'Major', tone: 'error', color: 'var(--error)' },
+    { key: 'minor', label: 'Minor', tone: 'warning', color: 'var(--warning-text)' },
   ] as const;
   const metricCards = $derived(
-    BOXES.map(({ key, label, color }) => {
+    BOXES.map(({ key, label, tone, color }) => {
       const count = dashboard?.found[key];
       return {
         label,
         value: shown(count),
         subtitle: count === 1 ? 'session' : 'sessions',
-        icon: key.endsWith('blocked') ? ('shield' as const) : ('bell' as const),
-        iconTone: key.startsWith('major') ? ('error' as const) : ('warning' as const),
+        icon: 'bell' as const,
+        iconTone: tone,
         valueColor: count ? color : 'var(--text-primary)',
         trendValue: count,
         href: drillLink(dashboard?.found_drill_downs[key]),
@@ -71,24 +69,14 @@
 
   /** The figures of every expert that gives a score, over the shown period. */
   async function readScored(query: Window): Promise<ExpertFigures[]> {
-    const [all, summary] = await Promise.all([
-      fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/experts', { params: { query: { offset, limit } } })),
-      adminApi.GET('/api/v1/admin/expert-results/summary', { params: { query } }),
-    ]);
-    if (summary.error) throw new Error(extractError(summary.error));
+    const all = await fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/experts', { params: { query: { offset, limit } } }));
     return Promise.all(
-      all.filter((e) => e.question).map(async (e) => {
-        const live = !readsSessions(e);
-        const figures = live ? liveFigures(summary.data.experts, e.id) : sessionFigures(await readWordings(e.id, query));
-        return {
-          id: e.id,
-          name: expertName(e),
-          reads: (e.question?.reads ?? []).map(readsLabel).join(', '),
-          live,
-          nowhere: placesOf(e.used_by).length === 0,
-          ...figures,
-        };
-      }),
+      all.filter((e) => e.question).map(async (e) => ({
+        id: e.id,
+        name: expertName(e),
+        nowhere: e.used_by.length === 0,
+        ...sessionFigures(await readWordings(e.id, query)),
+      })),
     );
   }
 
@@ -109,7 +97,7 @@
         adminApi.GET('/api/v1/admin/experts/dashboard', {
           params: { query: { ...period, ...workspaces } },
         }),
-        adminApi.GET('/api/v1/admin/expert-results/found', {
+        adminApi.GET('/api/v1/admin/experts/found', {
           params: { query: { ...period, ...workspaces, limit: 15 } },
         }),
         adminApi.GET('/api/v1/admin/experts/cross-session-issues', {
@@ -140,10 +128,10 @@
   usePeriodicLoad(loadData);
 </script>
 
-<DashboardScaffold error={dashboardError} title="Experts" subtitle="What was found in sessions, the most serious first">
+<DashboardScaffold error={dashboardError} title="Experts" subtitle="What the experts found in finished sessions">
   {#if dashboard && !dashboard.agent.enabled}
     <div class="mb-6">
-      <Callout severity="warning" title="No expert reads finished sessions">
+      <Callout severity="warning" title="No expert runs">
         The agent is switched off. <a href={thref(slug, '/settings?tab=agents')} class="underline">Switch it on in Settings</a>.
       </Callout>
     </div>
@@ -166,18 +154,18 @@
   <div class="mb-6">
     <Panel
       flush
-      title="What the experts found"
-      subtitle="The most serious first. The figures above also count what the guardrail, the tool rules and administrators found."
+      title="Sessions with findings"
+      subtitle="The most serious first"
       action={foundMore ? 'View all sessions' : undefined}
-      actionHref={sessionsHref({ level: 'any', ...dashboardScopeParams(consoleScope.period, consoleScope.workspace) }) /* drilldown-ok: the panel's own list, no figure; the four cards link theirs */}
+      actionHref={sessionsHref({ expert_found: 'any', ...dashboardScopeParams(consoleScope.period, consoleScope.workspace) }) /* drilldown-ok: the panel's own list, no figure; the cards link theirs */}
       {loading}
       empty={!loading && found.length === 0}
     >
       {#snippet emptySlot()}
-        <EmptyState compact title="The experts found nothing in this period" body="A session or a request shows here when an expert finds something in it." />
+        <EmptyState compact title="The experts found nothing in this period" body="A finished session shows here when an expert finds something in it." />
       {/snippet}
       <div class="divide-y divide-(--border)">
-        {#each found as item (`${item.session_id}:${item.request_id}`)}<FoundRow found={item} />{/each}
+        {#each found as item (item.session_id)}<FoundRow found={item} />{/each}
       </div>
     </Panel>
   </div>
@@ -206,7 +194,7 @@
   <Panel
     flush
     title="Experts that give a score"
-    subtitle="How many sessions, or texts and tool calls, each read and flagged. A number opens the sessions or the requests they are in."
+    subtitle="How many sessions each read, and how many had a problem. A number opens them."
     action="Definitions"
     actionHref="/experts?tab=experts"
     {loading}
@@ -214,7 +202,7 @@
     empty={!loading && running.length === 0}
   >
     {#snippet emptySlot()}
-      <EmptyState compact title="No expert that gives a score runs" body="Create one under Experts, Definitions, then choose it in an expert profile or a guardrail profile." />
+      <EmptyState compact title="No expert that gives a score runs" body="Create one under Experts, Definitions, then choose it in a profile." />
     {/snippet}
     <ScoredExperts experts={running} />
   </Panel>

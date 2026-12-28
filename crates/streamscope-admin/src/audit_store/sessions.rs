@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
-use super::expert_results::{ExpertResultIs, REMEMBERED_WITHIN};
+use crate::routes::session_answers::ExpertResultIs;
 use super::filters::app_matches_sql;
 use super::scope::AuditScope;
 use super::search::{SearchRows, SearchWalk};
@@ -1162,12 +1162,6 @@ async fn read_run_groups(
     Ok(())
 }
 
-/// The `badges` filter's codes as the stored set spells them, or `None` when
-/// it names none.
-fn badge_codes(query: &SessionListQuery) -> Option<Vec<&'static str>> {
-    crate::routes::BadgeCodes::codes(&query.badges).map(|c| c.iter().map(|c| c.as_str()).collect())
-}
-
 /// What [`push_session_filters`] left to its caller.
 struct PushedFilters {
     /// The next bind index.
@@ -1236,19 +1230,20 @@ fn push_session_filters(
     }
     if query.expert_id.is_some() || query.expert_result.is_some() {
         let by = |row: &str| if query.expert_id.is_some() { format!(" AND {row}.expert_id = ${bind_idx}") } else { String::new() };
-        let (of_session, of_text) = (by("sa"), by("x"));
-        let session = query.expert_result.map_or("", ExpertResultIs::session_predicate);
-        let text = query.expert_result.map_or("", ExpertResultIs::predicate);
-        // What passed in a session did while it lasted, which spares the other
-        // weeks of the results.
+        let of_session = by("sa");
+        let session = query.expert_result.map_or("", ExpertResultIs::predicate);
         both(sql, &|a| format!(
-            "(EXISTS (SELECT 1 FROM session_answers sa \
-                WHERE sa.tenant_id = {a}.tenant_id AND sa.session_id = {a}.session_id{of_session}{session}) \
-              OR EXISTS (SELECT 1 FROM expert_results x \
-                WHERE x.tenant_id = {a}.tenant_id AND x.session_id = {a}.session_id \
-                  AND x.timestamp >= {a}.created_at - {REMEMBERED_WITHIN} AND x.timestamp <= {a}.updated_at + {REMEMBERED_WITHIN}{of_text}{text}))"
+            "EXISTS (SELECT 1 FROM session_answers sa \
+                WHERE sa.tenant_id = {a}.tenant_id AND sa.session_id = {a}.session_id{of_session}{session})"
         ));
         bind_idx += u32::from(query.expert_id.is_some());
+        post_filtered = true;
+    }
+    if let Some(worst) = finding_sql("MAX(sf.finding)", query.expert_found, None) {
+        both(sql, &|a| format!(
+            "EXISTS (SELECT 1 FROM session_findings sf \
+                WHERE sf.tenant_id = {a}.tenant_id AND sf.session_id = {a}.session_id HAVING {worst})"
+        ));
         post_filtered = true;
     }
     if query.updated_since.is_some() {
@@ -1270,12 +1265,23 @@ fn push_session_filters(
         bind_idx += 1;
         post_filtered = true;
     }
-    if badge_codes(query).is_some() {
-        // Any of the codes: `&&` over the session's own set, a filter on the
-        // window's rows (no index: see the column's migration).
-        both(sql, &|a| format!("{a}.badge_codes && ${bind_idx}::text[]"));
-        bind_idx += 1;
-        post_filtered = true;
+    if let Some(badges) = &query.badges {
+        // `&&` over the session's own set, a filter on the window's rows (no
+        // index: see the column's migration); the sandbox is its run's.
+        let from = bind_idx;
+        let matches = |a: &'static str| {
+            let mut next = from;
+            let sandboxed = match a {
+                "s" => "s.run_attestation->>'kind' IS NOT DISTINCT FROM 'sandbox'",
+                _ => "ps.run_attestation->>'kind' IS NOT DISTINCT FROM 'sandbox'",
+            };
+            (badges.sql(&mut next, |n| format!("{a}.badge_codes && ${n}::text[]"), sandboxed), next)
+        };
+        if let (Some(_), next) = matches("s") {
+            both(sql, &|a| matches(a).0.unwrap_or_default());
+            bind_idx = next;
+            post_filtered = true;
+        }
     }
     if query.exclude_user.is_some() {
         both(sql, &|a| format!("({a}.user_email IS NULL OR {a}.user_email != ${bind_idx})"));
@@ -1480,7 +1486,7 @@ fn bind_session_filters<'q, O>(
     if let Some(app_id) = &query.app_id {
         q = q.bind(contains_pattern(app_id));
     }
-    if let Some(codes) = badge_codes(query) {
+    for codes in query.badges.iter().flat_map(|b| b.binds()) {
         q = q.bind(codes);
     }
     if let Some(exclude_user) = &query.exclude_user {
@@ -1558,27 +1564,40 @@ mod expert_filter_tests {
             let (sql, pushed) = filters(Some(Uuid::nil()), Some(verdict));
             let of = |row: &str| format!(
                 "WHERE sa.tenant_id = {row}.tenant_id AND sa.session_id = {row}.session_id AND sa.expert_id = $3{})",
-                verdict.session_predicate(),
+                verdict.predicate(),
             );
             assert!(sql.contains(&of("s")), "{sql}");
             assert!(pushed.linkage.contains(&of("ps")), "{}", pushed.linkage);
-            // What an expert read as it passed counts as much, within the time of the session.
-            let passed = |row: &str| format!(
-                "x.session_id = {row}.session_id AND x.timestamp >= {row}.created_at - interval '1 day' \
-                 AND x.timestamp <= {row}.updated_at + interval '1 day' AND x.expert_id = $3{}))",
-                verdict.predicate(),
-            );
-            assert!(sql.contains(&passed("s")), "{sql}");
-            assert!(pushed.linkage.contains(&passed("ps")), "{}", pushed.linkage);
             assert_eq!(pushed.next, 4);
         }
         // Any expert that said it, and an expert whatever it said.
         let (sql, pushed) = filters(None, Some(ExpertResultIs::Flagged));
         assert!(sql.contains("sa.session_id = s.session_id AND sa.status = 'flagged')"), "{sql}");
-        assert!(sql.contains(&format!("{}))", ExpertResultIs::Flagged.predicate())), "{sql}");
         assert_eq!(pushed.next, 3);
         assert!(filters(Some(Uuid::nil()), None).0.contains("AND sa.expert_id = $3)"));
         assert!(!filters(None, None).0.contains("session_answers"));
+    }
+
+    /// The figures of the Experts dashboard count a session by the worst its
+    /// experts found, and open the sessions of that level.
+    #[test]
+    fn a_session_is_of_the_level_of_the_worst_its_experts_found() {
+        let scope = AuditScope::tenant(None, None);
+        let of = |level| {
+            let mut query = SessionListQuery::default();
+            (query.expert_found, query.linked) = (level, Some(SessionLinkage::TopLevel));
+            let mut sql = String::new();
+            let pushed = push_session_filters(&mut sql, &query, &scope, LinkedView::at(1, 2, &scope), 3);
+            (sql, pushed.linkage)
+        };
+        use crate::routes::audit::LevelFilter::{Any, Major, Minor};
+        for (level, ranks) in [(Major, "3, 4"), (Minor, "1, 2"), (Any, "1, 2, 3, 4")] {
+            let (sql, linkage) = of(Some(level));
+            let held = |row: &str| format!("sf.session_id = {row}.session_id HAVING MAX(sf.finding) IN ({ranks}))");
+            assert!(sql.contains(&held("s")), "{sql}");
+            assert!(linkage.contains(&held("ps")), "{linkage}");
+        }
+        assert!(!of(None).0.contains("session_findings"));
     }
 }
 

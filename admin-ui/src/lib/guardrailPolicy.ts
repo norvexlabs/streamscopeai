@@ -1,22 +1,23 @@
 /**
- * What the guardrail profile page shows and sends: one row per check, the
- * values the Default's locks leave open, and the smallest PATCH for the edits.
- * A lock is applied by the server alone; here it only narrows what is offered.
+ * What the guardrail profile page shows and sends: for each text, a line per
+ * detector that reads it, the values the Default's locks leave open, and the
+ * smallest PATCH for the edits. A lock is applied by the server alone; here it
+ * only narrows what is offered.
  */
 import type { components } from '#lib/generated/api-types.js';
 
 type Schemas = components['schemas'];
 export type Policy = Schemas['GuardrailPolicyResponse'];
 export type CheckView = Schemas['GuardrailCheckView'];
-/** The kinds the gateway has of its own. A check's `kind` is one of them, or
- *  names an expert of the organisation ({@link expertOf}). */
-export type Kind = 'injection' | 'pii';
+export type Checkpoint = Schemas['Checkpoint'];
+export type DetectorKind = Schemas['DetectorKind'];
 export type Mode = Schemas['CheckMode'];
 export type OnError = Schemas['GuardrailFailMode'];
+export type Level = Schemas['FindingLevel'];
 export type Check = Schemas['Check'];
 export type Patch = Schemas['UpdateGuardrailPolicyRequest'];
 type CheckPatch = Schemas['GuardrailCheckPatch'];
-type Step = Schemas['GuardrailCheckStep'];
+type NamedDetector = Pick<Schemas['DetectorResponse'], 'id' | 'name' | 'kind'>;
 
 /** How a profile takes the values it does not own: a Layered one from the
  *  Default, the two others from the built-in ones. */
@@ -32,116 +33,131 @@ export type Saved = {
 	place: Place;
 };
 
-/** One check while it is edited: `null` is "no value of its own". */
-export type Cell = { mode: Mode | null; on_error: OnError | null; locked: boolean; steps: Step[] | null };
+/** The values of one detector on one text; `null` is "no value of its own". */
+type Values = { [K in keyof Check]: Check[K] | null };
+/** One line while it is edited. */
+export type Cell = Values & { locked: boolean };
 export type PiiDraft = { entities: string[] | null; threshold: number | null; redaction_placeholder: string | null };
-export type Draft = { checks: Record<string, Cell>; threshold: number | null; pii: PiiDraft };
+export type Draft = {
+	checks: Record<string, Cell>;
+	/** The lines that are not saved yet. */
+	added: CheckView[];
+	pii: PiiDraft;
+};
 
 type Option<T extends string> = { value: T; label: string };
 
-// ── Words ────────────────────────────────────────────────────────────────
+const FIELDS = ['mode', 'on_error', 'level', 'notify', 'spotlight'] as const satisfies readonly (keyof Check)[];
+const NOTHING: Cell = { mode: null, on_error: null, level: null, notify: null, spotlight: null, locked: false };
 
-/** What a check is called, and what Block does for each kind it exists for. */
-export const CHECK_INFO: Record<Schemas['Checkpoint'], { label: string; help: string; enforce: Partial<Record<Kind | 'expert', string>> }> = {
+// ── The texts ────────────────────────────────────────────────────────────
+
+/** What a text is called, which detectors can read it, and what Block does to
+ *  it: for personal information, and for any other detector. */
+type TextInfo = { label: string; help: string; takes: readonly DetectorKind[]; block?: string; mask?: string };
+
+/** Every text a detector can read, in the order of the page. */
+export const CHECK_INFO: Record<Checkpoint, TextInfo> = {
 	user_messages: {
 		label: 'User messages',
 		help: 'What a user writes, to a model or to an agent.',
-		enforce: {
-			injection: 'A flagged latest message is refused. An older one is replaced by a notice.',
-			pii: 'Each value is masked.',
-		},
+		takes: ['classifier', 'question', 'pii'],
+		block: 'refuses the latest message, and replaces an older one by a notice',
+		mask: 'hides each value',
 	},
 	client_tool_results: {
 		label: 'Tool results from the client',
-		help: "Results of tools that ran on the user's computer, and files attached to a message.",
-		enforce: { injection: 'The text is replaced by a notice.' },
+		help: 'Results of tools on the user’s computer, and files attached to a message.',
+		takes: ['classifier', 'question'],
+		block: 'replaces the text by a notice',
 	},
 	mcp_results: {
 		label: 'MCP results',
 		help: 'What MCP servers answer: tool results, prompts, resources.',
-		enforce: { injection: 'A tool result becomes a tool error. Other text is replaced by a notice.' },
-	},
-	tool_descriptions: {
-		label: 'Tool descriptions',
-		help: 'What a tool, a prompt or an MCP server says about itself. The model reads it as an instruction.',
-		enforce: { injection: 'The description is replaced by a notice. The tool can still be called.' },
+		takes: ['classifier', 'question'],
+		block: 'turns a tool result into a tool error, and replaces any other text by a notice',
 	},
 	web_pages: {
 		label: 'Web pages',
 		help: 'Pages and search results that the gateway reads.',
-		enforce: { injection: 'The page is replaced by a notice.' },
+		takes: ['classifier', 'question'],
+		block: 'replaces the page by a notice',
 	},
 	agent_content: {
 		label: 'Answers of other agents (A2A)',
-		help: 'What an agent answers through the A2A gateway. The card of a new agent is checked with the Default profile.',
-		enforce: {
-			injection: 'The answer is replaced by a notice.',
-			pii: 'Each value is masked. A streamed answer is only recorded.',
-		},
+		help: 'What an agent answers through the A2A gateway.',
+		takes: ['classifier', 'question', 'pii'],
+		block: 'replaces the answer by a notice',
+		mask: 'hides each value. A streamed answer is only recorded',
+	},
+	tool_descriptions: {
+		label: 'Tool descriptions',
+		help: 'What a tool says about itself. The model reads it as an instruction.',
+		takes: ['classifier'],
+		block: 'replaces the description by a notice. The tool can still be called',
+	},
+	tool_calls: {
+		label: 'Tool calls',
+		help: 'What the model asks to run. Observe only.',
+		takes: ['question'],
+	},
+	tool_arguments: {
+		label: 'Tool-call arguments',
+		help: 'What is sent to an MCP server. Only payment, bank and identity numbers are looked for.',
+		takes: ['pii'],
+		mask: 'refuses the call. Nothing is hidden',
 	},
 	model_responses: {
 		label: 'Model responses',
 		help: 'What the model answers.',
-		enforce: { pii: 'Each value is masked. A streamed answer is only recorded.' },
-	},
-	tool_arguments: {
-		label: 'Tool-call arguments',
-		help: 'What a model sends to an MCP server. Only payment, bank and identity numbers are looked for.',
-		enforce: { pii: 'The call is refused. Nothing is masked.' },
-	},
-	tool_calls: {
-		label: 'Tool calls',
-		help: "Each call a model asks for, read beside the user's latest messages.",
-		enforce: { expert: 'Tool calls are only recorded.' },
+		takes: ['pii'],
+		mask: 'hides each value. A streamed answer is only recorded',
 	},
 };
+export const TEXTS = Object.keys(CHECK_INFO) as Checkpoint[];
 
-/** The name of a check, or its raw one when this console does not know it. */
+/** The name of a text, or its raw one when this console does not know it. */
 export function checkLabel(check: string): string {
-	return Object.hasOwn(CHECK_INFO, check) ? CHECK_INFO[check as Schemas['Checkpoint']].label : check;
+	return Object.hasOwn(CHECK_INFO, check) ? CHECK_INFO[check as Checkpoint].label : check;
 }
 
-const EXPERT = 'expert:';
+// ── The detectors ────────────────────────────────────────────────────────
 
-/** The kind of the checks an expert makes. */
-export function kindOfExpert(id: string): string {
-	return `${EXPERT}${id}`;
+export const PII_NAME = 'Personal information';
+/** Its id in a result: one in every organisation. */
+export const PII_DETECTOR = '00000000-0000-4000-8000-000000000911';
+export const KIND_NAME: Record<DetectorKind, string> = { question: 'Question', classifier: 'Classifier', pii: 'Built-in' };
+
+type Kinded = Pick<CheckView, 'kind'>;
+
+export function kindOf(view: Kinded): DetectorKind {
+	if (view.kind === 'pii') return 'pii';
+	return view.kind.startsWith('question:') ? 'question' : 'classifier';
 }
 
-/** The id of the expert a kind names; `null` for a kind of the gateway's own. */
-export function expertOf(kind: string): string | null {
-	return kind.startsWith(EXPERT) ? kind.slice(EXPERT.length) : null;
+/** The id of the detector a line names; `null` for the built-in one. */
+export function detectorId(view: Kinded): string | null {
+	return view.kind === 'pii' ? null : view.kind.slice(view.kind.indexOf(':') + 1);
 }
 
-/** A tool call is only recorded: nothing stops it, whatever its expert says. */
-function onlyRecords(view: Pick<CheckView, 'check'>): boolean {
-	return view.check === 'tool_calls';
+export function detectorName(view: Pick<CheckView, 'kind' | 'detector'>): string {
+	return view.kind === 'pii' ? PII_NAME : (view.detector ?? 'A deleted detector');
 }
 
-/** The words of a check; one this console does not know shows its raw name. */
-export function checkWords(view: Pick<CheckView, 'check' | 'kind'>): { label: string; help: string; enforce: string } {
-	const known = Object.hasOwn(CHECK_INFO, view.check) ? CHECK_INFO[view.check] : null;
-	const asked = expertOf(view.kind) !== null;
-	const help = asked && view.check === 'agent_content' ? 'What an agent answers through the A2A gateway. Experts do not read the card of a new agent.' : (known?.help ?? '');
-	// A text that an expert flags is held back as one with an injection is.
-	const enforce = asked ? (known?.enforce.expert ?? known?.enforce.injection) : view.kind === 'injection' || view.kind === 'pii' ? known?.enforce[view.kind] : '';
-	return { label: checkLabel(view.check), help, enforce: enforce ?? '' };
-}
+// ── Words ────────────────────────────────────────────────────────────────
 
-const MODE_NAME: Record<Mode, string> = { off: 'Off', observe: 'Observe', enforce: 'Block' };
-const MODE_LABEL: Record<Mode, string> = {
-	off: 'Off, not checked',
-	observe: 'Observe, record only',
-	enforce: 'Block, act on it',
-};
-const ON_ERROR_LABEL: Record<OnError, string> = { open: 'Send it anyway', closed: 'Withhold it' };
+export const MODE_NAME: Record<Mode, string> = { off: 'Off', observe: 'Observe', enforce: 'Block' };
+export const LEVEL_NAME: Record<Level, string> = { minor: 'Minor', major: 'Major' };
+const ON_ERROR_NAME: Record<OnError, string> = { open: 'Send it anyway', closed: 'Stop it' };
+const YES_NO = { true: 'On', false: 'Off' } as const;
 
 // In order of strictness: a lock leaves open its own value and those after it.
 const MODES: readonly Mode[] = ['off', 'observe', 'enforce'];
 const ON_ERRORS: readonly OnError[] = ['open', 'closed'];
+const LEVELS: readonly Level[] = ['minor', 'major'];
 
 export function followLabel(now: string): string {
-	return `Default (${now})`;
+	return `Follow the Default (${now})`;
 }
 
 // ── Sensitivity ──────────────────────────────────────────────────────────
@@ -150,36 +166,35 @@ export type Band = 'low' | 'medium' | 'high';
 export const BANDS: readonly Band[] = ['low', 'medium', 'high'];
 export const BAND_NAME: Record<Band, string> = { low: 'Low', medium: 'Medium', high: 'High' };
 
-/** A more sensitive check has a lower threshold. `number` is what a band is
- *  saved as; `from` is where Low and Medium begin. Personal data scores lower
- *  than an injection does, hence two tables. */
-const SENSITIVITY: Record<Kind, { number: Record<Band, number>; from: { low: number; medium: number } }> = {
-	injection: { number: { low: 0.95, medium: 0.9, high: 0.5 }, from: { low: 0.95, medium: 0.7 } },
-	pii: { number: { low: 0.7, medium: 0.5, high: 0.4 }, from: { low: 0.7, medium: 0.45 } },
+/** A more sensitive search has a lower threshold. `number` is what a band is
+ *  saved as; `from` is where Low and Medium begin. */
+const SENSITIVITY: { number: Record<Band, number>; from: { low: number; medium: number } } = {
+	number: { low: 0.7, medium: 0.5, high: 0.4 },
+	from: { low: 0.7, medium: 0.45 },
 };
 
-export function bandOf(kind: Kind, threshold: number): Band {
-	const { from } = SENSITIVITY[kind];
-	if (threshold >= from.low) return 'low';
-	return threshold >= from.medium ? 'medium' : 'high';
+// A stored value is a 32-bit float: 0.7 comes back as 0.699999988.
+const EPSILON = 1e-6;
+
+export function bandOf(threshold: number): Band {
+	const { from } = SENSITIVITY;
+	if (threshold >= from.low - EPSILON) return 'low';
+	return threshold >= from.medium - EPSILON ? 'medium' : 'high';
 }
 
 /** The threshold a picked band is saved as: the stored one while it is already
  *  in that band, so picking a band back does not round what the API set. */
-export function thresholdOf(kind: Kind, band: Band, stored: number | null): number {
-	return stored !== null && bandOf(kind, stored) === band ? stored : SENSITIVITY[kind].number[band];
+export function thresholdOf(band: Band, stored: number | null): number {
+	return stored !== null && bandOf(stored) === band ? stored : SENSITIVITY.number[band];
 }
 
-/** What a lock makes of the saved sensitivity, or `null` where it changes
- *  nothing a person sees. Only the server knows it, so an edited value has none. */
-export function heldBand(
-	kind: Kind,
-	view: { own: number | null; inherited: number; effective: number },
-	draft: number | null,
-): Band | null {
+/** What a lock makes of the saved sensitivity for personal information, or `null`
+ *  where it changes nothing a person sees. Only the server knows it, so an
+ *  edited value has none. */
+export function heldBand(view: { own: number | null; inherited: number; effective: number }, draft: number | null): Band | null {
 	if (draft !== view.own) return null;
-	const held = bandOf(kind, view.effective);
-	return held === bandOf(kind, view.own ?? view.inherited) ? null : held;
+	const held = bandOf(view.effective);
+	return held === bandOf(view.own ?? view.inherited) ? null : held;
 }
 
 /** The types the lock adds to the saved ones, less those the draft has. */
@@ -192,18 +207,19 @@ export function heldEntities(pii: Policy['pii'], draft: PiiDraft): string[] {
 // ── Reading ──────────────────────────────────────────────────────────────
 
 export function checkKey(view: Pick<CheckView, 'check' | 'kind'>): string {
-	return `${view.kind}:${view.check}`;
+	return `${view.kind}@${view.check}`;
 }
 
 function cellOf(view: CheckView): Cell {
-	return { mode: view.mode, on_error: view.on_error, locked: view.locked, steps: view.steps };
+	const { mode, on_error, level, notify, spotlight, locked } = view;
+	return { mode, on_error, level, notify, spotlight, locked };
 }
 
 export function draftOf(policy: Policy): Draft {
 	const { entities, threshold, redaction_placeholder } = policy.pii;
 	return {
 		checks: Object.fromEntries(policy.checks.map((c) => [checkKey(c), cellOf(c)])),
-		threshold: policy.injection.threshold,
+		added: [],
 		pii: { entities: entities && [...entities], threshold, redaction_placeholder },
 	};
 }
@@ -212,155 +228,175 @@ function atLeast<T>(order: readonly T[], value: T, floor: T | undefined): T {
 	return floor !== undefined && order.indexOf(floor) > order.indexOf(value) ? floor : value;
 }
 
-/** What a check would run with, saved as `cell`. */
-function runs(view: CheckView, cell: Cell): Check {
+/** What each value comes to when the profile has none of its own. */
+function baseOf(view: CheckView): Check {
+	return view.floor ?? view.inherited;
+}
+
+/** What a line would run with, saved as `cell`. */
+export function runs(view: CheckView, cell: Values): Check {
 	const { floor } = view;
+	const base = baseOf(view);
 	return {
-		mode: atLeast(MODES, cell.mode ?? view.inherited.mode, floor?.mode),
-		on_error: atLeast(ON_ERRORS, cell.on_error ?? view.inherited.on_error, floor?.on_error),
+		mode: atLeast(MODES, cell.mode ?? base.mode, floor?.mode),
+		on_error: atLeast(ON_ERRORS, cell.on_error ?? base.on_error, floor?.on_error),
+		level: atLeast(LEVELS, cell.level ?? base.level, floor?.level),
+		notify: cell.notify ?? base.notify,
+		spotlight: cell.spotlight ?? base.spotlight,
 	};
 }
 
-/** A check that is Off has nothing to lock. */
-export function canLock(view: CheckView, cell: Cell): boolean {
-	return (cell.mode ?? view.inherited.mode) !== 'off';
+/** The Default runs this line, and the profile takes from it the values it does
+ *  not own: by being Layered, or because the Default locks it. */
+export function follows(saved: Saved, view: CheckView): boolean {
+	return view.floor !== null || (saved.place === 'layered' && view.inherited.mode !== 'off');
 }
 
-export type CellView = {
+/** The profile owns a value of the line. */
+export function owns(cell: Cell): boolean {
+	return FIELDS.some((field) => cell[field] !== null);
+}
+
+/** Whether the profile has something to say of a line. A search for personal
+ *  information that is Off is one that is not there. */
+function isShown(saved: Saved, view: CheckView, cell: Cell): boolean {
+	if (follows(saved, view)) return true;
+	return kindOf(view) === 'pii' ? runs(view, cell).mode !== 'off' : owns(cell);
+}
+
+/** The lines of one text: the detectors that read it here. */
+export function linesOf(saved: Saved, draft: Draft, text: Checkpoint): CheckView[] {
+	return [...saved.policy.checks, ...draft.added]
+		.filter((view) => view.check === text && isShown(saved, view, draft.checks[checkKey(view)]))
+		.sort((a, b) => Number(kindOf(a) === 'pii') - Number(kindOf(b) === 'pii') || detectorName(a).localeCompare(detectorName(b)));
+}
+
+// ── Adding and removing ──────────────────────────────────────────────────
+
+/** A detector that can be added to a text. */
+export type Addable = { kind: string; name: string; type: DetectorKind };
+
+/** The detectors that can read a text and do not yet, the built-in one last. */
+export function addable(saved: Saved, draft: Draft, text: Checkpoint, detectors: readonly NamedDetector[]): Addable[] {
+	const there = new Set(linesOf(saved, draft, text).map((view) => view.kind));
+	const { takes } = CHECK_INFO[text];
+	const all: Addable[] = [
+		...detectors.map((d) => ({ kind: `${d.kind}:${d.id}`, name: d.name, type: d.kind })),
+		{ kind: 'pii', name: PII_NAME, type: 'pii' },
+	];
+	return all.filter((d) => takes.includes(d.type) && !there.has(d.kind));
+}
+
+/** Put a detector on a text: it starts by recording what it finds, and tells
+ *  nobody. */
+export function addTo(saved: Saved, draft: Draft, text: Checkpoint, detector: Addable): void {
+	const key = checkKey({ check: text, kind: detector.kind });
+	const known = [...saved.policy.checks, ...draft.added].some((view) => checkKey(view) === key);
+	if (!known) {
+		const inherited: Check = {
+			mode: 'off', on_error: 'open',
+			level: detector.type === 'classifier' ? 'major' : 'minor', notify: false, spotlight: false,
+		};
+		draft.added.push({
+			...NOTHING, check: text, kind: detector.kind, detector: detector.name, inherited, floor: null, effective: inherited,
+		});
+	}
+	draft.checks[key] = { ...NOTHING, mode: 'observe', spotlight: takesSpotlight({ check: text, kind: detector.kind }) ? true : null };
+}
+
+/** Take a detector off a text. A line the Default runs is not the profile's to
+ *  take off: it is switched Off, where no lock holds it. */
+export function removeFrom(draft: Draft, view: CheckView): void {
+	const key = checkKey(view);
+	const at = draft.added.findIndex((added) => checkKey(added) === key);
+	if (at >= 0) {
+		draft.added.splice(at, 1);
+		delete draft.checks[key];
+		return;
+	}
+	draft.checks[key] = { ...NOTHING, mode: view.inherited.mode === 'off' ? null : 'off' };
+}
+
+// ── What a line offers ───────────────────────────────────────────────────
+
+/** A tool call is only recorded: nothing stops it. */
+function onlyRecords(view: Pick<CheckView, 'check'>): boolean {
+	return view.check === 'tool_calls';
+}
+
+export function takesSpotlight(view: Pick<CheckView, 'check' | 'kind'>): boolean {
+	return kindOf(view) === 'classifier' && view.check === 'web_pages';
+}
+
+export type LineView = {
 	mode: Mode | Follow;
 	modes: Option<Mode | Follow>[];
+	level: Level | Follow;
+	levels: Option<Level | Follow>[];
 	onError: OnError | Follow;
-	/** Empty for a kind whose detector cannot fail. */
+	/** Empty where nothing can go unread, or nothing is stopped for it. */
 	onErrors: Option<OnError | Follow>[];
+	/** What Follow means for each of the two yes-or-no values; `null` where the
+	 *  profile has nobody to follow. */
+	follow: { notify: string; spotlight: string } | null;
 	/** What the gateway would run, the lock included. */
 	runs: Check;
-	/** The Default holds this row. */
+	/** The Default locks this line. */
 	held: boolean;
-	/** What the lock makes of a weaker value of the profile's own. */
+	/** What the lock makes of the weaker values of the profile's own. */
 	note: string | null;
+	/** What each mode does here, in one sentence. */
+	about: string;
 };
 
-export function cellView(saved: Saved, view: CheckView, cell: Cell): CellView {
-	const layered = saved.place === 'layered';
+function aboutModes(view: CheckView): string {
+	if (onlyRecords(view)) return 'A tool call is only observed.';
+	const info = Object.hasOwn(CHECK_INFO, view.check) ? CHECK_INFO[view.check] : null;
+	const block = kindOf(view) === 'pii' ? info?.mask : info?.block;
+	return `Observe records what is found.${block ? ` Block ${block}.` : ''}`;
+}
+
+export function lineView(saved: Saved, view: CheckView, cell: Cell): LineView {
+	const following = follows(saved, view);
 	const { floor } = view;
+	const base = baseOf(view);
 	const now = runs(view, cell);
-	// On the Default, a locked check cannot be Off until it is unlocked.
-	const lowestMode = floor?.mode ?? (saved.place === 'default' && cell.locked ? 'observe' : 'off');
-	const offered = onlyRecords(view) ? MODES.filter((mode) => mode !== 'enforce') : MODES;
-	const modes: Option<Mode | Follow>[] = offered.slice(offered.indexOf(lowestMode)).map((value) => ({ value, label: MODE_LABEL[value] }));
-	const onErrors: Option<OnError | Follow>[] =
-		view.kind === 'pii' || onlyRecords(view)
-			? []
-			: ON_ERRORS.slice(ON_ERRORS.indexOf(floor?.on_error ?? 'open')).map((value) => ({ value, label: ON_ERROR_LABEL[value] }));
-	if (layered) {
-		modes.unshift({ value: FOLLOW, label: followLabel(MODE_NAME[view.inherited.mode]) });
-		if (onErrors.length > 0) onErrors.unshift({ value: FOLLOW, label: followLabel(ON_ERROR_LABEL[view.inherited.on_error]) });
-	}
+	const canStop = !onlyRecords(view);
+	// Off is offered over a line the Default runs. Any other is taken off the text.
+	const canBeOff = !floor && !cell.locked && (following || now.mode === 'off');
+	const options = <T extends string>(order: readonly T[], names: Record<T, string>, least: T | undefined, inherited: T): Option<T | Follow>[] => [
+		...(following ? [{ value: FOLLOW, label: followLabel(names[inherited]) } as const] : []),
+		...order.slice(least === undefined ? 0 : order.indexOf(least)).map((value) => ({ value, label: names[value] })),
+	];
+	const modes = options(MODES, MODE_NAME, floor?.mode, base.mode).filter((o) => (o.value !== 'off' || canBeOff) && (o.value !== 'enforce' || canStop));
+	const onErrors = kindOf(view) === 'pii' || !canStop || now.mode !== 'enforce' ? [] : options(ON_ERRORS, ON_ERROR_NAME, floor?.on_error, base.on_error);
+	const shown = <T extends string>(own: T | null, value: T): T | Follow => (following && own === null ? FOLLOW : value);
+
 	const weaker: string[] = [];
-	if (floor && cell.mode !== null && cell.mode !== now.mode) {
-		weaker.push(`This profile says ${MODE_NAME[cell.mode]}. The lock makes it ${MODE_NAME[now.mode]}.`);
-	}
-	if (floor && onErrors.length > 0 && cell.on_error !== null && cell.on_error !== now.on_error) {
-		weaker.push(`When the check fails, this profile says ${ON_ERROR_LABEL[cell.on_error]}. The lock makes it ${ON_ERROR_LABEL[now.on_error]}.`);
-	}
+	const raised = (name: string, own: string | null, held: string) => {
+		if (floor && own !== null && own !== held) weaker.push(`${name}: this profile says ${own}, the lock makes it ${held}.`);
+	};
+	raised('Mode', cell.mode && MODE_NAME[cell.mode], MODE_NAME[now.mode]);
+	raised('Level', cell.level && LEVEL_NAME[cell.level], LEVEL_NAME[now.level]);
+	if (onErrors.length > 0) raised('Without an answer', cell.on_error && ON_ERROR_NAME[cell.on_error], ON_ERROR_NAME[now.on_error]);
 	return {
-		mode: layered && cell.mode === null ? FOLLOW : now.mode,
+		mode: shown(cell.mode, now.mode),
 		modes,
-		onError: layered && cell.on_error === null ? FOLLOW : now.on_error,
+		level: shown(cell.level, now.level),
+		levels: options(LEVELS, LEVEL_NAME, floor?.level, base.level),
+		onError: shown(cell.on_error, now.on_error),
 		onErrors,
+		follow: following
+			? {
+					notify: followLabel(YES_NO[`${base.notify}`]),
+					spotlight: followLabel(YES_NO[`${base.spotlight}`]),
+				}
+			: null,
 		runs: now,
 		held: floor !== null,
 		note: weaker.length > 0 ? weaker.join(' ') : null,
+		about: aboutModes(view),
 	};
-}
-
-// ── Who reads ────────────────────────────────────────────────────────────
-
-/** A detector, as a check names it. */
-export type DetectorName = Pick<Schemas['DetectorResponse'], 'id' | 'name' | 'protocol' | 'is_guardrail_default'>;
-
-/** The value of what a newer version stored: shown, never offered. */
-const NEWER = 'newer';
-
-/** The one detector `steps` ask, or `null` when they say more than that. */
-function onlyDetector(steps: readonly Step[]): string | null {
-	const [only] = steps;
-	const plain =
-		steps.length === 1 && (only.step ?? 1) === 1 && only.clean_below == null;
-	return plain ? only.detector_id : null;
-}
-
-function detectorName(steps: readonly Step[], all: readonly DetectorName[]): string {
-	if (steps.length === 0) {
-		const byDefault = all.find((d) => d.is_guardrail_default);
-		if (byDefault) return `Default (${byDefault.name})`;
-		return all.length > 0 ? 'No detector' : 'The default detector';
-	}
-	const id = onlyDetector(steps);
-	if (id === null) return 'Set by a newer version';
-	return all.find((d) => d.id === id)?.name ?? 'A deleted detector';
-}
-
-export type DetectorChoice = {
-	value: string;
-	options: Option<string>[];
-	/** The detector the Default's lock imposes: nothing is offered. */
-	held: string | null;
-	/** The profile's own pick that the lock overrides. It still keeps its
-	 *  detector from being deleted, so it can be removed. */
-	overridden: string | null;
-};
-
-/** What a row offers for its detector; `null` where there is nothing to say:
- *  the check has its own detector, or it is Off, or the tenant has the default
- *  detector alone, or none, and nothing else is stored. A pick of the profile's own is always shown, Off
- *  or not: while it is stored, its detector cannot be deleted. */
-export function detectorChoice(saved: Saved, view: CheckView, cell: Cell, all: readonly DetectorName[]): DetectorChoice | null {
-	const stored = [cell.steps ?? [], view.inherited_steps, view.effective_steps].some((s) => s.length > 0);
-	const picked = (view.steps ?? []).length > 0 || (cell.steps ?? []).length > 0;
-	const idle = runs(view, cell).mode === 'off' || (all.every((d) => d.is_guardrail_default) && !stored);
-	if (view.kind !== 'injection' || (idle && !picked)) return null;
-	const nobody = all.find((d) => d.is_guardrail_default)?.name ?? (all.length > 0 ? 'no detector' : 'the default detector');
-	const inherited = view.inherited_steps.length > 0 ? detectorName(view.inherited_steps, all) : nobody;
-	const options: Option<string>[] = [
-		{ value: FOLLOW, label: saved.place === 'layered' ? followLabel(inherited) : detectorName([], all) },
-		...all.map((d) => ({ value: d.id, label: d.name })),
-	];
-	const mine = cell.steps ?? [];
-	const value = mine.length === 0 ? FOLLOW : (onlyDetector(mine) ?? NEWER);
-	if (!options.some((o) => o.value === value)) options.push({ value, label: detectorName(mine, all) });
-	return {
-		value,
-		options,
-		held: view.floor ? detectorName(view.effective_steps, all) : null,
-		overridden: view.floor && mine.length > 0 ? detectorName(mine, all) : null,
-	};
-}
-
-/** The injection checks that are on and read nothing: they name no detector,
- *  and the organisation has detectors but no default one. */
-export function unreadChecks(saved: Saved, draft: Draft, all: readonly DetectorName[]): string[] {
-	if (all.length === 0 || all.some((d) => d.is_guardrail_default)) return [];
-	const asksNobody = (view: CheckView) => {
-		const cell = draft.checks[checkKey(view)];
-		if (view.kind !== 'injection' || runs(view, cell).mode === 'off') return false;
-		const mine = cell.steps ?? [];
-		return (view.floor ? view.effective_steps : mine.length > 0 ? mine : view.inherited_steps).length === 0;
-	};
-	return saved.policy.checks.filter(asksNobody).map((view) => checkLabel(view.check));
-}
-
-/** The steps a picked option is saved as; what a newer version stored is kept. */
-export function stepsOf(value: string, cell: Cell): Step[] | null {
-	if (value === FOLLOW) return null;
-	if (value === NEWER) return cell.steps;
-	return [{ step: 1, detector_id: value }];
-}
-
-function sameSteps(a: readonly Step[] | null, b: readonly Step[] | null): boolean {
-	const text = (steps: readonly Step[] | null) =>
-		JSON.stringify((steps ?? []).map((s) => [s.step ?? 1, s.detector_id, s.clean_below ?? null]));
-	return text(a) === text(b);
 }
 
 // ── Saving ───────────────────────────────────────────────────────────────
@@ -371,10 +407,10 @@ function same<T>(place: Place, a: T | null, b: T | null, inherited: T): boolean 
 	return place === 'layered' ? a === b : (a ?? inherited) === (b ?? inherited);
 }
 
-/** As `same`, of a check's own value. An expert with no value of its own is not in
- *  the profile, at any place: that is not the choice of Off. */
-function sameOwn<T>(place: Place, view: CheckView, a: T | null, b: T | null, inherited: T): boolean {
-	return expertOf(view.kind) === null ? same(place, a, b, inherited) : a === b;
+/** The same, of a value of a line. A detector with no value of its own is not on
+ *  the text, whatever the place: that is not the choice of what it would inherit. */
+function sameOwn<K extends keyof Check>(place: Place, view: CheckView, field: K, a: Values[K], b: Values[K]): boolean {
+	return kindOf(view) === 'pii' ? same<Check[K]>(place, a, b, view.inherited[field]) : a === b;
 }
 
 /** The chosen types as one comparable text: their order means nothing. */
@@ -389,10 +425,11 @@ function sameTypes(saved: Saved, draft: PiiDraft): boolean {
 
 function checkPatch(saved: Saved, view: CheckView, cell: Cell): CheckPatch | null {
 	const patch: CheckPatch = { check: view.check, kind: view.kind };
-	if (!sameOwn(saved.place, view, cell.mode, view.mode, view.inherited.mode)) patch.mode = cell.mode;
-	if (!sameOwn(saved.place, view, cell.on_error, view.on_error, view.inherited.on_error)) patch.on_error = cell.on_error;
+	const take = <K extends keyof Check>(field: K) => {
+		if (!sameOwn(saved.place, view, field, cell[field], view[field])) (patch as Partial<Values>)[field] = cell[field];
+	};
+	FIELDS.forEach(take);
 	if (saved.place === 'default' && cell.locked !== view.locked) patch.locked = cell.locked;
-	if (!sameSteps(cell.steps, view.steps)) patch.steps = cell.steps;
 	if (Object.keys(patch).length === 2) return null;
 	// A lock states its mode: the built-in one is written out with it.
 	if (patch.locked && patch.mode === undefined && view.mode === null) patch.mode = cell.mode ?? view.inherited.mode;
@@ -402,13 +439,10 @@ function checkPatch(saved: Saved, view: CheckView, cell: Cell): CheckPatch | nul
 /** The PATCH for the edits, holding only what changed; `null` for none. */
 export function patchOf(saved: Saved, draft: Draft): Patch | null {
 	const { policy, place } = saved;
-	const checks = policy.checks.flatMap((view) => {
+	const checks = [...policy.checks, ...draft.added].flatMap((view) => {
 		const cell = draft.checks[checkKey(view)];
 		return (cell && checkPatch(saved, view, cell)) ?? [];
 	});
-	const injection = same(place, draft.threshold, policy.injection.threshold, policy.injection.inherited_threshold)
-		? null
-		: { threshold: draft.threshold };
 	const pii: NonNullable<Patch['pii']> = {};
 	const { inherited } = policy.pii;
 	if (!sameTypes(saved, draft.pii)) pii.entities = draft.pii.entities;
@@ -417,57 +451,34 @@ export function patchOf(saved: Saved, draft: Draft): Patch | null {
 		pii.redaction_placeholder = draft.pii.redaction_placeholder;
 	}
 	const anyPii = Object.keys(pii).length > 0;
-	if (checks.length === 0 && !injection && !anyPii) return null;
-	return { checks, injection, pii: anyPii ? pii : null };
+	if (checks.length === 0 && !anyPii) return null;
+	return { checks, pii: anyPii ? pii : null };
 }
 
-/** What the save bar says is not saved: "2 checks, sensitivity". */
+/** What the save bar says is not saved: "User messages, what to find". */
 export function changesText(patch: Patch): string {
-	const parts: string[] = [];
-	const checks = patch.checks?.length ?? 0;
-	if (checks > 0) parts.push(`${checks} check${checks === 1 ? '' : 's'}`);
-	if (patch.injection || patch.pii?.threshold !== undefined) parts.push('sensitivity');
+	const parts = [...new Set((patch.checks ?? []).map((c) => checkLabel(c.check)))];
 	if (patch.pii?.entities !== undefined) parts.push('what to find');
+	if (patch.pii?.threshold !== undefined) parts.push('sensitivity');
 	if (patch.pii?.redaction_placeholder !== undefined) parts.push('mask text');
 	return parts.join(', ');
 }
 
-/** Why the draft cannot be saved, or `null`. */
-export function draftProblem(patch: Patch | null): string | null {
-	const mask = patch?.pii?.redaction_placeholder;
-	if (typeof mask === 'string' && !mask.includes('{entity}')) {
-		return 'Keep {entity} in the text: it becomes the type that was found.';
-	}
-	return null;
+/** Why the values for personal information cannot be saved, or `null`. */
+export function piiProblem(pii: PiiDraft): string | null {
+	const mask = pii.redaction_placeholder;
+	return mask !== null && !mask.includes('{entity}') ? 'Keep {entity} in the text: it becomes the type that was found.' : null;
 }
 
-/** Whether a personal-information check runs with nothing to look for. A lock
- *  brings the Default's types, so a held profile is never said to find nothing. */
-export function findsNothing(saved: Saved, draft: Draft): boolean {
-	const rows = saved.policy.checks.filter((c) => c.kind === 'pii');
-	if ((draft.pii.entities ?? saved.policy.pii.inherited.entities).length > 0) return false;
-	if (rows.some((c) => c.floor)) return false;
-	return rows.some((c) => runs(c, draft.checks[checkKey(c)] ?? cellOf(c)).mode !== 'off');
-}
-
-/** Whether a check that is on looks for none of the chosen types: the one of
- *  tool-call arguments knows only some of them. With no type chosen at all it
- *  is {@link findsNothing}'s to say. */
-export function looksForNoneOf(saved: Saved, draft: Draft, view: CheckView): boolean {
+/** Why a search for personal information that is on finds nothing on this text, or
+ *  `null`. A lock brings the Default's types, so a held profile looks for those too. */
+export function whyFindsNothing(saved: Saved, draft: Draft, view: CheckView): string | null {
 	const { policy } = saved;
-	if (view.check !== 'tool_arguments' || runs(view, draft.checks[checkKey(view)] ?? cellOf(view)).mode === 'off') return false;
+	if (kindOf(view) !== 'pii' || runs(view, draft.checks[checkKey(view)] ?? cellOf(view)).mode === 'off') return null;
 	const chosen = [...(draft.pii.entities ?? policy.pii.inherited.entities), ...heldEntities(policy.pii, draft.pii)];
-	return chosen.length > 0 && !chosen.some((type) => policy.pii_argument_entity_types.includes(type));
-}
-
-/** The checks that would start to act, and those newly locked. */
-export function saveWarnings(saved: Saved, draft: Draft): { enforces: CheckView[]; locks: CheckView[] } {
-	const cell = (c: CheckView) => draft.checks[checkKey(c)] ?? cellOf(c);
-	const { checks } = saved.policy;
-	return {
-		enforces: checks.filter((c) => c.effective.mode !== 'enforce' && runs(c, cell(c)).mode === 'enforce'),
-		locks: saved.place === 'default' ? checks.filter((c) => !c.locked && cell(c).locked) : [],
-	};
+	if (chosen.length === 0) return 'No type is chosen: nothing is found.';
+	const looks = view.check !== 'tool_arguments' || chosen.some((type) => policy.pii_argument_entity_types.includes(type));
+	return looks ? null : 'None of the chosen types is looked for here.';
 }
 
 function listed(names: string[]): string {
@@ -477,40 +488,43 @@ function listed(names: string[]): string {
 /** The question asked before a save that starts to act or to lock; `null` when
  *  there is nothing to ask. */
 export function confirmText(saved: Saved, draft: Draft): { title: string; message: string } | null {
-	const { enforces, locks } = saveWarnings(saved, draft);
-	if (enforces.length === 0 && locks.length === 0) return null;
-	const isLocked = (c: CheckView) => saved.place === 'default' && (draft.checks[checkKey(c)] ?? cellOf(c)).locked;
+	const views = [...saved.policy.checks, ...draft.added];
+	const cell = (view: CheckView) => draft.checks[checkKey(view)] ?? cellOf(view);
+	const blocks = views.filter((view) => view.effective.mode !== 'enforce' && runs(view, cell(view)).mode === 'enforce');
+	const locks = saved.place === 'default' ? views.filter((view) => !view.locked && cell(view).locked) : [];
+	if (blocks.length === 0 && locks.length === 0) return null;
 	const where = `in every workspace that uses this profile${saved.place === 'default' ? ', and in every profile that follows it' : ''}`;
 	// A lock carries the mode past the profile, whether it is new or not.
 	const everywhere = 'in every workspace, whatever its profile and also when its guardrail is Off, except the Agent workspace';
-	// Every check acts on the text it reads, save this one: it refuses the call.
-	const refuses = (c: CheckView) => c.check === 'tool_arguments';
+	const texts = (of: CheckView[]) => listed([...new Set(of.map((view) => checkLabel(view.check)))]);
 	const parts: string[] = [];
 	for (const [held, reach] of [[false, where], [true, everywhere]] as const) {
-		const these = enforces.filter((c) => isLocked(c) === held);
-		const names = (kind: Kind) => listed(these.filter((c) => c.kind === kind && !refuses(c)).map((c) => checkWords(c).label));
-		const injection = names('injection');
-		const pii = names('pii');
-		const asked = listed([...new Set(these.filter((c) => expertOf(c.kind) !== null).map((c) => checkWords(c).label))]);
-		if (injection) parts.push(`${injection} will be withheld when they are flagged, ${reach}.`);
-		if (pii) parts.push(`Personal information in ${pii} will be masked, ${reach}.`);
-		if (asked) {
-			parts.push(
-				`${asked} will be withheld when an expert flags them, ${reach}. An expert can be wrong: look first at what it flags in Observe.`,
-			);
+		const these = blocks.filter((view) => (saved.place === 'default' && cell(view).locked) === held);
+		const pii = these.filter((view) => kindOf(view) === 'pii');
+		const others = these.filter((view) => kindOf(view) !== 'pii');
+		const masks = pii.filter((view) => view.check !== 'tool_arguments');
+		if (others.length > 0) {
+			const names = listed([...new Set(others.map((view) => `“${detectorName(view)}”`))]);
+			parts.push(`What ${names} ${others.length === 1 ? 'finds' : 'find'} in ${texts(others)} will be stopped, ${reach}. A detector can be wrong: look first at what it finds in Observe.`);
 		}
-		if (these.some(refuses)) {
+		if (masks.length > 0) parts.push(`Personal information in ${texts(masks)} will be hidden, ${reach}.`);
+		if (masks.length < pii.length) {
 			parts.push(`A call to an MCP server will be refused when its arguments hold a payment, bank or identity number, ${reach}.`);
 		}
 	}
-	const lockTitle = `Lock ${locks.length} check${locks.length === 1 ? '' : 's'}?`;
+	const lockTitle = `Lock ${locks.length} detector${locks.length === 1 ? '' : 's'}?`;
 	if (locks.length > 0) {
 		parts.push(
-			`${enforces.length > 0 ? `${lockTitle} ` : ''}Every other profile will use at least these settings. No workspace can turn its guardrail Off, except the Agent workspace.`,
+			`${blocks.length > 0 ? `${lockTitle} ` : ''}Every other profile will use at least these settings. No workspace can turn its guardrail Off, except the Agent workspace.`,
 		);
-		if (locks.some((c) => expertOf(c.kind) === null)) parts.push('It also sets the lowest sensitivity for every check of this kind.');
+		if (locks.some((view) => kindOf(view) === 'pii')) parts.push('Every profile will also look for at least the same types of personal information.');
 	}
-	return { title: enforces.length > 0 ? 'Start blocking?' : lockTitle, message: parts.join(' ') };
+	return { title: blocks.length > 0 ? 'Start blocking?' : lockTitle, message: parts.join(' ') };
+}
+
+/** Whether a value of the profile's own is one the lock allows. */
+function allowed(floor: Check | null, view: CheckView, field: keyof Check, cell: Values): boolean {
+	return !floor || cell[field] === null || runs(view, { ...NOTHING, [field]: cell[field] })[field] === cell[field];
 }
 
 /** The edits put over what the server now holds, after a refused save. An edit
@@ -518,41 +532,37 @@ export function confirmText(saved: Saved, draft: Draft): { title: string; messag
  *  place has no room for (a lock off the Default, "follow" off a Layered one). */
 export function rebase(draft: Draft, was: Saved, fresh: Saved): Draft {
 	const next = draftOf(fresh.policy);
-	const follows = fresh.place === 'layered';
-	const old = new Map(was.policy.checks.map((c) => [checkKey(c), c]));
+	const layered = fresh.place === 'layered';
+	const now = new Set(fresh.policy.checks.map(checkKey));
+	// A line that another administrator added meanwhile is no longer a new one.
+	next.added = draft.added.filter((view) => !now.has(checkKey(view)));
+	for (const view of next.added) next.checks[checkKey(view)] = { ...draft.checks[checkKey(view)] };
+	const old = new Map([...was.policy.checks, ...draft.added].map((c) => [checkKey(c), c]));
 	for (const view of fresh.policy.checks) {
 		const key = checkKey(view);
-		const [mine, before, cell, floor] = [draft.checks[key], old.get(key), next.checks[key], view.floor];
+		const [mine, before, cell] = [draft.checks[key], old.get(key), next.checks[key]];
 		if (!mine || !before) continue;
-		// An expert is taken out of a profile of any place.
-		const empties = follows || expertOf(view.kind) !== null;
-		if (!sameOwn(was.place, view, mine.mode, before.mode, before.inherited.mode)) {
-			const allowed = mine.mode === null ? empties : atLeast(MODES, mine.mode, floor?.mode) === mine.mode;
-			if (allowed) cell.mode = mine.mode;
-		}
-		if (!sameOwn(was.place, view, mine.on_error, before.on_error, before.inherited.on_error)) {
-			const allowed = mine.on_error === null ? empties : atLeast(ON_ERRORS, mine.on_error, floor?.on_error) === mine.on_error;
-			if (allowed) cell.on_error = mine.on_error;
-		}
-		// A lock allows no other pick, and always the removal of one.
-		if (!sameSteps(mine.steps, before.steps) && (!floor || mine.steps === null)) cell.steps = mine.steps;
+		const take = <K extends keyof Check>(field: K) => {
+			if (sameOwn(was.place, before, field, mine[field], before[field])) return;
+			// A detector is taken off a text of a profile of any place.
+			if (mine[field] === null && !layered && kindOf(view) === 'pii') return;
+			if (allowed(view.floor, view, field, mine)) (cell as Values)[field] = mine[field];
+		};
+		FIELDS.forEach(take);
 		if (fresh.place === 'default') {
 			if (was.place === 'default' && mine.locked !== before.locked) cell.locked = mine.locked;
-			if (cell.locked && !canLock(view, cell)) {
-				// Off and locked cannot both hold: the server's pair stays.
-				Object.assign(cell, cellOf(view));
-			}
+			// Off and locked cannot both hold: the server's pair stays.
+			if (cell.locked && runs(view, cell).mode === 'off') Object.assign(cell, cellOf(view));
 		}
 	}
 	const keep = <T>(value: T | null, before: T | null, inherited: T): boolean =>
-		!same(was.place, value, before, inherited) && (value !== null || follows);
-	const { injection, pii } = was.policy;
-	if (keep(draft.threshold, injection.threshold, injection.inherited_threshold)) next.threshold = draft.threshold;
+		!same(was.place, value, before, inherited) && (value !== null || layered);
+	const { pii } = was.policy;
 	if (keep(draft.pii.threshold, pii.threshold, pii.inherited.threshold)) next.pii.threshold = draft.pii.threshold;
 	if (keep(draft.pii.redaction_placeholder, pii.redaction_placeholder, pii.inherited.redaction_placeholder)) {
 		next.pii.redaction_placeholder = draft.pii.redaction_placeholder;
 	}
-	if (!sameTypes(was, draft.pii) && (draft.pii.entities !== null || follows)) {
+	if (!sameTypes(was, draft.pii) && (draft.pii.entities !== null || layered)) {
 		next.pii.entities = draft.pii.entities && [...draft.pii.entities];
 	}
 	return next;
@@ -564,5 +574,5 @@ export function rebase(draft: Draft, was: Saved, fresh: Saved): Draft {
  *  no lock on the Default, or the Agent workspace, which no lock holds. */
 export function offRefusal(profiles: readonly { is_default: boolean; locked?: boolean }[], role: string | undefined): string | undefined {
 	if (role === 'agent' || !profiles.some((p) => p.is_default && p.locked)) return undefined;
-	return 'Off is not available: the Default profile locks at least one check.';
+	return 'Off is not available: the Default profile locks at least one detector.';
 }

@@ -1089,6 +1089,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/detector-results": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_detector_results"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/detector-results/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["summarize_detector_results"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/detectors": {
         parameters: {
             query?: never;
@@ -1121,22 +1153,6 @@ export interface paths {
         patch: operations["update_detector"];
         trace?: never;
     };
-    "/api/v1/admin/detectors/{id}/actions/set-default": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["set_default_detector"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/admin/detectors/{id}/actions/test": {
         parameters: {
             query?: never;
@@ -1147,11 +1163,11 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Test a detector the way the guardrail asks it: the same SSRF-guarded client
-         *     and the same request, scoring a benign and an injection sample with the
-         *     Default profile's threshold, then timing 8 KB of text (not sent to a hosted
-         *     detector). It changes no setting, and as a POST it is audited like any other
-         *     action.
+         * Test a classifier the way the guardrail asks it: the same SSRF-guarded client
+         *     and the same request, scoring a benign and an injection sample against
+         *     its own limit, then timing 8 KB of text (not sent
+         *     to a hosted classifier). It changes no setting, and as a POST it is audited
+         *     like any other action.
          */
         post: operations["test_detector"];
         delete?: never;
@@ -1320,54 +1336,6 @@ export interface paths {
         patch: operations["update_edge_node"];
         trace?: never;
     };
-    "/api/v1/admin/expert-results": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_expert_results"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/expert-results/found": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_found_by_experts"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/expert-results/summary": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["summarize_expert_results"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/admin/experts": {
         parameters: {
             query?: never;
@@ -1516,6 +1484,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["reject_field_profile_suggestion"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/experts/found": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_found_by_experts"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -7344,7 +7328,7 @@ export interface components {
             guardrail_drill_down: components["schemas"]["DrillDown"];
             /**
              * Format: int64
-             * @description Calls carrying at least one inline-guardrail finding (either direction).
+             * @description Calls in which a detector of the guardrail found something (either direction).
              */
             guardrail_flagged: number;
             /** Format: double */
@@ -8227,10 +8211,13 @@ export interface components {
         AnswerShare: {
             /** @description An option's name, a level's text, or `yes`. */
             answer: string;
-            /** @description Whether it counts as a finding. */
-            counts: boolean;
             /** Format: float */
             probability: number;
+            /**
+             * Format: float
+             * @description The limit from which this answer is a problem; `null` for one that is none.
+             */
+            problem_from: number | null;
         };
         /**
          * @description What an answer says of a session.
@@ -8238,27 +8225,31 @@ export interface components {
          */
         AnswerStatus: "flagged" | "clean" | "partly_read" | "not_judged" | "waiting";
         /**
-         * @description How a question is answered, and which answers count as a finding. The
-         *     probability used is the sum over those that count.
+         * @description How a question is answered, and from which probability each answer is a
+         *     problem. Each has its own limit: nothing is added up.
          */
         Answers: {
+            /**
+             * Format: float
+             * @description The probability of yes from which it is one: over 0, up to 1.
+             */
+            problem_from: number;
             /** @enum {string} */
             type: "noul";
         } | {
-            /** @description The names of the options that count: at least one, and not all. */
-            counts: string[];
-            /** @description 2 to 26, in the order the model reads them. */
+            /**
+             * @description 2 to 26, in the order the model reads them. At least one is a problem,
+             *     and at least one is not.
+             */
             options: components["schemas"]["ChoiceOption"][];
             /** @enum {string} */
             type: "choice";
         } | {
             /**
-             * @description The levels that count, by their place from 0: at least one, and not
-             *     all. They need not be the highest.
+             * @description 2 to 10, in order. At least one is a problem, and at least one is not.
+             *     They need not be the highest.
              */
-            counts: number[];
-            /** @description 2 to 10; the first is level 0. */
-            levels: string[];
+            levels: components["schemas"]["ScoreLevel"][];
             /** @enum {string} */
             type: "score";
         };
@@ -8722,6 +8713,11 @@ export interface components {
          */
         AskOutcome: "pending" | "approved" | "refused" | "cancelled" | "cannot_ask" | "not_applied";
         /**
+         * @description Which part of the product asked a decision model.
+         * @enum {string}
+         */
+        AskedBy: "detector" | "expert";
+        /**
          * @description What is asked for, as it is sent. A skill is sent as a file, to its own
          *     route ([`request_skill`]).
          */
@@ -8910,16 +8906,20 @@ export interface components {
         AttentionGuardrail: {
             /**
              * Format: int64
-             * @description Those whose content was withheld (enforce).
+             * @description Those in which a finding was refused, replaced or masked.
              */
             blocked: number;
-            /** @description The rows `total` counts, of every kind. */
+            /** @description The requests `total` counts, or while it is 0, those `not_checked` counts. */
             drill_down: components["schemas"]["DrillDown"];
             /**
              * Format: int64
-             * @description Rows in the window — model requests, and calls to tools and agents —
-             *     where the injection guardrail found something or could not read all of
-             *     the content.
+             * @description Requests in which a detector could not read something. Not in `total`.
+             */
+            not_checked: number;
+            /**
+             * Format: int64
+             * @description Requests in the window — to models, tools and agents — in which a detector
+             *     of the guardrail found something.
              */
             total: number;
         };
@@ -9184,6 +9184,7 @@ export interface components {
             categories: components["schemas"]["GuardrailCategory"][];
             /** @enum {string} */
             code: "guardrail";
+            level?: components["schemas"]["FindingLevel"] | null;
             /** Format: float */
             max_confidence: number;
         } | {
@@ -9196,6 +9197,7 @@ export interface components {
              *     call that brought it.
              */
             described?: boolean;
+            level?: components["schemas"]["FindingLevel"] | null;
             /** Format: float */
             max_confidence: number;
         } | {
@@ -9292,7 +9294,7 @@ export interface components {
          * @description The audit list's response-cache filter (LLM rows).
          * @enum {string}
          */
-        AuditCacheFilter: "hit" | "not_hit" | "looked_up";
+        AuditCacheFilter: "not_hit" | "looked_up";
         /**
          * @description The audit list's cache-mode filter (LLM rows): the mode in force when the
          *     request ran.
@@ -9310,11 +9312,13 @@ export interface components {
             blocked?: boolean | null;
             cache?: components["schemas"]["AuditCacheFilter"] | null;
             cache_mode?: components["schemas"]["AuditCacheMode"] | null;
+            /** Format: uuid */
+            detector_id?: string | null;
+            detector_result?: components["schemas"]["DetectorResultIs"] | null;
             /** Format: date-time */
             end: string;
             error_category?: string | null;
             has_blocked?: boolean | null;
-            has_guardrail?: boolean | null;
             host?: string | null;
             /** Format: uuid */
             key_id?: string | null;
@@ -9909,10 +9913,10 @@ export interface components {
             zero_completion: boolean;
         } & {
             /**
-             * @description The experts that asked, and what each found. Empty for a call no expert
-             *     made, and always for a portal member.
+             * @description The detectors, or the expert, that asked, and what each found. Empty for
+             *     a call that is of neither, and always for a portal member.
              */
-            experts: components["schemas"]["DecisionExpert"][];
+            askers: components["schemas"]["DecisionAsker"][];
         } & {
             /** @enum {string} */
             kind: "decision";
@@ -11167,15 +11171,20 @@ export interface components {
             media_type: string;
             size_bytes: number;
         };
-        /** @description The value of one check. */
+        /** @description The values of one check. */
         Check: {
+            /** @description How serious a finding is. */
+            level: components["schemas"]["FindingLevel"];
             mode: components["schemas"]["CheckMode"];
+            /** @description Whether the administrators are told of a finding. */
+            notify: boolean;
             /**
-             * @description What an enforcing check does with a text its detector did not read. The
-             *     personal-information detector is in process and cannot fail as a unit,
-             *     so its checks are always `open`.
+             * @description What an enforcing check does with a text that was not read. Personal
+             *     information is found in process, which cannot fail as a unit: `open`.
              */
             on_error: components["schemas"]["GuardrailFailMode"];
+            /** @description Whether the page that is read is marked as one for the model. */
+            spotlight: boolean;
         };
         CheckAppTokenRequest: {
             /**
@@ -11184,7 +11193,7 @@ export interface components {
              */
             token: string;
         };
-        /** @description What is looked for in a text: `injection` (instructions that try to take control of the model), `pii` (personal information), or `expert:<id>`, what one of the organisation's experts asks */
+        /** @description What reads a text: `pii` (the built-in search for personal information), `classifier:<id>` or `question:<id>`, one of the organisation's detectors */
         CheckKind: string;
         /**
          * @description What a check does. The order is strictness.
@@ -11201,6 +11210,12 @@ export interface components {
             /** @description What the option means, for the model. */
             description?: string | null;
             name: string;
+            /**
+             * Format: float
+             * @description This answer is a problem, from this probability: over 0, up to 1. Absent:
+             *     it is none.
+             */
+            problem_from?: number | null;
         };
         /**
          * @description One CIMD client observed holding tokens in this tenant.
@@ -11353,6 +11368,47 @@ export interface components {
          * @enum {string}
          */
         ClassifierProtocol: "guardrail_check" | "openai_moderations" | "lakera_guard" | "azure_prompt_shields" | "google_model_armor" | "aws_bedrock_guardrails";
+        /** @description A service that scores a text. */
+        ClassifierSettings: {
+            /**
+             * @description The project the stored credential names, when it names one (not a
+             *     secret: shown so a new key can be entered with it).
+             */
+            credential_project_id?: string | null;
+            /** @description The hosted classifier's credential, never its value. */
+            credential_state: components["schemas"]["DetectorCredentialState"];
+            /**
+             * Format: int64
+             * @description How many parts of a user message are read, for a classifier that reads a
+             *     text in parts.
+             */
+            max_windows: number;
+            /**
+             * Format: int64
+             * @description The same for a page, a tool result or an agent's content.
+             */
+            max_windows_content: number;
+            /** @description The model it is asked for by name; `null` lets the address decide. */
+            model: string | null;
+            /**
+             * Format: float
+             * @description The score from which a text is a problem. `null` for a hosted classifier,
+             *     which decides by the policy set at its vendor.
+             */
+            problem_from: number | null;
+            protocol: components["schemas"]["ClassifierProtocol"] | null;
+            /**
+             * Format: int64
+             * @description The longest a scan waits for it, in milliseconds.
+             */
+            timeout_ms: number;
+            /**
+             * @description This version cannot ask it: every check that does fails, and its
+             *     on-error decides, until the detector is saved again.
+             */
+            unreadable: boolean;
+            url: string;
+        };
         /**
          * @description Payload returned by `POST /authorize/preview`.
          *
@@ -12364,6 +12420,42 @@ export interface components {
             /** Format: int32 */
             ttl_seconds?: number | null;
         };
+        /** @description A new classifier. */
+        CreateClassifier: {
+            /**
+             * @description A hosted classifier's credential, write-only (Lakera `{api_key,
+             *     project_id?}`, Azure and Bedrock `{api_key}`, Model Armor
+             *     `{service_account_json}`).
+             */
+            credential?: unknown;
+            /**
+             * Format: int32
+             * @description Default 6.
+             */
+            max_windows?: number | null;
+            /**
+             * Format: int32
+             * @description Default 32.
+             */
+            max_windows_content?: number | null;
+            /** @description Not for a hosted classifier. */
+            model?: string | null;
+            /**
+             * Format: float
+             * @description The score from which a text is a problem: over 0, up to 1; a lower one
+             *     finds more, and makes more mistakes. Default 0.9. Not for a hosted
+             *     classifier.
+             */
+            problem_from?: number | null;
+            /** @description Default `guardrail_check`. */
+            protocol?: components["schemas"]["ClassifierProtocol"];
+            /**
+             * Format: int32
+             * @description Default 2000.
+             */
+            timeout_ms?: number | null;
+            url: string;
+        };
         CreateDestinationListRequest: {
             description?: string;
             /**
@@ -12381,37 +12473,14 @@ export interface components {
             name: string;
         };
         /**
-         * @description Body for `POST /api/v1/admin/detectors`. The tenant's first detector becomes
-         *     its default.
+         * @description Body for `POST /api/v1/admin/detectors`: `classifier` or `question`, and only
+         *     one of them. It reads nothing until a guardrail profile names it.
          */
         CreateDetectorRequest: {
-            /**
-             * @description A hosted detector's credential, write-only (Lakera `{api_key,
-             *     project_id?}`, Azure and Bedrock `{api_key}`, Model Armor
-             *     `{service_account_json}`).
-             */
-            credential?: unknown;
-            /**
-             * Format: int32
-             * @description Default 6.
-             */
-            max_windows?: number | null;
-            /**
-             * Format: int32
-             * @description Default 32.
-             */
-            max_windows_content?: number | null;
-            /** @description Not for a hosted detector. */
-            model?: string | null;
+            classifier?: components["schemas"]["CreateClassifier"] | null;
+            /** @description Unique in the organisation. */
             name: string;
-            /** @description Default `guardrail_check`. */
-            protocol?: components["schemas"]["ClassifierProtocol"];
-            /**
-             * Format: int32
-             * @description Default 2000.
-             */
-            timeout_ms?: number | null;
-            url: string;
+            question?: components["schemas"]["QuestionBody"] | null;
         };
         CreateEdgeNodeRequest: {
             endpoint?: string | null;
@@ -13275,25 +13344,27 @@ export interface components {
             platform?: components["schemas"]["PlatformStorage"] | null;
             tools_dedup?: components["schemas"]["ToolsDedupStats"] | null;
         };
-        /** @description What an expert asked of the model in one call, and what it found. */
-        DecisionExpert: {
-            /** @description Its name. */
-            expert: string;
-            /** Format: uuid */
-            expert_id: string;
+        /** @description Who asked the model in one call, and what came of it. */
+        DecisionAsker: {
+            /** @description The answer that decided; `null` when nothing was read. */
+            answer: string | null;
+            by: components["schemas"]["AskedBy"];
             /**
              * Format: float
-             * @description The expert's limit then.
+             * @description Its limit then.
              */
-            flag_from: number;
-            /** @description Where what it read came from: a guardrail check's place, or `session`. */
-            place: string;
+            flag_from: number | null;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /** @description Where what it read came from; `null` for an expert, which reads the session. */
+            place: string | null;
             /**
              * Format: float
-             * @description The probability of the answers that count.
+             * @description Its probability.
              */
             probability: number | null;
-            result: components["schemas"]["ExpertVerdict"];
+            result: components["schemas"]["DetectorVerdict"];
             /** @description The tool, for a tool call. */
             tool: string | null;
         };
@@ -13421,65 +13492,216 @@ export interface components {
          * @enum {string}
          */
         DestinationMode: "allow" | "block";
+        /** @description Numbers of requests, each with the requests it counts. */
+        DetectorCounts: {
+            /**
+             * Format: int64
+             * @description Of these, those in which a finding was refused, replaced or masked.
+             */
+            blocked: number;
+            blocked_drill_down: components["schemas"]["DrillDown"];
+            /**
+             * Format: int64
+             * @description Requests with a finding.
+             */
+            found: number;
+            found_drill_down: components["schemas"]["DrillDown"];
+            /**
+             * Format: int64
+             * @description Requests in which something could not be checked.
+             */
+            not_checked: number;
+            not_checked_drill_down: components["schemas"]["DrillDown"];
+        };
         /**
-         * @description Whether a hosted detector's credential is stored, and whether it can be used
-         *     for the address the detector has.
+         * @description Whether a hosted classifier's credential is stored, and whether it can be used
+         *     for the address the classifier has.
          * @enum {string}
          */
         DetectorCredentialState: "absent" | "set" | "other_endpoint" | "unreadable";
-        /** @description A detector of the tenant. */
+        /**
+         * @description What a [`DetectorResult`] is of. The names are stored: append only.
+         * @enum {string}
+         */
+        DetectorKind: "classifier" | "question" | "pii";
+        /** @description In how many requests one detector could not read something for one reason. */
+        DetectorNotChecked: {
+            cause: string;
+            /** Format: int64 */
+            requests: number;
+        };
+        /** @description A detector of the tenant: `classifier` or `question` holds what it is. */
         DetectorResponse: {
-            /**
-             * @description The project the stored credential names, when it names one (not a
-             *     secret: shown so a new key can be entered with it).
-             */
-            credential_project_id?: string | null;
-            /** @description The hosted detector's credential, never its value. */
-            credential_state: components["schemas"]["DetectorCredentialState"];
+            classifier: components["schemas"]["ClassifierSettings"] | null;
             /** Format: uuid */
             id: string;
-            /** @description The detector of every guardrail check that picks none. */
-            is_guardrail_default: boolean;
             /**
-             * Format: int64
-             * @description How many parts of a user message are read, for a detector that reads a
-             *     text in parts.
+             * @description `classifier` or `question`. The built-in search for personal information
+             *     is on every profile and is not listed here.
              */
-            max_windows: number;
-            /**
-             * Format: int64
-             * @description The same for a page, a tool result or an agent's content.
-             */
-            max_windows_content: number;
-            /** @description The model it is asked for by name; `null` lets the address decide. */
-            model: string | null;
+            kind: components["schemas"]["DetectorKind"];
             name: string;
-            protocol: components["schemas"]["ClassifierProtocol"] | null;
-            /**
-             * Format: int64
-             * @description The longest a scan waits for it, in milliseconds.
-             */
-            timeout_ms: number;
-            /**
-             * @description This version cannot ask it: every check that does fails, and its
-             *     on-error decides, until the detector is saved again.
-             */
-            unreadable: boolean;
-            url: string;
-            /**
-             * @description What asks it by name. The checks that ask it as the default are not
-             *     here.
-             */
+            question: components["schemas"]["QuestionSettings"] | null;
+            /** @description The guardrail profiles that name it, the Default first. */
             used_by: components["schemas"]["DetectorUse"][];
         };
-        /** @description A guardrail profile picked a detector for a check of prompt injection. */
+        /**
+         * @description What one detector said of one text or tool call, or of several it says the
+         *     same of (`times`).
+         */
+        DetectorResultEntry: {
+            /**
+             * @description What became of what was read: `passed`, `recorded`, `refused`, `replaced`,
+             *     `not_checked`; `repeated` or `replaced_again` for a finding an earlier
+             *     request reports.
+             */
+            action: string;
+            /**
+             * @description The answer to a question that decided, in its own words; `null` for any
+             *     other detector, and when nothing was read.
+             */
+            answer: string | null;
+            category: components["schemas"]["GuardrailCategory"] | null;
+            /** Format: date-time */
+            decision_at: string | null;
+            /**
+             * Format: uuid
+             * @description The Audit Log's row of the call to a decision model, and when it was made:
+             *     an earlier one for an answer that was remembered. `null` when none was made.
+             */
+            decision_request_id: string | null;
+            /** @description The detector's name then. */
+            detector: string;
+            /** Format: uuid */
+            detector_id: string;
+            detector_kind: components["schemas"]["DetectorKind"];
+            /** Format: int32 */
+            duration_ms: number | null;
+            finding: components["schemas"]["Signal"] | null;
+            /**
+             * Format: float
+             * @description The limit it was held against; `null` for a hosted classifier, which
+             *     decides by itself, and when nothing was read.
+             */
+            flag_from: number | null;
+            /**
+             * Format: int32
+             * @description Its number among what the detector read there; of a tool call, among the
+             *     calls of the answer.
+             */
+            item: number;
+            /**
+             * @description The Audit Log's kind of that request (`llm`, `mcp`, `a2a`); `null` when
+             *     its row is no longer there.
+             */
+            kind: string | null;
+            /** @description The name the model gave itself. */
+            model: string | null;
+            /** @description The model that was asked, by its alias. */
+            model_alias: string | null;
+            /**
+             * @description Why it was not checked: `timeout`, `failed`, `no_model`, `no_access`,
+             *     `rate_limited`, `over_budget`, `too_long`, `too_many`, `busy`,
+             *     `incomplete`, `no_request` or `settings`.
+             */
+            not_checked_because: string | null;
+            /** @description What it read: a `check` of a guardrail profile. */
+            place: string;
+            /**
+             * @description Of a question, the digest of what was asked: the scores of two are not
+             *     comparable.
+             */
+            question_digest: string | null;
+            /**
+             * Format: uuid
+             * @description The request in which it was read.
+             */
+            request_id: string;
+            result: components["schemas"]["DetectorVerdict"];
+            /**
+             * Format: float
+             * @description The probability of that answer, or a classifier's score.
+             */
+            score: number | null;
+            /** Format: uuid */
+            session_id: string | null;
+            /** @description How the session began. */
+            session_title: string | null;
+            /**
+             * Format: int32
+             * @description How many texts it is about.
+             */
+            times: number;
+            /** Format: date-time */
+            timestamp: string;
+            tool: string | null;
+            /** @description Of a tool call, its id on the wire when the protocol gives one. */
+            tool_use_id: string | null;
+            user_email: string | null;
+            workspace: string | null;
+            /** Format: uuid */
+            workspace_id: string;
+        };
+        /**
+         * @description What a list is narrowed to.
+         * @enum {string}
+         */
+        DetectorResultIs: "flagged" | "blocked" | "clean" | "checked" | "not_checked";
+        /**
+         * @description The order of a list.
+         * @enum {string}
+         */
+        DetectorResultSort: "newest" | "worst";
+        DetectorResultsSummary: {
+            /** @description One for each detector that read something, those that found most first. */
+            detectors: components["schemas"]["DetectorSummary"][];
+            /** @description Whichever detector it was: a request that two found something in counts once. */
+            total: components["schemas"]["DetectorCounts"];
+        };
+        /** @description What one detector did in the window. */
+        DetectorSummary: {
+            /**
+             * Format: int64
+             * @description Of these, those in which a finding was refused, replaced or masked.
+             */
+            blocked: number;
+            blocked_drill_down: components["schemas"]["DrillDown"];
+            /**
+             * Format: int64
+             * @description Requests with a finding.
+             */
+            found: number;
+            found_drill_down: components["schemas"]["DrillDown"];
+            /**
+             * Format: int64
+             * @description Requests in which something could not be checked.
+             */
+            not_checked: number;
+            not_checked_drill_down: components["schemas"]["DrillDown"];
+        } & {
+            /** @description Why it could not check, the most frequent first. */
+            causes: components["schemas"]["DetectorNotChecked"][];
+            /** @description Its latest name. */
+            detector: string;
+            /** Format: uuid */
+            detector_id: string;
+            detector_kind: components["schemas"]["DetectorKind"];
+        };
+        /** @description A check of a guardrail profile that names a detector. */
         DetectorUse: {
-            /** @description Where the text the check reads comes from. */
+            /** @description Where the text the check reads comes from: `user_messages`… */
             check: string;
+            /** @description `off`, `observe` or `enforce`; `null`: the Default profile's. */
+            mode: string | null;
             /** Format: uuid */
             profile_id: string;
             profile_name: string;
         };
+        /**
+         * @description What came of one reading.
+         * @enum {string}
+         */
+        DetectorVerdict: "flagged" | "clean" | "not_checked";
         DeviceAuthorizationRequest: {
             /** @description Must be [`CLI_CLIENT_ID`]. */
             client_id: string;
@@ -13661,6 +13883,13 @@ export interface components {
         DiscoveredModel: {
             /** Format: int64 */
             context_window?: number | null;
+            /**
+             * @description The server says this model only answers questions with probabilities, and
+             *     serves it at `/v1/systemone`. `false`: it says what the model puts out, and
+             *     that is something else, or a decision served at an address it does not name.
+             *     Absent: it says nothing.
+             */
+            decision_model?: boolean | null;
             id: string;
             /** Format: int64 */
             max_output_tokens?: number | null;
@@ -14969,40 +15198,6 @@ export interface components {
             /** Format: uuid */
             tenant: string;
         };
-        /** @description The numbers of one expert with one model. */
-        ExpertCounts: {
-            /**
-             * Format: int64
-             * @description Texts and tool calls with an answer, each once: one that comes back in a
-             *     later request with a finding already reported is not counted again.
-             */
-            checked: number;
-            /** @description Its latest name. */
-            expert: string;
-            /** Format: uuid */
-            expert_id: string;
-            /** Format: int64 */
-            flagged: number;
-            /** Format: date-time */
-            last_at: string;
-            /**
-             * Format: double
-             * @description Milliseconds half, and 95 in 100, of the answers took at most.
-             */
-            median_ms: number | null;
-            /** @description The model it asked, by its alias; `null` when it had none. */
-            model_alias: string | null;
-            /**
-             * Format: int64
-             * @description Those it could not check. In no rate.
-             */
-            not_checked: number;
-            /** Format: double */
-            p95_ms: number | null;
-        } & {
-            /** @description Why the expert could not check, with any model, the most frequent first. */
-            causes: components["schemas"]["ExpertNotChecked"][];
-        };
         ExpertDashboardEntry: {
             alert_counts: components["schemas"]["AlertCounts"];
             axis: string;
@@ -15053,70 +15248,45 @@ export interface components {
         ExpertMemoryResponse: {
             memory: string;
         };
-        /** @description How many texts and tool calls one expert could not check for one reason. */
-        ExpertNotChecked: {
-            cause: string;
-            /** Format: int64 */
-            count: number;
-        };
         /** @description What an expert asks. */
         ExpertQuestion: {
             answer: components["schemas"]["Answers"] | null;
             /** @description The model it asks: its own, else the default; `null` when there is neither. */
             asks: string | null;
-            /** Format: float */
-            flag_from: number;
             instructions: string;
             /** @description How serious what it finds is. */
             level: components["schemas"]["FindingLevel"];
             /** Format: int32 */
-            max_bytes: number | null;
-            /** @description Its own model; `null`: the organisation's default. */
+            max_bytes: number;
+            /** @description Its own model; `null`: the experts' default. */
             model: string | null;
             /**
              * @description It has no model it can ask: none is chosen, or no enabled route of the
              *     Agent workspace serves it as a decision model. Nothing is read until it has.
              */
             needs_model: boolean;
-            reads: components["schemas"]["ExpertReads"][];
         };
-        /** @description What an expert asks, replaced whole. */
+        /** @description What an expert asks about each finished session, replaced whole. */
         ExpertQuestionSettings: {
-            /** @description How it is answered, and which answers are a finding. */
+            /** @description How it is answered, and from which probability each answer is a problem. */
             answer: components["schemas"]["Answers"];
-            /**
-             * Format: float
-             * @description The probability from which the answer is a finding: over 0, up to 1.
-             */
-            flag_from: number;
             /** @description What the model is asked, in plain words. */
             instructions: string;
             /** @description How serious what it finds is. Default `minor`. */
             level?: components["schemas"]["FindingLevel"];
             /**
              * Format: int32
-             * @description For `session` alone: the most of a session that is sent, in bytes, 1,024
-             *     to 1,048,576. The middle of a longer one is left out. Default 32,768. No
-             *     more than the model reads: some drop the rest and say nothing of it.
+             * @description The most of a session that is sent, in bytes, 1,024 to 1,048,576. The
+             *     middle of a longer one is left out. Default 32,768. No more than the model
+             *     reads: some drop the rest and say nothing of it.
              */
             max_bytes?: number | null;
             /**
              * @description The decision model it asks, by an alias the Agent workspace may use;
-             *     absent or `null`: the organisation's default.
+             *     absent or `null`: the experts' default.
              */
             model?: string | null;
-            /**
-             * @description `session` alone, `tool_calls` alone, or one or more kinds of text. An
-             *     expert that reads sessions stays one, and the reverse.
-             */
-            reads: components["schemas"]["ExpertReads"][];
         };
-        /**
-         * @description What an expert reads. `session` and `tool_calls` stand alone; the others are
-         *     texts, and one expert can read several of them.
-         * @enum {string}
-         */
-        ExpertReads: "session" | "tool_calls" | "user_messages" | "client_tool_results" | "mcp_results" | "web_pages" | "agent_content";
         ExpertResponse: {
             axis: string;
             color?: string | null;
@@ -15148,96 +15318,17 @@ export interface components {
             /** @description The profiles that use it. While one does, it cannot be deleted or switched off. */
             used_by: components["schemas"]["ExpertUse"][];
         };
-        /** @description What one expert said of one text or tool call. */
-        ExpertResultEntry: {
-            /**
-             * @description What became of what was read: `passed`, `recorded`, `refused`, `replaced`
-             *     or `not_checked`.
-             */
-            action: string;
-            /** Format: date-time */
-            decision_at: string | null;
-            /**
-             * Format: uuid
-             * @description The Audit Log's row of the call to the model, and when it was made: an
-             *     earlier one for an answer that was remembered. `null` when none was made.
-             */
-            decision_request_id: string | null;
-            /** Format: int32 */
-            duration_ms: number | null;
-            /** @description The expert's name then. */
-            expert: string;
-            /** Format: uuid */
-            expert_id: string;
-            /**
-             * Format: float
-             * @description The expert's limit then.
-             */
-            flag_from: number;
-            /**
-             * Format: int32
-             * @description Its number among what the expert read there; of a tool call, among the
-             *     calls of the answer.
-             */
-            item: number;
-            /**
-             * @description The Audit Log's kind of that request (`llm`, `mcp`, `a2a`); `null` when
-             *     its row is no longer there.
-             */
-            kind: string | null;
-            /** @description The name the model gave itself. */
-            model: string | null;
-            /** @description The model that was asked, by its alias. */
-            model_alias: string | null;
-            /**
-             * @description Why it was not checked: `timeout`, `failed`, `no_model`, `no_access`,
-             *     `rate_limited`, `over_budget`, `too_long`, `too_many`, `busy`,
-             *     `incomplete`, `no_request` or `settings`.
-             */
-            not_checked_because: string | null;
-            /** @description What it read: a place of `reads` of an expert. */
-            place: string;
-            /**
-             * Format: float
-             * @description The probability of the answers that count.
-             */
-            probability: number | null;
-            /** @description The digest of what was asked: the probabilities of two are not comparable. */
-            question_digest: string;
-            /**
-             * Format: uuid
-             * @description The request in which it was read.
-             */
-            request_id: string;
-            result: components["schemas"]["ExpertVerdict"];
-            /** Format: uuid */
-            session_id: string | null;
-            /** @description How the session began. */
-            session_title: string | null;
-            /** Format: date-time */
-            timestamp: string;
-            tool: string | null;
-            /** @description Of a tool call, its id on the wire when the protocol gives one. */
-            tool_use_id: string | null;
-            user_email: string | null;
-            workspace: string | null;
-            /** Format: uuid */
-            workspace_id: string;
-        };
         /**
-         * @description What a list is narrowed to: one result, or any that is an answer.
+         * @description What a list of sessions is narrowed to: what an expert that asks a question
+         *     answered of them.
          * @enum {string}
          */
         ExpertResultIs: "flagged" | "clean" | "checked" | "not_checked";
-        ExpertResultsSummary: {
-            /** @description One for each expert and model, at most 100, those that flagged most first. */
-            experts: components["schemas"]["ExpertCounts"][];
-        };
         /** @description The organisation's default models, and whether anything reads finished sessions. */
         ExpertSettings: {
             /**
-             * @description The decision model of an expert that names none; `null`: such an expert
-             *     needs a model.
+             * @description The decision model of an expert that asks a question and names none;
+             *     `null`: such an expert needs a model. The guardrail has a default of its own.
              */
             default_decision_model: string | null;
             /**
@@ -15252,66 +15343,15 @@ export interface components {
              *     more. `false` when none is chosen.
              */
             default_unusable: boolean;
-            /**
-             * @description The agent is on (`agent_enabled`). Off, no expert reads a finished
-             *     session; those that read while a request passes are not concerned.
-             */
+            /** @description The agent is on (`agent_enabled`). Off, no expert reads anything. */
             reads_sessions: boolean;
         };
-        /** @description The numbers of one expert with one model in a window. */
-        ExpertTally: {
-            /**
-             * Format: int64
-             * @description Texts and tool calls with an answer, each once: one that comes back in a
-             *     later request with a finding already reported is not counted again.
-             */
-            checked: number;
-            /** @description Its latest name. */
-            expert: string;
-            /** Format: uuid */
-            expert_id: string;
-            /** Format: int64 */
-            flagged: number;
-            /** Format: date-time */
-            last_at: string;
-            /**
-             * Format: double
-             * @description Milliseconds half, and 95 in 100, of the answers took at most.
-             */
-            median_ms: number | null;
-            /** @description The model it asked, by its alias; `null` when it had none. */
-            model_alias: string | null;
-            /**
-             * Format: int64
-             * @description Those it could not check. In no rate.
-             */
-            not_checked: number;
-            /** Format: double */
-            p95_ms: number | null;
-        };
-        /** @description One place an expert runs. */
+        /** @description An expert profile that runs an expert. */
         ExpertUse: {
-            /** @description Where the text it reads comes from. */
-            check: components["schemas"]["ExpertReads"];
-            /** @description `observe` or `enforce`. */
-            mode: string;
             /** Format: uuid */
             profile_id: string;
             profile_name: string;
-            /** @enum {string} */
-            type: "guardrail_check";
-        } | {
-            /** Format: uuid */
-            profile_id: string;
-            profile_name: string;
-            /** @enum {string} */
-            type: "expert_profile";
         };
-        /**
-         * @description What came of one reading.
-         * @enum {string}
-         */
-        ExpertVerdict: "flagged" | "clean" | "not_checked";
         ExpiringKeyEntry: {
             /** Format: int32 */
             days_remaining: number;
@@ -15722,6 +15762,8 @@ export interface components {
         Filler: "admin" | "user" | "client";
         /** @description One thing that was found, and where. */
         Finding: {
+            /** @description The answer to a question that is the problem, in the question's own words. */
+            answer: string | null;
             /** Format: date-time */
             at: string | null;
             /** @description Refused, replaced or masked; else only recorded. */
@@ -15737,9 +15779,9 @@ export interface components {
             name: string | null;
             /** @description What the expert or the administrator wrote. */
             note: string | null;
-            /** @description Where in it: a place of `reads` of an expert, or `tool_descriptions`. */
+            /** @description Where in it: a `check` of the guardrail profile. */
             place: string | null;
-            /** @description Why a text that could not be read was withheld; of an expert, `not_read` for a member. */
+            /** @description Why a text that could not be read was withheld; `not_read` for a member. */
             reason: string | null;
             /**
              * Format: uuid
@@ -15748,7 +15790,7 @@ export interface components {
             request_id: string | null;
             /**
              * Format: float
-             * @description An expert's score, and the limit it was held against.
+             * @description The score, and the limit it was held against.
              */
             score: number | null;
             /**
@@ -15761,23 +15803,20 @@ export interface components {
             /** @description The tools it is about. */
             tools: string[];
         };
-        /** @description Sessions by the most serious thing found in each: every session counts once. */
+        /**
+         * @description Finished sessions by the most serious thing the experts found in each: every
+         *     session counts once.
+         */
         FindingCounts: {
             /** Format: int64 */
-            major_blocked: number;
+            major: number;
             /** Format: int64 */
-            major_observed: number;
-            /** Format: int64 */
-            minor_blocked: number;
-            /** Format: int64 */
-            minor_observed: number;
+            minor: number;
         };
         /** @description The Sessions list of each of `FindingCounts`' figures. */
         FindingDrillDowns: {
-            major_blocked: components["schemas"]["DrillDown"];
-            major_observed: components["schemas"]["DrillDown"];
-            minor_blocked: components["schemas"]["DrillDown"];
-            minor_observed: components["schemas"]["DrillDown"];
+            major: components["schemas"]["DrillDown"];
+            minor: components["schemas"]["DrillDown"];
         };
         /**
          * @description How serious a finding is. The names are stored: append only.
@@ -15802,24 +15841,19 @@ export interface components {
          * @enum {string}
          */
         FoundBy: "expert" | "guardrail" | "tool_policy" | "admin";
-        /** @description A session in which experts found something, or a request that belongs to none. */
+        /** @description A finished session in which experts found something. */
         FoundByExperts: {
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description The session's last activity.
+             */
             at: string;
             /** @description The worst the experts found in it. */
             finding: components["schemas"]["Signal"];
-            /**
-             * @description What they found, the worst first; one line for an expert and a place, with
-             *     its latest request.
-             */
+            /** @description What they found, the worst first. */
             findings: components["schemas"]["Finding"][];
-            /**
-             * Format: uuid
-             * @description The request, when there is no session.
-             */
-            request_id: string | null;
             /** Format: uuid */
-            session_id: string | null;
+            session_id: string;
             /** @description How the session began. */
             title: string | null;
             user_email: string | null;
@@ -15953,7 +15987,7 @@ export interface components {
             name: string;
         };
         /**
-         * @description What the inline injection guardrail did with a flagged verdict.
+         * @description What the guardrail did with what a detector found.
          * @enum {string}
          */
         GuardrailAction: "flag" | "block";
@@ -15962,78 +15996,60 @@ export interface components {
          * @enum {string}
          */
         GuardrailCategory: "prompt_injection" | "jailbreak" | "pii" | "policy";
-        /** @description The change of one check. */
+        /**
+         * @description The change of one detector on one text. A detector is added to a text by
+         *     giving it a value there, and removed by setting every value to `null`.
+         */
         GuardrailCheckPatch: {
             check: components["schemas"]["Checkpoint"];
             kind: components["schemas"]["CheckKind"];
+            level?: components["schemas"]["FindingLevel"] | null;
             /**
              * @description On the Default profile only: hold every other profile, and a workspace
              *     turned Off, to at least this check. The check must be on.
              */
             locked?: boolean | null;
             mode?: components["schemas"]["CheckMode"] | null;
+            notify?: boolean | null;
             on_error?: components["schemas"]["GuardrailFailMode"] | null;
-            /**
-             * @description The detectors the check asks. This version takes one: one step, `1`, with
-             *     one detector. `null` or an empty list: no pick of its own. Only for
-             *     `injection`.
-             */
-            steps?: components["schemas"]["GuardrailCheckStep"][] | null;
-        };
-        /** @description One detector a check asks. */
-        GuardrailCheckStep: {
-            /**
-             * Format: float
-             * @description A score under this is clean. Not taken by this version: `null`.
-             */
-            clean_below?: number | null;
-            /** Format: uuid */
-            detector_id: string;
-            /**
-             * Format: int32
-             * @description When it is asked. This version runs one step, `1`, with one detector.
-             */
-            step?: number;
+            /** @description Only for a classifier on `web_pages`. */
+            spotlight?: boolean | null;
         };
         /**
-         * @description One check of a profile. `null` is "no value of its own": a Layered profile
-         *     follows the Default, any other takes the built-in value.
+         * @description One detector on one text. Of the profile's own values, `null` is "no value of
+         *     its own": a Layered profile follows the Default, any other takes the
+         *     built-in value.
          */
         GuardrailCheckView: {
             /** @description Where the text comes from. */
             check: components["schemas"]["Checkpoint"];
+            /** @description The detector's name; `null` for `pii`. */
+            detector: string | null;
             /** @description What the gateway runs, the lock included. */
             effective: components["schemas"]["Check"];
-            /**
-             * @description Who is asked: the Default's choice while it locks the check. Empty: the
-             *     organisation's default detector.
-             */
-            effective_steps: components["schemas"]["GuardrailCheckStep"][];
-            /** @description The expert's name; `null` for the gateway's own checks. */
-            expert: string | null;
             floor: components["schemas"]["Check"] | null;
-            /** @description What `null` comes to here, locks aside. */
+            /** @description What each `null` comes to here, locks aside. */
             inherited: components["schemas"]["Check"];
             /**
-             * @description What `null` comes to here, locks aside; empty: the organisation's
-             *     default detector.
-             */
-            inherited_steps: components["schemas"]["GuardrailCheckStep"][];
-            /**
-             * @description What is looked for: `injection`, `pii`, or `expert:<id>`, what an expert
-             *     is asked (`/api/v1/admin/experts`).
+             * @description What reads it: `pii`, or `classifier:<id>` and `question:<id>` for a
+             *     detector of the organisation (`/api/v1/admin/detectors`).
              */
             kind: components["schemas"]["CheckKind"];
+            level: components["schemas"]["FindingLevel"] | null;
             /** @description The Default profile locks this check: no profile goes below its values. */
             locked: boolean;
             mode: components["schemas"]["CheckMode"] | null;
+            /**
+             * @description The administrators are told of a finding, at most once a day for each
+             *     detector.
+             */
+            notify: boolean | null;
             on_error: components["schemas"]["GuardrailFailMode"] | null;
             /**
-             * @description The detectors this profile picks for the check; `null` when it picks
-             *     none. Only `injection` has any: `pii` has its own detector, and an expert
-             *     asks its model.
+             * @description The model is told that the text is a web page. Only a classifier on
+             *     `web_pages`: `null` anywhere else.
              */
-            steps: components["schemas"]["GuardrailCheckStep"][] | null;
+            spotlight: boolean | null;
         };
         /**
          * @description How a detector failure (timeout / transport / parse error) is handled. The
@@ -16042,32 +16058,16 @@ export interface components {
          */
         GuardrailFailMode: "open" | "closed";
         /**
-         * @description What the tenant's guardrail does whichever profile a workspace has and
-         *     whichever detector reads: two switches of `system_settings.guardrail`. The
-         *     other keys of that row hold the default detector for the previous release;
-         *     nothing here reads them.
-         */
-        GuardrailFlags: {
-            /**
-             * @description Emit a daily notification when verdicts are flagged in observe mode.
-             *     Tenant-wide (the alert producer is leader-elected and tenant-scoped), not
-             *     per-profile.
-             */
-            notify_on_detection?: boolean;
-            /** @description Wrap each fetched tool-result in spotlight datamarking delimiters. */
-            spotlight?: boolean;
-        };
-        /**
          * @description Response for `GET /api/v1/admin/profiles/{id}/guardrail`: what the profile
-         *     does at each check, and what each check is read with.
+         *     does with each text.
          */
         GuardrailPolicyResponse: {
             /**
-             * @description Every check the gateway runs, in display order: its own, then each
-             *     enabled expert that reads while a request passes, at each place it reads.
+             * @description The built-in search for personal information on each text it can read, then,
+             *     by name, each detector on each text where this profile has it, or takes it
+             *     from the Default. A detector that is not here for a text does not read it.
              */
             checks: components["schemas"]["GuardrailCheckView"][];
-            injection: components["schemas"]["InjectionSettingsView"];
             pii: components["schemas"]["PiiSettingsView"];
             /**
              * @description Those of `pii_entity_types` that the `tool_arguments` check looks for. It
@@ -16079,6 +16079,19 @@ export interface components {
              *     the options the UI offers in the PII entity allowlist. Server-owned.
              */
             pii_entity_types: string[];
+        };
+        /** @description What the guardrail has for the whole organisation. */
+        GuardrailSettingsResponse: {
+            /**
+             * @description The decision model of a question that names none; `null`: such a question
+             *     needs a model. The experts have a default of their own.
+             */
+            default_decision_model: string | null;
+            /**
+             * @description No enabled route of the Agent workspace serves it as a decision model any
+             *     more. `false` when none is chosen.
+             */
+            default_unusable: boolean;
         };
         /**
          * @description One guardrail classifier finding on a fetched/searched web tool-result,
@@ -16125,9 +16138,10 @@ export interface components {
              *     `Some`).
              */
             error?: string | null;
-            /** @description Which of the organisation's experts read it, by the name it had then. `None` on every other check. */
+            /** @description Which of the organisation's questions read it, by the name it had then. `None` on every other check. */
             expert?: string | null;
             found_at?: components["schemas"]["FoundAt"] | null;
+            level?: components["schemas"]["FindingLevel"] | null;
             /** @description Stable step name shown in the trace (`guardrail:classifier`). */
             name: string;
             /** @description What the guardrail did with the finding. */
@@ -16253,26 +16267,6 @@ export interface components {
             scope: string;
             /** @description Transform or policy name (e.g. "secure_coding_guardrails", "tool_policy"). */
             transform: string;
-        };
-        InjectionSettingsPatch: {
-            /** Format: float */
-            threshold?: number | null;
-        };
-        /** @description The sensitivity of the prompt-injection checks. */
-        InjectionSettingsView: {
-            /**
-             * Format: float
-             * @description What the gateway uses. While the Default locks an injection check it is
-             *     never above the Default's.
-             */
-            effective_threshold: number;
-            /** Format: float */
-            inherited_threshold: number;
-            /**
-             * Format: float
-             * @description This profile's own threshold (0 to 1; a lower one finds more).
-             */
-            threshold: number | null;
         };
         /** @description `server.json` `Input`. */
         Input: {
@@ -18248,6 +18242,8 @@ export interface components {
             /** Format: int32 */
             max_output_tokens?: number | null;
             model_type?: string | null;
+            /** @description The model's own protocol; `null`: it follows its server. */
+            own_api_format?: string | null;
             provider: string;
             rates?: components["schemas"]["Rates"] | null;
             /**
@@ -18293,6 +18289,7 @@ export interface components {
             supports_system_messages?: boolean | null;
             supports_video_input?: boolean | null;
             supports_vision?: boolean | null;
+            /** @description The protocol in force: the model's own, else its server's. */
             upstream_api_format?: string | null;
             upstream_model: string;
             upstream_url?: string | null;
@@ -19026,10 +19023,10 @@ export interface components {
                 zero_completion: boolean;
             } & {
                 /**
-                 * @description The experts that asked, and what each found. Empty for a call no expert
-                 *     made, and always for a portal member.
+                 * @description The detectors, or the expert, that asked, and what each found. Empty for
+                 *     a call that is of neither, and always for a portal member.
                  */
-                experts: components["schemas"]["DecisionExpert"][];
+                askers: components["schemas"]["DecisionAsker"][];
             } & {
                 /** @enum {string} */
                 kind: "decision";
@@ -19598,48 +19595,129 @@ export interface components {
         OffsetPage_DetectorResponse: {
             has_more: boolean;
             items: {
-                /**
-                 * @description The project the stored credential names, when it names one (not a
-                 *     secret: shown so a new key can be entered with it).
-                 */
-                credential_project_id?: string | null;
-                /** @description The hosted detector's credential, never its value. */
-                credential_state: components["schemas"]["DetectorCredentialState"];
+                classifier: components["schemas"]["ClassifierSettings"] | null;
                 /** Format: uuid */
                 id: string;
-                /** @description The detector of every guardrail check that picks none. */
-                is_guardrail_default: boolean;
                 /**
-                 * Format: int64
-                 * @description How many parts of a user message are read, for a detector that reads a
-                 *     text in parts.
+                 * @description `classifier` or `question`. The built-in search for personal information
+                 *     is on every profile and is not listed here.
                  */
-                max_windows: number;
-                /**
-                 * Format: int64
-                 * @description The same for a page, a tool result or an agent's content.
-                 */
-                max_windows_content: number;
-                /** @description The model it is asked for by name; `null` lets the address decide. */
-                model: string | null;
+                kind: components["schemas"]["DetectorKind"];
                 name: string;
-                protocol: components["schemas"]["ClassifierProtocol"] | null;
-                /**
-                 * Format: int64
-                 * @description The longest a scan waits for it, in milliseconds.
-                 */
-                timeout_ms: number;
-                /**
-                 * @description This version cannot ask it: every check that does fails, and its
-                 *     on-error decides, until the detector is saved again.
-                 */
-                unreadable: boolean;
-                url: string;
-                /**
-                 * @description What asks it by name. The checks that ask it as the default are not
-                 *     here.
-                 */
+                question: components["schemas"]["QuestionSettings"] | null;
+                /** @description The guardrail profiles that name it, the Default first. */
                 used_by: components["schemas"]["DetectorUse"][];
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
+        OffsetPage_DetectorResultEntry: {
+            has_more: boolean;
+            items: {
+                /**
+                 * @description What became of what was read: `passed`, `recorded`, `refused`, `replaced`,
+                 *     `not_checked`; `repeated` or `replaced_again` for a finding an earlier
+                 *     request reports.
+                 */
+                action: string;
+                /**
+                 * @description The answer to a question that decided, in its own words; `null` for any
+                 *     other detector, and when nothing was read.
+                 */
+                answer: string | null;
+                category: components["schemas"]["GuardrailCategory"] | null;
+                /** Format: date-time */
+                decision_at: string | null;
+                /**
+                 * Format: uuid
+                 * @description The Audit Log's row of the call to a decision model, and when it was made:
+                 *     an earlier one for an answer that was remembered. `null` when none was made.
+                 */
+                decision_request_id: string | null;
+                /** @description The detector's name then. */
+                detector: string;
+                /** Format: uuid */
+                detector_id: string;
+                detector_kind: components["schemas"]["DetectorKind"];
+                /** Format: int32 */
+                duration_ms: number | null;
+                finding: components["schemas"]["Signal"] | null;
+                /**
+                 * Format: float
+                 * @description The limit it was held against; `null` for a hosted classifier, which
+                 *     decides by itself, and when nothing was read.
+                 */
+                flag_from: number | null;
+                /**
+                 * Format: int32
+                 * @description Its number among what the detector read there; of a tool call, among the
+                 *     calls of the answer.
+                 */
+                item: number;
+                /**
+                 * @description The Audit Log's kind of that request (`llm`, `mcp`, `a2a`); `null` when
+                 *     its row is no longer there.
+                 */
+                kind: string | null;
+                /** @description The name the model gave itself. */
+                model: string | null;
+                /** @description The model that was asked, by its alias. */
+                model_alias: string | null;
+                /**
+                 * @description Why it was not checked: `timeout`, `failed`, `no_model`, `no_access`,
+                 *     `rate_limited`, `over_budget`, `too_long`, `too_many`, `busy`,
+                 *     `incomplete`, `no_request` or `settings`.
+                 */
+                not_checked_because: string | null;
+                /** @description What it read: a `check` of a guardrail profile. */
+                place: string;
+                /**
+                 * @description Of a question, the digest of what was asked: the scores of two are not
+                 *     comparable.
+                 */
+                question_digest: string | null;
+                /**
+                 * Format: uuid
+                 * @description The request in which it was read.
+                 */
+                request_id: string;
+                result: components["schemas"]["DetectorVerdict"];
+                /**
+                 * Format: float
+                 * @description The probability of that answer, or a classifier's score.
+                 */
+                score: number | null;
+                /** Format: uuid */
+                session_id: string | null;
+                /** @description How the session began. */
+                session_title: string | null;
+                /**
+                 * Format: int32
+                 * @description How many texts it is about.
+                 */
+                times: number;
+                /** Format: date-time */
+                timestamp: string;
+                tool: string | null;
+                /** @description Of a tool call, its id on the wire when the protocol gives one. */
+                tool_use_id: string | null;
+                user_email: string | null;
+                workspace: string | null;
+                /** Format: uuid */
+                workspace_id: string;
             }[];
             /** Format: int64 */
             limit: number;
@@ -19724,99 +19802,6 @@ export interface components {
                  * @description Relative share of new sessions (≥ 1).
                  */
                 weight: number;
-            }[];
-            /** Format: int64 */
-            limit: number;
-            /** Format: int64 */
-            offset: number;
-            /**
-             * @description `true` when a text search stopped at its scan budget before it could
-             *     fill the page: more matches may exist past what was scanned, and
-             *     `has_more` says nothing about them — narrow the window or the term.
-             *     Always `false` for a list without a search.
-             */
-            scan_cut: boolean;
-        };
-        /**
-         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
-         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
-         */
-        OffsetPage_ExpertResultEntry: {
-            has_more: boolean;
-            items: {
-                /**
-                 * @description What became of what was read: `passed`, `recorded`, `refused`, `replaced`
-                 *     or `not_checked`.
-                 */
-                action: string;
-                /** Format: date-time */
-                decision_at: string | null;
-                /**
-                 * Format: uuid
-                 * @description The Audit Log's row of the call to the model, and when it was made: an
-                 *     earlier one for an answer that was remembered. `null` when none was made.
-                 */
-                decision_request_id: string | null;
-                /** Format: int32 */
-                duration_ms: number | null;
-                /** @description The expert's name then. */
-                expert: string;
-                /** Format: uuid */
-                expert_id: string;
-                /**
-                 * Format: float
-                 * @description The expert's limit then.
-                 */
-                flag_from: number;
-                /**
-                 * Format: int32
-                 * @description Its number among what the expert read there; of a tool call, among the
-                 *     calls of the answer.
-                 */
-                item: number;
-                /**
-                 * @description The Audit Log's kind of that request (`llm`, `mcp`, `a2a`); `null` when
-                 *     its row is no longer there.
-                 */
-                kind: string | null;
-                /** @description The name the model gave itself. */
-                model: string | null;
-                /** @description The model that was asked, by its alias. */
-                model_alias: string | null;
-                /**
-                 * @description Why it was not checked: `timeout`, `failed`, `no_model`, `no_access`,
-                 *     `rate_limited`, `over_budget`, `too_long`, `too_many`, `busy`,
-                 *     `incomplete`, `no_request` or `settings`.
-                 */
-                not_checked_because: string | null;
-                /** @description What it read: a place of `reads` of an expert. */
-                place: string;
-                /**
-                 * Format: float
-                 * @description The probability of the answers that count.
-                 */
-                probability: number | null;
-                /** @description The digest of what was asked: the probabilities of two are not comparable. */
-                question_digest: string;
-                /**
-                 * Format: uuid
-                 * @description The request in which it was read.
-                 */
-                request_id: string;
-                result: components["schemas"]["ExpertVerdict"];
-                /** Format: uuid */
-                session_id: string | null;
-                /** @description How the session began. */
-                session_title: string | null;
-                /** Format: date-time */
-                timestamp: string;
-                tool: string | null;
-                /** @description Of a tool call, its id on the wire when the protocol gives one. */
-                tool_use_id: string | null;
-                user_email: string | null;
-                workspace: string | null;
-                /** Format: uuid */
-                workspace_id: string;
             }[];
             /** Format: int64 */
             limit: number;
@@ -20081,6 +20066,8 @@ export interface components {
         OffsetPage_Finding: {
             has_more: boolean;
             items: {
+                /** @description The answer to a question that is the problem, in the question's own words. */
+                answer: string | null;
                 /** Format: date-time */
                 at: string | null;
                 /** @description Refused, replaced or masked; else only recorded. */
@@ -20096,9 +20083,9 @@ export interface components {
                 name: string | null;
                 /** @description What the expert or the administrator wrote. */
                 note: string | null;
-                /** @description Where in it: a place of `reads` of an expert, or `tool_descriptions`. */
+                /** @description Where in it: a `check` of the guardrail profile. */
                 place: string | null;
-                /** @description Why a text that could not be read was withheld; of an expert, `not_read` for a member. */
+                /** @description Why a text that could not be read was withheld; `not_read` for a member. */
                 reason: string | null;
                 /**
                  * Format: uuid
@@ -20107,7 +20094,7 @@ export interface components {
                 request_id: string | null;
                 /**
                  * Format: float
-                 * @description An expert's score, and the limit it was held against.
+                 * @description The score, and the limit it was held against.
                  */
                 score: number | null;
                 /**
@@ -20139,22 +20126,17 @@ export interface components {
         OffsetPage_FoundByExperts: {
             has_more: boolean;
             items: {
-                /** Format: date-time */
+                /**
+                 * Format: date-time
+                 * @description The session's last activity.
+                 */
                 at: string;
                 /** @description The worst the experts found in it. */
                 finding: components["schemas"]["Signal"];
-                /**
-                 * @description What they found, the worst first; one line for an expert and a place, with
-                 *     its latest request.
-                 */
+                /** @description What they found, the worst first. */
                 findings: components["schemas"]["Finding"][];
-                /**
-                 * Format: uuid
-                 * @description The request, when there is no session.
-                 */
-                request_id: string | null;
                 /** Format: uuid */
-                session_id: string | null;
+                session_id: string;
                 /** @description How the session began. */
                 title: string | null;
                 user_email: string | null;
@@ -21079,6 +21061,11 @@ export interface components {
         OffsetPage_SessionAnswer: {
             has_more: boolean;
             items: {
+                /**
+                 * @description The answer that decided: of those that are a problem, the nearest to its own
+                 *     limit or the furthest past it. `null` for a session not judged.
+                 */
+                answer: string | null;
                 cause: components["schemas"]["AnswerCause"] | null;
                 /** Format: date-time */
                 decision_at: string | null;
@@ -21094,9 +21081,9 @@ export interface components {
                 expert_id: string;
                 /**
                  * Format: float
-                 * @description The threshold when it was asked.
+                 * @description Its limit when it was asked.
                  */
-                flag_from: number;
+                flag_from: number | null;
                 /** Format: int64 */
                 input_tokens: number | null;
                 /** @description What was asked: it may have been edited since. */
@@ -21109,7 +21096,7 @@ export interface components {
                 model_alias: string;
                 /**
                  * Format: float
-                 * @description The probability of the answers that count.
+                 * @description Its probability.
                  */
                 probability: number | null;
                 /** Format: uuid */
@@ -22522,7 +22509,7 @@ export interface components {
             /** Format: float */
             threshold?: number | null;
         };
-        /** @description How personal information is found and masked. */
+        /** @description How personal information is found and masked, on every text of the profile. */
         PiiSettingsView: {
             /**
              * @description What the gateway uses. While the Default locks a PII check, the Default's
@@ -24051,6 +24038,32 @@ export interface components {
             gateway_replicas: number;
             max_wait?: components["schemas"]["DeploymentMs"] | null;
         };
+        /** @description What a decision model is asked, replaced whole. */
+        QuestionBody: {
+            /** @description How it is answered, and from which probability each answer is a problem. */
+            answer: components["schemas"]["Answers"];
+            /** @description What the model is asked, in plain words. */
+            instructions: string;
+            /**
+             * @description The decision model it asks, by an alias the Agent workspace may use;
+             *     absent or `null`: the guardrail's default.
+             */
+            model?: string | null;
+        };
+        /** @description A question put to a decision model. */
+        QuestionSettings: {
+            answer: components["schemas"]["Answers"] | null;
+            /** @description The model it asks: its own, else the default; `null` when there is neither. */
+            asks: string | null;
+            instructions: string;
+            /** @description Its own model; `null`: the guardrail's default. */
+            model: string | null;
+            /**
+             * @description It has no model it can ask: none is chosen, or no enabled route of the
+             *     Agent workspace serves it as a decision model. Nothing is read until it has.
+             */
+            needs_model: boolean;
+        };
         /** @description One client, and the template it starts on. */
         QuickstartClient: components["schemas"]["ClientProfile"] & {
             default_template?: components["schemas"]["DefaultTemplate"] | null;
@@ -24939,6 +24952,16 @@ export interface components {
         };
         /** @enum {string} */
         Scope: "tool_definitions" | "tool_results" | "tool_calls" | "resource_reads" | "prompt_invocations" | "agent_calls";
+        /** @description One step of a scale. */
+        ScoreLevel: {
+            /**
+             * Format: float
+             * @description This answer is a problem, from this probability: over 0, up to 1. Absent:
+             *     it is none.
+             */
+            problem_from?: number | null;
+            text: string;
+        };
         /** @description One ranked hit from the search backend, post URL-filter chain. */
         SearchHit: {
             /** @description Provider-supplied published-at timestamp if available. */
@@ -25666,6 +25689,11 @@ export interface components {
         };
         /** @description What an expert's question was answered about a session. */
         SessionAnswer: {
+            /**
+             * @description The answer that decided: of those that are a problem, the nearest to its own
+             *     limit or the furthest past it. `null` for a session not judged.
+             */
+            answer: string | null;
             cause: components["schemas"]["AnswerCause"] | null;
             /** Format: date-time */
             decision_at: string | null;
@@ -25681,9 +25709,9 @@ export interface components {
             expert_id: string;
             /**
              * Format: float
-             * @description The threshold when it was asked.
+             * @description Its limit when it was asked.
              */
-            flag_from: number;
+            flag_from: number | null;
             /** Format: int64 */
             input_tokens: number | null;
             /** @description What was asked: it may have been edited since. */
@@ -25696,7 +25724,7 @@ export interface components {
             model_alias: string;
             /**
              * Format: float
-             * @description The probability of the answers that count.
+             * @description Its probability.
              */
             probability: number | null;
             /** Format: uuid */
@@ -25894,6 +25922,7 @@ export interface components {
             blocked?: boolean | null;
             /** Format: date-time */
             end: string;
+            expert_found?: components["schemas"]["LevelFilter"] | null;
             level?: components["schemas"]["LevelFilter"] | null;
             /** Format: date-time */
             start: string;
@@ -28353,6 +28382,8 @@ export interface components {
                 /** Format: int32 */
                 max_output_tokens?: number | null;
                 model_type?: string | null;
+                /** @description The model's own protocol; `null`: it follows its server. */
+                own_api_format?: string | null;
                 provider: string;
                 rates?: components["schemas"]["Rates"] | null;
                 /**
@@ -28398,6 +28429,7 @@ export interface components {
                 supports_system_messages?: boolean | null;
                 supports_video_input?: boolean | null;
                 supports_vision?: boolean | null;
+                /** @description The protocol in force: the model's own, else its server's. */
                 upstream_api_format?: string | null;
                 upstream_model: string;
                 upstream_url?: string | null;
@@ -29420,6 +29452,31 @@ export interface components {
             supports_video_input?: boolean | null;
             supports_vision?: boolean | null;
         };
+        /** @description The change of a classifier. An absent field is unchanged. */
+        UpdateClassifier: {
+            /**
+             * @description Write-only: an object replaces the stored one, `""` removes it, absent or
+             *     `null` keeps it. A new type, or an address on another host, needs it
+             *     again.
+             */
+            credential?: unknown;
+            /** Format: int32 */
+            max_windows?: number | null;
+            /** Format: int32 */
+            max_windows_content?: number | null;
+            /** @description `null` lets the address decide. */
+            model?: string | null;
+            /**
+             * Format: float
+             * @description The score from which a text is a problem: over 0, up to 1. Not for a hosted
+             *     classifier.
+             */
+            problem_from?: number | null;
+            protocol?: components["schemas"]["ClassifierProtocol"] | null;
+            /** Format: int32 */
+            timeout_ms?: number | null;
+            url?: string | null;
+        };
         /**
          * @description `PATCH /api/v1/admin/profiles/{id}/client-access`. Each section absent =
          *     unchanged; a section present replaces it whole.
@@ -29469,25 +29526,15 @@ export interface components {
             handle?: string | null;
             name?: string | null;
         };
-        /** @description Body for `PATCH /api/v1/admin/detectors/{id}`. An absent field is unchanged. */
+        /**
+         * @description Body for `PATCH /api/v1/admin/detectors/{id}`. An absent field is unchanged.
+         *     A classifier stays one, and so does a question.
+         */
         UpdateDetectorRequest: {
-            /**
-             * @description Write-only: an object replaces the stored one, `""` removes it, absent or
-             *     `null` keeps it. A new type, or an address on another host, needs it
-             *     again.
-             */
-            credential?: unknown;
-            /** Format: int32 */
-            max_windows?: number | null;
-            /** Format: int32 */
-            max_windows_content?: number | null;
-            /** @description `null` lets the address decide. */
-            model?: string | null;
+            classifier?: components["schemas"]["UpdateClassifier"] | null;
+            /** @description The export rules that name a question follow its new name. */
             name?: string | null;
-            protocol?: components["schemas"]["ClassifierProtocol"] | null;
-            /** Format: int32 */
-            timeout_ms?: number | null;
-            url?: string | null;
+            question?: components["schemas"]["QuestionBody"] | null;
         };
         UpdateEdgeNodeRequest: {
             /** @description The node's endpoint; an empty string clears it. */
@@ -29586,15 +29633,6 @@ export interface components {
             wire_field?: string | null;
         };
         /**
-         * @description Body for `PATCH /api/v1/admin/settings/guardrail`. An absent field is
-         *     unchanged; an unknown one is refused, so a detector's setting sent here is
-         *     never silently ignored.
-         */
-        UpdateGuardrailFlagsRequest: {
-            notify_on_detection?: boolean | null;
-            spotlight?: boolean | null;
-        };
-        /**
          * @description Body for `PATCH /api/v1/admin/profiles/{id}/guardrail`. A field absent is
          *     unchanged, `null` removes the profile's own value. An unknown field is
          *     refused, so a setting that does not exist is never silently ignored.
@@ -29602,8 +29640,15 @@ export interface components {
         UpdateGuardrailPolicyRequest: {
             /** @description The checks to change, each named once; the others are unchanged. */
             checks?: components["schemas"]["GuardrailCheckPatch"][];
-            injection?: components["schemas"]["InjectionSettingsPatch"] | null;
             pii?: components["schemas"]["PiiSettingsPatch"] | null;
+        };
+        /** @description Body for `PATCH /api/v1/admin/settings/guardrail`. */
+        UpdateGuardrailSettingsRequest: {
+            /**
+             * @description Absent leaves it; `null` clears it. Only a decision model the Agent
+             *     workspace may use.
+             */
+            default_decision_model?: string | null;
         };
         UpdateKeyRequest: {
             budget?: components["schemas"]["KeyBudget"] | null;
@@ -33526,13 +33571,6 @@ export interface operations {
                  */
                 has_blocked?: boolean;
                 /**
-                 * @description When true, restrict to rows whose `badges` carry a `guardrail` event —
-                 *     the injection guardrail found something or could not read all of it. Applies to
-                 *     every kind. Powers the Dashboard Overview's guardrail attention tile
-                 *     click-through.
-                 */
-                has_guardrail?: boolean;
-                /**
                  * @description Requests whose most serious finding is of this level. Every kind. A row
                  *     from before findings had a level matches none.
                  */
@@ -33542,11 +33580,6 @@ export interface operations {
                  *     (`false`).
                  */
                 blocked?: boolean;
-                /**
-                 * @description Requests sent from a sandboxed run (`true`), or every other request
-                 *     (`false`). Every kind.
-                 */
-                sandboxed?: boolean;
                 /** @description Web-side: filter to one dispatch surface. Whitelisted at the handler. */
                 surface?: string;
                 /** @description Web-side: filter to one operation kind. Whitelisted at the handler. */
@@ -33564,8 +33597,10 @@ export interface operations {
                  */
                 task_state?: string;
                 /**
-                 * @description Rows carrying ANY of these badge codes (comma-separated). An unknown
-                 *     code is a 400, never read as no filter. Applies to every `kind`.
+                 * @description Comma-separated badges: `code` for rows that carry it (of several, ANY),
+                 *     `!code` for rows that do not (of several, NONE). `sandbox` is what was sent
+                 *     from a sandboxed run. An unknown code is a 400, never read as no filter.
+                 *     Applies to every `kind`.
                  */
                 badges?: string;
                 /** @description The API key the request authenticated with. Applies to every `kind`. */
@@ -33573,19 +33608,18 @@ export interface operations {
                 /** @description The `ssai run` the request was sent from. Applies to every `kind`. */
                 run_id?: string;
                 /**
-                 * @description The requests in which this expert read something while they passed; with
-                 *     `kind=decision`, the calls to the model it asked, about finished sessions
-                 *     too.
+                 * @description The requests in which this detector of the guardrail read something; with
+                 *     `kind=decision`, the calls it made to a decision model.
                  */
-                expert_id?: string;
+                detector_id?: string;
                 /**
-                 * @description The requests in which an expert (`expert_id`, or any) said this:
-                 *     `flagged`, `clean`, `checked` (either of the two), or `not_checked`,
-                 *     what it could not check. With
-                 *     `kind=decision`, the calls to the model that gave it: an expert that
-                 *     asked nobody has none.
+                 * @description The requests in which a detector (`detector_id`, or any) said this:
+                 *     `flagged`, `blocked` (flagged, and stopped), `clean`, `checked` (`flagged`
+                 *     or `clean`), or `not_checked`, what it could not check. With
+                 *     `kind=decision`, the calls to the model that gave it: a detector that asked
+                 *     nobody has none.
                  */
-                expert_result?: components["schemas"]["ExpertResultIs"];
+                detector_result?: components["schemas"]["DetectorResultIs"];
                 /** @description LLM-side: what the response cache did — a dashboard's cache figure. */
                 cache?: components["schemas"]["AuditCacheFilter"];
                 /** @description LLM-side: the cache mode the request ran under. */
@@ -35590,6 +35624,129 @@ export interface operations {
             };
         };
     };
+    list_detector_results: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return (default 50, max 200). */
+                limit?: number;
+                /** @description Number of items to skip. */
+                offset?: number;
+                /** @description What the detectors did on one request. */
+                request_id?: string;
+                /** @description From the Audit Log's row of a call to a decision model, back to what was read. */
+                decision_request_id?: string;
+                session_id?: string;
+                detector_id?: string;
+                result?: components["schemas"]["DetectorResultIs"];
+                /** @description Default `newest`. */
+                sort?: components["schemas"]["DetectorResultSort"];
+                /** @description Rolling lookback in days (default 30). Mutually exclusive with `start`/`end`. */
+                days?: number;
+                start?: string;
+                end?: string;
+                /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
+                workspace_ids?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What the detectors said of texts and tool calls */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_DetectorResultEntry"];
+                };
+            };
+            /** @description A filter or the time range is not valid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    summarize_detector_results: {
+        parameters: {
+            query?: {
+                /** @description Rolling lookback in days. Mutually exclusive with `start`/`end`. */
+                days?: number;
+                /** @description Inclusive window start (RFC3339). Mutually exclusive with `days`. */
+                start?: string;
+                /** @description Exclusive window end (RFC3339). Defaults to now when only `start` is set. */
+                end?: string;
+                /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
+                workspace_ids?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description In how many requests each detector found something, stopped it, or could not check */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DetectorResultsSummary"];
+                };
+            };
+            /** @description The time range is not valid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_detectors: {
         parameters: {
             query?: {
@@ -35604,7 +35761,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The organisation's detectors, the default first */
+            /** @description The organisation's detectors, by name */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -35646,7 +35803,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Created. The first detector becomes the default */
+            /** @description Created. It reads nothing until a guardrail profile names it */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -35655,7 +35812,7 @@ export interface operations {
                     "application/json": components["schemas"]["DetectorResponse"];
                 };
             };
-            /** @description A value is not valid, or the organisation has 20 detectors */
+            /** @description A value is not valid, the organisation has 20 of this kind, or the model is not one the Agent workspace can use (`judge_model_not_granted`) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -35746,7 +35903,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Deleted. After the last one, no prompt-injection check runs */
+            /** @description Deleted. What it found stays in the audit */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -35764,7 +35921,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Something uses it, or it is the default while there are others (`detector_in_use`) */
+            /** @description A guardrail profile names it, on or off: the message says which (`detector_in_use`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -35809,7 +35966,7 @@ export interface operations {
                     "application/json": components["schemas"]["DetectorResponse"];
                 };
             };
-            /** @description A value is not valid; or a new type, or an address on another host, without the credential entered again (`stored_secret_reentry_required`) */
+            /** @description A value is not valid; a new type, or an address on another host, without the credential entered again (`stored_secret_reentry_required`); or a model the Agent workspace cannot use (`judge_model_not_granted`) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -35827,7 +35984,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description The name is taken (`detector_name_taken`) */
+            /** @description The name is taken (`detector_name_taken`), or a profile runs the question and it would have no model (`detector_in_use`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -35838,47 +35995,6 @@ export interface operations {
             };
             /** @description The body does not parse */
             422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    set_default_detector: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Detector id */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Every guardrail check that picks no detector now asks this one */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description Not found (`detector_not_found`) */
-            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -35916,6 +36032,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClassifierProbe"];
+                };
+            };
+            /** @description The detector is a question: only a classifier is tested (`validation_failed`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -36712,185 +36837,6 @@ export interface operations {
             };
         };
     };
-    list_expert_results: {
-        parameters: {
-            query?: {
-                /** @description Maximum number of items to return (default 50, max 200). */
-                limit?: number;
-                /** @description Number of items to skip. */
-                offset?: number;
-                /** @description What the experts did on one request. */
-                request_id?: string;
-                /** @description From the Audit Log's row of a call to the model, back to what was read. */
-                decision_request_id?: string;
-                session_id?: string;
-                expert_id?: string;
-                result?: components["schemas"]["ExpertResultIs"];
-                /** @description Rolling lookback in days (default 30). Mutually exclusive with `start`/`end`. */
-                days?: number;
-                start?: string;
-                end?: string;
-                /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
-                workspace_ids?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description What the experts said of texts and tool calls, the latest first */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OffsetPage_ExpertResultEntry"];
-                };
-            };
-            /** @description A filter or the time range is not valid */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    list_found_by_experts: {
-        parameters: {
-            query?: {
-                /** @description Maximum number of items to return (default 10, max 100). */
-                limit?: number;
-                /** @description Number of items to skip. */
-                offset?: number;
-                /** @description Rolling lookback in days (default 30). Mutually exclusive with `start`/`end`. */
-                days?: number;
-                start?: string;
-                end?: string;
-                /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
-                workspace_ids?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Where the experts found something, the most serious first, then the latest */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OffsetPage_FoundByExperts"];
-                };
-            };
-            /** @description The time range is not valid */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    summarize_expert_results: {
-        parameters: {
-            query?: {
-                /** @description Rolling lookback in days. Mutually exclusive with `start`/`end`. */
-                days?: number;
-                /** @description Inclusive window start (RFC3339). Mutually exclusive with `days`. */
-                start?: string;
-                /** @description Exclusive window end (RFC3339). Defaults to now when only `start` is set. */
-                end?: string;
-                /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
-                workspace_ids?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description How much each expert checked, flagged and could not check, by model */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ExpertResultsSummary"];
-                };
-            };
-            /** @description The time range is not valid */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
     list_experts: {
         parameters: {
             query?: {
@@ -37360,6 +37306,64 @@ export interface operations {
             };
             /** @description Suggestion not found or not pending */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_found_by_experts: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return (default 10, max 100). */
+                limit?: number;
+                /** @description Number of items to skip. */
+                offset?: number;
+                /** @description Rolling lookback in days (default 30). Mutually exclusive with `start`/`end`. */
+                days?: number;
+                start?: string;
+                end?: string;
+                /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
+                workspace_ids?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The finished sessions in which experts found something, the most serious first, then the latest */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_FoundByExperts"];
+                };
+            };
+            /** @description The time range is not valid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -47189,8 +47193,9 @@ export interface operations {
                  */
                 sort?: components["schemas"]["SessionSort"];
                 /**
-                 * @description Sessions whose LLM turns carried ANY of these badge codes
-                 *     (comma-separated). An unknown code is a 400.
+                 * @description Comma-separated badges: `code` for sessions whose LLM turns carried it (of several, ANY),
+                 *     `!code` for those that did not (of several, NONE). `sandbox` is what was sent
+                 *     from a sandboxed run. An unknown code is a 400, never read as no filter.
                  */
                 badges?: string;
                 /** @description Sessions whose most serious finding is of this level. */
@@ -47201,9 +47206,8 @@ export interface operations {
                  */
                 blocked?: boolean;
                 /**
-                 * @description Sessions an expert that asks a question read, once they were finished or
-                 *     a text or a tool call of them as it passed: with `expert_result`, those
-                 *     it said this of.
+                 * @description Finished sessions an expert that asks a question read: with
+                 *     `expert_result`, those it said this of.
                  */
                 expert_id?: string;
                 /**
@@ -47212,6 +47216,11 @@ export interface operations {
                  *     flagged is `clean`.
                  */
                 expert_result?: components["schemas"]["ExpertResultIs"];
+                /**
+                 * @description Sessions in which experts found something of this level at the most, once
+                 *     they were finished: whatever else was found in them does not count.
+                 */
+                expert_found?: components["schemas"]["LevelFilter"];
                 /** @description Filter sessions updated after this timestamp (RFC3339). */
                 updated_since?: string;
                 /** @description Filter sessions updated before this timestamp (RFC3339). */
@@ -48012,13 +48021,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The tenant-wide guardrail switches */
+            /** @description The guardrail's default decision model */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["GuardrailFlags"];
+                    "application/json": components["schemas"]["GuardrailSettingsResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -48050,21 +48059,39 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["UpdateGuardrailFlagsRequest"];
+                "application/json": components["schemas"]["UpdateGuardrailSettingsRequest"];
             };
         };
         responses: {
-            /** @description Updated switches */
+            /** @description The settings as they are now */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["GuardrailFlags"];
+                    "application/json": components["schemas"]["GuardrailSettingsResponse"];
+                };
+            };
+            /** @description The model is not a decision model the Agent workspace can use (`judge_model_not_granted`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
             /** @description Unauthorized */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Questions that a profile runs ask the default model, which the message names (`detector_in_use`) */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -55527,14 +55554,8 @@ export interface operations {
                 user_email?: string;
                 app_id?: string;
                 error_category?: string;
-                has_guardrail?: boolean;
                 level?: components["schemas"]["LevelFilter"];
                 blocked?: boolean;
-                /**
-                 * @description Requests sent from a sandboxed run (`true`), or every other request
-                 *     (`false`).
-                 */
-                sandboxed?: boolean;
                 model?: string;
                 /** @description A web fetch's host, exactly. */
                 host?: string;
@@ -55571,8 +55592,9 @@ export interface operations {
                 /** @description Comma-separated MCP or A2A methods. */
                 methods?: string;
                 /**
-                 * @description Rows carrying ANY of these badge codes (comma-separated). An unknown
-                 *     code is a 400.
+                 * @description Comma-separated badges: `code` for rows that carry it (of several, ANY),
+                 *     `!code` for rows that do not (of several, NONE). `sandbox` is what was sent
+                 *     from a sandboxed run. An unknown code is a 400, never read as no filter.
                  */
                 badges?: string;
                 /** @description The `ssai run` the request was sent from. */
@@ -57238,8 +57260,9 @@ export interface operations {
                  */
                 run_user_id?: string;
                 /**
-                 * @description Sessions whose LLM turns carried ANY of these badge codes
-                 *     (comma-separated). An unknown code is a 400.
+                 * @description Comma-separated badges: `code` for sessions whose LLM turns carried it (of several, ANY),
+                 *     `!code` for those that did not (of several, NONE). `sandbox` is what was sent
+                 *     from a sandboxed run. An unknown code is a 400, never read as no filter.
                  */
                 badges?: string;
                 limit?: number;

@@ -1,5 +1,5 @@
 <script lang="ts">
-  /** Each possible answer with its probability; those that are flagged are marked. */
+  /** Each possible answer with its probability; those that are a problem have their limit. */
   import type { SessionAnswer } from '#lib/expertResults.js';
 
   let { shares }: { shares: SessionAnswer['shares'] } = $props();
@@ -11,7 +11,7 @@
       <li class="flex items-baseline gap-2">
         <span class="font-mono tabular-nums text-(--text-primary) shrink-0">{share.probability.toFixed(2)}</span>
         <span class="text-(--text-secondary) min-w-0 wrap-break-word">
-          {share.answer}{#if share.counts}{' '}<span class="text-(--warning)">(flagged)</span>{/if}
+          {share.answer}{#if share.problem_from !== null}{' '}<span class={share.probability >= share.problem_from ? 'text-(--warning-text)' : ''}>(a problem from {share.problem_from.toFixed(2)})</span>{/if}
         </span>
       </li>
     {/each}

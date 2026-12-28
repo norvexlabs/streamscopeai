@@ -1,6 +1,6 @@
 <script lang="ts">
-  /** The experts: what each reads and asks, the prompts they share, and the
-   *  profiles that choose which read the finished sessions of a workspace. */
+  /** The experts: what each looks for in a finished session, the prompts they
+   *  share, and the profiles that choose which ones a workspace has. */
   import Callout from '#lib/components/Callout.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import TabbedPage from '#lib/components/page/TabbedPage.svelte';
@@ -86,7 +86,7 @@
 
 <TabbedPage
   title="Experts"
-  subtitle="Read sessions, texts and tool calls, and report what they find"
+  subtitle="Read finished sessions and report what they find. They stop nothing."
   tabs={[...TABS]}
   activeTab={tab.current}
   onTabChange={(id) => {
@@ -96,7 +96,7 @@
 >
   {#if !readsFinished}
     <div class="mb-6">
-      <Callout severity="warning" title="No expert reads finished sessions">
+      <Callout severity="warning" title="No expert runs">
         The agent is switched off. <a href={thref(page.params.slug ?? '', '/settings?tab=agents')} class="underline">Switch it on in Settings</a>.
       </Callout>
     </div>
@@ -255,7 +255,7 @@
         <h3 class="text-sm font-semibold text-(--text-primary)">Expert profiles</h3>
         <p class="text-xs text-(--text-secondary) mt-0.5">
           A profile chooses which experts read the finished sessions of a workspace. Assign it in
-          Workspaces → Access. Experts that read while a request passes are chosen in a guardrail profile.
+          Workspaces → Access.
         </p>
       </div>
       <ProfilesManager kind="expert" activate />

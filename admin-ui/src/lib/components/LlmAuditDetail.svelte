@@ -463,7 +463,7 @@
         class="inline-flex items-center gap-1.5 px-3 py-1.5 border border-(--accent) rounded-lg text-xs font-medium text-(--accent) hover:bg-(--accent)/10 transition-colors"
         onclick={(e) => e.stopPropagation()}
       >
-        {row.kind === 'decision' && row.experts.length > 0 ? 'Session of the expert agent' : m.audit_detail_view_session()}
+        {row.kind === 'decision' && row.askers.some((a) => a.by === 'expert') ? 'Session of the expert agent' : m.audit_detail_view_session()}
       </a>
   </div>
   {/if}

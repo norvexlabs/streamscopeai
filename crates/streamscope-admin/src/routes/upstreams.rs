@@ -518,7 +518,10 @@ pub struct ModelResponse {
     pub max_output_tokens: Option<i32>,
     pub resolved_context_window: Option<i32>,
     pub resolved_max_output_tokens: Option<i32>,
+    /// The protocol in force: the model's own, else its server's.
     pub upstream_api_format: Option<String>,
+    /// The model's own protocol; `null`: it follows its server.
+    pub own_api_format: Option<String>,
     pub model_type: Option<String>,
     pub enabled: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -573,6 +576,7 @@ struct ModelRow {
     context_window: Option<i32>,
     max_output_tokens: Option<i32>,
     upstream_api_format: Option<String>,
+    own_api_format: Option<String>,
     model_type: Option<String>,
     enabled: bool,
     created_at: chrono::DateTime<chrono::Utc>,
@@ -701,6 +705,7 @@ impl From<ModelRow> for ModelResponse {
             context_window: row.context_window,
             max_output_tokens: row.max_output_tokens,
             upstream_api_format: row.upstream_api_format,
+            own_api_format: row.own_api_format,
             model_type: row.model_type,
             enabled: row.enabled,
             created_at: row.created_at,
@@ -749,6 +754,7 @@ const MODEL_SELECT_HEAD: &str = concat!(r#"
            COALESCE(m.context_window, c.context_window) as resolved_context_window,
            "#, resolved_max_output_sql!("m", "c"), r#" as resolved_max_output_tokens,
            COALESCE(m.upstream_api_format, s.upstream_api_format) as upstream_api_format,
+           m.upstream_api_format as own_api_format,
            m.model_type,
            m.enabled, m.created_at,
            m.catalog_model_id, c.catalog_match_id as resolved_catalog_model_id,
@@ -2578,6 +2584,7 @@ pub async fn create_server_models(
                       COALESCE(i.context_window, c.context_window) as resolved_context_window,
                       "#, resolved_max_output_sql!("i", "c"), r#" as resolved_max_output_tokens,
                       COALESCE(i.upstream_api_format, s.upstream_api_format) as upstream_api_format,
+                      i.upstream_api_format as own_api_format,
                       i.model_type,
                       i.enabled, i.created_at,
                       i.catalog_model_id, c.catalog_match_id as resolved_catalog_model_id,
@@ -2955,6 +2962,7 @@ pub async fn update_model(
                   COALESCE(u.context_window, c.context_window) as resolved_context_window,
                   "#, resolved_max_output_sql!("u", "c"), r#" as resolved_max_output_tokens,
                   COALESCE(u.upstream_api_format, s.upstream_api_format) as upstream_api_format,
+                  u.upstream_api_format as own_api_format,
                   u.model_type,
                   u.enabled, u.created_at,
                   u.catalog_model_id, c.catalog_match_id as resolved_catalog_model_id,
@@ -3425,6 +3433,12 @@ pub struct DiscoveredModel {
     pub supports_response_schema: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_system_messages: Option<bool>,
+    /// The server says this model only answers questions with probabilities, and
+    /// serves it at `/v1/systemone`. `false`: it says what the model puts out, and
+    /// that is something else, or a decision served at an address it does not name.
+    /// Absent: it says nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_model: Option<bool>,
     /// Prices the provider published, one entry per billing unit it names, each
     /// normalized to that unit's natural scale (per 1M for token units, per unit
     /// otherwise). `None` = the provider published no price at all, so the model
@@ -4583,7 +4597,7 @@ pub(crate) async fn call_discover_models(
         return Ok(models);
     }
     let body = fetch_models_json(&brand, base_url, api_key, chat_endpoint_path, transport).await?;
-    let models = match brand {
+    let mut models = match brand {
         Provider::OpenRouter => parse_openrouter_models(&body),
         Provider::GoogleGemini => parse_gemini_models(&body),
         _ => match provider.trim().to_ascii_lowercase().as_str() {
@@ -4593,6 +4607,11 @@ pub(crate) async fn call_discover_models(
             _ => parse_generic_models(&body),
         },
     };
+    if !asks_decisions_at_the_root(base_url, chat_endpoint_path, transport) {
+        for m in &mut models {
+            m.decision_model = m.decision_model.map(|_| false);
+        }
+    }
     Ok(models)
 }
 
@@ -5197,6 +5216,39 @@ fn apply_architecture_modalities(m: &serde_json::Value, model: &mut DiscoveredMo
     fill(&mut model.supports_audio_output, flag_from_list(&output, &["audio"]));
 }
 
+/// Whether an entry is a decision model the gateway can ask, from what the server
+/// says it puts out. `decisions` names the kind of model and not its address:
+/// OpenRouter lists the same word and serves those models at `/v1/decisions`. So it
+/// counts only from the two servers known to answer at `/v1/systemone`, and only as
+/// the sole output, because the protocol of a model is one: a model that also
+/// writes text would lose its chat.
+/// - llama.cpp (`owned_by: "llamacpp"`), alone or as a router;
+/// - llama-swap (`owned_by: "llama-swap"`), for a model it runs. One it relays from
+///   a peer (`meta.llamaswap.type: "peer"`) is served by a server it does not name.
+fn published_decision_model(m: &serde_json::Value) -> Option<bool> {
+    let output = json_str_list(m.get("architecture")?, "output_modalities");
+    if output.is_empty() {
+        return None;
+    }
+    let text = |pointer: &str| m.pointer(pointer).and_then(|v| v.as_str());
+    let served_here = match text("/owned_by") {
+        Some("llamacpp") => true,
+        Some("llama-swap") => matches!(text("/meta/llamaswap/type"), Some("model" | "alias")),
+        _ => false,
+    };
+    Some(served_here && output.iter().all(|o| o == "decisions"))
+}
+
+/// Whether a question sent to this server lands on the `/v1/systemone` its own
+/// model list speaks for: the path is appended to the address as it is written, so
+/// an address that already ends in `/v1`, or a server whose paths are its own,
+/// would be asked somewhere else.
+fn asks_decisions_at_the_root(base_url: &str, chat_endpoint_path: Option<&str>, transport: UpstreamTransport) -> bool {
+    matches!(transport, UpstreamTransport::Default)
+        && chat_endpoint_path.is_none()
+        && !base_url.trim_end_matches('/').ends_with("/v1")
+}
+
 /// `supported_parameters`, read POSITIVELY only. OpenRouter documents its list
 /// as a full enumeration (its own parser reads a gap as `false`), but llama-swap
 /// emits just `["tools", "tool_choice"]` — a partial list — so here a missing
@@ -5229,6 +5281,7 @@ fn parse_generic_models(body: &serde_json::Value) -> Vec<DiscoveredModel> {
                         max_output_tokens: entry_max_output_tokens(m),
                         root: text("root"),
                         parent: text("parent"),
+                        decision_model: published_decision_model(m),
                         ..Default::default()
                     };
                     apply_published_capabilities(m, &mut model);
@@ -5470,6 +5523,7 @@ fn parse_novita_models(body: &serde_json::Value) -> Vec<DiscoveredModel> {
                 supports_reasoning: flag_from_list(&features, &["reasoning"]),
                 supports_caching: cache_read.is_some().then_some(true),
                 supports_system_messages: None,
+                decision_model: None,
                 rates: discovered_rates([
                     (Unit::InputToken, scaled(m.get("input_token_price_per_m"))),
                     (Unit::OutputToken, scaled(m.get("output_token_price_per_m"))),
@@ -5533,6 +5587,7 @@ fn parse_chutes_models(body: &serde_json::Value) -> Vec<DiscoveredModel> {
                 supports_reasoning: flag_from_list(&features, &["reasoning"]),
                 supports_caching: cache_read.is_some().then_some(true),
                 supports_system_messages: None,
+                decision_model: None,
                 rates: discovered_rates([
                     (Unit::InputToken, usd("input")),
                     (Unit::OutputToken, usd("output")),
@@ -5594,6 +5649,7 @@ fn parse_deepinfra_models(body: &serde_json::Value) -> Vec<DiscoveredModel> {
                 supports_function_calling: None,
                 supports_response_schema: None,
                 supports_system_messages: None,
+                decision_model: None,
                 rates: discovered_rates([
                     (Unit::InputToken, price("input_tokens")),
                     (Unit::OutputToken, price("output_tokens")),
@@ -5821,6 +5877,69 @@ mod openrouter_parser_tests {
         // nothing: reasoning and structured output stay inheriting.
         assert_eq!(m.supports_reasoning, None);
         assert_eq!(m.supports_response_schema, None);
+    }
+
+    /// What each server really answers for a decision model, and what it is read
+    /// as. Only a server known to answer at `/v1/systemone` is believed.
+    #[test]
+    fn a_decision_model_is_known_only_from_a_server_that_answers_systemone() {
+        let read = |entry: serde_json::Value| parse_generic_models(&serde_json::json!({ "data": [entry] }))[0].decision_model;
+        let swap = |kind: &str, output: serde_json::Value| {
+            serde_json::json!({
+                "id": "pplx-decider-flash-v1.3", "owned_by": "llama-swap",
+                "architecture": {
+                    "input_modalities": ["text", "image", "video"],
+                    "modality": "text+image+video->decisions",
+                    "output_modalities": output
+                },
+                "capabilities": { "decisions": true, "vision": true },
+                "meta": { "llamaswap": { "type": kind, "upstream": "llama-server" }, "n_ctx": 8192 }
+            })
+        };
+        let decisions = || serde_json::json!(["decisions"]);
+        assert_eq!(read(swap("model", decisions())), Some(true));
+        assert_eq!(read(swap("alias", decisions())), Some(true));
+        // Relayed from another server, whose address for decisions is not said.
+        assert_eq!(read(swap("peer", decisions())), Some(false));
+        // It also writes text: one protocol would take its chat away.
+        assert_eq!(read(swap("model", serde_json::json!(["text", "decisions"]))), Some(false));
+        assert_eq!(read(swap("model", serde_json::json!(["text"]))), Some(false));
+        assert_eq!(read(swap("model", serde_json::json!([]))), None);
+
+        let llama_cpp = serde_json::json!({
+            "id": "Clef-Flash-Q8_0", "aliases": ["Clef-Flash-Q8_0"], "object": "model", "owned_by": "llamacpp",
+            "architecture": { "input_modalities": ["text", "image", "video"], "output_modalities": ["decisions"] },
+            "meta": { "n_ctx": 16384 }
+        });
+        assert_eq!(read(llama_cpp), Some(true));
+
+        // OpenRouter's entry: the same word, served at `/api/v1/decisions`.
+        let open_router = serde_json::json!({
+            "id": "perplexity/pplx-decider-flash-v1.3:free", "context_length": 262_144,
+            "architecture": {
+                "modality": "text+image->decisions",
+                "input_modalities": ["text", "image"], "output_modalities": ["decisions"]
+            },
+            "supported_parameters": [], "endpoints": ["/api/v1/decisions", "/api/alpha/extractions"]
+        });
+        assert_eq!(read(open_router.clone()), Some(false));
+        let listed = parse_openrouter_models(&serde_json::json!({ "data": [open_router] }));
+        assert_eq!(listed.len(), 1);
+        assert_ne!(listed[0].decision_model, Some(true));
+
+        // vLLM's card says nothing about what the model puts out.
+        assert_eq!(read(serde_json::json!({ "id": "m", "owned_by": "vllm", "root": "/w", "max_model_len": 8192 })), None);
+    }
+
+    #[test]
+    fn a_question_reaches_systemone_only_at_the_root_of_a_plain_server() {
+        let root = |url, path, transport| asks_decisions_at_the_root(url, path, transport);
+        assert!(root("http://llm.example.com:8080", None, UpstreamTransport::Default));
+        assert!(root("http://llm.example.com/proxy/", None, UpstreamTransport::Default));
+        assert!(!root("http://llm.example.com/v1", None, UpstreamTransport::Default));
+        assert!(!root("http://llm.example.com/v1/", None, UpstreamTransport::Default));
+        assert!(!root("http://llm.example.com", Some("/chat/completions"), UpstreamTransport::Default));
+        assert!(!root("http://llm.example.com", None, UpstreamTransport::AzureOpenAi));
     }
 
     /// Mistral's `/v1/models` entries (spec `BaseModelCard`, shape as the

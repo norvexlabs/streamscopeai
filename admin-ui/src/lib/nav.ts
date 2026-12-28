@@ -145,6 +145,7 @@ export const adminNav: NavCluster[] = [
 					{ kind: 'leaf', href: '/dashboard/users', label: 'Users', icon: 'users' },
 					{ kind: 'leaf', href: '/dashboard/tools', label: 'Tools', icon: 'settings' },
 					{ kind: 'leaf', href: '/dashboard/transforms', label: 'Transforms', icon: 'bolt' },
+					{ kind: 'leaf', href: '/dashboard/guardrail', label: 'Guardrail', icon: 'shield' },
 					{ kind: 'leaf', href: '/dashboard/experts', label: 'Experts', icon: 'lightbulb' },
 					{ kind: 'leaf', href: '/dashboard/proxy', label: 'Proxy', icon: 'arrowRight' },
 				],

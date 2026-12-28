@@ -23,7 +23,7 @@
      *  workspace must resolve (Portal & clients) offers no Off. */
     allowOff?: boolean;
     /** Why this workspace cannot be turned Off now; unset where it can. One
-     *  already Off stays shown as Off: only the locked checks run for it. */
+     *  already Off stays shown as Off: only the locked detectors run for it. */
     offRefused?: string;
     /** What the profile decides, for the help line. Defaults to "applies to
      *  this workspace's traffic". */
@@ -77,7 +77,7 @@
       onchange={(e) => assign((e.currentTarget as HTMLSelectElement).value)}
     >
       <option value="inherit">Default (tenant default){profiles.find((p) => p.is_default)?.observing ? ' — Observe' : ''}</option>
-      {#if allowOff}<option value="off" disabled={!!offRefused && sel !== 'off'}>{offRefused && sel === 'off' ? 'Off, except the locked checks' : 'Off (no policy)'}</option>{/if}
+      {#if allowOff}<option value="off" disabled={!!offRefused && sel !== 'off'}>{offRefused && sel === 'off' ? 'Off, except the locked detectors' : 'Off (no policy)'}</option>{/if}
       {#each profiles as p (p.id)}
         {#if !p.is_default}<option value={p.id}>{p.name}{p.observing ? ' — Observe' : ''}</option>{/if}
       {/each}

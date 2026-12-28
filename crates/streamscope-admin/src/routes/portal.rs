@@ -901,7 +901,7 @@ use crate::audit_store::ownership::{
     assert_media_owned, assert_request_owned, assert_session_owned, assert_tool_definition_owned,
 };
 use crate::audit_store::sessions::{linked_sessions_in_portal_scope, list_sessions_impl};
-use super::{BadgeCodes, OffsetPage};
+use super::{BadgeFilter, OffsetPage};
 use streamscope_core::audit::BlobType;
 
 const PORTAL_AUDIT_DEFAULT_LIMIT: i64 = 100;
@@ -955,14 +955,17 @@ impl PortalDataScope {
 mod query_tests {
     use super::*;
 
-    /// What an expert said of a session is the administrators' to filter by.
+    /// What an expert said of a session, or a detector of a request, is the
+    /// administrators' to filter by.
     #[test]
-    fn a_member_filters_no_list_by_an_expert() {
+    fn a_member_filters_no_list_by_an_expert_or_a_detector() {
         let names = |params: Vec<utoipa::openapi::path::Parameter>| params.into_iter().map(|p| p.name).collect::<Vec<_>>();
-        let console = names(super::super::audit::SessionListQuery::into_params(|| None));
-        for list in [PortalSessionQuery::into_params(|| None), PortalAuditQuery::into_params(|| None)] {
-            let list = names(list);
-            for name in ["expert_id", "expert_result"] {
+        for (console, list, theirs) in [
+            (super::super::audit::SessionListQuery::into_params(|| None), PortalSessionQuery::into_params(|| None), &["expert_id", "expert_result", "expert_found"][..]),
+            (super::super::audit::AuditQuery::into_params(|| None), PortalAuditQuery::into_params(|| None), &["detector_id", "detector_result"][..]),
+        ] {
+            let (console, list) = (names(console), names(list));
+            for name in theirs.iter().copied() {
                 assert!(console.iter().any(|n| n == name), "{name}");
                 assert!(!list.iter().any(|n| n == name), "{name}");
             }
@@ -1093,10 +1096,11 @@ pub struct PortalSessionQuery {
     /// Whose run, with `run_id`; it narrows what the caller may read, and never
     /// widens it.
     pub run_user_id: Option<Uuid>,
-    /// Sessions whose LLM turns carried ANY of these badge codes
-    /// (comma-separated). An unknown code is a 400.
+    /// Comma-separated badges: `code` for sessions whose LLM turns carried it (of several, ANY),
+    /// `!code` for those that did not (of several, NONE). `sandbox` is what was sent
+    /// from a sandboxed run. An unknown code is a 400, never read as no filter.
     #[param(value_type = Option<String>)]
-    pub badges: Option<BadgeCodes>,
+    pub badges: Option<BadgeFilter>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -1126,12 +1130,8 @@ pub struct PortalAuditQuery {
     pub user_email: Option<String>,
     pub app_id: Option<String>,
     pub error_category: Option<String>,
-    pub has_guardrail: Option<bool>,
     pub level: Option<super::audit::LevelFilter>,
     pub blocked: Option<bool>,
-    /// Requests sent from a sandboxed run (`true`), or every other request
-    /// (`false`).
-    pub sandboxed: Option<bool>,
     pub model: Option<String>,
     /// A web fetch's host, exactly.
     pub host: Option<String>,
@@ -1167,10 +1167,11 @@ pub struct PortalAuditQuery {
     pub task_state: Option<String>,
     /// Comma-separated MCP or A2A methods.
     pub methods: Option<String>,
-    /// Rows carrying ANY of these badge codes (comma-separated). An unknown
-    /// code is a 400.
+    /// Comma-separated badges: `code` for rows that carry it (of several, ANY),
+    /// `!code` for rows that do not (of several, NONE). `sandbox` is what was sent
+    /// from a sandboxed run. An unknown code is a 400, never read as no filter.
     #[param(value_type = Option<String>)]
-    pub badges: Option<BadgeCodes>,
+    pub badges: Option<BadgeFilter>,
     /// The `ssai run` the request was sent from.
     pub run_id: Option<Uuid>,
     /// Order of the page. Default `newest`; see the console's `sort`.
@@ -1424,10 +1425,8 @@ pub async fn my_audit(
     query.user_email = teammate_filter(&data_scope, q.user_email);
     query.app_id = q.app_id;
     query.error_category = q.error_category;
-    query.has_guardrail = q.has_guardrail;
     query.level = q.level;
     query.blocked = q.blocked;
-    query.sandboxed = q.sandboxed;
     query.model = q.model;
     query.model_used = q.model_used;
     query.app = q.app;

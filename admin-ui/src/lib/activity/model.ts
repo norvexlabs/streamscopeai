@@ -98,6 +98,7 @@ function toEvent(r: ActivityEvent, ctx: ColumnContext, nodes: Map<string, NodeIn
   // A request is recorded when it ends.
   const end = Date.parse(r.timestamp);
   const signals = new Set<Signal>(r.finding ? [r.finding.level] : []);
+  if (r.finding?.blocked) signals.add('blocked');
   if (r.failed) signals.add('failed');
   return {
     id: r.request_id,
@@ -263,7 +264,7 @@ function untangle(nodes: readonly GraphNode[], links: readonly GraphLink[], colu
 
 /** How many requests each signal points out. */
 export function signalCounts(events: readonly Ev[]): Record<Signal, number> {
-  const counts = { failed: 0, major: 0, minor: 0 };
+  const counts = { failed: 0, major: 0, minor: 0, blocked: 0 };
   for (const e of events) for (const s of e.signals) counts[s]++;
   return counts;
 }

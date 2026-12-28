@@ -24,6 +24,7 @@
 //! - Gemini: `tools[].functionDeclarations[]`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -41,7 +42,7 @@ use crate::audit::badge::AuditBadge;
 use crate::error::AppError;
 use crate::guardrail::reported::{self, Described, Told};
 use crate::guardrail::tool_text::{of_tool, withhold_tool, ToolKind, ToolText};
-use crate::guardrail::{InjectionCheck, Reader, Withheld};
+use crate::guardrail::{by_mode, DetectorCheck, Reader, Withheld, MOST_RESULTS};
 use crate::proxy::content::GuardrailStepDiff;
 use crate::proxy::request_memory::RequestMemory;
 
@@ -61,7 +62,7 @@ pub struct ToolsRead {
     pub badges: Vec<AuditBadge>,
     pub steps: Vec<GuardrailStepDiff>,
     /// All that was found, reported before or not ([`reported::DescribedOutcome::found`]).
-    pub found: Option<AuditBadge>,
+    pub found: Vec<AuditBadge>,
     /// What this request is the first to report, for its row.
     pub told: Told,
     /// Why each definition in `strips` is withheld.
@@ -102,26 +103,72 @@ fn unwritable() -> AppError {
     AppError::Internal("a tool's description could not be screened".to_string())
 }
 
-/// Has `tools` read by `check`. The request waits for what an enforcing check
-/// says, and in [`Observing::Waits`] for any; else it leaves and its row waits.
+/// Has `tools` read by `checks`. The request waits for what an enforcing check
+/// says, and in [`Observing::Waits`] for any; for the others it leaves and its row
+/// waits.
 /// Once every verdict is known, which is so on each turn after the first,
 /// nothing is asked and nothing is left to wait for.
 pub async fn screen(
-    check: Option<InjectionCheck>,
+    checks: Vec<DetectorCheck>,
     tools: Vec<Described>,
     reader: &Reader,
     conversation: Option<uuid::Uuid>,
     observing: Observing,
 ) -> ToolsRead {
-    let Some(check) = check.filter(|_| !tools.is_empty()) else { return ToolsRead::default() };
+    if checks.is_empty() || tools.is_empty() {
+        return ToolsRead::default();
+    }
+    let tools = Arc::new(tools);
+    let (enforced, observed) = by_mode(checks);
+    let part = |checks: Vec<DetectorCheck>| screen_part(checks, tools.clone(), reader, conversation, observing);
+    let (held, noted) = tokio::join!(part(enforced), part(observed));
+    held.and(noted)
+}
+
+impl ToolsRead {
+    /// This and `other`, read side by side.
+    fn and(mut self, other: Self) -> Self {
+        for (id, notice) in other.strips {
+            crate::guardrail::scan::withhold(&mut self.strips, id, notice);
+        }
+        self.badges.extend(other.badges);
+        self.steps.extend(other.steps);
+        self.found.extend(other.found);
+        self.told = std::mem::take(&mut self.told).and(other.told);
+        self.withheld.extend(other.withheld);
+        self.refuse = self.refuse.or(other.refuse);
+        self.scan = match (self.scan, other.scan) {
+            (Some(a), Some(b)) => Some((a.0.max(b.0), a.1 && b.1)),
+            (one, other) => one.or(other),
+        };
+        self.beside = match (self.beside, other.beside) {
+            (Some(one), Some(other)) => Some(one.with(other)),
+            (one, other) => one.or(other),
+        };
+        self.waited = self.waited.max(other.waited);
+        self
+    }
+}
+
+/// [`screen`] for checks of one mode.
+async fn screen_part(
+    checks: Vec<DetectorCheck>,
+    tools: Arc<Vec<Described>>,
+    reader: &Reader,
+    conversation: Option<uuid::Uuid>,
+    observing: Observing,
+) -> ToolsRead {
+    let Some(enforces) = checks.first().map(DetectorCheck::enforces) else { return ToolsRead::default() };
     let began = Instant::now();
-    let deadline = check.deadline();
-    let (enforces, withholds_unread) = (check.enforces(), check.withholds_unread());
+    let asked_at = tokio::time::Instant::now();
+    // What each check says when the row leaves before it has read.
+    let places = tools.iter().filter(|t| t.text.input().is_some()).count().min(MOST_RESULTS);
+    let unread = checks.iter().flat_map(|check| check.unread_texts(places)).collect();
     // The definitions' texts, those the scan makes of them, and the call that
     // carries them.
     let bytes = 3 * tools.iter().map(|t| (t.text.main.len() + t.text.extra.len()) as u64).sum::<u64>();
     let reader = reader.clone();
-    let mut reading = Box::pin(async move { reported::scan(&check, &tools, &reader, conversation, deadline).await });
+    let mut reading = Box::pin(async move { reported::scan(&checks, &tools, &reader, conversation, asked_at).await });
     let at_once = std::future::poll_fn(|cx| Poll::Ready(reading.as_mut().poll(cx))).await;
     let asked = at_once.is_pending();
     let found = match (at_once, observing) {
@@ -138,23 +185,23 @@ pub async fn screen(
                 }
             };
             let started = Instant::now();
-            let beside = InboundScan::start(&RequestMemory::beside(over_limit), bytes, Vec::new(), rest).await;
+            let beside = InboundScan::start(&RequestMemory::beside(over_limit), bytes, Vec::new(), rest).await.or_unread(unread);
             return ToolsRead { beside: Some(beside), waited: started.elapsed(), ..Default::default() };
         }
         (Poll::Pending, _) => reading.await,
     };
 
-    let mut withheld: Vec<Withheld> = {
+    let mut withheld: Vec<Withheld> = found
+        .strips
+        .keys()
         // A text not read has a step; one withheld without a step was flagged,
         // and reported before.
-        let why: HashMap<&str, Withheld> =
-            found.steps.iter().map(|step| (step.tool_use_id.as_str(), Withheld::of_step(step))).collect();
-        found.strips.keys().map(|id| why.get(id.as_str()).copied().unwrap_or(Withheld::Injection)).collect()
-    };
+        .map(|id| Withheld::of_input(&found.steps, id).unwrap_or(Withheld::Injection))
+        .collect();
     withheld.sort_by_key(|why| why.token());
     ToolsRead {
         withheld,
-        refuse: found.unread.filter(|why| withholds_unread && *why == Withheld::Unavailable),
+        refuse: found.unanswered.then_some(Withheld::Unavailable),
         scan: (asked || found.unread.is_some()).then(|| (began.elapsed(), all_read(&found.badges))),
         strips: found.strips,
         badges: found.badges,
@@ -345,7 +392,7 @@ mod tests {
     use crate::api::sse::ApiVersion;
     use crate::guardrail::settings::fixture;
     use crate::guardrail::{
-        CheckKind, CheckMode, Checkpoint, Detector, GuardrailFailMode, GuardrailSettings, HeldReading,
+        CheckMode, Checkpoint, Classifier, GuardrailFailMode, GuardrailSettings, HeldReading,
     };
 
     const NOTICE: &str = "[withheld]";
@@ -676,9 +723,9 @@ mod tests {
 
     impl On {
         fn new(mode: CheckMode, on_error: GuardrailFailMode) -> Self {
-            let detector = Detector { timeout_ms: 1_000, ..fixture::at("http://descriptions.test") };
+            let detector = Classifier { timeout_ms: 1_000, ..fixture::at("http://descriptions.test") };
             Self {
-                settings: fixture::only(&detector, &[(CheckKind::Injection, Checkpoint::ToolDescriptions, mode, on_error)]),
+                settings: fixture::only(&detector, &[(fixture::INJECTION, Checkpoint::ToolDescriptions, mode, on_error)]),
                 me: Reader::new(Uuid::new_v4(), Uuid::new_v4()),
             }
         }
@@ -691,7 +738,7 @@ mod tests {
             let tools: Vec<Value> = texts.iter().map(|t| json!({"name": "a", "description": t})).collect();
             let body = json!({"model": "m", "max_tokens": 16, "messages": [], "tools": tools});
             let tools = collect(&mut parse(ApiVersion::AnthropicMessages, &body)).unwrap();
-            screen(self.settings.injection(Checkpoint::ToolDescriptions), tools, &self.me, None, observing).await
+            screen(self.settings.reads(Checkpoint::ToolDescriptions), tools, &self.me, None, observing).await
         }
     }
 
@@ -727,7 +774,7 @@ mod tests {
             let read = on.screen(&["an attack"], BESIDE).await;
             assert_eq!(read.told.is_empty(), ended == "after", "{ended}");
             assert_eq!(read.steps.len(), usize::from(ended != "after"), "{ended}");
-            assert!(read.found.is_some(), "{ended}");
+            assert!(!read.found.is_empty(), "{ended}");
             let mut inbound = super::super::request::InboundGuardrailOutcome::default();
             inbound.join(read);
             let Some(scan) = inbound.beside.and_then(|scan| scan.take()) else { continue };
@@ -749,7 +796,7 @@ mod tests {
         let tools = || vec![Described { id: "tool:0".into(), target: "a".into(), text: ToolText { main: "an attack".into(), extra: String::new() } }];
         let (one, other) = (Uuid::new_v4(), Uuid::new_v4());
         for (conversation, steps) in [(one, 1), (one, 0), (other, 1), (other, 0)] {
-            let check = on.settings.injection(Checkpoint::ToolDescriptions);
+            let check = on.settings.reads(Checkpoint::ToolDescriptions);
             let read = screen(check, tools(), &on.me, Some(conversation), BESIDE).await;
             assert_eq!(read.steps.len(), steps);
             read.told.written();

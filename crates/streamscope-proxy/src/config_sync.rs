@@ -311,11 +311,9 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
     // values and never whose they are.
     let (guardrail_by_profile, guardrail_default, guardrail_off) = {
         use streamscope_core::guardrail::checks::{GuardrailProfileOwn, Place, settle};
-        use streamscope_core::guardrail::{Detectors, GuardrailFlags, GuardrailSettings};
-        let flags = GuardrailFlags::from_stored(s.get("guardrail"));
+        use streamscope_core::guardrail::{Detectors, GuardrailSettings};
         // Each credential is opened once, whichever checks ask its detector.
-        let detectors = Detectors::open(&resp.detectors, streamscope_core::crypto::get_encryption_key().as_ref())
-            .with_experts(&resp.experts);
+        let detectors = Detectors::open(&resp.classifiers, &resp.questions, streamscope_core::crypto::get_encryption_key().as_ref());
         let unknown = unknown_guardrail_checks(&resp.guardrail_profiles);
         if !unknown.is_empty() {
             tracing::error!(
@@ -329,7 +327,7 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
         let default_id = default_profiles.get(&ProfileKind::Guardrail).copied();
         let default_own = default_id.and_then(own_of);
         let settled = |own: Option<&GuardrailProfileOwn>, place: Place| {
-            GuardrailSettings::resolve(&flags, &settle(own, default_own, place), &detectors)
+            GuardrailSettings::resolve(&settle(own, default_own, place), &detectors)
         };
         // Every reachable guardrail profile (default ∪ assigned), one that owns
         // nothing included: a Layered one follows the Default, any other runs
@@ -1170,8 +1168,8 @@ pub(crate) mod tests {
             default_workspace_id: None,
             agent_workspace_id: None,
             guardrail_profiles: Vec::new(),
-            detectors: Vec::new(),
-            experts: Vec::new(),
+            classifiers: Vec::new(),
+            questions: Vec::new(),
             workspace_profiles: Vec::new(),
             default_profiles: Vec::new(),
             profile_modes: Vec::new(),
@@ -1401,8 +1399,8 @@ pub(crate) mod tests {
             default_workspace_id: None,
             agent_workspace_id: None,
             guardrail_profiles: Vec::new(),
-            detectors: Vec::new(),
-            experts: Vec::new(),
+            classifiers: Vec::new(),
+            questions: Vec::new(),
             workspace_profiles: Vec::new(),
             default_profiles: Vec::new(),
             profile_modes: Vec::new(),
@@ -1680,8 +1678,8 @@ pub(crate) mod tests {
             default_workspace_id: None,
             agent_workspace_id: None,
             guardrail_profiles: Vec::new(),
-            detectors: Vec::new(),
-            experts: Vec::new(),
+            classifiers: Vec::new(),
+            questions: Vec::new(),
             workspace_profiles: Vec::new(),
             default_profiles: Vec::new(),
             profile_modes: Vec::new(),
@@ -1745,23 +1743,21 @@ pub(crate) mod tests {
     #[test]
     fn each_workspace_gets_its_profiles_checks_under_the_locks() {
         use streamscope_core::config::ProfileKind;
-        use streamscope_core::guardrail::checks::{GuardrailProfileOwn, StoredCheck, StoredStep};
-        use streamscope_core::guardrail::{CheckKind, CheckMode, Checkpoint, GuardrailSettings, StoredDetector};
+        use streamscope_core::guardrail::checks::{GuardrailProfileOwn, StoredCheck};
+        use streamscope_core::guardrail::{CheckKind, CheckMode, Checkpoint, GuardrailSettings, StoredClassifier};
         let id = |n: u128| uuid::Uuid::from_u128(n);
         let row = |kind: CheckKind, at: Checkpoint, mode, locked| StoredCheck {
             check: at.as_str().to_string(),
             kind: kind.as_str().to_string(),
             mode: Some(mode),
-            on_error: None,
             locked,
-            steps: vec![],
+            ..Default::default()
         };
+        let one = CheckKind::Classifier(id(20));
         let (default, follows, standalone) = (id(1), id(2), id(3));
         let kind = ProfileKind::Guardrail;
         let mut resp = make_response(vec![]);
-        // The keys an edge of the previous release reads make no check here.
-        resp.settings.insert("guardrail".to_string(), serde_json::json!({ "classifier_url": "http://old.test" }));
-        let detector = |n: u128, protocol: &str| StoredDetector {
+        let detector = |n: u128, protocol: &str| StoredClassifier {
             id: id(n),
             name: format!("d{n}"),
             protocol: protocol.to_string(),
@@ -1771,10 +1767,10 @@ pub(crate) mod tests {
             timeout_ms: 2000,
             max_windows: 6,
             max_windows_content: 32,
+            problem_from: Some(0.9),
             revision: 1,
-            is_guardrail_default: n == 20,
         };
-        resp.detectors = vec![detector(20, "guardrail_check"), detector(21, "guardrail_check"), detector(22, "one_day")];
+        resp.classifiers = vec![detector(20, "guardrail_check"), detector(21, "guardrail_check"), detector(22, "one_day")];
         resp.default_profiles = vec![(kind, default)];
         resp.profile_modes = vec![(default, kind, true), (follows, kind, false), (standalone, kind, true)];
         resp.workspace_profiles = vec![
@@ -1788,14 +1784,14 @@ pub(crate) mod tests {
             GuardrailProfileOwn {
                 profile_id: default,
                 checks: vec![
-                    row(CheckKind::Injection, Checkpoint::UserMessages, CheckMode::Enforce, true),
-                    row(CheckKind::Injection, Checkpoint::McpResults, CheckMode::Observe, false),
+                    row(one, Checkpoint::UserMessages, CheckMode::Enforce, true),
+                    row(one, Checkpoint::McpResults, CheckMode::Observe, false),
                 ],
                 ..Default::default()
             },
             GuardrailProfileOwn {
                 profile_id: standalone,
-                checks: vec![row(CheckKind::Injection, Checkpoint::UserMessages, CheckMode::Off, false)],
+                checks: vec![row(one, Checkpoint::UserMessages, CheckMode::Off, false)],
                 ..Default::default()
             },
         ];
@@ -1805,8 +1801,8 @@ pub(crate) mod tests {
         let does = |ws| {
             let of: &GuardrailSettings = cfg.effective_guardrail(ws);
             (
-                of.injection(Checkpoint::UserMessages).map(|c| c.enforces()),
-                of.injection(Checkpoint::McpResults).is_some(),
+                of.reads(Checkpoint::UserMessages).first().map(|c| c.enforces()),
+                !of.reads(Checkpoint::McpResults).is_empty(),
                 of.pii(Checkpoint::UserMessages).is_some(),
             )
         };
@@ -1818,68 +1814,59 @@ pub(crate) mod tests {
         // A profile no workspace of the body names, or a kind never set, is the Default's.
         assert_eq!(cfg.guardrail_default, *cfg.effective_guardrail(id(99)));
 
-        // A locked check asks whom the Default says, another the profile's pick;
-        // one this build cannot read is asked in vain, never left out.
-        let asks = |cfg: &streamscope_core::config::TenantConfig, ws, at| cfg.effective_guardrail(ws).injection(at).and_then(|c| c.classifier().map(|c| (c.url, c.unreadable)));
-        let pick = |n: u128| vec![StoredStep { step: 1, detector_id: id(n), clean_below: None }];
-        resp.guardrail_profiles[1].checks[0].steps = pick(21);
-        resp.guardrail_profiles[1].checks.push(StoredCheck { steps: pick(21), ..row(CheckKind::Injection, Checkpoint::WebPages, CheckMode::Observe, false) });
-        resp.guardrail_profiles[1].checks.push(StoredCheck { steps: pick(22), ..row(CheckKind::Injection, Checkpoint::McpResults, CheckMode::Observe, false) });
-        let picked = build_tenant_config(&resp);
-        assert_eq!(asks(&picked, id(11), Checkpoint::UserMessages), Some(("http://d20.test".to_string(), false)));
-        assert_eq!(asks(&picked, id(11), Checkpoint::WebPages), Some(("http://d21.test".to_string(), false)));
-        assert_eq!(asks(&picked, id(11), Checkpoint::McpResults).map(|(_, unreadable)| unreadable), Some(true));
-        assert_eq!(asks(&picked, id(99), Checkpoint::McpResults), Some(("http://d20.test".to_string(), false)));
-        // An expert is asked by its own model; one the body does not carry, or
-        // with no model, is asked in vain: never the default detector.
-        let asked = id(30);
-        let expert = |model: Option<&str>| streamscope_core::guardrail::StoredExpert {
-            id: asked, name: "Billing".into(), kind: "noul".into(), instructions: "Is it billing?".into(),
-            criteria: None, counts: None, flag_from: 0.3, level: streamscope_core::audit::FindingLevel::Major, model: model.map(String::from),
+        // Each detector of a text is a check of its own: a locked one runs beside
+        // those the profile chose. One this build cannot read, or the body does not
+        // carry, is asked in vain, never left out.
+        let asks = |cfg: &streamscope_core::config::TenantConfig, ws, at| {
+            let checks = cfg.effective_guardrail(ws).reads(at);
+            checks.iter().filter_map(|c| c.classifier().map(|c| (c.url, c.unreadable))).collect::<Vec<_>>()
         };
-        let check = StoredCheck { steps: vec![], ..row(CheckKind::Expert(asked), Checkpoint::McpResults, CheckMode::Enforce, false) };
-        resp.guardrail_profiles[1].checks.push(check);
-        let mut reads = |experts: Vec<streamscope_core::guardrail::StoredExpert>| {
-            resp.experts = experts;
+        let (d20, d21) = (("http://d20.test".to_string(), false), ("http://d21.test".to_string(), false));
+        for (n, at) in [(21, Checkpoint::UserMessages), (21, Checkpoint::WebPages), (22, Checkpoint::McpResults), (23, Checkpoint::AgentContent)] {
+            resp.guardrail_profiles[1].checks.push(row(CheckKind::Classifier(id(n)), at, CheckMode::Observe, false));
+        }
+        let picked = build_tenant_config(&resp);
+        assert_eq!(asks(&picked, id(11), Checkpoint::UserMessages), [d20.clone(), d21.clone()]);
+        assert_eq!(asks(&picked, id(11), Checkpoint::WebPages), [d21]);
+        for at in [Checkpoint::McpResults, Checkpoint::AgentContent] {
+            assert_eq!(asks(&picked, id(11), at).iter().map(|(_, unreadable)| *unreadable).collect::<Vec<_>>(), [true], "{at:?}");
+        }
+        assert_eq!(asks(&picked, id(99), Checkpoint::McpResults), [d20]);
+        // A question is asked by its own model; one the body does not carry, or
+        // with no model, is asked in vain.
+        let asked = id(30);
+        let question = |model: Option<&str>| streamscope_core::guardrail::StoredQuestion {
+            id: asked, name: "Billing".into(), kind: "noul".into(), instructions: "Is it billing?".into(),
+            criteria: serde_json::json!({ "problem_from": 0.3 }), model: model.map(String::from),
+        };
+        resp.guardrail_profiles[1].checks = vec![row(CheckKind::Question(asked), Checkpoint::McpResults, CheckMode::Enforce, false)];
+        let mut reads = |questions: Vec<streamscope_core::guardrail::StoredQuestion>| {
+            resp.questions = questions;
             let cfg = build_tenant_config(&resp);
             let found = cfg.effective_guardrail(id(11)).reads(Checkpoint::McpResults);
-            let [_, check] = &found[..] else { panic!("the expert, beside prompt injection: {found:?}") };
-            assert!(check.kind() == CheckKind::Expert(asked) && check.classifier().is_none());
-            let expert = check.expert().unwrap();
-            (expert.is_readable(), expert.model().map(String::from), expert.flag_from())
+            let [check] = &found[..] else { panic!("the question alone: {found:?}") };
+            assert!(check.kind() == CheckKind::Question(asked) && check.classifier().is_none());
+            let question = check.question().unwrap();
+            (question.is_readable(), question.model().map(String::from), question.wording().answers.criteria()["problem_from"].as_f64())
         };
-        assert_eq!(reads(vec![expert(Some("decider"))]), (true, Some("decider".to_string()), 0.3));
-        assert_eq!(reads(vec![expert(None)]), (true, None, 0.3));
+        assert_eq!(reads(vec![question(Some("decider"))]), (true, Some("decider".to_string()), Some(0.3)));
+        assert_eq!(reads(vec![question(None)]), (true, None, Some(0.3)));
         assert!(!reads(vec![]).0);
-        assert_eq!(asks(&build_tenant_config(&resp), id(99), Checkpoint::McpResults), Some(("http://d20.test".to_string(), false)));
-        resp.guardrail_profiles[1].checks.pop();
-        // A tenant with no detector reads nothing.
-        let detectors = std::mem::take(&mut resp.detectors);
-        resp.guardrail_profiles[1].checks.truncate(1);
-        assert_eq!(asks(&build_tenant_config(&resp), id(99), Checkpoint::UserMessages), None);
-        resp.detectors = detectors;
 
         // Nothing locked: Off reads nothing.
         resp.guardrail_profiles[0].checks[0].locked = false;
         let cfg = build_tenant_config(&resp);
         assert!(!cfg.effective_guardrail(id(12)).request_checks().any());
-        assert_eq!(cfg.effective_guardrail(id(11)).injection(Checkpoint::UserMessages), None);
+        assert!(cfg.effective_guardrail(id(11)).reads(Checkpoint::UserMessages).is_empty());
     }
 
     #[test]
     fn a_stored_check_this_build_does_not_know_is_named() {
         use streamscope_core::guardrail::checks::{GuardrailProfileOwn, StoredCheck};
-        let row = |kind: &str, check: &str| StoredCheck {
-            check: check.to_string(),
-            kind: kind.to_string(),
-            mode: None,
-            on_error: None,
-            locked: false,
-            steps: vec![],
-        };
+        let row = |kind: &str, check: &str| StoredCheck { check: check.to_string(), kind: kind.to_string(), ..Default::default() };
         let id = uuid::Uuid::from_u128(7);
         let own = |checks| vec![GuardrailProfileOwn { profile_id: id, checks, ..Default::default() }];
-        assert!(unknown_guardrail_checks(&own(vec![row("injection", "user_messages")])).is_empty());
+        assert!(unknown_guardrail_checks(&own(vec![row(&format!("classifier:{id}"), "user_messages")])).is_empty());
         // A kind, a place, and a pair that does not exist.
         let unknown = own(vec![row("toxicity", "user_messages"), row("pii", "user_messages"), row("pii", "web_pages")]);
         assert_eq!(unknown_guardrail_checks(&unknown), [format!("{id} toxicity/user_messages"), format!("{id} pii/web_pages")]);
@@ -1957,8 +1944,8 @@ pub(crate) mod tests {
             default_workspace_id: None,
             agent_workspace_id: None,
             guardrail_profiles: Vec::new(),
-            detectors: Vec::new(),
-            experts: Vec::new(),
+            classifiers: Vec::new(),
+            questions: Vec::new(),
             workspace_profiles: Vec::new(),
             default_profiles: Vec::new(),
             profile_modes: Vec::new(),
@@ -2022,8 +2009,8 @@ pub(crate) mod tests {
             default_workspace_id: None,
             agent_workspace_id: None,
             guardrail_profiles: Vec::new(),
-            detectors: Vec::new(),
-            experts: Vec::new(),
+            classifiers: Vec::new(),
+            questions: Vec::new(),
             workspace_profiles: Vec::new(),
             default_profiles: Vec::new(),
             profile_modes: Vec::new(),

@@ -35,15 +35,15 @@ export function needsAttention(b: AuditBadge): boolean {
   return true;
 }
 
-/** The audit row kinds a badge can be recorded on — what the badge filter
- *  offers per kind. Inclusive: a kind listed that never carries the badge
- *  only yields an empty filter, while a kind left out would hide a badge
- *  that exists. */
+/** The audit row kinds the badge filter offers a badge for: those it can be
+ *  recorded on, or none for a badge that is not filtered by. Inclusive: a kind
+ *  listed that never carries the badge only yields an empty filter, while a kind
+ *  left out would hide a badge that exists. */
 export type BadgeSurface = 'llm' | 'mcp' | 'web' | 'a2a';
 
 /** The picker's group a badge is listed under. `alert` is never offered: a
  *  session's alert is filtered by its alert level. */
-export type BadgeFamily =
+type BadgeFamily =
   | 'policy'
   | 'guardrail'
   | 'translation'
@@ -89,13 +89,14 @@ function prettyProtocol(p: string): string {
 export const GUARDRAIL_CATEGORY_LABELS: Record<string, string> = {
   prompt_injection: 'prompt injection',
   jailbreak: 'jailbreak',
-  pii: 'PII',
-  policy: 'policy',
+  pii: 'personal information',
+  policy: 'a rule of your organization',
 };
 
 /** One inline-guardrail finding attached to a rendered conversation event — a
  *  web tool-result (`phase: response`) or an inbound message (`phase: request`).
- *  Carries the category, raw confidence (bucketed for display), and outcome. */
+ *  Carries the category, the score and the outcome; the score is shown beside its
+ *  limit, in what was found. */
 export type GuardrailInfo = components['schemas']['GuardrailStepDiff'];
 
 /** Tone for a guardrail finding: an enforce-mode block is the strongest signal
@@ -174,14 +175,6 @@ export function guardrailIcon(g: Pick<GuardrailInfo, 'name' | 'category'>): Icon
   return 'shield';
 }
 
-/** Bucket a raw confidence into Low/Med/High — the UI never shows the raw f32
- *  (that lives only in the audit detail). */
-export function severityBucket(confidence: number): string {
-  if (confidence >= 0.95) return 'High';
-  if (confidence >= 0.85) return 'Medium';
-  return 'Low';
-}
-
 /** Badge codes worth surfacing on the collapsed audit row — the security,
  *  policy, and failure signals an operator scanning the list must spot at a
  *  glance (an SSRF refusal, a loop, a script error). What a check found is not
@@ -245,8 +238,14 @@ export function isAttentionCode(code: BadgeCode): boolean {
   return ATTENTION_BADGE_CODES.has(code);
 }
 
+/** What the badge filter can ask of a row: a badge it carries, or the sandbox it
+ *  was sent from, which is no recorded badge and has a tag of its own. */
+export type FilterCode = BadgeCode | 'sandbox';
+type FilterFamily = Exclude<BadgeFamily, 'alert'> | 'origin';
+
 /** The families the badge filter lists, in display order. */
-const BADGE_FILTER_FAMILIES: readonly Exclude<BadgeFamily, 'alert'>[] = [
+const BADGE_FILTER_FAMILIES: readonly FilterFamily[] = [
+  'origin',
   'policy',
   'guardrail',
   'translation',
@@ -257,54 +256,80 @@ const BADGE_FILTER_FAMILIES: readonly Exclude<BadgeFamily, 'alert'>[] = [
   'record',
 ];
 
+const SANDBOX = { label: 'Sandbox', help: () => m.browse_badge_help_sandbox(), family: 'origin', surfaces: ['llm', 'mcp', 'web', 'a2a'] } as const;
+
+/** A choice of the badge filter: its name, what it means, and where it is listed. */
+export function filterEntry(code: FilterCode): { label: string; help: () => string; family: FilterFamily | 'alert'; surfaces: readonly BadgeSurface[] } {
+  return code === 'sandbox' ? SANDBOX : BADGE_REGISTRY[code];
+}
+
+/** Whether the badge filter offers it on some list. */
+export function isFilterable(code: FilterCode): boolean {
+  return filterEntry(code).family !== 'alert' && filterEntry(code).surfaces.length > 0;
+}
+
 /** The badge filter's choices for rows of `surfaces`: every code one of them
  *  can carry, grouped by family in display order, each group by label; the
  *  alert family never (alerts are filtered by level). */
-export function badgeFilterGroups(
-  surfaces: readonly BadgeSurface[],
-): { family: Exclude<BadgeFamily, 'alert'>; codes: BadgeCode[] }[] {
-  const codes = (Object.keys(BADGE_REGISTRY) as BadgeCode[]).filter((c) =>
-    BADGE_REGISTRY[c].surfaces.some((sf) => surfaces.includes(sf)),
-  );
+export function badgeFilterGroups(surfaces: readonly BadgeSurface[]): { family: FilterFamily; codes: FilterCode[] }[] {
+  const codes = FILTER_CODES.filter((c) => filterEntry(c).surfaces.some((sf) => surfaces.includes(sf)));
   return BADGE_FILTER_FAMILIES.map((family) => ({
     family,
     codes: codes
-      .filter((c) => BADGE_REGISTRY[c].family === family)
-      .sort((a, b) => BADGE_REGISTRY[a].label.localeCompare(BADGE_REGISTRY[b].label)),
+      .filter((c) => filterEntry(c).family === family)
+      .sort((a, b) => filterEntry(a).label.localeCompare(filterEntry(b).label)),
   })).filter((g) => g.codes.length > 0);
 }
 
-/** The codes of a `badges` filter value that the badge filter offers for rows
- *  of `surfaces`: what the picker shows ticked. */
-export function offeredBadgeFilter(value: string | undefined, surfaces: readonly BadgeSurface[]): BadgeCode[] {
-  const offered = new Set(badgeFilterGroups(surfaces).flatMap((g) => g.codes));
-  return parseBadgeFilter(value).filter((c) => offered.has(c));
+/** A `badges` filter value: comma-separated codes, each one the rows have (any
+ *  of them) or, after `!`, one they have not (none of them). `unknown`: the
+ *  tokens the filter never offers, as they are written. */
+export interface BadgeFilterValue {
+  with: FilterCode[];
+  without: FilterCode[];
+  unknown: string[];
 }
 
-/** The codes of a `badges` filter value that no list can be filtered by: a
- *  misspelled or stale one, or an alert. */
-export function unknownBadgeFilter(value: string | undefined): string[] {
-  const known = new Set<string>(parseBadgeFilter(value));
-  return [...new Set((value ?? '').split(',').map((c) => c.trim()))].filter((c) => c !== '' && !known.has(c));
+export function parseBadgeFilter(value: string | undefined): BadgeFilterValue {
+  const out = { with: new Set<FilterCode>(), without: new Set<FilterCode>(), unknown: new Set<string>() };
+  for (const raw of (value ?? '').split(',')) {
+    const token = raw.trim();
+    if (token === '') continue;
+    const not = token.startsWith('!');
+    const code = FILTER_CODES.find((c) => c === (not ? token.slice(1) : token));
+    if (code && isFilterable(code)) out[not ? 'without' : 'with'].add(code);
+    else out.unknown.add(token);
+  }
+  return { with: [...out.with], without: [...out.without], unknown: [...out.unknown] };
+}
+
+function formatBadgeFilter(v: BadgeFilterValue): string {
+  return [...v.with, ...v.without.map((c) => `!${c}`), ...v.unknown].join(',');
+}
+
+/** A filter value without the codes that rows of `surfaces` cannot carry: they
+ *  were picked for another kind. The unknown tokens stay. */
+export function offeredBadgeFilter(value: string | undefined, surfaces: readonly BadgeSurface[]): BadgeFilterValue {
+  const offered = (c: FilterCode) => filterEntry(c).surfaces.some((sf) => surfaces.includes(sf));
+  const v = parseBadgeFilter(value);
+  return { with: v.with.filter(offered), without: v.without.filter(offered), unknown: v.unknown };
 }
 
 /** What a list of `surfaces` sends for a `badges` filter value: the offered
- *  codes, and the unknown ones too, for the server to refuse by name — dropped,
- *  they would list everything as if it matched. A known code these kinds cannot
- *  carry is left out: it was picked for another kind. */
+ *  codes, and the unknown tokens too, for the server to refuse by name: dropped,
+ *  they would list everything as if it matched. */
 export function sentBadgeFilter(value: string | undefined, surfaces: readonly BadgeSurface[]): string {
-  return [...offeredBadgeFilter(value, surfaces), ...unknownBadgeFilter(value)].join(',');
+  return formatBadgeFilter(offeredBadgeFilter(value, surfaces));
 }
 
-/** A `badges` filter value (comma-separated codes) as the known codes it
- *  names, in order, once each. */
-export function parseBadgeFilter(value: string | undefined): BadgeCode[] {
-  const seen = new Set<BadgeCode>();
-  for (const raw of (value ?? '').split(',')) {
-    const c = raw.trim();
-    if (Object.hasOwn(BADGE_REGISTRY, c) && BADGE_REGISTRY[c as BadgeCode].family !== 'alert') seen.add(c as BadgeCode);
-  }
-  return [...seen];
+/** The filter value after a click on `code`: not asked → with → without → not
+ *  asked. Every other token stays. */
+export function cycleBadgeFilter(value: string | undefined, code: FilterCode): string {
+  const v = parseBadgeFilter(value);
+  const [has, not] = [v.with.includes(code), v.without.includes(code)];
+  const rest = { ...v, with: v.with.filter((c) => c !== code), without: v.without.filter((c) => c !== code) };
+  if (not) return formatBadgeFilter(rest);
+  return formatBadgeFilter(has ? { ...rest, without: [...rest.without, code] } : { ...rest, with: [...rest.with, code] });
 }
 
 /** A guardrail badge that only a personal-information check can have raised. */
@@ -387,44 +412,34 @@ export function detailBadges(
   return dedupeBadgesByCode((row.badges ?? []).filter((b) => !said(b)));
 }
 
-/** Why a text was not screened, and what became of it. */
+/** What becomes of a text that a detector did not read. */
+const DECIDED = 'In the profile, "If there is no answer" says if it passes.';
+
+/** Why a text was not read, and what became of it. */
 function guardrailErrorText(reason: string): string {
-  // An incomplete scan is not a detector failure: it reads the same every
-  // time (window cap, empty extraction, text too long for the classifier,
-  // truncated stream capture), so the rest was never screened
-  // either way. A transient cause carries its own reason.
-  if (reason === 'incomplete_scan') {
-    return 'Injection guardrail could not screen the content in full — it exceeded the scan window cap, was too long for the classifier, yielded no readable text, or was captured only in part. The unscreened remainder was never classified: in Observe it was delivered and only recorded; in Block the choice for a failed check decided whether it passed.';
+  switch (reason) {
+    // No failure of the detector: it reads the same every time (a limit, no readable text, a cut stream).
+    case 'incomplete_scan':
+      return `A detector did not read all of the text: it is too long, has no readable text, or was only recorded in part. ${DECIDED}`;
+    case 'refused':
+      return `A classifier could not read a part of the text: the part is too long for it, or it had an error. It is read again with the next request. ${DECIDED}`;
+    // What fits depends on what else was read with it.
+    case 'round_budget':
+      return `A classifier had no time left to read all of the text. It is read again with the next request. ${DECIDED}`;
+    case 'credential':
+      return `A hosted classifier has no credential that can be used. Enter it under Guardrail → Definitions. ${DECIDED}`;
+    case 'credential_refused':
+      return `A hosted classifier refused the credential (HTTP 401 or 403), or its quota is used up. Check it under Guardrail → Definitions. ${DECIDED}`;
+    case 'settings':
+      return `The saved settings of a classifier cannot be read. Save them again under Guardrail → Definitions. ${DECIDED}`;
+    // Personal information is looked for in the gateway: it asks nobody, and what it did not read passes.
+    case 'pii_incomplete':
+      return 'The arguments of this tool call were too long or too deep to be read in full for personal information. The part that was not read was not checked, and the call was not refused for it.';
+    case 'pii_unfinished':
+      return 'The search for personal information did not finish. The text was not checked, and it was not withheld for it.';
+    default:
+      return `A detector gave no answer (${reason}). ${DECIDED}`;
   }
-  // A part the classifier could not read: over its token limit, or an error on it.
-  if (reason === 'refused') {
-    return 'Injection guardrail screened this content only in part — the classifier could not read part of it: it was over its token limit, or the classifier had an error on it. The unscreened remainder is screened again on the next request; meanwhile the per-profile fail-mode decided whether it passed.';
-  }
-  // The round's budget ran out before this content: what fits depends on
-  // what else was screened with it, so it is screened again next time.
-  if (reason === 'round_budget') {
-    return 'Injection guardrail screened this content only in part — the round\'s budget (what the classifier reads in one screening, or its time: the detector timeout) ran out first. The unscreened remainder is screened again on the next request; meanwhile the per-profile fail-mode decided whether it passed.';
-  }
-  // A hosted classifier's credential: none usable here, or refused by it.
-  if (reason === 'credential') {
-    return 'Injection guardrail could not call the hosted classifier — no usable credential (none set, entered for another endpoint, or undecryptable). Set it under Guardrail → Setup. The per-profile fail-mode decided the outcome; content went unscored.';
-  }
-  if (reason === 'credential_refused') {
-    return 'Injection guardrail was refused by the hosted classifier (HTTP 401/403) — its credential was rejected (revoked, rotated or lacking a role) or its quota is spent. Check it under Guardrail → Setup. The per-profile fail-mode decided the outcome; content went unscored.';
-  }
-  // The stored classifier settings do not parse: no classifier was asked.
-  if (reason === 'settings') {
-    return 'Injection guardrail could not run — the stored classifier settings cannot be read. Save them again under Guardrail → Setup. The per-profile fail-mode decided the outcome; content went unscored.';
-  }
-  // The personal-information detector runs in the gateway: it asks no classifier
-  // and has no fail mode.
-  if (reason === 'pii_incomplete') {
-    return 'The arguments of this tool call were too long or too deep to be read in full for personal information. The part that was not read was not checked, and the call was not refused for it.';
-  }
-  if (reason === 'pii_unfinished') {
-    return 'The personal-information check did not finish. The content was not checked, and it was not withheld for it.';
-  }
-  return `Injection guardrail detector errored (${reason}) — fail-mode decided the outcome; content went unscored`;
 }
 
 export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
@@ -444,7 +459,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     iconName: 'pencil',
   },
   modified_not_applied: {
-    label: 'Not applied',
+    label: 'Would change',
     help: () => m.badge_help_modified_not_applied(),
     family: 'policy',
     surfaces: ['llm', 'mcp', 'a2a'],
@@ -1021,13 +1036,13 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
-  // Inline injection guardrail — screens untrusted web search/fetch content
-  // before it is folded back into the model.
+  // What a detector of the guardrail found while the request passed.
   guardrail: {
     label: 'Guardrail',
     help: () => m.badge_help_guardrail(),
     family: 'guardrail',
-    surfaces: ['llm', 'web', 'a2a', 'mcp'],
+    // Not in the filter: what the guardrail found is the row's finding (`Found`).
+    surfaces: [],
     tooltip: (b) => {
       if (b.code !== 'guardrail') return '';
       const cats = b.categories
@@ -1040,9 +1055,9 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       }
       const verb =
         b.action === 'block'
-          ? 'blocked (content stripped to a placeholder)'
-          : 'flagged (content left untouched: the check observes)';
-      return `Injection guardrail ${verb}: ${cats} — ${severityBucket(b.max_confidence)} confidence`;
+          ? 'found something and stopped it'
+          : 'found something and only recorded it';
+      return `The guardrail ${verb}: ${cats}`;
     },
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'shield',
@@ -1081,7 +1096,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     iconName: 'search',
   },
   cache_store_skipped: {
-    label: 'Not Cached',
+    label: 'Answer not saved',
     help: () => m.badge_help_cache_store_skipped(),
     family: 'cache',
     surfaces: ['llm'],
@@ -1192,7 +1207,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     label: 'Sandbox not confirmed',
     help: () => m.badge_help_unattested(),
     family: 'policy',
-    // No longer recorded: where a request was sent from is its own filter.
+    // No longer recorded: `sandbox` says where a request was sent from.
     surfaces: [],
     tooltip: () => m.badge_help_unattested(),
     classes: 'bg-(--tag-amber-bg) text-(--tag-amber-text) border border-(--warning)/30',
@@ -1263,3 +1278,6 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     iconName: 'alert',
   },
 };
+
+/** Every choice of the badge filter, those of no list included. */
+const FILTER_CODES: readonly FilterCode[] = ['sandbox', ...(Object.keys(BADGE_REGISTRY) as BadgeCode[])];

@@ -35,9 +35,10 @@
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import ScopeFilters from '#lib/components/browse/ScopeFilters.svelte';
   import FindingFilter from '#lib/components/filter/FindingFilter.svelte';
-  import ExpertFilter from '#lib/components/filter/ExpertFilter.svelte';
+  import ResultFilter from '#lib/components/filter/ResultFilter.svelte';
+  import { RESULT_IS } from '#lib/detectorResults.js';
   import BadgePicker from '#lib/components/filter/BadgePicker.svelte';
-  import { sentBadgeFilter, type BadgeSurface } from '#lib/badges.js';
+  import { parseBadgeFilter, sentBadgeFilter, type BadgeSurface } from '#lib/badges.js';
   import { FIGURE_SORT_MAX_DAYS, figureSortFits } from '#lib/browse/sort.js';
   import { m } from '#lib/paraglide/messages.js';
 
@@ -65,7 +66,7 @@
     a2aAgents: [],
     qosClassNames: new Map(),
     keys: [],
-    experts: [],
+    detectors: [],
   });
   let loading = $state(true);
   // A refresh keeps what is shown, so a refresh never blanks it; a filter or
@@ -195,7 +196,6 @@
   /** A cache filter value, as the bar names it. */
   function cacheFilterLabel(value: (typeof AUDIT_CACHE_FILTERS)[number]): string {
     switch (value) {
-      case 'hit': return m.browse_cache_hit();
       case 'not_hit': return m.browse_cache_not_hit();
       case 'looked_up': return m.browse_cache_looked_up();
     }
@@ -236,7 +236,7 @@
   // until Enter reloads the list.
   const EXACT_FILTERS = [
     'app', 'model_used', 'model_requested', 'host', 'web_query', 'resource', 'cache', 'cache_mode',
-    'upstream_server_id', 'methods', 'run_id', 'has_guardrail', 'has_blocked',
+    'upstream_server_id', 'methods', 'run_id', 'has_blocked', 'key_id',
   ] as const;
   const exactSet = () => EXACT_FILTERS.filter((k) => !!filters.values[k]);
   let exactShown = $state<string[]>(exactSet());
@@ -246,9 +246,6 @@
     pager.reset();
     await loadLogs();
   }
-
-  /** The experts whose results this kind of request can hold. */
-  const experts = $derived(filterKind === 'decision' ? options.experts : options.experts.filter((e) => e.live));
 
   /** The kind changed: an order the new kind cannot serve is dropped, so the
    *  URL and the sort control never name one the list does not apply. */
@@ -263,11 +260,6 @@
     filters.values.methods = '';
     // Nor a filter a link set that this kind's list does not send.
     if (auditFilterFields(filters.values, filterKind, contentHidden).has_blocked === undefined) filters.values.has_blocked = '';
-    // Nor an expert this kind's list does not offer.
-    if (filters.values.expert_id && !experts.some((e) => e.id === filters.values.expert_id)) {
-      filters.values.expert_id = '';
-      filters.values.expert_result = '';
-    }
     await applyFilters();
   }
 
@@ -352,22 +344,7 @@
       </SelectInput>
     </FilterField>
     <FindingFilter bind:values={filters.values} onchange={applyFilters} />
-    <FilterField label={m.browse_filter_sandbox()} class="min-w-32.5">
-      <SelectInput bind:value={filters.values.sandboxed} onchange={applyFilters} data-testid="filter-sandbox">
-        <option value="">{m.browse_all()}</option>
-        <option value="true">{m.browse_filter_sandbox_inside()}</option>
-        <option value="false">{m.browse_filter_sandbox_outside()}</option>
-      </SelectInput>
-    </FilterField>
-    <!-- What a figure of the guardrail or of the tool rules counted: shown while set. -->
-    {#if exactShown.includes('has_guardrail')}
-      <FilterField label={m.browse_filter_guardrail()} class="min-w-32.5">
-        <SelectInput bind:value={filters.values.has_guardrail} onchange={applyFilters}>
-          <option value="">{m.browse_all()}</option>
-          <option value="true">{m.browse_filter_guardrail_flagged()}</option>
-        </SelectInput>
-      </FilterField>
-    {/if}
+    <!-- What a figure of the tool rules counted: shown while set. -->
     {#if exactShown.includes('has_blocked')}
       <FilterField label={filterKind === 'a2a' ? m.browse_filter_blocked() : m.browse_filter_blocked_tools()} class="min-w-32.5">
         <SelectInput bind:value={filters.values.has_blocked} onchange={applyFilters}>
@@ -378,8 +355,9 @@
     {/if}
     <!-- Any of the picked badges, on every arm the kind lists. -->
     <BadgePicker bind:value={filters.values.badges} surfaces={badgeSurfaces} onchange={applyFilters} />
-    <ExpertFilter bind:values={filters.values} {experts} onchange={applyFilters} />
-    {#if !p.portal && options.keys.length > 0}
+    <ResultFilter by="detector" bind:values={filters.values} readers={options.detectors} results={RESULT_IS} onchange={applyFilters} />
+    <!-- One key, set by a dashboard's link: shown only while set. -->
+    {#if !p.portal && exactShown.includes('key_id')}
       <FilterField label={m.browse_filter_key()} class="min-w-40">
         <SelectInput bind:value={filters.values.key_id} onchange={applyFilters}>
           <option value="">{m.browse_filter_key_all()}</option>
@@ -628,13 +606,13 @@
           href={contentHidden ? undefined : scopeHref(slug, page.url.pathname, requestHref(row.request_id, filters.values.workspace_id))}
           onFilterUser={userFilter ? filterByUser : undefined}
           showKindChip={filterKind === 'all' || filterKind === 'model'}
-          filtered={badgesSent ? badgesSent.split(',') : []}
+          filtered={parseBadgeFilter(badgesSent).with}
           explore={activityHidden ? undefined : exploreHref(row)}
         />
       {/each}
       <!-- A cut search found nothing yet: the notice below says why. -->
       {#if logs.length === 0 && !pager.scanCut}
-        <EmptyState title={filters.values.expert_id || filters.values.expert_result ? m.browse_expert_empty_title() : m.browse_audit_empty_title()} body={m.browse_audit_empty_body()}>
+        <EmptyState title={filters.values.detector_id || filters.values.detector_result ? m.browse_detector_empty_title() : m.browse_audit_empty_title()} body={m.browse_audit_empty_body()}>
           {#snippet action()}
             <button
               onclick={clearFilters}

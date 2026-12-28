@@ -21,7 +21,7 @@ use crate::config::TenantConfig;
 use crate::decision::{self, NoReading, Reading, Wording};
 use crate::credential_header::CredentialHeader;
 use crate::error::AppError;
-use crate::guardrail::{ExpertResults, Judge, Reader};
+use crate::guardrail::{DetectorResults, Judge, Reader};
 use crate::http_body::{read_body_capped, sanitize_reqwest, CappedReadError};
 use crate::pricing::{Unit, Units};
 
@@ -373,7 +373,7 @@ fn refused(status: u16, why: Option<&str>) -> Undecided {
     }
 }
 
-/// Asks the experts' questions for the requests of one tenant ([`decide`]).
+/// Asks the questions' questions for the requests of one tenant ([`decide`]).
 struct GatewayJudge {
     state: Arc<super::AppState>,
     config: Arc<TenantConfig>,
@@ -399,15 +399,15 @@ impl Judge for GatewayJudge {
     }
 }
 
-/// Whose request the guardrail reads texts for, able to ask the experts of
+/// Whose request the guardrail reads texts for, able to ask the questions of
 /// `workspace` when any is on there.
 pub fn reader(state: &Arc<super::AppState>, config: &Arc<TenantConfig>, workspace: uuid::Uuid, tenant: uuid::Uuid, user: uuid::Uuid) -> Reader {
     let reader = Reader::new(tenant, user);
-    if !config.effective_guardrail(workspace).has_experts() {
+    if !config.effective_guardrail(workspace).has_questions() {
         return reader;
     }
     let judge = GatewayJudge { state: state.clone(), config: config.clone() };
-    reader.asking(Arc::new(judge), ExpertResults::default())
+    reader.asking(Arc::new(judge), DetectorResults::default())
 }
 
 /// The built-in agent, by its live key in the Agent workspace. Another key bound

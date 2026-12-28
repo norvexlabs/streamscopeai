@@ -20,7 +20,6 @@ const DRILLED: Required<{ [K in DrillFilter]: [AuditKind, string] }> = {
   api_version: ['llm', 'responses'],
   media_type: ['llm', 'image_input'],
   has_blocked: ['llm', 'true'],
-  has_guardrail: ['all', 'true'],
   level: ['all', 'major'],
   blocked: ['all', 'false'],
   cache: ['llm', 'looked_up'],
@@ -33,6 +32,8 @@ const DRILLED: Required<{ [K in DrillFilter]: [AuditKind, string] }> = {
   agent_slug: ['a2a', 'agent'],
   task_state: ['a2a', 'TASK_STATE_COMPLETED'],
   methods: ['mcp', 'tools/call'],
+  detector_id: ['all', '00000000-0000-4000-8000-000000000003'],
+  detector_result: ['all', 'blocked'],
 };
 
 describe('auditFilterFields', () => {
@@ -54,11 +55,11 @@ describe('auditFilterFields', () => {
     expect(auditFilterFields({ upstream_server_id: id }, 'web', false).upstream_server_id).toBeUndefined();
   });
 
-  it('sends every result an expert filter offers, and no other', () => {
+  it('sends every result a detector filter offers, and no other', () => {
     for (const result of ['checked', 'flagged', 'clean', 'not_checked']) {
-      expect(auditFilterFields({ expert_result: result }, 'all', false).expert_result).toBe(result);
+      expect(auditFilterFields({ detector_result: result }, 'all', false).detector_result).toBe(result);
     }
-    expect(auditFilterFields({ expert_result: 'nope' }, 'all', false).expert_result).toBeUndefined();
+    expect(auditFilterFields({ detector_result: 'nope' }, 'all', false).detector_result).toBeUndefined();
   });
 
   it('sends a run under every kind, hidden content or not', () => {
@@ -69,7 +70,7 @@ describe('auditFilterFields', () => {
   });
 
   it('sends a model under every kind of model call, and what only a request has under none of a decision', () => {
-    const v = { model_used: 'm', upstream_server_id: 's', api_version: 'responses', media_type: 'image', cache: 'hit', has_blocked: 'true' };
+    const v = { model_used: 'm', upstream_server_id: 's', api_version: 'responses', media_type: 'image', cache: 'not_hit', has_blocked: 'true' };
     for (const kind of ['llm', 'model'] as const) {
       expect(auditFilterFields(v, kind, false), kind).toMatchObject({ ...v, has_blocked: true });
     }

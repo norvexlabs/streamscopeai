@@ -26,7 +26,7 @@
     conversation_session_messages: 'Session message index',
     tool_definitions: 'Tool definitions',
     sessions: 'Sessions',
-    expert_results: 'Expert scores',
+    expert_results: 'Detector results',
     audit_media_blobs: 'Images, audio and files',
   };
   const tablesBySize = $derived([...(platform?.tables ?? [])].sort((a, b) => b.size_bytes - a.size_bytes));

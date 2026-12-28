@@ -1,20 +1,12 @@
 <script lang="ts">
-  // The badge filter of the browse views (Audit, Sessions), on both planes: a
-  // multi-select of badge codes, URL-bound by the page's `UrlFilters` as a
-  // comma-separated value. A row matches when it carries ANY picked badge.
-  // The choices are the codes the listed kinds can carry (`surfaces`), grouped
-  // by family; each says what it means. A code no badge has is shown as typed:
-  // the list sends it, and the server refuses it (`sentBadgeFilter`).
+  // The badge filter of the browse views (Audit, Sessions), on both planes,
+  // URL-bound by the page's `UrlFilters`. Each badge is not asked, wanted
+  // ("with", any of them) or ruled out ("without", none of them): a click goes to
+  // the next. The choices are what the listed kinds can carry (`surfaces`),
+  // grouped by family; each says what it means. A token no choice has is shown as
+  // typed: the list sends it, and the server refuses it (`sentBadgeFilter`).
   import FilterField from '#lib/components/filter/FilterField.svelte';
-  import {
-    BADGE_REGISTRY,
-    badgeFilterGroups,
-    offeredBadgeFilter,
-    unknownBadgeFilter,
-    type BadgeCode,
-    type BadgeFamily,
-    type BadgeSurface,
-  } from '#lib/badges.js';
+  import { badgeFilterGroups, cycleBadgeFilter, filterEntry, offeredBadgeFilter, type BadgeSurface, type FilterCode } from '#lib/badges.js';
   import { m } from '#lib/paraglide/messages.js';
 
   let {
@@ -41,7 +33,8 @@
     if (e.key === 'Escape' && details?.open) details.open = false;
   }
 
-  const FAMILY_LABEL: Record<Exclude<BadgeFamily, 'alert'>, () => string> = {
+  const FAMILY_LABEL: Record<ReturnType<typeof badgeFilterGroups>[number]['family'], () => string> = {
+    origin: m.browse_badge_family_origin,
     policy: m.browse_badge_family_policy,
     guardrail: m.browse_badge_family_guardrail,
     translation: m.browse_badge_family_translation,
@@ -52,38 +45,39 @@
     record: m.browse_badge_family_record,
   };
 
-  const selected = $derived(new Set(offeredBadgeFilter(value, surfaces)));
-  const unknown = $derived(unknownBadgeFilter(value));
+  const asked = $derived(offeredBadgeFilter(value, surfaces));
   const groups = $derived.by(() => {
     const q = query.trim().toLowerCase();
     return badgeFilterGroups(surfaces)
       .map((g) => ({
         ...g,
-        codes: q
-          ? g.codes.filter((c) => BADGE_REGISTRY[c].label.toLowerCase().includes(q) || c.includes(q))
-          : g.codes,
+        codes: q ? g.codes.filter((c) => filterEntry(c).label.toLowerCase().includes(q) || c.includes(q)) : g.codes,
       }))
       .filter((g) => g.codes.length > 0);
   });
 
-  const label = $derived.by(() => {
-    const picked = [...selected];
-    if (unknown.length > 0) return unknown.join(', ');
-    if (picked.length === 0) return m.browse_filter_badges_any();
-    if (picked.length === 1) return BADGE_REGISTRY[picked[0]].label;
-    return m.browse_filter_badges_count({ count: picked.length });
-  });
+  /** Everything asked, in words. */
+  const words = $derived([
+    ...asked.with.map((c) => filterEntry(c).label),
+    ...asked.without.map((c) => m.browse_badge_without({ badge: filterEntry(c).label })),
+    ...asked.unknown,
+  ]);
+  const label = $derived(
+    asked.unknown.length > 0
+      ? asked.unknown.join(', ')
+      : words.length === 0
+        ? m.browse_filter_badges_any()
+        : words.length === 1
+          ? words[0]
+          : m.browse_filter_badges_count({ count: words.length }),
+  );
 
-  function commit(next: Set<BadgeCode>): void {
-    value = [...next].sort().join(',');
+  const stateOf = (code: FilterCode) => (asked.with.includes(code) ? 'with' : asked.without.includes(code) ? 'without' : null);
+  const STATE = { with: m.browse_badge_state_with, without: m.browse_badge_state_without };
+
+  function commit(next: string): void {
+    value = next;
     onchange?.();
-  }
-
-  function toggle(code: BadgeCode): void {
-    const next = new Set(selected);
-    if (next.has(code)) next.delete(code);
-    else next.add(code);
-    commit(next);
   }
 </script>
 
@@ -92,7 +86,7 @@
 <FilterField label={m.browse_filter_badges()} class="min-w-36" for="{uid}-summary">
   <details class="bp" bind:this={details}>
     <summary id="{uid}-summary">
-      <span class="truncate">{label}</span>
+      <span class="truncate" title={words.join(', ') || undefined}>{label}</span>
       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
         <path d="M6 9l6 6 6-6" />
       </svg>
@@ -100,18 +94,20 @@
     <div class="bp-panel">
       <div class="bp-actions">
         <input class="bp-search" type="search" bind:value={query} placeholder={m.browse_filter_badges_search()} aria-label={m.browse_filter_badges_search()} />
-        <button type="button" onclick={() => commit(new Set())} disabled={selected.size === 0 && unknown.length === 0}>{m.browse_filter_badges_clear()}</button>
+        <button type="button" onclick={() => commit('')} disabled={words.length === 0}>{m.browse_filter_badges_clear()}</button>
       </div>
+      <p class="bp-hint">{m.browse_badge_hint()}</p>
       {#each groups as g (g.family)}
         <div class="bp-family">{FAMILY_LABEL[g.family]()}</div>
         {#each g.codes as code (code)}
-          <label class="bp-row">
-            <input type="checkbox" checked={selected.has(code)} onchange={() => toggle(code)} />
+          {const state = $derived(stateOf(code))}
+          <button type="button" class="bp-row" data-code={code} data-state={state ?? 'any'} aria-pressed={state !== null} onclick={() => commit(cycleBadgeFilter(value, code))}>
             <span class="bp-text">
-              <span class="bp-label">{BADGE_REGISTRY[code].label}</span>
-              <span class="bp-help">{BADGE_REGISTRY[code].help()}</span>
+              <span class="bp-label">{filterEntry(code).label}</span>
+              <span class="bp-help">{filterEntry(code).help()}</span>
             </span>
-          </label>
+            {#if state}<span class="bp-state">{STATE[state]()}</span>{/if}
+          </button>
         {/each}
       {:else}
         <div class="bp-empty">{m.browse_filter_badges_none()}</div>
@@ -206,7 +202,16 @@
     text-transform: uppercase;
     letter-spacing: 0.05em;
   }
+  .bp-hint {
+    margin: 0;
+    padding: 0.25rem 0.5rem 0;
+    color: var(--text-secondary);
+    font-size: 0.6875rem;
+    white-space: normal;
+  }
   .bp-row {
+    width: 100%;
+    text-align: left;
     display: flex;
     align-items: flex-start;
     gap: 0.5rem;
@@ -217,11 +222,24 @@
   .bp-row:hover {
     background: var(--bg-hover);
   }
-  .bp-row > input {
-    margin-top: 0.1875rem;
-    accent-color: var(--accent);
+  .bp-state {
+    flex: none;
+    padding: 0.0625rem 0.375rem;
+    border: 1px solid var(--border);
+    border-radius: 0.25rem;
+    font-size: 0.6875rem;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .bp-row[data-state='with'] > .bp-state {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .bp-row[data-state='without'] .bp-label {
+    text-decoration: line-through;
   }
   .bp-text {
+    flex: 1;
     display: flex;
     flex-direction: column;
     gap: 0.125rem;

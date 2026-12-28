@@ -3716,7 +3716,7 @@ fn render_spend(spend: Option<crate::routes::SpendTotal>, decimals: usize) -> St
 
 /// Write a session alert: its text (`sessions.alert_level` / `alert_expert_axis` /
 /// `alert_note`), and what it finds (`findings::keep_afterwards`), which an `info`
-/// remark is not. `score`: that of an expert that gives one, and its limit. A note already held word for
+/// remark is not. `decisive`: what decided, of an expert that asks a question. A note already held word for
 /// word (each starts a line with its `[axis:level]` tag) adds nothing: a session analyzed again by a model saying the same
 /// thing. Anything else is appended, because a differently worded note may be a
 /// different finding.
@@ -3727,7 +3727,7 @@ async fn write_session_alert(
     axis: &str,
     level: &str,
     note: &str,
-    score: Option<(f32, f32)>,
+    decisive: Option<&streamscope_core::decision::Decisive>,
 ) {
     let Ok(sid) = uuid::Uuid::parse_str(session_id) else {
         return;
@@ -3749,8 +3749,8 @@ async fn write_session_alert(
             return Ok(());
         }
         if let Some(level) = FindingLevel::named(level) {
-            let note = Some(note.trim()).filter(|said| !said.is_empty() && score.is_none());
-            keep_afterwards(&mut tx, tenant_id, sid, NewFinding { expert: axis, level, note, score }).await?;
+            let note = Some(note.trim()).filter(|said| !said.is_empty() && decisive.is_none());
+            keep_afterwards(&mut tx, tenant_id, sid, NewFinding { expert: axis, level, note, said: decisive }).await?;
         }
         let noted = sqlx::query(
         "UPDATE sessions SET \

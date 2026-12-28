@@ -1396,11 +1396,11 @@ mod profile_kind_tests {
     /// `Off` too, runs nothing.
     #[test]
     fn an_off_workspace_runs_the_locked_checks_but_the_agents_none() {
-        use crate::guardrail::{settings::fixture, CheckKind, CheckMode, Checkpoint, GuardrailFailMode, GuardrailSettings};
+        use crate::guardrail::{settings::fixture, CheckMode, Checkpoint, GuardrailFailMode, GuardrailSettings};
         let (ws, agent) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         let locked = fixture::only(
             &fixture::at("http://c.test"),
-            &[(CheckKind::Injection, Checkpoint::UserMessages, CheckMode::Enforce, GuardrailFailMode::Closed)],
+            &[(fixture::INJECTION, Checkpoint::UserMessages, CheckMode::Enforce, GuardrailFailMode::Closed)],
         );
         let mut cfg = TenantConfig { guardrail_off: locked.clone(), agent_workspace_id: Some(agent), ..Default::default() };
         for id in [ws, agent] {

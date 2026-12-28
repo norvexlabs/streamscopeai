@@ -25,7 +25,7 @@ import type { components } from '#lib/generated/api-types.js';
 export const AUDIT_FILTER_KEYS = [
   // Cross-kind (applied on every arm).
   'user_email', 'user_id', 'workspace_ids', 'app_id', 'app', 'error_category',
-  'search', 'kind', 'jti', 'has_guardrail', 'level', 'blocked', 'sandboxed', 'badges', 'key_id', 'run_id',
+  'search', 'kind', 'jti', 'level', 'blocked', 'badges', 'key_id', 'run_id',
   // The page's order (`latency` under one kind; `cost` / `tokens` under `llm`).
   'sort',
   // LLM-only.
@@ -37,17 +37,17 @@ export const AUDIT_FILTER_KEYS = [
   'tool_id', 'resource_uri', 'resource', 'prompt_id', 'virtual_server_id', 'upstream_server_id',
   // A2A-only, but `methods`: an MCP or an A2A method.
   'agent_slug', 'task_state', 'methods',
-  // An expert that gives a score, and what it said: of the request, or under
+  // A detector of the guardrail, and what it said: of the request, or under
   // `decision` in the call to its model.
-  'expert_id', 'expert_result',
+  'detector_id', 'detector_result',
 ] as const;
 
 type AuditFilterKey = (typeof AUDIT_FILTER_KEYS)[number];
 
 /** The audit keys only the console reads: they name whose rows are shown, which
- *  the portal's server decides, or an expert, which is an administrator's. The
+ *  the portal's server decides, or a detector, which is an administrator's. The
  *  portal plane drops them. */
-export const CONSOLE_ONLY_AUDIT_KEYS = ['user_id', 'workspace_ids', 'jti', 'key_id', 'expert_id', 'expert_result'] as const;
+export const CONSOLE_ONLY_AUDIT_KEYS = ['user_id', 'workspace_ids', 'jti', 'key_id', 'detector_id', 'detector_result'] as const;
 
 /** Period keys carried by a scoped deep-link so the target window matches the
  *  originating dashboard (a bare deep-link would otherwise fall back to the
@@ -78,8 +78,9 @@ export function requestHref(id: string, workspaceId?: string | null): string {
 export const SESSIONS_FILTER_KEYS = [
   'user_email', 'user_id', 'workspace_ids', 'app_id', 'model', 'search', 'level', 'blocked', 'linked',
   'badges', 'sort', 'run_id',
-  // An expert that gives a score, and what it said of the session.
-  'expert_id', 'expert_result',
+  // An expert that gives a score and what it said of the session, and how serious
+  // what the experts found is.
+  'expert_id', 'expert_result', 'expert_found',
 ] as const;
 
 export type SessionsFilterKey = (typeof SESSIONS_FILTER_KEYS)[number];

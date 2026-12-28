@@ -277,9 +277,8 @@ pub async fn update_profile_expert_membership(
     let mut unique: Vec<Uuid> = body.expert_ids.clone();
     unique.sort_unstable();
     unique.dedup();
-    let valid: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM agent_experts WHERE id = ANY($1) AND NOT suppressed AND NOT $2 = ANY(input_types)")
+    let valid: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM agent_experts WHERE id = ANY($1) AND NOT suppressed")
         .bind(&unique)
-        .bind(super::expert_questions::LIVE_INPUT)
         .fetch_all(db.conn())
         .await
         .map_err(|e| {
@@ -287,7 +286,7 @@ pub async fn update_profile_expert_membership(
             ApiError::internal("failed to validate experts")
         })?;
     if valid.len() != unique.len() {
-        return Err(ApiError::bad_request("one or more expert ids do not exist, or name an expert that reads while a request passes: a guardrail profile runs it")
+        return Err(ApiError::bad_request("one or more expert ids do not exist")
             .code(ApiErrorCode::ValidationFailed));
     }
 
@@ -296,7 +295,7 @@ pub async fn update_profile_expert_membership(
         ApiError::internal("failed to update membership")
     })?;
     // Until the commit, no expert loses its model and the default is not cleared.
-    super::guardrail::lock_profiles(&mut tx, tenant_id).await?;
+    lock_profiles(&mut tx, tenant_id).await?;
     // Sorted to match the `unique` (UUID-sorted) after-set, so an unchanged save
     // produces an empty audit diff rather than a spurious reordering.
     let mut before = effective_member_ids(&mut tx, id).await?;
@@ -507,6 +506,22 @@ async fn effective_member_ids(
     })
 }
 
+/// Take the lock under which an expert keeps a model to ask
+/// ([`super::expert_questions`]): all the tenant's expert profiles, in id order,
+/// before any expert's row. `NO KEY` leaves a workspace's assignment (a
+/// foreign-key check) free to go on.
+pub(crate) async fn lock_profiles(conn: &mut Scoped, tenant_id: Uuid) -> Result<(), ApiError> {
+    sqlx::query("SELECT id FROM profiles WHERE tenant_id = $1 AND kind = 'expert' ORDER BY id FOR NO KEY UPDATE")
+        .bind(tenant_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| {
+            tracing::error!("lock the expert profiles: {e}");
+            ApiError::internal("failed to lock the expert profiles")
+        })?;
+    Ok(())
+}
+
 /// Copy a source expert profile's explicit members onto a freshly-created profile
 /// (the per-kind copy adapter). Returns the number of rows created.
 pub(crate) async fn copy_members(
@@ -516,7 +531,7 @@ pub(crate) async fn copy_members(
     dest_id: Uuid,
 ) -> Result<i64, ApiError> {
     // Until the commit, no expert it copies loses its model.
-    super::guardrail::lock_profiles(conn, tenant_id).await?;
+    lock_profiles(conn, tenant_id).await?;
     let res = sqlx::query(
         "INSERT INTO expert_profile_members (profile_id, expert_id, tenant_id) \
          SELECT $1, expert_id, $3 FROM expert_profile_members WHERE profile_id = $2 \
@@ -543,8 +558,8 @@ pub(crate) async fn apply_seed_members(
     profile_id: Uuid,
 ) -> Result<i64, ApiError> {
     // Before any member is touched: the lock order of every write of an expert.
-    super::guardrail::lock_profiles(conn, tenant_id).await?;
-    let has_default = super::expert_questions::default_model(conn, tenant_id).await?.is_some();
+    lock_profiles(conn, tenant_id).await?;
+    let has_default = super::decision_questions::default_model(conn, tenant_id, super::decision_questions::Area::Experts).await?.is_some();
     sqlx::query("DELETE FROM expert_profile_members WHERE profile_id = $1")
         .bind(profile_id)
         .execute(&mut *conn)
@@ -555,7 +570,7 @@ pub(crate) async fn apply_seed_members(
         })?;
     let res = sqlx::query(
         "INSERT INTO expert_profile_members (profile_id, expert_id, tenant_id) \
-         SELECT $1, e.id, $2 FROM agent_experts e WHERE e.enabled = true AND NOT e.suppressed AND NOT 'live_question' = ANY(e.input_types) \
+         SELECT $1, e.id, $2 FROM agent_experts e WHERE e.enabled = true AND NOT e.suppressed \
            AND ($3 OR NOT EXISTS (SELECT 1 FROM expert_questions q WHERE q.tenant_id = $2 AND q.expert_id = e.id AND q.model IS NULL)) \
          ON CONFLICT DO NOTHING",
     )

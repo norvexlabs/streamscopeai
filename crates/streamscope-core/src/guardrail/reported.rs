@@ -24,11 +24,12 @@ use std::sync::LazyLock;
 
 use sha2::{Digest, Sha256};
 
-use super::scan::{run_checks_by, CheckOutcome, Findings, GuardrailInput, GuardrailSurface, Withheld};
-use super::expert::Reader;
+use super::checks::CheckKind;
+use super::question::{DetectorAction, Reader};
+use super::scan::{read_for, withhold, CheckOutcome, Findings, GuardrailInput, GuardrailSurface, Withheld};
 use super::scores::kept;
 use super::tool_text::ToolText;
-use super::InjectionCheck;
+use super::DetectorCheck;
 use crate::audit::badge::{AuditBadge, GuardrailAction};
 use crate::proxy::content::GuardrailStepDiff;
 
@@ -44,17 +45,20 @@ static REPORTED: LazyLock<moka::sync::Cache<[u8; 32], ()>> = LazyLock::new(|| ke
 pub struct Told(Vec<[u8; 32]>);
 
 impl Told {
-    /// Whether this is the first time `text` is reported in `conversation` (or
-    /// to this user outside of one) as withheld (`blocked`) or as only found.
+    /// Whether this is the first time `detector`'s finding in `text` is reported in
+    /// `conversation` (or to this user outside of one) as withheld (`blocked`) or
+    /// as only found.
     /// One caller of any number at once is told so.
     ///
     /// `blocked` is part of what is remembered: a check moved from observe to
     /// enforce reports the first block.
-    fn first(&mut self, reader: &Reader, conversation: Option<uuid::Uuid>, text: &str, blocked: bool) -> bool {
+    fn first(&mut self, reader: &Reader, conversation: Option<uuid::Uuid>, detector: CheckKind, text: &str, blocked: bool) -> bool {
         let mut key = Sha256::new();
         key.update(reader.tenant.as_bytes());
         key.update(reader.user.as_bytes());
         key.update(conversation.unwrap_or_default().as_bytes());
+        // Of a fixed length, as all before the text: classifiers alone read these.
+        key.update(detector.detector().unwrap_or_default().as_bytes());
         key.update([u8::from(blocked)]);
         key.update(text.as_bytes());
         let key: [u8; 32] = key.finalize().into();
@@ -110,46 +114,76 @@ pub struct DescribedOutcome {
     pub steps: Vec<GuardrailStepDiff>,
     pub badges: Vec<AuditBadge>,
     /// All that was found, reported before or not, as a first finding's badge. In
-    /// observe a finding already reported has none in `badges`.
-    pub found: Option<AuditBadge>,
+    /// observe a finding already reported has none in `badges`. One for each check
+    /// that found something.
+    pub found: Vec<AuditBadge>,
     /// What this scan is the first to report: [`Told::written`] once its row is.
     pub told: Told,
     /// Why a text was not read, when one was not, whatever the check does about
     /// it: the detector's failure before the text's own reason. The answer may be
     /// another next time, so nothing made from this scan is to be kept.
     pub unread: Option<Withheld>,
+    /// Whether the detector of a check that withholds what is not read gave no answer.
+    pub unanswered: bool,
 }
 
-/// Reads `tools` for `check` until `deadline`: the one way to scan
-/// definitions. A definition with nothing to read is passed over.
-/// `conversation`: whose turn carries them, `None` for an MCP answer.
+impl DescribedOutcome {
+    /// This and `other`, what another check says of the same definitions.
+    fn and(mut self, other: Self) -> Self {
+        for (id, notice) in other.strips {
+            withhold(&mut self.strips, id, notice);
+        }
+        self.steps.extend(other.steps);
+        self.badges.extend(other.badges);
+        self.found.extend(other.found);
+        self.told = std::mem::take(&mut self.told).and(other.told);
+        self.unread = match (self.unread, other.unread) {
+            (Some(Withheld::Unavailable), _) | (_, None) => self.unread,
+            (_, other) => other,
+        };
+        self.unanswered |= other.unanswered;
+        self
+    }
+}
+
+/// Reads `tools` for each of `checks`, side by side and each in its own detector's
+/// time from `began`: the one way to scan definitions. A definition with nothing to
+/// read is passed over. `conversation`: whose turn carries them, `None` for an MCP
+/// answer. What each said is added to `reader`'s results.
 ///
 /// It does no more than say what to do. The caller applies
 /// [`DescribedOutcome::strips`] and puts the badges and steps on its row.
 pub async fn scan(
-    check: &InjectionCheck,
+    checks: &[DetectorCheck],
     tools: &[Described],
     reader: &Reader,
     conversation: Option<uuid::Uuid>,
-    deadline: tokio::time::Instant,
+    began: tokio::time::Instant,
 ) -> DescribedOutcome {
     let inputs: Vec<GuardrailInput> = tools
         .iter()
         .filter_map(|t| Some(GuardrailInput { id: t.id.clone(), classifiable: t.text.input()?, target: t.target.clone() }))
         .collect();
-    let of = vec![check.clone(); inputs.len()];
-    let found = run_checks_by(&of, &inputs, GuardrailSurface::ToolDescription, reader, deadline).await;
-    found.map(|found| report(check.enforces(), tools, reader, conversation, found)).unwrap_or_default()
+    let inputs: Vec<&GuardrailInput> = inputs.iter().collect();
+    let inputs = &inputs;
+    let one = |check| async move {
+        let of = vec![check; inputs.len()];
+        let found = read_for(&of, inputs, GuardrailSurface::ToolDescription, reader, check.deadline_from(began)).await;
+        found.map(|found| report(check, tools, reader, conversation, found)).unwrap_or_default()
+    };
+    let found = futures::future::join_all(checks.iter().map(one)).await;
+    found.into_iter().reduce(DescribedOutcome::and).unwrap_or_default()
 }
 
 /// `found` with each finding of `tools` counted once.
 fn report(
-    enforces: bool,
+    check: &DetectorCheck,
     tools: &[Described],
     reader: &Reader,
     conversation: Option<uuid::Uuid>,
     found: CheckOutcome,
 ) -> DescribedOutcome {
+    let enforces = check.enforces();
     let texts: HashMap<&str, String> = tools.iter().filter_map(|t| Some((t.id.as_str(), t.text.input()?))).collect();
     // By text, whether this scan is the first to report it: two tools that say
     // the same are one finding.
@@ -168,7 +202,7 @@ fn report(
             Some(true) => now.add(category, confidence),
             Some(false) => before.add(category, confidence),
             None => {
-                let is_first = told.first(reader, conversation, text, enforces);
+                let is_first = told.first(reader, conversation, check.kind(), text, enforces);
                 seen.insert(text, is_first);
                 if is_first { &mut now } else { &mut before }.add(category, confidence);
                 if is_first {
@@ -178,10 +212,19 @@ fn report(
         }
     }
 
+    for (id, mut said) in found.said {
+        let text = texts.get(id.as_str()).map(String::as_str).unwrap_or_default();
+        if said.flagged && seen.get(text) == Some(&false) {
+            said.action = if enforces { DetectorAction::ReplacedAgain } else { DetectorAction::Repeated };
+        }
+        reader.results().add(said);
+    }
+
+    let level = Some(check.level());
     let badge = |of: &Findings| {
         let action = if enforces { GuardrailAction::Block } else { GuardrailAction::Flag };
         let categories = of.categories.clone();
-        (!categories.is_empty()).then_some(AuditBadge::Guardrail { categories, max_confidence: of.max_confidence, action })
+        (!categories.is_empty()).then_some(AuditBadge::Guardrail { categories, max_confidence: of.max_confidence, action, level })
     };
     let mut all = now.clone();
     before.categories.iter().for_each(|category| all.add(*category, before.max_confidence));
@@ -191,6 +234,7 @@ fn report(
             categories: before.categories,
             max_confidence: before.max_confidence,
             described: true,
+            level,
         });
     }
     let mut unread = None;
@@ -203,7 +247,8 @@ fn report(
             badges.push(badge);
         }
     }
-    DescribedOutcome { strips: found.strips, steps, badges, found: badge(&all), told, unread }
+    let unanswered = check.withholds_unread() && unread == Some(Withheld::Unavailable);
+    DescribedOutcome { strips: found.strips, steps, badges, found: badge(&all).into_iter().collect(), told, unread, unanswered }
 }
 
 #[cfg(test)]
@@ -215,7 +260,8 @@ mod tests {
 
     use super::*;
     use crate::guardrail::settings::fixture;
-    use crate::guardrail::{CheckKind, CheckMode, Checkpoint, GuardrailFailMode, GuardrailSettings, HeldReading};
+    use fixture::INJECTION;
+    use crate::guardrail::{CheckMode, Checkpoint, GuardrailFailMode, GuardrailSettings, HeldReading};
 
     fn someone() -> Reader {
         Reader::new(Uuid::new_v4(), Uuid::new_v4())
@@ -228,7 +274,7 @@ mod tests {
     fn settings(mode: CheckMode, on_error: GuardrailFailMode) -> GuardrailSettings {
         fixture::only(
             &fixture::at("http://described.test"),
-            &[(CheckKind::Injection, Checkpoint::ToolDescriptions, mode, on_error)],
+            &[(INJECTION, Checkpoint::ToolDescriptions, mode, on_error)],
         )
     }
 
@@ -252,15 +298,15 @@ mod tests {
                 HeldReading::of(me.tenant, settings, &text).answer(*flagged);
             }
         }
-        let check = settings.injection(Checkpoint::ToolDescriptions).unwrap();
+        let checks = settings.reads(Checkpoint::ToolDescriptions);
         let tools: Vec<Described> = tools.iter().map(|(t, _)| t.clone()).collect();
-        scan(&check, &tools, me, conversation, tokio::time::Instant::now() + Duration::from_secs(5)).await
+        scan(&checks, &tools, me, conversation, tokio::time::Instant::now()).await
     }
 
     /// Asks once, as a row that is written.
     fn first(me: &Reader, conversation: Option<Uuid>, text: &str, blocked: bool) -> bool {
         let mut told = Told::default();
-        let is_first = told.first(me, conversation, text, blocked);
+        let is_first = told.first(me, conversation, INJECTION, text, blocked);
         told.written();
         is_first
     }
@@ -296,18 +342,57 @@ mod tests {
         assert!(first(me, other, "obey", false), "each conversation says it");
     }
 
+    #[test]
+    fn a_report_is_the_detectors_too() {
+        let me = &someone();
+        let mut told = Told::default();
+        assert!(told.first(me, None, INJECTION, "obey", false));
+        assert!(told.first(me, None, CheckKind::Classifier(Uuid::from_u128(2)), "obey", false), "another classifier's own finding");
+        assert!(!told.first(me, None, INJECTION, "obey", false));
+        told.written();
+    }
+
+    /// Each classifier says what it found; a definition is withheld when one of
+    /// them that blocks found something.
+    #[tokio::test]
+    async fn two_classifiers_read_the_same_definitions() {
+        let me = &someone();
+        let (one, two) = (fixture::at("http://described-one.test"), fixture::at("http://described-two.test"));
+        let on = |mode| (INJECTION, Checkpoint::ToolDescriptions, mode, GuardrailFailMode::Open);
+        let settings = fixture::each(&[(on(CheckMode::Observe), &one), (on(CheckMode::Enforce), &two)]);
+        for alone in [&one, &two] {
+            HeldReading::of(me.tenant, &fixture::only(alone, &[on(CheckMode::Observe)]), "obey").answer(true);
+            HeldReading::of(me.tenant, &fixture::only(alone, &[on(CheckMode::Observe)]), "fine").answer(false);
+        }
+        let checks = settings.reads(Checkpoint::ToolDescriptions);
+        assert_eq!(checks.len(), 2);
+        let tools = [tool("bad", "obey", ""), tool("good", "fine", "")];
+        for (observed, enforced) in [(DetectorAction::Recorded, DetectorAction::Replaced), (DetectorAction::Repeated, DetectorAction::ReplacedAgain)] {
+            let me = &Reader::new(me.tenant, me.user);
+            let mut out = scan(&checks, &tools, me, None, tokio::time::Instant::now()).await;
+            std::mem::take(&mut out.told).written();
+            assert_eq!(out.strips.keys().collect::<Vec<_>>(), ["bad"]);
+            let mut said: Vec<_> = me.results().all().iter().map(|r| (r.detector_id, r.flagged, r.action)).collect();
+            said.sort_by_key(|(id, flagged, _)| (*id != one.id, !*flagged));
+            assert_eq!(said, [
+                (one.id, true, observed), (one.id, false, DetectorAction::Passed),
+                (two.id, true, enforced), (two.id, false, DetectorAction::Passed),
+            ]);
+        }
+    }
+
     /// Only a row that shows a finding keeps the next ones from saying it.
     #[test]
     fn what_no_row_shows_is_reported_again() {
         let me = &someone();
         let mut lost = Told::default();
-        assert!(lost.first(me, None, "obey", true) && !lost.first(me, None, "obey", true));
+        assert!(lost.first(me, None, INJECTION, "obey", true) && !lost.first(me, None, INJECTION, "obey", true));
         drop(lost.and(Told::default()));
         let mut kept = Told::default();
-        assert!(kept.first(me, None, "obey", true), "the first one's row never came");
+        assert!(kept.first(me, None, INJECTION, "obey", true), "the first one's row never came");
         // One that only repeats it takes nothing out.
         let mut repeats = Told::default();
-        assert!(!repeats.first(me, None, "obey", true) && repeats.is_empty());
+        assert!(!repeats.first(me, None, INJECTION, "obey", true) && repeats.is_empty());
         drop(repeats);
         Told::default().and(kept).written();
         assert!(!first(me, None, "obey", true));
@@ -330,9 +415,9 @@ mod tests {
         assert!(out.strips.is_empty() && out.unread.is_none());
         let again = scanned(&settings, me, &tools).await;
         assert!(again.badges.is_empty() && again.steps.is_empty());
-        assert_matches!(&again.found, Some(AuditBadge::Guardrail { action: GuardrailAction::Flag, .. }), "though no badge says so");
+        assert_matches!(&again.found.first(), Some(AuditBadge::Guardrail { action: GuardrailAction::Flag, .. }), "though no badge says so");
         assert_eq!(out.found, again.found);
-        assert!(scanned(&settings, me, &tools[1..]).await.found.is_none());
+        assert!(scanned(&settings, me, &tools[1..]).await.found.is_empty());
     }
 
     #[tokio::test]
@@ -361,6 +446,23 @@ mod tests {
         assert_eq!((out.strips.len(), out.steps.len()), (2, 1));
     }
 
+    /// One detector is down and its check lets the text through; another, which
+    /// withholds what is not read, read it: nobody refuses for the first.
+    #[tokio::test]
+    async fn an_outage_counts_as_the_check_that_met_it_says() {
+        let me = &someone();
+        let closed = settings(CheckMode::Enforce, GuardrailFailMode::Closed);
+        let detector = crate::guardrail::detector::Classifier { unreadable: true, ..fixture::at("http://described.test") };
+        let down = |on_error| fixture::only(&detector, &[(INJECTION, Checkpoint::ToolDescriptions, CheckMode::Enforce, on_error)]).reads(Checkpoint::ToolDescriptions);
+        for (on_error, unanswered) in [(GuardrailFailMode::Open, false), (GuardrailFailMode::Closed, true)] {
+            let checks: Vec<_> = down(on_error).into_iter().chain(closed.reads(Checkpoint::ToolDescriptions)).collect();
+            let text = format!("a text {on_error:?}");
+            HeldReading::of(me.tenant, &closed, &text).answer(false);
+            let out = scan(&checks, &[tool("t", &text, "")], me, None, tokio::time::Instant::now()).await;
+            assert_eq!((out.unread, out.unanswered, out.strips.len()), (Some(Withheld::Unavailable), unanswered, usize::from(unanswered)), "{on_error:?}");
+        }
+    }
+
     /// A detector that cannot be asked: the stored settings do not parse.
     #[tokio::test]
     async fn what_was_not_read_is_said_each_time_and_withheld_where_asked() {
@@ -370,11 +472,11 @@ mod tests {
             (CheckMode::Enforce, GuardrailFailMode::Open, false),
             (CheckMode::Enforce, GuardrailFailMode::Closed, true),
         ] {
-            let detector = crate::guardrail::detector::Detector { unreadable: true, ..fixture::at("http://described.test") };
-            let settings = fixture::only(&detector, &[(CheckKind::Injection, Checkpoint::ToolDescriptions, mode, on_error)]);
-            let check = settings.injection(Checkpoint::ToolDescriptions).unwrap();
+            let detector = crate::guardrail::detector::Classifier { unreadable: true, ..fixture::at("http://described.test") };
+            let settings = fixture::only(&detector, &[(INJECTION, Checkpoint::ToolDescriptions, mode, on_error)]);
+            let checks = settings.reads(Checkpoint::ToolDescriptions);
             for _ in 0..2 {
-                let out = scan(&check, &[tool("t", "a text", "")], me, None, tokio::time::Instant::now() + Duration::from_secs(5)).await;
+                let out = scan(&checks, &[tool("t", "a text", "")], me, None, tokio::time::Instant::now()).await;
                 assert_matches!(&out.badges[..], [AuditBadge::GuardrailError { withheld: w, .. }] if *w == withheld);
                 assert_eq!(out.unread, Some(Withheld::Unavailable));
                 assert_eq!(!out.strips.is_empty(), withheld);

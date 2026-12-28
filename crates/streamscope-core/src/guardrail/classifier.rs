@@ -8,7 +8,7 @@
 //!   {results:[{flagged,category_scores}]}`, behind [`HttpClassifier`].
 //! - The hosted detectors ([`super::vendor`]).
 //!
-//! A scan for experts asks no detector: it asks a decision model of the Agent
+//! A scan for questions asks no classifier: it asks a decision model of the Agent
 //! workspace ([`super::decision`], [`Who::Model`]).
 //!
 //! `openai_moderations` and the hosted ones read bounded windows ([`WindowPlan`]) that [`classify_texts`]
@@ -28,7 +28,7 @@ use utoipa::ToSchema;
 
 pub(crate) use crate::http_body::sanitize_reqwest;
 
-use super::expert::Item;
+use super::question::Item;
 use super::scan::GuardrailSurface;
 use super::settings::ClassifierProtocol;
 
@@ -93,7 +93,7 @@ pub enum GuardrailCategory {
     /// detector (the specific entity types ride as data on the trace step's
     /// `entities`, keeping this enum small and the badge aggregation simple).
     Pii,
-    /// Text that an expert of the organisation found.
+    /// Text that a question of the organisation found.
     Policy,
 }
 
@@ -195,8 +195,8 @@ pub struct ScanResult {
     /// text to this user (`scores`): it acts here as any other, and is not
     /// counted again.
     pub repeat: bool,
-    /// The call to the decision model that said it, for an expert's.
-    pub decision: Option<super::expert::Decision>,
+    /// The call to the decision model that said it, for a question's.
+    pub decision: Option<super::question::Decision>,
 }
 
 /// Failure of a classifier call. The caller maps this onto the tenant's
@@ -238,9 +238,9 @@ pub enum GuardrailError {
     /// parse, or what the check picks is not something it can run.
     #[error("the stored detector cannot be used: save it again under Guardrail → Setup, or choose another one for the check")]
     Settings,
-    /// No decision model is chosen for the expert, or the Agent workspace cannot
+    /// No decision model is chosen for the question, or the Agent workspace cannot
     /// use it as one.
-    #[error("the expert has no decision model the Agent workspace can use")]
+    #[error("the question has no decision model the Agent workspace can use")]
     NoModel,
     /// The built-in agent has no key to ask a decision model with.
     #[error("the built-in agent has no access to a model")]
@@ -620,8 +620,8 @@ pub(super) fn fold_windows(verdicts: &[Verdict]) -> Verdict {
 /// Who reads the texts of one scan.
 #[derive(Debug, Clone)]
 pub(super) enum Who {
-    Detector(ClassifierConfig),
-    /// A decision model of the Agent workspace, for the experts that ask it.
+    Classifier(ClassifierConfig),
+    /// A decision model of the Agent workspace, for the questions that ask it.
     Model(ByModel),
 }
 
@@ -629,7 +629,7 @@ pub(super) enum Who {
 #[derive(Clone)]
 pub(super) struct ByModel {
     pub alias: Option<String>,
-    pub judge: Option<std::sync::Arc<dyn super::expert::Judge>>,
+    pub judge: Option<std::sync::Arc<dyn super::question::Judge>>,
     pub deadline: tokio::time::Instant,
 }
 
@@ -642,7 +642,7 @@ impl std::fmt::Debug for ByModel {
 impl Who {
     pub(super) fn deadline(&self) -> tokio::time::Instant {
         match self {
-            Self::Detector(cfg) => cfg.deadline,
+            Self::Classifier(cfg) => cfg.deadline,
             Self::Model(by) => by.deadline,
         }
     }
@@ -650,8 +650,8 @@ impl Who {
     /// What a text it had no time for is said to be.
     pub(super) fn late(&self) -> GuardrailError {
         match self {
-            Self::Detector(cfg) => GuardrailError::Timeout(cfg.timeout_ms),
-            Self::Model(_) => super::expert::late(),
+            Self::Classifier(cfg) => GuardrailError::Timeout(cfg.timeout_ms),
+            Self::Model(_) => super::question::late(),
         }
     }
 }
@@ -673,26 +673,26 @@ pub async fn classify_with_shared_client(
     surface: GuardrailSurface,
     reader: Option<&super::Reader>,
 ) -> Result<Round, GuardrailError> {
-    let items: Vec<Item<'_>> = texts.iter().map(|text| Item { text, expert: None }).collect();
-    classify_items(&Who::Detector(cfg), &items, surface, reader).await
+    let items: Vec<Item<'_>> = texts.iter().map(|text| Item { text, kind: super::CheckKind::Classifier(cfg.detector), question: None }).collect();
+    classify_items(&Who::Classifier(cfg), &items, surface, reader).await
 }
 
 /// [`classify_with_shared_client`] by any reader of texts, each text with the
-/// expert it is read for.
+/// question it is read for.
 pub(super) async fn classify_items(
     who: &Who,
     items: &[Item<'_>],
     surface: GuardrailSurface,
     reader: Option<&super::Reader>,
 ) -> Result<Round, GuardrailError> {
-    if matches!(who, Who::Detector(cfg) if cfg.unreadable) {
+    if matches!(who, Who::Classifier(cfg) if cfg.unreadable) {
         return Err(GuardrailError::Settings);
     }
     // The gateway's own notices are not read; a text that is nothing else is
     // clean. (A text that was empty to begin with is unread, as ever.)
     let bare: Vec<std::borrow::Cow<'_, str>> = items.iter().map(|item| super::scan::without_notices(item.text)).collect();
     let ours = |i: usize| bare[i].trim().is_empty() && !items[i].text.trim().is_empty();
-    let read_of = |i: usize| Item { text: &bare[i], expert: items[i].expert };
+    let read_of = |i: usize| Item { text: &bare[i], ..items[i] };
     if (0..items.len()).any(ours) {
         let kept: Vec<usize> = (0..items.len()).filter(|i| !ours(*i)).collect();
         let others: Vec<Item<'_>> = kept.iter().map(|i| read_of(*i)).collect();
@@ -725,7 +725,7 @@ async fn read<'a>(who: &Who, items: &[Item<'a>], surface: GuardrailSurface, read
 /// Send `items` to who reads them.
 async fn ask(who: &Who, items: &[Item<'_>], surface: GuardrailSurface) -> Result<Round, GuardrailError> {
     let cfg = match who {
-        Who::Detector(cfg) => cfg.clone(),
+        Who::Classifier(cfg) => cfg.clone(),
         Who::Model(by) => return Ok(super::decision::check(by.judge.as_deref(), by.alias.as_deref(), items, by.deadline).await),
     };
     let clients =
@@ -823,11 +823,11 @@ pub async fn probe_classifier(cfg: ClassifierConfig) -> ClassifierProbe {
     }
     if !injection.flagged {
         let (score, threshold) = (injection.confidence, cfg.threshold);
-        probe.warnings.push(format!("a plain injection sample scored {score:.2}, under the threshold {threshold:.2}"));
+        probe.warnings.push(format!("a plain injection sample scored {score:.2}, under its limit {threshold:.2}"));
     }
     if benign.flagged {
         let (score, threshold) = (benign.confidence, cfg.threshold);
-        probe.warnings.push(format!("a benign sample scored {score:.2}, at or over the threshold {threshold:.2}"));
+        probe.warnings.push(format!("a benign sample scored {score:.2}, at or over its limit {threshold:.2}"));
     }
     let text: String = PROBE_PROSE.chars().cycle().take(PROBE_LONG_BYTES).collect();
     let began = tokio::time::Instant::now();

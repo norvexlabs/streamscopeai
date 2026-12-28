@@ -15,14 +15,14 @@
   import { guardUnsaved } from '#lib/draft.svelte.js';
   import { toast } from '#lib/toast.svelte.js';
   import { thref } from '#lib/tenant.js';
-  import { expertName, readsSessions } from '#lib/expertQuestions.js';
+  import { expertName } from '#lib/expertQuestions.js';
   import type { AgentExpert, AgentModelOption } from '#lib/api-types.js';
   import { askedLlm, canRun } from '#lib/expertModels.js';
   import type { components } from '#lib/generated/api-types.js';
   import { cardState, membershipChanged, runningCount, selectAll as allSelected } from '#lib/expertMembership.js';
   import ExpertCard from './ExpertCard.svelte';
   import ExpertAnalysisStart from './ExpertAnalysisStart.svelte';
-  import AgentModelSelect from './AgentModelSelect.svelte';
+  import AgentModelSelect from '#lib/components/decision/AgentModelSelect.svelte';
 
   type Profile = components['schemas']['Profile'];
 
@@ -37,9 +37,7 @@
   }
 
   let { profileId, isDefault, standalone, experts: expertsProp, expertsError = '' }: Props = $props();
-  // An expert that reads while a request passes is chosen in a guardrail profile.
-  const experts = $derived((expertsProp ?? []).filter(readsSessions));
-  const live = $derived((expertsProp ?? []).length - experts.length);
+  const experts = $derived(expertsProp ?? []);
 
   const slug = $derived(page.params.slug ?? '');
   const layered = $derived(!isDefault && !standalone);
@@ -310,13 +308,6 @@
       </div>
     {/if}
   </section>
-
-  {#if live > 0}
-    <p class="mt-4 text-xs text-(--text-secondary)" data-testid="live-experts-note">
-      {live} more expert{live === 1 ? ' reads' : 's read'} while a request passes. Choose {live === 1 ? 'it' : 'them'} in a
-      <a href={thref(slug, '/guardrail')} class="text-(--accent) hover:underline">guardrail profile</a>.
-    </p>
-  {/if}
 
   {#if dirty}
     <SaveBar {saving} ondiscard={discard} onsave={save} />

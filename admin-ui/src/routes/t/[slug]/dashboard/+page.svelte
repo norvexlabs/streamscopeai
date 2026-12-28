@@ -2,7 +2,7 @@
   import FormError from '#lib/components/forms/FormError.svelte';
 	import { adminApi } from '#lib/api-client.js';
 	import { thref } from '#lib/tenant.js';
-	import { auditHref, requestHref } from '#lib/deeplinks.js';
+	import { requestHref } from '#lib/deeplinks.js';
 	import { drillHref, drillLink } from '#lib/drillLinks.svelte.js';
 	import type { PageProps } from './$types';
 
@@ -10,7 +10,7 @@
 
 	let slug = $derived(params.slug);
 	import type { components } from '#lib/generated/api-types.js';
-	import { consoleScope, currentPeriodQuery, currentWorkspaceQuery, dashboardWorkspaceParam } from '#lib/scope.svelte.js';
+	import { consoleScope, currentPeriodQuery, currentWorkspaceQuery } from '#lib/scope.svelte.js';
 	import { usePeriodicLoad } from '#lib/hooks.svelte.js';
 	import { LatestRead, readFailure } from '#lib/latestRead.js';
 	import { formatCount, formatCost, formatShare, formatSpend, formatTokens } from '#lib/formatters.js';
@@ -33,11 +33,7 @@
 	import { KEY_EXPIRY_WINDOW_DAYS } from '#lib/constants.js';
 
 	// A figure's link is its `drill_down`: the list, query and window it was
-	// counted under. Workspace-only scope for the one link that is no figure:
-	// the persistent notification feed, NOT filtered by the header period.
-	// Carrying the period there could open a window that excludes the very rows
-	// an item is about, stranding the link on an empty list.
-	const linkWorkspace = $derived(dashboardWorkspaceParam(consoleScope.workspace));
+	// counted under.
 
 	type CrossTimeseriesResponse = components['schemas']['CrossTimeseriesResponse'];
 	type NotificationItem = components['schemas']['NotificationItem'];
@@ -193,21 +189,21 @@
 			: undefined,
 	);
 
-	// Guardrail: a finding — or content the scan could not cover in full — is a
-	// warning; a stripped (enforce) block is critical. Subtitle surfaces the
-	// stripped count when non-zero.
+	// Guardrail: a finding is a warning, and so is what no detector could read: it
+	// may have reached the model all the same. A blocked one is critical.
 	const guardrailSeverity = $derived<'critical' | 'warning' | 'info' | 'ok'>(
-		!attention || attention.guardrail.total === 0
+		!attention || (attention.guardrail.total === 0 && attention.guardrail.not_checked === 0)
 			? 'ok'
 			: attention.guardrail.blocked > 0
 				? 'critical'
 				: 'warning',
 	);
-	const guardrailSubtitle = $derived(
-		attention && attention.guardrail.blocked > 0
-			? `${attention.guardrail.blocked} stripped`
-			: undefined,
-	);
+	const guardrailSubtitle = $derived.by(() => {
+		const parts: string[] = [];
+		if (attention && attention.guardrail.blocked > 0) parts.push(`${attention.guardrail.blocked} blocked`);
+		if (attention && attention.guardrail.not_checked > 0) parts.push(`${attention.guardrail.not_checked} could not be checked`);
+		return parts.length > 0 ? parts.join(' · ') : undefined;
+	});
 
 	const expiringSeverity = $derived<'critical' | 'warning' | 'info' | 'ok'>(
 		!attention || attention.expiring.total === 0
@@ -412,17 +408,9 @@
 			// page's upstream tab, where its card names what is missing.
 			case 'mcp_upstream_server':
 				return thref(slug, '/gateways/mcp?tab=upstream-servers');
-			// Guardrail-detection alarm: focus the exact flagged request when known
-			// (a `request_id` deep-link bypasses the /audit period window so the row is
-			// always shown); otherwise fall back to the interleaved filtered list (no
-			// `kind`, so both web observe-scan and LLM inbound fold-back rows show).
+			// What a detector found: the latest request it found it in.
 			case 'guardrail':
-				return thref(
-					slug,
-					n.target_id
-						? requestHref(n.target_id)
-						: auditHref({ has_guardrail: 'true', ...linkWorkspace }) // drilldown-ok: a notification, no figure: every flagged row of the workspaces
-				);
+				return thref(slug, n.target_id ? requestHref(n.target_id) : '/dashboard/guardrail');
 			// A model of the experts fails: both defaults are set where they are defined.
 			case 'agent_experts':
 			case 'expert_questions':

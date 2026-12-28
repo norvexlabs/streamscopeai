@@ -7,10 +7,10 @@
 
 import type { AuditKind } from '#lib/api-types.js';
 import type { AuditFilterQuery } from '#lib/browse/planes.js';
-import { RESULT_FILTERS } from '#lib/expertResults.js';
+import { RESULT_FILTERS } from '#lib/detectorResults.js';
 import { LEVELS, oneOf, yesOrNo } from '#lib/filter-values.js';
 
-export const AUDIT_CACHE_FILTERS = ['hit', 'not_hit', 'looked_up'] as const;
+export const AUDIT_CACHE_FILTERS = ['not_hit', 'looked_up'] as const;
 export const AUDIT_CACHE_MODES = ['exact', 'semantic', 'observe'] as const;
 
 /** The kinds of a call to a model: a request, a decision, and `model`, both
@@ -49,12 +49,10 @@ export function auditFilterFields(v: FilterValues, kind: AuditKind, contentHidde
     has_blocked: (kind === 'llm' || kind === 'model' || kind === 'a2a') && v.has_blocked === 'true' ? true : undefined,
     // Cross-kind: a gateway column, or a badge on several arms.
     error_category: v.error_category || undefined,
-    has_guardrail: v.has_guardrail === 'true' ? true : undefined,
     level: oneOf(LEVELS, v.level),
     blocked: yesOrNo(v.blocked),
-    sandboxed: yesOrNo(v.sandboxed),
-    expert_id: v.expert_id || undefined,
-    expert_result: oneOf(RESULT_FILTERS, v.expert_result),
+    detector_id: v.detector_id || undefined,
+    detector_result: oneOf(RESULT_FILTERS, v.detector_result),
     app_id: v.app_id || undefined,
     app: v.app || undefined,
     run_id: v.run_id || undefined,

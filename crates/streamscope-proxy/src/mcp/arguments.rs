@@ -9,8 +9,8 @@
 //! The check runs once, at one place ([`ArgumentsRead::of`], called after the
 //! tool policy and any rewrite, before the upstream is contacted). What it found
 //! stays on the request's identity, and every audit row of the request takes its
-//! badges ([`ArgumentsRead::badges`]) and its steps ([`ArgumentsRead::steps`])
-//! from there.
+//! badges ([`ArgumentsRead::badges`]), its steps ([`ArgumentsRead::steps`]) and its
+//! result ([`ArgumentsRead::result`]) from there.
 //!
 //! INVARIANT: nothing kept here, logged or answered holds a value that was
 //! found, nor says where it stood: only the names of the types.
@@ -18,7 +18,7 @@
 use serde_json::Value;
 use streamscope_core::audit::{AuditBadge, GuardrailAction, Phase};
 use streamscope_core::guardrail::arguments::{ArgumentFinding, ArgumentReading, read_arguments};
-use streamscope_core::guardrail::{Checkpoint, GuardrailCategory, GuardrailSettings};
+use streamscope_core::guardrail::{Checkpoint, DetectorAction, DetectorResult, GuardrailCategory, GuardrailSettings, PiiCheck, Unchecked};
 use streamscope_core::proxy::content::{GuardrailStepDiff, GuardrailStepOutcome};
 
 /// A request body above this has its arguments read off the async workers: the
@@ -43,7 +43,7 @@ pub(super) struct ArgumentsRead {
     finding: Option<ArgumentFinding>,
     /// Why part of the arguments, or all of them, went unread.
     unread: Option<&'static str>,
-    enforces: bool,
+    check: PiiCheck,
     /// The finding is on the row of the call's first sending: shown here, counted
     /// there. Never under Enforce: what it refuses is a finding of its own.
     repeat: bool,
@@ -91,7 +91,7 @@ impl ArgumentsRead {
         let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
         let tool = name[..name.floor_char_boundary(TOOL_NAME_BYTES)].to_string();
         let enforces = check.enforces();
-        Some(Self { tool, finding, unread, enforces, repeat: call.is_retry && !enforces })
+        Some(Self { tool, finding, unread, repeat: call.is_retry && !enforces, check })
     }
 
     /// Whether the profile's check refuses a call for what it finds.
@@ -103,7 +103,7 @@ impl ArgumentsRead {
     /// could not be read refuses nothing: a personal-information check is
     /// always fail-open.
     pub(super) fn refusal(&self) -> Option<String> {
-        let finding = self.finding.as_ref().filter(|_| self.enforces)?;
+        let finding = self.finding.as_ref().filter(|_| self.check.enforces())?;
         Some(format!("refused by the guardrail: {} in the arguments", finding.entities.join(", ")))
     }
 
@@ -124,14 +124,32 @@ impl ArgumentsRead {
     pub(super) fn badges(&self) -> Vec<AuditBadge> {
         let finding = self.finding.as_ref().map(|f| {
             let (categories, max_confidence) = (vec![GuardrailCategory::Pii], f.confidence);
+            let level = Some(self.check.level());
             if self.repeat {
-                return AuditBadge::GuardrailRepeat { categories, max_confidence, described: false };
+                return AuditBadge::GuardrailRepeat { categories, max_confidence, described: false, level };
             }
-            let action = if self.enforces { GuardrailAction::Block } else { GuardrailAction::Flag };
-            AuditBadge::Guardrail { categories, max_confidence, action }
+            let action = if self.check.enforces() { GuardrailAction::Block } else { GuardrailAction::Flag };
+            AuditBadge::Guardrail { categories, max_confidence, action, level }
         });
         let unread = self.unread.map(|reason| AuditBadge::GuardrailError { reason: reason.to_string(), withheld: false });
         finding.into_iter().chain(unread).collect()
+    }
+
+    /// What the call's row says of the arguments, beside what other detectors said:
+    /// what was found, and that part of them was not read.
+    pub(super) fn results(&self) -> Vec<DetectorResult> {
+        let found = self.finding.as_ref().map(|finding| {
+            let found = self.check.found(finding.confidence);
+            let action = match found.action {
+                _ if self.repeat => DetectorAction::Repeated,
+                // Nothing is masked in a call: it is not made.
+                DetectorAction::Replaced => DetectorAction::Refused,
+                other => other,
+            };
+            DetectorResult { action, ..found }
+        });
+        let unread = self.unread.map(|reason| self.check.unread(if reason == INCOMPLETE { Unchecked::Incomplete } else { Unchecked::Failed }));
+        found.into_iter().chain(unread).map(|said| DetectorResult { tool: Some(self.tool.clone()), ..said }).collect()
     }
 
     /// The steps of the call's row (`transform_diff.guardrail_steps`).
@@ -146,6 +164,7 @@ impl ArgumentsRead {
             category: None,
             confidence: None,
             outcome,
+            level: None,
             error: None,
             entities: None,
             repeat: false,
@@ -155,9 +174,10 @@ impl ArgumentsRead {
         let finding = self.finding.as_ref().map(|f| GuardrailStepDiff {
             category: Some(GuardrailCategory::Pii),
             confidence: Some(f.confidence),
+            level: Some(self.check.level()),
             entities: Some(f.entities.clone()),
             repeat: self.repeat,
-            ..step(if self.enforces { GuardrailStepOutcome::Blocked } else { GuardrailStepOutcome::Flagged })
+            ..step(if self.check.enforces() { GuardrailStepOutcome::Blocked } else { GuardrailStepOutcome::Flagged })
         });
         let unread = self
             .unread
@@ -170,6 +190,7 @@ impl ArgumentsRead {
 mod tests {
     use serde_json::json;
     use streamscope_core::guardrail::checks::{GuardrailProfileOwn, Place, StoredCheck, settle};
+    use streamscope_core::audit::FindingLevel;
     use streamscope_core::guardrail::{CheckKind, CheckMode};
 
     use super::*;
@@ -183,13 +204,11 @@ mod tests {
             check: at.as_str().to_string(),
             kind: CheckKind::Pii.as_str().to_string(),
             mode: Some(mode),
-            on_error: None,
-            locked: false,
-            steps: vec![],
+            ..Default::default()
         };
         let checks = vec![row(Checkpoint::UserMessages, CheckMode::Off), row(at, mode)];
         let policy = settle(Some(&GuardrailProfileOwn { checks, ..Default::default() }), None, Place::Standalone);
-        GuardrailSettings::resolve(&Default::default(), &policy, &Default::default())
+        GuardrailSettings::resolve(&policy, &Default::default())
     }
 
     fn pay(arguments: Value) -> Value {
@@ -216,16 +235,16 @@ mod tests {
         let seen = read(CheckMode::Observe, json!({ "card": CARD }), FIRST).await.unwrap();
         assert_eq!(seen.refusal(), None);
         assert_eq!(seen.badges(), [AuditBadge::Guardrail {
-            categories: vec![GuardrailCategory::Pii], max_confidence: 1.0, action: GuardrailAction::Flag }]);
+            categories: vec![GuardrailCategory::Pii], max_confidence: 1.0, action: GuardrailAction::Flag, level: Some(FindingLevel::Minor) }]);
         assert_eq!(serde_json::to_value(seen.steps()).unwrap()[0]["outcome"], "flagged");
         let refused = read(CheckMode::Enforce, json!({ "card": CARD, "ssn": "123-45-6789" }), FIRST).await.unwrap();
         assert_eq!(refused.refusal().unwrap(), "refused by the guardrail: CREDIT_CARD, US_SSN in the arguments");
         assert_eq!(refused.badges(), [AuditBadge::Guardrail {
-            categories: vec![GuardrailCategory::Pii], max_confidence: 1.0, action: GuardrailAction::Block }]);
+            categories: vec![GuardrailCategory::Pii], max_confidence: 1.0, action: GuardrailAction::Block, level: Some(FindingLevel::Minor) }]);
         let steps = serde_json::to_value(refused.steps()).unwrap();
         assert_eq!(steps, json!([{
             "tool_use_id": "", "name": "guardrail:pii", "phase": "request", "target": "pay", "category": "pii",
-            "confidence": 1.0, "outcome": "blocked", "entities": ["CREDIT_CARD", "US_SSN"] }]));
+            "confidence": 1.0, "level": "minor", "outcome": "blocked", "entities": ["CREDIT_CARD", "US_SSN"] }]));
         // The same call without the numbers.
         assert!(read(CheckMode::Enforce, json!({ "card": "on file" }), FIRST).await.is_none());
         // Nothing but `arguments` is read.
@@ -250,12 +269,16 @@ mod tests {
         let again = Call { is_retry: true, ..FIRST };
         let seen = read(CheckMode::Observe, json!({ "card": CARD }), again).await.unwrap();
         assert_eq!(seen.badges(), [AuditBadge::GuardrailRepeat {
-            categories: vec![GuardrailCategory::Pii], max_confidence: 1.0, described: false }]);
+            categories: vec![GuardrailCategory::Pii], max_confidence: 1.0, described: false, level: Some(FindingLevel::Minor) }]);
         assert_eq!(serde_json::to_value(seen.steps()).unwrap()[0]["repeat"], true);
         let first = read(CheckMode::Enforce, json!({ "card": CARD }), FIRST).await.unwrap();
         let refused = read(CheckMode::Enforce, json!({ "card": CARD }), again).await.unwrap();
         assert!(refused.refusal().is_some());
         assert_eq!(refused.badges(), first.badges());
+        let action = |read: &ArgumentsRead| read.results().into_iter().map(|said| (said.flagged, said.action, said.tool)).collect::<Vec<_>>();
+        let pay = Some("pay".to_string());
+        assert_eq!(action(&seen), [(true, DetectorAction::Repeated, pay.clone())]);
+        assert_eq!(action(&refused), [(true, DetectorAction::Refused, pay)]);
     }
 
     /// Read here or on a blocking thread, the answer is the same.
@@ -280,6 +303,9 @@ mod tests {
         let partial = read(CheckMode::Enforce, json!({ "tree": deep(json!("x")) }), FIRST).await.unwrap();
         assert_eq!(partial.refusal(), None);
         assert_eq!(partial.badges(), std::slice::from_ref(&unread));
+        let said = |read: &ArgumentsRead| read.results().iter().map(|r| (r.action, r.unchecked)).collect::<Vec<_>>();
+        let not_read = (DetectorAction::NotChecked, Some(Unchecked::Incomplete));
+        assert_eq!(said(&partial), [not_read]);
         let steps = serde_json::to_value(partial.steps()).unwrap();
         assert_eq!(steps, json!([{
             "tool_use_id": "", "name": "guardrail:pii", "phase": "request", "target": "pay",
@@ -289,13 +315,14 @@ mod tests {
         assert!(both.refusal().is_some());
         assert_eq!((both.badges().len(), both.steps().len()), (2, 2));
         assert_eq!(both.badges()[1], unread);
+        assert_eq!(said(&both), [(DetectorAction::Refused, None), not_read]);
     }
 
     #[tokio::test]
     async fn nothing_kept_holds_the_number() {
         for mode in [CheckMode::Observe, CheckMode::Enforce] {
             let seen = read(mode, json!({ "card": CARD, "note": { "iban": "GB82WEST12345698765432" } }), FIRST).await.unwrap();
-            let kept = format!("{:?} {:?} {:?}", seen.refusal(), seen.badges(), seen.steps());
+            let kept = format!("{:?} {:?} {:?} {:?}", seen.refusal(), seen.badges(), seen.steps(), seen.results());
             assert!(kept.contains("CREDIT_CARD") && kept.contains("IBAN_CODE"), "{kept}");
             assert!(!kept.contains("4111") && !kept.contains("WEST"), "{kept}");
         }

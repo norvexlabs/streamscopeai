@@ -411,34 +411,19 @@ pub struct AlertCounts {
     pub minor: i64,
 }
 
-/// Sessions by the most serious thing found in each: every session counts once.
+/// Finished sessions by the most serious thing the experts found in each: every
+/// session counts once.
 #[derive(Default, Serialize, ToSchema)]
 pub struct FindingCounts {
-    pub major_blocked: i64,
-    pub major_observed: i64,
-    pub minor_blocked: i64,
-    pub minor_observed: i64,
-}
-
-impl FindingCounts {
-    fn of(&mut self, signal: streamscope_core::audit::Signal) -> &mut i64 {
-        use streamscope_core::audit::FindingLevel::{Major, Minor};
-        match (signal.level, signal.blocked) {
-            (Major, true) => &mut self.major_blocked,
-            (Major, false) => &mut self.major_observed,
-            (Minor, true) => &mut self.minor_blocked,
-            (Minor, false) => &mut self.minor_observed,
-        }
-    }
+    pub major: i64,
+    pub minor: i64,
 }
 
 /// The Sessions list of each of `FindingCounts`' figures.
 #[derive(Serialize, ToSchema)]
 pub struct FindingDrillDowns {
-    pub major_blocked: super::drill::DrillDown,
-    pub major_observed: super::drill::DrillDown,
-    pub minor_blocked: super::drill::DrillDown,
-    pub minor_observed: super::drill::DrillDown,
+    pub major: super::drill::DrillDown,
+    pub minor: super::drill::DrillDown,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -2094,9 +2079,9 @@ pub struct CreateExpertRequest {
     /// Required, except with `question`.
     #[serde(default)]
     pub prompt: String,
-    /// Ask a decision model one question, in place of running a prompt: about
-    /// each finished session, or about what passes in a request. Such an expert
-    /// has no prompt, input or output types, `model_override` or snippets.
+    /// Ask a decision model one question about each finished session, in place
+    /// of running a prompt. Such an expert has no prompt, input or output types,
+    /// `model_override` or snippets.
     #[serde(default)]
     pub question: Option<ExpertQuestionSettings>,
     #[serde(default = "default_true")]
@@ -2116,12 +2101,11 @@ pub struct CreateExpertRequest {
 /// is: a prompt's fields say nothing of a question, and the reverse.
 fn refuse_mixed_expert(asks: bool, input_types: Option<&[String]>, prompt_fields: bool) -> Result<(), ApiError> {
     let refused = |why| Err(ApiError::bad_request(why).code(ApiErrorCode::ValidationFailed));
-    let set_by_question = [expert_questions::SESSION_INPUT, expert_questions::LIVE_INPUT];
     if asks && (prompt_fields || input_types.is_some()) {
         return refused("an expert that asks a question has no prompt, input or output types, model_override or snippets");
     }
-    if !asks && input_types.is_some_and(|types| types.iter().any(|t| set_by_question.contains(&t.as_str()))) {
-        return refused("input_types: session_question and live_question are set by the question field alone, when the expert is created");
+    if !asks && input_types.is_some_and(|types| types.iter().any(|t| t == expert_questions::SESSION_INPUT)) {
+        return refused("input_types: session_question is set by the question field alone, when the expert is created");
     }
     Ok(())
 }
@@ -2161,7 +2145,7 @@ pub async fn create_expert(
     )?;
     let axis = if asks { expert_questions::valid_name(&req.axis)? } else { req.axis };
 
-    let default_inputs = vec![question.as_ref().map_or("session", |q| q.input_type()).to_string()];
+    let default_inputs = vec![if asks { expert_questions::SESSION_INPUT } else { "session" }.to_string()];
     let default_outputs = if asks { Vec::new() } else { vec!["transform_suggestion".to_string()] };
     let input_types = req.input_types.as_ref().unwrap_or(&default_inputs);
     let output_types = req.output_types.as_ref().unwrap_or(&default_outputs);
@@ -2419,8 +2403,8 @@ pub async fn update_expert(
 }
 
 /// Take the lock an edit of an expert needs, and return whether it is on and what
-/// it asks; `None` for one that runs a prompt. The guardrail's lock comes before the expert's row, as
-/// in every write of a check that names one.
+/// it asks; `None` for one that runs a prompt. The expert profiles' lock comes before the
+/// expert's row, as in every write that needs both.
 async fn lock_expert(
     conn: &mut Scoped,
     tenant_id: uuid::Uuid,
@@ -2428,7 +2412,7 @@ async fn lock_expert(
 ) -> Result<(bool, Option<expert_questions::QuestionRow>), ApiError> {
     // Read first without a lock: an expert never changes from one kind to another.
     if expert_questions::load(conn, tenant_id, id).await?.is_some() {
-        super::guardrail::lock_profiles(conn, tenant_id).await?;
+        super::expert_profiles::lock_profiles(conn, tenant_id).await?;
     }
     let found: Option<bool> =
         sqlx::query_scalar("SELECT enabled FROM agent_experts WHERE tenant_id = $1 AND id = $2 AND NOT suppressed FOR UPDATE")
@@ -2469,13 +2453,9 @@ pub async fn delete_expert(
     };
     let tenant_id = db.tenant_uuid();
     let mut tx = db.conn().begin().await.map_err(failed)?;
-    let (_, locked) = lock_expert(&mut tx, tenant_id, id).await?;
+    lock_expert(&mut tx, tenant_id, id).await?;
     let before = expert_questions::audited(&mut tx, tenant_id, id).await?;
     expert_questions::refuse_in_use(&mut tx, tenant_id, id, "be deleted").await?;
-    if locked.is_some_and(|asked| !asked.reads_sessions()) {
-        let profiles = super::guardrail::lock_profiles(&mut tx, tenant_id).await?;
-        super::guardrail::forget_expert(&mut tx, tenant_id, &profiles, id).await?;
-    }
     // A row that came from the seed — edited or not — is soft-deleted
     // (suppressed) so seed-sync won't resurrect it on restart; a user-created
     // expert is hard-deleted. The row decides, in the one statement that acts
@@ -2839,25 +2819,9 @@ pub async fn expert_dashboard(
         ApiError::internal("failed to load the expert dashboard")
     };
 
-    // Sessions something was found in, by the most serious of it.
-    let ranks: Vec<(i16, i64)> = sqlx::query_as(
-        "SELECT signal, COUNT(*) FROM sessions WHERE tenant_id = $1 AND signal IS NOT NULL AND updated_at >= $2 AND updated_at < $3 \
-         AND ($4::uuid[] IS NULL OR workspace_id = ANY($4)) GROUP BY 1",
-    )
-    .bind(tenant_id)
-    .bind(start_ts)
-    .bind(end_ts)
-    .bind(&workspace_ids)
-    .fetch_all(db.conn())
-    .await
-    .map_err(failed)?;
-    let mut found = FindingCounts::default();
-    for (rank, sessions) in ranks {
-        if let Some(signal) = streamscope_core::audit::Signal::ranked(rank) {
-            *found.of(signal) += sessions;
-        }
-    }
-
+    let (major, minor) =
+        crate::audit_store::findings::sessions_by_worst(db.conn(), tenant_id, (start_ts, end_ts), &workspace_ids).await.map_err(failed)?;
+    let found = FindingCounts { major, minor };
     let by_expert = crate::audit_store::findings::sessions_by_expert(db.conn(), tenant_id, (start_ts, end_ts), &workspace_ids).await.map_err(failed)?;
 
     #[allow(clippy::type_complexity)]
@@ -2920,7 +2884,7 @@ pub async fn expert_dashboard(
 
     // Total sessions analyzed
     let total_analyzed: i64 = expert_rows.iter().map(|(_, _, _, _, sa, _, _, _, _, _)| sa).sum();
-    let active_experts = expert_rows.iter().filter(|row| row.3 && expert_questions::reads_sessions(&row.7)).count();
+    let active_experts = expert_rows.iter().filter(|row| row.3).count();
 
     // Pending suggestions total — gated by seen_count so dashboard matches
     // the visibility of the list endpoints.
@@ -2997,20 +2961,15 @@ pub async fn expert_dashboard(
     let spend =
         super::denominated_spend(db.conn(), usage.currency_count, usage.currency, usage.amount).await;
 
-    // The findings statement's own predicate: the level, what was done, the window.
+    // The findings statement's own predicate: the level and the window.
     let drill = super::drill::DrillScope::window(start_ts, end_ts);
-    let sessions_of = |level: super::audit::LevelFilter, blocked: bool, count: i64| {
-        super::drill::DrillDown::sessions(
-            count,
-            super::drill::SessionsDrill { level: Some(level), blocked: Some(blocked), ..drill.sessions() },
-        )
+    let sessions_of = |level: super::audit::LevelFilter, count: i64| {
+        super::drill::DrillDown::sessions(count, super::drill::SessionsDrill { expert_found: Some(level), ..drill.sessions() })
     };
     Ok(Json(ExpertDashboardResponse {
         found_drill_downs: FindingDrillDowns {
-            major_blocked: sessions_of(super::audit::LevelFilter::Major, true, found.major_blocked),
-            major_observed: sessions_of(super::audit::LevelFilter::Major, false, found.major_observed),
-            minor_blocked: sessions_of(super::audit::LevelFilter::Minor, true, found.minor_blocked),
-            minor_observed: sessions_of(super::audit::LevelFilter::Minor, false, found.minor_observed),
+            major: sessions_of(super::audit::LevelFilter::Major, found.major),
+            minor: sessions_of(super::audit::LevelFilter::Minor, found.minor),
         },
         found,
         total_sessions_analyzed: total_analyzed,
@@ -3196,6 +3155,7 @@ pub fn experts_router() -> axum::Router<Arc<AdminState>> {
         .route("/agent-models", get(get_agent_models))
         .route("/settings", get(expert_questions::get_expert_settings).patch(expert_questions::update_expert_settings))
         .route("/dashboard", get(expert_dashboard))
+        .route("/found", get(super::expert_findings::list_found_by_experts))
         .route("/cross-session-issues", get(list_cross_session_issues))
         // Prompt snippets
         .route("/prompt-snippets", get(list_prompt_snippets))

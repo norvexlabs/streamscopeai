@@ -96,10 +96,10 @@ pub struct A2aAuditRecord {
     /// no rule fired).
     #[serde(default = "default_empty_object")]
     pub transform_diff: serde_json::Value,
-    /// What each expert that read a text of the request said of it
+    /// What each detector that read a text of the request said of it
     /// (`expert_results`).
-    #[serde(default, skip_serializing_if = "crate::guardrail::ExpertResults::is_empty")]
-    pub expert_results: crate::guardrail::ExpertResults,
+    #[serde(default, skip_serializing_if = "crate::guardrail::DetectorResults::is_empty")]
+    pub detector_results: crate::guardrail::DetectorResults,
 }
 
 fn default_empty_object() -> serde_json::Value {

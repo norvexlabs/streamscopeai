@@ -1,17 +1,14 @@
-//! Guardrail admin endpoints: what the tenant's checks do. Who reads for them is
-//! [`super::detectors`].
+//! Guardrail admin endpoints: what a guardrail profile does with each text. Who
+//! reads for it is [`super::detectors`].
 //!
-//! - **Tenant-wide switches** — `GET/PATCH /api/v1/admin/settings/guardrail`
-//!   ([`GuardrailFlags`], in `system_settings.guardrail`; the other keys of that
-//!   row hold the default detector for the previous release).
-//! - **Policy (per-profile)** — `GET/PATCH /api/v1/admin/profiles/{id}/guardrail`
-//!   manages what a guardrail profile does at each check
+//! - **Policy (per-profile)** — `GET/PATCH /api/v1/admin/profiles/{id}/guardrail`:
+//!   which detectors read each text, and what each does with what it finds
 //!   ([`streamscope_core::guardrail::checks`]). A profile stores only the
-//!   values it owns: one `guardrail_checks` row per check, one
-//!   `guardrail_check_detectors` row per detector it picks, and the `own_*`
-//!   columns of `guardrail_policies` for the sensitivity, the types and the
-//!   mask text. The other columns of that table restate the policy for the
-//!   previous release and are read by nothing else.
+//!   values it owns: one `guardrail_checks` row for each detector on each text, and
+//!   the `own_*` columns of `guardrail_policies` for how personal information
+//!   is found and masked.
+//! - **Settings** — `GET/PATCH /api/v1/admin/settings/guardrail`: the decision
+//!   model of a question that names none.
 //!
 //! The proxy folds the tenant's detectors with each reachable profile's policy
 //! into one resolved `GuardrailSettings` per profile at snapshot load. A mutation
@@ -22,40 +19,52 @@ use std::collections::HashMap;
 use axum::extract::Path;
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use streamscope_core::guardrail::{
-    Detectors, GuardrailFailMode, GuardrailFlags, GuardrailPolicy, GuardrailSettings, PII_ENTITY_TYPES,
-};
+use streamscope_core::audit::FindingLevel;
 use streamscope_core::guardrail::arguments::ARGUMENT_ENTITIES;
 use streamscope_core::guardrail::checks::{
-    can_fail, is_check, previous_release_view, promoted, settle, unlocked, Check, CheckKind, CheckMode, Checkpoint, GuardrailProfileOwn,
-    PiiRules, Place, ProfilePolicy, StoredCheck, StoredStep, CHECKS,
+    can_fail, is_check, promoted, settle, takes_spotlight, unlocked, Check, CheckKind, CheckMode, Checkpoint, GuardrailProfileOwn,
+    PiiRules, Place, ProfilePolicy, StoredCheck, CLASSIFIERS_AT, PII_AT, QUESTIONS_AT,
 };
+use streamscope_core::guardrail::{Detectors, GuardrailFailMode, GuardrailSettings, PII_ENTITY_TYPES};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::decision_questions::{refuse_unusable, set_default_model, valid_model, Area, Models};
+use super::detectors::{load_known, needs_a_model, Known};
 use super::{ApiError, ApiErrorCode, ApiErrorResponse};
 use crate::db::tenant::{Scoped, TenantConn};
-
-pub(crate) const GUARDRAIL_SETTINGS_KEY: &str = "guardrail";
+use crate::middleware::AuditDiffSink;
 
 // ===========================================================================
-// Tenant-wide switches — system_settings.guardrail
+// Settings — the default decision model
 // ===========================================================================
 
-/// Body for `PATCH /api/v1/admin/settings/guardrail`. An absent field is
-/// unchanged; an unknown one is refused, so a detector's setting sent here is
-/// never silently ignored.
-#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct UpdateGuardrailFlagsRequest {
-    #[serde(default)]
-    pub spotlight: Option<bool>,
-    #[serde(default)]
-    pub notify_on_detection: Option<bool>,
+/// What the guardrail has for the whole organisation.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct GuardrailSettingsResponse {
+    /// The decision model of a question that names none; `null`: such a question
+    /// needs a model. The experts have a default of their own.
+    #[schema(required)]
+    pub default_decision_model: Option<String>,
+    /// No enabled route of the Agent workspace serves it as a decision model any
+    /// more. `false` when none is chosen.
+    pub default_unusable: bool,
 }
 
-fn names(types: &[&str]) -> Vec<String> {
-    types.iter().map(|s| s.to_string()).collect()
+/// Body for `PATCH /api/v1/admin/settings/guardrail`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateGuardrailSettingsRequest {
+    /// Absent leaves it; `null` clears it. Only a decision model the Agent
+    /// workspace may use.
+    #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
+    #[schema(value_type = Option<String>, nullable)]
+    pub default_decision_model: Option<Option<String>>,
+}
+
+async fn load_settings(conn: &mut Scoped, tenant_id: Uuid) -> Result<GuardrailSettingsResponse, ApiError> {
+    let models = Models::load(conn, tenant_id, Area::Guardrail).await?;
+    Ok(GuardrailSettingsResponse { default_unusable: models.default_unusable(), default_decision_model: models.default })
 }
 
 #[utoipa::path(
@@ -63,24 +72,27 @@ fn names(types: &[&str]) -> Vec<String> {
     path = "/api/v1/admin/settings/guardrail",
     tag = "Guardrail",
     responses(
-        (status = 200, description = "The tenant-wide guardrail switches", body = GuardrailFlags),
+        (status = 200, description = "The guardrail's default decision model", body = GuardrailSettingsResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
-pub async fn get_guardrail_settings(mut db: TenantConn) -> Result<Json<GuardrailFlags>, ApiError> {
-    Ok(Json(load_flags(db.conn()).await?))
+pub async fn get_guardrail_settings(mut db: TenantConn) -> Result<Json<GuardrailSettingsResponse>, ApiError> {
+    let tenant_id = db.tenant_uuid();
+    Ok(Json(load_settings(db.conn(), tenant_id).await?))
 }
 
 #[utoipa::path(
     patch,
     path = "/api/v1/admin/settings/guardrail",
     tag = "Guardrail",
-    request_body = UpdateGuardrailFlagsRequest,
+    request_body = UpdateGuardrailSettingsRequest,
     responses(
-        (status = 200, description = "Updated switches", body = GuardrailFlags),
+        (status = 200, description = "The settings as they are now", body = GuardrailSettingsResponse),
+        (status = 400, description = "The model is not a decision model the Agent workspace can use (`judge_model_not_granted`)", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 409, description = "Questions that a profile runs ask the default model, which the message names (`detector_in_use`)", body = ApiErrorResponse),
         (status = 422, description = "The body does not parse, an unknown field among the reasons", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -88,71 +100,45 @@ pub async fn get_guardrail_settings(mut db: TenantConn) -> Result<Json<Guardrail
 )]
 pub async fn update_guardrail_settings(
     mut db: TenantConn,
-    axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
-    Json(body): Json<UpdateGuardrailFlagsRequest>,
-) -> Result<Json<GuardrailFlags>, ApiError> {
+    axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
+    Json(body): Json<UpdateGuardrailSettingsRequest>,
+) -> Result<Json<GuardrailSettingsResponse>, ApiError> {
     let tenant_id = db.tenant_uuid();
-    // Only the fields the caller set: the single-statement merge composes them
-    // onto the stored value, the previous release's keys beside them included.
-    let patch = flags_patch_json(&body);
-    let base = super::default_merged::<GuardrailFlags>(&patch);
-    let failed = |e| {
-        tracing::error!("save the guardrail switches: {e}");
-        ApiError::internal("failed to update settings")
-    };
-    let mut tx = db.conn().begin().await.map_err(failed)?;
-    let (old, new) = merge_guardrail_row(&mut tx, tenant_id, &base, &patch).await?;
-    tx.commit().await.map_err(failed)?;
-    let (before, after) = (GuardrailFlags::from_stored(old.as_ref()), GuardrailFlags::from_stored(Some(&new)));
+    let before = load_settings(db.conn(), tenant_id).await?;
+    let Some(wanted) = body.default_decision_model else { return Ok(Json(before)) };
+    let model = wanted.as_deref().map_or(Ok(None), valid_model)?;
+    // Only a change is judged.
+    if let Some(alias) = model.as_ref().filter(|m| Some(*m) != before.default_decision_model.as_ref()) {
+        refuse_unusable(db.conn(), alias).await?;
+    }
+    let mut tx = db.conn().begin().await.map_err(write_failed("default decision model (begin)"))?;
+    if model.is_none() {
+        lock_profiles(&mut tx, tenant_id).await?;
+        super::detectors::refuse_while_default_is_asked(&mut tx, tenant_id).await?;
+    }
+    set_default_model(&mut tx, tenant_id, Area::Guardrail, model.as_deref()).await?;
+    tx.commit().await.map_err(write_failed("default decision model (commit)"))?;
+    let after = load_settings(db.conn(), tenant_id).await?;
     audit_sink.record(Some(&before), Some(&after));
     Ok(Json(after))
-}
-
-/// Merge `patch` into the tenant's `guardrail` row and return it before and
-/// after. A switch in it that is none is written as it is read, or the previous
-/// release could read nothing of the row. The caller's transaction holds the
-/// row from the first merge to the second.
-pub(super) async fn merge_guardrail_row(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
-    base: &serde_json::Value,
-    patch: &serde_json::Value,
-) -> Result<(Option<serde_json::Value>, serde_json::Value), ApiError> {
-    let (old, new) = super::merge_settings_blob(conn, GUARDRAIL_SETTINGS_KEY, tenant_id, base, patch).await?;
-    let repairs = GuardrailFlags::repairs(&new);
-    if repairs.is_empty() {
-        return Ok((old, new));
-    }
-    let repairs = serde_json::Value::Object(repairs);
-    let (_, new) = super::merge_settings_blob(conn, GUARDRAIL_SETTINGS_KEY, tenant_id, &repairs, &repairs).await?;
-    Ok((old, new))
-}
-
-/// Partial JSON patch of only the switches the caller set. Keys MUST be the
-/// serde field names of [`GuardrailFlags`] — the round-trip test guards it.
-fn flags_patch_json(body: &UpdateGuardrailFlagsRequest) -> serde_json::Value {
-    let mut p = serde_json::Map::new();
-    if let Some(v) = body.spotlight {
-        p.insert("spotlight".into(), serde_json::json!(v));
-    }
-    if let Some(v) = body.notify_on_detection {
-        p.insert("notify_on_detection".into(), serde_json::json!(v));
-    }
-    serde_json::Value::Object(p)
 }
 
 // ===========================================================================
 // Policy (per-profile) — guardrail_checks + guardrail_policies.own_*
 // ===========================================================================
 
+fn names(types: &[&str]) -> Vec<String> {
+    types.iter().map(|s| s.to_string()).collect()
+}
+
 /// Response for `GET /api/v1/admin/profiles/{id}/guardrail`: what the profile
-/// does at each check, and what each check is read with.
+/// does with each text.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct GuardrailPolicyResponse {
-    /// Every check the gateway runs, in display order: its own, then each
-    /// enabled expert that reads while a request passes, at each place it reads.
+    /// The built-in search for personal information on each text it can read, then,
+    /// by name, each detector on each text where this profile has it, or takes it
+    /// from the Default. A detector that is not here for a text does not read it.
     pub checks: Vec<GuardrailCheckView>,
-    pub injection: InjectionSettingsView,
     pub pii: PiiSettingsView,
     /// The closed set of PII entity types the in-process detector recognizes —
     /// the options the UI offers in the PII entity allowlist. Server-owned.
@@ -162,27 +148,38 @@ pub struct GuardrailPolicyResponse {
     pub pii_argument_entity_types: Vec<String>,
 }
 
-/// One check of a profile. `null` is "no value of its own": a Layered profile
-/// follows the Default, any other takes the built-in value.
+/// One detector on one text. Of the profile's own values, `null` is "no value of
+/// its own": a Layered profile follows the Default, any other takes the
+/// built-in value.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct GuardrailCheckView {
     /// Where the text comes from.
     pub check: Checkpoint,
-    /// What is looked for: `injection`, `pii`, or `expert:<id>`, what an expert
-    /// is asked (`/api/v1/admin/experts`).
+    /// What reads it: `pii`, or `classifier:<id>` and `question:<id>` for a
+    /// detector of the organisation (`/api/v1/admin/detectors`).
     pub kind: CheckKind,
-    /// The expert's name; `null` for the gateway's own checks.
+    /// The detector's name; `null` for `pii`.
     #[schema(required)]
-    pub expert: Option<String>,
-    /// This profile's own mode.
+    pub detector: Option<String>,
     #[schema(required)]
     pub mode: Option<CheckMode>,
-    /// This profile's own choice for a text that could not be read; always
-    /// `null` for `pii`, whose detector cannot fail, and for `tool_calls`, which
-    /// only records.
+    /// What Block does with a text that could not be read. Always `null` for
+    /// `pii`, whose detector cannot fail, and for `tool_calls`, which only
+    /// records.
     #[schema(required)]
     pub on_error: Option<GuardrailFailMode>,
-    /// What `null` comes to here, locks aside.
+    /// How serious a finding is.
+    #[schema(required)]
+    pub level: Option<FindingLevel>,
+    /// The administrators are told of a finding, at most once a day for each
+    /// detector.
+    #[schema(required)]
+    pub notify: Option<bool>,
+    /// The model is told that the text is a web page. Only a classifier on
+    /// `web_pages`: `null` anywhere else.
+    #[schema(required)]
+    pub spotlight: Option<bool>,
+    /// What each `null` comes to here, locks aside.
     pub inherited: Check,
     /// The Default profile locks this check: no profile goes below its values.
     pub locked: bool,
@@ -192,55 +189,9 @@ pub struct GuardrailCheckView {
     pub floor: Option<Check>,
     /// What the gateway runs, the lock included.
     pub effective: Check,
-    /// The detectors this profile picks for the check; `null` when it picks
-    /// none. Only `injection` has any: `pii` has its own detector, and an expert
-    /// asks its model.
-    #[schema(required)]
-    pub steps: Option<Vec<GuardrailCheckStep>>,
-    /// What `null` comes to here, locks aside; empty: the organisation's
-    /// default detector.
-    pub inherited_steps: Vec<GuardrailCheckStep>,
-    /// Who is asked: the Default's choice while it locks the check. Empty: the
-    /// organisation's default detector.
-    pub effective_steps: Vec<GuardrailCheckStep>,
 }
 
-/// One detector a check asks.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct GuardrailCheckStep {
-    /// When it is asked. This version runs one step, `1`, with one detector.
-    #[serde(default = "first_step")]
-    pub step: i32,
-    pub detector_id: Uuid,
-    /// A score under this is clean. Not taken by this version: `null`.
-    #[serde(default)]
-    pub clean_below: Option<f32>,
-}
-
-fn first_step() -> i32 {
-    1
-}
-
-impl From<&StoredStep> for GuardrailCheckStep {
-    fn from(s: &StoredStep) -> Self {
-        Self { step: s.step, detector_id: s.detector_id, clean_below: s.clean_below }
-    }
-}
-
-/// The sensitivity of the prompt-injection checks.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct InjectionSettingsView {
-    /// This profile's own threshold (0 to 1; a lower one finds more).
-    #[schema(required)]
-    pub threshold: Option<f32>,
-    pub inherited_threshold: f32,
-    /// What the gateway uses. While the Default locks an injection check it is
-    /// never above the Default's.
-    pub effective_threshold: f32,
-}
-
-/// How personal information is found and masked.
+/// How personal information is found and masked, on every text of the profile.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct PiiSettingsView {
     /// This profile's own list of types.
@@ -266,12 +217,11 @@ pub struct UpdateGuardrailPolicyRequest {
     #[serde(default)]
     pub checks: Vec<GuardrailCheckPatch>,
     #[serde(default)]
-    pub injection: Option<InjectionSettingsPatch>,
-    #[serde(default)]
     pub pii: Option<PiiSettingsPatch>,
 }
 
-/// The change of one check.
+/// The change of one detector on one text. A detector is added to a text by
+/// giving it a value there, and removed by setting every value to `null`.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GuardrailCheckPatch {
@@ -285,24 +235,20 @@ pub struct GuardrailCheckPatch {
     #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
     #[schema(value_type = Option<GuardrailFailMode>, nullable)]
     pub on_error: Option<Option<GuardrailFailMode>>,
+    #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
+    #[schema(value_type = Option<FindingLevel>, nullable)]
+    pub level: Option<Option<FindingLevel>>,
+    #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
+    #[schema(value_type = Option<bool>, nullable)]
+    pub notify: Option<Option<bool>>,
+    /// Only for a classifier on `web_pages`.
+    #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
+    #[schema(value_type = Option<bool>, nullable)]
+    pub spotlight: Option<Option<bool>>,
     /// On the Default profile only: hold every other profile, and a workspace
     /// turned Off, to at least this check. The check must be on.
     #[serde(default)]
     pub locked: Option<bool>,
-    /// The detectors the check asks. This version takes one: one step, `1`, with
-    /// one detector. `null` or an empty list: no pick of its own. Only for
-    /// `injection`.
-    #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
-    #[schema(value_type = Option<Vec<GuardrailCheckStep>>, nullable)]
-    pub steps: Option<Option<Vec<GuardrailCheckStep>>>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct InjectionSettingsPatch {
-    #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
-    #[schema(value_type = Option<f32>, nullable)]
-    pub threshold: Option<Option<f32>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
@@ -338,8 +284,8 @@ pub async fn get_profile_guardrail_policy(
 ) -> Result<Json<GuardrailPolicyResponse>, ApiError> {
     let tenant_id = db.tenant_uuid();
     let profiles = GuardrailProfiles::load(db.conn(), tenant_id).await?;
-    let experts = super::expert_questions::live_experts(db.conn(), tenant_id).await?;
-    Ok(Json(profiles.view(profiles.get(id)?, &experts)))
+    let detectors = load_known(db.conn(), tenant_id).await?;
+    Ok(Json(profiles.view(profiles.get(id)?, &detectors)))
 }
 
 #[utoipa::path(
@@ -359,39 +305,26 @@ pub async fn get_profile_guardrail_policy(
 )]
 pub async fn update_profile_guardrail_policy(
     mut db: TenantConn,
-    axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
+    axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateGuardrailPolicyRequest>,
 ) -> Result<Json<GuardrailPolicyResponse>, ApiError> {
     let tenant_id = db.tenant_uuid();
-    let mut tx = db.conn().begin().await.map_err(|e| {
-        tracing::error!("begin guardrail policy tx: {e}");
-        ApiError::internal("failed to update settings")
-    })?;
+    let mut tx = db.conn().begin().await.map_err(write_failed("policy (begin)"))?;
     let before = lock_profiles(&mut tx, tenant_id).await?;
-    let experts = super::expert_questions::live_experts(&mut tx, tenant_id).await?;
+    let detectors = load_known(&mut tx, tenant_id).await?;
     let profile = before.get(id)?;
     let mut own = profile.own.clone();
     let no_default = GuardrailProfileOwn::default();
     let under = (!profile.is_default).then(|| before.default_own().unwrap_or(&no_default));
     apply_policy_patch(&mut own, under, body)?;
-    refuse_unasked(&experts, &profile.own, &own)?;
+    refuse_unasked(&detectors, &profile.own, &own)?;
     store_own(&mut tx, tenant_id, &profile.own, &own).await?;
-    let after = project_previous_release(&mut tx, tenant_id).await?;
-    tx.commit().await.map_err(|e| {
-        tracing::error!("commit guardrail policy tx: {e}");
-        ApiError::internal("failed to update settings")
-    })?;
+    let after = GuardrailProfiles::load(&mut tx, tenant_id).await?;
+    tx.commit().await.map_err(write_failed("policy (commit)"))?;
 
     audit_sink.record(before.audit_view(id).as_ref(), after.audit_view(id).as_ref());
-    Ok(Json(after.view(after.get(id)?, &experts)))
-}
-
-fn expert_of(c: &StoredCheck) -> Option<Uuid> {
-    match CheckKind::named(&c.kind) {
-        Some(CheckKind::Expert(id)) => Some(id),
-        _ => None,
-    }
+    Ok(Json(after.view(after.get(id)?, &detectors)))
 }
 
 fn no_such_detector() -> ApiError {
@@ -419,9 +352,6 @@ fn apply_policy_patch(
             return Err(ApiError::bad_request("a check is named twice"));
         }
         apply_check_patch(own, under, patch)?;
-    }
-    if let Some(threshold) = body.injection.and_then(|p| p.threshold) {
-        own.threshold = valid_score(threshold, "injection.threshold must be between 0.0 and 1.0")?;
     }
     let Some(pii) = body.pii else { return Ok(()) };
     if let Some(threshold) = pii.threshold {
@@ -454,77 +384,68 @@ fn valid_score(value: Option<f32>, message: &'static str) -> Result<Option<f32>,
     Ok(value)
 }
 
-fn apply_check_patch(
-    own: &mut GuardrailProfileOwn,
-    under: Option<&GuardrailProfileOwn>,
-    patch: &GuardrailCheckPatch,
-) -> Result<(), ApiError> {
-    if !is_check(patch.kind, patch.check) {
-        return Err(invalid("no such check: this kind is not looked for in this text"));
+/// Refuse a value the check has no use for.
+fn refuse_meaningless(patch: &GuardrailCheckPatch, is_default: bool) -> Result<(), ApiError> {
+    let (kind, at) = (patch.kind, patch.check);
+    if !is_check(kind, at) {
+        return Err(invalid("no such check: this kind of detector does not read this text"));
     }
-    let has_steps = patch.steps.iter().flatten().any(|steps| !steps.is_empty());
-    if matches!(patch.on_error, Some(Some(_))) && !can_fail(patch.kind, patch.check) {
-        return Err(invalid(if patch.kind == CheckKind::Pii {
+    if matches!(patch.on_error, Some(Some(_))) && !can_fail(kind, at) {
+        return Err(invalid(if kind == CheckKind::Pii {
             "a pii check takes no on_error: its detector cannot fail"
         } else {
             "the check of tool calls takes no on_error: a call nobody judged goes through, and is recorded as not checked"
         }));
     }
-    if patch.check == Checkpoint::ToolCalls && patch.mode == Some(Some(CheckMode::Enforce)) {
+    if at == Checkpoint::ToolCalls && patch.mode == Some(Some(CheckMode::Enforce)) {
         return Err(invalid("the check of tool calls only records: choose Observe or Off"));
     }
-    if patch.locked.is_some() && under.is_some() {
+    if matches!(patch.spotlight, Some(Some(_))) && !takes_spotlight(kind, at) {
+        return Err(invalid("only a classifier on web_pages takes spotlight"));
+    }
+    if patch.locked.is_some() && !is_default {
         return Err(invalid("only the Default profile can lock a check"));
     }
-    if has_steps && patch.kind == CheckKind::Pii {
-        return Err(invalid("a pii check takes no steps: it has its own detector"));
-    }
-    if has_steps && matches!(patch.kind, CheckKind::Expert(_)) {
-        return Err(invalid("an expert's check takes no steps: the expert has its model"));
-    }
-    let names = |c: &StoredCheck| c.check == patch.check.as_str() && c.kind == patch.kind.as_str();
-    let place = own.checks.iter().position(names);
+    Ok(())
+}
+
+fn apply_check_patch(
+    own: &mut GuardrailProfileOwn,
+    under: Option<&GuardrailProfileOwn>,
+    patch: &GuardrailCheckPatch,
+) -> Result<(), ApiError> {
+    refuse_meaningless(patch, under.is_none())?;
+    let of = (patch.kind, patch.check);
+    let place = own.checks.iter().position(|c| c.known() == Some(of));
     let before = place.map_or_else(
-        || StoredCheck {
-            check: patch.check.as_str().to_string(),
-            kind: patch.kind.as_str().to_string(),
-            mode: None,
-            on_error: None,
-            locked: false,
-            steps: Vec::new(),
-        },
+        || StoredCheck { check: patch.check.as_str().to_string(), kind: patch.kind.as_str().into_owned(), ..Default::default() },
         |i| own.checks[i].clone(),
     );
-    let mut after = before.clone();
-    after.mode = patch.mode.unwrap_or(after.mode);
-    after.on_error = patch.on_error.unwrap_or(after.on_error);
-    after.locked = patch.locked.unwrap_or(after.locked);
-    if let Some(steps) = &patch.steps {
-        after.steps = accepted_steps(steps.as_deref().unwrap_or_default(), &before.steps)?;
-    }
+    let after = StoredCheck {
+        mode: patch.mode.unwrap_or(before.mode),
+        on_error: patch.on_error.unwrap_or(before.on_error),
+        level: patch.level.unwrap_or(before.level),
+        notify: patch.notify.unwrap_or(before.notify),
+        spotlight: patch.spotlight.unwrap_or(before.spotlight),
+        locked: patch.locked.unwrap_or(before.locked),
+        ..before.clone()
+    };
 
     match under {
         None if after.locked && !matches!(after.mode, Some(CheckMode::Observe | CheckMode::Enforce)) => {
             return Err(invalid("a locked check must be on: choose Observe or Block, or unlock the check first"));
         }
-        Some(default) if default.checks.iter().any(|c| c.locked && names(c)) => {
+        Some(default) if default.checks.iter().any(|c| c.locked && c.known() == Some(of)) => {
             let floor = unlocked(Some(default), None, Place::Default).value(patch.kind, patch.check);
             let wanted = Check {
                 mode: after.mode.filter(|_| after.mode != before.mode).unwrap_or(floor.mode),
                 on_error: after.on_error.filter(|_| after.on_error != before.on_error).unwrap_or(floor.on_error),
+                level: after.level.filter(|_| after.level != before.level).unwrap_or(floor.level),
+                ..floor
             };
             if !wanted.accepted_under(floor) {
                 return Err(ApiError::bad_request(
                     "the Default profile locks this check: a profile can be stricter, never weaker",
-                )
-                .code(ApiErrorCode::GuardrailCheckLocked));
-            }
-            // Two detectors cannot be told stricter from weaker: the lock's are
-            // the ones asked.
-            let asked = default.checks.iter().find(|c| names(c)).map_or(&[] as &[StoredStep], |c| c.steps.as_slice());
-            if !after.steps.is_empty() && after.steps != before.steps && after.steps != asked {
-                return Err(ApiError::bad_request(
-                    "the Default profile locks this check: it asks the Default's detector",
                 )
                 .code(ApiErrorCode::GuardrailCheckLocked));
             }
@@ -533,66 +454,19 @@ fn apply_check_patch(
     }
 
     match place {
-        Some(i) if states_something(&after) => own.checks[i] = after,
+        Some(i) if after.states_something() => own.checks[i] = after,
         Some(i) => {
             own.checks.remove(i);
         }
-        None if states_something(&after) => own.checks.push(after),
+        None if after.states_something() => own.checks.push(after),
         None => {}
     }
     Ok(())
 }
 
-/// The steps a request asks for, when this build can run them. Those stored are
-/// taken back as they are, a later release's included: a client may send the
-/// whole check again.
-fn accepted_steps(asked: &[GuardrailCheckStep], stored: &[StoredStep]) -> Result<Vec<StoredStep>, ApiError> {
-    let steps: Vec<StoredStep> = asked
-        .iter()
-        .map(|s| StoredStep { step: s.step, detector_id: s.detector_id, clean_below: s.clean_below })
-        .collect();
-    if steps == stored {
-        return Ok(steps);
-    }
-    match steps.as_slice() {
-        [] | [StoredStep { step: 1, clean_below: None, .. }] => Ok(steps),
-        [_] => Err(invalid("steps: this version runs step 1 only, with no clean_below")),
-        _ => Err(invalid("steps: this version asks one detector per check")),
-    }
-}
-
-/// Whether a stored check says anything: one that does not is not kept.
-fn states_something(c: &StoredCheck) -> bool {
-    has_row(c) || !c.steps.is_empty()
-}
-
-/// Whether a stored check has a `guardrail_checks` row: a pick alone has none.
-fn has_row(c: &StoredCheck) -> bool {
-    c.mode.is_some() || c.on_error.is_some() || c.locked
-}
-
 // ===========================================================================
 // helpers
 // ===========================================================================
-
-/// The tenant-wide switches (the built-in ones when nothing is stored). The
-/// connection must be tenant-scoped (RLS). Shared with the alert producer
-/// (`crate::alerts`), which reads `notify_on_detection`.
-pub(crate) async fn load_flags(conn: &mut Scoped) -> Result<GuardrailFlags, ApiError> {
-    let raw: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM system_settings WHERE key = $1")
-            .bind(GUARDRAIL_SETTINGS_KEY)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(load_failed("switches"))?;
-    Ok(GuardrailFlags::from_stored(raw.as_ref()))
-}
-
-/// The score from which the Default profile counts a text as an injection.
-pub(crate) async fn default_threshold(conn: &mut Scoped, tenant_id: Uuid) -> Result<f32, ApiError> {
-    let profiles = GuardrailProfiles::load(conn, tenant_id).await?;
-    Ok(settle(profiles.default_own(), None, Place::Default).threshold)
-}
 
 /// The tenant's **default** guardrail profile, with the tenant's detectors.
 /// This is the policy that screens tenant-level config
@@ -604,13 +478,10 @@ pub(crate) async fn load_default_resolved(
     conn: &mut Scoped,
     tenant_id: Uuid,
 ) -> Result<GuardrailSettings, ApiError> {
-    let flags = load_flags(conn).await?;
-    let stored = super::detectors::load_used(conn, tenant_id).await?;
-    // A card is read for prompt injection alone: the experts are not loaded.
-    let detectors = Detectors::open(&stored, streamscope_core::crypto::get_encryption_key().as_ref());
+    let (classifiers, questions) = super::detectors::load_used(conn, tenant_id).await?;
+    let detectors = Detectors::open(&classifiers, &questions, streamscope_core::crypto::get_encryption_key().as_ref());
     let profiles = GuardrailProfiles::load(conn, tenant_id).await?;
-    let policy = settle(profiles.default_own(), None, Place::Default);
-    Ok(GuardrailSettings::resolve(&flags, &policy, &detectors))
+    Ok(GuardrailSettings::resolve(&settle(profiles.default_own(), None, Place::Default), &detectors))
 }
 
 /// One guardrail profile of the tenant, with what it owns.
@@ -632,28 +503,14 @@ impl ProfileState {
     }
 }
 
-/// An expert a check can name: one that is on, and reads while a request passes.
-#[derive(Debug, Clone)]
-pub(crate) struct LiveExpert {
-    pub id: Uuid,
-    pub name: String,
-    pub reads: Vec<Checkpoint>,
-    /// It has a model of its own, or the organisation has a default one.
-    pub has_model: bool,
-}
-
 /// Every guardrail profile of a tenant: what one of them does cannot be told
 /// without the Default.
 ///
 /// INVARIANT: the config build loads this, so it reads the tables of
-/// `config_builder::BODY_TABLES` and no other. The experts a check can name are
-/// asked for beside it (`expert_questions::live_experts`): whether one is on is
-/// told by `agent_experts`, whose rows every analysis changes.
+/// `config_builder::BODY_TABLES` and no other.
 #[derive(Debug, Clone)]
 pub(crate) struct GuardrailProfiles {
     all: Vec<ProfileState>,
-    /// The tenant's default detector.
-    default_detector: Option<Uuid>,
 }
 
 /// A `guardrail_checks` row.
@@ -664,25 +521,16 @@ struct CheckRow {
     kind: String,
     mode: Option<String>,
     on_error: Option<String>,
+    level: Option<String>,
+    notify: Option<bool>,
+    spotlight: Option<bool>,
     locked: bool,
-}
-
-/// A `guardrail_check_detectors` row.
-#[derive(sqlx::FromRow)]
-struct StepRow {
-    profile_id: Uuid,
-    checkpoint: String,
-    kind: String,
-    step: i32,
-    detector_id: Uuid,
-    clean_below: Option<f32>,
 }
 
 /// The `own_*` columns of a `guardrail_policies` row.
 #[derive(sqlx::FromRow)]
 struct OwnValuesRow {
     profile_id: Uuid,
-    own_threshold: Option<f32>,
     own_pii_threshold: Option<f32>,
     own_pii_entities: Option<Vec<String>>,
     own_pii_placeholder: Option<String>,
@@ -706,7 +554,7 @@ fn write_failed(what: &'static str) -> impl Fn(sqlx::Error) -> ApiError {
 /// and is logged: it is never taken for a value nobody stored.
 fn stored_name<T: serde::de::DeserializeOwned>(row: &CheckRow, value: Option<&str>) -> Option<T> {
     let value = value?;
-    parse_enum(value)
+    serde_json::from_value(serde_json::Value::String(value.to_string()))
         .inspect_err(|e| {
             tracing::error!(
                 profile = %row.profile_id, check = %row.checkpoint, kind = %row.kind, value,
@@ -714,6 +562,21 @@ fn stored_name<T: serde::de::DeserializeOwned>(row: &CheckRow, value: Option<&st
             );
         })
         .ok()
+}
+
+impl From<CheckRow> for StoredCheck {
+    fn from(row: CheckRow) -> Self {
+        Self {
+            mode: stored_name(&row, row.mode.as_deref()),
+            on_error: stored_name(&row, row.on_error.as_deref()),
+            level: stored_name(&row, row.level.as_deref()),
+            notify: row.notify,
+            spotlight: row.spotlight,
+            locked: row.locked,
+            check: row.checkpoint,
+            kind: row.kind,
+        }
+    }
 }
 
 impl GuardrailProfiles {
@@ -728,29 +591,15 @@ impl GuardrailProfiles {
         .await
         .map_err(load_failed("profiles"))?;
         let checks: Vec<CheckRow> = sqlx::query_as(
-            "SELECT profile_id, checkpoint, kind, mode, on_error, locked FROM guardrail_checks \
-             WHERE tenant_id = $1 ORDER BY profile_id, kind, checkpoint",
+            "SELECT profile_id, checkpoint, kind, mode, on_error, level, notify, spotlight, locked \
+             FROM guardrail_checks WHERE tenant_id = $1 ORDER BY profile_id, kind, checkpoint",
         )
         .bind(tenant_id)
         .fetch_all(&mut *conn)
         .await
         .map_err(load_failed("checks"))?;
-        let steps: Vec<StepRow> = sqlx::query_as(
-            "SELECT profile_id, checkpoint, kind, step, detector_id, clean_below \
-             FROM guardrail_check_detectors WHERE tenant_id = $1 ORDER BY profile_id, kind, checkpoint, step, detector_id",
-        )
-        .bind(tenant_id)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(load_failed("detectors of the checks"))?;
-        let default_detector: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM detectors WHERE tenant_id = $1 AND is_guardrail_default")
-                .bind(tenant_id)
-                .fetch_optional(&mut *conn)
-                .await
-                .map_err(load_failed("default detector"))?;
         let values: Vec<OwnValuesRow> = sqlx::query_as(
-            "SELECT profile_id, own_threshold, own_pii_threshold, own_pii_entities, own_pii_placeholder \
+            "SELECT profile_id, own_pii_threshold, own_pii_entities, own_pii_placeholder \
              FROM guardrail_policies WHERE tenant_id = $1",
         )
         .bind(tenant_id)
@@ -760,45 +609,18 @@ impl GuardrailProfiles {
 
         let mut own: HashMap<Uuid, GuardrailProfileOwn> = HashMap::new();
         for row in checks {
-            let stored = StoredCheck {
-                mode: stored_name(&row, row.mode.as_deref()),
-                on_error: stored_name(&row, row.on_error.as_deref()),
-                locked: row.locked,
-                check: row.checkpoint,
-                kind: row.kind,
-                steps: Vec::new(),
-            };
-            own.entry(row.profile_id).or_default().checks.push(stored);
-        }
-        for row in steps {
-            let step = StoredStep { step: row.step, detector_id: row.detector_id, clean_below: row.clean_below };
-            let checks = &mut own.entry(row.profile_id).or_default().checks;
-            match checks.iter_mut().find(|c| c.check == row.checkpoint && c.kind == row.kind) {
-                Some(check) => check.steps.push(step),
-                None => checks.push(StoredCheck {
-                    check: row.checkpoint,
-                    kind: row.kind,
-                    mode: None,
-                    on_error: None,
-                    locked: false,
-                    steps: vec![step],
-                }),
-            }
+            own.entry(row.profile_id).or_default().checks.push(row.into());
         }
         for row in values {
-            for score in [row.own_threshold, row.own_pii_threshold].into_iter().flatten() {
-                if !(0.0..=1.0).contains(&score) {
-                    tracing::error!(profile = %row.profile_id, %score, "a stored guardrail threshold is not between 0 and 1 and counts as none");
-                }
+            if let Some(score) = row.own_pii_threshold.filter(|v| !(0.0..=1.0).contains(v)) {
+                tracing::error!(profile = %row.profile_id, %score, "a stored guardrail threshold is not between 0 and 1 and counts as none");
             }
             let entry = own.entry(row.profile_id).or_default();
-            entry.threshold = row.own_threshold;
             entry.pii_threshold = row.own_pii_threshold;
             entry.pii_entities = row.own_pii_entities;
             entry.pii_placeholder = row.own_pii_placeholder;
         }
         Ok(Self {
-            default_detector,
             all: rows
                 .into_iter()
                 .map(|(id, is_default, standalone)| ProfileState {
@@ -825,7 +647,7 @@ impl GuardrailProfiles {
     /// Whether the Default locks a check this build runs. A lock on one it does
     /// not know holds nobody, and could not be removed here.
     pub(crate) fn locked(&self) -> bool {
-        self.default_own().is_some_and(|d| d.checks.iter().any(|c| c.locked && c.is_known()))
+        self.default_own().is_some_and(GuardrailProfileOwn::locks_any)
     }
 
     /// What each profile owns, for the config body; one that owns nothing is
@@ -834,47 +656,46 @@ impl GuardrailProfiles {
         self.all.into_iter().map(|p| p.own).filter(|own| !own.owns_nothing()).collect()
     }
 
-    fn view(&self, profile: &ProfileState, experts: &[LiveExpert]) -> GuardrailPolicyResponse {
+    fn view(&self, profile: &ProfileState, detectors: &[Known]) -> GuardrailPolicyResponse {
         let default = self.default_own();
         let (own, place) = (&profile.own, profile.place());
         let inherited = unlocked(None, default, place);
         let effective = settle(Some(own), default, place);
         let floor = unlocked(default, None, Place::Default);
-        let built_in = CHECKS.iter().map(|(kind, at, _)| (*kind, *at, None));
-        let asked = experts.iter().flat_map(|e| e.reads.iter().map(|at| (CheckKind::Expert(e.id), *at, Some(e.name.clone()))));
+        let row_in = |p: &GuardrailProfileOwn, of| p.checks.iter().find(|c| c.known() == Some(of)).cloned();
+        let built_in = PII_AT.iter().map(|(at, _)| (CheckKind::Pii, *at, None));
+        let named = detectors.iter().flat_map(|d| {
+            let places = if matches!(d.kind, CheckKind::Question(_)) { QUESTIONS_AT } else { CLASSIFIERS_AT };
+            places.into_iter().map(|at| (d.kind, at, Some(d.name.clone())))
+        });
         let checks = built_in
-            .chain(asked)
-            .map(|(kind, at, expert)| {
-                let row_in = |p: &GuardrailProfileOwn| {
-                    p.checks.iter().find(|c| c.kind == kind.as_str() && c.check == at.as_str()).cloned()
-                };
-                let mine = row_in(own);
-                let locked = default.and_then(row_in).is_some_and(|c| c.locked);
-                let shown = |steps: &[StoredStep]| steps.iter().map(GuardrailCheckStep::from).collect::<Vec<_>>();
-                GuardrailCheckView {
+            .chain(named)
+            .filter_map(|(kind, at, detector)| {
+                let (mine, base) = (row_in(own, (kind, at)), default.and_then(|p| row_in(p, (kind, at))));
+                let locked = base.as_ref().is_some_and(|c| c.locked);
+                let follows = base.is_some() && (locked || place == Place::Layered);
+                if kind != CheckKind::Pii && mine.is_none() && !follows {
+                    return None;
+                }
+                let mine = mine.unwrap_or_default();
+                Some(GuardrailCheckView {
                     check: at,
                     kind,
-                    expert,
-                    mode: mine.as_ref().and_then(|c| c.mode),
-                    on_error: mine.as_ref().and_then(|c| c.on_error),
+                    detector,
+                    mode: mine.mode,
+                    on_error: mine.on_error,
+                    level: mine.level,
+                    notify: mine.notify,
+                    spotlight: mine.spotlight,
                     inherited: inherited.value(kind, at),
                     locked,
                     floor: (locked && place != Place::Default).then(|| floor.value(kind, at)),
                     effective: effective.value(kind, at),
-                    steps: mine.as_ref().filter(|c| !c.steps.is_empty()).map(|c| shown(&c.steps)),
-                    inherited_steps: shown(inherited.steps(kind, at)),
-                    effective_steps: shown(effective.steps(kind, at)),
-                }
+                })
             })
             .collect();
-        let score = |v: Option<f32>| v.filter(|v| (0.0..=1.0).contains(v));
         GuardrailPolicyResponse {
             checks,
-            injection: InjectionSettingsView {
-                threshold: score(own.threshold),
-                inherited_threshold: inherited.threshold,
-                effective_threshold: effective.threshold,
-            },
             pii: PiiSettingsView {
                 entities: own.pii_entities.clone(),
                 threshold: score(own.pii_threshold),
@@ -898,10 +719,12 @@ impl GuardrailProfiles {
         for c in &own.checks {
             view.insert(
                 format!("{}.{}", c.kind, c.check),
-                serde_json::json!({ "mode": c.mode, "on_error": c.on_error, "locked": c.locked, "steps": c.steps }),
+                serde_json::json!({
+                    "mode": c.mode, "on_error": c.on_error, "level": c.level, "notify": c.notify,
+                    "spotlight": c.spotlight, "locked": c.locked,
+                }),
             );
         }
-        view.insert("injection.threshold".into(), serde_json::json!(score(own.threshold)));
         view.insert("pii.threshold".into(), serde_json::json!(score(own.pii_threshold)));
         view.insert("pii.entities".into(), serde_json::json!(own.pii_entities));
         view.insert("pii.redaction_placeholder".into(), serde_json::json!(own.pii_placeholder));
@@ -911,36 +734,37 @@ impl GuardrailProfiles {
     }
 }
 
+/// A stored score, when it is one.
+fn score(value: Option<f32>) -> Option<f32> {
+    value.filter(|v| (0.0..=1.0).contains(v))
+}
+
 /// Refuse a check that is turned on, in a change of what a profile owns from
-/// `before` to `after`, when its expert is not there to be asked, or has no
-/// model. INVARIANT: the caller read `experts` under [`lock_profiles`], which every
-/// write takes before it deletes an expert, switches it off, or stops it reading
-/// somewhere. A model that goes later is no reason to change a profile: the check
-/// fails, and its on-error decides.
-fn refuse_unasked(experts: &[LiveExpert], before: &GuardrailProfileOwn, after: &GuardrailProfileOwn) -> Result<(), ApiError> {
+/// `before` to `after`, when its detector is not there to be asked, or is a
+/// question with no model. INVARIANT: the caller read `detectors` under
+/// [`lock_profiles`], which every write takes before it takes a question's model
+/// or the default away. A model that goes later is no reason to change a profile:
+/// the check fails, and its on-error decides.
+fn refuse_unasked(detectors: &[Known], before: &GuardrailProfileOwn, after: &GuardrailProfileOwn) -> Result<(), ApiError> {
     let on = |c: &StoredCheck| c.mode.is_some_and(|mode| mode != CheckMode::Off);
     let was_on = |c: &StoredCheck| before.checks.iter().any(|b| (&b.check, &b.kind) == (&c.check, &c.kind) && on(b));
     for c in after.checks.iter().filter(|c| on(c) && !was_on(c)) {
-        let Some(id) = expert_of(c) else { continue };
-        let expert = experts.iter().find(|e| e.id == id && e.reads.iter().any(|at| at.as_str() == c.check));
-        let Some(expert) = expert else {
-            return Err(invalid("a check names an expert this organisation does not have, that is switched off, or that does not read there"));
-        };
-        if !expert.has_model {
-            return Err(super::expert_questions::needs_a_model(&expert.name));
+        let Some((kind, _)) = c.known().filter(|(kind, _)| kind.detector().is_some()) else { continue };
+        let detector = detectors.iter().find(|d| d.kind == kind).ok_or_else(no_such_detector)?;
+        if !detector.has_model {
+            return Err(needs_a_model(&detector.name));
         }
     }
     Ok(())
 }
 
 /// Take the lock every write of guardrail content takes before it reads what it
-/// replaces: all the tenant's guardrail profiles, in id order. A lock, a
-/// promotion and the projection each read several profiles, so one profile's
-/// row would not serialise them. `NO KEY` leaves a workspace's assignment (a
-/// foreign-key check) free to go on.
+/// replaces: all the tenant's guardrail profiles, in id order. A lock and a
+/// promotion each read several profiles, so one profile's row would not
+/// serialise them. `NO KEY` leaves a workspace's assignment (a foreign-key
+/// check) free to go on.
 ///
-/// A writer then calls [`store_own`] for each profile it changes and
-/// [`project_previous_release`] last.
+/// A writer then calls [`store_own`] for each profile it changes.
 pub(crate) async fn lock_profiles(conn: &mut Scoped, tenant_id: Uuid) -> Result<GuardrailProfiles, ApiError> {
     sqlx::query(
         "SELECT id FROM profiles WHERE tenant_id = $1 AND kind = 'guardrail' ORDER BY id FOR NO KEY UPDATE",
@@ -963,37 +787,43 @@ async fn store_own(
     after: &GuardrailProfileOwn,
 ) -> Result<(), ApiError> {
     let profile_id = after.profile_id;
-    let same = |a: &StoredCheck, b: &StoredCheck| a.check == b.check && a.kind == b.kind;
-    // What `one` says of the check `c`, and nothing when it does not name it.
-    let in_own = |one: &GuardrailProfileOwn, c: &StoredCheck| one.checks.iter().find(|o| same(o, c)).cloned();
-    for c in after.checks.iter().filter(|c| has_row(c)) {
-        if in_own(before, c).is_some_and(|b| (b.mode, b.on_error, b.locked) == (c.mode, c.on_error, c.locked)) {
+    let in_own = |one: &GuardrailProfileOwn, c: &StoredCheck| {
+        one.checks.iter().find(|o| (&o.check, &o.kind) == (&c.check, &c.kind)).cloned()
+    };
+    for c in &after.checks {
+        if in_own(before, c).as_ref() == Some(c) {
             continue;
         }
         sqlx::query(
-            "INSERT INTO guardrail_checks (tenant_id, profile_id, checkpoint, kind, mode, on_error, locked) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+            "INSERT INTO guardrail_checks \
+               (tenant_id, profile_id, checkpoint, kind, mode, on_error, level, notify, spotlight, locked) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              ON CONFLICT (tenant_id, profile_id, checkpoint, kind) DO UPDATE SET \
-               mode = EXCLUDED.mode, on_error = EXCLUDED.on_error, locked = EXCLUDED.locked, updated_at = now()",
+               mode = EXCLUDED.mode, on_error = EXCLUDED.on_error, level = EXCLUDED.level, \
+               notify = EXCLUDED.notify, spotlight = EXCLUDED.spotlight, locked = EXCLUDED.locked, updated_at = now()",
         )
         .bind(tenant_id)
         .bind(profile_id)
         .bind(&c.check)
         .bind(&c.kind)
         .bind(c.mode.map(CheckMode::as_str))
-        .bind(c.on_error.as_ref().map(enum_str))
+        .bind(c.on_error.map(|on_error| match on_error {
+            GuardrailFailMode::Open => "open",
+            GuardrailFailMode::Closed => "closed",
+        }))
+        .bind(c.level.map(FindingLevel::as_str))
+        .bind(c.notify)
+        .bind(c.spotlight)
         .bind(c.locked)
         .execute(&mut *conn)
         .await
-        .map_err(write_failed("check"))?;
+        .map_err(|e| {
+            // Deleted since it was read, or never there: the transaction is
+            // lost, and with it the whole change.
+            if super::is_foreign_key_violation(&e) { no_such_detector() } else { write_failed("check")(e) }
+        })?;
     }
-    for c in &before.checks {
-        // A row whose values this build cannot read looks like none: it goes
-        // only with its check.
-        let left = in_own(after, c);
-        if left.as_ref().is_some_and(|a| has_row(a) || !has_row(c)) {
-            continue;
-        }
+    for c in before.checks.iter().filter(|c| in_own(after, c).is_none()) {
         sqlx::query(
             "DELETE FROM guardrail_checks \
              WHERE tenant_id = $1 AND profile_id = $2 AND checkpoint = $3 AND kind = $4",
@@ -1006,27 +836,30 @@ async fn store_own(
         .await
         .map_err(write_failed("check (delete)"))?;
     }
-    store_steps(conn, tenant_id, before, after).await?;
-    let same_values = before.threshold == after.threshold
-        && before.pii_threshold == after.pii_threshold
+    let same_values = before.pii_threshold == after.pii_threshold
         && before.pii_entities == after.pii_entities
         && before.pii_placeholder == after.pii_placeholder;
     if same_values {
         return Ok(());
     }
-    // The other columns take their defaults until the projection writes them.
+    if after.pii_threshold.is_none() && after.pii_entities.is_none() && after.pii_placeholder.is_none() {
+        sqlx::query("DELETE FROM guardrail_policies WHERE tenant_id = $1 AND profile_id = $2")
+            .bind(tenant_id)
+            .bind(profile_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(write_failed("values (delete)"))?;
+        return Ok(());
+    }
     sqlx::query(
-        "INSERT INTO guardrail_policies \
-           (tenant_id, profile_id, own_threshold, own_pii_threshold, own_pii_entities, own_pii_placeholder) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
+        "INSERT INTO guardrail_policies (tenant_id, profile_id, own_pii_threshold, own_pii_entities, own_pii_placeholder) \
+         VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (tenant_id, profile_id) DO UPDATE SET \
-           own_threshold = EXCLUDED.own_threshold, own_pii_threshold = EXCLUDED.own_pii_threshold, \
-           own_pii_entities = EXCLUDED.own_pii_entities, own_pii_placeholder = EXCLUDED.own_pii_placeholder, \
-           updated_at = now()",
+           own_pii_threshold = EXCLUDED.own_pii_threshold, own_pii_entities = EXCLUDED.own_pii_entities, \
+           own_pii_placeholder = EXCLUDED.own_pii_placeholder, updated_at = now()",
     )
     .bind(tenant_id)
     .bind(profile_id)
-    .bind(after.threshold)
     .bind(after.pii_threshold)
     .bind(after.pii_entities.as_deref())
     .bind(after.pii_placeholder.as_deref())
@@ -1036,152 +869,41 @@ async fn store_own(
     Ok(())
 }
 
-/// The picks of [`store_own`]: a check's steps are one decision, replaced whole.
-async fn store_steps(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
-    before: &GuardrailProfileOwn,
-    after: &GuardrailProfileOwn,
-) -> Result<(), ApiError> {
-    let of = |own: &GuardrailProfileOwn, c: &StoredCheck| {
-        own.checks.iter().find(|o| o.check == c.check && o.kind == c.kind).map(|o| o.steps.clone()).unwrap_or_default()
-    };
-    for c in before.checks.iter().filter(|c| !c.steps.is_empty() && of(after, c) != c.steps) {
-        sqlx::query(
-            "DELETE FROM guardrail_check_detectors \
-             WHERE tenant_id = $1 AND profile_id = $2 AND checkpoint = $3 AND kind = $4",
-        )
-        .bind(tenant_id)
-        .bind(after.profile_id)
-        .bind(&c.check)
-        .bind(&c.kind)
-        .execute(&mut *conn)
-        .await
-        .map_err(write_failed("detectors of a check (delete)"))?;
-    }
-    let changed: Vec<&StoredCheck> = after.checks.iter().filter(|c| of(before, c) != c.steps).collect();
-    let picked: Vec<Uuid> = changed.iter().flat_map(|c| c.steps.iter().map(|s| s.detector_id)).collect();
-    if !picked.is_empty() {
-        // The lock each insert takes, for all of them and in the order in which
-        // a detector's writer locks: in another, the two could wait for each other.
-        sqlx::query("SELECT id FROM detectors WHERE tenant_id = $1 AND id = ANY($2) ORDER BY id FOR KEY SHARE")
-            .bind(tenant_id)
-            .bind(&picked)
-            .execute(&mut *conn)
-            .await
-            .map_err(write_failed("detectors of a check (lock)"))?;
-    }
-    for c in changed {
-        for s in &c.steps {
-            sqlx::query(
-                "INSERT INTO guardrail_check_detectors \
-                   (tenant_id, profile_id, checkpoint, kind, step, detector_id, clean_below) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            )
-            .bind(tenant_id)
-            .bind(after.profile_id)
-            .bind(&c.check)
-            .bind(&c.kind)
-            .bind(s.step)
-            .bind(s.detector_id)
-            .bind(s.clean_below)
-            .execute(&mut *conn)
-            .await
-            .map_err(|e| {
-                // Deleted since it was read: the transaction is lost, and with
-                // it the whole change.
-                if super::is_foreign_key_violation(&e) { no_such_detector() } else { write_failed("detectors of a check")(e) }
-            })?;
-        }
-    }
-    Ok(())
-}
-
-/// Write the columns the previous release reads, for every profile whose policy
-/// they no longer state: **the last step of every write of guardrail content**,
-/// a change of the Default included, since a Layered profile's columns hold the
-/// values it follows. Locks are not in them: that release has none.
-///
-/// A profile that owns nothing has no row, which that release reads as "follow
-/// the Default" on a Layered profile and as the built-in values on any other.
-/// Returns the profiles as the transaction leaves them.
-pub(crate) async fn project_previous_release(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
-) -> Result<GuardrailProfiles, ApiError> {
-    let profiles = GuardrailProfiles::load(conn, tenant_id).await?;
-    let mut stored: HashMap<Uuid, PolicyRow> =
-        load_policy_rows(conn, tenant_id).await?.into_iter().map(|r| (r.profile_id, r.policy)).collect();
-    for p in &profiles.all {
-        let current = stored.remove(&p.id).map(PolicyRow::into_policy);
-        if let Some(Err(e)) = &current {
-            tracing::warn!(profile = %p.id, "the previous release's guardrail columns could not be read and are replaced: {e}");
-        }
-        if p.own.owns_nothing() {
-            if current.is_some() {
-                sqlx::query("DELETE FROM guardrail_policies WHERE tenant_id = $1 AND profile_id = $2")
-                    .bind(tenant_id)
-                    .bind(p.id)
-                    .execute(&mut *conn)
-                    .await
-                    .map_err(write_failed("policy (delete)"))?;
-            }
-            continue;
-        }
-        let view = previous_release_view(&unlocked(Some(&p.own), profiles.default_own(), p.place()));
-        if !matches!(&current, Some(Ok(c)) if *c == view) {
-            write_projection(conn, tenant_id, p.id, &view).await?;
-        }
-    }
-    Ok(profiles)
-}
-
 /// A policy as a profile's own values: every one for a Layered profile, which
-/// would follow the Default for a value left out; for another, only what
-/// differs from the built-in value. A check that asks the tenant's default
-/// detector names it (`profiles` knows which it is) only where the profile would
-/// otherwise follow another pick of the Default.
+/// would follow the Default for a value left out, so a detector of the Default's
+/// that the policy does not run is written as off. For another, every value of a
+/// detector, and of the built-in search only what differs from its usual value.
 fn written_out(profile: &ProfileState, policy: &ProfilePolicy, profiles: &GuardrailProfiles) -> GuardrailProfileOwn {
     let every = profile.place() == Place::Layered;
     let built_in = ProfilePolicy::default();
     let followed = unlocked(None, profiles.default_own(), profile.place());
-    let steps = |kind, at| {
-        let mine = policy.steps(kind, at);
-        if !mine.is_empty() || followed.steps(kind, at).is_empty() {
-            return mine.to_vec();
-        }
-        let default = profiles.default_detector.iter();
-        default.map(|id| StoredStep { step: 1, detector_id: *id, clean_below: None }).collect()
-    };
-    let mut asked: Vec<(CheckKind, Checkpoint)> = Vec::new();
-    for e in policy.experts().chain(followed.experts()) {
-        let one = (CheckKind::Expert(e.expert), e.at);
-        if !asked.contains(&one) {
-            asked.push(one);
+    let mut pairs: Vec<(CheckKind, Checkpoint)> = Vec::new();
+    for (kind, at, _) in policy.iter().chain(followed.iter()) {
+        if !pairs.contains(&(kind, at)) {
+            pairs.push((kind, at));
         }
     }
-    let checks = CHECKS
-        .iter()
-        .map(|(kind, at, _)| (*kind, *at))
-        .chain(asked)
+    let checks = pairs
+        .into_iter()
         .map(|(kind, at)| {
-            let (value, usual) = (policy.value(kind, at), built_in.value(kind, at));
+            let value = policy.value(kind, at);
+            let whole = StoredCheck::stating(kind, at, value);
+            if every || kind != CheckKind::Pii {
+                return whole;
+            }
+            let usual = built_in.value(kind, at);
             StoredCheck {
-                check: at.as_str().to_string(),
-                kind: kind.as_str().to_string(),
-                mode: (every || value.mode != usual.mode).then_some(value.mode),
-                on_error: (can_fail(kind, at) && (every || value.on_error != usual.on_error))
-                    .then_some(value.on_error),
-                locked: false,
-                steps: steps(kind, at),
+                mode: whole.mode.filter(|v| *v != usual.mode),
+                level: whole.level.filter(|v| *v != usual.level),
+                notify: whole.notify.filter(|v| *v != usual.notify),
+                ..whole
             }
         })
-        .filter(states_something)
+        .filter(StoredCheck::states_something)
         .collect();
     GuardrailProfileOwn {
         profile_id: profile.id,
         checks,
-        threshold: (every || policy.threshold != built_in.threshold).then_some(policy.threshold),
         pii_threshold: (every || policy.pii.threshold != built_in.pii.threshold).then_some(policy.pii.threshold),
         pii_entities: (every || policy.pii.entities != built_in.pii.entities).then(|| policy.pii.entities.clone()),
         pii_placeholder: (every || policy.pii.redaction_placeholder != built_in.pii.redaction_placeholder)
@@ -1189,32 +911,12 @@ fn written_out(profile: &ProfileState, policy: &ProfilePolicy, profiles: &Guardr
     }
 }
 
-/// Take an expert out of every profile, before it is deleted: the values of the
-/// checks that name it, all off. The caller holds [`lock_profiles`], which gave it
-/// `profiles`.
-pub(crate) async fn forget_expert(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
-    profiles: &GuardrailProfiles,
-    expert: Uuid,
-) -> Result<(), ApiError> {
-    for p in &profiles.all {
-        let mut own = p.own.clone();
-        own.checks.retain(|c| expert_of(c) != Some(expert));
-        store_own(conn, tenant_id, &p.own, &own).await?;
-    }
-    project_previous_release(conn, tenant_id).await?;
-    Ok(())
-}
-
 /// Give a profile the built-in policy (the per-kind seed adapter for
 /// `kind='guardrail'`). On the Default this removes its locks too.
 pub(crate) async fn apply_seed(conn: &mut Scoped, tenant_id: Uuid, profile_id: Uuid) -> Result<(), ApiError> {
     let profiles = lock_profiles(conn, tenant_id).await?;
     let profile = profiles.get(profile_id)?;
-    store_own(conn, tenant_id, &profile.own, &written_out(profile, &ProfilePolicy::default(), &profiles)).await?;
-    project_previous_release(conn, tenant_id).await?;
-    Ok(())
+    store_own(conn, tenant_id, &profile.own, &written_out(profile, &ProfilePolicy::default(), &profiles)).await
 }
 
 /// What a copy of `source` owns, for the profile `dest`. A Layered copy of a
@@ -1240,14 +942,12 @@ pub(crate) async fn copy_policy(
 ) -> Result<(), ApiError> {
     let profiles = lock_profiles(conn, tenant_id).await?;
     let (source, dest) = (profiles.get(source_id)?, profiles.get(dest_id)?);
-    store_own(conn, tenant_id, &dest.own, &copied(source, dest, &profiles)).await?;
-    project_previous_release(conn, tenant_id).await?;
-    Ok(())
+    store_own(conn, tenant_id, &dest.own, &copied(source, dest, &profiles)).await
 }
 
 /// Move the Default's locks to the profile about to take its place, with what
 /// they held it to. The caller holds [`lock_profiles`], then changes which
-/// profile is the Default, then calls [`project_previous_release`].
+/// profile is the Default.
 pub(crate) async fn promote(conn: &mut Scoped, tenant_id: Uuid, old_id: Uuid, new_id: Uuid) -> Result<(), ApiError> {
     let profiles = GuardrailProfiles::load(conn, tenant_id).await?;
     let (old, new) = (profiles.get(old_id)?, profiles.get(new_id)?);
@@ -1258,142 +958,15 @@ pub(crate) async fn promote(conn: &mut Scoped, tenant_id: Uuid, old_id: Uuid, ne
     store_own(conn, tenant_id, &old.own, &released).await
 }
 
-/// The columns the previous release reads, as a [`GuardrailPolicy`] row (the
-/// `mode`/`fail_mode` enums as snake_case TEXT, `pii` as JSONB). Written by
-/// [`project_previous_release`] alone.
-#[derive(sqlx::FromRow)]
-struct PolicyRow {
-    enabled: bool,
-    mode: String,
-    scan_inbound: bool,
-    scan_mcp_results: bool,
-    threshold: f32,
-    fail_mode: String,
-    pii: serde_json::Value,
-}
-
-impl PolicyRow {
-    fn into_policy(self) -> Result<GuardrailPolicy, serde_json::Error> {
-        Ok(GuardrailPolicy {
-            enabled: self.enabled,
-            mode: parse_enum(&self.mode)?,
-            scan_inbound: self.scan_inbound,
-            scan_mcp_results: self.scan_mcp_results,
-            threshold: self.threshold,
-            fail_mode: parse_enum(&self.fail_mode)?,
-            pii: serde_json::from_value(self.pii)?,
-        })
-    }
-}
-
-/// `(profile_id, policy)` row.
-#[derive(sqlx::FromRow)]
-struct ProfilePolicyRow {
-    profile_id: Uuid,
-    #[sqlx(flatten)]
-    policy: PolicyRow,
-}
-
-/// Serialize a snake_case serde enum to its string discriminant for a TEXT column.
-fn enum_str<T: Serialize>(v: &T) -> String {
-    serde_json::to_value(v)
-        .ok()
-        .and_then(|x| x.as_str().map(str::to_string))
-        .unwrap_or_default()
-}
-
-/// Parse a TEXT column back into a snake_case serde enum.
-fn parse_enum<T: serde::de::DeserializeOwned>(s: &str) -> Result<T, serde_json::Error> {
-    serde_json::from_value(serde_json::Value::String(s.to_string()))
-}
-
-async fn load_policy_rows(conn: &mut Scoped, tenant_id: Uuid) -> Result<Vec<ProfilePolicyRow>, ApiError> {
-    sqlx::query_as(
-        "SELECT profile_id, enabled, mode, scan_inbound, scan_mcp_results, threshold, fail_mode, pii \
-         FROM guardrail_policies WHERE tenant_id = $1",
-    )
-    .bind(tenant_id)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(load_failed("policies"))
-}
-
-/// Every profile's policy as the previous release reads it, for the part of the
-/// config body an edge of that release takes. A row that does not read is
-/// dropped with a warning rather than failing the whole tenant.
-pub(crate) async fn load_all_policies(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
-) -> Result<Vec<(Uuid, GuardrailPolicy)>, ApiError> {
-    Ok(load_policy_rows(conn, tenant_id)
-        .await?
-        .into_iter()
-        .filter_map(|r| {
-            let pid = r.profile_id;
-            match r.policy.into_policy() {
-                Ok(p) => Some((pid, p)),
-                Err(e) => {
-                    tracing::warn!(profile = %pid, error = %e, "skipping malformed guardrail policy");
-                    None
-                }
-            }
-        })
-        .collect())
-}
-
-async fn write_projection(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
-    profile_id: Uuid,
-    p: &GuardrailPolicy,
-) -> Result<(), ApiError> {
-    let pii = serde_json::to_value(&p.pii).map_err(|e| {
-        tracing::error!("serialize guardrail pii: {e}");
-        ApiError::internal("failed to update settings")
-    })?;
-    sqlx::query(
-        "INSERT INTO guardrail_policies \
-           (tenant_id, profile_id, enabled, mode, scan_inbound, scan_mcp_results, threshold, fail_mode, pii, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now()) \
-         ON CONFLICT (tenant_id, profile_id) DO UPDATE SET \
-           enabled = EXCLUDED.enabled, mode = EXCLUDED.mode, scan_inbound = EXCLUDED.scan_inbound, \
-           scan_mcp_results = EXCLUDED.scan_mcp_results, \
-           threshold = EXCLUDED.threshold, fail_mode = EXCLUDED.fail_mode, pii = EXCLUDED.pii, \
-           updated_at = now()",
-    )
-    .bind(tenant_id)
-    .bind(profile_id)
-    .bind(p.enabled)
-    .bind(enum_str(&p.mode))
-    .bind(p.scan_inbound)
-    .bind(p.scan_mcp_results)
-    .bind(p.threshold)
-    .bind(enum_str(&p.fail_mode))
-    .bind(&pii)
-    .execute(&mut *conn)
-    .await
-    .map_err(write_failed("policy"))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use streamscope_core::guardrail::checks::EXPERTS_AT;
+    use serde_json::{json, Value};
 
     use super::*;
 
-    // A typo'd JSON key would silently no-op the SQL `value || patch` merge:
-    // every switch set to the opposite of its default survives a round trip.
-    #[test]
-    fn a_switch_patch_round_trips_and_holds_only_what_was_set() {
-        let body = UpdateGuardrailFlagsRequest { spotlight: Some(false), notify_on_detection: Some(true) };
-        let merged = super::super::default_merged::<GuardrailFlags>(&flags_patch_json(&body));
-        assert_eq!(GuardrailFlags::from_stored(Some(&merged)), GuardrailFlags { spotlight: false, notify_on_detection: true });
-        assert_eq!(flags_patch_json(&UpdateGuardrailFlagsRequest::default()), serde_json::json!({}));
-        // A detector's setting is refused here, not ignored.
-        let old = serde_json::json!({ "classifier_url": "http://c.test" });
-        assert!(serde_json::from_value::<UpdateGuardrailFlagsRequest>(old).is_err());
-    }
+    const CLASSIFIER: CheckKind = CheckKind::Classifier(Uuid::from_u128(1));
+    const OTHER: CheckKind = CheckKind::Classifier(Uuid::from_u128(2));
+    const QUESTION: CheckKind = CheckKind::Question(Uuid::from_u128(7));
 
     fn state(is_default: bool, standalone: bool, checks: Vec<StoredCheck>) -> ProfileState {
         let id = Uuid::new_v4();
@@ -1401,18 +974,21 @@ mod tests {
     }
 
     fn cell(kind: CheckKind, at: Checkpoint, mode: Option<CheckMode>, on_error: Option<GuardrailFailMode>, locked: bool) -> StoredCheck {
-        StoredCheck { check: at.as_str().into(), kind: kind.as_str().into(), mode, on_error, locked, steps: vec![] }
+        StoredCheck { check: at.as_str().into(), kind: kind.as_str().into(), mode, on_error, locked, ..Default::default() }
     }
 
-    fn pick(detector: u128) -> Vec<StoredStep> {
-        vec![StoredStep { step: 1, detector_id: Uuid::from_u128(detector), clean_below: None }]
+    fn known(kind: CheckKind, name: &str, has_model: bool) -> Known {
+        Known { kind, name: name.into(), has_model }
     }
 
-    fn of(all: Vec<ProfileState>) -> GuardrailProfiles {
-        GuardrailProfiles { all, default_detector: Some(Uuid::from_u128(99)) }
+    /// `rest` on one check.
+    fn one(kind: CheckKind, at: Checkpoint, rest: Value) -> Value {
+        let mut check = json!({ "check": at, "kind": kind });
+        check.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+        json!({ "checks": [check] })
     }
 
-    fn patch(own: &mut GuardrailProfileOwn, under: Option<&GuardrailProfileOwn>, body: serde_json::Value) -> Result<(), ApiErrorCode> {
+    fn patch(own: &mut GuardrailProfileOwn, under: Option<&GuardrailProfileOwn>, body: Value) -> Result<(), ApiErrorCode> {
         let body = serde_json::from_value(body).expect("the body parses");
         apply_policy_patch(own, under, body).map_err(|e| {
             assert_eq!(e.status, axum::http::StatusCode::BAD_REQUEST);
@@ -1423,68 +999,95 @@ mod tests {
     #[test]
     fn a_policy_patch_keeps_what_is_absent_and_null_removes_a_value() {
         let mut own = GuardrailProfileOwn::default();
-        let mcp = |rest: serde_json::Value| {
-            let mut check = serde_json::json!({ "check": "mcp_results", "kind": "injection" });
-            check.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
-            serde_json::json!({ "checks": [check] })
+        let page = |rest: Value| one(CLASSIFIER, Checkpoint::WebPages, rest);
+        let every = json!({ "mode": "enforce", "on_error": "closed", "level": "minor", "notify": true, "spotlight": true });
+        patch(&mut own, None, page(every)).unwrap();
+        patch(&mut own, None, page(json!({ "mode": "observe" }))).unwrap();
+        let whole = StoredCheck {
+            level: Some(FindingLevel::Minor),
+            notify: Some(true),
+            spotlight: Some(true),
+            ..cell(CLASSIFIER, Checkpoint::WebPages, Some(CheckMode::Observe), Some(GuardrailFailMode::Closed), false)
         };
-        patch(&mut own, None, mcp(serde_json::json!({ "mode": "enforce", "on_error": "closed" }))).unwrap();
-        patch(&mut own, None, mcp(serde_json::json!({ "mode": "observe" }))).unwrap();
-        let row = |mode, on_error| cell(CheckKind::Injection, Checkpoint::McpResults, mode, on_error, false);
-        assert_eq!(own.checks, [row(Some(CheckMode::Observe), Some(GuardrailFailMode::Closed))]);
-        patch(&mut own, None, mcp(serde_json::json!({ "mode": null }))).unwrap();
-        assert_eq!(own.checks, [row(None, Some(GuardrailFailMode::Closed))]);
-        // With its last value gone, the row is.
-        patch(&mut own, None, mcp(serde_json::json!({ "on_error": null }))).unwrap();
+        assert_eq!(own.checks, [whole]);
+        for (value, left) in [("mode", 4), ("on_error", 3), ("level", 2), ("notify", 1)] {
+            patch(&mut own, None, page(json!({ value: null }))).unwrap();
+            let c = &own.checks[0];
+            let stated = [
+                c.mode.is_some(), c.on_error.is_some(), c.level.is_some(), c.notify.is_some(), c.spotlight.is_some(),
+            ];
+            assert_eq!(stated.into_iter().filter(|s| *s).count(), left, "{value}");
+        }
+        // With its last value gone, the detector is off the text.
+        patch(&mut own, None, page(json!({ "spotlight": null }))).unwrap();
         assert!(own.owns_nothing());
 
-        patch(&mut own, None, serde_json::json!({
-            "injection": { "threshold": 0.8 },
-            "pii": { "threshold": 0.4, "entities": ["US_SSN"], "redaction_placeholder": " <{entity}> " },
-        })).unwrap();
-        patch(&mut own, None, serde_json::json!({ "pii": { "entities": null } })).unwrap();
-        assert_eq!((own.threshold, own.pii_threshold), (Some(0.8), Some(0.4)));
+        patch(&mut own, None, json!({ "pii": { "threshold": 0.4, "entities": ["US_SSN"], "redaction_placeholder": " <{entity}> " } })).unwrap();
+        patch(&mut own, None, json!({ "pii": { "entities": null } })).unwrap();
+        assert_eq!(own.pii_threshold, Some(0.4));
         assert_eq!((own.pii_entities.as_deref(), own.pii_placeholder.as_deref()), (None, Some("<{entity}>")));
-        patch(&mut own, None, serde_json::json!({
-            "injection": { "threshold": null }, "pii": { "threshold": null, "redaction_placeholder": null },
-        })).unwrap();
+        patch(&mut own, None, json!({ "pii": { "threshold": null, "redaction_placeholder": null } })).unwrap();
         assert!(own.owns_nothing());
     }
 
     #[test]
     fn a_policy_patch_refuses_what_it_cannot_mean() {
+        use Checkpoint::{McpResults, ModelResponses, ToolArguments, ToolCalls, ToolDescriptions, WebPages};
         let other = GuardrailProfileOwn::default();
-        let check = |c: serde_json::Value| serde_json::json!({ "checks": [c] });
-        let mcp = serde_json::json!({ "check": "mcp_results", "kind": "injection", "mode": "observe" });
-        for (under, body, code) in [
-            (None, check(serde_json::json!({ "check": "mcp_results", "kind": "pii", "mode": "observe" })), ApiErrorCode::SettingInvalid),
-            (None, check(serde_json::json!({ "check": "tool_arguments", "kind": "injection", "mode": "observe" })), ApiErrorCode::SettingInvalid),
-            (None, check(serde_json::json!({ "check": "tool_arguments", "kind": "pii", "on_error": "closed" })), ApiErrorCode::SettingInvalid),
-            (None, check(serde_json::json!({ "check": "user_messages", "kind": "pii", "on_error": "closed" })), ApiErrorCode::SettingInvalid),
-            (Some(&other), check(serde_json::json!({ "check": "mcp_results", "kind": "injection", "mode": "observe", "locked": true })), ApiErrorCode::SettingInvalid),
-            (None, check(serde_json::json!({ "check": "mcp_results", "kind": "injection", "mode": "off", "locked": true })), ApiErrorCode::SettingInvalid),
-            (None, check(serde_json::json!({ "check": "mcp_results", "kind": "injection", "locked": true })), ApiErrorCode::SettingInvalid),
-            (None, serde_json::json!({ "checks": [mcp, mcp] }), ApiErrorCode::ValidationFailed),
-            (None, serde_json::json!({ "injection": { "threshold": 1.01 } }), ApiErrorCode::ValidationFailed),
-            (None, serde_json::json!({ "pii": { "threshold": -0.01 } }), ApiErrorCode::ValidationFailed),
-            (None, serde_json::json!({ "pii": { "entities": ["US_SSN", "NOPE"] } }), ApiErrorCode::ValidationFailed),
-            (None, serde_json::json!({ "pii": { "redaction_placeholder": "[REDACTED]" } }), ApiErrorCode::ValidationFailed),
+        let observe = || json!({ "mode": "observe" });
+        for (under, body) in [
+            // A kind that does not read this text.
+            (None, one(CheckKind::Pii, McpResults, observe())),
+            (None, one(CLASSIFIER, ToolArguments, observe())),
+            (None, one(CLASSIFIER, ToolCalls, observe())),
+            (None, one(QUESTION, ToolDescriptions, observe())),
+            (None, one(QUESTION, ModelResponses, observe())),
+            // A value that says nothing there.
+            (None, one(CheckKind::Pii, ToolArguments, json!({ "on_error": "closed" }))),
+            (None, one(QUESTION, ToolCalls, json!({ "mode": "enforce" }))),
+            (None, one(QUESTION, ToolCalls, json!({ "on_error": "closed" }))),
+            (None, one(QUESTION, WebPages, json!({ "spotlight": true }))),
+            (None, one(CLASSIFIER, McpResults, json!({ "spotlight": true }))),
+            // A lock is the Default's, and of a check that is on.
+            (Some(&other), one(CLASSIFIER, McpResults, json!({ "mode": "observe", "locked": true }))),
+            (None, one(CLASSIFIER, McpResults, json!({ "mode": "off", "locked": true }))),
+            (None, one(CLASSIFIER, McpResults, json!({ "locked": true }))),
         ] {
-            assert_eq!(patch(&mut GuardrailProfileOwn::default(), under, body.clone()), Err(code), "{body}");
+            assert_eq!(patch(&mut GuardrailProfileOwn::default(), under, body.clone()), Err(ApiErrorCode::SettingInvalid), "{body}");
         }
-        assert_eq!(patch(&mut GuardrailProfileOwn::default(), None,
-            check(serde_json::json!({ "check": "tool_arguments", "kind": "pii", "mode": "enforce" }))), Ok(()));
-        for edge in [0.0, 1.0] {
-            let body = serde_json::json!({ "injection": { "threshold": edge }, "pii": { "threshold": edge } });
-            assert_eq!(patch(&mut GuardrailProfileOwn::default(), None, body), Ok(()));
-        }
-        // A field that does not exist is refused, at each level.
+        let mcp = one(CLASSIFIER, McpResults, observe())["checks"][0].clone();
         for body in [
-            serde_json::json!({ "mode": "enforce" }),
-            serde_json::json!({ "scan_inbound": true }),
-            serde_json::json!({ "pii": { "enabled": false } }),
-            serde_json::json!({ "injection": { "fail_mode": "open" } }),
-            serde_json::json!({ "checks": [{ "check": "mcp_results", "kind": "injection", "enabled": true }] }),
+            json!({ "checks": [mcp, mcp] }),
+            json!({ "pii": { "threshold": 1.01 } }),
+            json!({ "pii": { "threshold": -0.01 } }),
+            json!({ "pii": { "entities": ["US_SSN", "NOPE"] } }),
+            json!({ "pii": { "redaction_placeholder": "[REDACTED]" } }),
+        ] {
+            assert_eq!(patch(&mut GuardrailProfileOwn::default(), None, body.clone()), Err(ApiErrorCode::ValidationFailed), "{body}");
+        }
+        // The same values where they mean something, and `null` anywhere.
+        for body in [
+            one(CheckKind::Pii, ToolArguments, json!({ "mode": "enforce", "on_error": null, "level": "major", "notify": true })),
+            one(QUESTION, ToolCalls, json!({ "mode": "observe", "level": "major", "notify": true, "spotlight": null })),
+            one(CLASSIFIER, WebPages, json!({ "spotlight": false })),
+            json!({ "pii": { "threshold": 0.0 } }),
+            json!({ "pii": { "threshold": 1.0 } }),
+            // Two detectors of one text are two checks.
+            json!({ "checks": [mcp, one(OTHER, McpResults, observe())["checks"][0]] }),
+        ] {
+            assert_eq!(patch(&mut GuardrailProfileOwn::default(), None, body.clone()), Ok(()), "{body}");
+        }
+        // A field or a kind that does not exist is refused, at each level.
+        for body in [
+            json!({ "mode": "enforce" }),
+            json!({ "injection": { "threshold": 0.5 } }),
+            json!({ "pii": { "enabled": false } }),
+            json!({ "checks": [{ "check": "mcp_results", "kind": CLASSIFIER, "steps": [] }] }),
+            json!({ "checks": [{ "check": "mcp_results", "kind": CLASSIFIER, "level": "huge" }] }),
+            // The limit is the detector's.
+            json!({ "checks": [{ "check": "mcp_results", "kind": CLASSIFIER, "threshold": 0.5 }] }),
+            json!({ "checks": [{ "check": "mcp_results", "kind": "injection", "mode": "observe" }] }),
+            json!({ "checks": [{ "check": "mcp_results", "kind": "question:7", "mode": "observe" }] }),
         ] {
             assert!(serde_json::from_value::<UpdateGuardrailPolicyRequest>(body.clone()).is_err(), "{body}");
         }
@@ -1494,287 +1097,139 @@ mod tests {
     fn a_lock_refuses_only_a_value_the_request_brings_below_it() {
         use CheckMode::{Observe, Off};
         use GuardrailFailMode::{Closed, Open};
-        let at = |mode, on_error, locked| cell(CheckKind::Injection, Checkpoint::McpResults, mode, on_error, locked);
-        let default = GuardrailProfileOwn { checks: vec![at(Some(Observe), Some(Closed), true)], ..Default::default() };
-        let send = |own: &mut GuardrailProfileOwn, rest: serde_json::Value| {
-            let mut check = serde_json::json!({ "check": "mcp_results", "kind": "injection" });
-            check.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
-            patch(own, Some(&default), serde_json::json!({ "checks": [check] }))
+        let at = |mode, on_error, level, locked| StoredCheck {
+            level: Some(level),
+            ..cell(CLASSIFIER, Checkpoint::McpResults, Some(mode), Some(on_error), locked)
         };
+        let default = GuardrailProfileOwn { checks: vec![at(Observe, Closed, FindingLevel::Major, true)], ..Default::default() };
+        let send = |own: &mut GuardrailProfileOwn, rest: Value| patch(own, Some(&default), one(CLASSIFIER, Checkpoint::McpResults, rest));
         for (body, taken) in [
-            (serde_json::json!({ "mode": "off" }), false),
-            (serde_json::json!({ "mode": "observe" }), true),
-            (serde_json::json!({ "mode": "enforce" }), true),
-            (serde_json::json!({ "on_error": "open" }), false),
-            (serde_json::json!({ "on_error": "closed" }), true),
-            (serde_json::json!({ "mode": "enforce", "on_error": "open" }), false),
-            (serde_json::json!({ "mode": null, "on_error": null }), true),
+            (json!({ "mode": "off" }), false),
+            (json!({ "mode": "observe" }), true),
+            (json!({ "mode": "enforce" }), true),
+            (json!({ "on_error": "open" }), false),
+            (json!({ "on_error": "closed" }), true),
+            (json!({ "level": "minor" }), false),
+            (json!({ "level": "major" }), true),
+            (json!({ "notify": false }), true),
+            (json!({ "mode": "enforce", "on_error": "open" }), false),
+            (json!({ "mode": null, "on_error": null, "level": null }), true),
         ] {
             let expected = if taken { Ok(()) } else { Err(ApiErrorCode::GuardrailCheckLocked) };
             assert_eq!(send(&mut GuardrailProfileOwn::default(), body.clone()), expected, "{body}");
         }
         // Stored before the lock: it blocks neither its own removal, nor an
-        // edit of the other half, nor being sent again.
-        let weak = GuardrailProfileOwn { checks: vec![at(Some(Off), Some(Open), false)], ..Default::default() };
+        // edit of another value, nor being sent again.
+        let weak = GuardrailProfileOwn { checks: vec![at(Off, Open, FindingLevel::Minor, false)], ..Default::default() };
         for body in [
-            serde_json::json!({ "mode": null }),
-            serde_json::json!({ "on_error": "closed" }),
-            serde_json::json!({ "mode": "off", "on_error": "open" }),
+            json!({ "mode": null }),
+            json!({ "on_error": "closed" }),
+            json!({ "mode": "off", "on_error": "open", "level": "minor" }),
         ] {
             assert_eq!(send(&mut weak.clone(), body.clone()), Ok(()), "{body}");
         }
-        // Another check of the kind is free, and so is the Default itself.
-        let page = serde_json::json!({ "checks": [{ "check": "web_pages", "kind": "injection", "mode": "off" }] });
-        assert_eq!(patch(&mut GuardrailProfileOwn::default(), Some(&default), page), Ok(()));
-        let unlock = serde_json::json!({ "checks": [{ "check": "mcp_results", "kind": "injection", "mode": "off", "locked": false }] });
+        // Another text, another detector and the Default itself are free.
+        let off = || json!({ "mode": "off" });
+        for (kind, place) in [(CLASSIFIER, Checkpoint::WebPages), (OTHER, Checkpoint::McpResults)] {
+            assert_eq!(patch(&mut GuardrailProfileOwn::default(), Some(&default), one(kind, place, off())), Ok(()));
+        }
+        let unlock = one(CLASSIFIER, Checkpoint::McpResults, json!({ "mode": "off", "locked": false }));
         assert_eq!(patch(&mut default.clone(), None, unlock), Ok(()));
     }
 
     #[test]
-    fn a_layered_profile_shows_what_it_follows() {
-        let default = state(true, true, vec![cell(
-            CheckKind::Injection, Checkpoint::McpResults, Some(CheckMode::Enforce), Some(GuardrailFailMode::Closed), true,
-        )]);
-        let (layered, alone) = (state(false, false, vec![]), state(false, true, vec![]));
-        let profiles = of(vec![default.clone(), layered.clone(), alone.clone()]);
-        let mcp = |p: &ProfileState| {
-            let view = profiles.view(p, &[]);
-            assert_eq!(view.checks.len(), CHECKS.len());
-            view.checks.into_iter().find(|c| c.check == Checkpoint::McpResults).unwrap()
+    fn a_profile_shows_its_detectors_those_it_follows_and_those_it_is_held_to() {
+        use Checkpoint::{McpResults, WebPages};
+        let strict = StoredCheck {
+            notify: Some(true),
+            ..cell(CLASSIFIER, McpResults, Some(CheckMode::Enforce), Some(GuardrailFailMode::Closed), true)
         };
-        let strict = Check { mode: CheckMode::Enforce, on_error: GuardrailFailMode::Closed };
-        let got = mcp(&layered);
-        assert_eq!((got.mode, got.on_error, got.inherited, got.effective, got.locked), (None, None, strict, strict, true));
-        assert_eq!(got.floor, Some(strict));
-        // A Standalone one follows nothing, and is held all the same.
-        let got = mcp(&alone);
-        assert_eq!((got.mode, got.inherited, got.effective, got.locked), (None, Check::OFF, strict, true));
-        assert_eq!(got.floor, Some(strict), "what it follows does not say what the lock accepts");
-        let got = mcp(&default);
-        assert_eq!((got.mode, got.inherited, got.effective, got.locked), (Some(CheckMode::Enforce), Check::OFF, strict, true));
-        assert_eq!(got.floor, None);
-        let free = profiles.view(&alone, &[]).checks.into_iter().find(|c| c.check == Checkpoint::WebPages).unwrap();
-        assert_eq!((free.locked, free.floor), (false, None));
+        let default = state(true, true, vec![strict, cell(QUESTION, WebPages, Some(CheckMode::Observe), None, false)]);
+        let (layered, alone) = (state(false, false, vec![]), state(false, true, vec![cell(OTHER, WebPages, Some(CheckMode::Off), None, false)]));
+        let profiles = GuardrailProfiles { all: vec![default.clone(), layered.clone(), alone.clone()] };
+        let detectors = [known(OTHER, "Backup", true), known(CLASSIFIER, "Main", true), known(QUESTION, "Rude", true)];
+        let view = |p: &ProfileState| {
+            let checks = profiles.view(p, &detectors).checks;
+            assert!(checks[..PII_AT.len()].iter().all(|c| c.kind == CheckKind::Pii && c.detector.is_none()));
+            checks[PII_AT.len()..].to_vec()
+        };
+        let told = |p| view(p).iter().map(|c| (c.detector.clone().unwrap(), c.check, c.mode, c.effective.mode)).collect::<Vec<_>>();
+        let (main, rude, backup) = ("Main".to_string(), "Rude".to_string(), "Backup".to_string());
+        use CheckMode::{Enforce, Observe, Off};
+        assert_eq!(told(&default), [(main.clone(), McpResults, Some(Enforce), Enforce), (rude.clone(), WebPages, Some(Observe), Observe)]);
+        assert_eq!(told(&layered), [(main.clone(), McpResults, None, Enforce), (rude, WebPages, None, Observe)]);
+        // A Standalone one follows nothing, and is held all the same. One it
+        // turned off is still on the text.
+        assert_eq!(told(&alone), [(backup, WebPages, Some(Off), Off), (main, McpResults, None, Enforce)]);
+
+        let held = Check {
+            mode: Enforce, on_error: GuardrailFailMode::Closed, notify: true, ..Check::built_in(CLASSIFIER, McpResults)
+        };
+        let [of_default, of_layered, of_alone] = [&default, &layered, &alone].map(|p| view(p).into_iter().find(|c| c.kind == CLASSIFIER).unwrap());
+        assert!(of_default.locked && of_layered.locked && of_alone.locked);
+        assert_eq!((of_default.floor, of_layered.floor, of_alone.floor), (None, Some(held), Some(held)));
+        assert_eq!((of_layered.inherited, of_layered.effective), (held, held));
+        assert_eq!((of_alone.inherited.mode, of_alone.effective), (Off, held), "what it follows does not say what the lock accepts");
+        assert_eq!(view(&layered).last().map(|c| (c.locked, c.floor)), Some((false, None)));
     }
 
     #[test]
     fn a_copy_runs_what_its_source_ran_and_carries_no_lock() {
-        let enforce = |locked| cell(CheckKind::Injection, Checkpoint::McpResults, Some(CheckMode::Enforce), None, locked);
-        let mut default = state(true, true, vec![enforce(true)]);
-        default.own.threshold = Some(0.7);
-        let layered = state(false, false, vec![cell(CheckKind::Pii, Checkpoint::UserMessages, Some(CheckMode::Off), None, false)]);
-        let alone = state(false, true, vec![]);
-        let profiles = of(vec![default.clone(), layered.clone(), alone.clone()]);
-        for source in [&default, &layered, &alone] {
+        use Checkpoint::{McpResults, ToolCalls, UserMessages, WebPages};
+        let mut default = state(true, true, vec![
+            cell(CLASSIFIER, McpResults, Some(CheckMode::Enforce), None, true),
+            cell(QUESTION, ToolCalls, Some(CheckMode::Observe), None, false),
+        ]);
+        default.own.pii_threshold = Some(0.6);
+        let layered = state(false, false, vec![
+            cell(CheckKind::Pii, UserMessages, Some(CheckMode::Off), None, false),
+            StoredCheck { level: Some(FindingLevel::Minor), ..cell(CLASSIFIER, McpResults, None, None, false) },
+        ]);
+        let alone = state(false, true, vec![StoredCheck { spotlight: Some(true), ..cell(OTHER, WebPages, Some(CheckMode::Observe), None, false) }]);
+        let empty = state(false, true, vec![]);
+        let profiles = GuardrailProfiles { all: vec![default.clone(), layered.clone(), alone.clone(), empty.clone()] };
+        let places = CLASSIFIERS_AT.into_iter().chain(QUESTIONS_AT).chain(PII_AT.map(|(at, _)| at));
+        let pairs: Vec<_> = places.flat_map(|at| [CheckKind::Pii, CLASSIFIER, OTHER, QUESTION].map(|kind| (kind, at))).collect();
+        for source in [&default, &layered, &alone, &empty] {
             for dest in [state(false, false, vec![]), state(false, true, vec![])] {
                 let own = copied(source, &dest, &profiles);
                 assert_eq!(own.profile_id, dest.id);
                 assert!(own.checks.iter().all(|c| !c.locked));
-                assert_eq!(
-                    unlocked(Some(&own), Some(&default.own), dest.place()),
-                    unlocked(Some(&source.own), Some(&default.own), source.place()),
-                );
+                let runs = unlocked(Some(&own), Some(&default.own), dest.place());
+                let ran = unlocked(Some(&source.own), Some(&default.own), source.place());
+                for (kind, at) in &pairs {
+                    assert_eq!(runs.value(*kind, *at), ran.value(*kind, *at), "{kind:?} {at:?}");
+                }
+                assert_eq!(runs.pii, ran.pii);
             }
         }
-        // A Standalone source has no lock in what is copied from it.
-        assert!(copied(&alone, &alone, &profiles).owns_nothing());
+        assert!(copied(&empty, &alone, &profiles).owns_nothing());
         // A Layered copy of a Layered profile goes on following.
         assert_eq!(copied(&layered, &state(false, false, vec![]), &profiles).checks, layered.own.checks);
     }
 
-    #[test]
-    fn a_copy_asks_who_its_source_asked() {
-        let picks = |detector| StoredCheck { steps: pick(detector), ..cell(CheckKind::Injection, Checkpoint::McpResults, None, None, false) };
-        let default = state(true, true, vec![picks(1)]);
-        let (alone, chosen) = (state(false, true, vec![]), state(false, true, vec![picks(2)]));
-        let profiles = of(vec![default.clone(), alone.clone(), chosen.clone()]);
-        let asks = |source: &ProfileState, standalone| {
-            let dest = state(false, standalone, vec![]);
-            let own = copied(source, &dest, &profiles);
-            let policy = unlocked(Some(&own), Some(&default.own), dest.place());
-            policy.steps(CheckKind::Injection, Checkpoint::McpResults).iter().map(|s| s.detector_id.as_u128()).collect::<Vec<_>>()
-        };
-        for standalone in [true, false] {
-            assert_eq!(asks(&default, standalone), [1]);
-            assert_eq!(asks(&chosen, standalone), [2]);
-        }
-        // It asks the tenant's default detector: named only for a copy that
-        // would follow the Default's pick instead.
-        assert_eq!(asks(&alone, true), Vec::<u128>::new());
-        assert_eq!(asks(&alone, false), [99]);
-    }
-
-    #[test]
-    fn a_pick_is_one_detector_at_step_one() {
-        let send = |own: &mut GuardrailProfileOwn, under: Option<&GuardrailProfileOwn>, kind: &str, steps: serde_json::Value| {
-            patch(own, under, serde_json::json!({ "checks": [{ "check": "user_messages", "kind": kind, "steps": steps }] }))
-        };
-        let id = |n: u128| Uuid::from_u128(n);
-        let mut own = GuardrailProfileOwn::default();
-        send(&mut own, None, "injection", serde_json::json!([{ "detector_id": id(1) }])).unwrap();
-        assert_eq!(own.checks[0].steps, pick(1));
-        assert!(!has_row(&own.checks[0]), "a pick alone turns nothing on or off");
-        // Absent keeps it; `null` and an empty list take it away.
-        patch(&mut own, None, serde_json::json!({ "checks": [{ "check": "user_messages", "kind": "injection", "mode": "observe" }] })).unwrap();
-        assert_eq!(own.checks[0].steps, pick(1));
-        for none in [serde_json::Value::Null, serde_json::json!([])] {
-            let mut own = GuardrailProfileOwn { checks: own.checks.clone(), ..Default::default() };
-            send(&mut own, None, "injection", none).unwrap();
-            assert!(own.checks[0].steps.is_empty());
-        }
-        for steps in [
-            serde_json::json!([{ "detector_id": id(1) }, { "detector_id": id(2) }]),
-            serde_json::json!([{ "detector_id": id(1) }, { "step": 2, "detector_id": id(2) }]),
-            serde_json::json!([{ "step": 2, "detector_id": id(1) }]),
-            serde_json::json!([{ "step": 0, "detector_id": id(1) }]),
-            serde_json::json!([{ "detector_id": id(1), "clean_below": 0.1 }]),
-        ] {
-            assert_eq!(send(&mut own.clone(), None, "injection", steps.clone()), Err(ApiErrorCode::SettingInvalid), "{steps}");
-        }
-        assert_eq!(send(&mut own.clone(), None, "pii", serde_json::json!([{ "detector_id": id(1) }])), Err(ApiErrorCode::SettingInvalid));
-        assert_eq!(send(&mut own.clone(), None, "pii", serde_json::Value::Null), Ok(()));
-        // What a later release stored may be sent back, and nothing near it.
-        own.checks[0].steps[0].clean_below = Some(0.25);
-        assert_eq!(send(&mut own.clone(), None, "injection", serde_json::json!([{ "detector_id": id(1), "clean_below": 0.25 }])), Ok(()));
-        assert_eq!(
-            send(&mut own.clone(), None, "injection", serde_json::json!([{ "detector_id": id(1), "clean_below": 0.5 }])),
-            Err(ApiErrorCode::SettingInvalid),
-        );
-
-        // Under a lock only the Default's own pick is taken.
-        let locked = StoredCheck {
-            steps: pick(1),
-            ..cell(CheckKind::Injection, Checkpoint::UserMessages, Some(CheckMode::Observe), None, true)
-        };
-        let default = GuardrailProfileOwn { checks: vec![locked], ..Default::default() };
-        let pick_under = |steps| send(&mut GuardrailProfileOwn::default(), Some(&default), "injection", steps);
-        assert_eq!(pick_under(serde_json::json!([{ "detector_id": id(1) }])), Ok(()));
-        assert_eq!(pick_under(serde_json::json!([{ "detector_id": id(2) }])), Err(ApiErrorCode::GuardrailCheckLocked));
-        assert_eq!(pick_under(serde_json::Value::Null), Ok(()));
-        // One made before the lock blocks no other edit, nor its own removal.
-        let earlier = StoredCheck { steps: pick(2), ..cell(CheckKind::Injection, Checkpoint::UserMessages, None, None, false) };
-        let mut own = GuardrailProfileOwn { checks: vec![earlier], ..Default::default() };
-        let stricter = serde_json::json!({ "checks": [{ "check": "user_messages", "kind": "injection", "mode": "enforce" }] });
-        assert_eq!(patch(&mut own, Some(&default), stricter), Ok(()));
-        assert_eq!(send(&mut own, Some(&default), "injection", serde_json::Value::Null), Ok(()));
-    }
-
-    #[test]
-    fn a_view_tells_who_is_picked_followed_and_asked() {
-        let at = |detector, locked| StoredCheck {
-            steps: pick(detector),
-            ..cell(CheckKind::Injection, Checkpoint::McpResults, Some(CheckMode::Observe), None, locked)
-        };
-        let look = |default: &ProfileState, p: &ProfileState| {
-            let view = of(vec![default.clone(), p.clone()]).view(p, &[]);
-            let check = view.checks.into_iter().find(|c| c.kind == CheckKind::Injection && c.check == Checkpoint::McpResults).unwrap();
-            let ids = |steps: Vec<GuardrailCheckStep>| steps.iter().map(|s| s.detector_id.as_u128()).collect::<Vec<_>>();
-            (check.steps.map(ids), ids(check.inherited_steps), ids(check.effective_steps))
-        };
-        let (free, locked) = (state(true, true, vec![at(1, false)]), state(true, true, vec![at(1, true)]));
-        let (follows, picks) = (state(false, false, vec![]), state(false, false, vec![at(2, false)]));
-        assert_eq!(look(&free, &follows), (None, vec![1], vec![1]));
-        assert_eq!(look(&free, &picks), (Some(vec![2]), vec![1], vec![2]));
-        assert_eq!(look(&locked, &picks), (Some(vec![2]), vec![1], vec![1]));
-        assert_eq!(look(&free, &state(false, true, vec![])), (None, vec![], vec![]));
-    }
-
-    const ASKED: CheckKind = CheckKind::Expert(Uuid::from_u128(7));
-
-    fn live(id: u128, reads: &[Checkpoint], has_model: bool) -> LiveExpert {
-        LiveExpert { id: Uuid::from_u128(id), name: format!("expert {id}"), reads: reads.to_vec(), has_model }
-    }
-
-    #[test]
-    fn an_expert_is_a_check_of_the_places_an_expert_can_read() {
-        let send = |at: Checkpoint, rest: serde_json::Value| {
-            let mut check = serde_json::json!({ "check": at, "kind": ASKED.as_str() });
-            check.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
-            patch(&mut GuardrailProfileOwn::default(), None, serde_json::json!({ "checks": [check] }))
-        };
-        let observe = || serde_json::json!({ "mode": "observe" });
-        let refused = Err(ApiErrorCode::SettingInvalid);
-        for at in EXPERTS_AT {
-            assert_eq!(send(at, observe()), Ok(()));
-            // A tool call is recorded, never acted on, so there is nothing to
-            // decide about one that was not read.
-            let acts = if at == Checkpoint::ToolCalls { refused } else { Ok(()) };
-            assert_eq!(send(at, serde_json::json!({ "mode": "enforce" })), acts, "{at:?}");
-            assert_eq!(send(at, serde_json::json!({ "on_error": "closed" })), acts, "{at:?}");
-            assert_eq!(send(at, serde_json::json!({ "steps": [{ "detector_id": Uuid::from_u128(1) }] })), refused);
-        }
-        for at in [Checkpoint::ModelResponses, Checkpoint::ToolDescriptions, Checkpoint::ToolArguments] {
-            assert_eq!(send(at, observe()), refused, "{at:?}");
-        }
-        for body in [
-            serde_json::json!({ "check": "mcp_results", "kind": "expert:7", "mode": "observe" }),
-            serde_json::json!({ "check": "mcp_results", "kind": "expert:", "mode": "observe" }),
-            serde_json::json!({ "check": "mcp_results", "kind": "injection", "steps": [{ "detector_id": Uuid::nil(), "flag_from": 0.5 }] }),
-        ] {
-            let body = serde_json::json!({ "checks": [body] });
-            assert!(serde_json::from_value::<UpdateGuardrailPolicyRequest>(body.clone()).is_err(), "{body}");
-        }
-    }
-
-    #[test]
-    fn a_view_lists_every_expert_where_it_reads() {
-        let on = cell(ASKED, Checkpoint::WebPages, Some(CheckMode::Observe), None, true);
-        let (default, follows) = (state(true, true, vec![on]), state(false, false, vec![]));
-        let experts = vec![live(8, &[Checkpoint::ToolCalls], true), live(7, &[Checkpoint::UserMessages, Checkpoint::WebPages], true)];
-        let profiles = of(vec![default, follows.clone()]);
-        let checks = profiles.view(&follows, &experts).checks;
-        assert!(checks[..CHECKS.len()].iter().all(|c| c.expert.is_none()));
-        let shown: Vec<_> = checks[CHECKS.len()..].iter().map(|c| (c.expert.as_deref().unwrap(), c.check, c.effective.mode, c.locked, c.floor.is_some())).collect();
-        assert_eq!(shown, [
-            ("expert 8", Checkpoint::ToolCalls, CheckMode::Off, false, false),
-            ("expert 7", Checkpoint::UserMessages, CheckMode::Off, false, false),
-            ("expert 7", Checkpoint::WebPages, CheckMode::Observe, true, true),
-        ]);
-    }
-
-    /// Only what a change turns on is judged: a profile that names an expert
+    /// Only what a change turns on is judged: a profile that names a question
     /// whose model went away can still be edited.
     #[test]
-    fn a_check_is_turned_on_only_for_an_expert_that_can_be_asked_there() {
-        let at = Checkpoint::McpResults;
-        let with = |mode| GuardrailProfileOwn { checks: vec![cell(ASKED, at, mode, None, false)], ..Default::default() };
-        let (nothing, on, off) = (GuardrailProfileOwn::default(), with(Some(CheckMode::Observe)), with(Some(CheckMode::Off)));
-        let judge = |experts: Vec<LiveExpert>, before: &GuardrailProfileOwn, after: &GuardrailProfileOwn| {
-            refuse_unasked(&experts, before, after).map_err(|e| e.code)
+    fn a_check_is_turned_on_only_for_a_detector_that_can_be_asked() {
+        let with = |kind, mode| GuardrailProfileOwn { checks: vec![cell(kind, Checkpoint::McpResults, mode, None, false)], ..Default::default() };
+        let nothing = GuardrailProfileOwn::default();
+        let (on, off) = (with(QUESTION, Some(CheckMode::Observe)), with(QUESTION, Some(CheckMode::Off)));
+        let judge = |detectors: &[Known], before: &GuardrailProfileOwn, after: &GuardrailProfileOwn| {
+            refuse_unasked(detectors, before, after).map_err(|e| e.code)
         };
         let refused = Err(ApiErrorCode::SettingInvalid);
-        assert_eq!(judge(vec![live(7, &[at], true)], &nothing, &on), Ok(()));
-        for experts in [vec![], vec![live(8, &[at], true)], vec![live(7, &[Checkpoint::WebPages], true)], vec![live(7, &[at], false)]] {
-            assert_eq!(judge(experts.clone(), &nothing, &on), refused);
-            assert_eq!(judge(experts.clone(), &off, &on), refused);
-            assert_eq!(judge(experts.clone(), &nothing, &off), Ok(()));
-            assert_eq!(judge(experts, &on, &with(Some(CheckMode::Enforce))), Ok(()), "it was on already");
+        assert_eq!(judge(&[known(QUESTION, "Rude", true)], &nothing, &on), Ok(()));
+        for detectors in [vec![], vec![known(CheckKind::Question(Uuid::from_u128(8)), "Other", true)], vec![known(QUESTION, "Rude", false)]] {
+            assert_eq!(judge(&detectors, &nothing, &on), refused);
+            assert_eq!(judge(&detectors, &off, &on), refused);
+            assert_eq!(judge(&detectors, &nothing, &off), Ok(()));
+            assert_eq!(judge(&detectors, &on, &with(QUESTION, Some(CheckMode::Enforce))), Ok(()), "it was on already");
         }
-        let injection = GuardrailProfileOwn { checks: vec![cell(CheckKind::Injection, at, Some(CheckMode::Observe), None, false)], ..Default::default() };
-        assert_eq!(judge(vec![], &nothing, &injection), Ok(()));
-    }
-
-    #[test]
-    fn a_copy_asks_what_its_source_asked() {
-        let asks = |mode| cell(ASKED, Checkpoint::McpResults, mode, Some(GuardrailFailMode::Closed), false);
-        let calls = cell(ASKED, Checkpoint::ToolCalls, Some(CheckMode::Observe), None, false);
-        let default = state(true, true, vec![asks(Some(CheckMode::Enforce)), calls]);
-        let (alone, other) = (state(false, true, vec![]), state(false, true, vec![asks(Some(CheckMode::Observe))]));
-        let profiles = of(vec![default.clone(), alone.clone(), other.clone()]);
-        for source in [&default, &alone, &other] {
-            let ran = unlocked(Some(&source.own), None, Place::Standalone);
-            for standalone in [true, false] {
-                let dest = state(false, standalone, vec![]);
-                let own = copied(source, &dest, &profiles);
-                assert!(own.checks.iter().filter(|c| c.check == "tool_calls").all(|c| c.on_error.is_none()));
-                let runs = unlocked(Some(&own), Some(&default.own), dest.place());
-                for at in [Checkpoint::McpResults, Checkpoint::ToolCalls] {
-                    assert_eq!(runs.value(ASKED, at).mode, ran.value(ASKED, at).mode);
-                }
-                if ran.value(ASKED, Checkpoint::McpResults).mode != CheckMode::Off {
-                    assert_eq!(runs.value(ASKED, Checkpoint::McpResults), ran.value(ASKED, Checkpoint::McpResults));
-                }
-            }
-        }
+        // An id names a detector of its kind, and no other.
+        let same_id = CheckKind::Classifier(Uuid::from_u128(7));
+        assert_eq!(judge(&[known(QUESTION, "Rude", true)], &nothing, &with(same_id, Some(CheckMode::Observe))), refused);
+        let pii = GuardrailProfileOwn { checks: vec![cell(CheckKind::Pii, Checkpoint::ToolArguments, Some(CheckMode::Observe), None, false)], ..Default::default() };
+        assert_eq!(judge(&[], &nothing, &pii), Ok(()), "the built-in search is always there");
     }
 }

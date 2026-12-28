@@ -1702,7 +1702,7 @@ Once the service is running, connect it in the console.
 2. For a private endpoint, ask the platform super-admin to add its hostname, address or prefix to
    `extensions` under **Settings → Egress**. Public endpoints need no entry.
 3. Ask each organisation administrator to choose SearXNG under **MCP Gateway → Web**, or to add the
-   classifier as a detector under **Governance → Guardrail → Setup**. There is no platform default. Grant workspace access to the
+   classifier as a detector under **Governance → Guardrail → Definitions**, then add it to texts in a profile. There is no platform default. Grant workspace access to the
    built-in web tool in the console.
 
 **Hosted web search.** An organisation can enter its own **Staan** API key in the console to use this
@@ -1725,7 +1725,7 @@ you switch models.
 
 Allow at least 2 vCPUs if you enforce the guardrail on long pages. On two CPU cores the classifier
 processes about one token per millisecond, so a long page can take longer than the **Longest wait** that
-the organisation gives its detector. See the [Admin Guide](ADMIN_GUIDE.md#detectors).
+the organisation gives its classifier. See the [Admin Guide](ADMIN_GUIDE.md#detectors).
 
 **Upgrade the classifier extension before Streamscope.** From Streamscope 2026.12.60, the gateway needs
 the classifier extension 2026.12.9 or later.
@@ -1733,13 +1733,13 @@ the classifier extension 2026.12.9 or later.
 | What you do | What happens |
 |---|---|
 | Upgrade the extension, then Streamscope | Checks continue. The new extension also serves the earlier Streamscope release |
-| Upgrade Streamscope first | Checks fail until you upgrade the extension. Text is sent unchecked, or withheld if the guardrail profile says so. **Test** on the detector says that the extension is too old |
+| Upgrade Streamscope first | Checks fail until you upgrade the extension. Text is sent unchecked, or withheld if the guardrail profile says so. **Test** on the classifier says that the extension is too old |
 
 Your own text-classification server (Hugging Face Text Embeddings Inference, for example) no longer works
 as a classifier. Install the extension in its place.
 
-**Hosted detection.** Every screened text goes to the vendor. Under **Governance → Guardrail → Setup**, add a
-detector for Lakera Guard, Azure AI Content Safety Prompt Shields, Google Cloud Model Armor or AWS
+**Hosted detection.** Every screened text goes to the vendor. Under **Governance → Guardrail → Definitions**, add a
+classifier for Lakera Guard, Azure AI Content Safety Prompt Shields, Google Cloud Model Armor or AWS
 Bedrock Guardrails. See the [Admin Guide](ADMIN_GUIDE.md) for each service. No extension is required.
 
 Allow outbound HTTPS to the vendor from the gateway and admin API (**Test**). Model Armor
@@ -2275,7 +2275,7 @@ stream. Subtract completions from arrivals to estimate requests in progress.
 | Gateway checks and errors | `auth`, `rate_limit`, `budget_exceeded`, `policy_block`, `no_route`, `egress_refused`, `internal` |
 | Dispatch | `shed`, `queue_timeout`, `gateway_saturated`, `shutting_down`, `superseded` |
 | Client or model request | `bad_request`, `model_not_found`, `client_cancelled` |
-| Server or tool | `upstream_error`, `upstream_timeout`, `upstream_unreachable`, `tool_error` (the tool reported failure), `guardrail_unavailable` (the guardrail's classifier did not answer, and the profile withholds what was not checked) |
+| Server or tool | `upstream_error`, `upstream_timeout`, `upstream_unreachable`, `tool_error` (the tool reported failure), `guardrail_unavailable` (a detector of the guardrail did not answer, and the profile says to stop what was not checked) |
 
 Report `unclassified` if it appears. It means an error status has no recorded reason.
 
@@ -2674,17 +2674,18 @@ engines have room or reduce load.
 
 ##### StreamscopeGuardrailScansUnread
 
-For 10 minutes, more than one guardrail check in ten was not completed. The prompt-injection
-detector fails, or does not answer within its longest wait. Messages it did not read go to the
+For 10 minutes, more than one guardrail check in ten was not completed. A detector
+fails, or does not answer within its longest wait. Messages it did not read go to the
 model unchecked, or are withheld if the guardrail profile says so.
 
 1. Look at **Guardrail check p95 by outcome** on the Gateway dashboard. Checks that end at the longest
    wait of the detector (2 seconds by default) mean a slow detector. Checks that end at once mean one that cannot
    be reached or refuses the call.
-2. In the console, open **Governance → Guardrail → Setup** and press **Test** on each detector. It shows the error, or
+2. In the console, open **Dashboard → Guardrail** to see which detector could not check, and why. For a
+   classifier, open **Governance → Guardrail → Definitions** and press **Test** on its card. It shows the error, or
    how long 8 KB of text takes. "Too old: upgrade it" means that the classifier extension must be
    [upgraded](#extensions-web-search-and-the-prompt-injection-classifier).
-3. For a slow detector, run it on a GPU or add replicas. A detector on a CPU is for tests only.
+3. For a slow classifier, run it on a GPU or add replicas. A classifier on a CPU is for tests only.
 
 ##### StreamscopeEngineQuiet
 

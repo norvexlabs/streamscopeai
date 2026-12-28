@@ -22,7 +22,9 @@ pub mod drill;
 pub mod changelog;
 pub mod destination_lists;
 pub mod downstream;
+pub mod expert_findings;
 pub mod expert_profiles;
+pub(crate) mod decision_questions;
 pub mod detectors;
 pub mod guardrail;
 pub mod internal_platform;
@@ -79,7 +81,7 @@ pub mod tool_field_profiles;
 pub mod profiles;
 pub mod qos_classes;
 pub mod expert_questions;
-pub mod expert_results;
+pub mod detector_results;
 pub mod session_answers;
 pub mod tool_rules;
 pub mod transforms;
@@ -1084,11 +1086,11 @@ pub enum ApiErrorCode {
     DetectorNotFound,
     /// Another detector of the organisation has this name. Append-only.
     DetectorNameTaken,
-    /// The detector cannot be deleted: something uses it, which the message
-    /// names, or it is the default while there are others. Append-only.
+    /// A guardrail profile names the detector, which the message says: it cannot be
+    /// deleted, or be left with no model to ask. Append-only.
     DetectorInUse,
-    /// A profile uses the expert, which the message names: it cannot be deleted
-    /// or switched off, or stop reading where a guardrail profile runs it. Append-only.
+    /// An expert profile uses the expert, which the message names: it cannot be
+    /// deleted, switched off, or be left with no model to ask. Append-only.
     ExpertInUse,
     /// No access request with that id the caller may see. Append-only.
     AccessRequestNotFound,
@@ -2204,47 +2206,103 @@ pub struct AnalyticsScope {
     pub workspace_ids: Option<Vec<Uuid>>,
 }
 
-/// The `badges` query parameter: comma-separated badge codes, a row matching
-/// when it carries ANY of them. A token that is not a badge code refuses the
-/// request — dropping it would widen the filter, to every row when no token is
-/// left. Empty tokens are no filter of their own; an empty value is none. The
-/// alert codes are refused too: no stored badge can match them (a
-/// session's own finding is masked per profile) — the filter for them is `level`.
+/// The `badges` query parameter: comma-separated tokens, each a badge code, or
+/// [`BadgeFilter::SANDBOX`] for what was sent from a sandboxed run. A plain token
+/// is a badge the row has (of several, ANY); one after `!` is a badge it has not
+/// (of several, NONE). A token that is not one of these refuses the request:
+/// dropping it would widen the filter, to every row when no token is left. Empty
+/// tokens are no filter of their own; an empty value is none. The alert codes are
+/// refused too: no stored badge can match them (a session's own finding is masked
+/// per profile), and the filter for them is `level`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BadgeCodes(pub Vec<streamscope_core::audit::AuditBadgeCode>);
+pub struct BadgeFilter {
+    pub with: BadgeSet,
+    pub without: BadgeSet,
+}
 
-impl BadgeCodes {
-    /// The codes, or `None` when the value named none.
-    pub fn codes(raw: &Option<Self>) -> Option<&[streamscope_core::audit::AuditBadgeCode]> {
-        raw.as_ref().map(|b| b.0.as_slice()).filter(|c| !c.is_empty())
+/// One side of a [`BadgeFilter`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BadgeSet {
+    /// Sorted, once each.
+    pub codes: Vec<streamscope_core::audit::AuditBadgeCode>,
+    pub sandbox: bool,
+}
+
+impl BadgeSet {
+    /// The codes as they are stored; `None` when there is none.
+    pub fn stored(&self) -> Option<Vec<&'static str>> {
+        (!self.codes.is_empty()).then(|| self.codes.iter().map(|c| c.as_str()).collect())
+    }
+
+    fn add(&mut self, token: &str) -> Result<(), String> {
+        use streamscope_core::audit::AuditBadgeCode;
+        if token == BadgeFilter::SANDBOX {
+            self.sandbox = true;
+            return Ok(());
+        }
+        match token.parse().map_err(|e| format!("`badges`: {e}"))? {
+            AuditBadgeCode::SessionAlert | AuditBadgeCode::AgentAlert => {
+                Err(format!("`badges`: `{token}` is an alert; filter by `level` instead"))
+            }
+            code => {
+                if let Err(at) = self.codes.binary_search_by_key(&code.as_str(), |c| c.as_str()) {
+                    self.codes.insert(at, code);
+                }
+                Ok(())
+            }
+        }
     }
 }
 
-impl std::str::FromStr for BadgeCodes {
+impl BadgeFilter {
+    /// Not a recorded badge: it is read from the sandbox that the run stated.
+    pub const SANDBOX: &str = "sandbox";
+
+    /// The condition that a row matches, `None` when nothing is asked. `has` says
+    /// that the row carries one of the codes bound at an index, `sandboxed` that it
+    /// was sent from a sandbox; neither may be NULL. Binds the codes of `with`,
+    /// then those of `without`, each only where there are some, from `next` on.
+    pub fn sql(&self, next: &mut u32, has: impl Fn(u32) -> String, sandboxed: &'static str) -> Option<String> {
+        let mut side = |set: &BadgeSet| {
+            let mut any = Vec::new();
+            if !set.codes.is_empty() {
+                any.push(has(*next));
+                *next += 1;
+            }
+            if set.sandbox {
+                any.push(sandboxed.to_owned());
+            }
+            (!any.is_empty()).then(|| format!("({})", any.join(" OR ")))
+        };
+        let (with, without) = (side(&self.with), side(&self.without).map(|any| format!("NOT {any}")));
+        let both: Vec<String> = with.into_iter().chain(without).collect();
+        (!both.is_empty()).then(|| both.join(" AND "))
+    }
+
+    /// The codes [`Self::sql`] binds, in its order.
+    pub fn binds(&self) -> impl Iterator<Item = Vec<&'static str>> {
+        [self.with.stored(), self.without.stored()].into_iter().flatten()
+    }
+}
+
+impl std::str::FromStr for BadgeFilter {
     type Err = String;
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let mut codes: Vec<streamscope_core::audit::AuditBadgeCode> = raw
-            .split(',')
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(|t| {
-                let code: streamscope_core::audit::AuditBadgeCode = t.parse().map_err(|e| format!("`badges`: {e}"))?;
-                match code {
-                    streamscope_core::audit::AuditBadgeCode::SessionAlert
-                    | streamscope_core::audit::AuditBadgeCode::AgentAlert => {
-                        Err(format!("`badges`: `{t}` is an alert; filter by `level` instead"))
-                    }
-                    _ => Ok(code),
-                }
-            })
-            .collect::<Result<_, _>>()?;
-        codes.sort_by_key(|c| c.as_str());
-        codes.dedup();
-        Ok(BadgeCodes(codes))
+        let mut filter = Self::default();
+        for token in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            match token.strip_prefix('!') {
+                Some(token) => filter.without.add(token)?,
+                None => filter.with.add(token)?,
+            }
+        }
+        if (filter.with.sandbox && filter.without.sandbox) || filter.with.codes.iter().any(|c| filter.without.codes.contains(c)) {
+            return Err("`badges`: the same badge is asked for and ruled out".to_owned());
+        }
+        Ok(filter)
     }
 }
 
-impl<'de> Deserialize<'de> for BadgeCodes {
+impl<'de> Deserialize<'de> for BadgeFilter {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         String::deserialize(d)?.parse().map_err(serde::de::Error::custom)
     }
@@ -2316,33 +2374,58 @@ mod workspace_ids_tests {
 
 
 #[cfg(test)]
-mod badge_codes_tests {
+mod badge_filter_tests {
     use super::*;
-    use streamscope_core::audit::AuditBadgeCode;
+    use streamscope_core::audit::AuditBadgeCode::{CacheHit, Guardrail, ToolBlocked};
+
+    fn parsed(raw: &str) -> BadgeFilter {
+        raw.parse().unwrap()
+    }
+
+    fn sql(raw: &str) -> (Option<String>, u32, usize) {
+        let (filter, mut next) = (parsed(raw), 4);
+        let sql = filter.sql(&mut next, |n| format!("b && ${n}"), "inside");
+        (sql, next, filter.binds().count())
+    }
 
     #[test]
-    fn a_list_of_codes_parses_once_each_and_empty_tokens_add_nothing() {
-        let codes: BadgeCodes = " tool_blocked,,guardrail,tool_blocked, ".parse().unwrap();
-        assert_eq!(codes.0, vec![AuditBadgeCode::Guardrail, AuditBadgeCode::ToolBlocked]);
-        assert_eq!(BadgeCodes::codes(&Some("".parse().unwrap())), None, "an empty value is no filter");
-        assert_eq!(BadgeCodes::codes(&None), None);
+    fn a_list_of_tokens_parses_once_each_and_empty_ones_add_nothing() {
+        let filter = parsed(" tool_blocked,,guardrail,tool_blocked, !cache_hit,sandbox");
+        assert_eq!(filter.with, BadgeSet { codes: vec![Guardrail, ToolBlocked], sandbox: true });
+        assert_eq!(filter.without, BadgeSet { codes: vec![CacheHit], sandbox: false });
+        assert_eq!(parsed(" , "), BadgeFilter::default());
+        assert!(parsed("").with == BadgeSet::default() && parsed("").without == BadgeSet::default());
+    }
+
+    #[test]
+    fn a_row_has_any_of_the_first_and_none_of_the_others() {
+        assert_eq!(sql(""), (None, 4, 0));
+        assert_eq!(sql("guardrail,tool_blocked"), (Some("(b && $4)".into()), 5, 1));
+        assert_eq!(sql("!guardrail"), (Some("NOT (b && $4)".into()), 5, 1));
+        assert_eq!(sql("sandbox"), (Some("(inside)".into()), 4, 0));
+        assert_eq!(sql("!sandbox"), (Some("NOT (inside)".into()), 4, 0));
+        assert_eq!(sql("guardrail,!cache_hit,!sandbox"), (Some("(b && $4) AND NOT (b && $5 OR inside)".into()), 6, 2));
+        assert_eq!(sql("guardrail,sandbox,!cache_hit"), (Some("(b && $4 OR inside) AND NOT (b && $5)".into()), 6, 2));
     }
 
     #[test]
     fn one_token_that_is_not_a_code_refuses_the_whole_value() {
-        assert!("tool_blocked,not_a_badge".parse::<BadgeCodes>().is_err(), "never widened to the other codes");
-        assert!("not_a_badge".parse::<BadgeCodes>().is_err(), "never widened to every row");
-        assert!("Tool_Blocked".parse::<BadgeCodes>().is_err(), "a code is matched as spelled");
+        for raw in ["tool_blocked,not_a_badge", "not_a_badge", "!not_a_badge", "Tool_Blocked", "!", "!!sandbox", "! sandbox", "Sandbox"] {
+            assert!(raw.parse::<BadgeFilter>().is_err(), "{raw}: never widened");
+        }
+        for raw in ["sandbox,!sandbox", "guardrail,!tool_blocked,!guardrail"] {
+            assert!(raw.parse::<BadgeFilter>().is_err(), "{raw}: no row can match");
+        }
     }
 
     #[test]
     fn an_alert_code_is_refused_for_the_alert_filter() {
-        for alert in ["session_alert", "agent_alert", "tool_blocked,session_alert"] {
-            let err = alert.parse::<BadgeCodes>().unwrap_err();
+        for alert in ["session_alert", "agent_alert", "!agent_alert", "tool_blocked,session_alert"] {
+            let err = alert.parse::<BadgeFilter>().unwrap_err();
             assert!(err.contains("`level`"), "{alert}: {err}");
         }
         // Positive control: the code beside it alone is accepted.
-        assert!("tool_blocked".parse::<BadgeCodes>().is_ok());
+        assert!("tool_blocked".parse::<BadgeFilter>().is_ok());
     }
 }
 
@@ -3326,7 +3409,7 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
         .nest("/export", export::export_router())
         .nest("/detectors", detectors::detectors_router())
         .nest("/session-answers", session_answers::session_answers_router())
-        .nest("/expert-results", expert_results::expert_results_router())
+        .nest("/detector-results", detector_results::detector_results_router())
         // Config sync status (tenant-scoped)
         .route("/config-sync/tenant-status", get(crate::edge_v2::status::tenant_sync_status))
         // Changelog

@@ -11,7 +11,8 @@
   import type { AskedLlm } from '#lib/expertModels.js';
   import TagBadge from '#lib/components/TagBadge.svelte';
   import { inputTypeInfo, outputTypeInfo } from '#lib/colormaps/experts.js';
-  import { expertName, flaggedAnswers, placeHref, placeLabel, placesOf, readsLabel } from '#lib/expertQuestions.js';
+  import { expertName, profileHref } from '#lib/expertQuestions.js';
+  import { problemAnswers } from '#lib/questions.js';
   import { levelWord } from '#lib/findings.js';
   import { page } from '$app/state';
   import { thref } from '#lib/tenant.js';
@@ -47,17 +48,10 @@
   const inputId = $derived(`expert-select-${expert.id}`);
   const title = $derived(expertName(expert));
   const asks = $derived(expert.question);
-  const inputs = $derived(
-    asks
-      ? asks.reads.map((r) => ({ color: 'teal' as const, label: readsLabel(r).toLowerCase(), hint: undefined }))
-      : expert.input_types.map((t) => inputTypeInfo(t)),
-  );
+  // One that gives a score reads the whole session: there is nothing to list.
+  const inputs = $derived(asks ? [] : expert.input_types.map((t) => inputTypeInfo(t)));
   // The server refuses to add it: it would read nothing.
   const noModel = $derived(asks !== null && !asks.asks && !selected);
-  const places = $derived(placesOf(expert.used_by));
-  const live = $derived(asks !== null && !asks.reads.includes('session'));
-  // What a live expert read is counted on the dashboard, not here.
-  const hasFooter = $derived(!live || !expert.enabled || expert.has_memory);
   const outputs = $derived(expert.output_types.map((t) => outputTypeInfo(t)));
   // In a profile, dimmed when it will not run there: deselected, or switched
   // off everywhere. The Definitions list keeps its controls at full strength.
@@ -111,16 +105,18 @@
   {/if}
 
   <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-xs items-baseline">
-    <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">Reads</dt>
-    <dd class="flex flex-wrap gap-1">
-      {#each inputs as i, idx (idx)}
-        <TagBadge color={i.color} title={i.hint} class="relative z-10 text-[10px]">{i.label}</TagBadge>
-      {/each}
-    </dd>
+    {#if inputs.length > 0}
+      <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">Reads</dt>
+      <dd class="flex flex-wrap gap-1">
+        {#each inputs as i, idx (idx)}
+          <TagBadge color={i.color} title={i.hint} class="relative z-10 text-[10px]">{i.label}</TagBadge>
+        {/each}
+      </dd>
+    {/if}
     {#if asks}
-      <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">Flags</dt>
+      <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">Problem</dt>
       <dd class="text-(--text-primary) wrap-break-word">
-        {#if asks.answer}“{flaggedAnswers(asks)}” from {asks.flag_from.toFixed(2)}: {levelWord(asks.level)}{:else}
+        {#if asks.answer}{problemAnswers(asks)}: {levelWord(asks.level)}{:else}
           <span class="text-(--error)">Its answers cannot be read. Edit it and save it again.</span>{/if}
       </dd>
     {:else}
@@ -150,25 +146,22 @@
     {#if !selectable}
       <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">Runs in</dt>
       <dd class="text-(--text-primary)" data-testid="expert-runs-in">
-        {#each places as place, at (place.id)}{at > 0 ? ', ' : ''}<a href={thref(slug, placeHref(place))} class="hover:text-(--accent) hover:underline">{place.kind === 'expert' ? 'expert' : 'guardrail'} profile {placeLabel(place)}</a>{:else}
-          <span class="text-(--text-secondary)">nowhere.</span>
-          <a href={thref(slug, live ? '/guardrail' : '/experts?tab=profiles')} class="text-(--accent) hover:underline">Choose {live ? 'a guardrail' : 'an expert'} profile</a>
+        {#each expert.used_by as use, at (use.profile_id)}{at > 0 ? ', ' : ''}<a href={thref(slug, profileHref(use.profile_id))} class="hover:text-(--accent) hover:underline">{use.profile_name}</a>{:else}
+          <span class="text-(--text-secondary)">No profile yet.</span>
+          <a href={thref(slug, '/experts?tab=profiles')} class="text-(--accent) hover:underline">Choose a profile</a>
         {/each}
       </dd>
     {/if}
   </dl>
 
-  {#if hasFooter}
   <div class="mt-auto pt-2 border-t border-(--border) flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-(--text-secondary)">
     {#if !expert.enabled}
       <span class="relative z-10 text-(--warning)" title="Switched off in Definitions: it analyzes nothing, in any profile.">Off everywhere</span>
     {/if}
-    {#if !live}
     <span title="Analyses this expert has run: a session analyzed again counts again">{formatCount(expert.sessions_analyzed ?? 0)} sessions analyzed</span>
     <span title={expert.last_processed_at ?? undefined}>
       {expert.last_processed_at ? `analyzed up to ${formatTimeAgo(expert.last_processed_at)}` : 'never run'}
     </span>
-    {/if}
     {#if expert.merge_enabled === false && !asks}
       <TagBadge color="amber" class="relative z-10 text-[10px]" title="Pooled analysis off: always runs its own dedicated call">Solo</TagBadge>
     {/if}
@@ -176,10 +169,9 @@
       <TagBadge color="violet" class="relative z-10 text-[10px]" title="Holds notes from earlier cycles">has memory</TagBadge>
     {/if}
   </div>
-  {/if}
 
   {#if actions}
-    <div class={['flex flex-wrap items-center gap-3 text-xs', { 'mt-auto': !hasFooter }]}>{@render actions()}</div>
+    <div class="flex flex-wrap items-center gap-3 text-xs">{@render actions()}</div>
   {/if}
 {/snippet}
 

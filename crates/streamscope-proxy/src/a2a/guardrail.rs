@@ -30,7 +30,7 @@ use streamscope_core::a2a::domain::{self, PartsSlot, TextSlot};
 use streamscope_core::a2a::model::A2aPart;
 use streamscope_core::audit::badge::AuditBadge;
 use streamscope_core::guardrail::{
-    run_checks, run_pii, Checkpoint, GuardrailInput, GuardrailSettings, GuardrailSurface, InjectionCheck, PiiCheck,
+    run_checks, run_pii, Checkpoint, GuardrailInput, GuardrailSettings, GuardrailSurface, DetectorCheck, PiiCheck,
     Reader,
 };
 use streamscope_core::proxy::content::GuardrailStepDiff;
@@ -192,7 +192,7 @@ pub async fn screen_reply(
 /// in-process PII pass, folding both into a single outcome.
 #[expect(clippy::too_many_arguments)]
 async fn screen(
-    read_for: Vec<InjectionCheck>,
+    read_for: Vec<DetectorCheck>,
     read_surface: GuardrailSurface,
     pii: Option<PiiCheck>,
     pii_surface: GuardrailSurface,
@@ -221,6 +221,7 @@ async fn screen(
         let all = inputs(slots, texts, agent_slug, false);
         if let Some(found) = run_pii(&check, &all, pii_surface) {
             out.modified |= apply_rewrites(slots, texts, &found.redactions);
+            found.said.into_iter().for_each(|(_, said)| reader.results().add(said));
             out.steps.extend(found.steps);
             out.badges.extend(found.badges);
         }
@@ -314,6 +315,7 @@ pub fn incomplete_capture(agent_slug: &str) -> GuardrailOutcome {
             category: None,
             confidence: None,
             outcome: GuardrailStepOutcome::Error,
+            level: None,
             error: Some(reason.to_string()),
             entities: None,
             repeat: false,
@@ -418,13 +420,11 @@ mod tests {
                     check: at.as_str().to_string(),
                     kind: CheckKind::Pii.as_str().to_string(),
                     mode: Some(CheckMode::Enforce),
-                    on_error: None,
-                    locked: false,
-                    steps: vec![],
+                    ..Default::default()
                 }],
                 ..Default::default()
             };
-            GuardrailSettings::resolve(&Default::default(), &settle(Some(&own), None, Place::Standalone), &Default::default())
+            GuardrailSettings::resolve(&settle(Some(&own), None, Place::Standalone), &Default::default())
         };
         let reader = Reader::new(uuid::Uuid::nil(), uuid::Uuid::nil());
         for (at, enforce_allowed, found, masked) in [

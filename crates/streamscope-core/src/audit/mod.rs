@@ -771,10 +771,10 @@ pub struct AuditRecord {
     /// reader.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub chat_media_summary: Option<Vec<ChatMediaSummaryEntry>>,
-    /// What each expert said of each text and tool call it read for the request
+    /// What each detector said of each text and tool call it read for the request
     /// (`expert_results`).
-    #[serde(skip_serializing_if = "crate::guardrail::ExpertResults::is_empty", default)]
-    pub expert_results: crate::guardrail::ExpertResults,
+    #[serde(skip_serializing_if = "crate::guardrail::DetectorResults::is_empty", default)]
+    pub detector_results: crate::guardrail::DetectorResults,
     /// The request's share of the request memory
     /// ([`crate::proxy::request_memory`]), carried from the record's hand-off
     /// to the audit channel until the outbox has stored its content — the
@@ -916,7 +916,7 @@ impl Default for AuditRecord {
             buffered_blobs: Vec::new(),
             tool_definitions_to_buffer: Vec::new(),
             chat_media_summary: None,
-            expert_results: Default::default(),
+            detector_results: Default::default(),
             request_memory: None,
         }
     }

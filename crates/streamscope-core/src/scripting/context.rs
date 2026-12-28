@@ -758,14 +758,13 @@ impl TextSource {
     /// Where a check of `kind` reads this text; `None` when none does. The one
     /// place a request's text is given its checkpoint.
     ///
-    /// A document is a third party's words to the injection check and to the
-    /// organisation's experts, and the
+    /// A document is a third party's words to the organisation's detectors, and the
     /// user's data leaving to the personal-information one; a tool's result is
     /// not the user's data.
     pub fn checkpoint(self, kind: CheckKind) -> Option<Checkpoint> {
         match (self, kind) {
             (Self::UserText, _) | (Self::UserDocument, CheckKind::Pii) => Some(Checkpoint::UserMessages),
-            (Self::UserDocument | Self::ToolResult, CheckKind::Injection | CheckKind::Expert(_)) => Some(Checkpoint::ClientToolResults),
+            (Self::UserDocument | Self::ToolResult, CheckKind::Classifier(_) | CheckKind::Question(_)) => Some(Checkpoint::ClientToolResults),
             (Self::ToolResult, CheckKind::Pii) => None,
         }
     }
@@ -7057,7 +7056,7 @@ mod scan_messages_tests {
             let at: Vec<(&str, [Option<Checkpoint>; 2])> = read
                 .iter()
                 .filter(|m| !m.message.content.trim().is_empty())
-                .map(|m| (m.message.content.as_str(), [CheckKind::Injection, CheckKind::Pii].map(|kind| m.source.checkpoint(kind))))
+                .map(|m| (m.message.content.as_str(), [crate::guardrail::settings::fixture::INJECTION, CheckKind::Pii].map(|kind| m.source.checkpoint(kind))))
                 .collect();
             assert_eq!(at.len(), texts, "{version:?}: {at:?}");
             for (text, [injection, pii]) in at {

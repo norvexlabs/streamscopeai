@@ -201,24 +201,26 @@ async fn fetch_and_validate_card(card_url: &str) -> Result<FetchedCard, ApiError
 ///
 /// Admission is binary: observe-vs-enforce governs *traffic* (pass and
 /// badge), but a stored config artifact has no badge channel, and a flagged
-/// card would be served pre-auth from the cache to every client — so an
-/// check that is on rejects a flagged card outright in either mode.
-/// Prose the classifier could not FULLY scan (window-cap truncation) is
+/// card would be served pre-auth from the cache to every client — so a
+/// classifier that is on rejects a flagged card outright in either mode.
+/// Prose a classifier could not FULLY scan (window-cap truncation) is
 /// rejected too: accepting it would make padding past the window cap a
-/// trivial bypass. No classifier, or the Default's injection check of agent
-/// content Off ⇒ the card passes unscreened, the same posture every other
-/// surface has. A classifier error honors that check's `on_error` (open →
-/// accept + warn, closed → reject).
+/// trivial bypass. Every classifier the Default runs on what agents answer
+/// reads the card, and one that rejects it is enough. None ⇒ the card passes
+/// unscreened, the same posture every other surface has. A classifier error
+/// honors that detector's own `on_error` (open → accept + warn, closed →
+/// reject). A question is not asked: it is asked for a request, and there is none.
 ///
-/// Takes the caller's connection and gives one back: the classifier is asked
+/// Takes the caller's connection and gives one back: the classifiers are asked
 /// with none held.
 async fn screen_card(mut db: TenantConn, pool: &Db, card: &serde_json::Value) -> Result<TenantConn, ApiError> {
     let tenant_id = db.tenant_uuid();
     let settings = super::guardrail::load_default_resolved(db.conn(), tenant_id).await?;
-    // An injection check is a detector's, always.
-    let Some((check, detector)) = settings.injection(Checkpoint::AgentContent).and_then(|c| c.classifier().map(|by| (c, by))) else {
+    let checks = settings.reads(Checkpoint::AgentContent);
+    let classifiers: Vec<_> = checks.iter().filter_map(|check| Some((check, check.classifier()?))).collect();
+    if classifiers.is_empty() {
         return Ok(db);
-    };
+    }
     let slots = card_text_slots(card);
     let prose: Vec<&TextSlot> = slots.iter().filter(|s| s.prose).collect();
     if prose.is_empty() {
@@ -230,25 +232,30 @@ async fn screen_card(mut db: TenantConn, pool: &Db, card: &serde_json::Value) ->
     crate::custom_ca::refresh_from_conn(db.conn()).await;
     // A failure mid-round is the classifier's, as one before it: the fail mode
     // decides — unless a slot read before it was flagged, which rejects anyway.
-    let asked = classify_with_shared_client(detector, &texts, GuardrailSurface::A2aAgent, None);
-    let (db, round) = db.released_for(pool, asked).await?;
-    match round.and_then(|round| card_round_outcome(round, &prose)) {
-        Ok((results, cut_short)) => card_screen_decision(&prose, &results, &cut_short).map(|()| db),
-        Err(e) => match check.on_error() {
-            GuardrailFailMode::Open => {
-                tracing::warn!(
+    let asked = futures::future::join_all(
+        classifiers.iter().map(|(_, classifier)| classify_with_shared_client(classifier.clone(), &texts, GuardrailSurface::A2aAgent, None)),
+    );
+    let (db, rounds) = db.released_for(pool, asked).await?;
+    for ((check, _), round) in classifiers.iter().zip(rounds) {
+        match round.and_then(|round| card_round_outcome(round, &prose)) {
+            Ok((results, cut_short)) => card_screen_decision(&prose, &results, &cut_short)?,
+            Err(e) => match check.on_error() {
+                GuardrailFailMode::Open => tracing::warn!(
+                    detector = check.name(),
                     error = %e,
                     "agent-card guardrail classifier error (fail-open — card accepted unscreened)"
-                );
-                Ok(db)
-            }
-            GuardrailFailMode::Closed => Err(ApiError::bad_request(
-                "agent card could not be screened (guardrail classifier unavailable) \
-                 and the default guardrail profile fails closed",
-            )
-            .code(ApiErrorCode::A2aAgentCardRejected)),
-        },
+                ),
+                GuardrailFailMode::Closed => {
+                    return Err(ApiError::bad_request(
+                        "agent card could not be screened (guardrail classifier unavailable) \
+                         and the default guardrail profile fails closed",
+                    )
+                    .code(ApiErrorCode::A2aAgentCardRejected));
+                }
+            },
+        }
     }
+    Ok(db)
 }
 
 /// A round's verdicts to decide on, or the classifier failure the fail mode

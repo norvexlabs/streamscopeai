@@ -657,8 +657,8 @@ struct Identity {
     /// it says so. `None` for a request a client sent.
     program: Option<Uuid>,
     /// What the guardrail found in the arguments of this tool call, set before
-    /// it is dispatched. Read through [`Self::row_badges`] and
-    /// [`Self::row_diff`] by every writer of the call's own row.
+    /// it is dispatched. Read through [`Self::row_badges`],
+    /// [`Self::row_results`] and [`Self::row_diff`] by every writer of the call's own row.
     arguments: Option<ArgumentsRead>,
 }
 
@@ -797,6 +797,14 @@ impl Identity {
         let mut badges = build_mcp_audit_badges(policy, error_code, self.via_merged);
         badges.extend(self.arguments.iter().flat_map(ArgumentsRead::badges));
         badges
+    }
+
+    /// What the detectors said for this request's own row, apart from what they said
+    /// of the answer.
+    fn row_results(&self) -> streamscope_core::guardrail::DetectorResults {
+        let results = streamscope_core::guardrail::DetectorResults::default();
+        self.arguments.iter().flat_map(ArgumentsRead::results).for_each(|said| results.add(said));
+        results
     }
 
     /// The `transform_diff` of this request's own row: the rule that fired, and
@@ -2957,6 +2965,7 @@ async fn handle_authenticated_request(
             // arguments, with the badges these raise.
             params: cap_audit_payload(request.params.clone()),
             badges: identity.row_badges(policy_classification.as_ref(), None),
+            detector_results: identity.row_results(),
             transform_diff: identity.row_diff(policy_classification.as_ref()),
             ..super::left_row::abandoned(request_id, request.method.clone())
         },
@@ -5283,7 +5292,7 @@ fn stream_method_response(
         let rpc_err_code = rpc_err.map(|c| c.code);
         let now = chrono::Utc::now();
         let mut record = McpAuditRecord {
-            expert_results: Default::default(),
+            detector_results: identity.row_results(),
             request_id,
             timestamp: now,
             tenant_id: identity.tenant_id,
@@ -5357,7 +5366,7 @@ fn stream_method_response(
             let said = screen.said_by(&state_for_task.app.late_rows.due).await;
             record.badges.extend(said.badges);
             add_guardrail_steps(&mut record.transform_diff, &identity, said.steps);
-            record.expert_results = said.experts;
+            record.detector_results.join(&said.results);
         }
         if let Err(e) = state_for_task.mcp.mcp_audit_tx.deliver(record).await {
             tracing::error!("mcp audit channel send failed (stream): {e}");
@@ -5459,7 +5468,7 @@ async fn emit_server_initiated_audit_to(
         );
     }
     let record = McpAuditRecord {
-        expert_results: Default::default(),
+        detector_results: Default::default(),
         request_id: streamscope_core::ids::mint_request_id(),
         timestamp: now,
         tenant_id,
@@ -5632,7 +5641,7 @@ async fn emit_sampling_intercept_audit(
         outcome.audit_outcome.to_diff_value(),
     );
     let record = McpAuditRecord {
-        expert_results: Default::default(),
+        detector_results: Default::default(),
         request_id: streamscope_core::ids::mint_request_id(),
         timestamp: now,
         tenant_id: identity.tenant_id,
@@ -5757,7 +5766,7 @@ async fn emit_list_changed_audit_to(
         }),
     );
     let record = McpAuditRecord {
-        expert_results: Default::default(),
+        detector_results: Default::default(),
         request_id: streamscope_core::ids::mint_request_id(),
         timestamp: now,
         tenant_id,
@@ -5860,7 +5869,7 @@ async fn emit_elicitation_complete_audit_to(
         }),
     );
     let record = McpAuditRecord {
-        expert_results: Default::default(),
+        detector_results: Default::default(),
         request_id: streamscope_core::ids::mint_request_id(),
         timestamp: now,
         tenant_id,
@@ -10442,7 +10451,7 @@ impl BusAuditEventSink {
             self.session_map.protocol_version(self.tenant_id, self.account, sid)
         });
         McpAuditRecord {
-            expert_results: Default::default(),
+            detector_results: Default::default(),
             request_id: streamscope_core::ids::mint_request_id(),
             timestamp: now,
             tenant_id: self.tenant_id,
@@ -10681,7 +10690,7 @@ async fn emit_unauthenticated_audit(
     let now = chrono::Utc::now();
     let total_ms = started.elapsed().as_millis() as u64;
     let record = McpAuditRecord {
-        expert_results: Default::default(),
+        detector_results: Default::default(),
         request_id,
         timestamp: now,
         // SYSTEM-tenant audit (no customer workspace), but for a caller who
@@ -11120,7 +11129,7 @@ async fn screen_one_shot(guard: &Guard, resp: &mut JsonRpcResponse) -> (Screenin
 }
 
 /// Whose texts the guardrail reads in a request's answer, and who asks the
-/// experts about them.
+/// questions about them.
 fn guardrail_reader(app: &Arc<AppState>, identity: &Identity) -> streamscope_core::guardrail::Reader {
     streamscope_core::proxy::decide::reader(app, &identity.config, identity.user.workspace_id, identity.tenant_id, identity.user_id)
 }
@@ -11217,9 +11226,11 @@ async fn emit_screened_audit(
 
     let mut badges = identity.row_badges(policy_classification.as_ref(), error_code);
     badges.extend(screened.badges);
+    let detector_results = identity.row_results();
+    detector_results.join(&screened.results);
 
     let record = McpAuditRecord {
-        expert_results: screened.experts,
+        detector_results,
         request_id,
         timestamp: now,
         tenant_id: identity.tenant_id,

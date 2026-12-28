@@ -1,29 +1,27 @@
 <script lang="ts">
-  /** The guardrail: the profiles that say what is checked, and what they need
-   *  to be set up once for the whole organisation. */
+  /** The guardrail: the profiles that say what is checked and where, and the
+   *  detectors they choose from. */
+  import { page } from '$app/state';
   import TabbedPage from '#lib/components/page/TabbedPage.svelte';
   import DetectorsSection from '#lib/components/guardrail/DetectorsSection.svelte';
-  import GuardrailTenantSettings from '#lib/components/guardrail/GuardrailTenantSettings.svelte';
   import ProfilesManager from '#lib/components/policy/ProfilesManager.svelte';
   import { useTabState } from '#lib/hooks.svelte.js';
 
-  type Tab = 'profiles' | 'setup';
-  const tab = useTabState<Tab>(['profiles', 'setup'], 'profiles');
+  type Tab = 'profiles' | 'definitions';
+  // `setup` held the detectors: a saved link to it opens them.
+  const tab = useTabState<Tab>(['profiles', 'definitions'], page.url.searchParams.get('tab') === 'setup' ? 'definitions' : 'profiles');
 </script>
 
 <TabbedPage
   title="Guardrail"
-  subtitle="Checks texts and tool calls as they pass. A profile says what is checked and what happens then; each workspace uses one profile."
-  tabs={[{ id: 'profiles', label: 'Profiles' }, { id: 'setup', label: 'Setup' }]}
+  subtitle="Checks texts and tool calls while a request passes. A profile says what is checked, and where. Each workspace uses one."
+  tabs={[{ id: 'profiles', label: 'Profiles' }, { id: 'definitions', label: 'Definitions' }]}
   activeTab={tab.current}
   onTabChange={(next: Tab) => (tab.current = next)}
 >
   {#if tab.current === 'profiles'}
     <ProfilesManager kind="guardrail" activate />
   {:else}
-    <div class="space-y-8 max-w-4xl">
-      <section><DetectorsSection /></section>
-      <GuardrailTenantSettings />
-    </div>
+    <DetectorsSection />
   {/if}
 </TabbedPage>

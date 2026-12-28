@@ -175,13 +175,14 @@ describe('signals', () => {
   );
 
   it('counts each request under every signal it has, and none for what its session alone has', () => {
-    expect(signalCounts(a.events)).toEqual({ failed: 1, major: 1, minor: 1 });
+    expect(signalCounts(a.events)).toEqual({ failed: 1, major: 1, minor: 1, blocked: 1 });
   });
 
   it('keeps the requests of any wanted signal, and all where none is wanted', () => {
-    const kept = (...wanted: ('failed' | 'major' | 'minor')[]) => a.events.filter(hasSignal(new Set(wanted))).map((e) => e.id);
+    const kept = (...wanted: ('failed' | 'major' | 'minor' | 'blocked')[]) => a.events.filter(hasSignal(new Set(wanted))).map((e) => e.id);
     expect(kept('major', 'minor')).toEqual(['1', '2']);
     expect(kept('minor')).toEqual(['2']);
+    expect(kept('blocked')).toEqual(['1']);
     expect(kept()).toEqual(['1', '2', '3', '4', '5']);
   });
 

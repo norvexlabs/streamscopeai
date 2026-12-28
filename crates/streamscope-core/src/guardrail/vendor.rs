@@ -10,7 +10,7 @@
 //! deadline.
 //!
 //! The vendor's own verdict decides a flag — its policy, template or guardrail
-//! is the control, not the tenant threshold. A vendor answer that cannot say
+//! is the control, not a limit of ours. A vendor answer that cannot say
 //! whether a prompt attack was looked for (no prompt-attack detector in the
 //! policy, a filter skipped) is an error, never a clean verdict.
 

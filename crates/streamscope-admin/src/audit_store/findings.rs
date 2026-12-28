@@ -1,22 +1,26 @@
 //! What was found in one request or in one session, thing by thing: what a
 //! badge is the worst of, each with the place it is in.
 //!
-//! INVARIANT: a request's findings come from the badges and the expert results
+//! INVARIANT: a request's findings come from the badges and the detector results
 //! its stamp (`gateway_audit.finding`) was made from, by the same rule
-//! ([`Signal::of_badges`], [`Signal::of_expert`]), so the worst of the list is
-//! the stamp.
+//! ([`Signal::of_badges`], [`Signal::of_result`]), so the worst of the list is
+//! the stamp. What a classifier or the search for personal information found is in
+//! both: it is read from the results, and from the badges of a row that has none
+//! (one of an earlier release, or cut for its size).
 
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use streamscope_core::audit::{AuditBadge, FindingLevel, Signal};
-use streamscope_core::guardrail::GuardrailCategory;
+use streamscope_core::decision::Decisive;
+use streamscope_core::guardrail::{DetectorKind, GuardrailCategory};
 use streamscope_core::pipeline::tool_descriptions::STEP_PREFIX;
 use streamscope_core::proxy::content::{GuardrailStepDiff, GuardrailStepOutcome};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::detector_results::{category_of, kind_named};
 use super::filters::window_sql;
 use super::scope::AuditScope;
 use super::sessions::alerts_shown;
@@ -33,9 +37,9 @@ const MAX_REQUESTS: i64 = 2_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FoundBy {
-    /// An expert, by its name.
+    /// An expert that read the finished session, by its name.
     Expert,
-    /// A check of the guardrail profile.
+    /// A detector of the guardrail profile, by its name.
     Guardrail,
     /// A rule of the tool profile.
     ToolPolicy,
@@ -53,8 +57,8 @@ pub struct Finding {
     /// The expert, the detector or the administrator, when one is named.
     #[schema(required)]
     pub name: Option<String>,
-    /// What a check of the guardrail found; `null`: something else, or a text it
-    /// could not read and withheld (`reason`).
+    /// What a detector of the guardrail found, `policy` for a question; `null`:
+    /// something else, or a text it could not read and withheld (`reason`).
     #[schema(required)]
     pub category: Option<GuardrailCategory>,
     /// The tools it is about.
@@ -67,18 +71,21 @@ pub struct Finding {
     pub kind: Option<String>,
     #[schema(required)]
     pub at: Option<DateTime<Utc>>,
-    /// Where in it: a place of `reads` of an expert, or `tool_descriptions`.
+    /// Where in it: a `check` of the guardrail profile.
     #[schema(required)]
     pub place: Option<String>,
     /// The tool call or the tool result it is in.
     #[schema(required)]
     pub tool_use_id: Option<String>,
-    /// An expert's score, and the limit it was held against.
+    /// The answer to a question that is the problem, in the question's own words.
+    #[schema(required)]
+    pub answer: Option<String>,
+    /// The score, and the limit it was held against.
     #[schema(required)]
     pub score: Option<f32>,
     #[schema(required)]
     pub flag_from: Option<f32>,
-    /// Why a text that could not be read was withheld; of an expert, `not_read` for a member.
+    /// Why a text that could not be read was withheld; `not_read` for a member.
     #[schema(required)]
     pub reason: Option<String>,
     /// What the expert or the administrator wrote.
@@ -86,7 +93,7 @@ pub struct Finding {
     pub note: Option<String>,
     /// How many times it was found in that place.
     pub times: u32,
-    /// Withheld again, it seems, for what an earlier request reports. A detector's row does
+    /// Withheld again, it seems, for what an earlier request reports. A badge does
     /// not record that: it decides the order of a list, never what is in it.
     #[serde(skip)]
     pub again: bool,
@@ -106,6 +113,7 @@ impl Finding {
             at: None,
             place: None,
             tool_use_id: None,
+            answer: None,
             score: None,
             flag_from: None,
             reason: None,
@@ -127,31 +135,36 @@ pub(crate) fn worst_first(findings: &mut [Finding]) {
     findings.sort_by_key(|f| (f.again, std::cmp::Reverse(f.signal()), f.request_id.is_some(), std::cmp::Reverse(f.at)));
 }
 
-/// The [`Finding::reason`] a member is given of an expert.
+/// The [`Finding::reason`] a member is given.
 const NOT_READ: &str = "not_read";
 
 /// The [`Finding::place`] of what a tool of the request says of itself.
 const TOOL_DESCRIPTIONS: &str = "tool_descriptions";
 
 /// The findings the badges of a request are, with the place its steps give.
-fn of_badges(badges: &[AuditBadge], steps: &[GuardrailStepDiff], turn: bool) -> Vec<Finding> {
+/// `told`: the detectors' results say what the guardrail found, and its badges are
+/// left out.
+fn of_badges(badges: &[AuditBadge], steps: &[GuardrailStepDiff], turn: bool, told: bool) -> Vec<Finding> {
     let mut found: Vec<Finding> = Vec::new();
     // The message to an agent and its reply have a badge each: the steps of both are counted once.
-    let mut told = Vec::new();
+    let mut counted = Vec::new();
     for (badge, signal) in Signal::of_badges(badges, turn) {
         match badge {
-            AuditBadge::Guardrail { categories, .. } => {
+            AuditBadge::Guardrail { .. } | AuditBadge::GuardrailRepeat { .. } | AuditBadge::GuardrailError { .. } if told => {}
+            AuditBadge::Guardrail { categories, level, .. } => {
                 for category in categories {
-                    if told.contains(&(*category, signal.blocked)) {
+                    if counted.contains(&(*category, signal.blocked)) {
                         continue;
                     }
-                    told.push((*category, signal.blocked));
+                    counted.push((*category, signal.blocked));
                     // A text withheld once is withheld on each later request, whose badge says so with no
                     // step: one of the other outcome is another finding, and a repeat is another row's.
                     let outcome = if signal.blocked { GuardrailStepOutcome::Blocked } else { GuardrailStepOutcome::Flagged };
                     let of_it = || steps.iter().filter(|s| s.expert.is_none() && !s.repeat && s.category == Some(*category) && s.outcome == outcome);
                     let place = of_it().next();
                     let described = of_it().next().is_some() && of_it().all(|s| s.tool_use_id.starts_with(STEP_PREFIX));
+                    // One of several categories has the badge's level only when it says one.
+                    let level = place.and_then(|s| s.level).or(*level).unwrap_or_else(|| FindingLevel::of_category(*category));
                     found.push(Finding {
                         category: Some(*category),
                         name: place.and_then(|s| s.detector.clone()),
@@ -160,7 +173,7 @@ fn of_badges(badges: &[AuditBadge], steps: &[GuardrailStepDiff], turn: bool) -> 
                         times: u32::try_from(of_it().count()).unwrap_or(u32::MAX).max(1),
                         // Only a turn sends an old text again. A call is about its own, and may have no step.
                         again: turn && signal.blocked && place.is_none(),
-                        ..Finding::new(Signal { level: FindingLevel::of_category(*category), blocked: signal.blocked }, FoundBy::Guardrail)
+                        ..Finding::new(Signal { level, blocked: signal.blocked }, FoundBy::Guardrail)
                     });
                 }
             }
@@ -217,40 +230,44 @@ struct FoundIn {
 }
 
 #[derive(sqlx::FromRow)]
-struct ExpertFound {
+struct DetectorFound {
     request_id: Uuid,
-    expert: String,
+    detector: String,
+    detector_kind: String,
+    category: Option<String>,
+    times: i32,
     place: String,
     tool_use_id: Option<String>,
     tool: Option<String>,
+    answer: Option<String>,
     probability: Option<f32>,
-    flag_from: f32,
+    flag_from: Option<f32>,
     unchecked: Option<String>,
     again: bool,
     finding: Found,
 }
 
-/// What a reader is told of the organisation's experts.
+/// What a reader is told of the organisation's detectors and experts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Told {
     /// An administrator: everything.
     All,
-    /// A member whose workspace shows them alerts: that an expert found
-    /// something and where, never which one nor its score.
+    /// A member whose workspace shows them alerts: that something was found and
+    /// where, never by which detector or expert, nor its score.
     ThatSomething,
-    /// Any other member: what one stopped, as a rule of the organisation, and
-    /// nothing of what one only recorded ([`Signal::of_own`]).
+    /// Any other member: the same of the detectors, without what a question only
+    /// recorded ([`Signal::of_own`]), and nothing of the experts.
     OnlyStopped,
 }
 
-/// What the requests of `found` hold, badge by badge and expert by expert.
+/// What the requests of `found` hold, badge by badge and result by result.
 async fn in_requests(conn: &mut Scoped, found: Vec<FoundIn>, told: Told) -> sqlx::Result<Vec<Finding>> {
     let (Some(from), Some(to)) = (found.iter().map(|f| f.timestamp).min(), found.iter().map(|f| f.timestamp).max()) else {
         return Ok(Vec::new());
     };
     let ids: Vec<Uuid> = found.iter().map(|f| f.request_id).collect();
-    let by_experts: Vec<ExpertFound> = sqlx::query_as(
-        "SELECT x.request_id, x.expert, x.place, x.tool_use_id, x.tool, x.probability, x.flag_from, x.unchecked, x.action = 'replaced_again' AS again, x.finding \
+    let by_detectors: Vec<DetectorFound> = sqlx::query_as(
+        "SELECT x.request_id, x.expert AS detector, x.detector_kind, x.category, x.times, x.place, x.tool_use_id, x.tool, x.answer, x.probability, x.flag_from, x.unchecked, x.action = 'replaced_again' AS again, x.finding \
            FROM expert_results x \
           WHERE x.request_id = ANY($1) AND x.timestamp >= $2 AND x.timestamp <= $3 \
             AND x.finding IS NOT NULL \
@@ -266,21 +283,25 @@ async fn in_requests(conn: &mut Scoped, found: Vec<FoundIn>, told: Told) -> sqlx
         // One this build cannot read does not hide the others.
         let badges: Vec<AuditBadge> = request.badges.0.into_iter().filter_map(|b| serde_json::from_value(b).ok()).collect();
         let steps: Vec<GuardrailStepDiff> = request.steps.0.into_iter().filter_map(|s| serde_json::from_value(s).ok()).collect();
-        let of_it = by_experts.iter().filter(|x| x.request_id == request.request_id && (told != Told::OnlyStopped || x.finding.0.blocked));
-        let experts = of_it.map(|x| Finding {
-            category: (told == Told::OnlyStopped && x.unchecked.is_none()).then_some(GuardrailCategory::Policy),
-            name: (told == Told::All).then(|| x.expert.clone()),
+        let said = || by_detectors.iter().filter(|x| x.request_id == request.request_id);
+        let told_by_results = said().any(|x| kind_named(&x.detector_kind) != DetectorKind::Question);
+        let shown = said().filter(|x| told != Told::OnlyStopped || x.finding.0.blocked || kind_named(&x.detector_kind) != DetectorKind::Question);
+        let of_detectors = shown.map(|x| Finding {
+            category: category_of(x.category.as_deref(), kind_named(&x.detector_kind)).filter(|_| x.unchecked.is_none()),
+            name: Some(x.detector.clone()),
             tools: x.tool.iter().cloned().collect(),
             place: Some(x.place.clone()),
             tool_use_id: x.tool_use_id.clone(),
-            score: x.probability.filter(|_| told == Told::All),
-            flag_from: (told == Told::All).then_some(x.flag_from),
-            // Why is the state of the organisation's setup: a member is told only that it was not read.
+            answer: x.answer.clone(),
+            score: x.probability,
+            flag_from: x.flag_from,
+            times: u32::try_from(x.times).unwrap_or(1),
             again: x.again,
-            reason: x.unchecked.as_ref().map(|why| if told == Told::All { why.clone() } else { NOT_READ.to_string() }),
-            ..Finding::new(x.finding.0, if told == Told::OnlyStopped { FoundBy::Guardrail } else { FoundBy::Expert })
+            reason: x.unchecked.clone(),
+            ..Finding::new(x.finding.0, FoundBy::Guardrail)
         });
-        let of_request = of_badges(&badges, &steps, request.kind == "llm").into_iter().chain(experts);
+        let of_request = of_badges(&badges, &steps, request.kind == "llm", told_by_results).into_iter().chain(of_detectors);
+        let of_request = of_request.map(|f| if told == Told::All || f.by != FoundBy::Guardrail { f } else { for_member(f) });
         all.extend(of_request.map(|f| Finding {
             request_id: Some(request.request_id),
             kind: Some(request.kind.clone()),
@@ -289,6 +310,12 @@ async fn in_requests(conn: &mut Scoped, found: Vec<FoundIn>, told: Told) -> sqlx
         }));
     }
     Ok(all)
+}
+
+/// What a member is told of what a detector found. Which one it is, its score and
+/// the answer it chose and why it could not read are the state of the organisation's setup.
+fn for_member(found: Finding) -> Finding {
+    Finding { name: None, answer: None, score: None, flag_from: None, reason: found.reason.map(|_| NOT_READ.to_string()), ..found }
 }
 
 fn found_in(window: Option<(u32, u32)>) -> String {
@@ -401,6 +428,7 @@ struct FoundAfterwards {
     expert: String,
     finding: Found,
     note: Option<String>,
+    answer: Option<String>,
     score: Option<f32>,
     flag_from: Option<f32>,
     found_at: DateTime<Utc>,
@@ -409,7 +437,7 @@ struct FoundAfterwards {
 /// What experts found in each of `sessions` once it was over.
 pub(crate) async fn afterwards(conn: &mut Scoped, sessions: &[Uuid]) -> sqlx::Result<Vec<(Uuid, Finding)>> {
     let rows: Vec<FoundAfterwards> = sqlx::query_as(
-        "SELECT session_id, expert, finding, note, score, flag_from, found_at FROM session_findings WHERE session_id = ANY($1) ORDER BY found_at, id",
+        "SELECT session_id, expert, finding, note, answer, score, flag_from, found_at FROM session_findings WHERE session_id = ANY($1) ORDER BY found_at, id",
     )
     .bind(sessions)
     .fetch_all(&mut *conn)
@@ -417,12 +445,80 @@ pub(crate) async fn afterwards(conn: &mut Scoped, sessions: &[Uuid]) -> sqlx::Re
     let finding = |r: FoundAfterwards| Finding {
         name: Some(r.expert),
         note: r.note,
+        answer: r.answer,
         score: r.score,
         flag_from: r.flag_from,
         at: Some(r.found_at),
         ..Finding::new(r.finding.0, FoundBy::Expert)
     };
     Ok(rows.into_iter().map(|r| (r.session_id, finding(r))).collect())
+}
+
+/// A finished session in which experts found something.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub(crate) struct SessionWithFindings {
+    pub session_id: Uuid,
+    pub at: DateTime<Utc>,
+    pub title: Option<String>,
+    pub workspace_id: Option<Uuid>,
+    pub workspace: Option<String>,
+    pub user_email: Option<String>,
+    /// The worst the experts found in it.
+    pub finding: Found,
+}
+
+/// The sessions of the window in which experts found something once they were over,
+/// the most serious first, then the latest; one more than `limit` when there are
+/// more. A session is in the window by its last activity, as in the Sessions list.
+pub(crate) async fn sessions_with_findings(
+    conn: &mut Scoped,
+    tenant_id: Uuid,
+    window: (DateTime<Utc>, DateTime<Utc>),
+    workspaces: &Option<Vec<Uuid>>,
+    limit: i64,
+    offset: i64,
+) -> sqlx::Result<Vec<SessionWithFindings>> {
+    sqlx::query_as(
+        "SELECT s.session_id, s.updated_at AS at, left(s.first_user_prompt, 200) AS title, s.workspace_id, w.name AS workspace, \
+                u.email AS user_email, f.finding \
+           FROM (SELECT sf.session_id, MAX(sf.finding) AS finding FROM session_findings sf WHERE sf.tenant_id = $1 GROUP BY sf.session_id) f \
+           JOIN sessions s ON s.tenant_id = $1 AND s.session_id = f.session_id \
+           LEFT JOIN workspaces w ON w.tenant_id = $1 AND w.id = s.workspace_id \
+           LEFT JOIN users u ON u.tenant_id = $1 AND u.id = s.user_id \
+          WHERE s.updated_at >= $2 AND s.updated_at < $3 AND ($4::uuid[] IS NULL OR s.workspace_id = ANY($4)) \
+          ORDER BY f.finding DESC, s.updated_at DESC, s.session_id LIMIT $5 OFFSET $6",
+    )
+    .bind(tenant_id)
+    .bind(window.0)
+    .bind(window.1)
+    .bind(workspaces)
+    .bind(limit + 1)
+    .bind(offset)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// In how many sessions of the window the experts found something major, and
+/// something minor at the most, once they were over.
+pub(crate) async fn sessions_by_worst(
+    conn: &mut Scoped,
+    tenant_id: Uuid,
+    window: (DateTime<Utc>, DateTime<Utc>),
+    workspaces: &Option<Vec<Uuid>>,
+) -> sqlx::Result<(i64, i64)> {
+    sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE worst >= 3), COUNT(*) FILTER (WHERE worst < 3) \
+           FROM (SELECT MAX(sf.finding) AS worst \
+                   FROM sessions s JOIN session_findings sf ON sf.tenant_id = s.tenant_id AND sf.session_id = s.session_id \
+                  WHERE s.tenant_id = $1 AND s.updated_at >= $2 AND s.updated_at < $3 AND ($4::uuid[] IS NULL OR s.workspace_id = ANY($4)) \
+                  GROUP BY sf.session_id) f",
+    )
+    .bind(tenant_id)
+    .bind(window.0)
+    .bind(window.1)
+    .bind(workspaces)
+    .fetch_one(&mut *conn)
+    .await
 }
 
 /// In how many sessions of the window each expert found something major, and
@@ -456,8 +552,8 @@ pub(crate) struct NewFinding<'a> {
     pub level: FindingLevel,
     /// What it wrote; one that gives a score writes nothing.
     pub note: Option<&'a str>,
-    /// Its score, and the limit it was held against.
-    pub score: Option<(f32, f32)>,
+    /// The answer that decided, of one that asks a question.
+    pub said: Option<&'a Decisive>,
 }
 
 /// Keep `new` on `session` and raise the session to it. The same thing found again
@@ -466,9 +562,9 @@ pub(crate) struct NewFinding<'a> {
 pub(crate) async fn keep_afterwards(conn: &mut Scoped, tenant_id: Uuid, session: Uuid, new: NewFinding<'_>) -> sqlx::Result<()> {
     // A finished session is only observed.
     let rank = Signal { level: new.level, blocked: false }.rank();
-    let (score, flag_from) = new.score.unzip();
+    let (answer, score, flag_from) = (new.said.map(|d| d.answer.as_str()), new.said.map(|d| d.probability), new.said.map(|d| d.problem_from));
     let again = sqlx::query(
-        "UPDATE session_findings SET score = $5, flag_from = $6, found_at = NOW() \
+        "UPDATE session_findings SET score = $5, flag_from = $6, answer = $7, found_at = NOW() \
           WHERE session_id = $1 AND expert = $2 AND finding = $3 AND note IS NOT DISTINCT FROM $4",
     )
     .bind(session)
@@ -477,10 +573,11 @@ pub(crate) async fn keep_afterwards(conn: &mut Scoped, tenant_id: Uuid, session:
     .bind(new.note)
     .bind(score)
     .bind(flag_from)
+    .bind(answer)
     .execute(&mut *conn)
     .await?;
     if again.rows_affected() == 0 {
-        sqlx::query("INSERT INTO session_findings (tenant_id, session_id, expert, finding, note, score, flag_from) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+        sqlx::query("INSERT INTO session_findings (tenant_id, session_id, expert, finding, note, score, flag_from, answer) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
             .bind(tenant_id)
             .bind(session)
             .bind(new.expert)
@@ -488,6 +585,7 @@ pub(crate) async fn keep_afterwards(conn: &mut Scoped, tenant_id: Uuid, session:
             .bind(new.note)
             .bind(score)
             .bind(flag_from)
+            .bind(answer)
             .execute(&mut *conn)
             .await?;
     }
@@ -516,8 +614,8 @@ mod tests {
     fn the_worst_of_a_request_s_findings_is_its_stamp() {
         use GuardrailCategory::{Pii, PromptInjection};
         let badges = [
-            AuditBadge::Guardrail { categories: vec![Pii, PromptInjection], max_confidence: 0.9, action: GuardrailAction::Block },
-            AuditBadge::Guardrail { categories: vec![Pii], max_confidence: 0.9, action: GuardrailAction::Flag },
+            AuditBadge::Guardrail { categories: vec![Pii, PromptInjection], max_confidence: 0.9, action: GuardrailAction::Block, level: None },
+            AuditBadge::Guardrail { categories: vec![Pii], max_confidence: 0.9, action: GuardrailAction::Flag, level: None },
             AuditBadge::GuardrailError { reason: "timeout".into(), withheld: true },
             AuditBadge::GuardrailError { reason: "timeout".into(), withheld: false },
             AuditBadge::ToolBlocked { phase: Phase::Response, count: 2, names: vec!["Bash".into()] },
@@ -530,7 +628,7 @@ mod tests {
             for (i, _) in badges.iter().enumerate() {
                 for some in [&badges[i..], &badges[..=i], &badges[i..=i]] {
                     for steps in [&steps[..], &[]] {
-                        let worst = of_badges(some, steps, turn).iter().map(Finding::signal).max();
+                        let worst = of_badges(some, steps, turn, false).iter().map(Finding::signal).max();
                         assert_eq!(worst, Signal::of(some, &[], turn), "{some:?}");
                     }
                 }
@@ -544,8 +642,9 @@ mod tests {
             categories: vec![GuardrailCategory::PromptInjection],
             max_confidence: 0.9,
             action: GuardrailAction::Block,
+            level: None,
         }];
-        let at = |steps: &[GuardrailStepDiff]| of_badges(&badge, steps, true)[0].tool_use_id.clone();
+        let at = |steps: &[GuardrailStepDiff]| of_badges(&badge, steps, true, false)[0].tool_use_id.clone();
         assert_eq!(at(&[step("prompt_injection", "flagged", "a"), step("prompt_injection", "blocked", "b")]).as_deref(), Some("b"));
         // Withheld again, with no step to say where: never where another was let through.
         assert_eq!(at(&[step("prompt_injection", "flagged", "a")]), None);
@@ -557,10 +656,10 @@ mod tests {
     #[test]
     fn each_finding_says_whether_it_was_stopped_and_names_its_own_place() {
         use GuardrailCategory::{Pii, PromptInjection};
-        let badge = |category, action| AuditBadge::Guardrail { categories: vec![category], max_confidence: 0.9, action };
+        let badge = |category, action| AuditBadge::Guardrail { categories: vec![category], max_confidence: 0.9, action, level: None };
         let badges = [badge(Pii, GuardrailAction::Block), badge(PromptInjection, GuardrailAction::Flag)];
         let steps = [step("prompt_injection", "flagged", "a"), step("pii", "blocked", "b")];
-        let found = of_badges(&badges, &steps, true);
+        let found = of_badges(&badges, &steps, true, false);
         let said: Vec<_> = found.iter().map(|f| (f.category, f.level, f.blocked, f.tool_use_id.as_deref())).collect();
         assert_eq!(said, [(Some(Pii), FindingLevel::Minor, true, Some("b")), (Some(PromptInjection), FindingLevel::Major, false, Some("a"))]);
         // The request is marked with the injection that went through.
@@ -570,40 +669,40 @@ mod tests {
     #[test]
     fn what_another_row_reported_gives_a_finding_neither_its_place_nor_its_count() {
         let injection = || vec![GuardrailCategory::PromptInjection];
-        let badge = |action| AuditBadge::Guardrail { categories: injection(), max_confidence: 0.9, action };
+        let badge = |action| AuditBadge::Guardrail { categories: injection(), max_confidence: 0.9, action, level: None };
         let before = GuardrailStepDiff { repeat: true, detector: Some("Before".into()), ..step("prompt_injection", "flagged", "a") };
-        let found = of_badges(&[badge(GuardrailAction::Flag)], &[before, step("prompt_injection", "flagged", "b")], true);
+        let found = of_badges(&[badge(GuardrailAction::Flag)], &[before, step("prompt_injection", "flagged", "b")], true, false);
         assert_eq!((found[0].times, found[0].tool_use_id.as_deref(), found[0].name.as_deref()), (1, Some("b"), Some("Injection")));
 
         // A description withheld again beside a text stopped now: two places.
-        let again = AuditBadge::GuardrailRepeat { categories: injection(), max_confidence: 0.9, described: true };
-        let found = of_badges(&[badge(GuardrailAction::Block), again], &[step("prompt_injection", "blocked", "b")], true);
+        let again = AuditBadge::GuardrailRepeat { categories: injection(), max_confidence: 0.9, described: true, level: None };
+        let found = of_badges(&[badge(GuardrailAction::Block), again], &[step("prompt_injection", "blocked", "b")], true, false);
         let said: Vec<_> = found.iter().map(|f| (f.place.as_deref(), f.tool_use_id.as_deref(), f.name.as_deref(), f.blocked)).collect();
         assert_eq!(said, [(None, Some("b"), Some("Injection"), true), (Some("tool_descriptions"), None, None, true)]);
         // The first time it has a step of its own.
-        let first = of_badges(&[badge(GuardrailAction::Block)], &[step("prompt_injection", "blocked", "tool:1")], true);
+        let first = of_badges(&[badge(GuardrailAction::Block)], &[step("prompt_injection", "blocked", "tool:1")], true, false);
         assert_eq!((first[0].place.as_deref(), first[0].tool_use_id.as_deref()), (Some("tool_descriptions"), None));
     }
 
     #[test]
     fn a_message_and_its_reply_with_the_same_thing_in_both_are_one_finding() {
-        let pii = |action| AuditBadge::Guardrail { categories: vec![GuardrailCategory::Pii], max_confidence: 0.9, action };
+        let pii = |action| AuditBadge::Guardrail { categories: vec![GuardrailCategory::Pii], max_confidence: 0.9, action, level: None };
         let steps = [step("pii", "flagged", "0"), step("pii", "flagged", "response")];
-        let found = of_badges(&[pii(GuardrailAction::Flag), pii(GuardrailAction::Flag)], &steps, false);
+        let found = of_badges(&[pii(GuardrailAction::Flag), pii(GuardrailAction::Flag)], &steps, false, false);
         assert_eq!(found.iter().map(|f| f.times).collect::<Vec<_>>(), [2]);
         // One stopped and one only recorded are two.
         let steps = [step("pii", "blocked", "0"), step("pii", "flagged", "response")];
-        let found = of_badges(&[pii(GuardrailAction::Block), pii(GuardrailAction::Flag)], &steps, false);
+        let found = of_badges(&[pii(GuardrailAction::Block), pii(GuardrailAction::Flag)], &steps, false, false);
         assert_eq!(found.iter().map(|f| (f.blocked, f.times)).collect::<Vec<_>>(), [(true, 1), (false, 1)]);
     }
 
     #[test]
     fn what_seems_withheld_again_comes_last_and_stays_listed() {
-        let badge = [AuditBadge::Guardrail { categories: vec![GuardrailCategory::PromptInjection], max_confidence: 0.9, action: GuardrailAction::Block }];
+        let badge = [AuditBadge::Guardrail { categories: vec![GuardrailCategory::PromptInjection], max_confidence: 0.9, action: GuardrailAction::Block, level: None }];
         let in_request = |at: u32, steps: &[GuardrailStepDiff]| Finding {
             request_id: Some(Uuid::from_u128(at.into())),
             at: DateTime::from_timestamp(at.into(), 0),
-            ..of_badges(&badge, steps, true).remove(0)
+            ..of_badges(&badge, steps, true, false).remove(0)
         };
         let expert = |at: u32, again| Finding { again, by: FoundBy::Expert, ..in_request(at, &[step("prompt_injection", "blocked", "b")]) };
         let minor = Finding { at: DateTime::from_timestamp(9, 0), ..Finding::new(Signal { level: FindingLevel::Minor, blocked: true }, FoundBy::Expert) };
@@ -620,12 +719,12 @@ mod tests {
             serde_json::from_value(step).unwrap()
         };
         let badge = [AuditBadge::GuardrailError { reason: "timeout".into(), withheld: true }];
-        let found = of_badges(&badge, &[failed("Open", "error", "a"), failed("Closed", "blocked", "b")], true);
+        let found = of_badges(&badge, &[failed("Open", "error", "a"), failed("Closed", "blocked", "b")], true, false);
         assert_eq!((found[0].name.as_deref(), found[0].tool_use_id.as_deref()), (Some("Closed"), Some("b")));
-        assert_eq!(of_badges(&badge, &[failed("Open", "error", "a")], true)[0].name, None);
+        assert_eq!(of_badges(&badge, &[failed("Open", "error", "a")], true, false)[0].name, None);
         // The badge says why an old text is withheld again, the step why a new one is.
         let old = [AuditBadge::GuardrailError { reason: "incomplete_scan".into(), withheld: true }];
-        let found = of_badges(&old, &[failed("Closed", "blocked", "b")], true);
+        let found = of_badges(&old, &[failed("Closed", "blocked", "b")], true, false);
         assert_eq!((found[0].reason.as_deref(), found[0].tool_use_id.as_deref(), found[0].again), (Some("timeout"), Some("b"), false));
     }
 

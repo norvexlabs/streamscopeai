@@ -1,6 +1,7 @@
 //! The A2A gateway dashboard, over `a2a_audit` joined to its `gateway_audit`
 //! row.
 
+use crate::audit_store::detector_results::DetectorResultIs;
 use chrono::{DateTime, Utc};
 
 use crate::audit_store::failures::FINAL_CALL;
@@ -30,7 +31,6 @@ pub(crate) async fn a2a_dashboard_summary(
             COUNT(DISTINCT g.user_id) FILTER (WHERE g.user_id IS NOT NULL)::BIGINT AS unique_users, \
             COUNT(*) FILTER (WHERE {errors})::BIGINT AS errors, \
             COUNT(*) FILTER (WHERE {blocked})::BIGINT AS blocked, \
-            COUNT(*) FILTER (WHERE {guardrail})::BIGINT AS guardrail_flagged, \
             COUNT(*) FILTER ( \
                 WHERE a2.method IN ('SendStreamingMessage', 'SubscribeToTask') \
             )::BIGINT AS streamed, \
@@ -43,7 +43,6 @@ pub(crate) async fn a2a_dashboard_summary(
         window = window_sql(A2A_AUDIT_WINDOW, 1, 2),
         errors = *FINAL_CALL,
         blocked = A2A_BLOCKED_PREDICATE,
-        guardrail = crate::audit_store::guardrail::guardrail_badge_predicate("a2"),
     );
     let filters = scope_filters(query, 3);
     sql.push_str(filters.where_sql());
@@ -64,12 +63,20 @@ pub(crate) async fn a2a_dashboard_summary(
         ApiError::internal("failed to query the previous window")
     })?;
 
-    let guardrail_flagged = row.guardrail_flagged.unwrap_or(0);
+    let mut found_sql = crate::audit_store::detector_results::a2a_found_sql();
+    let filters = scope_filters(query, 3);
+    found_sql.push_str(filters.where_sql());
+    let found = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(&*found_sql)).bind(start).bind(end);
+    let (guardrail_flagged,) = filters.apply_query_as(found).fetch_one(&mut *conn).await.map_err(|e| {
+        tracing::error!("a2a dashboard guardrail findings: {e}");
+        ApiError::internal("failed to query A2A dashboard summary")
+    })?;
+
     let (calls, errors, blocked) = (row.calls.unwrap_or(0), row.errors.unwrap_or(0), row.blocked.unwrap_or(0));
     Ok(A2aDashboardSummary {
         guardrail_drill_down: DrillDown::audit(
             guardrail_flagged,
-            AuditDrill { has_guardrail: Some(true), ..a2a_drill(query, start, end) },
+            AuditDrill { detector_result: Some(DetectorResultIs::Flagged), ..a2a_drill(query, start, end) },
         ),
         calls,
         agents: row.agents.unwrap_or(0),
@@ -247,7 +254,6 @@ struct A2aSummaryRow {
     unique_users: Option<i64>,
     errors: Option<i64>,
     blocked: Option<i64>,
-    guardrail_flagged: Option<i64>,
     streamed: Option<i64>,
     p50_latency_ms: Option<f64>,
     p95_latency_ms: Option<f64>,

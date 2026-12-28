@@ -61,45 +61,49 @@ impl MemberView for SessionSummary {
 impl MemberView for ConversationResponse {
     fn for_member(mut self) -> Self {
         (self.alert_level, self.alert_expert_axis, self.alert_note) = (None, None, None);
-        drop_experts_from(&mut self.events);
+        hide_detectors_from(&mut self.events);
         for turn in self.raw_turns.iter_mut().flatten() {
-            drop_experts_of(&mut turn.transform_diff);
+            hide_detectors_of(&mut turn.transform_diff);
             if let Some(metadata) = &mut turn.metadata {
-                drop_experts_of(&mut metadata.transform_diff);
+                hide_detectors_of(&mut metadata.transform_diff);
             }
         }
         self
     }
 }
 
-/// Leave out what the organisation's experts read: it is its administrators', as
-/// it is in the lists of what was found.
-fn drop_expert_steps(steps: &mut Vec<GuardrailStepDiff>) {
+/// Leave out what the organisation's questions read, and the name of the detector
+/// of the rest: both are its administrators', as they are in the lists of what was
+/// found.
+fn hide_detectors(steps: &mut Vec<GuardrailStepDiff>) {
     steps.retain(|step| step.expert.is_none());
+    for step in steps {
+        step.detector = None;
+    }
 }
 
-fn drop_experts_from(events: &mut Option<Vec<ConversationEvent>>) {
+fn hide_detectors_from(events: &mut Option<Vec<ConversationEvent>>) {
     for event in events.iter_mut().flatten() {
         let copies = event.guardrail_copies();
         for steps in [copies.own, copies.call].into_iter().flatten() {
-            drop_expert_steps(steps);
+            hide_detectors(steps);
         }
         if let Some(diff) = copies.turn {
-            drop_experts_in(diff);
+            hide_detectors_in(diff);
         }
     }
 }
 
-fn drop_experts_of(diff: &mut Option<sqlx::types::Json<TransformDiff>>) {
+fn hide_detectors_of(diff: &mut Option<sqlx::types::Json<TransformDiff>>) {
     if let Some(diff) = diff {
-        drop_experts_in(&mut diff.0);
+        hide_detectors_in(&mut diff.0);
     }
 }
 
-fn drop_experts_in(diff: &mut TransformDiff) {
+fn hide_detectors_in(diff: &mut TransformDiff) {
     for steps in [&mut diff.guardrail_steps, &mut diff.inbound_guardrail_steps] {
         if let Some(found) = steps {
-            drop_expert_steps(found);
+            hide_detectors(found);
             if found.is_empty() {
                 *steps = None;
             }
@@ -117,7 +121,7 @@ impl MemberView for LinkedSessions {
 
 impl MemberView for AuditLogRow {
     fn for_member(mut self) -> Self {
-        // What the organisation's experts say of it is its administrators'.
+        // What the organisation's detectors say of it, by name, is its administrators'.
         match &mut self {
             Self::Llm { entry } | Self::Decision { entry, .. } => entry.finding = entry.rule_finding,
             Self::Mcp { entry } => entry.finding = entry.rule_finding,
@@ -125,20 +129,20 @@ impl MemberView for AuditLogRow {
             Self::A2a { entry } => entry.finding = entry.rule_finding,
         }
         match &mut self {
-            AuditLogRow::Llm { entry } => drop_experts_of(&mut entry.transform_diff),
-            AuditLogRow::Decision { entry, experts } => {
-                experts.clear();
-                drop_experts_of(&mut entry.transform_diff);
+            AuditLogRow::Llm { entry } => hide_detectors_of(&mut entry.transform_diff),
+            AuditLogRow::Decision { entry, askers } => {
+                askers.clear();
+                hide_detectors_of(&mut entry.transform_diff);
             }
             AuditLogRow::Mcp { entry } => {
                 if let Some(diff) = &mut entry.transform_diff {
-                    drop_expert_steps(&mut diff.0.guardrail_steps);
+                    hide_detectors(&mut diff.0.guardrail_steps);
                 }
             }
             AuditLogRow::Web { .. } => {}
             AuditLogRow::A2a { entry } => {
                 if let Some(diff) = &mut entry.transform_diff {
-                    drop_expert_steps(&mut diff.0.guardrail_steps);
+                    hide_detectors(&mut diff.0.guardrail_steps);
                 }
             }
         }
@@ -155,8 +159,8 @@ impl MemberView for WebAuditLogEntry {
 
 impl MemberView for TraceResponse {
     fn for_member(mut self) -> Self {
-        drop_experts_of(&mut self.transform_diff);
-        drop_experts_from(&mut self.events);
+        hide_detectors_of(&mut self.transform_diff);
+        hide_detectors_from(&mut self.events);
         self
     }
 }
@@ -533,9 +537,9 @@ impl WithoutContent for AuditLogRow {
     fn without_content(self) -> Self {
         match self {
             AuditLogRow::Llm { entry } => AuditLogRow::Llm { entry: Box::new(entry.without_content()) },
-            // `experts` is for administrators, and none on a member's row.
-            AuditLogRow::Decision { entry, experts: _ } => {
-                AuditLogRow::Decision { entry: Box::new(entry.without_content()), experts: Vec::new() }
+            // `askers` is for administrators, and none on a member's row.
+            AuditLogRow::Decision { entry, askers: _ } => {
+                AuditLogRow::Decision { entry: Box::new(entry.without_content()), askers: Vec::new() }
             }
             AuditLogRow::Mcp { entry } => AuditLogRow::Mcp { entry: Box::new(entry.without_content()) },
             AuditLogRow::Web { entry } => AuditLogRow::Web { entry: Box::new(entry.without_content()) },
@@ -557,17 +561,17 @@ mod tests {
 
     use crate::routes::audit::Found;
 
-    /// What an expert read reaches no member, in a call's details or in the
-    /// conversation; what the guardrail itself found does.
+    /// What a question read reaches no member, in a call's details or in the
+    /// conversation; what another detector found does, without its name.
     #[test]
-    fn a_member_is_shown_no_expert_reading() {
+    fn a_member_is_shown_no_question_and_no_detector_s_name() {
         let steps = |experts: &[Option<&str>]| -> serde_json::Value {
             experts
                 .iter()
                 .map(|expert| {
                     serde_json::json!({
                         "tool_use_id": "", "name": "guardrail", "expert": expert, "phase": "request",
-                        "target": "t", "outcome": "flagged",
+                        "target": "t", "outcome": "flagged", "detector": "Shield",
                     })
                 })
                 .collect()
@@ -580,7 +584,7 @@ mod tests {
         });
         let mut diff: Option<sqlx::types::Json<TransformDiff>> = Some(sqlx::types::Json(serde_json::from_value(diff).unwrap()));
         assert_eq!(names(diff.as_ref().unwrap().inbound_guardrail_steps.as_ref().unwrap()), [None, Some("Legal".into())]);
-        drop_experts_of(&mut diff);
+        hide_detectors_of(&mut diff);
         let diff = diff.unwrap().0;
         assert!(diff.guardrail_steps.is_none(), "a list left empty is absent, as one never written");
         assert_eq!(names(&diff.inbound_guardrail_steps.unwrap()), [None]);
@@ -598,7 +602,7 @@ mod tests {
             citations: Vec::new(),
             guardrails: serde_json::from_value(steps(&[Some("Legal"), None])).unwrap(),
         }]);
-        drop_experts_from(&mut events);
+        hide_detectors_from(&mut events);
         assert_eq!(names(events.unwrap()[0].guardrail_copies().own.unwrap()), [None]);
 
         // A call carries them twice: on itself, and in its own record.
@@ -625,9 +629,9 @@ mod tests {
             turn: 1,
         }]);
         assert!(serde_json::to_string(&call).unwrap().matches("Legal").count() == 2, "control");
-        drop_experts_from(&mut call);
+        hide_detectors_from(&mut call);
         let told = serde_json::to_string(&call).unwrap();
-        assert!(!told.contains("Legal") && told.matches("\"flagged\"").count() == 2, "{told}");
+        assert!(!told.contains("Legal") && !told.contains("Shield") && told.matches("\"flagged\"").count() == 2, "{told}");
     }
 
     /// A row that records whether it was viewed as a member.
@@ -763,20 +767,22 @@ mod tests {
         };
         // A decision holds the text it was asked about: withheld the same way,
         // and still named as one.
-        let said = || crate::audit_store::expert_results::DecisionExpert {
-            expert_id: uuid::Uuid::from_u128(12),
-            expert: "Legal".into(),
-            place: "user_messages".into(),
+        let said = || crate::audit_store::detector_results::DecisionAsker {
+            by: crate::audit_store::detector_results::AskedBy::Detector,
+            id: uuid::Uuid::from_u128(12),
+            name: "Legal".into(),
+            place: Some("user_messages".into()),
             tool: None,
-            result: crate::audit_store::expert_results::ExpertVerdict::Flagged,
+            result: crate::audit_store::detector_results::DetectorVerdict::Flagged,
             probability: Some(0.9),
-            flag_from: 0.5,
+            answer: Some("yes".into()),
+            flag_from: Some(0.5),
         };
-        let decision = || AuditLogRow::Decision { entry: Box::new(row(asked.clone())), experts: vec![said()] };
+        let decision = || AuditLogRow::Decision { entry: Box::new(row(asked.clone())), askers: vec![said()] };
         // An administrator's row names who asked; no member's does, with content or without.
-        assert_eq!(serde_json::to_value(decision()).unwrap()["experts"][0]["expert"], "Legal");
-        assert_eq!(serde_json::to_value(decision().for_member()).unwrap()["experts"], serde_json::json!([]));
-        assert_eq!(serde_json::to_value(decision().without_content()).unwrap()["experts"], serde_json::json!([]));
+        assert_eq!(serde_json::to_value(decision()).unwrap()["askers"][0]["name"], "Legal");
+        assert_eq!(serde_json::to_value(decision().for_member()).unwrap()["askers"], serde_json::json!([]));
+        assert_eq!(serde_json::to_value(decision().without_content()).unwrap()["askers"], serde_json::json!([]));
         let json = sent(decision());
         absent_or_null(&json, &["error_detail", "media_call", "chat_media_summary", "transform_diff"]);
         assert_eq!(json["kind"], "decision");

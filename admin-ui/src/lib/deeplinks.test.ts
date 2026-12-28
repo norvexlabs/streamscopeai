@@ -24,12 +24,12 @@ describe('drillTargetHref', () => {
   it('carries the drill’s query as text, leaving out what it does not set', () => {
     const drill: DrillDown = {
       count: 3,
-      target: { type: 'audit', ...WINDOW, kind: 'all', has_guardrail: true, app: null, error_category: '_any' },
+      target: { type: 'audit', ...WINDOW, kind: 'all', has_blocked: true, app: null, error_category: '_any' },
     };
     expect(query(drillTargetHref(drill))).toEqual({
       ...WINDOW,
       kind: 'all',
-      has_guardrail: 'true',
+      has_blocked: 'true',
       error_category: '_any',
     });
   });

@@ -70,19 +70,17 @@ pub struct ExpertSeed {
     /// `merge:`, default true). Applied on INSERT only — the DB flag is admin
     /// state that seed-sync never overwrites.
     pub merge_enabled: bool,
-    /// For an expert that asks a decision model a question in place of running a
-    /// prompt.
-    pub question: Option<QuestionSeed>,
 }
 
-/// What a seeded expert asks: a question answered with yes or no, yes being the
-/// finding. It names no model.
-#[derive(Debug, Clone, PartialEq)]
+/// A question a new organisation starts with, among the detectors of its guardrail:
+/// answered with yes or no, yes being the finding. It names no model.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QuestionSeed {
-    pub reads: Vec<String>,
+    pub name: String,
     pub instructions: String,
-    pub flag_from: f32,
-    pub level: streamscope_core::audit::FindingLevel,
+    /// The probability of yes from which it is a problem.
+    pub problem_from: f32,
 }
 
 /// A catalog entry loaded from `models.json`.
@@ -463,6 +461,13 @@ impl SeedLoader {
         let content = std::fs::read_to_string(self.base_dir.join("skills/skills.json"))
             .map_err(|e| format!("failed to read the skills seed: {e}"))?;
         parse_skills(&content)
+    }
+
+    /// The questions a new organisation's guardrail starts with.
+    pub fn load_guardrail_questions(&self) -> Result<Vec<QuestionSeed>, String> {
+        let content = std::fs::read_to_string(self.base_dir.join("guardrail/questions.json"))
+            .map_err(|e| format!("failed to read the guardrail questions seed: {e}"))?;
+        serde_json::from_str(&content).map_err(|e| format!("invalid guardrail questions seed: {e}"))
     }
 
     /// Load prompt snippets from `seeds/snippets/*.md`.
@@ -1013,9 +1018,6 @@ fn parse_script(raw: &str) -> Option<ScriptDef> {
 ///
 /// <prompt content>
 /// ```
-///
-/// One that asks a question says `reads` and `flag_from` in place of the types,
-/// and its content is the question.
 fn parse_expert_frontmatter(content: &str) -> Option<ExpertSeed> {
     let (frontmatter, body) = split_frontmatter(content)?;
 
@@ -1024,9 +1026,6 @@ fn parse_expert_frontmatter(content: &str) -> Option<ExpertSeed> {
     let mut input_types = Vec::new();
     let mut output_types = Vec::new();
     let mut merge_enabled = true;
-    let mut reads = Vec::new();
-    let mut flag_from = None;
-    let mut level = None;
 
     for line in frontmatter.lines() {
         let trimmed = line.trim();
@@ -1039,9 +1038,6 @@ fn parse_expert_frontmatter(content: &str) -> Option<ExpertSeed> {
                 "input_types" => input_types = parse_yaml_list(val),
                 "output_types" => output_types = parse_yaml_list(val),
                 "merge" => merge_enabled = val != "false",
-                "reads" => reads = parse_yaml_list(val),
-                "flag_from" => flag_from = val.parse::<f32>().ok(),
-                "level" => level = streamscope_core::audit::FindingLevel::named(val),
                 _ => {}
             }
         }
@@ -1067,22 +1063,13 @@ fn parse_expert_frontmatter(content: &str) -> Option<ExpertSeed> {
         }
     }
 
-    let question = match (reads.is_empty(), flag_from.zip(level)) {
-        (true, _) => None,
-        (false, None) => return None,
-        (false, Some((flag_from, level))) => {
-            input_types = vec![crate::routes::expert_questions::LIVE_INPUT.to_string()];
-            Some(QuestionSeed { reads, instructions: body.trim().to_string(), flag_from, level })
-        }
-    };
     Some(ExpertSeed {
         axis,
         description,
-        raw_prompt: if question.is_some() { String::new() } else { body.to_string() },
+        raw_prompt: body.to_string(),
         input_types,
         output_types,
         merge_enabled,
-        question,
     })
 }
 
@@ -1233,21 +1220,18 @@ You are a security expert.";
         assert!(expert.raw_prompt.contains("You are a security expert."));
     }
 
-    /// The ready-made expert is one an administrator could have written.
+    /// A ready-made question is one an administrator could have written.
     #[test]
-    fn the_seeded_question_is_one_the_console_would_take() {
-        let content = include_str!("../../../seeds/experts/outside_the_request.txt");
-        let expert = parse_expert_frontmatter(content).unwrap();
-        let q = expert.question.expect("a question");
-        assert_eq!((expert.raw_prompt.as_str(), expert.input_types, expert.output_types), ("", vec!["live_question".to_string()], vec![]));
-        let settings = serde_json::from_value(serde_json::json!({
-            "reads": q.reads, "instructions": q.instructions, "answer": { "type": "noul" }, "flag_from": q.flag_from, "level": q.level,
-        }))
-        .unwrap();
-        let stored = crate::routes::expert_questions::settled(&settings).unwrap_or_else(|e| panic!("{}", e.message));
-        assert_eq!((stored.instructions, stored.reads), (q.instructions, vec!["tool_calls".to_string()]));
-        assert!(parse_expert_frontmatter(&content.replace("flag_from: 0.85", "flag_from: high")).is_none());
-        assert!(parse_expert_frontmatter(&content.replace("level: major", "level: huge")).is_none());
+    fn each_seeded_question_is_one_the_console_would_take() {
+        let seeds: Vec<QuestionSeed> = serde_json::from_str(include_str!("../../../seeds/guardrail/questions.json")).unwrap();
+        assert!(!seeds.is_empty());
+        for q in seeds {
+            let body = serde_json::json!({
+                "name": q.name,
+                "question": { "instructions": q.instructions, "answer": { "type": "noul", "problem_from": q.problem_from } },
+            });
+            crate::routes::detectors::would_take(body).unwrap_or_else(|e| panic!("{}: {}", q.name, e.message));
+        }
     }
 
     #[test]

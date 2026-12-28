@@ -189,12 +189,12 @@ mod tests {
     async fn a_row_carries_a_verdict_for_each_call_whenever_it_leaves() {
         use crate::decision::NoReading;
         use crate::guardrail::call_check::{CallCheck, ProposedCall};
-        use crate::guardrail::expert::testing::Scripted;
+        use crate::guardrail::question::testing::Scripted;
         use crate::guardrail::{settings::fixture, CheckKind, CheckMode, Checkpoint, GuardrailFailMode, Unchecked};
         use crate::pipeline::inbound_scan::Judging;
         use crate::proxy::decide::Undecided;
-        let on = [(CheckKind::Expert(uuid::Uuid::from_u128(1)), Checkpoint::ToolCalls, CheckMode::Observe, GuardrailFailMode::Open)];
-        let check: CallCheck = fixture::with_experts(&fixture::at("http://m.test"), &on).tool_calls().unwrap();
+        let on = [(CheckKind::Question(uuid::Uuid::from_u128(1)), Checkpoint::ToolCalls, CheckMode::Observe, GuardrailFailMode::Open)];
+        let check: CallCheck = fixture::only(&fixture::at("http://m.test"), &on).tool_calls().unwrap();
         // The model says nothing for a while, then that it had no time.
         let model = Scripted::after(std::time::Duration::from_millis(700), |_, _, _| Err(Undecided::NoAnswer(NoReading::Late)));
         let reader = model.reader(uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
@@ -210,7 +210,7 @@ mod tests {
         assert!(began.elapsed() < std::time::Duration::from_millis(500), "whoever sends it does not wait");
         assert!(rx.try_recv().is_err());
         let row = next(&mut rx).await;
-        assert_eq!(row.expert_results.all().iter().map(|v| v.unchecked).collect::<Vec<_>>(), [Some(Unchecked::Timeout)]);
+        assert_eq!(row.detector_results.all().iter().map(|v| v.unchecked).collect::<Vec<_>>(), [Some(Unchecked::Timeout)]);
         assert!(row.badges.is_empty(), "it is no finding of the guardrail's");
         assert_eq!(room.held_bytes(), 0, "its texts' memory is given back");
         // No memory: at once, on this task.
@@ -218,12 +218,12 @@ mod tests {
         let mut taken = full.hold();
         assert!(taken.grow_if_free(1));
         send(&state, record(None), Some(start(&full))).await;
-        assert_eq!(rx.try_recv().unwrap().expert_results.all()[0].unchecked, Some(Unchecked::Busy));
+        assert_eq!(rx.try_recv().unwrap().detector_results.all()[0].unchecked, Some(Unchecked::Busy));
         // The row must leave.
         send(&state, record(None), Some(start(&room))).await;
         tokio::task::yield_now().await;
         state.late_rows.due.cancel();
-        assert_eq!(next(&mut rx).await.expert_results.all()[0].unchecked, Some(Unchecked::Busy));
+        assert_eq!(next(&mut rx).await.detector_results.all()[0].unchecked, Some(Unchecked::Busy));
     }
 
     #[tokio::test]

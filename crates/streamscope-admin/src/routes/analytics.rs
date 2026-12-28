@@ -4104,13 +4104,14 @@ pub struct AttentionBlocked {
 
 #[derive(Serialize, ToSchema)]
 pub struct AttentionGuardrail {
-    /// Rows in the window — model requests, and calls to tools and agents —
-    /// where the injection guardrail found something or could not read all of
-    /// the content.
+    /// Requests in the window — to models, tools and agents — in which a detector
+    /// of the guardrail found something.
     pub total: i64,
-    /// Those whose content was withheld (enforce).
+    /// Those in which a finding was refused, replaced or masked.
     pub blocked: i64,
-    /// The rows `total` counts, of every kind.
+    /// Requests in which a detector could not read something. Not in `total`.
+    pub not_checked: i64,
+    /// The requests `total` counts, or while it is 0, those `not_checked` counts.
     pub drill_down: DrillDown,
 }
 
@@ -4794,7 +4795,7 @@ pub struct A2aDashboardSummary {
     pub blocked: i64,
     /// The calls `blocked` counts; absent when there are none.
     pub blocked_drill_down: Option<DrillDown>,
-    /// Calls carrying at least one inline-guardrail finding (either direction).
+    /// Calls in which a detector of the guardrail found something (either direction).
     pub guardrail_flagged: i64,
     /// Streamed calls (`SendStreamingMessage` / `SubscribeToTask`).
     pub streamed: i64,

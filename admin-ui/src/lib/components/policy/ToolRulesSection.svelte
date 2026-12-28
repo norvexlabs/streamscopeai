@@ -428,7 +428,7 @@
                   <TagBadge color="amber" class="uppercase"
                     title={observing ? 'Observing: recorded as Would ask user, nobody is asked' : 'The user approves the call in their own client before it runs'}>{observing ? 'ask · observed' : 'ask'}</TagBadge>
                 {:else if rule.action?.kind === 'replace' && observing}
-                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--tag-violet-text) border border-(--tag-violet-mark)/30" title="Observing: recorded as Not applied, the call keeps its arguments">replace · observed</span>
+                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--tag-violet-text) border border-(--tag-violet-mark)/30" title="Observing: recorded as Would change, the call keeps its arguments">replace · observed</span>
                 {:else if rule.action?.kind === 'replace'}
                   <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--tag-violet-text) bg-(--tag-violet-bg)">replace</span>
                 {:else if rule.action?.kind === 'substitute'}

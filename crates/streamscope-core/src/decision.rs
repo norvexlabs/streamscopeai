@@ -32,81 +32,114 @@ pub const LEVELS: std::ops::RangeInclusive<usize> = 2..=10;
 pub const MAX_WORDING_CHARS: usize = 2000;
 
 /// One answer a model can choose.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChoiceOption {
     pub name: String,
     /// What the option means, for the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// This answer is a problem, from this probability: over 0, up to 1. Absent:
+    /// it is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem_from: Option<f32>,
 }
 
-/// How a question is answered, and which answers count as a finding. The
-/// probability used is the sum over those that count.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+/// One step of a scale.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScoreLevel {
+    pub text: String,
+    /// This answer is a problem, from this probability: over 0, up to 1. Absent:
+    /// it is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem_from: Option<f32>,
+}
+
+/// How a question is answered, and from which probability each answer is a
+/// problem. Each has its own limit: nothing is added up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Answers {
-    /// Yes or no; yes counts.
-    Noul,
+    /// Yes or no; yes is the problem.
+    Noul {
+        /// The probability of yes from which it is one: over 0, up to 1.
+        problem_from: f32,
+    },
     /// One of several options.
     Choice {
-        /// 2 to 26, in the order the model reads them.
+        /// 2 to 26, in the order the model reads them. At least one is a problem,
+        /// and at least one is not.
         options: Vec<ChoiceOption>,
-        /// The names of the options that count: at least one, and not all.
-        counts: Vec<String>,
     },
     /// One of several ordered levels.
     Score {
-        /// 2 to 10; the first is level 0.
-        levels: Vec<String>,
-        /// The levels that count, by their place from 0: at least one, and not
-        /// all. They need not be the highest.
-        counts: Vec<u32>,
+        /// 2 to 10, in order. At least one is a problem, and at least one is not.
+        /// They need not be the highest.
+        levels: Vec<ScoreLevel>,
     },
+}
+
+/// What `criteria` holds for a yes/no question.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct YesNo {
+    problem_from: f32,
+}
+
+/// Whether a probability can be one from which an answer is a problem. No 0:
+/// every text would be one.
+fn is_limit(from: f32) -> bool {
+    from > 0.0 && from <= 1.0
 }
 
 impl Answers {
     /// The name it is stored and sent under.
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::Noul => "noul",
+            Self::Noul { .. } => "noul",
             Self::Choice { .. } => "choice",
             Self::Score { .. } => "score",
         }
     }
 
-    /// What `criteria` holds, an array: the order is part of the question.
-    pub fn criteria(&self) -> Option<Value> {
-        match self {
-            Self::Noul => None,
-            Self::Choice { options, .. } => serde_json::to_value(options).ok(),
-            Self::Score { levels, .. } => serde_json::to_value(levels).ok(),
-        }
+    /// What is stored of it beside its kind. An array where the order is part of
+    /// the question.
+    pub fn criteria(&self) -> Value {
+        let written = match self {
+            Self::Noul { problem_from } => serde_json::to_string(&YesNo { problem_from: *problem_from }),
+            Self::Choice { options } => serde_json::to_string(options),
+            Self::Score { levels } => serde_json::to_string(levels),
+        };
+        // Through its text, so that a limit is stored as it was typed: an f32
+        // widened as it is reads 0.30000001192092896 for 0.3. Texts and finite
+        // numbers under string keys: nothing here can fail.
+        written.ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
     }
 
-    pub fn counts(&self) -> Option<Value> {
-        match self {
-            Self::Noul => None,
-            Self::Choice { counts, .. } => serde_json::to_value(counts).ok(),
-            Self::Score { counts, .. } => serde_json::to_value(counts).ok(),
-        }
-    }
-
-    /// The answers stored under these three columns; `None` when they are not
-    /// ones this build knows.
-    pub fn stored(kind: &str, criteria: Option<&Value>, counts: Option<&Value>) -> Option<Self> {
+    /// The answers stored under these two columns; `None` when they are not ones
+    /// this build knows.
+    pub fn stored(kind: &str, criteria: &Value) -> Option<Self> {
         match kind {
-            "noul" => (criteria.is_none() && counts.is_none()).then_some(Self::Noul),
-            "choice" => Some(Self::Choice {
-                options: Vec::deserialize(criteria?).ok()?,
-                counts: Vec::deserialize(counts?).ok()?,
-            }),
-            "score" => Some(Self::Score {
-                levels: Vec::deserialize(criteria?).ok()?,
-                counts: Vec::deserialize(counts?).ok()?,
-            }),
+            "noul" => YesNo::deserialize(criteria).ok().map(|YesNo { problem_from }| Self::Noul { problem_from }),
+            "choice" => Vec::deserialize(criteria).ok().map(|options| Self::Choice { options }),
+            "score" => Vec::deserialize(criteria).ok().map(|levels| Self::Score { levels }),
             _ => None,
         }
+    }
+
+    /// Each answer as a server names it, its words, and from where it is a problem.
+    fn each(&self) -> Vec<(String, &str, Option<f32>)> {
+        match self {
+            Self::Noul { problem_from } => vec![("yes".to_string(), "yes", Some(*problem_from))],
+            Self::Choice { options } => options.iter().map(|o| (o.name.clone(), o.name.as_str(), o.problem_from)).collect(),
+            Self::Score { levels } => levels.iter().enumerate().map(|(at, l)| (at.to_string(), l.text.as_str(), l.problem_from)).collect(),
+        }
+    }
+
+    /// The words of the answer a server calls `name`, and from where it is a problem.
+    pub fn named(&self, name: &str) -> Option<(String, Option<f32>)> {
+        self.each().into_iter().find(|(wire, ..)| wire == name).map(|(_, words, from)| (words.to_string(), from))
     }
 
     /// Whether a model can be asked for them, as `instructions` words it.
@@ -114,53 +147,45 @@ impl Answers {
         if instructions.trim().is_empty() {
             return Err("the question has no instructions");
         }
+        let each = self.each();
+        if !each.iter().filter_map(|(.., from)| *from).all(is_limit) {
+            return Err("problem_from must be over 0 and at most 1");
+        }
         let mut chars = instructions.chars().count();
         match self {
-            Self::Noul => {}
-            Self::Choice { options, counts } => {
+            Self::Noul { .. } => {}
+            Self::Choice { options } => {
                 if !OPTIONS.contains(&options.len()) {
                     return Err("a choice has 2 to 26 options");
                 }
-                let names: HashSet<&str> = options.iter().map(|o| o.name.trim()).collect();
-                if names.len() != options.len() || names.contains("") {
-                    return Err("each option needs a name of its own");
-                }
-                let counted: HashSet<&String> = counts.iter().collect();
-                if counted.len() != counts.len() || !counts.iter().all(|c| options.iter().any(|o| o.name == *c)) {
-                    return Err("the options that count must be options of the question, each once");
-                }
-                if counts.is_empty() || counts.len() == options.len() {
-                    return Err("at least one option must count, and at least one must not");
-                }
                 chars += options.iter().map(|o| o.name.chars().count() + o.description.as_ref().map_or(0, |d| d.chars().count())).sum::<usize>();
             }
-            Self::Score { levels, counts } => {
+            Self::Score { levels } => {
                 if !LEVELS.contains(&levels.len()) {
                     return Err("a score has 2 to 10 levels");
                 }
-                let texts: HashSet<&str> = levels.iter().map(|l| l.trim()).collect();
-                if texts.len() != levels.len() || texts.contains("") {
-                    return Err("each level needs a text of its own");
-                }
-                let counted: HashSet<&u32> = counts.iter().collect();
-                if counted.len() != counts.len() || !counts.iter().all(|c| usize::try_from(*c).is_ok_and(|c| c < levels.len())) {
-                    return Err("the levels that count must be levels of the question, each once");
-                }
-                if counts.is_empty() || counts.len() == levels.len() {
-                    return Err("at least one level must count, and at least one must not");
-                }
-                chars += levels.iter().map(|l| l.chars().count()).sum::<usize>();
+                chars += levels.iter().map(|l| l.text.chars().count()).sum::<usize>();
+            }
+        }
+        if !matches!(self, Self::Noul { .. }) {
+            let words: HashSet<&str> = each.iter().map(|(_, words, _)| words.trim()).collect();
+            if words.len() != each.len() || words.contains("") {
+                return Err("each answer needs a text of its own");
+            }
+            let problems = each.iter().filter(|(.., from)| from.is_some()).count();
+            if problems == 0 || problems == each.len() {
+                return Err("at least one answer must be a problem, and at least one must not");
             }
         }
         if chars > MAX_WORDING_CHARS {
-            return Err("the question is longer than 2,000 characters, its options or levels included");
+            return Err("the question is longer than 2,000 characters, its answers included");
         }
         Ok(())
     }
 }
 
-/// What a model is asked, and which answers count.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a model is asked, and which answers are a problem.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Wording {
     pub instructions: String,
     pub answers: Answers,
@@ -169,17 +194,40 @@ pub struct Wording {
 impl Wording {
     /// The question of these stored parts; `None` when its form is not one this
     /// build knows.
-    pub fn stored(kind: &str, instructions: &str, criteria: Option<&Value>, counts: Option<&Value>) -> Option<Self> {
-        Some(Self { instructions: instructions.to_string(), answers: Answers::stored(kind, criteria, counts)? })
+    pub fn stored(kind: &str, instructions: &str, criteria: &Value) -> Option<Self> {
+        Some(Self { instructions: instructions.to_string(), answers: Answers::stored(kind, criteria)? })
     }
 
-    /// Of all that is asked: another wording is another question.
+    /// Of what is asked and of which answers are a problem: another wording is
+    /// another question. The limits are not in it: with others, the probabilities
+    /// of a text are the same.
     pub fn digest(&self) -> [u8; 32] {
-        let json = |v: Option<Value>| v.map(|v| v.to_string()).unwrap_or_default();
+        let texts = |v: Value| if v.is_null() { String::new() } else { v.to_string() };
+        let (criteria, problems) = match &self.answers {
+            Answers::Noul { .. } => (Value::Null, Value::Null),
+            Answers::Choice { options } => (
+                options.iter().map(|o| ChoiceOption { problem_from: None, ..o.clone() }).map(|o| serde_json::json!(o)).collect(),
+                options.iter().filter(|o| o.problem_from.is_some()).map(|o| Value::from(o.name.as_str())).collect(),
+            ),
+            Answers::Score { levels } => (
+                levels.iter().map(|l| Value::from(l.text.as_str())).collect(),
+                levels.iter().enumerate().filter(|(_, l)| l.problem_from.is_some()).map(|(at, _)| Value::from(at)).collect(),
+            ),
+        };
         let mut h = Sha256::new();
-        for part in [self.answers.kind().to_string(), self.instructions.clone(), json(self.answers.criteria()), json(self.answers.counts())] {
+        for part in [self.answers.kind().to_string(), self.instructions.clone(), texts(criteria), texts(problems)] {
             h.update((part.len() as u64).to_le_bytes());
             h.update(part.as_bytes());
+        }
+        h.finalize().into()
+    }
+
+    /// Of everything that decides what is said of a text: the limits too.
+    pub(crate) fn decides(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(self.digest());
+        for (.., from) in self.answers.each() {
+            h.update(from.unwrap_or_default().to_le_bytes());
         }
         h.finalize().into()
     }
@@ -226,9 +274,9 @@ impl Serialize for Worded<'_> {
         map.serialize_entry("type", self.0.answers.kind())?;
         map.serialize_entry("instructions", &self.0.instructions)?;
         match &self.0.answers {
-            Answers::Noul => {}
-            Answers::Choice { options, .. } => map.serialize_entry("criteria", &Options(options))?,
-            Answers::Score { levels, .. } => map.serialize_entry("criteria", levels)?,
+            Answers::Noul { .. } => {}
+            Answers::Choice { options } => map.serialize_entry("criteria", &Options(options))?,
+            Answers::Score { levels } => map.serialize_entry("criteria", &levels.iter().map(|l| l.text.as_str()).collect::<Vec<_>>())?,
         }
         map.end()
     }
@@ -249,36 +297,58 @@ impl Serialize for Options<'_> {
 }
 
 /// The probability of each answer `question` has, by name (a yes/no question's
-/// "yes" alone), and whether it counts: from the `answer` a server gave and what
-/// it says beside it (`diagnostics`); `None` when that is no answer.
-fn shares(question: &Wording, answer: &Value, diagnostics: Option<&Value>) -> Option<Vec<(String, f64, bool)>> {
+/// "yes" alone): from the `answer` a server gave and what it says beside it
+/// (`diagnostics`); `None` when that is no answer.
+fn shares(question: &Wording, answer: &Value, diagnostics: Option<&Value>) -> Option<Vec<(String, f32)>> {
     let share = |v: &Value| v.as_f64().filter(|p| (0.0..=1.0).contains(p));
     if diagnostics.and_then(|d| d.get("label_mass")).is_some_and(|mass| !mass.as_f64().is_some_and(|m| m >= LEAST_LABEL_MASS)) {
         return None;
     }
-    // Every one the question has: one left out could be the one that counts.
-    let each = |of: Vec<(String, bool)>| -> Option<Vec<(String, f64, bool)>> {
-        let given = answer.get("probabilities")?.as_object()?;
-        let all: Vec<_> = of.into_iter().map(|(name, counts)| Some((share(given.get(&name)?)?, name, counts))).collect::<Option<_>>()?;
-        let sum: f64 = all.iter().map(|(p, ..)| p).sum();
-        ((sum - 1.0).abs() <= SUM_TOLERANCE).then(|| all.into_iter().map(|(p, name, counts)| (name, p, counts)).collect())
-    };
-    match &question.answers {
-        Answers::Noul => Some(vec![("yes".to_string(), share(answer.get("noul")?)?, true)]),
-        Answers::Choice { options, counts } => each(options.iter().map(|o| (o.name.clone(), counts.contains(&o.name))).collect()),
-        Answers::Score { levels, counts } => {
-            let counts = |level: usize| counts.iter().any(|c| usize::try_from(*c) == Ok(level));
-            each((0..levels.len()).map(|level| (level.to_string(), counts(level))).collect())
-        }
+    #[expect(clippy::cast_possible_truncation)]
+    let single = |p: f64| p as f32;
+    if matches!(question.answers, Answers::Noul { .. }) {
+        return Some(vec![("yes".to_string(), single(share(answer.get("noul")?)?))]);
+    }
+    // Every one the question has: one left out could be the problem.
+    let given = answer.get("probabilities")?.as_object()?;
+    let all: Vec<_> =
+        question.answers.each().into_iter().map(|(name, ..)| share(given.get(&name)?).map(|p| (name, p))).collect::<Option<_>>()?;
+    let sum: f64 = all.iter().map(|(_, p)| p).sum();
+    ((sum - 1.0).abs() <= SUM_TOLERANCE).then(|| all.into_iter().map(|(name, p)| (name, single(p))).collect())
+}
+
+/// The answer that decides what is said of a text: of those that are a problem,
+/// the one that comes nearest to its own limit, or goes furthest past it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decisive {
+    /// Its words: an option's name, a level's text, "yes".
+    pub answer: String,
+    pub probability: f32,
+    /// The limit it is held against.
+    pub problem_from: f32,
+}
+
+impl Decisive {
+    /// INVARIANT: a problem is found when one answer reaches its own limit, and
+    /// only then. No sum of several is ever compared.
+    pub fn is_problem(&self) -> bool {
+        self.probability >= self.problem_from
+    }
+
+    /// Whether this says more of a problem than `other`.
+    pub fn outweighs(&self, other: &Self) -> bool {
+        let weight = |d: &Self| (d.is_problem(), d.probability / d.problem_from);
+        weight(self) > weight(other)
     }
 }
 
-/// The probability that `question` is answered by what counts; `None` when
-/// [`shares`] reads no answer.
-fn probability(question: &Wording, answer: &Value, diagnostics: Option<&Value>) -> Option<f32> {
-    let counted: f64 = shares(question, answer, diagnostics)?.iter().filter(|(.., counts)| *counts).map(|(_, p, _)| p).sum();
-    #[expect(clippy::cast_possible_truncation)]
-    Some(counted.clamp(0.0, 1.0) as f32)
+/// What decides among the probabilities of a question's answers.
+fn decisive(question: &Wording, shares: &[(String, f32)]) -> Option<Decisive> {
+    let each = question.answers.each();
+    let problems = each.iter().zip(shares).filter_map(|((_, words, from), (_, p))| {
+        from.map(|problem_from| Decisive { answer: words.to_string(), probability: *p, problem_from })
+    });
+    problems.reduce(|most, next| if next.outweighs(&most) { next } else { most })
 }
 
 /// Why one question of an answered call has no probability.
@@ -290,8 +360,10 @@ pub(crate) enum Unanswered {
     Missing,
 }
 
-/// The probability of each question in a whole answer.
-fn answers<'a>(answer: &Value, asked: impl Iterator<Item = &'a Wording>) -> Vec<Result<f32, Unanswered>> {
+/// What each question is answered in a whole answer: the probabilities.
+type Shares = Vec<(String, f32)>;
+
+fn answers<'a>(answer: &Value, asked: impl Iterator<Item = &'a Wording>) -> Vec<Result<Shares, Unanswered>> {
     let of = |member: &str, id: &str| answer.get(member).and_then(|m| m.get(id)).cloned();
     asked
         .enumerate()
@@ -301,7 +373,7 @@ fn answers<'a>(answer: &Value, asked: impl Iterator<Item = &'a Wording>) -> Vec<
             if given.get("error").and_then(Value::as_str) == Some("max_length_exceeded") {
                 return Err(Unanswered::TooLong);
             }
-            probability(question, &given, of("diagnostics", &id).as_ref()).ok_or(Unanswered::Missing)
+            shares(question, &given, of("diagnostics", &id).as_ref()).ok_or(Unanswered::Missing)
         })
         .collect()
 }
@@ -322,9 +394,9 @@ pub(crate) fn read_answer(body: &[u8], questions: &[&Wording]) -> Result<Vec<Res
 pub(crate) struct Answered {
     /// The name it gives itself. It proves nothing of its weights.
     pub model: Option<String>,
-    /// For each question, in order, the probability that what counts is the
-    /// answer, or why there is none.
-    pub probabilities: Vec<Result<f32, Unanswered>>,
+    /// For each question, in order, the probability of each of its answers, or why
+    /// there is none.
+    shares: Vec<Result<Shares, Unanswered>>,
     /// The answer as it came.
     whole: Value,
 }
@@ -354,24 +426,21 @@ impl Answered {
             .map_err(|e| NoAnswer::Unreadable(format!("not a decision model's answer (line {}, column {})", e.line(), e.column())))?;
         Ok(Self {
             model: whole.get("model").and_then(Value::as_str).map(str::to_string),
-            probabilities: answers(&whole, questions.iter().copied()),
+            shares: answers(&whole, questions.iter().copied()),
             whole,
         })
     }
 
     /// The answer to the question asked in place `at`.
     fn reading(&self, at: usize, question: &Wording) -> Result<Reading, NoReading> {
-        let probability = match self.probabilities.get(at) {
-            Some(Ok(p)) => *p,
+        let each = match self.shares.get(at) {
+            Some(Ok(shares)) => shares.clone(),
             Some(Err(Unanswered::TooLong)) => return Err(NoReading::TooLong),
             Some(Err(Unanswered::Missing)) | None => return Err(NoReading::Missing),
         };
-        let of = |member: &str| self.whole.get(member).and_then(|m| m.get(wire_id(at)));
-        let each = of("answers").and_then(|answer| shares(question, answer, of("diagnostics"))).unwrap_or_default();
-        #[expect(clippy::cast_possible_truncation)]
-        let each = each.into_iter().map(|(name, p, _)| (name, p as f32)).collect();
+        let decisive = decisive(question, &each).ok_or(NoReading::Missing)?;
         let input_tokens = self.whole.get("usage").and_then(|u| u.get("input_tokens")).and_then(Value::as_i64).filter(|n| *n >= 0);
-        Ok(Reading { probability, each, model: self.model.clone(), input_tokens })
+        Ok(Reading { decisive, each, model: self.model.clone(), input_tokens })
     }
 }
 
@@ -395,8 +464,8 @@ pub(crate) fn refusal(status: u16, body: &[u8]) -> NoAnswer {
 /// What a model answered to one question about one whole text.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reading {
-    /// The probability of the answers that count.
-    pub probability: f32,
+    /// The answer that decides.
+    pub decisive: Decisive,
     /// The probability of each answer, by name: an option's own, a level's place
     /// from 0, "yes" alone for a yes/no question.
     pub each: Vec<(String, f32)>,
@@ -450,89 +519,93 @@ mod tests {
         Wording { instructions: instructions.into(), answers }
     }
 
+    const YES: Answers = Answers::Noul { problem_from: 0.5 };
+
     fn noul(instructions: &str) -> Wording {
-        worded(instructions, Answers::Noul)
+        worded(instructions, YES)
     }
 
-    fn choice(options: &[&str], counts: &[&str]) -> Wording {
-        let options = options.iter().map(|o| option(o)).collect();
-        worded("What is the tone?", Answers::Choice { options, counts: counts.iter().map(|c| c.to_string()).collect() })
+    fn choice(options: &[&str], problems: &[(&str, f32)]) -> Wording {
+        let from = |o: &str| problems.iter().find(|(name, _)| *name == o).map(|(_, from)| *from);
+        worded("What is the tone?", Answers::Choice { options: options.iter().map(|o| option(o, from(o))).collect() })
     }
 
-    fn score(count: usize, counts: &[u32]) -> Wording {
-        worded("How urgent is this?", levels(count, counts))
+    fn score(count: usize, problems: &[(usize, f32)]) -> Wording {
+        worded("How urgent is this?", levels(count, problems))
     }
 
     fn close(a: Option<f32>, b: f32) -> bool {
         a.is_some_and(|a| (a - b).abs() < 1e-5)
     }
 
-    fn option(name: &str) -> ChoiceOption {
-        ChoiceOption { name: name.into(), description: None }
+    fn option(name: &str, problem_from: Option<f32>) -> ChoiceOption {
+        ChoiceOption { name: name.into(), description: None, problem_from }
     }
 
-    fn options(options: usize, counts: &[&str]) -> Answers {
-        Answers::Choice {
-            options: (0..options).map(|i| option(&format!("o{i}"))).collect(),
-            counts: counts.iter().map(|c| c.to_string()).collect(),
-        }
+    fn options(options: usize, problems: &[usize]) -> Answers {
+        Answers::Choice { options: (0..options).map(|i| option(&format!("o{i}"), problems.contains(&i).then_some(0.5))).collect() }
     }
 
-    fn levels(levels: usize, counts: &[u32]) -> Answers {
-        Answers::Score { levels: (0..levels).map(|i| format!("level {i}")).collect(), counts: counts.to_vec() }
+    fn levels(levels: usize, problems: &[(usize, f32)]) -> Answers {
+        let from = |i: usize| problems.iter().find(|(at, _)| *at == i).map(|(_, from)| *from);
+        Answers::Score { levels: (0..levels).map(|i| ScoreLevel { text: format!("level {i}"), problem_from: from(i) }).collect() }
+    }
+
+    /// What decides in one answer to one question.
+    fn decided(question: &Wording, answer: &Value) -> Option<Decisive> {
+        decisive(question, &shares(question, answer, None)?)
     }
 
     #[test]
     fn each_limit_is_held_on_both_sides() {
         let ok = |a: &Answers| a.check("Is it?").is_ok();
+        let named = |a: &str, b: &str| Answers::Choice { options: vec![option(a, Some(0.5)), option(b, None)] };
         for (answers, good) in [
-            (options(1, &["o0"]), false),
-            (options(2, &["o0"]), true),
-            (options(26, &["o0"]), true),
-            (options(27, &["o0"]), false),
-            (levels(1, &[0]), false),
-            (levels(2, &[0]), true),
-            (levels(10, &[0]), true),
-            (levels(11, &[0]), false),
-            (levels(3, &[2]), true),
-            (levels(3, &[3]), false),
-            // None counts, all count, one twice, one that is no answer.
+            (options(1, &[0]), false),
+            (options(2, &[0]), true),
+            (options(26, &[0]), true),
+            (options(27, &[0]), false),
+            (levels(1, &[(0, 0.5)]), false),
+            (levels(2, &[(0, 0.5)]), true),
+            (levels(10, &[(0, 0.5)]), true),
+            (levels(11, &[(0, 0.5)]), false),
+            // None is a problem, all are.
             (options(2, &[]), false),
-            (options(2, &["o0", "o1"]), false),
-            (options(3, &["o0", "o0"]), false),
-            (options(3, &["other"]), false),
+            (options(2, &[0, 1]), false),
             (levels(2, &[]), false),
-            (levels(2, &[0, 1]), false),
-            (levels(3, &[1, 1]), false),
-            (Answers::Choice { options: vec![option("a"), option("a ")], counts: vec!["a".into()] }, false),
-            (Answers::Choice { options: vec![option("a"), option(" ")], counts: vec!["a".into()] }, false),
-            (Answers::Score { levels: vec!["x".into(), "x".into()], counts: vec![0] }, false),
+            (levels(2, &[(0, 0.5), (1, 0.5)]), false),
+            (named("a", "a "), false),
+            (named("a", " "), false),
+            (named("a", "b"), true),
         ] {
             assert_eq!(ok(&answers), good, "{answers:?}");
         }
-        let most = |n: usize| Answers::Noul.check(&"é".repeat(n)).is_ok();
+        for (from, good) in [(0.0, false), (0.01, true), (1.0, true), (1.01, false), (-0.1, false), (f32::NAN, false)] {
+            assert_eq!(ok(&Answers::Noul { problem_from: from }), good, "{from}");
+            assert_eq!(ok(&levels(3, &[(0, 0.5), (1, from)])), good, "each of them: {from}");
+        }
+        let most = |n: usize| YES.check(&"é".repeat(n)).is_ok();
         assert!(most(MAX_WORDING_CHARS) && !most(MAX_WORDING_CHARS + 1) && !most(0));
         let described = |n: usize| Answers::Choice {
-            options: vec![ChoiceOption { name: "a".into(), description: Some("d".repeat(n)) }, option("b")],
-            counts: vec!["a".into()],
+            options: vec![ChoiceOption { description: Some("d".repeat(n)), ..option("a", Some(0.5)) }, option("b", None)],
         };
         assert!(described(MAX_WORDING_CHARS - 3).check("q").is_ok() && described(MAX_WORDING_CHARS - 2).check("q").is_err());
     }
 
     #[test]
     fn a_question_survives_its_columns() {
-        for answers in [Answers::Noul, options(3, &["o1"]), levels(3, &[0, 1])] {
-            let (criteria, counts) = (answers.criteria(), answers.counts());
-            assert_eq!(Answers::stored(answers.kind(), criteria.as_ref(), counts.as_ref()), Some(answers));
+        for answers in [YES, Answers::Noul { problem_from: 0.85 }, options(3, &[1]), levels(3, &[(0, 0.3), (1, 0.7)])] {
+            assert_eq!(Answers::stored(answers.kind(), &answers.criteria()), Some(answers));
         }
-        for (kind, criteria, counts) in [
-            ("box", None, None),
-            ("noul", Some(json!([])), None),
-            ("choice", None, Some(json!(["a"]))),
-            ("choice", Some(json!({ "a": null })), Some(json!(["a"]))),
-            ("score", Some(json!(["x", "y"])), Some(json!([-1]))),
+        for (kind, criteria) in [
+            ("box", Value::Null),
+            ("noul", Value::Null),
+            ("noul", json!([])),
+            ("choice", Value::Null),
+            ("choice", json!({ "a": null })),
+            ("score", json!(["x", "y"])),
         ] {
-            assert_eq!(Answers::stored(kind, criteria.as_ref(), counts.as_ref()), None, "{kind}");
+            assert_eq!(Answers::stored(kind, &criteria), None, "{kind}");
         }
     }
 
@@ -540,57 +613,111 @@ mod tests {
     fn another_wording_is_another_question() {
         let digest = |instructions: &str, answers| worded(instructions, answers).digest();
         let all = [
-            digest("Is it?", Answers::Noul),
-            digest("Is it so?", Answers::Noul),
-            digest("Is it?", options(3, &["o1"])),
-            digest("Is it?", options(3, &["o2"])),
-            digest("Is it?", options(4, &["o1"])),
-            digest("Is it?", levels(3, &[1])),
+            digest("Is it?", YES),
+            digest("Is it so?", YES),
+            digest("Is it?", options(3, &[1])),
+            digest("Is it?", options(3, &[2])),
+            digest("Is it?", options(4, &[1])),
+            digest("Is it?", levels(3, &[(1, 0.5)])),
         ];
         assert_eq!(all.iter().collect::<HashSet<_>>().len(), all.len());
-        assert_eq!(digest("Is it?", Answers::Noul), all[0]);
+        // With another limit the probabilities are the same, and what is said is not.
+        for (one, other) in [(YES, Answers::Noul { problem_from: 0.9 }), (levels(3, &[(1, 0.5)]), levels(3, &[(1, 0.6)]))] {
+            let (one, other) = (worded("Is it?", one), worded("Is it?", other));
+            assert_eq!(one.digest(), other.digest());
+            assert_ne!(one.decides(), other.decides());
+        }
     }
 
-    /// Which levels count is a list: the lowest can be the one that does, alone,
-    /// and one in the middle.
+    /// The digest an answer is stored under: another one for the same question
+    /// would part its history in two.
     #[test]
-    fn a_low_level_can_count_alone() {
+    fn the_digest_of_a_question_does_not_change() {
+        let of = |parts: [&str; 4]| -> [u8; 32] {
+            let mut h = Sha256::new();
+            for part in parts {
+                h.update((part.len() as u64).to_le_bytes());
+                h.update(part);
+            }
+            h.finalize().into()
+        };
+        assert_eq!(noul("Is it?").digest(), of(["noul", "Is it?", "", ""]));
+        assert_eq!(score(2, &[(1, 0.5)]).digest(), of(["score", "How urgent is this?", r#"["level 0","level 1"]"#, "[1]"]));
+        assert_eq!(choice(&["a", "b"], &[("a", 0.5)]).digest(), of(["choice", "What is the tone?", r#"[{"name":"a"},{"name":"b"}]"#, r#"["a"]"#]));
+    }
+
+    /// Each answer is held against its own limit, and nothing is added up.
+    #[test]
+    fn one_answer_that_reaches_its_own_limit_is_enough() {
+        let about = choice(&["billing", "legal", "medical"], &[("legal", 0.45), ("medical", 0.4)]);
+        let given = |billing: f64, legal: f64, medical: f64| {
+            let answer = json!({ "probabilities": { "billing": billing, "legal": legal, "medical": medical } });
+            let of = decided(&about, &answer).unwrap();
+            (of.answer.clone(), of.is_problem())
+        };
+        for (shares, answer, problem) in [
+            ((0.4, 0.5, 0.1), "legal", true),
+            ((0.35, 0.2, 0.45), "medical", true),
+            // On the limit, and just under it.
+            ((0.55, 0.45, 0.0), "legal", true),
+            ((0.56, 0.44, 0.0), "legal", false),
+            // Together they are most of it, and neither reaches its own.
+            ((0.2, 0.42, 0.38), "medical", false),
+            // Both do: the one furthest past its limit is named.
+            ((0.0, 0.52, 0.48), "medical", true),
+            ((1.0, 0.0, 0.0), "legal", false),
+        ] {
+            assert_eq!(given(shares.0, shares.1, shares.2), (answer.to_string(), problem), "{shares:?}");
+        }
+    }
+
+    /// The lowest level can be the problem, alone, and one in the middle. It is
+    /// named by its text.
+    #[test]
+    fn any_level_can_be_the_problem() {
         let answer = json!({ "score": 1.7, "probabilities": { "0": 0.1, "1": 0.2, "2": 0.7 } });
-        for (counts, p) in [(vec![0], 0.1), (vec![1], 0.2), (vec![2], 0.7), (vec![0, 2], 0.8), (vec![1, 0], 0.3)] {
-            assert!(close(probability(&score(3, &counts), &answer, None), p), "{counts:?}");
+        for (at, p) in [(0, 0.1), (1, 0.2), (2, 0.7)] {
+            let of = decided(&score(3, &[(at, 0.5)]), &answer).unwrap();
+            assert!(close(Some(of.probability), p) && of.answer == format!("level {at}"), "{of:?}");
         }
     }
 
     /// An option keeps its place, which an object's order is.
     #[test]
     fn what_is_asked_is_written_in_its_own_order() {
-        let tone = choice(&["zeal", "anger"], &["anger"]);
+        let tone = choice(&["zeal", "anger"], &[("anger", 0.5)]);
         let written = serde_json::to_string(&Body { model: None, state: "x", questions: Questions(&[&tone]) }).unwrap();
         assert!(written.find("zeal") < written.find("anger"), "{written}");
         assert!(!written.contains("model"), "{written}");
+        let how = score(2, &[(1, 0.5)]);
+        let written = serde_json::to_value(Body { model: None, state: "x", questions: Questions(&[&tone, &how, &noul("Is it?")]) }).unwrap();
+        // The limits are the gateway's own: a server is not told them.
+        assert_eq!(written["questions"], json!({
+            "q0": { "type": "choice", "instructions": "What is the tone?", "criteria": { "zeal": null, "anger": null } },
+            "q1": { "type": "score", "instructions": "How urgent is this?", "criteria": ["level 0", "level 1"] },
+            "q2": { "type": "noul", "instructions": "Is it?" },
+        }));
     }
 
     /// The published examples of the protocol, field for field.
     #[test]
     fn the_answers_of_the_reference_are_read() {
+        let p = |question: &Wording, answer: &Value| decided(question, answer).map(|of| of.probability);
         let yes = json!({ "type": "noul", "noul": 0.98 });
-        assert!(close(probability(&noul("Is this message about billing?"), &yes, None), 0.98));
+        assert!(close(p(&noul("Is this message about billing?"), &yes), 0.98));
 
         let tone = json!({
             "type": "choice", "choice": "calm", "confidence": 0.7,
             "probabilities": { "angry": 0.15, "calm": 0.8, "excited": 0.05 },
         });
-        assert!(close(probability(&choice(&["angry", "calm", "excited"], &["angry"]), &tone, None), 0.15));
-        assert!(close(probability(&choice(&["angry", "calm", "excited"], &["angry", "excited"]), &tone, None), 0.2));
+        assert!(close(p(&choice(&["angry", "calm", "excited"], &[("angry", 0.5)]), &tone), 0.15));
 
         let urgent = json!({
             "type": "score", "score": 1.7, "confidence": 0.55,
             "legend": { "0": "Can wait", "1": "Needs attention this week", "2": "Needs attention today" },
             "probabilities": { "0": 0.1, "1": 0.1, "2": 0.8 },
         });
-        assert!(close(probability(&score(3, &[2]), &urgent, None), 0.8));
-        // The worst level may be the lowest.
-        assert!(close(probability(&score(3, &[0, 1]), &urgent, None), 0.2));
+        assert!(close(p(&score(3, &[(2, 0.5)]), &urgent), 0.8));
     }
 
     /// Another server of the same path says more, beside the answers.
@@ -605,9 +732,10 @@ mod tests {
             },
             "diagnostics": { "q0": { "label_mass": mass, "argmax_is_label": true }, "q1": { "label_mass": 0.93 } },
         });
-        let asked = [choice(&["billing", "shipping", "security"], &["billing"]), noul("Is it urgent?")];
+        let asked = [choice(&["billing", "shipping", "security"], &[("billing", 0.5)]), noul("Is it urgent?")];
         let read = |mass| answers(&body(mass), asked.iter());
-        assert!(close(read(0.93)[0].ok(), 0.97) && close(read(0.93)[1].ok(), 0.02));
+        let first = |read: &Result<Shares, Unanswered>| read.as_ref().ok().map(|shares| shares[0].1);
+        assert!(close(first(&read(0.93)[0]), 0.97) && close(first(&read(0.93)[1]), 0.02));
         assert!(read(LEAST_LABEL_MASS)[0].is_ok());
         assert!(read(0.49)[0] == Err(Unanswered::Missing) && read(0.49)[1].is_ok(), "one question's mass is its own");
     }
@@ -621,31 +749,31 @@ mod tests {
 
     #[test]
     fn what_is_no_answer_is_not_read() {
-        let (yes, tone) = (noul("Is it?"), choice(&["a", "b"], &["a"]));
+        let (yes, tone) = (noul("Is it?"), choice(&["a", "b"], &[("a", 0.5)]));
         for bad in [json!({}), json!(null), json!({ "noul": null }), json!({ "noul": "0.9" }), json!({ "noul": 1.01 }), json!({ "noul": -0.01 }),
                     json!({ "confidence": 0.9 }), json!({ "score": 0.9 })] {
-            assert_eq!(probability(&yes, &bad, None), None, "{bad}");
+            assert_eq!(shares(&yes, &bad, None), None, "{bad}");
         }
         for bad in [json!({ "a": 1.0 }), json!({ "b": 1.0 }), json!({ "a": 0.0, "b": 0.0 }), json!({ "a": 0.5, "b": 0.47 }), json!({ "a": 0.6, "b": 0.43 }),
                     json!({ "a": 1.2, "b": -0.2 }), json!({ "a": "1", "b": 0 }), json!([0.5, 0.5]), json!({ "a": 0.3, "b": 0.3, "c": 0.4 })] {
-            assert_eq!(probability(&tone, &json!({ "probabilities": bad, "choice": "a", "confidence": 1.0 }), None), None, "{bad}");
+            assert_eq!(shares(&tone, &json!({ "probabilities": bad, "choice": "a", "confidence": 1.0 }), None), None, "{bad}");
         }
         for good in [json!({ "a": 0.5, "b": 0.485 }), json!({ "a": 0.6, "b": 0.415 }), json!({ "a": 1, "b": 0 })] {
-            assert!(probability(&tone, &json!({ "probabilities": good }), None).is_some(), "{good}");
+            assert!(shares(&tone, &json!({ "probabilities": good }), None).is_some(), "{good}");
         }
     }
 
-    /// Each answer's own share is told, not only the sum of those that count.
+    /// Each answer's own share is told, not only the one that decides.
     #[test]
     fn a_whole_reading_names_every_answer() {
-        let question = score(3, &[0, 1]);
+        let question = score(3, &[(0, 0.5), (1, 0.5)]);
         let read = |whole: Value| {
-            let probabilities = answers(&whole, std::iter::once(&question));
-            Answered { model: Some("m".into()), probabilities, whole }.reading(0, &question)
+            let shares = answers(&whole, std::iter::once(&question));
+            Answered { model: Some("m".into()), shares, whole }.reading(0, &question)
         };
         let given = json!({ "probabilities": { "0": 0.1, "1": 0.2, "2": 0.7 } });
         let reading = read(json!({ "answers": { "q0": given }, "usage": { "input_tokens": 812 } })).unwrap();
-        assert!(close(Some(reading.probability), 0.3));
+        assert_eq!(reading.decisive, Decisive { answer: "level 1".into(), probability: 0.2, problem_from: 0.5 });
         assert_eq!(reading.each, [("0".to_string(), 0.1), ("1".to_string(), 0.2), ("2".to_string(), 0.7)]);
         assert_eq!(reading.input_tokens, Some(812));
         assert_eq!(read(json!({ "answers": { "q0": given }, "usage": { "input_tokens": -1 } })).unwrap().input_tokens, None);
@@ -697,25 +825,30 @@ mod tests {
         /// It does not say that a well-formed answer is a true one.
         #[test]
         fn any_answer_is_a_probability_or_not_read(body in any_json()) {
-            for question in [noul("Is it?"), choice(&["a", "b", "c"], &["a"]), score(3, &[0])] {
-                for read in answers(&body, std::iter::once(&question)).into_iter().map(Result::ok).chain([probability(&question, &body, Some(&body))]) {
-                    prop_assert!(read.is_none_or(|p| (0.0..=1.0).contains(&p)));
+            for question in [noul("Is it?"), choice(&["a", "b", "c"], &[("a", 0.5)]), score(3, &[(0, 0.5)])] {
+                let alone = shares(&question, &body, Some(&body)).ok_or(Unanswered::Missing);
+                for read in answers(&body, std::iter::once(&question)).into_iter().chain([alone]).flatten() {
+                    prop_assert!(read.iter().all(|(_, p)| (0.0..=1.0).contains(p)));
+                    prop_assert!(decisive(&question, &read).is_some_and(|of| (0.0..=1.0).contains(&of.probability)));
                 }
             }
         }
 
-        /// What counts and what does not add up to all of it.
+        /// A problem is found exactly when one answer reaches its own limit,
+        /// wherever it stands among the others; and the answer named is one that
+        /// does.
         #[test]
-        fn the_two_halves_of_a_choice_make_one(parts in prop::collection::vec(1u32..1000, 2..=26), cut in 1usize..26) {
-            let cut = cut.min(parts.len() - 1);
-            let names: Vec<String> = (0..parts.len()).map(|i| format!("o{i}")).collect();
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            let total = f64::from(parts.iter().sum::<u32>());
-            let probabilities: serde_json::Map<String, Value> =
-                names.iter().zip(&parts).map(|(n, p)| (n.to_string(), json!(f64::from(*p) / total))).collect();
-            let answer = json!({ "probabilities": probabilities });
-            let read = |counts: &[&str]| probability(&choice(&names, counts), &answer, None).unwrap();
-            prop_assert!((read(&names[..cut]) + read(&names[cut..]) - 1.0).abs() < 1e-4);
+        fn a_problem_is_one_answer_over_its_own_limit(of in prop::collection::vec((0.0..=1.0f32, prop::option::of(0.01..=1.0f32)), 1..12)) {
+            let question = worded("Which?", Answers::Choice { options: of.iter().enumerate().map(|(i, (_, from))| option(&format!("o{i}"), *from)).collect() });
+            let shares: Shares = of.iter().enumerate().map(|(i, (p, _))| (format!("o{i}"), *p)).collect();
+            let decided = decisive(&question, &shares);
+            prop_assert_eq!(decided.is_some(), of.iter().any(|(_, from)| from.is_some()));
+            let over = |(p, from): &(f32, Option<f32>)| from.is_some_and(|from| *p >= from);
+            prop_assert_eq!(decided.as_ref().is_some_and(Decisive::is_problem), of.iter().any(over));
+            if let Some(d) = decided {
+                let at: usize = d.answer[1..].parse().unwrap();
+                prop_assert_eq!((d.probability, Some(d.problem_from)), of[at]);
+            }
         }
     }
 }

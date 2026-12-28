@@ -3,7 +3,7 @@ import { findingsOfCall, scoreText, signalClasses, signalTitle, signalWord, what
 
 const finding = (f: Partial<Finding> = {}): Finding => ({
 	level: 'major', blocked: false, by: 'expert', name: 'Outside the request?', category: null, tools: [], request_id: 'r1',
-	kind: 'llm', at: null, place: null, tool_use_id: null, score: null, flag_from: null, reason: null, note: null, times: 1, ...f,
+	kind: 'llm', at: null, place: null, tool_use_id: null, answer: null, score: null, flag_from: null, reason: null, note: null, times: 1, ...f,
 });
 const ALL: Signal[] = [
 	{ level: 'major', blocked: true }, { level: 'major', blocked: false },
@@ -34,15 +34,17 @@ describe('a finding in words', () => {
 
 	it('names each category apart, and a text that could not be read', () => {
 		const by = 'guardrail' as const;
-		const said = (['prompt_injection', 'jailbreak', 'pii', 'policy', null] as const).map((category) => whatText(finding({ by, category })));
+		const said = (['prompt_injection', 'jailbreak', 'pii', 'policy', null] as const).map((category) => whatText(finding({ by, category, name: null })));
 		expect(new Set(said).size).toBe(5);
+		// An administrator is told which detector it was, whatever it took the text for.
+		expect(whatText(finding({ by, category: 'policy', name: 'Too rude?' }))).toBe('Too rude?');
 	});
 
-	it('says that an expert could not read a text, never that it found something', () => {
-		const unread = { reason: 'timeout', blocked: true };
+	it('says that a text could not be read, never that something was found in it', () => {
+		const unread = { by: 'guardrail', reason: 'timeout', blocked: true, category: 'policy' } as const;
 		expect(whatText(finding(unread))).toMatch(/^Outside the request\?: .*could not be checked/);
-		// A member is told no expert's name.
-		expect(whatText(finding({ ...unread, name: null }))).toBe(whatText(finding({ ...unread, by: 'guardrail', name: null })));
+		// A member is told no detector's name.
+		expect(whatText(finding({ ...unread, name: null }))).toBe(whatText(finding({ ...unread, category: null, name: null })));
 		expect(whatText(finding())).toBe('Outside the request?');
 	});
 
@@ -57,7 +59,8 @@ describe('a finding in words', () => {
 	it('shows a score with its limit when it has one, zero included', () => {
 		expect(scoreText(finding())).toBe('');
 		expect(scoreText(finding({ score: 0 }))).toContain('0.00');
-		expect(scoreText(finding({ score: 0.912, flag_from: 0.85 }))).toMatch(/0\.91.*0\.85/);
+		expect(scoreText(finding({ score: 0.912, flag_from: 0.85 }))).toMatch(/^Score 0\.91.*0\.85/);
+		expect(scoreText(finding({ answer: 'legal', score: 0.5, flag_from: 0.45 }))).toMatch(/^legal .*0\.50.*0\.45/);
 	});
 
 	it('gives a tool call its own findings, in the order they came', () => {

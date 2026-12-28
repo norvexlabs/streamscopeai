@@ -40,6 +40,9 @@ const CATEGORY: Record<Schemas['GuardrailCategory'], () => string> = {
   policy: m.finding_policy,
 };
 
+/** What a detector took a text for. */
+export const categoryText = (category: Schemas['GuardrailCategory']): string => CATEGORY[category]();
+
 /** What was found. */
 export function whatText(f: Finding): string {
   switch (f.by) {
@@ -54,7 +57,9 @@ export function whatText(f: Finding): string {
     case 'tool_policy':
       return m.finding_tool_rule();
     case 'guardrail':
-      return f.category ? CATEGORY[f.category]() : m.finding_unread();
+      // One that could not read the text found nothing in it.
+      if (f.category === null || f.reason !== null) return f.name ? m.finding_unread_by({ name: f.name }) : m.finding_unread();
+      return f.name ?? CATEGORY[f.category]();
   }
 }
 
@@ -77,11 +82,13 @@ export function whereText(f: Finding): string {
   return [whole, f.tools.join(', ')].filter(Boolean).join(': ');
 }
 
-/** The score beside its limit; empty where there is none. */
-export function scoreText(f: Pick<Finding, 'score' | 'flag_from'>): string {
+/** The answer that is the problem, its score and its limit; empty where there is no
+ *  score. A member is told no answer. */
+export function scoreText(f: Pick<Finding, 'answer' | 'score' | 'flag_from'>): string {
   if (f.score === null) return '';
   const score = f.score.toFixed(2);
-  return f.flag_from === null ? m.finding_score({ score }) : m.finding_score_from({ score, from: f.flag_from.toFixed(2) });
+  const said = f.flag_from === null ? m.finding_score({ score }) : m.finding_score_from({ score, from: f.flag_from.toFixed(2) });
+  return f.answer === null ? said : `${f.answer} · ${said}`;
 }
 
 /** What was found in one tool call of the answer to `request`: not what was found in

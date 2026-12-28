@@ -61,7 +61,7 @@
   onMount(async () => {
     // The guardrail is set up on its own page; saved links still name this one.
     if (page.url.searchParams.get('tab') === 'guardrail') {
-      await goto(thref(page.params.slug ?? '', '/guardrail?tab=setup'), { replaceState: true });
+      await goto(thref(page.params.slug ?? '', '/guardrail?tab=definitions'), { replaceState: true });
       return;
     }
     const { data } = await adminApi.GET('/api/v1/admin/settings');

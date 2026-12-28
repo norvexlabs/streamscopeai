@@ -1006,7 +1006,7 @@ mod tests {
             extraction_notice: None,
         };
         let ask = |max_length, start_index| FetchRequest { url: "https://a.test/".into(), max_length, start_index };
-        let payload = "INJECTION_CANARY";
+        let payload = "crate::guardrail::settings::fixture::INJECTIONCANARY";
         let text = format!("Revenue grew steadily. {payload} Revenue grew again.");
         let cut = (text.find(payload).expect("payload") + payload.len() / 2) as u64;
 

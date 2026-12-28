@@ -1,7 +1,7 @@
 <script lang="ts">
   /**
-   * The picker of a model the analysis agent calls: the LLM of an expert profile
-   * or of one expert, or the decision model an expert asks. One option per alias,
+   * The picker of a model called as the Agent workspace: the LLM of an expert
+   * profile or of one expert, or the decision model of a question. One option per alias,
    * as the agent-models list returns it, with the routes behind it. Offers only
    * what the Agent workspace is granted, the routes the agent can call; a stored
    * value that is not granted stays shown with a warning, never silently replaced.
@@ -100,7 +100,7 @@
 {:else if byAlias && !byAlias.granted_to_agent}
   <p class="text-xs text-(--warning) mt-1.5">
     The Agent workspace has no grant on a provider serving <span class="font-mono">{byAlias.alias}</span>,
-    so the gateway refuses the agent's calls and the experts wait. {@render give('Give it access')}.
+    so the gateway refuses the calls made with it. {@render give('Give it access')}.
   </p>
 {:else if byAlias && grantedTargets(byAlias).length > 1}
   <p class="text-xs text-(--text-secondary) mt-1.5">

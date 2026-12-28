@@ -1,4 +1,4 @@
-//! The scan of texts by experts: which texts a decision model is asked about, in
+//! The scan of texts by questions: which texts a decision model is asked about, in
 //! how many calls, and what its answers come to. Who asks, and how, is the
 //! request's [`Judge`]'s.
 //!
@@ -15,8 +15,8 @@ use std::sync::Mutex;
 use futures::StreamExt;
 
 use super::classifier::{note, window_split, GuardrailCategory, GuardrailError, Round, ScanResult, Verdict, WindowPlan};
-use super::expert::{failure, late, refusal, Decision, Expert, Item, Judge, MOST_IN_A_CALL};
-use crate::decision::{NoReading, Wording};
+use super::question::{failure, late, refusal, Decision, Item, Judge, Question, MOST_IN_A_CALL};
+use crate::decision::{Decisive, NoReading, Wording};
 use crate::proxy::decide::Undecided;
 
 /// Windows of about 2,000 tokens of prose, one a call.
@@ -30,7 +30,7 @@ const CONCURRENCY: usize = 4;
 /// One call: a window of a text, and which of the scan's items ask about it.
 struct Call<'a> {
     window: &'a str,
-    asked: Vec<(usize, &'a Expert)>,
+    asked: Vec<(usize, &'a Question)>,
 }
 
 /// Why a call read nothing.
@@ -42,15 +42,15 @@ struct Miss {
     stops: bool,
 }
 
-/// What a call came to: for each of its questions a probability, or why it has
-/// none; and the call itself, for the results.
+/// What a call came to: for each of its questions what decides, or why it has
+/// no answer; and the call itself, for the results.
 struct Made {
-    read: Result<Vec<Result<f32, Option<GuardrailError>>>, Miss>,
+    read: Result<Vec<Result<Decisive, Option<GuardrailError>>>, Miss>,
     by: Decision,
 }
 
-/// Ask `judge` for the experts of `items`, all of the model `alias`, until
-/// `deadline`: each text once however many experts it has. Windows past
+/// Ask `judge` the questions of `items`, all of the model `alias`, until
+/// `deadline`: each text once however many questions it has. Windows past
 /// [`MOST_WINDOWS`] are not read, and their texts are read next time. A failure
 /// of the model stops the calls after it; a request it rejects fails alone
 /// ([`Miss::stops`]). A model that answered a call of this scan and had no time
@@ -59,13 +59,13 @@ pub(super) async fn check(judge: Option<&dyn Judge>, alias: Option<&str>, items:
     let mut cut_short: Vec<Option<GuardrailError>> = vec![None; items.len()];
     // Whether every part of the text was, or is to be, read.
     let mut covered = vec![false; items.len()];
-    let mut best: Vec<Option<f32>> = vec![None; items.len()];
+    let mut best: Vec<Option<Decisive>> = vec![None; items.len()];
     let mut by: Vec<Option<Decision>> = vec![None; items.len()];
 
-    let mut texts: Vec<(&str, Vec<(usize, &Expert)>)> = Vec::new();
+    let mut texts: Vec<(&str, Vec<(usize, &Question)>)> = Vec::new();
     let mut place: HashMap<&str, usize> = HashMap::new();
     for (i, item) in items.iter().enumerate() {
-        let Some(expert) = item.expert.filter(|expert| expert.is_readable()) else {
+        let Some(question) = item.question.filter(|question| question.is_readable()) else {
             cut_short[i] = Some(GuardrailError::Settings);
             continue;
         };
@@ -85,7 +85,7 @@ pub(super) async fn check(judge: Option<&dyn Judge>, alias: Option<&str>, items:
             texts.push((item.text, Vec::new()));
             texts.len() - 1
         });
-        texts[at].1.push((i, expert));
+        texts[at].1.push((i, question));
     }
 
     let mut calls: Vec<Call<'_>> = Vec::new();
@@ -145,10 +145,10 @@ pub(super) async fn check(judge: Option<&dyn Judge>, alias: Option<&str>, items:
             };
             match read {
                 // The window that says the most is the text's answer.
-                Ok(p) => {
-                    if best[*i].is_none_or(|b| p > b) {
-                        best[*i] = Some(p);
-                        by[*i] = Some(made.by.clone());
+                Ok(said) => {
+                    if best[*i].as_ref().is_none_or(|most| said.outweighs(most)) {
+                        by[*i] = Some(Decision { decisive: Some(said.clone()), ..made.by.clone() });
+                        best[*i] = Some(said);
                     }
                 }
                 Err(why) => {
@@ -165,11 +165,9 @@ pub(super) async fn check(judge: Option<&dyn Judge>, alias: Option<&str>, items:
         }
     }
 
-    let results = items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| ScanResult {
-            verdict: verdict(item.expert, best[i]),
+    let results = (0..items.len())
+        .map(|i| ScanResult {
+            verdict: verdict(best[i].as_ref()),
             fully_scanned: covered[i] && best[i].is_some(),
             repeat: false,
             decision: by[i].take(),
@@ -179,13 +177,13 @@ pub(super) async fn check(judge: Option<&dyn Judge>, alias: Option<&str>, items:
     Round { results, failure, cut_short }
 }
 
-/// What was read of a text for one expert: nothing is a verdict that says
+/// What was read of a text for one question: nothing is a verdict that says
 /// nothing, under a result that says it was not read.
-fn verdict(expert: Option<&Expert>, probability: Option<f32>) -> Verdict {
+fn verdict(said: Option<&Decisive>) -> Verdict {
     let category = GuardrailCategory::Policy;
-    match (expert, probability) {
-        (Some(expert), Some(p)) => Verdict { category, confidence: p, flagged: p >= expert.flag_from() },
-        _ => Verdict::clean(category),
+    match said {
+        Some(said) => Verdict { category, confidence: said.probability, flagged: said.is_problem() },
+        None => Verdict::clean(category),
     }
 }
 
@@ -195,13 +193,13 @@ async fn send(judge: &dyn Judge, alias: &str, call: &Call<'_>, deadline: tokio::
     if within.is_zero() {
         return Made { read: Err(Miss { why: Some(late()), stops: true }), by: Decision::default() };
     }
-    let questions: Vec<&Wording> = call.asked.iter().map(|(_, expert)| expert.wording()).collect();
+    let questions: Vec<&Wording> = call.asked.iter().map(|(_, question)| question.wording()).collect();
     let began = std::time::Instant::now();
     let decided = judge.ask(alias, &questions, call.window, within).await;
     let named = decided.readings.iter().flatten().flatten().find_map(|reading| reading.model.clone());
     let by = Decision::of(&decided, named, began.elapsed());
     let read = match decided.readings {
-        Ok(readings) => Ok(readings.into_iter().map(|read| read.map(|r| r.probability).map_err(|why| failure(&why))).collect()),
+        Ok(readings) => Ok(readings.into_iter().map(|read| read.map(|r| r.decisive).map_err(|why| failure(&why))).collect()),
         Err(why) => {
             // Only the text, or this request, is refused.
             let alone = matches!(&why, Undecided::NoAnswer(NoReading::TooLong | NoReading::Rejected(_)));
@@ -218,21 +216,29 @@ mod tests {
 
     use uuid::Uuid;
 
-    use super::super::expert::{testing::Scripted, StoredExpert};
+    use super::super::question::{testing::Scripted, StoredQuestion};
     use super::*;
+    use crate::guardrail::CheckKind;
 
-    fn asked(words: &str, flag_from: f32) -> Expert {
-        Expert::open(&StoredExpert {
+    fn asked(words: &str, flag_from: f32) -> Question {
+        Question::open(&StoredQuestion {
             id: Uuid::new_v5(&Uuid::NAMESPACE_URL, words.as_bytes()),
             name: words.into(),
             kind: "noul".into(),
             instructions: words.into(),
-            criteria: None,
-            counts: None,
-            flag_from,
-            level: crate::audit::FindingLevel::Major,
+            criteria: serde_json::json!({ "problem_from": flag_from }),
             model: Some("decider".into()),
         })
+    }
+
+    /// The part that says the most names its answer, and the limit of that one.
+    #[tokio::test]
+    async fn a_long_text_is_told_by_the_answer_that_decides() {
+        let q = asked("Is it?", 0.4);
+        let long = format!("{} REFUND", "word ".repeat(5000));
+        let round = run(&judge(), &[(&long, &q)]).await;
+        let decisive = round.results[0].decision.as_ref().and_then(|d| d.decisive.clone());
+        assert_eq!(decisive, Some(Decisive { answer: "yes".into(), probability: 0.98, problem_from: 0.4 }));
     }
 
     /// Answers 0.98 for a text that holds `REFUND`, else 0.02.
@@ -244,12 +250,12 @@ mod tests {
         Scripted::new(|_, _, text| Ok(refund(text)))
     }
 
-    async fn run_by(judge: &Scripted, items: &[(&str, &Expert)], within: Duration) -> Round {
-        let items: Vec<Item<'_>> = items.iter().map(|(text, expert)| Item { text, expert: Some(expert) }).collect();
+    async fn run_by(judge: &Scripted, items: &[(&str, &Question)], within: Duration) -> Round {
+        let items: Vec<Item<'_>> = items.iter().map(|(text, question)| Item { text, kind: question.kind(), question: Some(question) }).collect();
         check(Some(judge), Some("decider"), &items, tokio::time::Instant::now() + within).await
     }
 
-    async fn run(judge: &Scripted, items: &[(&str, &Expert)]) -> Round {
+    async fn run(judge: &Scripted, items: &[(&str, &Question)]) -> Round {
         run_by(judge, items, Duration::from_secs(20)).await
     }
 
@@ -266,13 +272,13 @@ mod tests {
         seen.sort_by_key(|(_, _, text)| text.clone());
         let of = |words: &[&str], text: &str| ("decider".to_string(), words.iter().map(ToString::to_string).collect(), text.to_string());
         assert_eq!(seen, [of(&["Is it billing?", "Is it rude?"], "one"), of(&["Is it billing?"], "two")]);
-        // Two experts asked in one call name the same row.
+        // Two questions asked in one call name the same row.
         let row = |i: usize| round.results[i].decision.as_ref().unwrap().row;
         assert!(row(0).is_some() && row(0) == row(1) && row(0) != row(2));
     }
 
     #[tokio::test]
-    async fn an_answer_is_a_finding_from_its_experts_own_limit_on() {
+    async fn an_answer_is_a_finding_from_its_question_s_own_limit_on() {
         let judge = Scripted::new(|_, _, _| Ok(0.5));
         let (at, over) = (asked("Is it?", 0.5), asked("Is it so?", 0.51));
         let round = run(&judge, &[("x", &at), ("x", &over)]).await;
@@ -297,7 +303,7 @@ mod tests {
         let judge = Scripted::after(Duration::from_millis(5), |_, _, text| Ok(refund(text)));
         let q = asked("Is it?", 0.5);
         let texts: Vec<String> = (0..40).map(|i| format!("{i} {}", "word ".repeat(4000))).collect();
-        let items: Vec<(&str, &Expert)> = texts.iter().map(|t| (t.as_str(), &q)).collect();
+        let items: Vec<(&str, &Question)> = texts.iter().map(|t| (t.as_str(), &q)).collect();
         let round = run(&judge, &items).await;
         assert_eq!(judge.asked().len(), MOST_WINDOWS);
         assert!(judge.flying.lock().unwrap().1 <= CONCURRENCY);
@@ -315,11 +321,11 @@ mod tests {
     #[tokio::test]
     async fn a_long_text_is_read_as_far_for_each_question() {
         let judge = judge();
-        let questions: Vec<Expert> = (0..=MOST_IN_A_CALL).map(|i| asked(&format!("Is it {i}?"), 0.5)).collect();
+        let questions: Vec<Question> = (0..=MOST_IN_A_CALL).map(|i| asked(&format!("Is it {i}?"), 0.5)).collect();
         let of_words = |n: usize| -> String { (0..n).map(|i| format!("{i:05} ")).collect() };
         let read = async |texts: &[&str]| -> Vec<(bool, Option<&'static str>)> {
             judge.asked.lock().unwrap().clear();
-            let items: Vec<(&str, &Expert)> = texts.iter().flat_map(|text| questions.iter().map(move |q| (*text, q))).collect();
+            let items: Vec<(&str, &Question)> = texts.iter().flat_map(|text| questions.iter().map(move |q| (*text, q))).collect();
             let round = run(&judge, &items).await;
             (0..items.len()).map(|i| (round.results[i].fully_scanned, reason(&round, i))).collect()
         };
@@ -338,8 +344,8 @@ mod tests {
     #[tokio::test]
     async fn a_fifth_question_goes_in_a_call_of_its_own() {
         let judge = judge();
-        let questions: Vec<Expert> = (0..=MOST_IN_A_CALL).map(|i| asked(&format!("Is it {i}?"), 0.5)).collect();
-        let items: Vec<(&str, &Expert)> = questions.iter().map(|q| ("a REFUND", q)).collect();
+        let questions: Vec<Question> = (0..=MOST_IN_A_CALL).map(|i| asked(&format!("Is it {i}?"), 0.5)).collect();
+        let items: Vec<(&str, &Question)> = questions.iter().map(|q| ("a REFUND", q)).collect();
         let round = run(&judge, &items).await;
         assert!(round.results.iter().all(|r| r.verdict.flagged && r.fully_scanned));
         let mut sizes: Vec<usize> = judge.asked().iter().map(|(_, words, _)| words.len()).collect();
@@ -372,7 +378,7 @@ mod tests {
             let judge = Scripted::after(Duration::from_millis(300), |_, _, _| Ok(0.0));
             let q = asked("Is it?", 0.5);
             let texts: Vec<String> = (0..MOST_WINDOWS).map(|i| i.to_string()).collect();
-            let items: Vec<(&str, &Expert)> = texts.iter().map(|t| (t.as_str(), &q)).collect();
+            let items: Vec<(&str, &Question)> = texts.iter().map(|t| (t.as_str(), &q)).collect();
             let round = run_by(&judge, &items, Duration::from_millis(time)).await;
             assert_eq!(round.results[0].fully_scanned, !fails, "{said}");
             assert_eq!((reason(&round, MOST_WINDOWS - 1), round.failure.is_some()), (Some(said), fails));
@@ -399,7 +405,7 @@ mod tests {
             let judge = Scripted::after(Duration::from_millis(1), move |_, _, _| Err(answer.clone()));
             let q = asked("Is it?", 0.5);
             let texts: Vec<String> = (0..20).map(|i| i.to_string()).collect();
-            let items: Vec<(&str, &Expert)> = texts.iter().map(|t| (t.as_str(), &q)).collect();
+            let items: Vec<(&str, &Question)> = texts.iter().map(|t| (t.as_str(), &q)).collect();
             let round = run(&judge, &items).await;
             assert!(round.results.iter().all(|r| !r.fully_scanned && !r.verdict.flagged), "{why:?}");
             assert!((0..items.len()).all(|i| reason(&round, i) == said), "{why:?}");
@@ -410,11 +416,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_expert_with_no_model_or_that_cannot_be_read_asks_nobody() {
+    async fn a_question_with_no_model_or_that_cannot_be_read_asks_nobody() {
         let judge = judge();
         let (good, bad) = (asked("Is it?", 0.5), asked(" ", 0.5));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        let items = [Item { text: "x", expert: Some(&good) }, Item { text: "x", expert: Some(&bad) }, Item { text: "x", expert: None }];
+        let items = [Item { text: "x", kind: good.kind(), question: Some(&good) }, Item { text: "x", kind: bad.kind(), question: Some(&bad) }, Item { text: "x", kind: CheckKind::Question(Uuid::nil()), question: None }];
         let none = check(Some(&*judge), None, &items, deadline).await;
         assert_eq!([0, 1, 2].map(|i| reason(&none, i)), [Some("no_model"), Some("settings"), Some("settings")]);
         let nobody = check(None, Some("decider"), &items[..1], deadline).await;

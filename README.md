@@ -104,7 +104,7 @@ Learn more: [Sessions](docs/ADMIN_GUIDE.md#request-and-session-history) ·
 
 Learn more: [Tool rules](docs/ADMIN_GUIDE.md#tool-rules) ·
 [Ask the user](docs/ADMIN_GUIDE.md#ask-the-user-before-a-tool-runs) ·
-[Guardrail](docs/ADMIN_GUIDE.md#screen-content) · [Your own rules](docs/ADMIN_GUIDE.md#experts-that-give-a-score)
+[Guardrail](docs/ADMIN_GUIDE.md#screen-content) · [Your own rules](docs/ADMIN_GUIDE.md#questions-to-a-decision-model)
 
 ### Run coding agents safely
 

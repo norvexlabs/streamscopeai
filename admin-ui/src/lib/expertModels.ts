@@ -17,6 +17,12 @@ export type AgentModels = {
 /** The organisation's defaults; an empty decision model while none is chosen. */
 export type DefaultModels = { llm: string; decision: string };
 
+/** Whether there is no decision model to choose, and none stored: the page then
+ *  says how to get one. */
+export function nothingToChoose(models: Pick<AgentModels, 'decision' | 'loaded'>, stored: string): boolean {
+	return models.loaded && models.decision.length === 0 && !stored;
+}
+
 /** Whether the agent can call what is stored: an alias, else the name of a model
  *  that an alias serves, given to the Agent workspace. */
 export function canCall(options: readonly AgentModelOption[], stored: string): boolean {

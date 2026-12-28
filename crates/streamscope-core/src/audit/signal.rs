@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::badge::{AlertLevel, AuditBadge, GuardrailAction, Phase};
-use crate::guardrail::{ExpertAction, ExpertResult, GuardrailCategory};
+use crate::guardrail::{DetectorAction, DetectorKind, DetectorResult, GuardrailCategory};
 
 /// How serious a finding is. The names are stored: append only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema)]
@@ -30,7 +30,8 @@ impl From<FindingLevel> for AlertLevel {
 }
 
 impl FindingLevel {
-    /// How serious it is that a detector found `category`.
+    /// How serious it was that a detector found `category`, in a release before the
+    /// profiles said it.
     pub fn of_category(category: GuardrailCategory) -> Self {
         match category {
             GuardrailCategory::Pii => Self::Minor,
@@ -87,16 +88,19 @@ impl Signal {
     /// `None`: nothing was found, and nothing was stopped. A check that could
     /// not read something is no finding, unless the text was withheld for it.
     /// `turn`: the request is a model's turn, not a call to a tool or an agent.
-    pub fn of(badges: &[AuditBadge], experts: &[ExpertResult], turn: bool) -> Option<Self> {
-        Self::of_badges(badges, turn).map(|(_, signal)| signal).chain(experts.iter().filter_map(Self::of_expert)).max()
+    ///
+    /// A classifier's finding is said by its badge and by its result, both of one
+    /// level: the worst of them counts nothing twice.
+    pub fn of(badges: &[AuditBadge], results: &[DetectorResult], turn: bool) -> Option<Self> {
+        Self::of_badges(badges, turn).map(|(_, signal)| signal).chain(results.iter().filter_map(Self::of_result)).max()
     }
 
-    /// The same for the one who made the request, who is told nothing of what an
-    /// expert only recorded: what an expert stopped they know already, for they
+    /// The same for the one who made the request, who is told nothing of what a
+    /// question only recorded: what a question stopped they know already, for they
     /// got a refusal or a notice in its place.
-    pub fn of_own(badges: &[AuditBadge], experts: &[ExpertResult], turn: bool) -> Option<Self> {
-        let stopped = experts.iter().filter_map(Self::of_expert).filter(|signal| signal.blocked);
-        Self::of_badges(badges, turn).map(|(_, signal)| signal).chain(stopped).max()
+    pub fn of_own(badges: &[AuditBadge], results: &[DetectorResult], turn: bool) -> Option<Self> {
+        let told = results.iter().filter_map(|r| Self::of_result(r).filter(|signal| signal.blocked || r.detector_kind != DetectorKind::Question));
+        Self::of_badges(badges, turn).map(|(_, signal)| signal).chain(told).max()
     }
 
     /// The badges that are a finding, and what each comes to: what [`Self::of`]
@@ -119,13 +123,16 @@ impl Signal {
     /// it is a finding of a level, or a detail.
     fn of_badge(badge: &AuditBadge) -> Option<Self> {
         let major = |blocked| Some(Self { level: FindingLevel::Major, blocked });
+        let of_categories = |of: &[GuardrailCategory]| of.iter().map(|c| FindingLevel::of_category(*c)).max().unwrap_or_default();
         match badge {
-            AuditBadge::Guardrail { categories, action, .. } => Some(Self {
-                level: categories.iter().map(|c| FindingLevel::of_category(*c)).max().unwrap_or_default(),
+            AuditBadge::Guardrail { categories, action, level, .. } => Some(Self {
+                level: level.unwrap_or_else(|| of_categories(categories)),
                 blocked: *action == GuardrailAction::Block,
             }),
             // Told on the row that first found it, unless it was withheld again.
-            AuditBadge::GuardrailRepeat { described: true, .. } => major(true),
+            AuditBadge::GuardrailRepeat { described: true, categories, level, .. } => {
+                Some(Self { level: level.unwrap_or_else(|| of_categories(categories)), blocked: true })
+            }
             AuditBadge::GuardrailError { withheld: true, .. } => Some(Self { level: FindingLevel::Minor, blocked: true }),
             AuditBadge::ToolBlocked { .. } | AuditBadge::ToolBlockedOverflow { .. } => major(true),
             AuditBadge::ToolBlockNotApplied { .. } => major(false),
@@ -192,39 +199,37 @@ impl Signal {
         }
     }
 
-    pub fn of_expert(result: &ExpertResult) -> Option<Self> {
-        let blocked = matches!(result.action, ExpertAction::Refused | ExpertAction::Replaced | ExpertAction::ReplacedAgain);
-        let found = result.flagged && result.action != ExpertAction::Repeated;
-        (found || blocked).then_some(Self { level: result.level, blocked })
+    /// What was withheld because nobody read it is minor, whoever was to read it.
+    pub fn of_result(result: &DetectorResult) -> Option<Self> {
+        let blocked = matches!(result.action, DetectorAction::Refused | DetectorAction::Replaced | DetectorAction::ReplacedAgain);
+        let found = result.flagged && result.action != DetectorAction::Repeated;
+        let level = if result.flagged { result.level } else { FindingLevel::Minor };
+        (found || blocked).then_some(Self { level, blocked })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guardrail::{Checkpoint, Expert, StoredExpert, Unchecked};
+    use crate::guardrail::checks::Check;
+    use crate::guardrail::{CheckKind, Checkpoint, Unchecked};
 
     fn signal(level: FindingLevel, blocked: bool) -> Option<Signal> {
         Some(Signal { level, blocked })
     }
 
     fn guardrail(category: GuardrailCategory, action: GuardrailAction) -> AuditBadge {
-        AuditBadge::Guardrail { categories: vec![category], max_confidence: 0.9, action }
+        AuditBadge::Guardrail { categories: vec![category], max_confidence: 0.9, action, level: None }
     }
 
-    fn result(level: FindingLevel, flagged: bool, action: ExpertAction) -> ExpertResult {
-        let expert = Expert::open(&StoredExpert {
-            id: uuid::Uuid::nil(),
-            name: "Billing".into(),
-            kind: "noul".into(),
-            instructions: "Is it?".into(),
-            criteria: None,
-            counts: None,
-            flag_from: 0.5,
-            level,
-            model: None,
-        });
-        ExpertResult { flagged, action, ..expert.unread(Checkpoint::UserMessages, Unchecked::Timeout) }
+    fn result(level: FindingLevel, flagged: bool, action: DetectorAction) -> DetectorResult {
+        said_by(CheckKind::Question(uuid::Uuid::nil()), level, flagged, action)
+    }
+
+    fn said_by(kind: CheckKind, level: FindingLevel, flagged: bool, action: DetectorAction) -> DetectorResult {
+        let at = Checkpoint::UserMessages;
+        let value = Check { level, ..Check::built_in(kind, at) };
+        DetectorResult { flagged, action, ..DetectorResult::unread(kind, "Billing".into(), at, &value, Unchecked::Timeout) }
     }
 
     #[test]
@@ -245,14 +250,17 @@ mod tests {
     }
 
     #[test]
-    fn who_made_a_request_is_told_what_an_expert_stopped_and_not_what_it_only_recorded() {
-        let recorded = result(FindingLevel::Major, true, ExpertAction::Passed);
+    fn who_made_a_request_is_told_what_a_question_stopped_and_not_what_it_only_recorded() {
+        let recorded = result(FindingLevel::Major, true, DetectorAction::Passed);
         assert_eq!(Signal::of(&[], std::slice::from_ref(&recorded), true), signal(FindingLevel::Major, false));
         assert_eq!(Signal::of_own(&[], std::slice::from_ref(&recorded), true), None);
-        for action in [ExpertAction::Refused, ExpertAction::Replaced, ExpertAction::ReplacedAgain] {
+        for action in [DetectorAction::Refused, DetectorAction::Replaced, DetectorAction::ReplacedAgain] {
             let stopped = result(FindingLevel::Minor, true, action);
             assert_eq!(Signal::of_own(&[], &[recorded.clone(), stopped], true), signal(FindingLevel::Minor, true));
         }
+        // A classifier's they are told of as ever, by its badge or by its result.
+        let classifier = said_by(CheckKind::Classifier(uuid::Uuid::nil()), FindingLevel::Major, true, DetectorAction::Recorded);
+        assert_eq!(Signal::of_own(&[], &[classifier], true), signal(FindingLevel::Major, false));
         let badge = [guardrail(GuardrailCategory::Jailbreak, GuardrailAction::Flag)];
         assert_eq!(Signal::of_own(&badge, &[recorded], true), signal(FindingLevel::Major, false));
     }
@@ -279,24 +287,32 @@ mod tests {
         let failed = |withheld| [AuditBadge::GuardrailError { reason: "timeout".into(), withheld }];
         assert_eq!(Signal::of(&failed(false), &[], true), None);
         assert_eq!(Signal::of(&failed(true), &[], true), signal(FindingLevel::Minor, true));
-        assert_eq!(Signal::of(&[], &[result(FindingLevel::Major, false, ExpertAction::NotChecked)], true), None);
-        assert_eq!(Signal::of(&[], &[result(FindingLevel::Major, false, ExpertAction::Refused)], true), signal(FindingLevel::Major, true));
+        assert_eq!(Signal::of(&[], &[result(FindingLevel::Major, false, DetectorAction::NotChecked)], true), None);
+        assert_eq!(Signal::of(&[], &[result(FindingLevel::Major, false, DetectorAction::Refused)], true), signal(FindingLevel::Minor, true));
     }
 
     #[test]
     fn what_an_earlier_request_reports_is_no_finding_of_this_one() {
-        let again = result(FindingLevel::Major, true, ExpertAction::Repeated);
+        let again = result(FindingLevel::Major, true, DetectorAction::Repeated);
         assert_eq!(Signal::of(&[], std::slice::from_ref(&again), true), None);
-        let first = result(FindingLevel::Minor, true, ExpertAction::Recorded);
+        let first = result(FindingLevel::Minor, true, DetectorAction::Recorded);
         assert_eq!(Signal::of(&[], &[again, first], true), signal(FindingLevel::Minor, false));
     }
 
     #[test]
-    fn an_expert_s_finding_has_the_expert_s_level() {
-        assert_eq!(Signal::of(&[], &[result(FindingLevel::Major, false, ExpertAction::Passed)], true), None);
+    fn a_finding_has_the_level_the_profile_gives_it() {
+        assert_eq!(Signal::of(&[], &[result(FindingLevel::Major, false, DetectorAction::Passed)], true), None);
         for level in [FindingLevel::Minor, FindingLevel::Major] {
-            assert_eq!(Signal::of(&[], &[result(level, true, ExpertAction::Recorded)], true), signal(level, false));
-            assert_eq!(Signal::of(&[], &[result(level, true, ExpertAction::Replaced)], true), signal(level, true));
+            assert_eq!(Signal::of(&[], &[result(level, true, DetectorAction::Recorded)], true), signal(level, false));
+            assert_eq!(Signal::of(&[], &[result(level, true, DetectorAction::Replaced)], true), signal(level, true));
+            // Whatever was found: a badge of an earlier release alone goes by that.
+            for category in [GuardrailCategory::Pii, GuardrailCategory::Jailbreak] {
+                let mut badge = guardrail(category, GuardrailAction::Flag);
+                badge.set_level(level);
+                assert_eq!(Signal::of(&[badge], &[], true), signal(level, false));
+            }
+            let again = AuditBadge::GuardrailRepeat { categories: vec![GuardrailCategory::Jailbreak], max_confidence: 0.9, described: true, level: Some(level) };
+            assert_eq!(Signal::of(&[again], &[], true), signal(level, true));
         }
     }
 }

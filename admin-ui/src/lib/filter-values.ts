@@ -31,6 +31,26 @@ export function yesOrNo(value: string | null | undefined): boolean | undefined {
   return value === 'true' ? true : value === 'false' ? false : undefined;
 }
 
+/** The choices of the filter Found: the API's `level` and `blocked` as one. */
+export const FOUND = ['any', 'major', 'minor', 'blocked', 'not_blocked'] as const;
+
+/** The choice the two values are; '' for none. A URL can narrow by both, which is
+ *  no choice of the list: `major,blocked`, for the filter to show as it is. */
+export function foundOf(values: Readonly<Record<string, string | undefined>>): string {
+  const level = oneOf(LEVELS, values.level);
+  const blocked = yesOrNo(values.blocked);
+  const done = blocked === undefined ? undefined : blocked ? 'blocked' : 'not_blocked';
+  // Whatever was blocked, or was not, was found.
+  return [done && level === 'any' ? undefined : level, done].filter(Boolean).join(',');
+}
+
+/** The two values of a choice. */
+export function foundValues(found: string): { level: string; blocked: string } {
+  const parts = found.split(',');
+  const blocked = parts.includes('blocked') ? 'true' : parts.includes('not_blocked') ? 'false' : '';
+  return { level: LEVELS.find((level) => parts.includes(level)) ?? '', blocked };
+}
+
 export const TOOL_RISKS = members<ToolRiskFilter>({ safe: true, caution: true, danger: true, unknown: true, blocked: true });
 export const TOOL_CALL_OUTCOMES = members<ToolCallOutcome>({ ok: true, blocked: true, not_applied: true, redacted: true, args_modified: true, would_block: true });
 

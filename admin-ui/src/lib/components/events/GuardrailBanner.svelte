@@ -1,12 +1,11 @@
 <script lang="ts">
   import Icon from '#lib/components/Icon.svelte';
-  import { causeText } from '#lib/expertResults.js';
+  import { causeText } from '#lib/detectorResults.js';
   import { m } from '#lib/paraglide/messages.js';
   import { getLocale } from '#lib/paraglide/runtime.js';
   import { isSelfScoped } from '#lib/selfScoped.js';
   import {
     foundTexts,
-    severityBucket,
     guardrailIcon,
     guardrailTone,
     isToolDescription,
@@ -30,16 +29,6 @@
   const QUOTED = 5;
   const found = $derived(foundTexts(guardrail, text));
 
-  // Localize the Low/Med/High confidence bucket (severityBucket returns the raw
-  // English bucket). Called per-render from markup, so the active locale applies.
-  function confidenceLabel(confidence: number): string {
-    switch (severityBucket(confidence)) {
-      case 'High': return m.event_level_high();
-      case 'Medium': return m.event_level_medium();
-      default: return m.event_level_low();
-    }
-  }
-
   let tone = $derived(guardrailTone(guardrail));
   // The inbound surface (request phase) screens the user's own message / a
   // folded tool-result; the web surface (response phase) screens fetched
@@ -49,7 +38,7 @@
   // PII findings (`guardrail:pii`) read differently from the injection
   // classifier: the subject for a response-phase PII finding is the model's
   // reply, not fetched web content, and the entity types replace the
-  // category/confidence detail.
+  // category.
   let pii = $derived(guardrail.name === 'guardrail:pii');
   let described = $derived(isToolDescription(guardrail));
   let inArguments = $derived(onToolCall && inbound && !described);
@@ -77,7 +66,7 @@
       return m.event_pii_detected_in({ subject });
     }
     if (guardrail.outcome === 'blocked' && guardrail.error)
-      return guardrail.expert ? m.event_content_withheld_unread() : m.event_content_withheld_injection();
+      return m.event_content_withheld_unread();
     if (guardrail.category === 'policy') {
       if (guardrail.outcome !== 'blocked') return m.event_policy_detected_in({ subject });
       if (described) return m.event_policy_blocked_description();
@@ -119,11 +108,8 @@
           {found.slice(0, QUOTED).join(' · ')}{#if found.length > QUOTED}{' '}+{found.length - QUOTED}{/if}
         </div>
       {/if}
-    {:else if guardrail.outcome !== 'error' && !guardrail.error && guardrail.category != null && guardrail.confidence != null}
-      <span class="opacity-80">
-        — {GUARDRAIL_CATEGORY_LABELS[guardrail.category] ?? guardrail.category},
-        {m.event_confidence({ level: confidenceLabel(guardrail.confidence) })}
-      </span>
+    {:else if guardrail.outcome !== 'error' && !guardrail.error && guardrail.category != null}
+      <span class="opacity-80">— {GUARDRAIL_CATEGORY_LABELS[guardrail.category] ?? guardrail.category}</span>
       {#if guardrail.repeat}
         <span class="opacity-80">({m.event_already_reported_on_call()})</span>
       {/if}

@@ -15,7 +15,7 @@
 //! Only a verdict over a whole text is kept. A text left unread, or read in
 //! part, is read again by whoever holds it next.
 //!
-//! What an expert asks is part of what was read: a text has one reading for each
+//! What is asked is part of what was read: a text has one reading for each
 //! question, and only those it does not have are asked. An answer that was
 //! remembered names the call that gave it ([`Decision`]).
 //!
@@ -28,7 +28,7 @@
 //! longer one brings something else, and is a finding. In observe a result
 //! leaves before its verdict, so its reading is announced ([`ToolReading`])
 //! and waited for. What repeats is a finding of the same kind: a text one
-//! expert flagged is still a first finding for another check.
+//! detector flagged is still a first finding for another check.
 //! All that decides only what is *counted*, never what is read
 //! or withheld.
 //!
@@ -45,7 +45,7 @@ use uuid::Uuid;
 
 use super::checks::CheckKind;
 use super::classifier::{ByModel, ClassifierConfig, GuardrailCategory, GuardrailError, Round, ScanResult, Verdict, Who};
-use super::expert::{Decision, Item, Reader};
+use super::question::{Decision, Item, Reader};
 use super::scan::GuardrailSurface;
 
 /// How many readings are kept, a few hundred bytes each.
@@ -204,7 +204,7 @@ where
 /// ([`key`]).
 fn reads(tenant: Uuid, who: &Who) -> Sha256 {
     match who {
-        Who::Detector(cfg) => detector(tenant, cfg),
+        Who::Classifier(cfg) => detector(tenant, cfg),
         Who::Model(ByModel { alias, judge, .. }) => {
             let mut h = Sha256::new();
             let served = judge.as_ref().zip(alias.as_deref()).map(|(judge, alias)| judge.served_by(alias));
@@ -246,9 +246,8 @@ fn detector(tenant: Uuid, cfg: &ClassifierConfig) -> Sha256 {
 /// of a fixed length, are never read as a text's.
 fn key(reads: &Sha256, item: &Item<'_>) -> Key {
     let mut h = reads.clone();
-    if let Some(expert) = item.expert {
-        h.update(expert.digest());
-        h.update(expert.flag_from().to_le_bytes());
+    if let Some(question) = item.question {
+        h.update(question.wording().decides());
     }
     h.chain_update(item.text.as_bytes()).finalize().into()
 }
@@ -415,7 +414,7 @@ where
             From::Other(_) => others.remove(&i).unwrap_or_else(|| (unread(), None)),
         };
         if result.verdict.flagged && surface.carries_tool_results() {
-            result.repeat = is_reported(reader, items[i].text, items[i].kind(), who.deadline()).await;
+            result.repeat = is_reported(reader, items[i].text, items[i].kind, who.deadline()).await;
         }
         results.push(result);
         cut_short.push(cause);
@@ -441,15 +440,15 @@ impl HeldReading {
     /// A text that one detector of several reads.
     pub(crate) fn with(tenant: Uuid, cfg: &ClassifierConfig, text: &str) -> Self {
         let slot: Slot = Arc::new(watch::Sender::new(Reading::Underway));
-        READINGS.insert(key(&detector(tenant, cfg), &Item { text, expert: None }), slot.clone());
+        READINGS.insert(key(&detector(tenant, cfg), &Item { text, kind: CheckKind::Classifier(cfg.detector), question: None }), slot.clone());
         Self(slot, GuardrailCategory::PromptInjection)
     }
 
-    /// What the expert of `check` is asked about a text, for `reader`.
-    pub(crate) fn of_check(reader: &Reader, check: &super::InjectionCheck, text: &str) -> Self {
+    /// What the question of `check` is asked about a text, for `reader`.
+    pub(crate) fn of_check(reader: &Reader, check: &super::DetectorCheck, text: &str) -> Self {
         let slot: Slot = Arc::new(watch::Sender::new(Reading::Underway));
         let reads = reads(reader.tenant, &check.who(reader, tokio::time::Instant::now()));
-        READINGS.insert(key(&reads, &Item { text, expert: Some(check.expert().expect("an expert's check")) }), slot.clone());
+        READINGS.insert(key(&reads, &Item { text, kind: check.kind(), question: Some(check.question().expect("a question's check")) }), slot.clone());
         Self(slot, GuardrailCategory::Policy)
     }
 
@@ -474,11 +473,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::guardrail::expert::{testing::Scripted, Expert, StoredExpert};
+    use crate::guardrail::question::{testing::Scripted, Question, StoredQuestion};
     use crate::guardrail::settings::fixture;
 
     fn cfg(url: &str) -> ClassifierConfig {
-        fixture::at(&format!("http://{url}.test")).config(0.9)
+        fixture::at(&format!("http://{url}.test")).config()
     }
 
     fn someone() -> Reader {
@@ -488,12 +487,12 @@ mod tests {
     /// A detector that flags a text holding `attack`, reads nothing of one
     /// holding `late`, and notes what it was sent.
     #[derive(Default)]
-    struct Detector {
+    struct Classifier {
         seen: Mutex<Vec<String>>,
         slow: Option<Duration>,
     }
 
-    impl Detector {
+    impl Classifier {
         async fn read(&self, items: Vec<Item<'_>>) -> Result<Round, GuardrailError> {
             let texts: Vec<&str> = items.iter().map(|item| item.text).collect();
             self.seen.lock().unwrap().extend(texts.iter().map(|t| t.to_string()));
@@ -518,17 +517,17 @@ mod tests {
         }
 
         async fn scan(&self, cfg: &ClassifierConfig, texts: &[&str], surface: GuardrailSurface, reader: &Reader) -> Round {
-            self.scan_items(&Who::Detector(cfg.clone()), &plain(texts), surface, reader).await
+            self.scan_items(&Who::Classifier(cfg.clone()), &plain(texts), surface, reader).await
         }
 
         /// As a scan does it: a tool's result is announced, then settled.
         async fn scan_items(&self, who: &Who, items: &[Item<'_>], surface: GuardrailSurface, reader: &Reader) -> Round {
-            let announce = |item: &Item<'_>| surface.is_tool_result().then(|| ToolReading::announce(reader, item.text, [item.kind()]));
+            let announce = |item: &Item<'_>| surface.is_tool_result().then(|| ToolReading::announce(reader, item.text, [item.kind]));
             let announced: Vec<Option<ToolReading>> = items.iter().map(announce).collect();
             let round = read_once(who, items, surface, reader, |t| self.read(t)).await.unwrap();
             for ((reading, item), result) in announced.iter().zip(items).zip(&round.results) {
                 if let Some(reading) = reading {
-                    reading.settle(item.kind(), result.verdict.flagged);
+                    reading.settle(item.kind, result.verdict.flagged);
                 }
             }
             round
@@ -540,15 +539,15 @@ mod tests {
     }
 
     fn plain<'a>(texts: &[&'a str]) -> Vec<Item<'a>> {
-        texts.iter().map(|text| Item { text, expert: None }).collect()
+        texts.iter().map(|text| Item { text, kind: fixture::INJECTION, question: None }).collect()
     }
 
-    fn expert(id: u128, instructions: &str, flag_from: f32) -> Expert {
-        Expert::open(&StoredExpert { id: Uuid::from_u128(id), instructions: instructions.into(), flag_from, ..fixture::expert(id) })
+    fn question(id: u128, instructions: &str, flag_from: f32) -> Question {
+        Question::open(&StoredQuestion { id: Uuid::from_u128(id), instructions: instructions.into(), criteria: serde_json::json!({ "problem_from": flag_from }), ..fixture::question(id) })
     }
 
-    fn about<'a>(text: &'a str, experts: &[&'a Expert]) -> Vec<Item<'a>> {
-        experts.iter().map(|expert| Item { text, expert: Some(expert) }).collect()
+    fn about<'a>(text: &'a str, questions: &[&'a Question]) -> Vec<Item<'a>> {
+        questions.iter().map(|question| Item { text, kind: question.kind(), question: Some(question) }).collect()
     }
 
     /// The model `alias`, asked by `judge`.
@@ -561,20 +560,20 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_questions_a_text_was_not_asked_are_sent() {
-        let (judge, me, d) = (Scripted::new(|_, _, _| Ok(0.0)), &someone(), Detector::default());
+        let (judge, me, d) = (Scripted::new(|_, _, _| Ok(0.0)), &someone(), Classifier::default());
         let who = by(&judge, "decider");
-        let (one, two, three) = (expert(1, "Is it one?", 0.5), expert(2, "Is it two?", 0.5), expert(3, "Is it three?", 0.5));
+        let (one, two, three) = (question(1, "Is it one?", 0.5), question(2, "Is it two?", 0.5), question(3, "Is it three?", 0.5));
         d.scan_items(&who, &about("fine", &[&one, &two, &three]), Inbound, me).await;
         assert_eq!(d.seen(), 3);
-        let four = expert(4, "Is it four?", 0.5);
+        let four = question(4, "Is it four?", 0.5);
         d.scan_items(&who, &about("fine", &[&one, &two, &three, &four]), Inbound, me).await;
         assert_eq!(d.seen(), 4, "only the new one");
         // Another wording, and another limit, are other questions; the same one
-        // of another expert is not.
-        d.scan_items(&who, &about("fine", &[&expert(1, "Is it one, really?", 0.5)]), Inbound, me).await;
-        d.scan_items(&who, &about("fine", &[&expert(1, "Is it one?", 0.6)]), Inbound, me).await;
+        // of another question is not.
+        d.scan_items(&who, &about("fine", &[&question(1, "Is it one, really?", 0.5)]), Inbound, me).await;
+        d.scan_items(&who, &about("fine", &[&question(1, "Is it one?", 0.6)]), Inbound, me).await;
         assert_eq!(d.seen(), 6);
-        d.scan_items(&who, &about("fine", &[&expert(9, "Is it one?", 0.5)]), Inbound, me).await;
+        d.scan_items(&who, &about("fine", &[&question(9, "Is it one?", 0.5)]), Inbound, me).await;
         assert_eq!(d.seen(), 6);
         // Another model, and another one behind the same alias, read again.
         d.scan_items(&by(&judge, "other"), &about("fine", &[&one]), Inbound, me).await;
@@ -588,7 +587,7 @@ mod tests {
     #[tokio::test]
     async fn a_remembered_answer_names_the_call_that_gave_it() {
         let (judge, me) = (Scripted::new(|_, _, _| Ok(0.9)), &someone());
-        let (who, one) = (by(&judge, "decider"), expert(1, "Is it one?", 0.5));
+        let (who, one) = (by(&judge, "decider"), question(1, "Is it one?", 0.5));
         let read = async || {
             let items = about("fine", &[&one]);
             let ask = |items: Vec<_>| {
@@ -605,9 +604,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_repeat_is_of_one_kind() {
-        let (judge, me, d) = (Scripted::new(|_, _, _| Ok(0.0)), &someone(), Detector::default());
+        let (judge, me, d) = (Scripted::new(|_, _, _| Ok(0.0)), &someone(), Classifier::default());
         let who = by(&judge, "kinds");
-        let (billing, tone) = (expert(1, "Is it billing?", 0.5), expert(2, "Is it rude?", 0.5));
+        let (billing, tone) = (question(1, "Is it billing?", 0.5), question(2, "Is it rude?", 0.5));
         let text = "an attack in a result of some length";
         d.scan_items(&who, &about(text, &[&billing]), McpResult, me).await;
         let sent = d.scan_items(&who, &about(text, &[&billing, &tone]), Inbound, me).await;
@@ -622,7 +621,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_tool_result_is_read_once_and_reported_once() {
-        let (cfg, me, d) = (cfg("once"), &someone(), Detector::default());
+        let (cfg, me, d) = (cfg("once"), &someone(), Classifier::default());
         let first = d.scan(&cfg, &["an attack", "fine"], McpResult, me).await;
         assert!(first.results[0].verdict.flagged && !first.results[0].repeat);
         let again = d.scan(&cfg, &["fine", "an attack"], Inbound, me).await;
@@ -640,7 +639,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_result_a_client_wraps_or_cuts_is_read_and_not_reported_again() {
-        let (cfg, me, d) = (cfg("wrapped"), &someone(), Detector::default());
+        let (cfg, me, d) = (cfg("wrapped"), &someone(), Classifier::default());
         let result = format!("an attack \"in quotes\"\non two lines {}", "and more ".repeat(400));
         d.scan(&cfg, &[&result], McpResult, me).await;
         let quoted = serde_json::to_string(&result).unwrap();
@@ -662,7 +661,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_longer_text_around_a_reported_one_is_a_finding() {
-        let (cfg, me, d) = (cfg("longer"), &someone(), Detector::default());
+        let (cfg, me, d) = (cfg("longer"), &someone(), Classifier::default());
         let result = "an attack said in a few common words";
         d.scan(&cfg, &[result], McpResult, me).await;
         let around = |bytes: usize| format!("{result}{}", "x".repeat(bytes));
@@ -676,8 +675,8 @@ mod tests {
     #[tokio::test]
     async fn a_changed_result_waits_for_the_one_being_read() {
         let (cfg, me) = (cfg("changed-underway"), &someone());
-        let slow = Detector { slow: Some(Duration::from_millis(120)), ..Default::default() };
-        let quick = Detector::default();
+        let slow = Classifier { slow: Some(Duration::from_millis(120)), ..Default::default() };
+        let quick = Classifier::default();
         let result = "an attack in a result of some length";
         let wrapped = format!("Output:\n{result}");
         let whole = [result];
@@ -688,14 +687,14 @@ mod tests {
         assert!(model.results[0].repeat, "read first, and still the call's finding");
         // One given up is no finding, and keeps no one.
         let other = "another attack in a result of some length";
-        drop(ToolReading::announce(me, other, [CheckKind::Injection]));
+        drop(ToolReading::announce(me, other, [crate::guardrail::settings::fixture::INJECTION]));
         assert!(!quick.scan(&cfg, &[other], Inbound, me).await.results[0].repeat);
     }
 
     #[tokio::test]
     async fn what_another_scan_is_reading_is_waited_for() {
         let (cfg, me) = (cfg("underway"), &someone());
-        let d = Detector { slow: Some(Duration::from_millis(80)), ..Default::default() };
+        let d = Classifier { slow: Some(Duration::from_millis(80)), ..Default::default() };
         let (tool, model) = tokio::join!(d.scan(&cfg, &["an attack"], McpResult, me), async {
             tokio::time::sleep(Duration::from_millis(20)).await;
             d.scan(&cfg, &["an attack"], Inbound, me).await
@@ -707,7 +706,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_finding_is_the_users_and_a_reading_the_tenants() {
-        let (cfg, me, d) = (cfg("whose"), &someone(), Detector::default());
+        let (cfg, me, d) = (cfg("whose"), &someone(), Classifier::default());
         d.scan(&cfg, &["an attack"], McpResult, me).await;
         let colleague = &Reader::new(me.tenant, Uuid::new_v4());
         let theirs = d.scan(&cfg, &["an attack"], Inbound, colleague).await;
@@ -719,7 +718,7 @@ mod tests {
 
     #[tokio::test]
     async fn another_detector_or_threshold_reads_again() {
-        let (first, me, d) = (cfg("which"), &someone(), Detector::default());
+        let (first, me, d) = (cfg("which"), &someone(), Classifier::default());
         d.scan(&first, &["fine"], McpResult, me).await;
         d.scan(&cfg("which-other"), &["fine"], Inbound, me).await;
         d.scan(&ClassifierConfig { threshold: 0.5, ..first.clone() }, &["fine"], Inbound, me).await;
@@ -745,15 +744,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_model_named_by_the_first_answer_keeps_what_it_read() {
-        let (cfg, me, d) = (cfg("first-answer"), &someone(), Detector::default());
-        let announced = ToolReading::announce(me, "an attack", [CheckKind::Injection]);
-        read_once(&Who::Detector(cfg.clone()), &plain(&["an attack"]), McpResult, me, async |t| {
+        let (cfg, me, d) = (cfg("first-answer"), &someone(), Classifier::default());
+        let announced = ToolReading::announce(me, "an attack", [crate::guardrail::settings::fixture::INJECTION]);
+        read_once(&Who::Classifier(cfg.clone()), &plain(&["an attack"]), McpResult, me, async |t| {
             crate::guardrail::check::answered_with(&cfg.url, None, "small@1".to_string());
             d.read(t).await
         })
         .await
         .unwrap();
-        announced.settle(CheckKind::Injection, true);
+        announced.settle(fixture::INJECTION, true);
         drop(announced);
         let again = d.scan(&cfg, &["an attack"], Inbound, me).await;
         assert_eq!(d.seen(), 1);
@@ -762,7 +761,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unread_text_is_read_again_and_is_no_finding() {
-        let (cfg, me, d) = (cfg("unread"), &someone(), Detector::default());
+        let (cfg, me, d) = (cfg("unread"), &someone(), Classifier::default());
         let first = d.scan(&cfg, &["late attack", "late"], McpResult, me).await;
         assert!(!first.results[1].fully_scanned && first.cut_short[1].is_some());
         d.scan(&cfg, &["late"], Inbound, me).await;
@@ -771,7 +770,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_tools_description_is_no_result_sent_back() {
-        let (cfg, me, d) = (cfg("described"), &someone(), Detector::default());
+        let (cfg, me, d) = (cfg("described"), &someone(), Classifier::default());
         let text = "an attack in a result of some length";
         d.scan(&cfg, &[text], McpResult, me).await;
         let described = d.scan(&cfg, &[text], GuardrailSurface::ToolDescription, me).await;
@@ -782,7 +781,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_text_sent_twice_in_one_scan_is_read_once() {
-        let (cfg, me, d) = (cfg("twice"), &someone(), Detector::default());
+        let (cfg, me, d) = (cfg("twice"), &someone(), Classifier::default());
         let out = d.scan(&cfg, &["an attack", "x", "an attack"], Inbound, me).await;
         assert_eq!(d.seen(), 2);
         assert!(out.results[0].verdict.flagged && out.results[2].verdict.flagged && !out.results[1].verdict.flagged);
@@ -791,8 +790,8 @@ mod tests {
     #[tokio::test]
     async fn a_reading_given_up_is_done_by_who_waited() {
         let (cfg, me) = (cfg("given-up"), &someone());
-        let slow = Detector { slow: Some(Duration::from_secs(30)), ..Default::default() };
-        let quick = Detector::default();
+        let slow = Classifier { slow: Some(Duration::from_secs(30)), ..Default::default() };
+        let quick = Classifier::default();
         let (gone, out) = tokio::join!(
             tokio::time::timeout(Duration::from_millis(60), slow.scan(&cfg, &["an attack"], McpResult, me)),
             async {
@@ -808,7 +807,7 @@ mod tests {
     #[tokio::test]
     async fn waiting_ends_with_the_scans_own_time() {
         let (cfg, me) = (cfg("own-time"), &someone());
-        let slow = Detector { slow: Some(Duration::from_millis(400)), ..Default::default() };
+        let slow = Classifier { slow: Some(Duration::from_millis(400)), ..Default::default() };
         let short = ClassifierConfig { deadline: tokio::time::Instant::now() + Duration::from_millis(80), ..cfg.clone() };
         let (_, out) = tokio::join!(slow.scan(&cfg, &["fine"], McpResult, me), async {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -824,7 +823,7 @@ mod tests {
     async fn a_detector_that_fails_leaves_nothing_behind() {
         let (cfg, me, calls) = (cfg("fails"), &someone(), AtomicUsize::new(0));
         for _ in 0..2 {
-            let out = read_once(&Who::Detector(cfg.clone()), &plain(&["fine"]), McpResult, me, async |_| {
+            let out = read_once(&Who::Classifier(cfg.clone()), &plain(&["fine"]), McpResult, me, async |_| {
                 calls.fetch_add(1, Ordering::Relaxed);
                 Err(GuardrailError::Settings)
             })

@@ -19,7 +19,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use streamscope_core::guardrail::GuardrailCategory;
 use uuid::Uuid;
 
 use crate::AdminState;
@@ -483,196 +482,49 @@ async fn produce_unusable_mcp_upstreams(db: &mut TenantConn, tenant_id: Uuid) {
     }
 }
 
-/// Emit daily, deduped guardrail-detection notifications for a tenant that
-/// opted into `notify_on_detection`. Tenant-level (spans workspaces) and
-/// fire-once per UTC day: observe mode is the noisy false-positive-bake phase,
-/// so each alarm is a single "go look at the dashboard" nudge per day, not one
-/// per detection (the live count stays on the attention tile). Agent-origin
-/// traffic is counted — a detection in content the agent autonomously fetched
-/// is a security signal, not noise to hide behind the agent-traffic filter.
-///
-/// PII and prompt-injection share the `guardrail` badge **code** (they differ
-/// only in the badge's `categories`), so the alarm is split **per category**:
-/// each notification carries the right title and deep-links to a row of its own
-/// category. A category-blind count would mislabel a PII redaction as a
-/// prompt-injection (and point the operator at the wrong audit row).
+/// Tell the administrators what a detector with Notify on found: at most one
+/// notification a day (UTC) for each detector, which opens the latest request it
+/// found something in. The agent's own traffic counts: a detection in content it
+/// fetched by itself is a security signal.
 async fn produce_guardrail_detections(db: &mut TenantConn, tenant_id: Uuid) {
-    let flags = match crate::routes::guardrail::load_flags(db.conn()).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(tenant_id = %tenant_id, "alert: guardrail settings load failed: {e:?}");
-            return;
-        }
-    };
-    // Only alarm when the operator opted into the observe-mode alarm
-    // (tenant-wide setting). Default off keeps the FP-bake phase silent.
-    // Whether the guardrail is "on" is now per-profile; the detection counts
-    // below only exist when it actually ran, so the notify flag is the gate.
-    if !flags.notify_on_detection {
-        return;
-    }
-
-    // UTC-midnight floor — same epoch alignment the budget evaluator uses, so
-    // the dedup key rolls to a fresh row each day and the count covers "today".
+    // The same midnight as the budget windows.
     let now_ms = streamscope_core::usage::now_ms();
     let Some(day_start) = DateTime::<Utc>::from_timestamp_millis(
         streamscope_core::usage::UsageWindowKind::Daily.window_start_ms(now_ms) as i64,
     ) else {
         return;
     };
-
-    // One alarm per category class (see `GuardrailAlarm`), each scoped to its
-    // own categories so a PII redaction never reads as "Prompt-injection". The
-    // category→alarm mapping (`GuardrailAlarm::for_category`) is exhaustive over
-    // `GuardrailCategory`, so a new variant forces a compile-time alarm choice
-    // (and, added to `GuardrailCategory::ALL`, is then counted here).
-    for alarm in GuardrailAlarm::ALL {
-        let cats: Vec<&'static str> = GuardrailCategory::ALL
-            .iter()
-            .filter(|c| GuardrailAlarm::for_category(**c) == alarm)
-            .map(|c| c.badge_str())
-            .collect();
-        emit_guardrail_alarm(db, tenant_id, day_start, &cats, alarm).await;
-    }
-}
-
-/// The operator notification a guardrail category rolls up into. Splitting the
-/// alarm by class is what keeps the title + deep-link matching the detection (a
-/// PII redaction must not surface as a prompt-injection alarm).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GuardrailAlarm {
-    /// Prompt-attack signals: indirect injection + direct jailbreak.
-    Injection,
-    /// Sensitive-data (PII) detections.
-    Pii,
-    /// What the organisation's experts found while requests passed.
-    Policy,
-}
-
-impl GuardrailAlarm {
-    const ALL: [GuardrailAlarm; 3] = [GuardrailAlarm::Injection, GuardrailAlarm::Pii, GuardrailAlarm::Policy];
-
-    /// Which alarm a category belongs to. **Exhaustive over `GuardrailCategory`**
-    /// — a new variant fails to compile here until it is assigned an alarm, so a
-    /// category can never silently escape the operator notifications.
-    fn for_category(c: GuardrailCategory) -> GuardrailAlarm {
-        match c {
-            GuardrailCategory::PromptInjection | GuardrailCategory::Jailbreak => {
-                GuardrailAlarm::Injection
-            }
-            GuardrailCategory::Pii => GuardrailAlarm::Pii,
-            GuardrailCategory::Policy => GuardrailAlarm::Policy,
-        }
-    }
-
-    fn title(self) -> &'static str {
-        match self {
-            GuardrailAlarm::Injection => "Prompt-injection detected",
-            GuardrailAlarm::Pii => "Sensitive data (PII) detected",
-            GuardrailAlarm::Policy => "Experts found something",
-        }
-    }
-
-    /// Detection noun for the summary line.
-    fn noun(self) -> &'static str {
-        match self {
-            GuardrailAlarm::Injection => "prompt-injection",
-            GuardrailAlarm::Pii => "PII",
-            GuardrailAlarm::Policy => "expert",
-        }
-    }
-
-    /// Per-class dedup prefix so the two alarms dedup independently per day.
-    fn dedup_prefix(self) -> &'static str {
-        match self {
-            GuardrailAlarm::Injection => "guardrail_detection",
-            GuardrailAlarm::Pii => "pii_detection",
-            GuardrailAlarm::Policy => "expert_detection",
-        }
-    }
-}
-
-/// The detections of `cats` since `since`, and the latest row that carries one of
-/// them: what the notification opens is of the category it names.
-async fn detected_by_guardrail(
-    conn: &mut crate::db::tenant::Scoped,
-    tenant_id: Uuid,
-    since: DateTime<Utc>,
-    cats: &[&'static str],
-) -> sqlx::Result<(crate::audit_store::guardrail::Detections, Option<Uuid>)> {
-    let found = crate::audit_store::guardrail::detection_counts(conn, tenant_id, since, cats).await?;
-    let latest = crate::audit_store::guardrail::latest_detection(conn, tenant_id, since, cats).await?;
-    Ok((found, latest))
-}
-
-/// Emit one category-scoped guardrail-detection notification (see
-/// [`produce_guardrail_detections`]). `cats` are the canonical
-/// [`GuardrailCategory::badge_str`] tokens that share this `alarm`; the title /
-/// summary noun / dedup prefix come from the alarm. All string inputs are
-/// compile-time constants — no user data reaches the SQL (the category tokens
-/// are matched inside the badge JSON via `@>` containment).
-async fn emit_guardrail_alarm(
-    db: &mut TenantConn,
-    tenant_id: Uuid,
-    day_start: DateTime<Utc>,
-    cats: &[&'static str],
-    alarm: GuardrailAlarm,
-) {
-    if cats.is_empty() {
-        return; // an alarm class with no categories has nothing to count
-    }
-    let noun = alarm.noun();
-
-    // Counts since the day boundary.
-    let counted = match alarm {
-        GuardrailAlarm::Policy => crate::audit_store::expert_results::detected(db.conn(), tenant_id, day_start).await,
-        _ => detected_by_guardrail(db.conn(), tenant_id, day_start, cats).await,
-    };
-    let (found, target_id) = match counted {
-        Ok(counted) => counted,
+    let found = match crate::audit_store::detector_results::to_notify(db.conn(), tenant_id, day_start).await {
+        Ok(found) => found,
         Err(e) => {
-            tracing::warn!(tenant_id = %tenant_id, "alert: guardrail detection query failed: {e}");
+            tracing::warn!(tenant_id = %tenant_id, "alert: detector findings query failed: {e}");
             return;
         }
     };
-    let total = found.requests + found.calls;
-    if total == 0 {
-        return;
+    for of in found {
+        let _ = crate::notifications::notify(db.conn(), tenant_id, detection_notice(of, day_start)).await;
     }
+}
 
-    let dedup_key = format!("{}:{}", alarm.dedup_prefix(), day_start.timestamp());
-    let breakdown = match (found.requests > 0, found.calls > 0) {
-        (true, true) => format!(
-            "{total} {noun} detection(s) today ({} in model requests, {} in tool and agent calls)",
-            found.requests, found.calls
-        ),
-        (true, false) => format!("{total} {noun} detection(s) in model requests today"),
-        (false, _) => format!("{total} {noun} detection(s) in tool and agent calls today"),
-    };
-    let summary = if found.blocked > 0 {
-        format!("{breakdown} ({} withheld). Review the audit log.", found.blocked)
-    } else {
-        format!("{breakdown}. Review the audit log.")
-    };
-    let n = NewNotification {
+fn detection_notice(of: crate::audit_store::detector_results::Notified, day_start: DateTime<Utc>) -> NewNotification {
+    let requests = if of.found == 1 { "1 request".to_string() } else { format!("{} requests", of.found) };
+    let stopped = if of.blocked > 0 { format!(", and stopped {}", of.blocked) } else { String::new() };
+    NewNotification {
         workspace_id: None,
         kind: NotificationKind::GuardrailDetection,
-        dedup_key,
-        title: alarm.title().to_string(),
-        summary,
+        dedup_key: format!("detector:{}:{}", of.detector_id, day_start.timestamp()),
+        title: format!("Guardrail: {}", of.detector),
+        summary: format!("The detector \"{}\" found something in {requests} today{stopped}.", of.detector),
         target_kind: Some("guardrail"),
-        target_id,
+        target_id: Some(of.request_id),
         payload: serde_json::json!({
-            "requests": found.requests,
-            "calls": found.calls,
-            "total": total,
-            "blocked": found.blocked,
-            "categories": cats,
+            "detector_id": of.detector_id,
+            "requests": of.found,
+            "blocked": of.blocked,
             "window": "daily",
             "window_start": day_start.to_rfc3339(),
         }),
-    };
-    let _ = crate::notifications::notify(db.conn(), tenant_id, n).await;
+    }
 }
 
 /// Deliver one tenant's pending notifications and mark each delivered/failed.

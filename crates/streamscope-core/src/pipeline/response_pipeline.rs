@@ -5455,6 +5455,7 @@ pub async fn finalize_audit(
             let surface = crate::guardrail::GuardrailSurface::Response;
             if let Some(found) = crate::guardrail::run_pii(&pii, &inputs, surface) {
                 transform_state.response_guardrail_steps.extend(found.steps);
+                found.said.into_iter().for_each(|(_, said)| meta.reader.results().add(said));
                 for b in found.badges {
                     transform_state.badges.add(b);
                 }
@@ -9966,7 +9967,7 @@ pub fn assemble_audit_record(
         message_blobs: Vec::new(),
         buffered_blobs: Vec::new(),
         chat_media_summary: None,
-        expert_results: meta.reader.results().clone(),
+        detector_results: meta.reader.results().clone(),
         // Set at the record's hand-off to the audit channel.
         request_memory: None,
     };
