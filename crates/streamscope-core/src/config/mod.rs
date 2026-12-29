@@ -21,7 +21,6 @@ pub mod tool_profile_seed;
 pub mod tool_rules;
 pub mod tool_rules_detectors;
 pub mod tool_rules_normalize;
-pub mod tool_rules_semantic;
 pub mod upstream_transport;
 
 use std::collections::HashMap;

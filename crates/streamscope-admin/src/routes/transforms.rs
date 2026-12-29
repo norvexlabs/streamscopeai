@@ -1,10 +1,9 @@
-//! Transform program CRUD and agent suggestion management.
+//! Transform programs, and the experts of the agent.
 //!
-//! Manages scripts that modify LLM requests and responses. Programs have
-//! a phase (request/response), scope (global, system_prompt, messages, tools),
-//! priority, and optional model/app filters. Also manages program suggestions
-//! from the LLM agent: approve, reject, dismiss, and wipe operations.
-//! Expert memory and snippet endpoints for the agent dashboard live here too.
+//! A program is a script that modifies LLM requests and responses: a phase
+//! (request/response), a scope (global, system_prompt, messages, tools), a
+//! priority, and optional model/app filters. The experts, their prompt snippets
+//! and their dashboard are managed here too.
 
 use std::sync::Arc;
 
@@ -18,7 +17,7 @@ use utoipa::{IntoParams, ToSchema};
 use super::expert_questions::{self, ExpertQuestion, ExpertQuestionSettings, ExpertUse};
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery, TotalPage};
 use crate::AdminState;
-use crate::agent::experts::{default_snippet_keys, EXPERT_COLORS};
+use crate::agent::experts::{default_snippet_keys, ExpertInput, ExpertOutput, EXPERT_COLORS};
 use crate::db::tenant::{Scoped, TenantConn};
 
 // Valid scopes per phase.
@@ -227,37 +226,12 @@ pub struct TestProgramResponse {
     pub error: Option<String>,
 }
 
-#[derive(Serialize, sqlx::FromRow, ToSchema)]
-#[allow(dead_code)] // constructed by sqlx::query_as at runtime
-pub struct SuggestionResponse {
-    pub id: uuid::Uuid,
-    pub expert_axis: String,
-    pub title: String,
-    pub rationale: String,
-    pub proposed_source: String,
-    pub proposed_phase: String,
-    pub proposed_scope: String,
-    pub proposed_model_filter: Option<String>,
-    pub proposed_app_filter: Option<String>,
-    /// Optional fast-find / span-finder regex carried onto the promoted program.
-    pub proposed_trigger_regex: Option<String>,
-    /// `span` = per-match `def transform(m)`; `None`/`full` = whole-scope `def transform(ctx)`.
-    pub proposed_match_mode: Option<String>,
-    pub status: String,
-    pub program_id: Option<uuid::Uuid>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub reviewed_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// Hash of every field an approval installs; send it back on approve so
-    /// the approval installs exactly what was reviewed.
-    pub content_hash: String,
-}
-
 /// Expert prompt snippet — stored one row per snippet in the `prompt_snippets`
 /// table (keyed `(tenant_id, snippet_key)`). Shape matches the markdown
 /// frontmatter loader at `seed_loader::SnippetEntry`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PromptSnippet {
-    /// Stable key used in expert `prompt_snippets` arrays (e.g. `memory`, `session`).
+    /// Stable key used in expert `prompt_snippets` arrays (e.g. `session`, `alert`).
     pub key: String,
     /// Human-readable label shown in the admin UI.
     pub label: String,
@@ -267,47 +241,6 @@ pub struct PromptSnippet {
     /// (and user-edited builtins) set this false so seeds don't overwrite them.
     #[serde(default)]
     pub is_builtin: bool,
-}
-
-#[derive(Serialize, sqlx::FromRow, ToSchema)]
-#[allow(dead_code)] // constructed by sqlx::query_as at runtime
-pub struct ToolRuleSuggestionResponse {
-    pub id: uuid::Uuid,
-    pub expert_axis: String,
-    /// Agent-minted stable rule identifier (e.g. `ASI06-01`), carried onto
-    /// the rule an approval creates.
-    pub proposed_rule_id: String,
-    pub title: String,
-    pub description: Option<String>,
-    pub risk: String,
-    pub phase: String,
-    pub scope: String,
-    /// AND-of-conditions the rule would match, so the UI renders the rule
-    /// preview without a second query. Read as stored, so a list never fails
-    /// over one row: the spec states the shape an agent writes.
-    #[schema(value_type = Vec<streamscope_core::config::tool_rules::MatchCondition>)]
-    pub match_conditions: sqlx::types::Json<serde_json::Value>,
-    /// The rule's action, read as stored (see `match_conditions`).
-    #[schema(value_type = streamscope_core::config::tool_rules::RuleAction)]
-    pub action: sqlx::types::Json<serde_json::Value>,
-    pub priority: i32,
-    pub model_filter: Option<String>,
-    pub app_filter: Option<String>,
-    pub mcp_server_filter: Option<String>,
-    pub rationale: String,
-    pub status: String,
-    #[schema(value_type = Option<Vec<String>>)]
-    pub source_sessions: Option<sqlx::types::Json<Vec<String>>>,
-    /// External security-framework entries the agent cited when proposing
-    /// this rule (e.g. `["OWASP-LLM01", "CWE-78"]`). Populated only when the
-    /// expert consumed the framework knowledge pack. Display-only.
-    #[schema(value_type = Option<Vec<String>>)]
-    pub framework_refs: Option<sqlx::types::Json<Vec<String>>>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub reviewed_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// Hash of every field an approval installs; send it back on approve so
-    /// the approval installs exactly what was reviewed.
-    pub content_hash: String,
 }
 
 // ─── Expert response types ───
@@ -322,7 +255,6 @@ pub struct ExpertResponse {
     pub is_builtin: bool,
     pub last_processed_at: Option<chrono::DateTime<chrono::Utc>>,
     pub sessions_analyzed: i64,
-    pub has_memory: bool,
     pub input_types: Vec<String>,
     pub output_types: Vec<String>,
     pub model_override: Option<String>,
@@ -347,17 +279,11 @@ pub struct CreateExpertResponse {
 }
 
 #[derive(Serialize, ToSchema)]
-pub struct ExpertMemoryResponse {
-    pub memory: String,
-}
-
-#[derive(Serialize, ToSchema)]
 pub struct AgentStatusResponse {
     pub enabled: bool,
     pub model: String,
     pub interval_secs: u64,
     pub last_cycle_at: Option<String>,
-    pub pending_suggestions: i64,
     pub expert_count: i64,
 }
 
@@ -427,13 +353,6 @@ pub struct FindingDrillDowns {
 }
 
 #[derive(Serialize, ToSchema)]
-pub struct SuggestionCounts {
-    pub pending: i64,
-    pub implemented: i64,
-    pub rejected: i64,
-}
-
-#[derive(Serialize, ToSchema)]
 pub struct ExpertDashboardEntry {
     pub id: uuid::Uuid,
     pub axis: String,
@@ -441,23 +360,12 @@ pub struct ExpertDashboardEntry {
     pub enabled: bool,
     pub sessions_analyzed: i64,
     pub last_processed_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub has_memory: bool,
     pub input_types: Vec<String>,
     pub output_types: Vec<String>,
     pub model_override: Option<String>,
     pub color: Option<String>,
     pub prompt_snippets: Option<Vec<String>>,
     pub alert_counts: AlertCounts,
-    pub suggestion_counts: SuggestionCounts,
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct RecentSuggestion {
-    pub id: uuid::Uuid,
-    pub expert_axis: String,
-    pub title: String,
-    pub status: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -483,11 +391,8 @@ pub struct ExpertDashboardResponse {
     /// The sessions each of `found`'s figures counts.
     pub found_drill_downs: FindingDrillDowns,
     pub total_sessions_analyzed: i64,
-    pub pending_suggestions: i64,
-    pub pending_tool_rule_suggestions: i64,
     pub active_experts: usize,
     pub experts: Vec<ExpertDashboardEntry>,
-    pub recent_suggestions: Vec<RecentSuggestion>,
     pub agent: AgentMetrics,
 }
 
@@ -1031,7 +936,7 @@ pub struct ValidateRequest {
 }
 
 /// Refuses a source over the size limit, before anything compiles it: every path that takes a
-/// source from a request or a suggestion calls this first.
+/// source from a request calls this first.
 fn within_size(source: &str) -> Result<(), ApiError> {
     let max_script_size = crate::settings::admin_settings().max_script_size;
     if source.len() > max_script_size {
@@ -1260,563 +1165,6 @@ fn context_to_json(
     })
 }
 
-// ─── Suggestions ───
-
-#[utoipa::path(
-    get,
-    path = "/api/v1/admin/transforms/suggestions",
-    tag = "Transforms",
-    params(PageQuery),
-    responses(
-        (status = 200, description = "Paginated list of transform suggestions", body = OffsetPage<SuggestionResponse>),
-        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn list_suggestions(
-    mut db: TenantConn,
-    Query(page): Query<PageQuery>,
-) -> Result<Json<OffsetPage<SuggestionResponse>>, ApiError> {
-    let (limit, offset) = page.resolve();
-    let min_seen = crate::settings::admin_settings().agent_suggestion_min_seen;
-    // Pending entries surface only after the multi-cycle gate
-    // (`seen_count >= min_seen`); approved/rejected history is always
-    // visible so reviewers can browse decisions and undo as needed.
-    let rows: Vec<SuggestionResponse> = sqlx::query_as::<_, SuggestionResponse>(sqlx::AssertSqlSafe(format!(
-        "SELECT id, expert_axis, title, rationale, proposed_source, proposed_phase, proposed_scope, proposed_model_filter, proposed_app_filter, proposed_trigger_regex, proposed_match_mode, status, program_id, created_at, reviewed_at, \
-                {PROGRAM_SUGGESTION_HASH_SQL} AS content_hash \
-         FROM program_suggestions \
-         WHERE status != 'pending' OR seen_count >= $3 \
-         ORDER BY created_at DESC LIMIT $1 OFFSET $2",
-    )))
-    .bind(limit + 1)
-    .bind(offset)
-    .bind(min_seen)
-    .fetch_all(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("list suggestions: {e}");
-        ApiError::internal("internal error")
-    })?;
-
-    Ok(Json(OffsetPage::from_overfetched(rows, limit, offset)))
-}
-
-#[derive(Deserialize, ToSchema)]
-pub struct ApproveToolRuleSuggestionRequest {
-    /// `content_hash` of the suggestion as the reviewer saw it.
-    pub content_hash: String,
-    /// The tool profile the promoted rule lands in. Omit (or `null`) to use
-    /// the tenant default profile.
-    #[serde(default)]
-    pub profile_id: Option<uuid::Uuid>,
-}
-
-/// The content a reviewer approves: the suggestion's `content_hash` as the
-/// list showed it. Required on every approve body — an agent re-proposal
-/// rewrites a pending row in place, so the hash is what ties the installed
-/// content to the content that was reviewed.
-#[derive(Deserialize, ToSchema)]
-pub struct ApproveSuggestionRequest {
-    /// `content_hash` of the suggestion as the reviewer saw it.
-    pub content_hash: String,
-}
-
-/// The reviewed version a claim must still match: the table's content-hash
-/// SQL expression and the hash the reviewer approved.
-pub(super) struct ReviewedContent<'a> {
-    pub hash_sql: &'static str,
-    pub content_hash: &'a str,
-}
-
-/// The columns an approval installs from a pending suggestion — what the claim
-/// returns and what its `content_hash` covers, one list for both.
-macro_rules! program_suggestion_columns {
-    () => {
-        "title, proposed_source, proposed_phase, proposed_scope, proposed_model_filter, proposed_app_filter, proposed_trigger_regex, proposed_match_mode"
-    };
-}
-pub(super) const PROGRAM_SUGGESTION_COLUMNS: &str = program_suggestion_columns!();
-/// `content_hash` of a suggestion row, over exactly [`PROGRAM_SUGGESTION_COLUMNS`].
-pub(super) const PROGRAM_SUGGESTION_HASH_SQL: &str =
-    concat!("encode(sha256(convert_to(jsonb_build_array(", program_suggestion_columns!(), ")::text, 'UTF8')), 'hex')");
-
-/// The columns an approval installs from a pending suggestion — what the claim
-/// returns and what its `content_hash` covers, one list for both.
-macro_rules! tool_rule_suggestion_columns {
-    () => {
-        "proposed_rule_id, title, description, risk, phase, scope, match_conditions, action, priority, model_filter, app_filter, mcp_server_filter, framework_refs"
-    };
-}
-pub(super) const TOOL_RULE_SUGGESTION_COLUMNS: &str = tool_rule_suggestion_columns!();
-/// `content_hash` of a suggestion row, over exactly [`TOOL_RULE_SUGGESTION_COLUMNS`].
-pub(super) const TOOL_RULE_SUGGESTION_HASH_SQL: &str =
-    concat!("encode(sha256(convert_to(jsonb_build_array(", tool_rule_suggestion_columns!(), ")::text, 'UTF8')), 'hex')");
-
-/// Claim a pending suggestion in `table` for `status` and return its proposed
-/// content, read as `columns`. The claim IS the read: an agent cycle that
-/// re-proposes the suggestion rewrites the pending row in place, so content read
-/// before the claim could differ from the row marked approved — and with
-/// `reviewed`, a row whose content no longer hashes to what the reviewer saw is
-/// not claimed (409 `SuggestionChanged`). Must run inside the transaction that
-/// installs the content — its row lock also serialises two concurrent
-/// approvals, the second answering 404. A failure after the claim rolls the
-/// transaction back and leaves the suggestion pending.
-pub(super) async fn claim_pending_suggestion<T>(
-    conn: &mut Scoped,
-    table: &'static str,
-    id: uuid::Uuid,
-    status: &'static str,
-    columns: &'static str,
-    reviewed: Option<ReviewedContent<'_>>,
-) -> Result<T, ApiError>
-where
-    T: Send + Unpin + for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow>,
-{
-    let mut sql = format!(
-        "UPDATE {table} SET status = $2, reviewed_at = now() \
-         WHERE id = $1 AND status = 'pending'"
-    );
-    if let Some(r) = &reviewed {
-        sql.push_str(" AND ");
-        sql.push_str(r.hash_sql);
-        sql.push_str(" = $3");
-    }
-    sql.push_str(" RETURNING ");
-    sql.push_str(columns);
-    let mut q = sqlx::query_as::<_, T>(sqlx::AssertSqlSafe(sql)).bind(id).bind(status);
-    if let Some(r) = &reviewed {
-        q = q.bind(r.content_hash);
-    }
-    let claimed = q.fetch_optional(&mut *conn).await.map_err(|e| {
-        tracing::error!("claim {table} {id} {status}: {e}");
-        ApiError::internal("internal error")
-    })?;
-    if let Some(row) = claimed {
-        return Ok(row);
-    }
-    // Nothing claimed: still pending means the content moved under the
-    // reviewer; anything else is gone or already decided.
-    if reviewed.is_some() {
-        let still_pending = sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(format!(
-            "SELECT EXISTS (SELECT 1 FROM {table} WHERE id = $1 AND status = 'pending')"
-        )))
-        .bind(id)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|e| {
-            tracing::error!("recheck {table} {id}: {e}");
-            ApiError::internal("internal error")
-        })?;
-        if still_pending {
-            return Err(ApiError::conflict(
-                "the suggestion changed since it was reviewed — reload it and review again",
-                ApiErrorCode::SuggestionChanged,
-            ));
-        }
-    }
-    Err(ApiError::not_found("suggestion not found or not pending", ApiErrorCode::SuggestionNotFound))
-}
-
-/// Reject a pending suggestion in `table`; the row is kept as history.
-pub(super) async fn reject_pending_suggestion(
-    db: &mut TenantConn,
-    table: &'static str,
-    id: uuid::Uuid,
-) -> Result<Json<ActionResponse>, ApiError> {
-    claim_pending_suggestion::<(uuid::Uuid,)>(db.conn(), table, id, "rejected", "id", None).await?;
-    Ok(Json(ActionResponse::ok()))
-}
-
-#[utoipa::path(
-    post,
-    path = "/api/v1/admin/transforms/suggestions/{id}/actions/approve",
-    tag = "Transforms",
-    params(("id" = Uuid, Path, description = "Suggestion ID")),
-    request_body = ApproveSuggestionRequest,
-    responses(
-        (status = 200, description = "Suggestion approved; `impact.program_id` names the program it created", body = ActionResponse),
-        (status = 400, description = "The proposed program is invalid", body = ApiErrorResponse),
-        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
-        (status = 404, description = "Suggestion not found or not pending", body = ApiErrorResponse),
-        (status = 409, description = "The suggestion changed since it was reviewed (`suggestion_changed`), or a program with its title already exists", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn approve_suggestion(
-    State(state): State<Arc<AdminState>>,
-    mut db: TenantConn,
-    Path(id): Path<uuid::Uuid>,
-    Json(req): Json<ApproveSuggestionRequest>,
-) -> Result<Json<ActionResponse>, ApiError> {
-    // The proposed source compiles, checked before the transaction: a compile takes
-    // up to seconds, and holds no connection and no row lock. A row that is not
-    // the reviewed one is not read here: the claim below refuses it.
-    let reviewed: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT proposed_source FROM program_suggestions WHERE id = $1 AND status = 'pending' AND {PROGRAM_SUGGESTION_HASH_SQL} = $2"
-    )))
-        .bind(id)
-        .bind(&req.content_hash)
-        .fetch_optional(db.conn())
-        .await
-        .map_err(|e| {
-            tracing::error!("read suggestion {id}: {e}");
-            ApiError::internal("internal error")
-        })?;
-    if let Some(source) = &reviewed {
-        within_size(source)?;
-        let (again, compiles) = db.released_for(&state.db, must_compile(source)).await?;
-        db = again;
-        compiles?;
-    }
-
-    // Claim and read the suggestion in the transaction that creates the
-    // program, so the program is built from exactly the row marked implemented.
-    let tenant_uuid = db.tenant_uuid();
-    let mut tx = db.conn().begin().await.map_err(|e| {
-        tracing::error!("begin suggestion approve tx: {e}");
-        ApiError::internal("internal error")
-    })?;
-    let (title, source, phase, scope, model_filter, app_filter, trigger_raw, match_mode_raw) =
-        claim_pending_suggestion::<(String, String, String, String, Option<String>, Option<String>, Option<String>, Option<String>)>(
-            &mut tx,
-            "program_suggestions",
-            id,
-            "implemented",
-            PROGRAM_SUGGESTION_COLUMNS,
-            Some(ReviewedContent { hash_sql: PROGRAM_SUGGESTION_HASH_SQL, content_hash: &req.content_hash }),
-        )
-        .await?;
-
-    // Normalise the span/trigger fields (rejects a bad trigger or span
-    // without a trigger). `match_mode` selects the script contract.
-    let trigger_regex = validate_trigger_regex(trigger_raw.as_deref())?;
-    let match_mode = validate_match_mode(match_mode_raw.as_deref(), trigger_regex.as_deref())?;
-
-    // The source claimed is the one compiled above (the same reviewed hash), unless
-    // the row became the reviewed one in between.
-    if reviewed.as_deref() != Some(source.as_str()) {
-        return Err(ApiError::conflict(
-            "the suggestion changed since it was reviewed — reload it and review again",
-            ApiErrorCode::SuggestionChanged,
-        ));
-    }
-
-    // Validate phase/scope combination
-    let valid_scopes = match phase.as_str() {
-        "response" => VALID_RESPONSE_SCOPES,
-        _ => VALID_REQUEST_SCOPES,
-    };
-    if !valid_scopes.contains(&scope.as_str()) {
-        return Err(ApiError::bad_request(format!("invalid scope '{}' for phase '{}', must be one of: {}", scope, phase, valid_scopes.join(", ")))
-            .code(ApiErrorCode::TransformScopeInvalid));
-    }
-
-    // Create the program on the Default transform profile (the shared base) —
-    // profile_id is NOT NULL.
-    let default_transform_id = super::profiles::default_profile_id(
-        &mut tx,
-        tenant_uuid,
-        streamscope_core::config::ProfileKind::Transform,
-    )
-    .await?
-    .ok_or_else(|| ApiError::internal("no default transform profile"))?;
-    let program_id = sqlx::query_scalar::<_, uuid::Uuid>(
-        "INSERT INTO transform_programs (name, description, source, phase, scope, priority, enabled, model_filter, app_filter, trigger_regex, match_mode, tenant_id, profile_id) \
-         VALUES ($1, $2, $3, $4, $5, 100, true, $6, $7, $8, $9, $10, $11) RETURNING id",
-    )
-    .bind(&title)
-    .bind(format!("Auto-created from suggestion {id}"))
-    .bind(&source)
-    .bind(&phase)
-    .bind(&scope)
-    .bind(&model_filter)
-    .bind(&app_filter)
-    .bind(&trigger_regex)
-    .bind(&match_mode)
-    .bind(tenant_uuid)
-    .bind(default_transform_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| {
-        if super::is_unique_violation(&e) {
-            return ApiError::conflict(
-                "a program with this suggestion's title already exists (a deleted built-in keeps its name) — \
-                 rename that program, or reject the suggestion",
-                ApiErrorCode::TransformNameTaken,
-            );
-        }
-        tracing::error!("create program from suggestion: {e}");
-        ApiError::internal("failed to create program")
-    })?;
-    sqlx::query("UPDATE program_suggestions SET program_id = $2 WHERE id = $1")
-        .bind(id)
-        .bind(program_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            tracing::error!("link suggestion to program: {e}");
-            ApiError::internal("internal error")
-        })?;
-    tx.commit().await.map_err(|e| {
-        tracing::error!("commit suggestion approve tx: {e}");
-        ApiError::internal("internal error")
-    })?;
-
-    Ok(Json(ActionResponse::ok().with_impact(super::ActionImpact { program_id: Some(program_id), ..Default::default() })))
-}
-
-#[utoipa::path(
-    post,
-    path = "/api/v1/admin/transforms/suggestions/{id}/actions/reject",
-    tag = "Transforms",
-    params(("id" = Uuid, Path, description = "Suggestion ID")),
-    responses(
-        (status = 200, description = "Suggestion rejected", body = ActionResponse),
-        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
-        (status = 404, description = "Suggestion not found or not pending", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn reject_suggestion(
-    mut db: TenantConn,
-    Path(id): Path<uuid::Uuid>,
-) -> Result<Json<ActionResponse>, ApiError> {
-    reject_pending_suggestion(&mut db, "program_suggestions", id).await
-}
-
-// ─── Tool Rule Suggestions ───
-
-#[utoipa::path(
-    get,
-    path = "/api/v1/admin/experts/tool-rule-suggestions",
-    tag = "Experts",
-    params(PageQuery),
-    responses(
-        (status = 200, description = "Paginated list of tool rule suggestions", body = OffsetPage<ToolRuleSuggestionResponse>),
-        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn list_tool_rule_suggestions(
-    mut db: TenantConn,
-    Query(page): Query<PageQuery>,
-) -> Result<Json<OffsetPage<ToolRuleSuggestionResponse>>, ApiError> {
-    let (limit, offset) = page.resolve();
-    let min_seen = crate::settings::admin_settings().agent_suggestion_min_seen;
-    let rows: Vec<ToolRuleSuggestionResponse> = sqlx::query_as::<_, ToolRuleSuggestionResponse>(sqlx::AssertSqlSafe(format!(
-        "SELECT id, expert_axis, proposed_rule_id, title, description, risk, \
-                phase, scope, match_conditions, action, priority, model_filter, \
-                app_filter, mcp_server_filter, rationale, status, source_sessions, \
-                framework_refs, created_at, reviewed_at, \
-                {TOOL_RULE_SUGGESTION_HASH_SQL} AS content_hash \
-         FROM tool_rule_suggestions \
-         WHERE status != 'pending' OR seen_count >= $3 \
-         ORDER BY created_at DESC LIMIT $1 OFFSET $2",
-    )))
-    .bind(limit + 1)
-    .bind(offset)
-    .bind(min_seen)
-    .fetch_all(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("list tool rule suggestions: {e}");
-        ApiError::internal("internal error")
-    })?;
-
-    Ok(Json(OffsetPage::from_overfetched(rows, limit, offset)))
-}
-
-#[utoipa::path(
-    post,
-    path = "/api/v1/admin/experts/tool-rule-suggestions/{id}/actions/approve",
-    tag = "Experts",
-    params(("id" = Uuid, Path, description = "Tool rule suggestion ID")),
-    request_body = ApproveToolRuleSuggestionRequest,
-    responses(
-        (status = 200, description = "Suggestion approved; the rule is active", body = ActionResponse),
-        (status = 400, description = "The proposed rule is invalid", body = ApiErrorResponse),
-        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
-        (status = 404, description = "Suggestion not found or not pending", body = ApiErrorResponse),
-        (status = 409, description = "The suggestion changed since it was reviewed (`suggestion_changed`), or a rule with the proposed id already exists", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn approve_tool_rule_suggestion(
-    mut db: TenantConn,
-    Path(id): Path<uuid::Uuid>,
-    Json(req): Json<ApproveToolRuleSuggestionRequest>,
-) -> Result<Json<ActionResponse>, ApiError> {
-    // Claim and read the suggestion in the unified rule shape, in the
-    // transaction that inserts the rule — the rule is built from exactly the row
-    // marked approved. Phase/scope/match and the tagged action JSONB are stored
-    // verbatim from the agent proposal. proposed_rule_id propagates onto the
-    // promoted rule so the blocked-tool banner has a stable code; framework_refs
-    // carries the expert's citations forward to the active rule.
-    let tenant_id = db.tenant_uuid();
-    let mut tx = db.conn().begin().await.map_err(|e| {
-        tracing::error!("begin tool_rules tx: {e}");
-        ApiError::internal("internal error")
-    })?;
-    let (
-        proposed_rule_id,
-        title,
-        description,
-        risk,
-        phase_str,
-        scope_str,
-        match_json,
-        action_json,
-        priority,
-        model_filter,
-        app_filter,
-        mcp_server_filter,
-        framework_refs,
-    ) = claim_pending_suggestion::<(
-        String,                                            // proposed_rule_id
-        String,                                            // title
-        Option<String>,                                    // description
-        String,                                            // risk
-        String,                                            // phase
-        String,                                            // scope
-        sqlx::types::Json<serde_json::Value>,              // match_conditions
-        sqlx::types::Json<serde_json::Value>,              // action
-        i32,                                               // priority
-        Option<String>,                                    // model_filter
-        Option<String>,                                    // app_filter
-        Option<String>,                                    // mcp_server_filter
-        Option<sqlx::types::Json<Vec<String>>>,            // framework_refs
-    )>(
-        &mut tx,
-        "tool_rule_suggestions",
-        id,
-        "approved",
-        TOOL_RULE_SUGGESTION_COLUMNS,
-        Some(ReviewedContent { hash_sql: TOOL_RULE_SUGGESTION_HASH_SQL, content_hash: &req.content_hash }),
-    )
-    .await?;
-
-    // Reconstruct the full Rule, validate via the unified validator, and
-    // serialize back to JSON for storage in tool_rules.
-    use streamscope_core::config::tool_rules;
-    let phase: tool_rules::Phase = serde_json::from_value(serde_json::json!(phase_str))
-        .map_err(|_| {
-            ApiError::bad_request(format!("suggestion has invalid phase: {phase_str}"))
-                .code(ApiErrorCode::SuggestionRuleInvalid)
-        })?;
-    let scope: tool_rules::Scope = serde_json::from_value(serde_json::json!(scope_str))
-        .map_err(|_| {
-            ApiError::bad_request(format!("suggestion has invalid scope: {scope_str}"))
-                .code(ApiErrorCode::SuggestionRuleInvalid)
-        })?;
-    let conditions: Vec<tool_rules::MatchCondition> =
-        serde_json::from_value(match_json.0.clone()).map_err(|e| {
-            ApiError::bad_request(format!("suggestion has invalid match[]: {e}"))
-                .code(ApiErrorCode::SuggestionRuleInvalid)
-        })?;
-    let action: tool_rules::RuleAction =
-        serde_json::from_value(action_json.0.clone()).map_err(|e| {
-            ApiError::bad_request(format!("suggestion has invalid action: {e}"))
-                .code(ApiErrorCode::SuggestionRuleInvalid)
-        })?;
-
-    // The landing scope: operator-chosen profile (validated in-tenant), or the
-    // Default tool profile (the shared base) when none is given — a rule always
-    // belongs to a profile (profile_id is NOT NULL).
-    let target_profile_id: Option<uuid::Uuid> = match req.profile_id {
-        Some(pid) => {
-            super::profiles::ensure_profile_exists(&mut tx, pid, streamscope_core::config::ProfileKind::Tools).await?;
-            Some(pid)
-        }
-        None => super::profiles::default_profile_id(
-            &mut tx,
-            tenant_id,
-            streamscope_core::config::ProfileKind::Tools,
-        )
-        .await?,
-    };
-
-    let rule = tool_rules::Rule {
-        id: proposed_rule_id,
-        title: Some(title),
-        description,
-        risk,
-        phase,
-        scope,
-        conditions,
-        action,
-        priority,
-        model_filter,
-        app_filter,
-        mcp_server_filter,
-        a2a_agent_filter: None,
-        outside_sandbox_only: false,
-        enabled: true,
-        framework_refs: framework_refs
-            .as_deref()
-            .cloned()
-            .unwrap_or_default(),
-        // Approved rules become custom (user-owned) — sync won't overwrite.
-        is_builtin: false,
-        // Shared (None) or a specific profile, per the operator's choice.
-        profile_id: target_profile_id,
-        // Approvals never fork — that's the per-profile "Customize here" path.
-        forked_from: None,
-    };
-    tool_rules::validate(&rule).map_err(|_| {
-        ApiError::bad_request("suggestion failed validation against rule schema")
-            .code(ApiErrorCode::SuggestionRuleInvalid)
-    })?;
-
-    // Per-row insert — no whole-collection rewrite — committed with the claim.
-    // A live `rule_id` collision (most likely an existing builtin
-    // re-suggestion) → 409 so the operator resolves it manually; the
-    // transaction rolls back and the suggestion stays pending.
-    if super::tool_rules::add_rule(&mut tx, tenant_id, &rule)
-        .await?
-        .is_none()
-    {
-        return Err(ApiError::conflict(format!(
-            "rule id '{}' already exists in tool_rules — reject this suggestion \
-             or delete the existing rule first",
-            rule.id
-        ), ApiErrorCode::ToolRiskRuleIdCollision));
-    }
-
-    tx.commit().await.map_err(|e| {
-        tracing::error!("commit tool_rules tx: {e}");
-        ApiError::internal("failed to update config")
-    })?;
-
-
-    Ok(Json(ActionResponse::ok()))
-}
-
-#[utoipa::path(
-    post,
-    path = "/api/v1/admin/experts/tool-rule-suggestions/{id}/actions/reject",
-    tag = "Experts",
-    params(("id" = Uuid, Path, description = "Tool rule suggestion ID")),
-    responses(
-        (status = 200, description = "Suggestion rejected", body = ActionResponse),
-        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
-        (status = 404, description = "Suggestion not found or not pending", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn reject_tool_rule_suggestion(
-    mut db: TenantConn,
-    Path(id): Path<uuid::Uuid>,
-) -> Result<Json<ActionResponse>, ApiError> {
-    reject_pending_suggestion(&mut db, "tool_rule_suggestions", id).await
-}
-
 // ─── Prompt Snippets ───
 
 #[utoipa::path(
@@ -2016,7 +1364,6 @@ pub async fn list_experts(
         is_builtin: bool,
         last_processed_at: Option<chrono::DateTime<chrono::Utc>>,
         sessions_analyzed: i64,
-        memory: String,
         input_types: Vec<String>,
         output_types: Vec<String>,
         model_override: Option<String>,
@@ -2028,7 +1375,7 @@ pub async fn list_experts(
     }
 
     let rows = sqlx::query_as::<_, ExpertRow>(
-        "SELECT id, axis, description, prompt, enabled, is_builtin, last_processed_at, sessions_analyzed, memory, input_types, output_types, model_override, created_at, updated_at, prompt_snippets, color, merge_enabled \
+        "SELECT id, axis, description, prompt, enabled, is_builtin, last_processed_at, sessions_analyzed, input_types, output_types, model_override, created_at, updated_at, prompt_snippets, color, merge_enabled \
          FROM agent_experts WHERE NOT suppressed ORDER BY axis LIMIT $1 OFFSET $2",
     )
     .bind(limit)
@@ -2057,7 +1404,6 @@ pub async fn list_experts(
             is_builtin: r.is_builtin,
             last_processed_at: r.last_processed_at,
             sessions_analyzed: r.sessions_analyzed,
-            has_memory: !r.memory.is_empty(),
             input_types: r.input_types,
             output_types: r.output_types,
             model_override: r.model_override,
@@ -2098,14 +1444,27 @@ pub struct CreateExpertRequest {
 }
 
 /// An expert runs a prompt or asks a question, never both, and stays what it
-/// is: a prompt's fields say nothing of a question, and the reverse.
-fn refuse_mixed_expert(asks: bool, input_types: Option<&[String]>, prompt_fields: bool) -> Result<(), ApiError> {
+/// is: a prompt's fields say nothing of a question, and the reverse. The types a
+/// prompt names are ones the agent knows, and at least one of each: an expert
+/// with none would read nothing, or have nothing to answer.
+fn refuse_mixed_expert(
+    asks: bool,
+    input_types: Option<&[String]>,
+    output_types: Option<&[String]>,
+    prompt_fields: bool,
+) -> Result<(), ApiError> {
     let refused = |why| Err(ApiError::bad_request(why).code(ApiErrorCode::ValidationFailed));
-    if asks && (prompt_fields || input_types.is_some()) {
+    if asks && (prompt_fields || input_types.is_some() || output_types.is_some()) {
         return refused("an expert that asks a question has no prompt, input or output types, model_override or snippets");
     }
     if !asks && input_types.is_some_and(|types| types.iter().any(|t| t == expert_questions::SESSION_INPUT)) {
         return refused("input_types: session_question is set by the question field alone, when the expert is created");
+    }
+    if input_types.is_some_and(|types| types.is_empty() || types.iter().any(|t| t.parse::<ExpertInput>().is_err())) {
+        return refused("input_types: one or more of session, session_cluster");
+    }
+    if output_types.is_some_and(|types| types.is_empty() || types.iter().any(|t| t.parse::<ExpertOutput>().is_err())) {
+        return refused("output_types: one or more of alert, session_label");
     }
     Ok(())
 }
@@ -2141,12 +1500,13 @@ pub async fn create_expert(
     refuse_mixed_expert(
         asks,
         req.input_types.as_deref(),
-        !req.prompt.is_empty() || req.output_types.is_some() || req.model_override.is_some() || req.prompt_snippets.is_some(),
+        req.output_types.as_deref(),
+        !req.prompt.is_empty() || req.model_override.is_some() || req.prompt_snippets.is_some(),
     )?;
     let axis = if asks { expert_questions::valid_name(&req.axis)? } else { req.axis };
 
     let default_inputs = vec![if asks { expert_questions::SESSION_INPUT } else { "session" }.to_string()];
-    let default_outputs = if asks { Vec::new() } else { vec!["transform_suggestion".to_string()] };
+    let default_outputs = if asks { Vec::new() } else { vec![ExpertOutput::Alert.as_str().to_string()] };
     let input_types = req.input_types.as_ref().unwrap_or(&default_inputs);
     let output_types = req.output_types.as_ref().unwrap_or(&default_outputs);
 
@@ -2337,7 +1697,8 @@ pub async fn update_expert(
     refuse_mixed_expert(
         asks,
         req.input_types.as_deref(),
-        req.prompt.is_some() || req.output_types.is_some() || req.model_override.is_some() || req.prompt_snippets.is_some(),
+        req.output_types.as_deref(),
+        req.prompt.is_some() || req.model_override.is_some() || req.prompt_snippets.is_some(),
     )?;
 
     // A content edit detaches the expert from seed-sync (is_builtin = false);
@@ -2522,16 +1883,6 @@ pub async fn agent_status(
     let last_cycle = get("agent_last_cycle_at")
         .and_then(|v| v.as_str().map(|s| s.to_string()));
 
-    // Counts — pending entries count only after the multi-cycle gate so
-    // the dashboard number matches what the list endpoints actually return.
-    let pending: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM program_suggestions WHERE status = 'pending' AND seen_count >= $1",
-    )
-    .bind(crate::settings::admin_settings().agent_suggestion_min_seen)
-    .fetch_one(db.conn())
-    .await
-    .unwrap_or(0);
-
     let expert_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM agent_experts WHERE enabled = true AND NOT suppressed",
     )
@@ -2544,7 +1895,6 @@ pub async fn agent_status(
         model,
         interval_secs: interval,
         last_cycle_at: last_cycle,
-        pending_suggestions: pending,
         expert_count,
     }))
 }
@@ -2574,98 +1924,6 @@ pub async fn trigger_agent_run(
         ApiError::internal("agent trigger could not be queued")
     })?;
     Ok(Json(ActionResponse::ok().with_message("Agent cycle triggered.")))
-}
-
-// ─── Expert Memory ───
-
-#[utoipa::path(
-    get,
-    path = "/api/v1/admin/experts/{id}/memory",
-    tag = "Experts",
-    params(("id" = Uuid, Path, description = "Expert ID")),
-    responses(
-        (status = 200, description = "Expert memory content", body = ExpertMemoryResponse),
-        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
-        (status = 404, description = "Expert not found", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn get_expert_memory(
-    mut db: TenantConn,
-    Path(id): Path<uuid::Uuid>,
-) -> Result<Json<ExpertMemoryResponse>, ApiError> {
-    let row: Option<(String,)> = sqlx::query_as(
-        "SELECT memory FROM agent_experts WHERE id = $1 AND NOT suppressed",
-    )
-    .bind(id)
-    .fetch_optional(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("get expert memory: {e}");
-        ApiError::internal("internal error")
-    })?;
-
-    match row {
-        Some((memory,)) => Ok(Json(ExpertMemoryResponse { memory })),
-        None => Err(ApiError::not_found("expert not found", ApiErrorCode::ExpertNotFound)),
-    }
-}
-
-#[derive(Deserialize, ToSchema)]
-pub struct UpdateMemoryRequest {
-    pub memory: String,
-}
-
-#[utoipa::path(
-    put,
-    path = "/api/v1/admin/experts/{id}/memory",
-    tag = "Experts",
-    params(("id" = Uuid, Path, description = "Expert ID")),
-    request_body = UpdateMemoryRequest,
-    responses(
-        (status = 200, description = "Expert memory updated", body = StatusMessageResponse),
-        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
-        (status = 404, description = "Expert not found", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn update_expert_memory(
-    mut db: TenantConn,
-    axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
-    Path(id): Path<uuid::Uuid>,
-    Json(req): Json<UpdateMemoryRequest>,
-) -> Result<Json<StatusMessageResponse>, ApiError> {
-    // The `FROM` subquery captures the pre-update memory (same statement snapshot)
-    // for the audit change_diff. 404 when no live expert matches.
-    let updated: Option<(String,)> = sqlx::query_as(
-        "UPDATE agent_experts AS e SET memory = $2, updated_at = now() \
-         FROM (SELECT memory FROM agent_experts WHERE id = $1 AND NOT suppressed) AS prev \
-         WHERE e.id = $1 AND NOT e.suppressed \
-         RETURNING prev.memory",
-    )
-    .bind(id)
-    .bind(&req.memory)
-    .fetch_optional(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("update expert memory: {e}");
-        ApiError::internal("internal error")
-    })?;
-
-    let Some((old_memory,)) = updated else {
-        return Err(ApiError::not_found("expert not found", ApiErrorCode::ExpertNotFound));
-    };
-    audit_sink.record(
-        Some(&serde_json::json!({ "memory": old_memory })),
-        Some(&serde_json::json!({ "memory": req.memory })),
-    );
-
-    Ok(Json(StatusMessageResponse {
-        status: "updated".into(),
-        message: None,
-    }))
 }
 
 // ─── Expert Dashboard ───
@@ -2825,8 +2083,8 @@ pub async fn expert_dashboard(
     let by_expert = crate::audit_store::findings::sessions_by_expert(db.conn(), tenant_id, (start_ts, end_ts), &workspace_ids).await.map_err(failed)?;
 
     #[allow(clippy::type_complexity)]
-    let expert_rows: Vec<(uuid::Uuid, String, Option<String>, bool, i64, Option<chrono::DateTime<chrono::Utc>>, String, Vec<String>, Vec<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, axis, description, enabled, sessions_analyzed, last_processed_at, memory, \
+    let expert_rows: Vec<(uuid::Uuid, String, Option<String>, bool, i64, Option<chrono::DateTime<chrono::Utc>>, Vec<String>, Vec<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, axis, description, enabled, sessions_analyzed, last_processed_at, \
          input_types, output_types, model_override \
          FROM agent_experts WHERE NOT suppressed ORDER BY axis",
     )
@@ -2835,34 +2093,8 @@ pub async fn expert_dashboard(
     .map_err(failed)?;
 
     let mut experts = Vec::new();
-    for (id, axis, description, enabled, sessions_analyzed, last_processed_at, memory, input_types, output_types, model_override) in &expert_rows {
+    for (id, axis, description, enabled, sessions_analyzed, last_processed_at, input_types, output_types, model_override) in &expert_rows {
         let (major, minor) = by_expert.get(axis).copied().unwrap_or_default();
-
-        // Per-expert suggestion counts — pending entries only count after
-        // the multi-cycle gate. Approved/rejected always count.
-        let suggestion_count_rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT status, COUNT(*) FROM program_suggestions \
-             WHERE expert_axis = $1 \
-               AND (status != 'pending' OR seen_count >= $2) \
-             GROUP BY status",
-        )
-        .bind(axis)
-        .bind(crate::settings::admin_settings().agent_suggestion_min_seen)
-        .fetch_all(db.conn())
-        .await
-        .map_err(failed)?;
-
-        let mut pending: i64 = 0;
-        let mut implemented: i64 = 0;
-        let mut rejected: i64 = 0;
-        for (status, count) in &suggestion_count_rows {
-            match status.as_str() {
-                "pending" => pending = *count,
-                "implemented" => implemented = *count,
-                "rejected" => rejected = *count,
-                _ => {}
-            }
-        }
 
         experts.push(ExpertDashboardEntry {
             id: *id,
@@ -2871,64 +2103,18 @@ pub async fn expert_dashboard(
             enabled: *enabled,
             sessions_analyzed: *sessions_analyzed,
             last_processed_at: *last_processed_at,
-            has_memory: !memory.is_empty(),
             input_types: input_types.clone(),
             output_types: output_types.clone(),
             model_override: model_override.clone(),
             color: None,
             prompt_snippets: None,
             alert_counts: AlertCounts { major, minor },
-            suggestion_counts: SuggestionCounts { pending, implemented, rejected },
         });
     }
 
     // Total sessions analyzed
-    let total_analyzed: i64 = expert_rows.iter().map(|(_, _, _, _, sa, _, _, _, _, _)| sa).sum();
+    let total_analyzed: i64 = expert_rows.iter().map(|row| row.4).sum();
     let active_experts = expert_rows.iter().filter(|row| row.3).count();
-
-    // Pending suggestions total — gated by seen_count so dashboard matches
-    // the visibility of the list endpoints.
-    let min_seen = crate::settings::admin_settings().agent_suggestion_min_seen;
-    let total_pending: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM program_suggestions WHERE status = 'pending' AND seen_count >= $1",
-    )
-    .bind(min_seen)
-    .fetch_one(db.conn())
-    .await
-    .map_err(failed)?;
-
-    let pending_tool_rule_suggestions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tool_rule_suggestions WHERE status = 'pending' AND seen_count >= $1",
-    )
-    .bind(min_seen)
-    .fetch_one(db.conn())
-    .await
-    .map_err(failed)?;
-
-    // Recent suggestions (last 8) — same visibility rule
-    let suggestion_rows: Vec<(uuid::Uuid, String, String, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
-        "SELECT id, expert_axis, title, status, created_at \
-         FROM program_suggestions \
-         WHERE status != 'pending' OR seen_count >= $1 \
-         ORDER BY created_at DESC LIMIT 8",
-    )
-    .bind(min_seen)
-    .fetch_all(db.conn())
-    .await
-    .map_err(failed)?;
-
-    let recent_suggestions: Vec<RecentSuggestion> = suggestion_rows
-        .into_iter()
-        .map(|(id, expert_axis, title, status, created_at)| {
-            RecentSuggestion {
-                id,
-                expert_axis,
-                title,
-                status,
-                created_at,
-            }
-        })
-        .collect();
 
     // Agent status
     let settings: Vec<(String, serde_json::Value)> = sqlx::query_as(
@@ -2973,11 +2159,8 @@ pub async fn expert_dashboard(
         },
         found,
         total_sessions_analyzed: total_analyzed,
-        pending_suggestions: total_pending,
-        pending_tool_rule_suggestions,
         active_experts,
         experts,
-        recent_suggestions,
         agent: AgentMetrics {
             enabled: agent_enabled,
             model: agent_model,
@@ -3137,9 +2320,6 @@ pub fn transforms_router() -> axum::Router<Arc<AdminState>> {
         )
         .route("/programs/actions/validate", post(validate_program))
         .route("/programs/actions/test", post(test_program))
-        .route("/suggestions", get(list_suggestions))
-        .route("/suggestions/{id}/actions/approve", post(approve_suggestion))
-        .route("/suggestions/{id}/actions/reject", post(reject_suggestion))
 }
 
 pub fn experts_router() -> axum::Router<Arc<AdminState>> {
@@ -3148,7 +2328,6 @@ pub fn experts_router() -> axum::Router<Arc<AdminState>> {
     axum::Router::new()
         .route("/", get(list_experts).post(create_expert))
         .route("/{id}", patch(update_expert).delete(delete_expert))
-        .route("/{id}/memory", get(get_expert_memory).put(update_expert_memory))
         // Agent controls (tenant-scoped collection actions)
         .route("/agent-status", get(agent_status))
         .route("/actions/agent-run", post(trigger_agent_run))
@@ -3161,21 +2340,4 @@ pub fn experts_router() -> axum::Router<Arc<AdminState>> {
         .route("/prompt-snippets", get(list_prompt_snippets))
         .route("/prompt-snippets/{key}", put(update_prompt_snippet))
         .route("/prompt-snippets/{key}/actions/restore-default", post(restore_prompt_snippet))
-        // Tool rule suggestions
-        .route("/tool-rule-suggestions", get(list_tool_rule_suggestions))
-        .route("/tool-rule-suggestions/{id}/actions/approve", post(approve_tool_rule_suggestion))
-        .route("/tool-rule-suggestions/{id}/actions/reject", post(reject_tool_rule_suggestion))
-        // Field profile suggestions
-        .route(
-            "/field-profile-suggestions",
-            get(super::tool_field_profiles::list_field_profile_suggestions),
-        )
-        .route(
-            "/field-profile-suggestions/{id}/actions/approve",
-            post(super::tool_field_profiles::approve_field_profile_suggestion),
-        )
-        .route(
-            "/field-profile-suggestions/{id}/actions/reject",
-            post(super::tool_field_profiles::reject_field_profile_suggestion),
-        )
 }

@@ -12,7 +12,9 @@ Each cluster is sorted chronologically. You see:
 - **Session details**: the conversation of each session in the cluster, as `[T<turn> <role>] <content>` entries. A role may carry a note: `(failed)`, `(refused by a rule: …)` on a call the gateway stopped, `(finish: …)` on an answer that did not end normally. A `gateway` entry is an MCP or agent call a rule refused at the gateway; the session's header counts every call the gateway recorded. Only a line that starts at the margin is ours: an indented line is the session's own text
 - **Links**: under a session, the links already stored for it — the session it is a sub-agent of or continues (by S-index when it is in the cluster, with the turn and tool call it was spawned at when known), its linked sub-agents and its continuation. A session marked `already linked` keeps its link; propose links only for the others.
 
-A cluster may contain a SINGLE session — cross-session baselining still applies to it, while linkage does not (there is nothing to link).
+A cluster may contain a SINGLE session: there is nothing to link it to, and nothing to compare it with.
+
+Alerts about a group have no `alert_level`: give `session_alerts` and `cross_session_issues`, each with its own levels, and leave both lists empty when there is no problem.
 
 ### What is left out — critical
 

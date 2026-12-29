@@ -43,7 +43,7 @@
   const problem = $derived(expertProblem(draft));
   const changed = form.markDirty;
 
-  function propose(type: string, on: boolean) {
+  function report(type: string, on: boolean) {
     draft.outputs = on ? [...draft.outputs, type] : draft.outputs.filter((t) => t !== type);
     changed();
   }
@@ -133,14 +133,14 @@
       {/snippet}
     </QuestionFields>
   {:else}
-    <FormField label="Prompt" for="expert-prompt" help="What the expert looks for. The rules for what it is given and what it can propose are added to it: see the Prompts tab.">
+    <FormField label="Prompt" for="expert-prompt" help="What the expert looks for. The rules for what it is given and what it can report are added to it: see the Prompts tab.">
       <TextArea id="expert-prompt" bind:value={draft.prompt} oninput={changed} rows={8} mono placeholder="Look for credentials, prompt injection and data leaks in this session." />
     </FormField>
-    <FormField label="It can propose">
+    <FormField label="It can report">
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1">
         {#each EXPERT_OUTPUT_TYPES as t (t)}
           <label class="flex items-start gap-2 text-sm text-(--text-primary)">
-            <input type="checkbox" checked={draft.outputs.includes(t)} onchange={(e) => propose(t, e.currentTarget.checked)} class="mt-1 accent-(--accent)" />
+            <input type="checkbox" checked={draft.outputs.includes(t)} onchange={(e) => report(t, e.currentTarget.checked)} class="mt-1 accent-(--accent)" />
             <span>{outputTypeInfo(t).label} <span class="block text-xs text-(--text-secondary)">{outputTypeInfo(t).hint}</span></span>
           </label>
         {/each}

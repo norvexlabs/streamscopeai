@@ -17,6 +17,11 @@ class RefreshCycle {
 	 *  workspace list, URL. */
 	scopeGeneration = $state(0);
 
+	/** A period or a workspace was chosen while a page load ran, and its own
+	 *  load waits for that one to end (owned by `usePeriodicLoad`). A load that
+	 *  ends meanwhile answers the scope before: no view is loaded by it. */
+	scopeLoadQueued = $state(false);
+
 	/** The refresh sequence current when every page load in flight (mount,
 	 *  scope change or refresh) last finished. A fresh object on every settle,
 	 *  so a reader hears a second settle at the same refresh (a scope reload

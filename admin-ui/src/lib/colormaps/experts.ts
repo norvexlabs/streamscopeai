@@ -11,17 +11,6 @@ const INPUT_TYPES: Record<string, ExpertTypeInfo> = {
     label: 'related sessions',
     hint: 'Reads clusters of sessions from the same key and app in overlapping time windows.',
   },
-  tool_inventory: {
-    color: 'orange',
-    label: 'tool inventory',
-    hint: 'Reads the tools seen across sessions: call counts, current risk levels, users and apps.',
-  },
-  security_frameworks: {
-    color: 'rose',
-    label: 'security frameworks',
-    hint: 'Reads the OWASP LLM Top-10, MITRE ATLAS and CWE references its rules may cite.',
-  },
-  memory: { color: 'violet', label: 'memory', hint: 'Reads the notes it kept from earlier analysis cycles.' },
   session_question: {
     color: 'teal',
     label: 'finished session',
@@ -37,23 +26,11 @@ export const PROMPT_INPUT_TYPES: readonly string[] = Object.keys(INPUT_TYPES).fi
 
 const OUTPUT_TYPES: Record<string, ExpertTypeInfo> = {
   alert: { color: 'amber', label: 'alerts', hint: 'Flags a session minor or major for human review.' },
-  transform_suggestion: {
-    color: 'violet',
-    label: 'transforms',
-    hint: 'Proposes request/response transform programs for an admin to approve.',
-  },
-  tool_rules: { color: 'rose', label: 'tool rules', hint: 'Proposes tool-policy rules for an admin to approve.' },
-  field_profile_suggestion: {
-    color: 'orange',
-    label: 'field profiles',
-    hint: "Proposes field profiles that map a tool's arguments so rules can target them.",
-  },
   session_label: {
     color: 'indigo',
     label: 'session links',
     hint: 'Links a child session to the session that started it.',
   },
-  memory: { color: 'violet', label: 'memory', hint: 'Keeps notes for its next analysis cycle.' },
 };
 
 /** Every input type, in display order: the agent's `ExpertInput`, held to it

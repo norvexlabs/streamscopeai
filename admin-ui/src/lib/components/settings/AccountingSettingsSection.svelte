@@ -4,6 +4,7 @@
   // into it. A model priced in a currency with no usable rate records NO spend
   // and its requests are flagged, so `unconvertible` is the operator's checklist
   // and is surfaced above everything else on this tab.
+  import type { components } from '#lib/generated/api-types.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { setAccountingCurrency } from '#lib/currency.svelte.js';
@@ -13,7 +14,7 @@
   import CurrencyInput from '#lib/components/forms/CurrencyInput.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
   import Icon from '#lib/components/Icon.svelte';
-  import SaveRow from '#lib/components/forms/SaveRow.svelte';
+  import SaveBar from '#lib/components/forms/SaveBar.svelte';
   import StoredForm from '#lib/components/forms/StoredForm.svelte';
   import { toast } from '#lib/toast.svelte.js';
   import { useDraft } from '#lib/draft.svelte.js';
@@ -108,13 +109,13 @@
   async function handleSave() {
     saving = true;
     const sent = draft.snapshot();
-    // `fx` replaces the table wholesale, so the full edited set goes up every
-    // time — a per-pair merge would leave a deleted row alive on the server.
+    const changes = draft.changes();
+    // `fx` replaces the table wholesale, so a changed table goes up in full — a per-pair merge would leave a deleted row alive on the server.
     const { data, error: err } = await adminApi.PATCH('/api/v1/admin/settings/pricing', {
       body: {
-        accounting_currency: sent.currency.trim().toUpperCase() || null,
-        fx: toFx(sent.rows),
-      },
+        ...('currency' in changes && { accounting_currency: sent.currency.trim().toUpperCase() || null }),
+        ...('rows' in changes && { fx: toFx(sent.rows) }),
+      } as components['schemas']['UpdatePricingSettingsRequest'],
     });
     saving = false;
     if (err) {
@@ -125,7 +126,7 @@
       return;
     }
     if (data) {
-      draft.saved(sent, { currency: data.accounting_currency, rows: toRows(data.fx) });
+      draft.savedChanges(sent, { currency: data.accounting_currency, rows: toRows(data.fx) });
       showStored(data);
     }
     toast.success('Accounting settings saved');
@@ -261,18 +262,21 @@
         </div>
       {/if}
 
-      <SaveRow
-        {draft}
-        {saving}
-        onsave={handleSave}
-        problem={duplicatePairs.size > 0 ? 'Two rows describe the same pair — remove one before saving.' : null}
-      >
-        {#if incompleteRows}
-          <span class="text-xs text-(--text-secondary)">
-            Rows missing a currency or a positive rate are dropped on save.
-          </span>
-        {/if}
-      </SaveRow>
+      {#if incompleteRows}
+        <p class="text-xs text-(--text-secondary)">
+          Rows missing a currency or a positive rate are dropped on save.
+        </p>
+      {/if}
     </div>
+
+    {#if draft.dirty}
+      <SaveBar
+        {saving}
+        problem={duplicatePairs.size > 0 ? 'Two rows describe the same pair — remove one before saving.' : null}
+        data-testid="settings-save-bar"
+        ondiscard={() => draft.discard()}
+        onsave={handleSave}
+      />
+    {/if}
   </StoredForm>
 </div>

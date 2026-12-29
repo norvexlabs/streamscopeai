@@ -1113,12 +1113,12 @@ pub async fn wipe_audit_sessions(
     let mut tx = db.conn().begin().await.map_err(db_err)?;
     crate::audit_store::purge::wipe_facts(&mut tx).await.map_err(db_err)?;
     // Every content store (messages, tool sets, system prompts, history chunks,
-    // media blobs), then the suggestions drawn from the conversations and the
-    // sessions — a session's message membership goes with its session.
+    // media blobs), then the notifications, which quote what was found in a
+    // session, and the sessions — a session's message membership goes with its
+    // session.
     crate::content_store::purge::wipe(&mut tx).await.map_err(db_err)?;
     for sql in [
-        "DELETE FROM program_suggestions",
-        "DELETE FROM tool_rule_suggestions",
+        "DELETE FROM notifications",
         "DELETE FROM turn_fingerprints",
         "DELETE FROM sessions",
     ] {
@@ -1129,7 +1129,7 @@ pub async fn wipe_audit_sessions(
     }
     tx.commit().await.map_err(db_err)?;
 
-    tracing::info!("wiped audit logs, sessions, conversation data, and media blobs for tenant");
+    tracing::info!("wiped audit logs, sessions, conversation data, media blobs and notifications for tenant");
 
     Ok(Json(WipeResponse { status: "ok".into() }))
 }

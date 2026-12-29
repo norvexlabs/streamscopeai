@@ -948,16 +948,17 @@ fn a_separator_inside_a_word_is_read_as_one() {
     assert_eq!(shell_field_forms(serde_json::json!([1, 2])), ["[1,2]"]);
 }
 
-/// Only a field marked as a shell command reads a list as an argv: any other
-/// field reads it as its JSON text, as it always has — a path or URL list is no
-/// command line, and joining it would invent spaces a rule then matches across.
+/// Only a field marked as a shell command reads a list as an argv: a list of
+/// paths is each path alone, and any other field reads it as its JSON text. None
+/// is a command line, and joining it would invent spaces a rule then matches across.
 #[test]
 fn a_list_is_an_argv_only_in_a_shell_field() {
     let list = serde_json::json!(["a b", "c"]);
-    for normalizer in [Normalizer::Raw, Normalizer::Path, Normalizer::Url, Normalizer::Sql] {
+    for normalizer in [Normalizer::Raw, Normalizer::Url, Normalizer::Sql] {
         let forms = field_forms(normalizer, list.clone());
         assert!(forms.iter().all(|f| f.contains(',')), "{normalizer:?} read a list as an argv: {forms:?}");
     }
+    assert_eq!(field_forms(Normalizer::Path, list.clone()), ["a b", "c"]);
     assert_eq!(field_forms(Normalizer::Shell, list), ["a b c"]);
 }
 

@@ -366,6 +366,19 @@
   html:has([aria-modal='true']) {
     overflow: hidden;
   }
+  /* Where the bar is ours (see Scrollbars below), Safari keeps the system bar's
+     room and not ours once the page is locked, so the room is stated here: the
+     bar's own 10px. */
+  @supports selector(::-webkit-scrollbar) {
+    html {
+      scrollbar-gutter: auto;
+      overflow-y: scroll;
+    }
+    html:has([aria-modal='true']) {
+      overflow: hidden;
+      padding-right: 10px;
+    }
+  }
 
   /* Someone who asks their system for less motion gets the end state at once.
      A spinner still turns: stopped, it would read as a stuck page. Autofill is
@@ -398,13 +411,16 @@
     transition: background-color 9999s ease-in-out 0s;
   }
 
-  /* Scrollbars — dark, token-based. Standard props for Firefox / Chrome 121+,
-     WebKit pseudo-elements for the full custom look in Chrome / Edge / Safari.
-     Applied globally so the document scrollbar and every inner scroll container
-     (sidebar, changelog, modals) match the dark surface instead of the OS bar. */
-  * {
-    scrollbar-width: thin;
-    scrollbar-color: var(--border) transparent;
+  /* Scrollbars — token-based, on the page and on every inner scroll container.
+     Chrome, Edge and Safari draw the WebKit pseudo-elements, a bar that is always
+     visible. The standard properties are for Firefox alone: a browser that knows
+     both drops the pseudo-elements as soon as one is set, and on macOS it then
+     draws the system's bar, hidden until the page scrolls. */
+  @supports not selector(::-webkit-scrollbar) {
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: var(--border) transparent;
+    }
   }
   ::-webkit-scrollbar {
     width: 10px;

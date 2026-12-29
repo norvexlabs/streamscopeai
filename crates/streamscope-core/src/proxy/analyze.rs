@@ -440,8 +440,8 @@ fn resolve_client_app(
     app_patterns: &[crate::config::AppPattern],
 ) -> ClientApp {
     // The inline gateway naming the app is the client naming it: recorded as the proxied
-    // path records an explicit `X-App-Id`.
-    if let Some(app) = &client.app {
+    // path records an explicit `X-App-Id`, `_none` naming none on both.
+    if let Some(app) = client.app.as_ref().filter(|app| *app != attribution::NO_APP) {
         return ClientApp { app_id: Some(app.clone()), detection_method: Some("header".to_string()) };
     }
     let mut headers = axum::http::HeaderMap::new();
@@ -477,13 +477,7 @@ fn passthrough_meta_base(
     // post-response accrual behaves identically — for the grant-less Inline AI
     // workspace these are all false (no cap configured), so the budget ledger is
     // never charged, matching a BYOK passthrough.
-    let ws = &ctx.user.rate_limit;
-    let tpm_capped = (!ws.exempt && ws.tokens_per_minute > 0)
-        || ctx
-            .user
-            .user_rate_override
-            .as_ref()
-            .is_some_and(|o| !o.exempt && o.tokens_per_minute > 0);
+    let tpm_capped = crate::middleware::rate_limit::tpm_capped(&ctx.user);
     RequestMeta {
         request_id,
         user_id: ctx.user.user_id,
@@ -1166,6 +1160,14 @@ mod tests {
         // The inline gateway's own classification wins, recorded as an explicit header is.
         let relayed = AnalyzeClientMeta { app: Some("chatgpt".into()), ..Default::default() };
         assert_eq!(resolve_client_app(&relayed, goose_prompt, &patterns), named("chatgpt", Some("header")));
+
+        // The lists' word for "no app" names none: the next tier decides.
+        let unnamed = AnalyzeClientMeta { app: Some("_none".into()), ..Default::default() };
+        assert_eq!(resolve_client_app(&unnamed, None, &patterns), ClientApp::default());
+        assert_eq!(
+            resolve_client_app(&unnamed, goose_prompt, &patterns),
+            named("goose", Some(attribution::DETECTION_SYSTEM_PROMPT))
+        );
 
         // Without one, the relayed User-Agent, then the prompt, name the app.
         let vibe = AnalyzeClientMeta { user_agent: Some("Mistral-Vibe/2.15.0".into()), ..Default::default() };

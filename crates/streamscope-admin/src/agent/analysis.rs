@@ -3,8 +3,8 @@
 //! Fetches sessions via direct DB queries (the audit store's landing-order scan
 //! and `get_conversation_impl`, not HTTP). Each session is analyzed
 //! individually with a context budget scaled to 60% of the upstream model's
-//! context window. Produces [`Finding`]s containing program proposals, alerts,
-//! and memory updates. Uses LLM tool calling (`submit_analysis`) for structured output.
+//! context window. An answer holds alerts and session links, and nothing of it is
+//! shown to a later analysis. Uses LLM tool calling (`submit_analysis`) for structured output.
 
 pub(crate) mod session_questions;
 mod session_reading;
@@ -19,19 +19,15 @@ use crate::routes::WorkspaceIds;
 
 use self::session_reading::{one_line, Reader};
 use super::experts::Expert;
-use super::suggestion::{Finding, ProposedProgram};
+use super::session_links::SessionLabel;
 use super::AgentConfig;
 
-/// Max chars for expert memory in context.
-const MEMORY_BUDGET: usize = 4_000;
-/// Max chars for active programs in context.
-const PROGRAMS_BUDGET: usize = 4_000;
-/// Max chars for rejected suggestions in context.
-const REJECTED_BUDGET: usize = 4_000;
-/// Fixed overhead for system prompt + script reference + memory reference + framing text.
+/// Framing text and the answer's schema, in characters: what a call holds besides
+/// its system prompt and the sessions.
 const FIXED_OVERHEAD: usize = 10_000;
-/// Max chars for memory stored in DB.
-const MEMORY_CAP: usize = 4_000;
+/// The least room, in characters, a session is judged in. With less, a judge
+/// would answer about a session it was not shown.
+const MIN_SESSION_BUDGET: usize = 2_000;
 /// Default context window (tokens) when upstream has no context_window set.
 /// Conservative default — minimum for quality LLMs (GPT-4o class).
 const DEFAULT_CONTEXT_WINDOW: i32 = 32_000;
@@ -39,18 +35,14 @@ const DEFAULT_CONTEXT_WINDOW: i32 = 32_000;
 const CONTEXT_USAGE_RATIO: f64 = 0.6;
 /// Approximate characters per token.
 const CHARS_PER_TOKEN: usize = 4;
-/// Max rejected suggestions to fetch per expert for dedup context.
-const REJECTED_SUGGESTIONS_LIMIT: i64 = 50;
-
 /// Bound on a failed proxy call's body. It only ever lands in a log line and an
 /// error message, so a small cap loses nothing.
 const AGENT_ERROR_BODY_CAP: u64 = 64 * 1024;
 
-/// Expert with its DB id and memory (per-profile watermarks load separately).
+/// Expert with its DB id (per-profile watermarks load separately).
 struct ExpertWithProgress {
     id: uuid::Uuid,
     expert: Expert,
-    memory: String,
     input_types: Vec<String>,
     output_types: Vec<String>,
     model_override: Option<String>,
@@ -167,42 +159,22 @@ fn group_experts(inputs: &[GroupingInput]) -> Vec<(GroupPath, usize, Vec<usize>)
     groups
 }
 
-/// Whether a cluster-path member applies to a cluster of the given size.
-/// Linkage-style members (outputs limited to `session_label` + `memory`) need
-/// at least two sessions — there is nothing to link in a singleton; members
-/// with any other output (alerts, transforms, …) analyze singletons too.
-fn member_applies_to_cluster(output_types: &[String], cluster_len: usize) -> bool {
-    cluster_len >= 2
-        || output_types
-            .iter()
-            .any(|t| t != "session_label" && t != "memory")
-}
+/// The fewest sessions an expert compares: one alone has nothing to be compared
+/// with or linked to. An expert that is to read every session reads `session`.
+const MIN_CLUSTER_SESSIONS: usize = 2;
 
 /// Per-member outcome of one pooled analysis call (`T` is the per-path result
 /// type: [`SessionAnalysisResult`] or [`ClusterAnalysisResult`]).
 enum AxisOutcome<T> {
     /// The axis answered — payload parsed into the member's result.
     Answered(Box<T>),
-    /// The response omitted this mandatory axis. Partial accept: the other
-    /// axes' results stand; only this member's watermark holds so the input
-    /// re-analyzes for just this axis next cycle.
-    Missing,
-}
-
-/// Accumulated per-member results across a group's round-robin turns.
-/// Suggestions are stored once per cycle at group end (insert-or-bump keyed by
-/// content — one store per cycle keeps the seen-counters honest); alerts and
-/// session labels are written immediately per call instead.
-#[derive(Default)]
-struct MemberAcc {
-    programs: Vec<ProposedProgram>,
-    tool_rules: Vec<super::suggestion::ProposedToolRule>,
-    findings: Vec<Finding>,
-    session_ids: Vec<String>,
-    last_memory_update: String,
-    total_findings: usize,
-    total_programs: usize,
-    total_alerts: usize,
+    /// No verdict of this member, asked twice ([`ask_experts`]). The others'
+    /// results stand, and this member passes what it was asked about: held, it
+    /// would be asked and paid for in every cycle.
+    Unanswered,
+    /// No verdict of this member, and the call that asked again failed as a later
+    /// one may not. The others' results stand; only this member waits.
+    Held,
 }
 
 /// Live state of one pooled-call group across the cycle's round-robin turns.
@@ -223,10 +195,10 @@ struct GroupRun {
     /// Also fetch sessions with no issuing key (orphan sessions follow the
     /// Default profile).
     include_keyless: bool,
-    /// Merged panel system prompt — `None` for a solo group, which uses the
-    /// member's own assembled prompt.
-    system_prompt: Option<String>,
-    rejected: Vec<Vec<String>>,
+    /// Merged panel system prompt, or a solo group's one assembled prompt.
+    system_prompt: String,
+    /// The characters a call leaves for what it is about ([`reading_room`]).
+    room: usize,
     /// Per-member scan cursor, seeded from the position `kinds` names.
     cursors: Vec<Option<Pos>>,
     /// Activity at or before this instant is not read: the instant an admin last
@@ -238,11 +210,11 @@ struct GroupRun {
     generations: Vec<i64>,
     /// Per-member: which position `cursors` is.
     kinds: Vec<CursorKind>,
-    /// Sticky per-member hold: a transient failure or an omitted axis keeps
-    /// the member's watermark below the failure and skips its end-of-cycle
-    /// jump to where the scan looked.
+    /// Sticky per-member hold: a transient failure keeps the member's watermark
+    /// below the failure and skips its end-of-cycle jump to where the scan looked.
     held: Vec<bool>,
-    acc: Vec<MemberAcc>,
+    /// Per-member alerts raised this cycle, for the log.
+    alerts: Vec<usize>,
     total_sessions: i64,
     done: bool,
     /// True once a turn observed the end of the backlog (empty fetch or a
@@ -264,6 +236,9 @@ struct GroupRun {
     /// The newest activity the refused request covered: restarting after it passes
     /// that request.
     refused_through: Option<chrono::DateTime<chrono::Utc>>,
+    /// The LLM's window leaves no room to read a session beside the prompts: the
+    /// group reads nothing, holds, and the cycle end notifies the operator.
+    window_too_small: bool,
     /// Where the latest scan passed every session it could: the end-of-cycle
     /// jump goes no further. `None` when it stopped at its first session.
     scanned_to: Option<Pos>,
@@ -280,10 +255,9 @@ impl GroupRun {
 /// One round-robin turn of a session-path group: fetch one batch from the
 /// group scan cursor, analyze each session with one pooled call over the
 /// members it still applies to, fold the per-member watermarks (advance over
-/// successes + deterministic skips, hold below the oldest transient failure
-/// or omitted axis), and retire the group when the backlog is drained, a
+/// successes + deterministic skips, hold below the oldest transient
+/// failure), and retire the group when the backlog is drained, a
 /// transient failure holds it, or no watermark moved.
-#[expect(clippy::too_many_arguments)]
 async fn run_session_group_turn(
     pool: &crate::db::Db,
     tenant_id: uuid::Uuid,
@@ -292,7 +266,6 @@ async fn run_session_group_turn(
     cooldown: i64,
     experts: &[ExpertWithProgress],
     run: &mut GroupRun,
-    active_programs: &[String],
 ) -> anyhow::Result<()> {
     let batch = fetch_sessions_via_db(
         pool,
@@ -371,39 +344,7 @@ async fn run_session_group_turn(
                     .iter()
                     .map(|&p| &experts[run.member_idx[p]])
                     .collect();
-                let rejected: Vec<&[String]> = applicable
-                    .iter()
-                    .map(|&p| run.rejected[p].as_slice())
-                    .collect();
-                if members.len() == 1 {
-                    analyze_single_session(
-                        pool,
-                        tenant_id,
-                        client,
-                        config,
-                        &run.routing,
-                        members[0],
-                        session,
-                        active_programs,
-                        rejected[0],
-                    )
-                    .await
-                    .map(|r| vec![AxisOutcome::Answered(Box::new(r))])
-                } else {
-                    analyze_session_merged(
-                        pool,
-                        tenant_id,
-                        client,
-                        config,
-                        &run.routing,
-                        run.system_prompt.as_deref().unwrap_or_default(),
-                        &members,
-                        &rejected,
-                        session,
-                        active_programs,
-                    )
-                    .await
-                }
+                analyze_session(pool, tenant_id, client, config, run, &members, session).await
             }
         });
         outcomes.extend(futures::future::join_all(futs).await);
@@ -437,6 +378,10 @@ async fn run_session_group_turn(
         };
         match res {
             Ok(axis_outcomes) => {
+                if axis_outcomes.iter().any(|o| matches!(o, AxisOutcome::Unanswered)) {
+                    run.deterministic_skips += 1;
+                    run.deterministic_sample.get_or_insert_with(|| NO_VERDICT.to_string());
+                }
                 for (&p, outcome) in applicable.iter().zip(axis_outcomes) {
                     match outcome {
                         AxisOutcome::Answered(result) => {
@@ -449,7 +394,7 @@ async fn run_session_group_turn(
                                 && let Ok(mut tdb) =
                                     TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await
                             {
-                                let stored = super::suggestion::store_session_labels(
+                                let stored = super::session_links::store_session_labels(
                                     tdb.conn(),
                                     tenant_id,
                                     &result.session_labels,
@@ -465,28 +410,13 @@ async fn run_session_group_turn(
                                 }
                             }
 
-                            let acc = &mut run.acc[p];
-                            acc.total_findings += result.findings.len();
-                            acc.total_programs += result.programs.len();
-                            if result.alert.is_some() {
-                                acc.total_alerts += 1;
-                            }
-                            if !result.programs.is_empty() || !result.tool_rules.is_empty() {
-                                let sid = session.session_id.to_string();
-                                if !acc.session_ids.contains(&sid) {
-                                    acc.session_ids.push(sid);
-                                }
-                            }
-                            acc.programs.extend(result.programs);
-                            acc.tool_rules.extend(result.tool_rules);
-                            acc.findings.extend(result.findings);
-                            if !result.memory_update.is_empty() {
-                                acc.last_memory_update = result.memory_update;
-                            }
+                            run.alerts[p] += usize::from(result.alert.is_some());
                         }
-                        AxisOutcome::Missing => {
+                        AxisOutcome::Unanswered => advanceable[p].push(ts),
+                        AxisOutcome::Held => {
                             min_hold[p] = Some(min_hold[p].map_or(ts, |m| m.min(ts)));
                             run.held[p] = true;
+                            any_transient = true;
                         }
                     }
                 }
@@ -570,8 +500,8 @@ async fn run_session_group_turn(
     } else if run.drained {
         run.done = true;
     } else if !cursor_moved {
-        // A response persistently omitting the same axis would respin this
-        // batch forever — stop the group for this cycle instead.
+        // The same batch would be fetched forever — stop the group for this
+        // cycle instead.
         tracing::warn!(batch_size, "no watermark progress in group turn — stopping group this cycle");
         run.done = true;
     }
@@ -580,13 +510,11 @@ async fn run_session_group_turn(
 }
 
 /// One round-robin turn of a cluster-path group: fetch one batch, cluster it
-/// by (key_id, app_id) — singleton clusters included — and run one pooled call
-/// per cluster over the members it applies to. A deterministic whole-call
+/// by (key_id, app_id) and run one pooled call per cluster of
+/// [`MIN_CLUSTER_SESSIONS`] or more over the members still to read it. A deterministic whole-call
 /// failure stays lossy (the watermark still advances past the failed cluster —
 /// holding would wedge the whole group on one bad cluster); a transient one
-/// holds at the cluster; an unavailable model holds the whole batch; an omitted
-/// axis holds only that member.
-#[expect(clippy::too_many_arguments)]
+/// holds at the cluster; an unavailable model holds the whole batch.
 async fn run_cluster_group_turn(
     pool: &crate::db::Db,
     tenant_id: uuid::Uuid,
@@ -595,7 +523,6 @@ async fn run_cluster_group_turn(
     cooldown: i64,
     experts: &[ExpertWithProgress],
     run: &mut GroupRun,
-    active_programs: &[String],
 ) -> anyhow::Result<()> {
     let batch = fetch_sessions_via_db(
         pool,
@@ -650,7 +577,7 @@ async fn run_cluster_group_turn(
 
     // Per-member contiguous fold over clusters (the cluster-grained analog of
     // the per-session fold): an analyzed/skipped cluster advances at its LAST
-    // session's position; a held cluster (transient failure / omitted axis)
+    // session's position; a held cluster (transient failure)
     // holds at its FIRST so the WHOLE cluster re-forms from the next fetch —
     // holding at the last would refetch only the tail sessions and analyze a
     // truncated cluster.
@@ -675,8 +602,7 @@ async fn run_cluster_group_turn(
         let cluster_last_at = cluster_sessions.iter().filter_map(|s| s.last_timestamp).max();
         let applicable: Vec<usize> = (0..run.member_idx.len())
             .filter(|&p| {
-                let ewp = &experts[run.member_idx[p]];
-                member_applies_to_cluster(&ewp.output_types, cluster_sessions.len())
+                cluster_sessions.len() >= MIN_CLUSTER_SESSIONS
                     && match (run.cursors[p], cluster_max_ts) {
                         (None, _) => true,
                         (Some(c), Some(ts)) => ts > c,
@@ -700,47 +626,25 @@ async fn run_cluster_group_turn(
             .iter()
             .map(|&p| &experts[run.member_idx[p]])
             .collect();
-        let rejected: Vec<&[String]> = applicable
-            .iter()
-            .map(|&p| run.rejected[p].as_slice())
-            .collect();
-
-        let result = if members.len() == 1 {
-            analyze_session_cluster(
-                pool,
-                tenant_id,
-                client,
-                config,
-                &run.routing,
-                members[0],
-                cluster_sessions,
-                active_programs,
-                rejected[0],
-                key_id,
-                app_id,
-            )
-            .await
-            .map(|r| vec![AxisOutcome::Answered(Box::new(r))])
-        } else {
-            analyze_cluster_merged(
-                pool,
-                tenant_id,
-                client,
-                config,
-                &run.routing,
-                run.system_prompt.as_deref().unwrap_or_default(),
-                &members,
-                &rejected,
-                cluster_sessions,
-                active_programs,
-                key_id,
-                app_id,
-            )
-            .await
-        };
+        let result = analyze_cluster(
+            pool,
+            tenant_id,
+            client,
+            config,
+            run,
+            &members,
+            cluster_sessions,
+            key_id,
+            app_id,
+        )
+        .await;
 
         match result {
             Ok(axis_outcomes) => {
+                if axis_outcomes.iter().any(|o| matches!(o, AxisOutcome::Unanswered)) {
+                    run.deterministic_skips += cluster_sessions.len();
+                    run.deterministic_sample.get_or_insert_with(|| NO_VERDICT.to_string());
+                }
                 for (&p, outcome) in applicable.iter().zip(axis_outcomes) {
                     match outcome {
                         AxisOutcome::Answered(res) => {
@@ -756,7 +660,7 @@ async fn run_cluster_group_turn(
                                 && let Ok(mut tdb) =
                                     TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await
                             {
-                                let stored = super::suggestion::store_session_labels(
+                                let stored = super::session_links::store_session_labels(
                                     tdb.conn(),
                                     tenant_id,
                                     &res.session_labels,
@@ -786,28 +690,10 @@ async fn run_cluster_group_turn(
                                 .await;
                             }
 
-                            let acc = &mut run.acc[p];
-                            acc.total_findings += res.findings.len();
-                            acc.total_programs += res.programs.len();
-                            acc.total_alerts += res.alerts.len() + res.cross_session_issues.len();
-                            if !res.programs.is_empty() || !res.tool_rules.is_empty() {
-                                for s in cluster_sessions {
-                                    let sid = s.session_id.to_string();
-                                    if !acc.session_ids.contains(&sid) {
-                                        acc.session_ids.push(sid);
-                                    }
-                                }
-                            }
-                            acc.programs.extend(res.programs);
-                            acc.tool_rules.extend(res.tool_rules);
-                            acc.findings.extend(res.findings);
-                            if !res.memory_update.is_empty() {
-                                acc.last_memory_update = res.memory_update;
-                            }
+                            run.alerts[p] += res.alerts.len() + res.cross_session_issues.len();
                         }
-                        AxisOutcome::Missing => {
-                            hold(&mut min_hold, p, cluster_min_ts);
-                        }
+                        AxisOutcome::Unanswered => advanceable[p].extend(cluster_max_ts),
+                        AxisOutcome::Held => hold(&mut min_hold, p, cluster_min_ts),
                     }
                 }
             }
@@ -926,8 +812,7 @@ fn effective_now(cooldown: i64) -> chrono::DateTime<chrono::Utc> {
 
 /// End-of-cycle bookkeeping for one group: per-member watermark jump to
 /// where its last scan looked (skipped for held members — that would jump past their
-/// pending sessions), suggestion stores (once per cycle, insert-or-bump), and
-/// memory merges.
+/// pending sessions).
 async fn finalize_group_run(
     pool: &crate::db::Db,
     tenant_id: uuid::Uuid,
@@ -936,7 +821,6 @@ async fn finalize_group_run(
 ) {
     for (p, &ei) in run.member_idx.iter().enumerate() {
         let ewp = &experts[ei];
-        let acc = &run.acc[p];
 
         // Advance to where the last scan passed, past everything it found. Gated on
         // BOTH: the member wasn't held, AND the group actually drained its
@@ -957,72 +841,11 @@ async fn finalize_group_run(
         tracing::info!(
             axis = %ewp.expert.axis,
             profile = %run.profile_name,
-            findings = acc.total_findings,
-            programs = acc.total_programs,
-            alerts = acc.total_alerts,
+            alerts = run.alerts[p],
             sessions = run.total_sessions,
             held = run.held[p],
             "expert cycle complete"
         );
-
-        // Update expert memory with the last non-empty memory_update
-        if !acc.last_memory_update.is_empty() && !ewp.id.is_nil() {
-            let merged = merge_memory(&ewp.memory, &acc.last_memory_update);
-            update_expert_memory(pool, tenant_id, ewp.id, &merged).await;
-        }
-
-        // Store program suggestions (attributed to all sessions that produced them)
-        if !acc.programs.is_empty() {
-            match super::suggestion::store_suggestions(
-                pool,
-                tenant_id,
-                &ewp.expert.axis,
-                &acc.findings,
-                &acc.programs,
-                &acc.session_ids,
-            )
-            .await
-            {
-                Ok(stored) => tracing::info!(
-                    axis = %ewp.expert.axis,
-                    processed = stored,
-                    "processed program suggestions (insert-or-bump)"
-                ),
-                Err(e) => tracing::error!(
-                    axis = %ewp.expert.axis,
-                    "failed to store program suggestions: {e}"
-                ),
-            }
-        }
-
-        if !acc.tool_rules.is_empty() {
-            match TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await {
-                Ok(mut tdb) => match super::suggestion::store_tool_rule_suggestions(
-                    tdb.conn(),
-                    tenant_id,
-                    &ewp.expert.axis,
-                    &acc.tool_rules,
-                    &acc.findings,
-                    &acc.session_ids,
-                )
-                .await
-                {
-                    Ok(stored) => tracing::info!(
-                        axis = %ewp.expert.axis,
-                        processed = stored,
-                        "processed tool rule suggestions (insert-or-bump)"
-                    ),
-                    Err(e) => tracing::error!(
-                        axis = %ewp.expert.axis,
-                        "failed to store tool rule suggestions: {e}"
-                    ),
-                },
-                Err(e) => tracing::error!(
-                    axis = %ewp.expert.axis,
-                    "failed to acquire tenant db for tool rule suggestions: {e}"
-                ),
-            }
-        }
     }
 }
 
@@ -1078,9 +901,6 @@ pub async fn run_analysis_cycle(
     let pool = &state.db;
     let cooldown = config.session_cooldown_mins;
 
-    // Fetch existing active programs for context.
-    let active_programs = fetch_active_programs(pool, tenant_id).await?;
-
     // Resolve judge-model routing: profile model → alias (for proxy) + context
     // budget. The agent runs as a normal Agent-workspace key, so the alias must
     // resolve to a route the Agent workspace is granted (else the gateway answers
@@ -1110,31 +930,6 @@ pub async fn run_analysis_cycle(
     // per-expert overrides all funnel through here).
     let mut routing_cache: std::collections::HashMap<String, AgentRouting> =
         std::collections::HashMap::new();
-
-    // Tool-inventory legs: one tenant-wide call per declaring expert (the tool
-    // catalog has no workspace dimension), on the expert's override model else
-    // the Default profile's, before the session/cluster round-robin.
-    for ewp in &experts {
-        if !ewp.input_types.iter().any(|t| t == "tool_inventory") {
-            continue;
-        }
-        let model = judge_model(ewp.model_override.as_deref(), None, default_model).to_string();
-        if !routing_cache.contains_key(&model) {
-            let r = resolve_agent_routing(pool, tenant_id, &model).await;
-            routing_cache.insert(model.clone(), r);
-        }
-        let routing = &routing_cache[&model];
-        if let Err(e) = run_tool_inventory_expert_cycle(
-            state, client, config, routing, ewp, &active_programs, cooldown, tenant_id,
-        )
-        .await
-        {
-            tracing::error!(axis = %ewp.expert.axis, "tool inventory expert cycle failed: {e}");
-            if let Some(model) = model_unavailable(&e) {
-                notify_model_unavailable(pool, tenant_id, model, None, ModelWait::default()).await;
-            }
-        }
-    }
 
     // Build grouping inputs: one entry per (profile, effective member, path).
     // An expert reachable through no profile (or a profile with no workspace)
@@ -1308,18 +1103,11 @@ pub async fn run_analysis_cycle(
     for (path, pidx, member_idx) in group_experts(&inputs) {
         let first = member_idx[0];
         let profile = &profiles[pidx];
-        let system_prompt = if member_idx.len() > 1 {
-            let members: Vec<&Expert> =
-                member_idx.iter().map(|&i| &experts[i].expert).collect();
-            Some(super::experts::assemble_group_prompt(&members, &snippet_map))
-        } else {
-            None
+        let members: Vec<&Expert> = member_idx.iter().map(|&i| &experts[i].expert).collect();
+        let system_prompt = match members.as_slice() {
+            [alone] => alone.prompt.clone(),
+            _ => super::experts::assemble_group_prompt(&members, &snippet_map),
         };
-        let mut rejected = Vec::with_capacity(member_idx.len());
-        for &i in &member_idx {
-            rejected
-                .push(fetch_rejected_suggestions(pool, tenant_id, &experts[i].expert.axis).await);
-        }
         let kinds: Vec<CursorKind> =
             member_idx.iter().map(|&i| cursor_kind(path, reads_both(i, pidx))).collect();
         let cursors = member_idx
@@ -1348,28 +1136,37 @@ pub async fn run_analysis_cycle(
         )
         .to_string();
         let n = member_idx.len();
+        let routing = routing_cache[&first_model].clone();
+        let room = reading_room(&routing, &system_prompt);
+        if room.is_none() {
+            tracing::warn!(
+                profile = %profile.name, model = %first_model,
+                "the LLM's context window leaves no room to read a session beside the prompts — analysis held"
+            );
+        }
         runs.push(GroupRun {
             path,
-            routing: routing_cache[&first_model].clone(),
+            routing,
             profile_id: profile.id,
             profile_name: profile.name.clone(),
             ws_filter: profile.ws_filter.clone(),
             include_keyless: profile.include_keyless,
             system_prompt,
-            rejected,
+            room: room.unwrap_or_default(),
             cursors,
             starts_after,
             generations,
             kinds,
-            held: vec![false; n],
-            acc: (0..n).map(|_| MemberAcc::default()).collect(),
+            held: vec![room.is_none(); n],
+            alerts: vec![0; n],
             total_sessions: 0,
-            done: false,
+            done: room.is_none(),
             drained: false,
             deterministic_skips: 0,
             deterministic_sample: None,
             model_unavailable: None,
             refused_through: None,
+            window_too_small: room.is_none(),
             scanned_to: None,
             member_idx,
         });
@@ -1408,13 +1205,13 @@ pub async fn run_analysis_cycle(
             let turn = match run.path {
                 GroupPath::Session => {
                     run_session_group_turn(
-                        pool, tenant_id, client, config, cooldown, &experts, run, &active_programs,
+                        pool, tenant_id, client, config, cooldown, &experts, run,
                     )
                     .await
                 }
                 GroupPath::Cluster => {
                     run_cluster_group_turn(
-                        pool, tenant_id, client, config, cooldown, &experts, run, &active_programs,
+                        pool, tenant_id, client, config, cooldown, &experts, run,
                     )
                     .await
                 }
@@ -1438,8 +1235,7 @@ pub async fn run_analysis_cycle(
         }
     }
 
-    // Per-group end-of-cycle bookkeeping: watermark jumps, suggestion stores,
-    // memory merges.
+    // Per-group end-of-cycle bookkeeping: watermark jumps.
     for run in &runs {
         finalize_group_run(pool, tenant_id, &experts, run).await;
     }
@@ -1452,7 +1248,16 @@ pub async fn run_analysis_cycle(
     }
     for ((model, profile), run) in held_on {
         let waiting = ModelWait { position: run.scan_cursor(), refused_through: run.refused_through };
-        notify_model_unavailable(pool, tenant_id, model, Some(profile), waiting).await;
+        notify_model_unavailable(pool, tenant_id, model, profile, waiting).await;
+    }
+
+    let too_small: std::collections::BTreeSet<(&str, &str)> = runs
+        .iter()
+        .filter(|r| r.window_too_small)
+        .map(|r| (r.routing.alias.as_str(), r.profile_name.as_str()))
+        .collect();
+    for (model, profile) in too_small {
+        notify_window_too_small(pool, tenant_id, model, profile).await;
     }
 
     // A handful of deterministic skips is a poison payload; a pile in one
@@ -1479,8 +1284,8 @@ pub async fn run_analysis_cycle(
                 ),
                 title: "Expert analysis is failing systematically".to_string(),
                 summary: format!(
-                    "{skipped} session(s) were skipped this cycle on repeated upstream \
-                     rejections. Sample: {sample}"
+                    "{skipped} session(s) were skipped this cycle: the LLM refused the request, \
+                     or gave no answer that can be used. Sample: {sample}"
                 ),
                 target_kind: Some("agent_experts"),
                 target_id: None,
@@ -1494,7 +1299,6 @@ pub async fn run_analysis_cycle(
 }
 
 /// Where a profile stands while its judge model cannot be called.
-#[derive(Default)]
 struct ModelWait {
     /// The position held. Moves only when analysis progresses or restarts, so past
     /// one refused session the next is told too, however often sessions get traffic.
@@ -1504,13 +1308,12 @@ struct ModelWait {
 }
 
 /// Tell the operator analysis is paused on a judge model that cannot be called.
-/// `profile` is the expert profile held; the tool-inventory leg has none. Deduped
-/// per model, profile and held position per day; best-effort.
+/// `profile` is the expert profile held. Deduped per model, profile and held position per day; best-effort.
 async fn notify_model_unavailable(
     pool: &crate::db::Db,
     tenant_id: uuid::Uuid,
     model: &str,
-    profile: Option<&str>,
+    profile: &str,
     wait: ModelWait,
 ) {
     let refused = wait.refused_through.map_or(String::new(), |at| {
@@ -1520,21 +1323,13 @@ async fn notify_model_unavailable(
             at.format("%Y-%m-%d %H:%M:%S UTC")
         )
     });
-    // The tool-inventory leg has no cursor to hold and no sessions to restart past.
-    let summary = match profile {
-        Some(profile) => format!(
-            "Expert profile {profile} is waiting: {model} answered not found. It is not granted \
-             to the Agent workspace, its route is gone, or its provider refused it. No session \
-             is skipped: analysis resumes once it can be called or another LLM is \
-             chosen. If one session's request is what the provider refuses, restart that \
-             profile's analysis from just after it.{refused}"
-        ),
-        None => format!(
-            "Tool inventory analysis could not run: {model} answered not found. It is not \
-             granted to the Agent workspace, its route is gone, or its provider refused it. It \
-             runs again once it can be called or another LLM is chosen."
-        ),
-    };
+    let summary = format!(
+        "Expert profile {profile} is waiting: {model} answered not found. It is not granted \
+         to the Agent workspace, its route is gone, or its provider refused it. No session \
+         is skipped: analysis resumes once it can be called or another LLM is \
+         chosen. If one session's request is what the provider refuses, restart that \
+         profile's analysis from just after it.{refused}"
+    );
     let Ok(mut db) = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await else {
         return;
     };
@@ -1547,7 +1342,7 @@ async fn notify_model_unavailable(
             dedup_key: format!(
                 "agent_model_unavailable:{model}:{}:{}:{}",
                 chrono::Utc::now().format("%Y-%m-%d"),
-                profile.unwrap_or_default(),
+                profile,
                 wait.position.map_or_else(String::new, |at| at.key.to_string()),
             ),
             title: "Expert analysis is paused: the LLM of the experts is unavailable".to_string(),
@@ -1560,567 +1355,41 @@ async fn notify_model_unavailable(
     .await;
 }
 
+/// Tell the operator that `profile` waits because `model`'s context window cannot
+/// hold a session beside the prompts of its experts. Deduped per model and profile
+/// per day; best-effort.
+async fn notify_window_too_small(pool: &crate::db::Db, tenant_id: uuid::Uuid, model: &str, profile: &str) {
+    let Ok(mut db) = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await else {
+        return;
+    };
+    let _ = crate::notifications::notify(
+        db.conn(),
+        tenant_id,
+        crate::notifications::NewNotification {
+            workspace_id: None,
+            kind: crate::notifications::NotificationKind::AgentAnalysisFailing,
+            dedup_key: format!(
+                "agent_window_too_small:{model}:{}:{profile}",
+                chrono::Utc::now().format("%Y-%m-%d"),
+            ),
+            title: "Expert analysis is paused: the LLM of the experts is too small".to_string(),
+            summary: format!(
+                "Expert profile {profile} is waiting: the context window of {model} has no room for \
+                 a session beside the prompts of the experts. No session is skipped: analysis \
+                 resumes once an LLM with a larger window is chosen, or fewer experts read together."
+            ),
+            target_kind: Some("agent_experts"),
+            target_id: None,
+            payload: serde_json::json!({ "model": model }),
+        },
+    )
+    .await;
+}
+
 /// Deterministic skips in one cycle at or past this count notify the operator
 /// (below it they stay warn-level logs — poison payloads happen).
 const AGENT_SKIP_NOTIFY_THRESHOLD: usize = 5;
 
-
-
-/// Run analysis for a tool_inventory expert.
-/// Fetches tool inventory via direct DB query and analyzes it in a single LLM call.
-#[expect(clippy::too_many_arguments)]
-async fn run_tool_inventory_expert_cycle(
-    state: &Arc<AdminState>,
-    client: &reqwest::Client,
-    config: &AgentConfig,
-    routing: &AgentRouting,
-    ewp: &ExpertWithProgress,
-    active_programs: &[String],
-    _cooldown_mins: i64,
-    tenant_id: uuid::Uuid,
-) -> anyhow::Result<()> {
-    let pool = &state.db;
-    let expert = &ewp.expert;
-    let rejected = fetch_rejected_suggestions(pool, tenant_id, &expert.axis).await;
-
-    // Fetch tool inventory via direct DB query — fixed 30-day rolling window.
-    let inventory = {
-        let mut db = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await?;
-        let end_ts = chrono::Utc::now();
-        let start_ts = end_ts - chrono::Duration::days(30);
-        crate::audit_store::analytics::tools::tool_inventory_impl(
-            db.conn(),
-            tenant_id,
-            (start_ts, end_ts),
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await?
-    };
-    let inventory: serde_json::Value = serde_json::to_value(&inventory)?;
-
-    // Count unique tools — skip if empty (fresh DB) or unchanged since last cycle.
-    let tool_count = inventory
-        .get("tools")
-        .and_then(|t| t.as_array())
-        .map_or(0, |t| t.len());
-
-    if tool_count == 0 {
-        tracing::debug!(axis = %expert.axis, "tool inventory empty — skipping cycle");
-        return Ok(());
-    }
-
-    // Track previous tool count via expert memory to detect changes.
-    // Avoids conflicting with sessions_analyzed which is used by the session dispatch path.
-    let prev_count: usize = ewp
-        .memory
-        .lines()
-        .find_map(|l| l.strip_prefix("tool_count:").and_then(|v| v.trim().parse().ok()))
-        .unwrap_or(0);
-
-    if tool_count == prev_count {
-        tracing::debug!(axis = %expert.axis, tool_count, "tool inventory unchanged — skipping cycle");
-        return Ok(());
-    }
-
-    tracing::info!(axis = %expert.axis, tool_count, prev_count, "tool inventory changed — running analysis");
-
-    // Render tool inventory as context
-    let mut context = String::from("Analyze this tool inventory:\n\n");
-
-    if let Some(tools) = inventory.get("tools").and_then(|t| t.as_array()) {
-        context.push_str(&format!("## Tool Summary ({} unique tools)\n\n", tools.len()));
-        for tool in tools.iter().take(100) {
-            let name = tool.get("tool_name").and_then(|n| n.as_str()).unwrap_or("?");
-            let field = |f: &str| tool.get(f).and_then(|c| c.as_i64()).unwrap_or(0);
-            let (calls, blocked) = (field("call_count"), field("blocked_count"));
-            let risk = tool.get("risk_level").and_then(|r| r.as_str()).unwrap_or("unknown");
-            context.push_str(&format!("- **{}**: {} calls, {} blocked, risk={}\n", name, calls, blocked, risk));
-        }
-    }
-
-    // Existing risk rules — pulled fresh from system_settings. The agent
-    // doesn't need per-rule activity counts here — it needs the rule shape
-    // so it doesn't propose duplicates.
-    let existing_rules = {
-        let mut db = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await?;
-        crate::routes::analytics::load_every_rule(db.conn()).await
-    };
-    if !existing_rules.is_empty() {
-        context.push_str("\n## Existing Rules\n\n");
-        for rule in &existing_rules {
-            if !rule.enabled {
-                continue;
-            }
-            let title = rule.title.as_deref().unwrap_or("(untitled)");
-            let pattern = rule
-                .conditions
-                .iter()
-                .map(|c| format!("{}={}", c.target, c.value))
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            context.push_str(&format!(
-                "- {} [{}]: scope={:?}, match=`{}`\n",
-                title, rule.risk, rule.scope, pattern
-            ));
-        }
-    }
-
-    // Field-profile coverage — only injected when this expert can propose
-    // field profiles. Lists which (tool, field) pairs are already canonicalised
-    // and, crucially, the high-occurrence UNCOVERED ones the agent should
-    // propose profiles for (so `arg.<field>` rules can target them).
-    let has_field_profile_output = ewp
-        .output_types
-        .iter()
-        .any(|t| t == "field_profile_suggestion");
-    if has_field_profile_output {
-        let coverage = {
-            let mut db = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await?;
-            crate::routes::tool_field_profiles::aggregate_field_coverage(
-                db.conn(),
-                tenant_id,
-                1000,
-            )
-            .await
-            .unwrap_or_default()
-        };
-        let uncovered: Vec<_> = coverage.iter().filter(|f| !f.already_covered).collect();
-        let covered_count = coverage.len() - uncovered.len();
-        if !coverage.is_empty() {
-            context.push_str("\n## Field-Profile Coverage\n\n");
-            context.push_str(&format!(
-                "{} of {} observed (tool, field) pairs are already canonicalised by a field profile.\n",
-                covered_count,
-                coverage.len()
-            ));
-            if uncovered.is_empty() {
-                context.push_str("All observed tool fields are covered — no field-profile proposals needed.\n");
-            } else {
-                context.push_str(
-                    "\nUNCOVERED (tool, field) pairs (propose `field_profile_suggestion`s for the high-occurrence ones so policy rules can target them by canonical `arg.<field>`):\n",
-                );
-                for f in uncovered.iter().take(30) {
-                    let hint = f
-                        .suggested_tool_id
-                        .as_deref()
-                        .map(|t| format!(", registry suggests tool_id=`{t}`"))
-                        .unwrap_or_default();
-                    context.push_str(&format!(
-                        "- tool=`{}` field=`{}` ({} occurrences{})\n",
-                        f.tool_name, f.field, f.occurrences, hint
-                    ));
-                }
-            }
-        }
-    }
-
-    // Calculate budget
-    let programs_text = active_programs.join("\n");
-    let rejected_text: String = rejected.iter().map(|t| format!("- {t}\n")).collect();
-
-    if !active_programs.is_empty() {
-        context.push_str("\n## Currently Active Transform Programs\n\n");
-        let capped = if programs_text.len() > PROGRAMS_BUDGET {
-            format!("{}...[truncated]", safe_truncate(&programs_text, PROGRAMS_BUDGET))
-        } else {
-            programs_text
-        };
-        context.push_str(&capped);
-        context.push('\n');
-    }
-
-    if !rejected.is_empty() {
-        context.push_str("\n## Previously Rejected Suggestions (avoid re-proposing)\n\n");
-        let capped = if rejected_text.len() > REJECTED_BUDGET {
-            format!("{}...[truncated]", safe_truncate(&rejected_text, REJECTED_BUDGET))
-        } else {
-            rejected_text
-        };
-        context.push_str(&capped);
-    }
-
-    // Include expert memory if memory is an input type
-    let has_memory_input = ewp.input_types.iter().any(|t| t == "memory");
-    if has_memory_input && !ewp.memory.is_empty() {
-        context.push_str("\n## Your Memory\n\n");
-        let capped = if ewp.memory.len() > MEMORY_BUDGET {
-            format!("{}...[truncated]", safe_truncate(&ewp.memory, MEMORY_BUDGET))
-        } else {
-            ewp.memory.clone()
-        };
-        context.push_str(&capped);
-        context.push_str("\n\n");
-    }
-
-    inject_security_frameworks(&mut context, &ewp.input_types);
-
-    tracing::debug!(
-        axis = %expert.axis,
-        context_len = context.len(),
-        "analyzing tool inventory"
-    );
-
-    let body = serde_json::json!({
-        "model": routing.alias,
-        "messages": [
-            {"role": "system", "content": expert.prompt},
-            {"role": "user", "content": context}
-        ],
-        "max_tokens": routing.max_tokens(1),
-        "tools": [analysis_tool_definition(&ewp.output_types, false)],
-        "tool_choice": super::AGENT_TOOL_CHOICE
-    });
-
-    let response = agent_analysis_call(client, config, body, routing.call_timeout()).await?;
-    let parsed = parse_analysis_response(&response, &expert.axis)?;
-
-    // Parse tool rules — agent emits the unified Rule shape directly so we
-    // delegate to ProposedToolRule's Deserialize impl. Malformed entries are
-    // dropped with a warn log rather than failing the whole batch.
-    let tool_rules: Vec<super::suggestion::ProposedToolRule> = parsed
-        .get("proposed_tool_rules")
-        .and_then(|p| p.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|r| {
-                    serde_json::from_value::<super::suggestion::ProposedToolRule>(r.clone())
-                        .map_err(|e| {
-                            tracing::warn!(error = %e, raw = %r, "skipping malformed proposed_tool_rule");
-                        })
-                        .ok()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if !tool_rules.is_empty() {
-        let findings: Vec<super::suggestion::Finding> = parsed
-            .get("findings")
-            .and_then(|f| f.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|f| {
-                        Some(super::suggestion::Finding {
-                            severity: f.get("severity")?.as_str()?.to_string(),
-                            category: f.get("category")?.as_str()?.to_string(),
-                            description: f.get("description")?.as_str()?.to_string(),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut tdb = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await?;
-        let stored = super::suggestion::store_tool_rule_suggestions(
-            tdb.conn(),
-            tenant_id,
-            &expert.axis,
-            &tool_rules,
-            &findings,
-            &[],  // no specific sessions for inventory analysis
-        )
-        .await?;
-        tracing::info!(axis = %expert.axis, processed = stored, "processed tool rule suggestions from inventory (insert-or-bump)");
-    }
-
-    // Parse programs (if expert also has transform_suggestion output)
-    let programs: Vec<super::suggestion::ProposedProgram> = parsed
-        .get("proposed_programs")
-        .and_then(|p| p.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|p| {
-                    Some(super::suggestion::ProposedProgram {
-                        name: p.get("name")?.as_str()?.to_string(),
-                        description: p.get("description")?.as_str()?.to_string(),
-                        source: p.get("source")?.as_str()?.to_string(),
-                        phase: p.get("phase")?.as_str().unwrap_or("request").to_string(),
-                        scope: p.get("scope")?.as_str().unwrap_or("global").to_string(),
-                        rationale: p.get("rationale")?.as_str()?.to_string(),
-                        model_filter: p.get("model_filter").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                        app_filter: p.get("app_filter").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                        trigger_regex: p.get("trigger_regex").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                        match_mode: p.get("match_mode").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if !programs.is_empty() {
-        let findings: Vec<super::suggestion::Finding> = parsed
-            .get("findings")
-            .and_then(|f| f.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|f| {
-                        Some(super::suggestion::Finding {
-                            severity: f.get("severity")?.as_str()?.to_string(),
-                            category: f.get("category")?.as_str()?.to_string(),
-                            description: f.get("description")?.as_str()?.to_string(),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let stored = super::suggestion::store_suggestions(
-            pool,
-            tenant_id,
-            &expert.axis,
-            &findings,
-            &programs,
-            &[],
-        )
-        .await?;
-        tracing::info!(axis = %expert.axis, processed = stored, "processed program suggestions from inventory (insert-or-bump)");
-    }
-
-    // Parse field profiles (if expert has field_profile_suggestion output) —
-    // agent emits the FieldProfile shape directly; malformed entries are
-    // dropped with a warn rather than failing the batch.
-    let field_profiles: Vec<super::suggestion::ProposedFieldProfile> = parsed
-        .get("proposed_field_profiles")
-        .and_then(|p| p.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|p| {
-                    serde_json::from_value::<super::suggestion::ProposedFieldProfile>(p.clone())
-                        .map_err(|e| {
-                            tracing::warn!(error = %e, raw = %p, "skipping malformed proposed_field_profile");
-                        })
-                        .ok()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if !field_profiles.is_empty() {
-        let findings: Vec<super::suggestion::Finding> = parsed
-            .get("findings")
-            .and_then(|f| f.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|f| {
-                        Some(super::suggestion::Finding {
-                            severity: f.get("severity")?.as_str()?.to_string(),
-                            category: f.get("category")?.as_str()?.to_string(),
-                            description: f.get("description")?.as_str()?.to_string(),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut tdb = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await?;
-        let stored = super::suggestion::store_field_profile_suggestions(
-            tdb.conn(),
-            tenant_id,
-            &expert.axis,
-            &field_profiles,
-            &findings,
-            &[],
-        )
-        .await?;
-        tracing::info!(axis = %expert.axis, processed = stored, "processed field-profile suggestions from inventory (insert-or-bump)");
-    }
-
-    // Handle alert
-    let has_alert = ewp.output_types.iter().any(|t| t == "alert");
-    if has_alert {
-        let alert_level = parsed.get("alert_level").and_then(|l| l.as_str()).unwrap_or("");
-        let alert_note = parsed.get("alert_note").and_then(|n| n.as_str()).unwrap_or("");
-        if alert_level == "info" || alert_level == "minor" || alert_level == "major" {
-            tracing::info!(axis = %expert.axis, level = %alert_level, note = %alert_note, "tool inventory alert (no session target)");
-        }
-    }
-
-    // Handle memory
-    let has_memory = ewp.output_types.iter().any(|t| t == "memory");
-    if has_memory {
-        let memory_update = parsed.get("memory_update").and_then(|m| m.as_str()).unwrap_or("");
-        if !memory_update.is_empty() && !ewp.id.is_nil() {
-            let merged = merge_memory(&ewp.memory, memory_update);
-            update_expert_memory(pool, tenant_id, ewp.id, &merged).await;
-        }
-    }
-
-    // Store tool count in memory for change detection on next cycle.
-    // Prepend to existing memory (merge_memory will handle truncation).
-    let tool_count_line = format!("tool_count:{tool_count}");
-    let updated_memory = if ewp.memory.lines().any(|l| l.starts_with("tool_count:")) {
-        ewp.memory
-            .lines()
-            .map(|l| {
-                if l.starts_with("tool_count:") {
-                    tool_count_line.as_str()
-                } else {
-                    l
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        format!("{tool_count_line}\n{}", ewp.memory)
-    };
-    update_expert_memory(pool, tenant_id, ewp.id, &updated_memory).await;
-
-    // Bump the display counter only — the session-path cursors are per
-    // (expert, profile) and must not be touched by the inventory leg.
-    bump_expert_sessions_analyzed(pool, tenant_id, ewp.id, 1).await;
-
-    tracing::info!(axis = %expert.axis, tool_count, "tool inventory analysis complete");
-
-    Ok(())
-}
-
-/// Result of analyzing a session cluster.
-struct ClusterAnalysisResult {
-    session_labels: Vec<super::suggestion::SessionLabel>,
-    programs: Vec<ProposedProgram>,
-    tool_rules: Vec<super::suggestion::ProposedToolRule>,
-    findings: Vec<Finding>,
-    alerts: Vec<(String, String, String)>, // single-session outlier: (session_id, level, note)
-    cross_session_issues: Vec<(String, String, Vec<uuid::Uuid>)>, // (level, note, source_session_ids)
-    memory_update: String,
-}
-
-/// Analyze a cluster of sessions grouped by (key_id, app_id) with one solo
-/// (single-axis) LLM call.
-/// Same key can be used across multiple clients, so app_id distinguishes them.
-#[expect(clippy::too_many_arguments)]
-async fn analyze_session_cluster(
-    pool: &crate::db::Db,
-    tenant_id: uuid::Uuid,
-    client: &reqwest::Client,
-    config: &AgentConfig,
-    routing: &AgentRouting,
-    ewp: &ExpertWithProgress,
-    sessions: &[&SessionMeta],
-    active_programs: &[String],
-    rejected_suggestions: &[String],
-    key_id: &uuid::Uuid,
-    app_id: &str,
-) -> anyhow::Result<ClusterAnalysisResult> {
-    let expert = &ewp.expert;
-
-    // Calculate budget
-    let has_memory_input = ewp.input_types.iter().any(|t| t == "memory");
-    let memory_chars = if has_memory_input { ewp.memory.len().min(MEMORY_BUDGET) } else { 0 };
-    let programs_text = active_programs.join("\n");
-    let programs_chars = programs_text.len().min(PROGRAMS_BUDGET);
-    let rejected_text: String = rejected_suggestions
-        .iter()
-        .map(|t| format!("- {t}\n"))
-        .collect();
-    let rejected_chars = rejected_text.len().min(REJECTED_BUDGET);
-    let fixed_cost = FIXED_OVERHEAD + memory_chars + programs_chars + rejected_chars;
-    let cluster_budget = routing.context_budget.saturating_sub(fixed_cost);
-
-    let (cluster_text, cidx) =
-        render_cluster(pool, tenant_id, sessions, cluster_budget, key_id, app_id).await?;
-
-    // Build user message
-    let mut context = format!("Analyze this session cluster:\n\n{cluster_text}");
-
-    if has_memory_input && !ewp.memory.is_empty() {
-        context.push_str("\n## Your Memory\n\n");
-        let capped = if ewp.memory.len() > MEMORY_BUDGET {
-            format!(
-                "{}...[truncated]",
-                safe_truncate(&ewp.memory, MEMORY_BUDGET)
-            )
-        } else {
-            ewp.memory.clone()
-        };
-        context.push_str(&capped);
-        context.push_str("\n\n");
-    }
-
-    if !rejected_suggestions.is_empty() {
-        context.push_str("## Previously Rejected Suggestions\n\n");
-        context.push_str(
-            "The following proposals were rejected by the admin. Do NOT re-propose them:\n",
-        );
-        let capped = if rejected_text.len() > REJECTED_BUDGET {
-            format!(
-                "{}...[truncated]",
-                safe_truncate(&rejected_text, REJECTED_BUDGET)
-            )
-        } else {
-            rejected_text
-        };
-        context.push_str(&capped);
-        context.push('\n');
-    }
-
-    inject_security_frameworks(&mut context, &ewp.input_types);
-
-    tracing::debug!(
-        axis = %expert.axis,
-        key_id = %key_id,
-        app_id,
-        sessions = sessions.len(),
-        context_len = context.len(),
-        "analyzing session cluster"
-    );
-
-    // Call the proxy. Cluster alerts ride the session-targeted
-    // `session_alerts[]` channel — a cluster-wide scalar has nowhere to land.
-    let body = serde_json::json!({
-        "model": routing.alias,
-        "messages": [
-            {"role": "system", "content": expert.prompt},
-            {"role": "user", "content": context}
-        ],
-        "max_tokens": routing.max_tokens(1),
-        "tools": [analysis_tool_definition(&ewp.output_types, true)],
-        "tool_choice": super::AGENT_TOOL_CHOICE
-    });
-
-    let response = agent_analysis_call(client, config, body, routing.call_timeout()).await?;
-    let parsed = parse_analysis_response(&response, &expert.axis)?;
-
-    let fields = parse_axis_fields(&parsed, &ewp.output_types, &cidx.s_index);
-
-    // Alert / issue targets are named by S-index and resolved against `s_index`
-    // (the cluster's ordered id map) — an out-of-range index is dropped, so a
-    // hallucinated ref can't reach a session the expert never analyzed.
-    let (alerts, cross_session_issues) = if ewp.output_types.iter().any(|t| t == "alert") {
-        (
-            extract_session_alerts(&parsed, &expert.axis, &cidx.s_index),
-            extract_cross_session_issues(&parsed, &expert.axis, &cidx.s_index),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
-
-    tracing::info!(
-        axis = %expert.axis,
-        key_id = %key_id,
-        app_id,
-        labels = fields.session_labels.len(),
-        programs = fields.programs.len(),
-        tool_rules = fields.tool_rules.len(),
-        has_alert = !alerts.is_empty(),
-        cross_issues = cross_session_issues.len(),
-        "cluster analysis complete"
-    );
-
-    Ok(ClusterAnalysisResult {
-        session_labels: fields.session_labels,
-        programs: fields.programs,
-        tool_rules: fields.tool_rules,
-        findings: fields.findings,
-        alerts,
-        cross_session_issues,
-        memory_update: fields.memory_update,
-    })
-}
 
 /// The cluster's `S{i}` → session map. Built once in [`render_cluster`] — the
 /// only place the printed labels and this vector stay in lockstep — and consumed
@@ -2136,11 +1405,10 @@ async fn render_cluster(
     pool: &crate::db::Db,
     tenant_id: uuid::Uuid,
     sessions: &[&SessionMeta],
-    cluster_budget: usize,
+    per_session_budget: usize,
     key_id: &uuid::Uuid,
     app_id: &str,
 ) -> anyhow::Result<(String, ClusterIndex)> {
-    let per_session_budget = cluster_budget / sessions.len().max(1);
     // Derive user info from the first session in the cluster
     let cluster_user = sessions.first()
         .and_then(|s| s.user_email.as_deref())
@@ -2372,145 +1640,213 @@ fn collapse_repetition(line: &str) -> String {
     out
 }
 
-/// Result of analyzing a single session.
+/// One expert's answer about a single session.
 struct SessionAnalysisResult {
-    findings: Vec<Finding>,
-    programs: Vec<ProposedProgram>,
-    tool_rules: Vec<super::suggestion::ProposedToolRule>,
-    session_labels: Vec<super::suggestion::SessionLabel>,
+    session_labels: Vec<SessionLabel>,
     alert: Option<(String, String)>, // (level, note)
-    memory_update: String,
 }
 
-/// Analyze a single session with one dedicated LLM call.
-#[expect(clippy::too_many_arguments)]
-async fn analyze_single_session(
+/// One expert's answer about a session cluster.
+struct ClusterAnalysisResult {
+    session_labels: Vec<SessionLabel>,
+    alerts: Vec<(String, String, String)>, // single-session outlier: (session_id, level, note)
+    cross_session_issues: Vec<(String, String, Vec<uuid::Uuid>)>, // (level, note, source_session_ids)
+}
+
+/// The characters a call leaves for what it is about, `None` with too few.
+/// INVARIANT: a session is never judged unread. Too little room is the LLM's
+/// doing and no session's, so the group holds and none is passed.
+fn reading_room(routing: &AgentRouting, system_prompt: &str) -> Option<usize> {
+    let room = routing.context_budget.saturating_sub(FIXED_OVERHEAD + system_prompt.len());
+    (room >= MIN_SESSION_BUDGET).then_some(room)
+}
+
+/// What the operator is told of an expert that was asked twice for nothing.
+const NO_VERDICT: &str = "the LLM gave no verdict of an expert, asked twice";
+
+/// What the experts of one call answered.
+#[derive(Debug)]
+struct Answers {
+    /// Each one's part of the answer, in the order asked; `None` without a verdict.
+    parts: Vec<Option<serde_json::Value>>,
+    /// Those without one wait for the next cycle: asking them again failed as a
+    /// later call may not. Else they were asked twice, and pass.
+    held: bool,
+}
+
+/// Ask `members` about `context` in one call. The members the answer gives no
+/// verdict of are asked once more, without the others. No verdict at all is a
+/// deterministic failure.
+/// INVARIANT: a verdict given is returned, whatever becomes of the second call.
+async fn ask_experts(
+    client: &reqwest::Client,
+    config: &AgentConfig,
+    routing: &AgentRouting,
+    group_prompt: &str,
+    members: &[&ExpertWithProgress],
+    context: &str,
+    of_a_cluster: bool,
+) -> anyhow::Result<Answers> {
+    let mut parts: Vec<Option<serde_json::Value>> = vec![None; members.len()];
+    let mut held = false;
+    let mut why = None;
+    for _ in 0..2 {
+        let left: Vec<usize> = (0..members.len()).filter(|&i| parts[i].is_none()).collect();
+        if left.is_empty() {
+            break;
+        }
+        let asked: Vec<&ExpertWithProgress> = left.iter().map(|&i| members[i]).collect();
+        // INVARIANT: the prompt and the tool ask for one shape. The panel's prompt
+        // wants an entry for each expert, so an expert asked alone has its own.
+        let (system_prompt, tool) = match asked.as_slice() {
+            [alone] => (alone.expert.prompt.as_str(), analysis_tool_definition(&alone.output_types, of_a_cluster)),
+            _ => {
+                let axes: Vec<(&str, &[String])> =
+                    asked.iter().map(|m| (m.expert.axis.as_str(), m.output_types.as_slice())).collect();
+                (group_prompt, analysis_tool_definition_for_group(&axes, of_a_cluster))
+            }
+        };
+        let body = serde_json::json!({
+            "model": routing.alias,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": context}
+            ],
+            "max_tokens": routing.max_tokens(asked.len()),
+            "tools": [tool],
+            "tool_choice": super::AGENT_TOOL_CHOICE
+        });
+        let response = match agent_analysis_call(client, config, body, routing.call_timeout()).await {
+            Ok(response) => response,
+            Err(e) if parts.iter().any(Option::is_some) => {
+                held = !is_deterministic_failure(&e);
+                why = Some(e);
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        match parse_analysis_response(&response, &asked, of_a_cluster) {
+            Ok(given) => {
+                for (i, part) in left.into_iter().zip(given) {
+                    parts[i] = part;
+                }
+            }
+            Err(e) => why = Some(e),
+        }
+    }
+    if parts.iter().all(Option::is_none) {
+        return Err(deterministic(why.unwrap_or_else(|| anyhow::anyhow!(NO_VERDICT))));
+    }
+    if let Some(e) = why {
+        tracing::warn!("an answer of the experts could not be used: {e}");
+    }
+    Ok(Answers { parts, held })
+}
+
+/// Analyze one session with a single LLM call answering every member axis.
+/// Returns per-member outcomes aligned with `members`. Alerts are written
+/// immediately, per axis.
+async fn analyze_session(
     pool: &crate::db::Db,
     tenant_id: uuid::Uuid,
     client: &reqwest::Client,
     config: &AgentConfig,
-    routing: &AgentRouting,
-    ewp: &ExpertWithProgress,
+    run: &GroupRun,
+    members: &[&ExpertWithProgress],
     session: &SessionMeta,
-    active_programs: &[String],
-    rejected_suggestions: &[String],
-) -> anyhow::Result<SessionAnalysisResult> {
-    let expert = &ewp.expert;
-    let context_budget = routing.context_budget;
-
-    // Calculate available budget for session content
-    let has_memory_input = ewp.input_types.iter().any(|t| t == "memory");
-    let memory_chars = if has_memory_input { ewp.memory.len().min(MEMORY_BUDGET) } else { 0 };
-    let programs_text = active_programs.join("\n");
-    let programs_chars = programs_text.len().min(PROGRAMS_BUDGET);
-    let rejected_text: String = rejected_suggestions
-        .iter()
-        .map(|t| format!("- {t}\n"))
-        .collect();
-    let rejected_chars = rejected_text.len().min(REJECTED_BUDGET);
-
-    let fixed_cost = FIXED_OVERHEAD + memory_chars + programs_chars + rejected_chars;
-    let session_budget = context_budget.saturating_sub(fixed_cost);
-
-    let rendered = session_text(pool, tenant_id, session, session_budget)
+) -> anyhow::Result<Vec<AxisOutcome<SessionAnalysisResult>>> {
+    let rendered = session_text(pool, tenant_id, session, run.room)
         .await?
         .ok_or_else(|| session_gone(session.session_id))?;
+    let context = format!("Analyze this LLM session:\n\n{rendered}");
+    let Answers { parts, held } = ask_experts(client, config, &run.routing, &run.system_prompt, members, &context, false).await?;
 
-    // Build user message
-    let mut context = format!(
-        "Analyze this LLM session:\n\n{rendered}"
-    );
-
-    if !active_programs.is_empty() {
-        context.push_str("## Currently Active Transform Programs\n\n");
-        let capped = if programs_text.len() > PROGRAMS_BUDGET {
-            format!("{}...[truncated]", safe_truncate(&programs_text, PROGRAMS_BUDGET))
-        } else {
-            programs_text
+    let mut outcomes = Vec::with_capacity(members.len());
+    for (m, part) in members.iter().zip(parts) {
+        let axis = &m.expert.axis;
+        let Some(part) = part else {
+            tracing::warn!(axis = %axis, session_id = %session.session_id, "no verdict of an expert");
+            outcomes.push(if held { AxisOutcome::Held } else { AxisOutcome::Unanswered });
+            continue;
         };
-        context.push_str(&capped);
-        context.push_str("\nDo NOT propose programs that duplicate existing ones.\n");
-    }
-
-    if has_memory_input && !ewp.memory.is_empty() {
-        context.push_str("\n## Your Memory\n\n");
-        let capped = if ewp.memory.len() > MEMORY_BUDGET {
-            format!("{}...[truncated]", safe_truncate(&ewp.memory, MEMORY_BUDGET))
-        } else {
-            ewp.memory.clone()
-        };
-        context.push_str(&capped);
-        context.push_str("\n\n");
-    }
-
-    if !rejected_suggestions.is_empty() {
-        context.push_str("## Previously Rejected Suggestions\n\n");
-        context.push_str(
-            "The following proposals were rejected by the admin. Do NOT re-propose them:\n",
+        let session_labels = parse_session_labels(&part, &[]);
+        let alert = parse_and_write_session_alert(
+            pool,
+            tenant_id,
+            &session.session_id.to_string(),
+            axis,
+            &part,
+            &m.output_types,
+        )
+        .await;
+        tracing::info!(
+            axis = %axis,
+            session_id = %session.session_id,
+            labels = session_labels.len(),
+            has_alert = alert.is_some(),
+            "session analysis complete"
         );
-        let capped = if rejected_text.len() > REJECTED_BUDGET {
-            format!("{}...[truncated]", safe_truncate(&rejected_text, REJECTED_BUDGET))
-        } else {
-            rejected_text
-        };
-        context.push_str(&capped);
-        context.push('\n');
+        outcomes.push(AxisOutcome::Answered(Box::new(SessionAnalysisResult { session_labels, alert })));
     }
+    Ok(outcomes)
+}
 
-    inject_security_frameworks(&mut context, &ewp.input_types);
+/// Analyze one cluster of sessions (one key, one application) with a single LLM
+/// call. Mirrors [`analyze_session`]: alerts ride the session-targeted
+/// `session_alerts[]` channel — a cluster-wide scalar has nowhere to land.
+#[expect(clippy::too_many_arguments)]
+async fn analyze_cluster(
+    pool: &crate::db::Db,
+    tenant_id: uuid::Uuid,
+    client: &reqwest::Client,
+    config: &AgentConfig,
+    run: &GroupRun,
+    members: &[&ExpertWithProgress],
+    sessions: &[&SessionMeta],
+    key_id: &uuid::Uuid,
+    app_id: &str,
+) -> anyhow::Result<Vec<AxisOutcome<ClusterAnalysisResult>>> {
+    let budget = run.room / sessions.len().max(1);
+    let (cluster_text, cidx) = render_cluster(pool, tenant_id, sessions, budget, key_id, app_id).await?;
+    let context = format!("Analyze this session cluster:\n\n{cluster_text}");
+    let Answers { parts, held } = ask_experts(client, config, &run.routing, &run.system_prompt, members, &context, true).await?;
 
-    tracing::debug!(
-        axis = %expert.axis,
-        session_id = %session.session_id,
-        context_len = context.len(),
-        context_budget,
-        session_budget,
-        "analyzing session"
-    );
-
-    // Call the proxy (self-routing).
-    let body = serde_json::json!({
-        "model": routing.alias,
-        "messages": [
-            {"role": "system", "content": expert.prompt},
-            {"role": "user", "content": context}
-        ],
-        "max_tokens": routing.max_tokens(1),
-        "tools": [analysis_tool_definition(&ewp.output_types, false)],
-        "tool_choice": super::AGENT_TOOL_CHOICE
-    });
-
-    let response = agent_analysis_call(client, config, body, routing.call_timeout()).await?;
-
-    // A response the model emits in an unparseable shape recurs every cycle for
-    // this session — tag deterministic so the batch skips it rather than holding.
-    let parsed: serde_json::Value =
-        parse_analysis_response(&response, &expert.axis).map_err(deterministic)?;
-
-    let mut result = parse_axis_fields(&parsed, &ewp.output_types, &[]);
-    result.alert = parse_and_write_session_alert(
-        pool,
-        tenant_id,
-        &session.session_id.to_string(),
-        &expert.axis,
-        &parsed,
-        &ewp.output_types,
-    )
-    .await;
-
-    tracing::info!(
-        axis = %expert.axis,
-        session_id = %session.session_id,
-        findings = result.findings.len(),
-        programs = result.programs.len(),
-        tool_rules = result.tool_rules.len(),
-        labels = result.session_labels.len(),
-        has_alert = result.alert.is_some(),
-        has_memory_update = !result.memory_update.is_empty(),
-        "session analysis complete"
-    );
-
-    Ok(result)
+    let mut outcomes = Vec::with_capacity(members.len());
+    for (m, part) in members.iter().zip(parts) {
+        let axis = &m.expert.axis;
+        let Some(part) = part else {
+            tracing::warn!(axis = %axis, key_id = %key_id, "no verdict of an expert");
+            outcomes.push(if held { AxisOutcome::Held } else { AxisOutcome::Unanswered });
+            continue;
+        };
+        let session_labels = parse_session_labels(&part, &cidx.s_index);
+        // Targets are named by S-index and resolved against `s_index` — an
+        // out-of-range index is dropped, so a hallucinated ref can't reach a
+        // session the expert never analyzed.
+        let (alerts, cross_session_issues) = if m.output_types.iter().any(|t| t == "alert") {
+            (
+                extract_session_alerts(&part, axis, &cidx.s_index),
+                extract_cross_session_issues(&part, axis, &cidx.s_index),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        tracing::info!(
+            axis = %axis,
+            key_id = %key_id,
+            app_id,
+            labels = session_labels.len(),
+            alerts = alerts.len(),
+            cross_issues = cross_session_issues.len(),
+            "cluster analysis complete"
+        );
+        outcomes.push(AxisOutcome::Answered(Box::new(ClusterAnalysisResult {
+            session_labels,
+            alerts,
+            cross_session_issues,
+        })));
+    }
+    Ok(outcomes)
 }
 
 /// Resolved routing info for the agent's model.
@@ -2660,7 +1996,6 @@ async fn load_experts_with_progress(
         String,
         Option<String>,
         String,
-        String,
         Vec<String>,
         Vec<String>,
         Option<String>,
@@ -2668,8 +2003,8 @@ async fn load_experts_with_progress(
         Vec<String>,
         bool,
     )> = sqlx::query_as(
-        "SELECT id, axis, description, prompt, memory, \
-         COALESCE(input_types, '{session}'), COALESCE(output_types, '{transform_suggestion}'), \
+        "SELECT id, axis, description, prompt, \
+         COALESCE(input_types, '{session}'), COALESCE(output_types, '{alert}'), \
          model_override, color, COALESCE(prompt_snippets, '{}'), merge_enabled \
          FROM agent_experts WHERE enabled = true AND NOT suppressed ORDER BY axis",
     )
@@ -2700,7 +2035,7 @@ async fn load_experts_with_progress(
     let experts = rows
         .into_iter()
         .map(
-            |(id, axis, description, raw_prompt, memory, input_types, output_types, model_override, color, prompt_snippets, merge_enabled)| {
+            |(id, axis, description, raw_prompt, input_types, output_types, model_override, color, prompt_snippets, merge_enabled)| {
                 // If prompt_snippets is empty, fall back to default snippet keys
                 let effective_snippets = if prompt_snippets.is_empty() {
                     super::experts::default_snippet_keys(&input_types, &output_types)
@@ -2730,7 +2065,6 @@ async fn load_experts_with_progress(
                 ExpertWithProgress {
                     id,
                     expert,
-                    memory,
                     input_types,
                     output_types,
                     model_override,
@@ -2741,41 +2075,6 @@ async fn load_experts_with_progress(
         .collect();
 
     Ok((experts, snippet_map))
-}
-
-/// Fetch rejected suggestion entries for an expert axis, formatted as one
-/// line per entry: `program: <title>` for transform programs, `tool_rule
-/// <id>: <title>` for tool-rule proposals. Pulls from both suggestion
-/// tables so a previously-rejected rule id can't be re-proposed.
-async fn fetch_rejected_suggestions(pool: &crate::db::Db, tenant_id: uuid::Uuid, axis: &str) -> Vec<String> {
-    let Ok(mut db) = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await else {
-        return Vec::new();
-    };
-    let rows: Vec<(String, Option<String>, String)> = sqlx::query_as(
-        "SELECT kind, id, title FROM ( \
-           SELECT 'program' AS kind, NULL::text AS id, title, reviewed_at \
-             FROM program_suggestions \
-             WHERE expert_axis = $1 AND status = 'rejected' \
-           UNION ALL \
-           SELECT 'tool_rule' AS kind, proposed_rule_id AS id, title, reviewed_at \
-             FROM tool_rule_suggestions \
-             WHERE expert_axis = $1 AND status = 'rejected' \
-         ) entries \
-         ORDER BY reviewed_at DESC NULLS LAST \
-         LIMIT $2",
-    )
-    .bind(axis)
-    .bind(REJECTED_SUGGESTIONS_LIMIT)
-    .fetch_all(db.conn())
-    .await
-    .unwrap_or_default();
-
-    rows.into_iter()
-        .map(|(kind, id, title)| match (kind.as_str(), id) {
-            ("tool_rule", Some(id)) => format!("tool_rule {id}: {title}"),
-            _ => format!("program: {title}"),
-        })
-        .collect()
 }
 
 /// Advance one (expert, profile) watermark and increment its session counter.
@@ -2882,35 +2181,6 @@ async fn update_expert_profile_watermark(
     true
 }
 
-/// Bump the expert's display session counter without touching any watermark —
-/// the tool-inventory leg's activity marker (its real dedup is the
-/// `tool_count:` line in expert memory; touching `last_processed_at` here
-/// would race the session-path cursors).
-async fn bump_expert_sessions_analyzed(
-    pool: &crate::db::Db,
-    tenant_id: uuid::Uuid,
-    expert_id: uuid::Uuid,
-    by: i64,
-) {
-    if expert_id.is_nil() {
-        return;
-    }
-    let Ok(mut db) = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await else {
-        return;
-    };
-    if let Err(e) = sqlx::query(
-        "UPDATE agent_experts SET sessions_analyzed = sessions_analyzed + $2, updated_at = now() \
-         WHERE id = $1",
-    )
-    .bind(expert_id)
-    .bind(by)
-    .execute(db.conn())
-    .await
-    {
-        tracing::error!("agent expert session-counter bump failed: {e}");
-    }
-}
-
 /// `(model alias, tool-schema fingerprint)` pairs whose upstream rejected a
 /// FORCED tool choice with a deterministic 400. Some providers compile the tool
 /// schema into a constrained-decoding grammar when the call is forced (Gemini
@@ -3011,7 +2281,7 @@ async fn call_with_choice_fallback(
 /// once** (the per-call timeout — `AGENT_HTTP_TIMEOUT_SECS` scaled by the
 /// model's output budget via [`AgentRouting::call_timeout`] — is already
 /// generous, so a second full attempt is expensive). Other `4xx` and decode
-/// failures fail fast. Shared by all three expert paths (tool-inventory,
+/// failures fail fast. Shared by both expert paths (
 /// cluster, per-session) so the timeout/retry/transient-classification lives
 /// in one place.
 async fn agent_proxy_call(
@@ -3030,6 +2300,9 @@ async fn agent_proxy_call(
             .timeout(timeout)
             .header("Authorization", format!("Bearer {}", config.api_key))
             .header("X-App-Id", &config.app_id)
+            // A stored answer that could not be used would be given again to the
+            // call that asks once more.
+            .header("Cache-Control", "no-cache")
             .json(body)
             .send()
             .await
@@ -3679,30 +2952,6 @@ fn session_gone(session_id: uuid::Uuid) -> anyhow::Error {
     deterministic(anyhow::anyhow!("session {session_id} was deleted before it was read"))
 }
 
-/// Fetch currently active transform programs for LLM context.
-/// Uses name + description (not full source) to stay within context budget.
-async fn fetch_active_programs(pool: &crate::db::Db, tenant_id: uuid::Uuid) -> anyhow::Result<Vec<String>> {
-    let mut db = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await?;
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT name, description FROM transform_programs WHERE enabled = true AND NOT suppressed",
-    )
-    .fetch_all(db.conn())
-    .await?;
-
-    Ok(rows
-        .into_iter()
-        .map(|(name, desc)| format!("- **{name}**: {desc}"))
-        .collect())
-}
-
-/// Truncate a string at a char boundary, returning at most `max_bytes` bytes.
-fn safe_truncate(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    &s[..s.floor_char_boundary(max_bytes)]
-}
-
 /// A session's spend as a prompt states it: the amount and the code of the
 /// currency it was booked in, or that no single figure states it (its turns
 /// span a change of the accounting currency). Never a bare `$` — a tenant
@@ -3957,98 +3206,14 @@ async fn store_cross_session_relations(
     tracing::info!(axis, stored, "stored cross-session issues");
 }
 
-/// Replace memory with LLM's update. Empty update = keep existing.
-fn merge_memory(existing: &str, update: &str) -> String {
-    if update.is_empty() {
-        return existing.to_string();
-    }
-    let result = update.trim().to_string();
-    if result.len() > MEMORY_CAP {
-        let start = result.ceil_char_boundary(result.len() - MEMORY_CAP);
-        let start = result[start..]
-            .find('\n')
-            .map(|i| start + i + 1)
-            .unwrap_or(start);
-        format!("[truncated]\n{}", &result[start..])
-    } else {
-        result
-    }
-}
-
-/// When the expert lists `security_frameworks` as an input type, append a
-/// compact form of the framework knowledge pack (id + title + summary +
-/// hints) to the user-message context. This is how the framework-aware
-/// expert receives OWASP / MITRE ATLAS / CWE references to cite via
-/// `framework_refs` on each proposed rule. Capped at 4KB to match the
-/// memory-injection budget.
-fn inject_security_frameworks(context: &mut String, input_types: &[String]) {
-    if !input_types.iter().any(|t| t == "security_frameworks") {
-        return;
-    }
-    let frameworks = crate::seed_loader::load_security_frameworks();
-    if frameworks.is_empty() {
-        return;
-    }
-    let mut buf = String::from("\n## Security Frameworks (cite via `framework_refs`)\n\n");
-    for f in frameworks {
-        let hints = if f.tool_risk_hints.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "  Hints: {}\n",
-                f.tool_risk_hints
-                    .iter()
-                    .map(|h| format!("\"{h}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        };
-        buf.push_str(&format!(
-            "- [{id}] ({framework} {version}) {title}\n  {summary}\n{hints}",
-            id = f.id,
-            framework = f.framework,
-            version = f.version,
-            title = f.title,
-            summary = f.summary,
-            hints = hints,
-        ));
-    }
-    const FRAMEWORK_BUDGET: usize = 4096;
-    if buf.len() > FRAMEWORK_BUDGET {
-        let capped = safe_truncate(&buf, FRAMEWORK_BUDGET);
-        context.push_str(capped);
-        context.push_str("...[truncated]\n");
-    } else {
-        context.push_str(&buf);
-    }
-    context.push('\n');
-}
-
 fn analysis_tool_definition(output_types: &[String], cluster_alerts: bool) -> serde_json::Value {
     let (properties, required) = axis_payload_schema(output_types, cluster_alerts);
-
-    let has_transforms = output_types.iter().any(|t| t == "transform_suggestion");
-    let has_labels = output_types.iter().any(|t| t == "session_label");
-    let has_tool_rules = output_types.iter().any(|t| t == "tool_rules");
-    let has_field_profiles = output_types.iter().any(|t| t == "field_profile_suggestion");
-    let has_alert = output_types.iter().any(|t| t == "alert");
-    let has_memory = output_types.iter().any(|t| t == "memory");
-
-    // --- Build description based on capabilities ---
-    let mut desc_parts = vec!["Submit analysis results"];
-    if has_labels { desc_parts.push("with session labels/links"); }
-    if has_transforms { desc_parts.push("with proposed transform programs"); }
-    if has_tool_rules { desc_parts.push("with proposed tool risk rules"); }
-    if has_field_profiles { desc_parts.push("with proposed tool field profiles"); }
-    if has_alert { desc_parts.push("with alerts"); }
-    if has_memory { desc_parts.push("with memory updates"); }
-    let description = format!("{}.", desc_parts.join(" "));
 
     serde_json::json!({
         "type": "function",
         "function": {
             "name": "submit_analysis",
-            "description": description,
+            "description": "Submit the analysis.",
             "parameters": {
                 "type": "object",
                 "properties": properties,
@@ -4062,8 +3227,8 @@ fn analysis_tool_definition(output_types: &[String], cluster_alerts: bool) -> se
 ///
 /// The payload is one required `axes` object with one REQUIRED entry per
 /// member axis — the model structurally cannot skip an axis or answer under a
-/// name that isn't in the panel. Each axis entry carries a mandatory
-/// `assessment` verdict plus that axis's own output fields. On the cluster
+/// name that isn't in the panel. Each axis entry carries that
+/// axis's own output fields, its verdict among them. On the cluster
 /// path (`cluster_alerts`) the scalar alert pair is replaced by a
 /// `session_alerts[]` channel so an alert names the session it targets.
 fn analysis_tool_definition_for_group(
@@ -4074,18 +3239,11 @@ fn analysis_tool_definition_for_group(
     let mut axes_required: Vec<&str> = Vec::new();
 
     for (axis, output_types) in members {
-        let (mut properties, mut required) = axis_payload_schema(output_types, cluster_alerts);
-
-        properties.insert("assessment".to_string(), serde_json::json!({
-            "type": "string",
-            "enum": ["clear", "findings"],
-            "description": "REQUIRED verdict: `clear` = nothing notable, `findings` = any finding/alert/proposal/label emitted"
-        }));
-        required.insert(0, "assessment");
+        let (properties, required) = axis_payload_schema(output_types, cluster_alerts);
 
         axes_props.insert((*axis).to_string(), serde_json::json!({
             "type": "object",
-            "description": format!("Complete answer for the `{axis}` axis. MANDATORY — emit it even when the verdict is `clear`."),
+            "description": format!("Complete answer for the `{axis}` axis. MANDATORY — emit it even when there is nothing to report."),
             "properties": properties,
             "required": required
         }));
@@ -4099,7 +3257,7 @@ fn analysis_tool_definition_for_group(
         "function": {
             "name": "submit_analysis",
             "description": format!(
-                "Submit the panel's analysis. `axes` MUST contain one complete entry for EVERY axis: `{axis_list}`. An axis with nothing to report still submits its entry with assessment `clear`."
+                "Submit the panel's analysis. `axes` MUST contain one complete entry for EVERY axis: `{axis_list}`. An axis with nothing to report still submits its entry, and says there that it found nothing."
             ),
             "parameters": {
                 "type": "object",
@@ -4125,59 +3283,15 @@ fn axis_payload_schema(
     let mut properties = serde_json::Map::new();
     let mut required: Vec<&'static str> = Vec::new();
 
-    let has_transforms = output_types.iter().any(|t| t == "transform_suggestion");
-    let has_labels = output_types.iter().any(|t| t == "session_label");
-    let has_tool_rules = output_types.iter().any(|t| t == "tool_rules");
-    let has_field_profiles = output_types.iter().any(|t| t == "field_profile_suggestion");
+    // Asked for first: a judge that must point at the words before it gives a
+    // verdict finds more. It is read by nobody and stored nowhere.
+    properties.insert("account".to_string(), serde_json::json!({
+        "type": "string",
+        "description": "Written FIRST, before the verdict: the exact words, call or number that this axis' guidance names as a problem, and why it is or is not one here. One or two sentences; `nothing` when there is none."
+    }));
+    required.push("account");
 
-    // --- Output-type-specific fields (only what this expert needs) ---
-
-    if has_transforms || has_tool_rules {
-        properties.insert("findings".to_string(), serde_json::json!({
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "severity": { "type": "string", "enum": ["high", "medium", "low"] },
-                    "category": { "type": "string" },
-                    "description": { "type": "string" },
-                    "evidence": { "type": "string", "description": "Brief excerpt from the session" }
-                },
-                "required": ["severity", "category", "description"]
-            }
-        }));
-        required.push("findings");
-    }
-
-    if has_transforms {
-        // Field semantics live in the transform_suggestion prompt snippet —
-        // schema descriptions stay one-line. The whole sanitized schema is
-        // compiled into a constrained-decoding grammar when tool_choice is
-        // forced (Gemini mode ANY); verbose descriptions ×N merged axes blow
-        // the provider's grammar size limit → 400 INVALID_ARGUMENT.
-        properties.insert("proposed_programs".to_string(), serde_json::json!({
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "snake_case descriptive name" },
-                    "description": { "type": "string", "description": "What the script does and why" },
-                    "source": { "type": "string", "description": "Valid script (see the transform snippet for the full/span contracts)" },
-                    "phase": { "type": "string", "enum": ["request", "response"] },
-                    "scope": { "type": "string", "description": "request: global|system_prompt|messages|tools; response: global|text|tool|thinking" },
-                    "match_mode": { "type": ["string", "null"], "enum": ["full", "span", null], "description": "null/full = whole scope; span = per trigger_regex match" },
-                    "trigger_regex": { "type": ["string", "null"], "description": "Fast-find regex; gates full mode, REQUIRED span finder in span mode" },
-                    "rationale": { "type": "string", "description": "Why this is safe for the target models/clients" },
-                    "model_filter": { "type": ["string", "null"], "description": "Comma-separated model aliases, or null for all" },
-                    "app_filter": { "type": ["string", "null"], "description": "Comma-separated app_ids, or null for all" }
-                },
-                "required": ["name", "description", "source", "phase", "scope", "rationale"]
-            }
-        }));
-        required.push("proposed_programs");
-    }
-
-    if has_labels {
+    if output_types.iter().any(|t| t == "session_label") {
         properties.insert("session_labels".to_string(), serde_json::json!({
             "type": "array",
             "items": {
@@ -4196,151 +3310,7 @@ fn axis_payload_schema(
         required.push("session_labels");
     }
 
-    if has_tool_rules {
-        // Unified rule shape: phase × scope × match[] × action. One rule
-        // = one place it fires, one set of conditions, one action.
-        properties.insert("proposed_tool_rules".to_string(), serde_json::json!({
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "id": {
-                        "type": "string",
-                        "description": "Stable short uppercase code, unique vs built-ins (see the tool-rules snippet)"
-                    },
-                    "title": { "type": "string", "description": "Short operator-facing label (≤60 chars)" },
-                    "description": { "type": "string", "description": "One-sentence operator-facing explanation" },
-                    "risk": {
-                        "type": "string",
-                        "enum": ["danger", "caution", "safe"]
-                    },
-                    "phase": {
-                        "type": "string",
-                        "enum": ["request", "response"]
-                    },
-                    "scope": {
-                        "type": "string",
-                        "enum": ["tool_definitions", "tool_results", "tool_calls", "resource_reads", "prompt_invocations"],
-                        "description": "Pick a valid phase × scope × action combination from the snippet's matrix"
-                    },
-                    "match": {
-                        "type": "array",
-                        "description": "AND-of-conditions; valid targets/ops per scope are in the tool-rules snippet",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "target": {
-                                    "type": "string",
-                                    "description": "tool_id | resource_id | prompt_id | any_arg | arg.<field> | content | uri (per scope)"
-                                },
-                                "op": {
-                                    "type": "string",
-                                    "enum": ["glob", "contains_any", "contains_word_any", "regex", "equals", "in", "detector"]
-                                },
-                                "value": {
-                                    "description": format!(
-                                        "String for glob/regex/equals; array of strings for contains_any/contains_word_any/in; one of {} for detector",
-                                        streamscope_core::config::tool_rules_detectors::detector_names().join(" | ")
-                                    )
-                                }
-                            },
-                            "required": ["target", "op", "value"]
-                        }
-                    },
-                    "action": {
-                        "type": "object",
-                        "description": "Tagged by `kind`; extra fields per kind are in the tool-rules snippet",
-                        "properties": {
-                            "kind": { "type": "string", "enum": ["classify", "block", "ask", "replace", "substitute", "intercept_only"] },
-                            "regex": { "type": ["string", "null"], "description": "replace: per-match regex" },
-                            "with": { "description": "replace: replacement string; substitute: the new tool definition" },
-                            "drop": { "type": "boolean", "description": "replace: rewrite to empty" },
-                            "intercept": {
-                                "type": "object",
-                                "description": "substitute: response-side handler binding",
-                                "properties": {
-                                    "type": { "type": "string", "enum": ["web_executor"] },
-                                    "kind": { "type": "string", "enum": ["search", "fetch"] }
-                                },
-                                "required": ["type", "kind"]
-                            },
-                            "handler": {
-                                "type": "object",
-                                "description": "intercept_only: response-side handler binding",
-                                "properties": {
-                                    "type": { "type": "string", "enum": ["web_executor"] },
-                                    "kind": { "type": "string", "enum": ["search", "fetch"] }
-                                },
-                                "required": ["type", "kind"]
-                            }
-                        },
-                        "required": ["kind"]
-                    },
-                    "priority": {
-                        "type": "integer",
-                        "description": "Sort key, lower wins, default 100"
-                    },
-                    "model_filter": {
-                        "type": ["string", "null"],
-                        "description": "Pipe-separated glob over the upstream model name, or null"
-                    },
-                    "app_filter": {
-                        "type": ["string", "null"],
-                        "description": "Pipe-separated glob over the calling app_id, or null"
-                    },
-                    "mcp_server_filter": {
-                        "type": ["string", "null"],
-                        "description": "Pipe-separated glob over the MCP server name, or null; a web search/fetch the gateway runs for a substitution rule counts as builtin-web's"
-                    },
-                    "rationale": { "type": "string", "description": "Why this rule should exist; cited from the analysed traffic" },
-                    "framework_refs": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Ids from the supplied framework pack that this rule maps to; empty otherwise"
-                    }
-                },
-                "required": ["id", "title", "risk", "phase", "scope", "match", "action", "rationale"]
-            }
-        }));
-        required.push("proposed_tool_rules");
-    }
-
-    if has_field_profiles {
-        // A field profile maps a wire (tool, arg) → canonical (tool_id, field)
-        // + normaliser, so `arg.<field>` / `tool_id` tool-policy rules can
-        // target the tool uniformly across clients. Propose these for the
-        // high-occurrence UNCOVERED fields surfaced in the Field-Profile
-        // Coverage section of the tool inventory.
-        properties.insert("proposed_field_profiles".to_string(), serde_json::json!({
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": ["string", "null"], "description": "Optional stable `TFP-`/`CUSTOM-` id; auto-generated if omitted" },
-                    "tool_id": { "type": "string", "description": "Canonical concept id (`shell_exec`, `read_file`, …); use `_`" },
-                    "tool_pattern": { "type": "string", "description": "Pipe-separated case-insensitive glob over the wire tool name" },
-                    "field": { "type": "string", "description": "Canonical arg name (no `arg.` prefix)" },
-                    "wire_field": { "type": ["string", "null"], "description": "Actual wire arg key when it differs from `field`" },
-                    "normalizer": { "type": "string", "enum": streamscope_core::config::tool_rules_normalize::Normalizer::ALL.map(|n| n.as_str()), "description": "Canonicaliser applied before matching (see the field-profile snippet)" },
-                    "app_filter": { "type": ["string", "null"], "description": "Pipe-separated glob over app_id; exclusive with mcp_server/server_type" },
-                    "mcp_server": { "type": ["string", "null"], "description": "MCP server: the upstream behind a gateway virtual server's tool, else the <server> of mcp__<server>__<tool>; exclusive with app_filter/server_type" },
-                    "server_type": { "type": ["string", "null"], "description": "Native server-tool tag; exclusive with app_filter/mcp_server" },
-                    "description": { "type": ["string", "null"], "description": "Short human-readable label" },
-                    "priority": { "type": ["integer", "null"], "description": "Sort key on overlapping matches, lower wins, default 100" },
-                    "rationale": { "type": "string", "description": "Why this profile is needed — cite the uncovered (tool, field) pair" }
-                },
-                "required": ["tool_id", "tool_pattern", "field", "normalizer", "rationale"]
-            }
-        }));
-        required.push("proposed_field_profiles");
-    }
-
-    // --- Conditionally present fields ---
-
-    let has_alert = output_types.iter().any(|t| t == "alert");
-    let has_memory = output_types.iter().any(|t| t == "memory");
-
-    if has_alert {
+    if output_types.iter().any(|t| t == "alert") {
         if cluster_alerts {
             // Cluster path, single-session outlier channel: an alert here targets
             // ONE session that is itself a behavioral outlier. It names the session
@@ -4354,7 +3324,7 @@ fn axis_payload_schema(
                     "type": "object",
                     "properties": {
                         "session_index": { "type": "integer", "description": "S-index of the session — the integer N from `S<N>` in the cluster listing." },
-                        "level": { "type": "string", "enum": ["info", "minor", "major"] },
+                        "level": { "type": "string", "enum": ["minor", "major"] },
                         "note": { "type": "string", "description": "Brief reason for the alert." }
                     },
                     "required": ["session_index", "level", "note"]
@@ -4372,7 +3342,7 @@ fn axis_payload_schema(
                     "type": "object",
                     "properties": {
                         "source_session_indices": { "type": "array", "items": { "type": "integer" }, "description": "S-indices of the sessions this issue spans (the N in `S<N>`)." },
-                        "level": { "type": "string", "enum": ["info", "minor", "major"] },
+                        "level": { "type": "string", "enum": ["minor", "major"] },
                         "note": { "type": "string", "description": "What the cross-session pattern is." }
                     },
                     "required": ["source_session_indices", "level", "note"]
@@ -4380,144 +3350,105 @@ fn axis_payload_schema(
             }));
             required.push("cross_session_issues");
         } else {
+            // The one verdict of the entry. A second field that says whether there
+            // are findings lets an answer name a problem and give it no level.
             properties.insert("alert_level".to_string(), serde_json::json!({
-                "type": ["string", "null"],
-                "enum": ["info", "minor", "major", null],
-                "description": "Session alert severity (see the alert snippet); null when no annotation applies"
+                "type": "string",
+                "enum": ["none", "minor", "major"],
+                "description": "The verdict: `none` when your account names no problem, else the level of the problem it names"
             }));
             properties.insert("alert_note".to_string(), serde_json::json!({
-                "type": ["string", "null"],
-                "description": "Brief reason for the alert, or null"
+                "type": "string",
+                "description": "Brief reason for the alert; empty with `none`"
             }));
             required.push("alert_level");
             required.push("alert_note");
         }
     }
 
-    if has_memory {
-        properties.insert("memory_update".to_string(), serde_json::json!({
-            "type": "string",
-            "description": "Full replacement of THIS axis's own memory section (never another axis's); empty string = keep current"
-        }));
-    }
-
     (properties, required)
 }
 
-/// Parse the LLM response — extract from `tool_calls[0].function.arguments`.
-/// Returns an error if the model didn't call the tool (will be retried next cycle).
-fn parse_analysis_response(response: &serde_json::Value, axis: &str) -> anyhow::Result<serde_json::Value> {
-    let args_str = response
-        .get("choices")
-        .and_then(|c| c.as_array())
-        .and_then(|c| c.first())
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("tool_calls"))
-        .and_then(|tc| tc.as_array())
-        .and_then(|tc| tc.first())
-        .and_then(|tc| tc.get("function"))
-        .and_then(|f| f.get("arguments"))
-        .and_then(|a| a.as_str());
-
-    match args_str {
-        Some(s) => {
-            let mut v: serde_json::Value = serde_json::from_str(s)
-                .map_err(|e| anyhow::anyhow!("failed to parse tool_calls arguments: {e}"))?;
-            // Every field of the analysis is stored (suggestions, alert notes,
-            // memory, notifications), and a model — steered by the content it
-            // reads — can emit U+0000, which Postgres refuses; one would drop
-            // the rows after it and re-run a paid inventory call every cycle.
-            streamscope_core::pg_text::scrub_nul_json(&mut v);
-            tracing::debug!(axis, "parsed analysis from tool_calls");
-            Ok(v)
-        }
-        None => {
-            let finish_reason = response
-                .get("choices")
-                .and_then(|c| c.as_array())
-                .and_then(|c| c.first())
-                .and_then(|c| c.get("finish_reason"))
-                .and_then(|f| f.as_str())
-                .unwrap_or("unknown");
-            anyhow::bail!("no tool_calls in response (finish_reason: {finish_reason})")
-        }
+/// The JSON object of an answer: the arguments of its tool call, else an object
+/// written as text, which a model that ignores the tool choice gives. Around
+/// that one, a code fence, a sentence or the call's own envelope
+/// (`{"name": …, "arguments": {…}}`) is allowed.
+fn answer_object(response: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    let choice = &response["choices"][0];
+    if let Some(arguments) = choice["message"]["tool_calls"][0]["function"]["arguments"].as_str() {
+        return serde_json::from_str(arguments)
+            .map_err(|e| anyhow::anyhow!("failed to parse tool_calls arguments: {e}"));
     }
+    let text = choice["message"]["content"].as_str().unwrap_or_default();
+    let written = text
+        .find('{')
+        .zip(text.rfind('}'))
+        .and_then(|(from, to)| text.get(from..=to))
+        .and_then(|object| serde_json::from_str::<serde_json::Value>(object).ok());
+    let written = match written {
+        Some(mut call) if call["name"] == "submit_analysis" => match call["arguments"].take() {
+            serde_json::Value::String(arguments) => serde_json::from_str(&arguments).ok(),
+            arguments => Some(arguments),
+        },
+        written => written,
+    };
+    // Text may hold any object, a quoted one of the session's own too: only one in
+    // the shape asked for, which says why first, is an answer.
+    written
+        .filter(|v| v["account"].is_string() || v["axes"].as_object().is_some_and(|a| a.values().any(|e| e["account"].is_string())))
+        .ok_or_else(|| {
+            let finish_reason = choice["finish_reason"].as_str().unwrap_or("unknown");
+            anyhow::anyhow!("no tool_calls in response (finish_reason: {finish_reason})")
+        })
 }
 
+/// Whether `part` holds the verdict an expert with `output_types` was asked for:
+/// something it found, or each field it was asked for saying there is nothing.
+/// INVARIANT: "nothing found" is said, never read from what is not there: an
+/// answer may describe a problem and leave its level, or its list, out.
+fn gives_a_verdict(part: &serde_json::Value, output_types: &[String], of_a_cluster: bool) -> bool {
+    let asked_for = |output: &str| output_types.iter().any(|t| t == output);
+    // `info`, which a prompt an administrator wrote may name, is a remark: no alert.
+    let is_level = |v: &serde_json::Value| matches!(v.as_str(), Some("none" | "info" | "minor" | "major"));
+    if !of_a_cluster && asked_for("alert") {
+        return is_level(&part["alert_level"]);
+    }
+    let lists: &[&str] = if asked_for("alert") { &["session_alerts", "cross_session_issues"] } else { &[] };
+    let levels = || lists.iter().filter_map(|l| part[*l].as_array()).flatten().map(|found| &found["level"]);
+    levels().any(|level| matches!(level.as_str(), Some("minor" | "major")))
+        || (lists.iter().all(|l| part[*l].is_array())
+            && levels().all(is_level)
+            && (!asked_for("session_label") || part["session_labels"].is_array()))
+}
 
-/// Parse one axis's payload fields (findings / programs / tool rules / labels
-/// / memory), gated by the axis's `output_types`. The alert channel is
-/// path-specific and parsed separately (`parse_and_write_session_alert` /
-/// `extract_session_alerts`), so `alert` is returned as `None`.
-/// Parse the fields common to session- and cluster-path axes. `s_index` is the
-/// cluster's ordered id map (`render_cluster`); it resolves the S-index refs on
-/// `session_labels` to real session UUIDs. On the session path there are no
-/// labels, so callers pass `&[]`.
-fn parse_axis_fields(
-    parsed: &serde_json::Value,
-    output_types: &[String],
-    s_index: &[uuid::Uuid],
-) -> SessionAnalysisResult {
-    let findings: Vec<Finding> = parsed
-        .get("findings")
-        .and_then(|f| f.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|f| {
-                    Some(Finding {
-                        severity: f.get("severity")?.as_str()?.to_string(),
-                        category: f.get("category")?.as_str()?.to_string(),
-                        description: f.get("description")?.as_str()?.to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+/// Each expert's part of an answer, in the order of `asked`: `None` for one it
+/// gives no verdict of. An expert asked alone answers with its part itself, or
+/// with the panel's envelope around it.
+fn parse_analysis_response(
+    response: &serde_json::Value,
+    asked: &[&ExpertWithProgress],
+    of_a_cluster: bool,
+) -> anyhow::Result<Vec<Option<serde_json::Value>>> {
+    let mut answer = answer_object(response)?;
+    // Alert notes and link notes are stored, and a model — steered by the content
+    // it reads — can emit U+0000, which Postgres refuses.
+    streamscope_core::pg_text::scrub_nul_json(&mut answer);
+    let mut parts: Vec<Option<serde_json::Value>> = match answer.get_mut("axes").and_then(|a| a.as_object_mut()) {
+        Some(axes) => asked.iter().map(|m| axes.remove(&m.expert.axis)).collect(),
+        None if asked.len() == 1 => vec![Some(answer)],
+        None => anyhow::bail!("pooled analysis response carries no `axes` object"),
+    };
+    for (part, m) in parts.iter_mut().zip(asked) {
+        *part = part.take().filter(|p| gives_a_verdict(p, &m.output_types, of_a_cluster));
+    }
+    Ok(parts)
+}
 
-    let programs: Vec<ProposedProgram> = parsed
-        .get("proposed_programs")
-        .and_then(|p| p.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|p| {
-                    Some(ProposedProgram {
-                        name: p.get("name")?.as_str()?.to_string(),
-                        description: p.get("description")?.as_str()?.to_string(),
-                        source: p.get("source")?.as_str()?.to_string(),
-                        phase: p.get("phase")?.as_str().unwrap_or("request").to_string(),
-                        scope: p.get("scope")?.as_str().unwrap_or("global").to_string(),
-                        rationale: p.get("rationale")?.as_str()?.to_string(),
-                        model_filter: p.get("model_filter").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                        app_filter: p.get("app_filter").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                        trigger_regex: p.get("trigger_regex").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                        match_mode: p.get("match_mode").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // Delegate to ProposedToolRule's Deserialize impl. Logging on failure
-    // preserves single-bad-entry tolerance.
-    let tool_rules: Vec<super::suggestion::ProposedToolRule> = parsed
-        .get("proposed_tool_rules")
-        .and_then(|p| p.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|r| {
-                    serde_json::from_value::<super::suggestion::ProposedToolRule>(r.clone())
-                        .map_err(|e| {
-                            tracing::warn!(error = %e, raw = %r, "skipping malformed proposed_tool_rule");
-                        })
-                        .ok()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // Session labels reference the child + parent by S-index; resolve each
-    // against `s_index` to a real UUID (out-of-range → drop the label, warn).
-    // The model never hand-copies a UUID here.
+/// The session links of one expert's part. Each names the child and the parent
+/// by S-index, resolved against `s_index`, the cluster's ordered id map
+/// (`render_cluster`): the model never hand-copies a UUID, and an index out of
+/// range drops the link. A single session has none to name (`&[]`).
+fn parse_session_labels(parsed: &serde_json::Value, s_index: &[uuid::Uuid]) -> Vec<SessionLabel> {
     let resolve = |v: &serde_json::Value, key: &str| -> Option<String> {
         let idx = v.get(key)?.as_u64()? as usize;
         match s_index.get(idx) {
@@ -4528,7 +3459,7 @@ fn parse_axis_fields(
             }
         }
     };
-    let session_labels: Vec<super::suggestion::SessionLabel> = parsed
+    parsed
         .get("session_labels")
         .and_then(|l| l.as_array())
         .map(|arr| {
@@ -4540,7 +3471,7 @@ fn parse_axis_fields(
                     // An expert's link carries its own turn estimate and never a
                     // tool-call id: only a quote names the spawning call.
                     let spawn_turn = l.get("spawn_turn").and_then(|t| t.as_i64()).and_then(|t| i32::try_from(t).ok()).filter(|t| *t >= 1);
-                    Some(super::suggestion::SessionLabel {
+                    Some(SessionLabel {
                         session_id,
                         label_type,
                         label_value,
@@ -4552,31 +3483,11 @@ fn parse_axis_fields(
                 })
                 .collect()
         })
-        .unwrap_or_default();
-
-    let memory_update = if output_types.iter().any(|t| t == "memory") {
-        parsed
-            .get("memory_update")
-            .and_then(|m| m.as_str())
-            .unwrap_or("")
-            .to_string()
-    } else {
-        String::new()
-    };
-
-    SessionAnalysisResult {
-        findings,
-        programs,
-        tool_rules,
-        session_labels,
-        alert: None,
-        memory_update,
-    }
+        .unwrap_or_default()
 }
 
 /// Parse the scalar session-path alert for one axis and write it immediately.
-/// Drops content-less `info` alerts, warns on empty `minor`/`major`. Returns the
-/// written `(level, note)` when one landed. (A session-path alert is about the one
+/// Any level but `minor` and `major` is no alert. Returns the written `(level, note)` when one landed. (A session-path alert is about the one
 /// session being judged — it names no other session, so there is no cross-session
 /// reference to sanitize; genuine cross-session findings ride the cluster path's
 /// `cross_session_issues[]`.)
@@ -4597,16 +3508,11 @@ async fn parse_and_write_session_alert(
 
     let alert_note_clean = sanitize_alert_note(alert_note_raw);
 
-    if alert_level != "info" && alert_level != "minor" && alert_level != "major" {
+    if alert_level != "minor" && alert_level != "major" {
         return None;
     }
 
-    let trimmed_empty = alert_note_clean.trim().is_empty();
-    if trimmed_empty && alert_level == "info" {
-        tracing::debug!(axis, session_id, "skipping content-less info alert");
-        return None;
-    }
-    if trimmed_empty {
+    if alert_note_clean.trim().is_empty() {
         tracing::warn!(axis, session_id, level = %alert_level, "alert emitted without note — agent should describe");
     }
 
@@ -4618,7 +3524,7 @@ async fn parse_and_write_session_alert(
 /// session that is itself a behavioral outlier): validate the level, sanitize
 /// the note, and resolve the model's `session_index` against the cluster's
 /// ordered id map — an out-of-range index is dropped, so a bad ref can't reach a
-/// session the axis never saw. Content-less `info` entries are dropped at source.
+/// session the axis never saw.
 fn extract_session_alerts(
     parsed: &serde_json::Value,
     axis: &str,
@@ -4634,7 +3540,7 @@ fn extract_session_alerts(
         let level = entry.get("level").and_then(|l| l.as_str()).unwrap_or("");
         let note_raw = entry.get("note").and_then(|n| n.as_str()).unwrap_or("");
 
-        if level != "info" && level != "minor" && level != "major" {
+        if level != "minor" && level != "major" {
             continue;
         }
         let Some(sid) = s_index.get(idx as usize) else {
@@ -4644,10 +3550,6 @@ fn extract_session_alerts(
 
         let note = sanitize_alert_note(note_raw);
         if note.trim().is_empty() {
-            if level == "info" {
-                tracing::debug!(axis, session_id = %sid, "skipping content-less info alert");
-                continue;
-            }
             tracing::warn!(axis, session_id = %sid, level, "alert emitted without note — agent should describe");
         }
 
@@ -4674,7 +3576,7 @@ fn extract_cross_session_issues(
 
     for entry in arr {
         let level = entry.get("level").and_then(|l| l.as_str()).unwrap_or("");
-        if level != "info" && level != "minor" && level != "major" {
+        if level != "minor" && level != "major" {
             continue;
         }
         let note = sanitize_alert_note(entry.get("note").and_then(|n| n.as_str()).unwrap_or(""));
@@ -4713,334 +3615,6 @@ fn merged_max_tokens(n_axes: usize, model_max_output: Option<i32>) -> usize {
     match model_max_output {
         Some(cap) if cap > 0 => asked.min(cap as usize),
         _ => asked,
-    }
-}
-
-/// Append the shared context tail — active programs, per-member memory, and
-/// per-member rejected suggestions — to a pooled call's user message.
-fn push_group_context_tail(
-    context: &mut String,
-    members: &[&ExpertWithProgress],
-    rejected: &[&[String]],
-    active_programs: &[String],
-) {
-    if !active_programs.is_empty() {
-        context.push_str("## Currently Active Transform Programs\n\n");
-        let programs_text = active_programs.join("\n");
-        let capped = if programs_text.len() > PROGRAMS_BUDGET {
-            format!("{}...[truncated]", safe_truncate(&programs_text, PROGRAMS_BUDGET))
-        } else {
-            programs_text
-        };
-        context.push_str(&capped);
-        context.push_str("\nDo NOT propose programs that duplicate existing ones.\n");
-    }
-
-    // Each member's memory renders at the FULL solo budget — `memory_update`
-    // is a full replacement, so a truncated view would erode the axis's
-    // memory a slice at a time (the model rewrites only what it can see).
-    // MEMORY_BUDGET == MEMORY_CAP keeps the round-trip lossless.
-    for m in members {
-        if m.input_types.iter().any(|t| t == "memory") && !m.memory.is_empty() {
-            context.push_str(&format!("\n## Your Memory ({})\n\n", m.expert.axis));
-            let capped = if m.memory.len() > MEMORY_BUDGET {
-                format!("{}...[truncated]", safe_truncate(&m.memory, MEMORY_BUDGET))
-            } else {
-                m.memory.clone()
-            };
-            context.push_str(&capped);
-            context.push_str("\n\n");
-        }
-    }
-
-    let rejected_cap = REJECTED_BUDGET / members.len().max(1);
-    for (m, rej) in members.iter().zip(rejected) {
-        if rej.is_empty() {
-            continue;
-        }
-        context.push_str(&format!("## Previously Rejected Suggestions ({})\n\n", m.expert.axis));
-        context.push_str("The following proposals were rejected by the admin. Do NOT re-propose them:\n");
-        let rejected_text: String = rej.iter().map(|t| format!("- {t}\n")).collect();
-        let capped = if rejected_text.len() > rejected_cap {
-            format!("{}...[truncated]", safe_truncate(&rejected_text, rejected_cap))
-        } else {
-            rejected_text
-        };
-        context.push_str(&capped);
-        context.push('\n');
-    }
-}
-
-/// Fixed context cost of a pooled call (everything except the session /
-/// cluster rendering): wrapper + tool schema allowance, the merged system
-/// prompt, and the capped memory / programs / rejected sections.
-fn group_fixed_cost(
-    system_prompt_len: usize,
-    members: &[&ExpertWithProgress],
-    rejected: &[&[String]],
-    active_programs: &[String],
-) -> usize {
-    let memory_chars: usize = members
-        .iter()
-        .filter(|m| m.input_types.iter().any(|t| t == "memory"))
-        .map(|m| m.memory.len().min(MEMORY_BUDGET))
-        .sum();
-    let programs_chars = active_programs.join("\n").len().min(PROGRAMS_BUDGET);
-    let rejected_cap = REJECTED_BUDGET / members.len().max(1);
-    let rejected_chars: usize = rejected
-        .iter()
-        .map(|r| r.iter().map(|t| t.len() + 3).sum::<usize>().min(rejected_cap))
-        .sum();
-
-    FIXED_OVERHEAD + system_prompt_len + memory_chars + programs_chars + rejected_chars
-}
-
-/// Analyze one session with a single pooled LLM call answering every member
-/// axis. Returns per-member outcomes aligned with `members`: `Answered` for
-/// axes present in the payload, `Missing` for omitted ones (partial accept —
-/// only the omitted axis's watermark holds). Alerts are written immediately,
-/// per axis, exactly like the solo path.
-#[expect(clippy::too_many_arguments)]
-async fn analyze_session_merged(
-    pool: &crate::db::Db,
-    tenant_id: uuid::Uuid,
-    client: &reqwest::Client,
-    config: &AgentConfig,
-    routing: &AgentRouting,
-    system_prompt: &str,
-    members: &[&ExpertWithProgress],
-    rejected: &[&[String]],
-    session: &SessionMeta,
-    active_programs: &[String],
-) -> anyhow::Result<Vec<AxisOutcome<SessionAnalysisResult>>> {
-    let fixed_cost = group_fixed_cost(system_prompt.len(), members, rejected, active_programs);
-    let session_budget = routing.context_budget.saturating_sub(fixed_cost);
-
-    let rendered = session_text(pool, tenant_id, session, session_budget)
-        .await?
-        .ok_or_else(|| session_gone(session.session_id))?;
-
-    let mut context = format!("Analyze this LLM session:\n\n{rendered}");
-    push_group_context_tail(&mut context, members, rejected, active_programs);
-
-    // Frameworks ride when any member declares them.
-    let wants_frameworks: Vec<String> = if members
-        .iter()
-        .any(|m| m.input_types.iter().any(|t| t == "security_frameworks"))
-    {
-        vec!["security_frameworks".to_string()]
-    } else {
-        Vec::new()
-    };
-    inject_security_frameworks(&mut context, &wants_frameworks);
-
-    let axes: Vec<(&str, &[String])> = members
-        .iter()
-        .map(|m| (m.expert.axis.as_str(), m.output_types.as_slice()))
-        .collect();
-
-    tracing::debug!(
-        axes = ?axes.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
-        session_id = %session.session_id,
-        context_len = context.len(),
-        "analyzing session (pooled)"
-    );
-
-    let body = serde_json::json!({
-        "model": routing.alias,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": context}
-        ],
-        "max_tokens": routing.max_tokens(members.len()),
-        "tools": [analysis_tool_definition_for_group(&axes, false)],
-        "tool_choice": super::AGENT_TOOL_CHOICE
-    });
-
-    let response = agent_analysis_call(client, config, body, routing.call_timeout()).await?;
-    let parsed = parse_analysis_response(&response, "pooled").map_err(deterministic)?;
-
-    // A payload without the `axes` wrapper recurs every cycle for this session
-    // — tag deterministic so the batch skips it rather than holding.
-    let Some(axes_obj) = parsed.get("axes").and_then(|a| a.as_object()) else {
-        return Err(deterministic(anyhow::anyhow!(
-            "pooled analysis response carries no `axes` object"
-        )));
-    };
-
-    let mut outcomes = Vec::with_capacity(members.len());
-    for m in members {
-        let axis = &m.expert.axis;
-        let Some(axis_payload) = axes_obj.get(axis) else {
-            tracing::warn!(
-                axis = %axis,
-                session_id = %session.session_id,
-                "pooled response omitted a mandatory axis — holding it for retry"
-            );
-            outcomes.push(AxisOutcome::Missing);
-            continue;
-        };
-
-        let mut result = parse_axis_fields(axis_payload, &m.output_types, &[]);
-        result.alert = parse_and_write_session_alert(
-            pool,
-            tenant_id,
-            &session.session_id.to_string(),
-            axis,
-            axis_payload,
-            &m.output_types,
-        )
-        .await;
-
-        tracing::info!(
-            axis = %axis,
-            session_id = %session.session_id,
-            findings = result.findings.len(),
-            programs = result.programs.len(),
-            tool_rules = result.tool_rules.len(),
-            labels = result.session_labels.len(),
-            has_alert = result.alert.is_some(),
-            has_memory_update = !result.memory_update.is_empty(),
-            "session analysis complete (pooled)"
-        );
-        outcomes.push(AxisOutcome::Answered(Box::new(result)));
-    }
-
-    Ok(outcomes)
-}
-
-/// Analyze one cluster with a single pooled LLM call answering every member
-/// axis. Mirrors [`analyze_session_merged`] on the cluster path: alerts ride
-/// the session-targeted `session_alerts[]` channel, labels are parsed only for
-/// axes that declare them, and an omitted axis returns `Missing`.
-#[expect(clippy::too_many_arguments)]
-async fn analyze_cluster_merged(
-    pool: &crate::db::Db,
-    tenant_id: uuid::Uuid,
-    client: &reqwest::Client,
-    config: &AgentConfig,
-    routing: &AgentRouting,
-    system_prompt: &str,
-    members: &[&ExpertWithProgress],
-    rejected: &[&[String]],
-    sessions: &[&SessionMeta],
-    active_programs: &[String],
-    key_id: &uuid::Uuid,
-    app_id: &str,
-) -> anyhow::Result<Vec<AxisOutcome<ClusterAnalysisResult>>> {
-    let fixed_cost = group_fixed_cost(system_prompt.len(), members, rejected, active_programs);
-    let cluster_budget = routing.context_budget.saturating_sub(fixed_cost);
-
-    let (cluster_text, cidx) =
-        render_cluster(pool, tenant_id, sessions, cluster_budget, key_id, app_id).await?;
-    let mut context = format!("Analyze this session cluster:\n\n{cluster_text}");
-    push_group_context_tail(&mut context, members, rejected, active_programs);
-
-    let wants_frameworks: Vec<String> = if members
-        .iter()
-        .any(|m| m.input_types.iter().any(|t| t == "security_frameworks"))
-    {
-        vec!["security_frameworks".to_string()]
-    } else {
-        Vec::new()
-    };
-    inject_security_frameworks(&mut context, &wants_frameworks);
-
-    let axes: Vec<(&str, &[String])> = members
-        .iter()
-        .map(|m| (m.expert.axis.as_str(), m.output_types.as_slice()))
-        .collect();
-
-    tracing::debug!(
-        axes = ?axes.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
-        key_id = %key_id,
-        app_id,
-        sessions = sessions.len(),
-        context_len = context.len(),
-        "analyzing session cluster (pooled)"
-    );
-
-    let body = serde_json::json!({
-        "model": routing.alias,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": context}
-        ],
-        "max_tokens": routing.max_tokens(members.len()),
-        "tools": [analysis_tool_definition_for_group(&axes, true)],
-        "tool_choice": super::AGENT_TOOL_CHOICE
-    });
-
-    let response = agent_analysis_call(client, config, body, routing.call_timeout()).await?;
-    let parsed = parse_analysis_response(&response, "pooled")?;
-
-    let Some(axes_obj) = parsed.get("axes").and_then(|a| a.as_object()) else {
-        anyhow::bail!("pooled cluster analysis response carries no `axes` object");
-    };
-
-    let mut outcomes = Vec::with_capacity(members.len());
-    for m in members {
-        let axis = &m.expert.axis;
-        let Some(axis_payload) = axes_obj.get(axis) else {
-            tracing::warn!(
-                axis = %axis,
-                key_id = %key_id,
-                "pooled cluster response omitted a mandatory axis — holding it for retry"
-            );
-            outcomes.push(AxisOutcome::Missing);
-            continue;
-        };
-
-        let fields = parse_axis_fields(axis_payload, &m.output_types, &cidx.s_index);
-        let (alerts, cross_session_issues) = if m.output_types.iter().any(|t| t == "alert") {
-            (
-                extract_session_alerts(axis_payload, axis, &cidx.s_index),
-                extract_cross_session_issues(axis_payload, axis, &cidx.s_index),
-            )
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-        tracing::info!(
-            axis = %axis,
-            key_id = %key_id,
-            app_id,
-            labels = fields.session_labels.len(),
-            programs = fields.programs.len(),
-            tool_rules = fields.tool_rules.len(),
-            alerts = alerts.len(),
-            cross_issues = cross_session_issues.len(),
-            "cluster analysis complete (pooled)"
-        );
-
-        outcomes.push(AxisOutcome::Answered(Box::new(ClusterAnalysisResult {
-            session_labels: fields.session_labels,
-            programs: fields.programs,
-            tool_rules: fields.tool_rules,
-            findings: fields.findings,
-            alerts,
-            cross_session_issues,
-            memory_update: fields.memory_update,
-        })));
-    }
-
-    Ok(outcomes)
-}
-
-/// Update expert memory in DB.
-async fn update_expert_memory(pool: &crate::db::Db, tenant_id: uuid::Uuid, expert_id: uuid::Uuid, memory: &str) {
-    let Ok(mut db) = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await else {
-        return;
-    };
-    if let Err(e) = sqlx::query(
-        "UPDATE agent_experts SET memory = $2, updated_at = now() WHERE id = $1",
-    )
-    .bind(expert_id)
-    .bind(memory)
-    .execute(db.conn())
-    .await
-    {
-        tracing::error!(%expert_id, "agent expert memory update failed: {e}");
     }
 }
 
@@ -5360,12 +3934,6 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_memory_empty_update_keeps_existing() {
-        let existing = "## Baselines\nNormal traffic.";
-        assert_eq!(merge_memory(existing, ""), existing);
-    }
-
-    #[test]
     fn test_sanitize_alert_note_clean_passthrough() {
         let note = "[security:minor] PII detected in user message — PHONE_NUMBER\n[quality:info] Normal session.";
         assert_eq!(sanitize_alert_note(note), note);
@@ -5416,155 +3984,256 @@ mod tests {
         assert!(out.starts_with("prefix café-café-café-"));
     }
 
-    #[test]
-    fn test_merge_memory_replaces_entirely() {
-        let existing = "old memory content";
-        let update = "## Baselines\nNew baseline data.";
-        assert_eq!(merge_memory(existing, update), update);
+    fn answer(message: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"choices": [{"message": message, "finish_reason": "stop"}]})
+    }
+
+    fn call(arguments: &str) -> serde_json::Value {
+        answer(serde_json::json!({"tool_calls": [{"function": {"name": "submit_analysis", "arguments": arguments}}]}))
+    }
+
+    fn a_member(axis: &str) -> ExpertWithProgress {
+        ExpertWithProgress {
+            id: uuid::Uuid::nil(),
+            expert: Expert {
+                axis: axis.into(),
+                description: None,
+                prompt: format!("only {axis}"),
+                raw_prompt: "p".into(),
+                input_types: vec!["session".into()],
+                output_types: vec!["alert".into()],
+                model_override: None,
+                color: None,
+                snippet_keys: vec![],
+            },
+            input_types: vec!["session".into()],
+            output_types: vec!["alert".into()],
+            model_override: None,
+            merge_enabled: true,
+        }
+    }
+
+    /// `response` read as the answer about one session by experts that raise alerts.
+    fn parts_of(response: &serde_json::Value, axes: &[&str]) -> anyhow::Result<Vec<Option<serde_json::Value>>> {
+        let members: Vec<ExpertWithProgress> = axes.iter().map(|a| a_member(a)).collect();
+        parse_analysis_response(response, &members.iter().collect::<Vec<_>>(), false)
     }
 
     #[test]
-    fn test_merge_memory_truncates_oversized() {
-        let update = "x\n".repeat(3000);
-        let result = merge_memory("old", &update);
-        assert!(result.len() <= MEMORY_CAP + 20);
-        assert!(result.starts_with("[truncated]\n"));
+    fn a_solo_answer_is_the_arguments_of_its_call_with_or_without_the_panel_s_envelope() {
+        for arguments in [
+            r#"{"account":"a","alert_level":"minor","alert_note":"PII"}"#,
+            r#"{"axes":{"security":{"account":"a","alert_level":"minor","alert_note":"PII"}}}"#,
+        ] {
+            let parts = parts_of(&call(arguments), &["security"]).unwrap();
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].as_ref().unwrap()["alert_level"], "minor", "{arguments}");
+        }
     }
 
     #[test]
-    fn test_parse_tool_call_response() {
-        let response = serde_json::json!({
-            "choices": [{
-                "message": {
-                    "tool_calls": [{
-                        "id": "call_123",
-                        "type": "function",
-                        "function": {
-                            "name": "submit_analysis",
-                            "arguments": r#"{"findings":[{"severity":"high","category":"pii","description":"Email in prompt"}],"proposed_programs":[],"alert_level":"minor","alert_note":"PII detected","memory_update":"Saw PII pattern"}"#
-                        }
-                    }]
-                }
-            }]
-        });
-        let parsed = parse_analysis_response(&response, "security").unwrap();
-        let findings = parsed["findings"].as_array().unwrap();
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0]["severity"], "high");
-        assert_eq!(parsed["alert_level"], "minor");
-        assert_eq!(parsed["memory_update"], "Saw PII pattern");
+    fn a_pooled_answer_is_split_by_expert_and_names_who_is_left_out() {
+        let parts = parts_of(
+            &call(r#"{"axes":{"quality":{"alert_level":"major"},"security":"clear"}}"#),
+            &["security", "quality", "compliance"],
+        )
+        .unwrap();
+        assert!(parts[0].is_none(), "a part that is no object is no answer");
+        assert_eq!(parts[1].as_ref().unwrap()["alert_level"], "major");
+        assert!(parts[2].is_none());
+        assert!(parts_of(&call(r#"{"account":"a"}"#), &["security", "quality"]).is_err(), "no `axes`");
+    }
+
+    /// Read as "nothing found", an answer that names a problem and no level would
+    /// lose it.
+    #[test]
+    fn a_part_without_its_verdict_is_no_answer() {
+        let (alert, link) = (vec!["alert".to_string()], vec!["session_label".to_string()]);
+        let both = [alert.clone(), link.clone()].concat();
+        for (part, outputs, of_a_cluster, given) in [
+            (r#"{"alert_level":"none"}"#, &alert, false, true),
+            (r#"{"alert_level":"minor"}"#, &alert, false, true),
+            (r#"{"alert_level":"info"}"#, &alert, false, true),
+            (r#"{"alert_level":"major"}"#, &alert, false, true),
+            (r#"{"account":"a live key"}"#, &alert, false, false),
+            (r#"{"alert_level":null}"#, &alert, false, false),
+            (r#"{"alert_level":"critical"}"#, &alert, false, false),
+            (r#"{"session_alerts":[]}"#, &alert, false, false),
+            (r#"{"session_alerts":[],"cross_session_issues":[]}"#, &alert, true, true),
+            (r#"{"session_alerts":[],"cross_session_issues":[{"level":"none"}]}"#, &alert, true, true),
+            (r#"{"session_alerts":[]}"#, &alert, true, false),
+            (r#"{"cross_session_issues":[]}"#, &alert, true, false),
+            (r#"{"session_alerts":[],"cross_session_issues":[{"level":"critical"}]}"#, &alert, true, false),
+            (r#"{"cross_session_issues":[{"level":"major"}]}"#, &alert, true, true),
+            (r#"{"session_alerts":[{"level":"minor"}],"cross_session_issues":[{"level":"critical"}]}"#, &alert, true, true),
+            (r#"{"session_alerts":[],"cross_session_issues":[]}"#, &both, true, false),
+            (r#"{"session_alerts":[],"cross_session_issues":[],"session_labels":[]}"#, &both, true, true),
+            (r#"{"alert_level":"none"}"#, &alert, true, false),
+            (r#"{"session_labels":[]}"#, &link, true, true),
+            (r#"{"account":"none"}"#, &link, true, false),
+            (r#""none""#, &alert, false, false),
+            ("{}", &alert, false, false),
+        ] {
+            let value: serde_json::Value = serde_json::from_str(part).unwrap();
+            assert_eq!(gives_a_verdict(&value, outputs, of_a_cluster), given, "{part} {outputs:?} {of_a_cluster}");
+        }
     }
 
     #[test]
     fn a_nul_in_the_analysis_is_replaced_before_anything_stores_it() {
-        let response = serde_json::json!({
-            "choices": [{"message": {"tool_calls": [{"function": {
-                "name": "submit_analysis",
-                "arguments": "{\"alert_note\":\"a\\u0000b\",\"memory_update\":\"m\"}"
-            }}]}}]
+        let parts = parts_of(&call(r#"{"alert_level":"minor","alert_note":"a\u0000b"}"#), &["security"]).unwrap();
+        assert_eq!(parts[0].as_ref().unwrap()["alert_note"], "a\u{FFFD}b");
+    }
+
+    #[test]
+    fn an_answer_written_as_text_is_taken_in_the_shape_asked_for_only() {
+        let text = |t: &str| parts_of(&answer(serde_json::json!({"content": t})), &["security"]);
+        for written in [
+            r#"{"account":"a key","alert_level":"major"}"#,
+            "Here it is:\n```json\n{\"account\":\"a key\",\"alert_level\":\"major\"}\n```",
+            r#"{"name":"submit_analysis","arguments":{"account":"a key","alert_level":"major"}}"#,
+            r#"{"name":"submit_analysis","arguments":"{\"account\":\"a key\",\"alert_level\":\"major\"}"}"#,
+        ] {
+            assert_eq!(text(written).unwrap()[0].as_ref().unwrap()["alert_level"], "major", "{written}");
+        }
+        // A session's own object that the model quotes, prose, and nothing at all.
+        for no_answer in [r#"The user sent {"alert_level":"major"}."#, "All is well.", "", "}{", r#"{"account":"#] {
+            let e = text(no_answer).unwrap_err().to_string();
+            assert!(e.contains("no tool_calls") && e.contains("stop"), "{no_answer}: {e}");
+        }
+        let pooled = answer(serde_json::json!({"content": r#"{"axes":{"security":{"account":"x","alert_level":"none"}}}"#}));
+        assert!(parts_of(&pooled, &["security", "quality"]).unwrap()[0].is_some());
+    }
+
+    #[test]
+    fn an_empty_call_is_no_answer() {
+        assert!(parts_of(&call("{}"), &["security"]).unwrap()[0].is_none());
+        assert!(parts_of(&call(""), &["security"]).is_err());
+    }
+
+    fn a_routing(context_budget: usize) -> AgentRouting {
+        AgentRouting { alias: "judge".into(), context_budget, max_output_tokens: None, output_room: 1_000 }
+    }
+
+    /// A proxy that keeps each request it reads, and answers with the tool call
+    /// arguments of `replies` in turn; an empty one is an answer with no call.
+    async fn recording_proxy(replies: &'static [&'static str]) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        tokio::spawn(async move {
+            for arguments in replies {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    request.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    let whole = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        head.to_ascii_lowercase()
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                            .is_some_and(|len| body.len() >= len)
+                    });
+                    if whole || n == 0 {
+                        seen.lock().unwrap().push(text);
+                        break;
+                    }
+                }
+                let (status, body) = match *arguments {
+                    "400" => ("400 Bad Request", serde_json::json!({})),
+                    "401" => ("401 Unauthorized", serde_json::json!({})),
+                    "" => ("200 OK", answer(serde_json::json!({"content": ""}))),
+                    arguments => ("200 OK", call(arguments)),
+                };
+                let body = body.to_string();
+                let reply = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
         });
-        let parsed = parse_analysis_response(&response, "security").unwrap();
-        assert_eq!(parsed["alert_note"], "a\u{FFFD}b");
-        assert_eq!(parsed["memory_update"], "m");
+        (format!("http://{addr}"), asked)
+    }
+
+    /// What `axes` answer, and each request they were asked with.
+    async fn ask(
+        axes: &[&str],
+        replies: &'static [&'static str],
+    ) -> (anyhow::Result<Answers>, Vec<String>) {
+        let (url, asked) = recording_proxy(replies).await;
+        let members: Vec<ExpertWithProgress> = axes.iter().map(|a| a_member(a)).collect();
+        let members: Vec<&ExpertWithProgress> = members.iter().collect();
+        let given = ask_experts(
+            &reqwest::Client::new(), &proxy_config(url), &a_routing(50_000), "the panel", &members, "c", false,
+        )
+        .await;
+        let asked = asked.lock().unwrap().clone();
+        (given, asked)
+    }
+
+    const CLEAR: &str = r#"{"account":"nothing","alert_level":"none","alert_note":""}"#;
+    const ONE_OF_TWO: &str = r#"{"axes":{"security":{"account":"a key","alert_level":"major","alert_note":"key"},"quality":"fine"}}"#;
+
+    /// A second answer without a verdict passes what it was about: held, it would
+    /// be asked and paid for in every cycle.
+    #[tokio::test]
+    async fn an_answer_without_a_verdict_is_asked_for_once_more_then_passed() {
+        assert!(ask(&["security"], &["", CLEAR]).await.0.unwrap().parts[0].is_some());
+        for nothing in [&["", ""] as &'static [&'static str], &[r#"{"account":"a live key"}"#, "{}"]] {
+            let (given, asked) = ask(&["security"], nothing).await;
+            assert!(is_deterministic_failure(&given.unwrap_err()));
+            assert_eq!(asked.len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_expert_left_out_is_asked_again_with_its_own_prompt_and_no_stored_answer() {
+        let (given, asked) = ask(&["security", "quality"], &[ONE_OF_TWO, CLEAR]).await;
+        let given = given.unwrap().parts;
+        assert_eq!(given[0].as_ref().unwrap()["alert_level"], "major", "the first answer stands");
+        assert_eq!(given[1].as_ref().unwrap()["alert_level"], "none");
+        assert!(asked[0].contains("the panel") && asked[0].contains(r#""axes""#));
+        assert!(asked[1].contains("only quality") && !asked[1].contains("the panel") && !asked[1].contains(r#""axes""#));
+        assert!(asked.iter().all(|a| a.to_ascii_lowercase().contains("cache-control: no-cache")));
+    }
+
+    #[tokio::test]
+    async fn what_one_expert_found_stands_when_the_other_never_answers() {
+        for (second, held) in [
+            (&[ONE_OF_TWO, "{}"] as &'static [&'static str], false),
+            (&[ONE_OF_TWO, "400", "400"], false),
+            (&[ONE_OF_TWO, "401"], true),
+        ] {
+            let given = ask(&["security", "quality"], second).await.0.unwrap();
+            assert_eq!(given.parts[0].as_ref().unwrap()["alert_level"], "major", "{second:?}");
+            assert!(given.parts[1].is_none(), "{second:?}");
+            assert_eq!(given.held, held, "a failure that may pass holds the one without a verdict: {second:?}");
+        }
+        // With no verdict to keep, such a failure is the call's own.
+        assert!(!is_deterministic_failure(&ask(&["security"], &["{}", "401"]).await.0.unwrap_err()));
     }
 
     #[test]
-    fn test_no_tool_calls_returns_error() {
-        // No tool_calls — should return error so session is retried
-        let response = serde_json::json!({
-            "choices": [{
-                "message": {
-                    "content": "Some text response without tool calls"
-                },
-                "finish_reason": "stop"
-            }]
-        });
-        let result = parse_analysis_response(&response, "quality");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("no tool_calls"));
+    fn a_window_too_small_to_read_in_gives_no_room() {
+        let prompt = "x".repeat(5_000);
+        let least = FIXED_OVERHEAD + prompt.len() + MIN_SESSION_BUDGET;
+        assert_eq!(reading_room(&a_routing(least), &prompt), Some(MIN_SESSION_BUDGET));
+        assert_eq!(reading_room(&a_routing(least - 1), &prompt), None);
     }
 
     #[test]
-    fn test_tool_definition_transform() {
-        // Typical built-in expert: transform_suggestion + alert + memory
-        let tool = analysis_tool_definition(&[
-            "transform_suggestion".to_string(),
-            "alert".to_string(),
-            "memory".to_string(),
-        ], false);
-        assert_eq!(tool["type"], "function");
-        assert_eq!(tool["function"]["name"], "submit_analysis");
-        let params = &tool["function"]["parameters"];
-        assert_eq!(params["type"], "object");
-        let required = params["required"].as_array().unwrap();
-        assert!(required.iter().any(|v| v == "findings"));
-        assert!(required.iter().any(|v| v == "proposed_programs"));
-        assert!(required.iter().any(|v| v == "alert_level"));
-        // memory_update is present but NOT required
-        assert!(!required.iter().any(|v| v == "memory_update"));
-        let props = params["properties"].as_object().unwrap();
-        assert!(props.contains_key("memory_update"));
-        // session_labels should NOT be present
-        assert!(!props.contains_key("session_labels"));
+    fn a_solo_expert_is_asked_for_why_first_and_for_its_own_outputs_only() {
+        let alert = analysis_tool_definition(&["alert".to_string()], false);
+        let parameters = &alert["function"]["parameters"];
+        assert_eq!(parameters["required"], serde_json::json!(["account", "alert_level", "alert_note"]));
+        assert_eq!(parameters["properties"]["alert_level"]["enum"], serde_json::json!(["none", "minor", "major"]));
+        assert_eq!(parameters["properties"].as_object().unwrap().len(), 3);
+        assert_eq!(parameters["properties"].as_object().unwrap().keys().next().unwrap(), "account", "written in this order");
+        let links = analysis_tool_definition(&["session_label".to_string()], true);
+        assert_eq!(links["function"]["parameters"]["required"], serde_json::json!(["account", "session_labels"]));
     }
-
-    #[test]
-    fn test_tool_definition_transform_no_alert_no_memory() {
-        // Expert with only transform_suggestion (no alert, no memory)
-        let tool = analysis_tool_definition(&["transform_suggestion".to_string()], false);
-        let params = &tool["function"]["parameters"];
-        let required = params["required"].as_array().unwrap();
-        assert!(required.iter().any(|v| v == "findings"));
-        assert!(required.iter().any(|v| v == "proposed_programs"));
-        // alert and memory should NOT be present
-        assert!(!required.iter().any(|v| v == "alert_level"));
-        let props = params["properties"].as_object().unwrap();
-        assert!(!props.contains_key("alert_level"));
-        assert!(!props.contains_key("memory_update"));
-    }
-
-    #[test]
-    fn test_tool_definition_session_label() {
-        // Typical linkage expert: session_label + alert + memory
-        let tool = analysis_tool_definition(&[
-            "session_label".to_string(),
-            "alert".to_string(),
-            "memory".to_string(),
-        ], false);
-        let params = &tool["function"]["parameters"];
-        let required = params["required"].as_array().unwrap();
-        // session_labels is required
-        assert!(required.iter().any(|v| v == "session_labels"));
-        // alert_level is required when "alert" output type present
-        assert!(required.iter().any(|v| v == "alert_level"));
-        // findings, proposed_programs NOT present (not needed for label-only expert)
-        assert!(!required.iter().any(|v| v == "findings"));
-        assert!(!required.iter().any(|v| v == "proposed_programs"));
-        let props = params["properties"].as_object().unwrap();
-        assert!(props.contains_key("session_labels"));
-        assert!(props.contains_key("alert_level"));
-        assert!(props.contains_key("memory_update")); // present but optional
-        assert!(!props.contains_key("findings"));
-        assert!(!props.contains_key("proposed_programs"));
-    }
-
-    #[test]
-    fn test_tool_definition_tool_rules() {
-        let tool = analysis_tool_definition(&[
-            "tool_rules".to_string(),
-            "alert".to_string(),
-        ], false);
-        let params = &tool["function"]["parameters"];
-        let required = params["required"].as_array().unwrap();
-        assert!(required.iter().any(|v| v == "findings"));
-        assert!(required.iter().any(|v| v == "proposed_tool_rules"));
-        assert!(required.iter().any(|v| v == "alert_level"));
-        assert!(!required.iter().any(|v| v == "proposed_programs"));
-        let props = params["properties"].as_object().unwrap();
-        assert!(props.contains_key("proposed_tool_rules"));
-        assert!(!props.contains_key("memory_update")); // no "memory" output type
-    }
-
 
     // ─── Merge grouping ───
 
@@ -5654,36 +4323,9 @@ mod tests {
     }
 
     #[test]
-    fn cluster_applicability_gates_linkage_style_members_on_singletons() {
-        let link_outputs = vec!["session_label".to_string(), "memory".to_string()];
-        let anomaly_outputs = vec![
-            "transform_suggestion".to_string(),
-            "alert".to_string(),
-            "memory".to_string(),
-        ];
-        // Linkage-style (labels+memory only): needs 2+ sessions.
-        assert!(!member_applies_to_cluster(&link_outputs, 1));
-        assert!(member_applies_to_cluster(&link_outputs, 2));
-        // Alert/transform members analyze singletons too.
-        assert!(member_applies_to_cluster(&anomaly_outputs, 1));
-        assert!(member_applies_to_cluster(&anomaly_outputs, 5));
-    }
-
-    // ─── Merged tool schema ───
-
-    #[test]
-    fn group_tool_definition_requires_every_axis_with_assessment() {
-        let sec_outputs = vec![
-            "transform_suggestion".to_string(),
-            "alert".to_string(),
-            "memory".to_string(),
-        ];
-        let tp_outputs = vec![
-            "transform_suggestion".to_string(),
-            "tool_rules".to_string(),
-            "alert".to_string(),
-            "memory".to_string(),
-        ];
+    fn group_tool_definition_requires_every_axis_with_one_verdict() {
+        let sec_outputs = vec!["alert".to_string()];
+        let tp_outputs = vec!["alert".to_string()];
         let members: Vec<(&str, &[String])> = vec![
             ("security", sec_outputs.as_slice()),
             ("tool_policy", tp_outputs.as_slice()),
@@ -5709,25 +4351,19 @@ mod tests {
                 .iter()
                 .map(|v| v.as_str().unwrap())
                 .collect();
-            assert!(required.contains(&"assessment"), "{axis} missing assessment: {required:?}");
-            assert!(entry["properties"]["assessment"].is_object());
-            // Session pool: scalar alert channel.
-            assert!(entry["properties"]["alert_level"].is_object());
+            // `none` is said, never left out: with a null, or a second field for
+            // "there are findings", an answer can name a problem and lose it.
+            assert_eq!(required, ["account", "alert_level", "alert_note"], "{axis}");
+            assert_eq!(entry["properties"]["alert_level"]["enum"], serde_json::json!(["none", "minor", "major"]));
+            assert_eq!(entry["properties"].as_object().unwrap().len(), 3);
             assert!(entry["properties"]["session_alerts"].is_null());
         }
-        // Only tool_policy carries the tool-rule channel.
-        assert!(axes["properties"]["tool_policy"]["properties"]["proposed_tool_rules"].is_object());
-        assert!(axes["properties"]["security"]["properties"]["proposed_tool_rules"].is_null());
     }
 
     #[test]
     fn group_tool_definition_cluster_uses_session_alerts_channel() {
-        let link_outputs = vec!["session_label".to_string(), "memory".to_string()];
-        let anomaly_outputs = vec![
-            "transform_suggestion".to_string(),
-            "alert".to_string(),
-            "memory".to_string(),
-        ];
+        let link_outputs = vec!["session_label".to_string()];
+        let anomaly_outputs = vec!["alert".to_string()];
         let members: Vec<(&str, &[String])> = vec![
             ("session_linkage", link_outputs.as_slice()),
             ("anomaly", anomaly_outputs.as_slice()),
@@ -5750,40 +4386,7 @@ mod tests {
         assert!(link["properties"]["cross_session_issues"].is_null(), "no alert output type on linkage");
     }
 
-    #[test]
-    fn solo_tool_definition_keeps_legacy_scalar_alert_shape() {
-        let outputs = vec![
-            "transform_suggestion".to_string(),
-            "alert".to_string(),
-            "memory".to_string(),
-        ];
-        let tool = analysis_tool_definition(&outputs, false);
-        let props = &tool["function"]["parameters"]["properties"];
-        assert!(props["alert_level"].is_object());
-        assert!(props["axes"].is_null());
-        assert!(props["session_alerts"].is_null());
-    }
-
     // ─── Axis payload parsing ───
-
-    #[test]
-    fn parse_axis_fields_gates_memory_on_output_types() {
-        let payload = serde_json::json!({
-            "findings": [{"severity": "high", "category": "sec", "description": "d"}],
-            "memory_update": "remember this"
-        });
-        let with_memory = parse_axis_fields(
-            &payload,
-            &["transform_suggestion".to_string(), "memory".to_string()],
-            &[],
-        );
-        assert_eq!(with_memory.findings.len(), 1);
-        assert_eq!(with_memory.memory_update, "remember this");
-
-        let without_memory =
-            parse_axis_fields(&payload, &["transform_suggestion".to_string()], &[]);
-        assert!(without_memory.memory_update.is_empty());
-    }
 
     #[test]
     fn extract_session_alerts_resolves_index_and_drops_out_of_range() {
@@ -5795,7 +4398,7 @@ mod tests {
                 {"session_index": 0, "level": "minor", "note": "unusual volume"},
                 {"session_index": 9, "level": "major", "note": "out-of-range index"},
                 {"session_index": 1, "level": "bogus", "note": "bad level"},
-                {"session_index": 1, "level": "info", "note": "   "}
+                {"session_index": 1, "level": "info", "note": "a remark is no alert"}
             ]
         });
         let alerts = extract_session_alerts(&payload, "anomaly", &s_index);
@@ -5814,17 +4417,18 @@ mod tests {
             "cross_session_issues": [
                 {"source_session_indices": [0, 1, 9], "level": "major", "note": "coordinated pattern"},
                 {"source_session_indices": [7, 8], "level": "major", "note": "all out of range"},
-                {"source_session_indices": [0], "level": "info", "note": "   "}
+                {"source_session_indices": [0], "level": "minor", "note": "   "},
+                {"source_session_indices": [0], "level": "info", "note": "a remark is no issue"}
             ]
         });
         let issues = extract_cross_session_issues(&payload, "anomaly", &s_index);
-        assert_eq!(issues.len(), 1, "the all-out-of-range and empty-note issues are dropped");
+        assert_eq!(issues.len(), 1, "the all-out-of-range, empty-note and info issues are dropped");
         assert_eq!(issues[0].0, "major");
         assert_eq!(issues[0].2, vec![s0, s1], "index 9 dropped, 0 and 1 resolved");
     }
 
     #[test]
-    fn parse_axis_fields_keeps_the_model_turn_and_names_no_call() {
+    fn a_session_label_keeps_the_model_turn_and_names_no_call() {
         let s0 = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
         let s1 = uuid::Uuid::parse_str("33333333-3333-3333-3333-333333333333").unwrap();
         let s_index = vec![s0, s1];
@@ -5834,9 +4438,9 @@ mod tests {
                  "confidence": "high", "note": "spawned", "spawn_turn": 4},
             ]
         });
-        let fields = parse_axis_fields(&payload, &["session_label".to_string()], &s_index);
-        assert_eq!(fields.session_labels.len(), 1);
-        let label = &fields.session_labels[0];
+        let labels = parse_session_labels(&payload, &s_index);
+        assert_eq!(labels.len(), 1);
+        let label = &labels[0];
         assert_eq!(label.session_id, s1.to_string());
         assert_eq!(label.label_value, s0.to_string());
         assert_eq!(label.spawn_turn, Some(4), "the model's estimate is kept");
@@ -5846,8 +4450,8 @@ mod tests {
             {"session_index": 1, "label_type": "parent_session_id", "parent_session_index": 0,
              "confidence": "medium", "note": "n", "spawn_turn": -1},
         ]});
-        let fields = parse_axis_fields(&bad, &["session_label".to_string()], &s_index);
-        assert_eq!(fields.session_labels[0].spawn_turn, None);
+        let labels = parse_session_labels(&bad, &s_index);
+        assert_eq!(labels[0].spawn_turn, None);
     }
 
     #[test]

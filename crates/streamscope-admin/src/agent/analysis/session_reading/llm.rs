@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use streamscope_core::api::domain_request::DomainContentBlock;
 use streamscope_core::audit::{ErrorCategory, FailureKind};
 
-use super::super::{render_spend, safe_truncate, SessionMeta};
+use super::super::{render_spend, SessionMeta};
 use super::select::{rooms, share_out, Piece, Rank};
 use super::{share, SessionText};
 use crate::conversation::{ConversationEvent, ToolCallBlock, TurnMetadata, UNRENDERED_TURN};
@@ -55,6 +55,14 @@ struct Told<'a> {
     media: HashMap<String, usize>,
     /// The calls the gateway recorded, by kind.
     gateway: HashMap<&'static str, usize>,
+}
+
+/// Truncate a string at a char boundary, returning at most `max_bytes` bytes.
+fn safe_truncate(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    &s[..s.floor_char_boundary(max_bytes)]
 }
 
 /// INVARIANT: the text is at most `budget` bytes, once the lines that describe

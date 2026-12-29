@@ -11,7 +11,7 @@
 //!    returns a value that looks like a JWT (three dot-separated segments), we
 //!    route through [`validate_jwt_bearer`] instead of the cache-backed `sk-*`
 //!    key lookup. The validator (a) verifies the signature against the tenant's
-//!    published keys (ES384, and ES256 for a token signed before), (b)
+//!    published ES384 keys, (b)
 //!    confirms the `aud` matches the `slug`'s canonical URI, (c) confirms the
 //!    `jti` is not in the per-tenant revoked-jti set, and (d) returns a synthetic `UserContext` that the rest of the
 //!    request pipeline treats identically to an `sk-*` key.
@@ -190,7 +190,7 @@ pub async fn validate_jwt_bearer(
     // than the rotation that minted the token. Both resolve by the next config
     // push, so this is a 401 and not a 503: the token itself is what we cannot
     // accept.
-    let (key, alg) = keys::ec_key_from_jwks(&kid, &cfg.mcp.jwks).map_err(|e| {
+    let key = keys::ec_key_from_jwks(&kid, &cfg.mcp.jwks).map_err(|e| {
         tracing::debug!(
             tenant_id = %tenant_id_uuid,
             known_keys = cfg.mcp.jwks.len(),
@@ -200,7 +200,7 @@ pub async fn validate_jwt_bearer(
     })?;
 
     let claims: McpAccessClaims =
-        decode_and_verify_with_key(bearer, &kid_tenant, &key, alg).map_err(|e| {
+        decode_and_verify_with_key(bearer, &kid_tenant, &key).map_err(|e| {
             tracing::debug!("validate_jwt_bearer: {e:?}");
             match e {
                 McpJwtError::Expired => AppError::Auth(AuthError::KeyExpired(

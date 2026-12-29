@@ -7,6 +7,7 @@
 
 use crate::api::ApiRequest;
 use crate::api::domain::DomainEvent;
+use crate::api::namespaces::NamespacedTools;
 use crate::api::sse::SseEvent;
 use crate::proxy::content::TransformStepDiff;
 
@@ -95,6 +96,14 @@ pub fn sanitize_tool_names(request: &mut ApiRequest) -> (usize, Vec<(String, Str
         }
 
         ApiRequest::Responses(req) => {
+            // A namespace's member keeps a name of its own when its joined name
+            // is changed, so a call to it still finds it.
+            let members: std::collections::HashMap<String, String> = req.namespaced.fit_names().into_iter().collect();
+            let sanitize_name = |name: &str| match members.get(name) {
+                Some(sent) => (sent.clone(), true),
+                None => sanitize_name(name),
+            };
+
             // Tool definitions — flat (`name` beside `type`) or nested alike.
             if let Some(tools) = &mut req.tools {
                 for tool in tools.iter_mut() {
@@ -264,7 +273,11 @@ pub fn sanitize_request(
 /// Returns one `(original, sanitized)` pair per *distinct* rewrite — the
 /// caller projects this into the raw-SSE patch list and the
 /// `transform_diff.response_tool_renames`-style chips.
-pub fn sanitize_domain_events(events: &mut [DomainEvent]) -> Vec<(String, String)> {
+///
+/// A call to a namespace's member reads by the name the request sent for it
+/// ([`NamespacedTools::sent_as`]) and is no rewrite: the client is given its
+/// own names back.
+pub fn sanitize_domain_events(events: &mut [DomainEvent], namespaced: &NamespacedTools) -> Vec<(String, String)> {
     let mut renames: Vec<(String, String)> = Vec::new();
     for event in events.iter_mut() {
         if let DomainEvent::ToolCallDelta {
@@ -272,6 +285,10 @@ pub fn sanitize_domain_events(events: &mut [DomainEvent]) -> Vec<(String, String
             ..
         } = event
         {
+            if let Some(sent) = namespaced.sent_as(name) {
+                *name = sent.to_string();
+                continue;
+            }
             let (clean, changed) = sanitize_name(name);
             if changed {
                 if !renames.iter().any(|(o, _)| o == name) {
@@ -768,7 +785,7 @@ mod tests {
                 form: crate::api::domain::CallArguments::Json,
             },
         ];
-        let renames = sanitize_domain_events(&mut events);
+        let renames = sanitize_domain_events(&mut events, &NamespacedTools::default());
         assert_eq!(renames, vec![("Read[TOOL_CALLS]".to_string(), "ReadTOOL_CALLS".to_string())]);
         if let DomainEvent::ToolCallDelta { function_name, .. } = &events[0] {
             assert_eq!(function_name.as_deref(), Some("ReadTOOL_CALLS"));
@@ -786,7 +803,7 @@ mod tests {
             arguments_delta: String::new(),
             form: crate::api::domain::CallArguments::Json,
         }];
-        let renames = sanitize_domain_events(&mut events);
+        let renames = sanitize_domain_events(&mut events, &NamespacedTools::default());
         assert!(renames.is_empty());
     }
 
@@ -808,7 +825,7 @@ mod tests {
                 form: crate::api::domain::CallArguments::Json,
             },
         ];
-        let renames = sanitize_domain_events(&mut events);
+        let renames = sanitize_domain_events(&mut events, &NamespacedTools::default());
         assert_eq!(renames.len(), 1);
     }
 

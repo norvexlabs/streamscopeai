@@ -1003,14 +1003,6 @@ pub(crate) const ADMIN_ACTION_OVERRIDES: &[(Method, &str, &str)] = &[
     // Same reason as above — name the subject, which here is the machine rather
     // than any one of the tokens its login chain holds.
     (Method::POST, "/cli/sessions/{id}/actions/revoke", "cli.revoke_session"),
-    // Suggestion reviews — the generic `transforms.approve` / `experts.approve`
-    // would not say which kind of suggestion was reviewed.
-    (Method::POST, "/transforms/suggestions/{id}/actions/approve", "transforms.approve_suggestion"),
-    (Method::POST, "/transforms/suggestions/{id}/actions/reject", "transforms.reject_suggestion"),
-    (Method::POST, "/experts/tool-rule-suggestions/{id}/actions/approve", "experts.approve_tool_rule_suggestion"),
-    (Method::POST, "/experts/tool-rule-suggestions/{id}/actions/reject", "experts.reject_tool_rule_suggestion"),
-    (Method::POST, "/experts/field-profile-suggestions/{id}/actions/approve", "experts.approve_field_profile_suggestion"),
-    (Method::POST, "/experts/field-profile-suggestions/{id}/actions/reject", "experts.reject_field_profile_suggestion"),
     // Changelog dismiss is a viewer state action, not a creation.
     (Method::POST, "/changelog/actions/dismiss", "changelog.dismiss"),
 ];

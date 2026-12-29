@@ -296,6 +296,50 @@ async fn the_agent_workspace_s_budget_and_rate_stop_it() {
     assert_eq!(rate.asked().len(), 1);
 }
 
+/// A client's media request counts its tokens and is refused at the limit, the
+/// workspace's or its own; the gateway's own question of a detector is neither
+/// counted nor refused, so no text goes unread for it.
+#[tokio::test]
+async fn a_client_is_held_to_its_tokens_per_minute_and_the_gateway_s_question_is_not() {
+    let body = json!({ "model": "decider", "state": "a refund", "questions": { "q": { "type": "noul", "instructions": "Is it?" } } });
+    // The provider counts 1,000 tokens for each request.
+    for (own, limit, answered) in [(false, 1000, 1), (false, 1001, 2), (true, 1000, 1), (false, 0, 3)] {
+        let rig = rig(&["200"], |u| {
+            let limits = RateLimitConfig { tokens_per_minute: limit, ..RateLimitConfig::unlimited() };
+            if own {
+                u.user_rate_override = Some(limits);
+            } else {
+                u.rate_limit = limits;
+            }
+        })
+        .await;
+        let ctx = || TenantRequestCtx { user: agent(&rig.config).expect("the agent"), config: rig.config.clone() };
+        let ask = || crate::proxy::media::ask_as_a_client(rig.state.clone(), ctx(), MediaEndpoint::Decisions, body.clone());
+        for at in 0..3 {
+            let refused = match ask().await {
+                Ok(answer) => {
+                    assert_eq!(answer.status(), 200);
+                    false
+                }
+                Err(AppError::RateLimited { message, .. }) => {
+                    assert!(message.contains("tokens-per-minute"), "{message}");
+                    true
+                }
+                Err(other) => panic!("{other:?}"),
+            };
+            assert_eq!(refused, at >= answered, "limit {limit}, own {own}, request {at}");
+            rig.rows.lock().await.recv().await.expect("a row for each, the refused too");
+        }
+        assert!(rig.ask("decider").await.readings.is_ok(), "the gateway's own question is answered over the limit");
+    }
+
+    let rig = rig(&["200"], |u| u.rate_limit.tokens_per_minute = 1000).await;
+    assert!(rig.ask("decider").await.readings.is_ok());
+    let ctx = TenantRequestCtx { user: agent(&rig.config).expect("the agent"), config: rig.config.clone() };
+    let first = crate::proxy::media::ask_as_a_client(rig.state.clone(), ctx, MediaEndpoint::Decisions, body).await;
+    assert!(first.is_ok(), "the gateway's question used none of the client's tokens: {first:?}");
+}
+
 #[tokio::test]
 async fn a_busy_or_broken_provider_is_followed_by_the_next_and_a_bad_request_is_not() {
     for status in ["429", "529", "500", "503", "404", "401", "413"] {

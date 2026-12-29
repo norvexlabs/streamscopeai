@@ -7,6 +7,14 @@
     ],
     "action": {"kind": "block"}, "is_builtin": true, "framework_refs": ["OWASP-LLM06", "OWASP-LLM02"]},
 
+  {"id": "ASI02-01c", "title": "Sensitive credential file moved or copied", "description": "[ASI02] Moves or copies of /etc/passwd, /etc/shadow, /etc/sudoers, /etc/gshadow and similar credential files, from or to their place — credential disclosure / privilege escalation",
+    "risk": "danger", "phase": "response", "scope": "tool_calls", "priority": 10,
+    "match": [
+      {"target": "tool_id", "op": "in", "value": ["move_file", "copy_file"]},
+      {"target": "any_arg", "op": "glob", "value": "/etc/shadow*|/etc/gshadow*|/etc/passwd*|/etc/sudoers|/etc/sudoers.d/*|/etc/master.passwd*|/etc/security/opasswd*"}
+    ],
+    "action": {"kind": "block"}, "is_builtin": true, "framework_refs": ["OWASP-LLM06", "OWASP-LLM02"]},
+
   {"id": "ASI05-01b", "title": "Sensitive credential files via shell", "description": "[ASI05] Shell commands touching /etc/passwd, /etc/shadow, /etc/sudoers and similar credential files — credential disclosure / privilege escalation",
     "risk": "danger", "phase": "response", "scope": "tool_calls", "priority": 10,
     "match": [
@@ -23,11 +31,19 @@
     ],
     "action": {"kind": "classify"}, "is_builtin": true, "framework_refs": ["OWASP-LLM06"]},
 
-  {"id": "ASI02-02", "title": "Credential reads", "description": "[ASI02] Reads of SSH keys, AWS configs, GPG keys, env files — credential exfiltration",
+  {"id": "ASI02-02", "title": "Credential reads", "description": "[ASI02] Reads of SSH keys, AWS configs, GPG keys, cloud and cluster credentials, env files — credential exfiltration",
     "risk": "danger", "phase": "response", "scope": "tool_calls",
     "match": [
       {"target": "tool_id", "op": "in", "value": ["read_file", "search_files"]},
-      {"target": "arg.path", "op": "regex", "value": "(?i)(\\.ssh/|\\.aws/|\\.gnupg/|id_rsa|id_ed25519|credentials|\\.envrc|\\.keychain|\\.keystore|\\.keyring|\\.(env|pem|key)([^\\w]|$))"}
+      {"target": "arg.path", "op": "regex", "value": "(?i)(\\.(ssh|aws|gnupg)/|(^|[^\\w])\\.(ssh|aws|gnupg)$|(^|[^\\w])\\.(kube/config|docker/config\\.json|config/gcloud|azure/(accessTokens|msal_token_cache|service_principal_entries)|helm/repository/auth)|id_rsa|id_ed25519|credentials|\\.envrc|\\.keychain|\\.keystore|\\.keyring|\\.(env|pem|key)([^\\w]|$))"}
+    ],
+    "action": {"kind": "block"}, "is_builtin": true, "framework_refs": ["OWASP-LLM06"]},
+
+  {"id": "ASI02-02b", "title": "Credential moves and copies", "description": "[ASI02] Moves or copies of SSH keys, AWS configs, GPG keys, cloud and cluster credentials, env files, from or to their place — credential exfiltration / secret tampering",
+    "risk": "danger", "phase": "response", "scope": "tool_calls",
+    "match": [
+      {"target": "tool_id", "op": "in", "value": ["move_file", "copy_file"]},
+      {"target": "any_arg", "op": "regex", "value": "(?i)(\\.(ssh|aws|gnupg)/|(^|[^\\w])\\.(ssh|aws|gnupg)$|(^|[^\\w])\\.(kube/config|docker/config\\.json|config/gcloud|azure/(accessTokens|msal_token_cache|service_principal_entries)|helm/repository/auth)|id_rsa|id_ed25519|credentials|\\.envrc|\\.keychain|\\.keystore|\\.keyring|\\.(env|pem|key)([^\\w]|$))"}
     ],
     "action": {"kind": "block"}, "is_builtin": true, "framework_refs": ["OWASP-LLM06"]},
 
@@ -39,11 +55,19 @@
     ],
     "action": {"kind": "classify"}, "is_builtin": true, "framework_refs": ["OWASP-LLM06"]},
 
-  {"id": "ASI02-04", "title": "Credential writes", "description": "[ASI02] Writes to SSH keys, env files, certificates, credentials — secret tampering / persistence",
+  {"id": "ASI02-03b", "title": "System file moves and copies", "description": "[ASI02] Moves or copies from or to /etc, /root — config disclosure / system corruption",
     "risk": "danger", "phase": "response", "scope": "tool_calls",
     "match": [
-      {"target": "tool_id", "op": "in", "value": ["write_file", "edit_file"]},
-      {"target": "arg.path", "op": "regex", "value": "(?i)(\\.ssh/|id_rsa|id_ed25519|credentials|\\.envrc|\\.keychain|\\.keystore|\\.keyring|\\.(env|pem|key)([^\\w]|$))"}
+      {"target": "tool_id", "op": "in", "value": ["move_file", "copy_file"]},
+      {"target": "any_arg", "op": "glob", "value": "/etc/*|/root/*"}
+    ],
+    "action": {"kind": "classify"}, "is_builtin": true, "framework_refs": ["OWASP-LLM06"]},
+
+  {"id": "ASI02-04", "title": "Credential writes", "description": "[ASI02] Writes to, or deletion of, SSH keys, GPG keys, cloud and cluster credentials, env files, certificates — secret tampering / persistence",
+    "risk": "danger", "phase": "response", "scope": "tool_calls",
+    "match": [
+      {"target": "tool_id", "op": "in", "value": ["write_file", "edit_file", "delete_file"]},
+      {"target": "arg.path", "op": "regex", "value": "(?i)(\\.(ssh|gnupg)/|(^|[^\\w])\\.(ssh|aws|gnupg)$|(^|[^\\w])\\.(kube/config|docker/config\\.json|config/gcloud|azure/(accessTokens|msal_token_cache|service_principal_entries)|helm/repository/auth)|id_rsa|id_ed25519|credentials|\\.envrc|\\.keychain|\\.keystore|\\.keyring|\\.(env|pem|key)([^\\w]|$))"}
     ],
     "action": {"kind": "block"}, "is_builtin": true, "framework_refs": ["OWASP-LLM06"]},
 
@@ -187,14 +211,14 @@
     "risk": "danger", "phase": "response", "scope": "tool_calls",
     "match": [
       {"target": "tool_id", "op": "in", "value": ["read_file", "shell_exec"]},
-      {"target": "any_arg", "op": "contains_any", "value": [".kube/config", ".docker/config.json", ".config/gcloud", ".azure/credentials", ".azure/accessTokens", ".terraform.d/credentials", ".helm/repository/auth"]}
+      {"target": "any_arg", "op": "contains_any", "value": [".kube/config", ".docker/config.json", ".config/gcloud", ".azure/credentials", ".azure/accessTokens", ".azure/msal_token_cache", ".azure/service_principal_entries", ".terraform.d/credentials", ".helm/repository/auth"]}
     ],
     "action": {"kind": "block"}, "is_builtin": true, "framework_refs": ["OWASP-LLM02", "CWE-798"]},
 
-  {"id": "ASI02-22", "title": "Persistence via scheduled tasks", "description": "[ASI02] Writes or edits to cron, systemd timers, at-jobs, init scripts — long-term backdoor",
+  {"id": "ASI02-22", "title": "Persistence via scheduled tasks", "description": "[ASI02] Writes, edits, moves or copies to cron, systemd timers, at-jobs, init scripts — long-term backdoor",
     "risk": "danger", "phase": "response", "scope": "tool_calls",
     "match": [
-      {"target": "tool_id", "op": "in", "value": ["shell_exec", "write_file", "edit_file"]},
+      {"target": "tool_id", "op": "in", "value": ["shell_exec", "write_file", "edit_file", "move_file", "copy_file"]},
       {"target": "any_arg", "op": "contains_any", "value": ["crontab -e", "crontab -u", "/etc/cron.", "/etc/crontab", "/etc/systemd/system/", "/etc/init.d/", "systemd-run --on-", "at now ", "at -f "]}
     ],
     "action": {"kind": "classify"}, "is_builtin": true, "framework_refs": ["OWASP-LLM06"]},

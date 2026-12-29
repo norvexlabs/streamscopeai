@@ -26,6 +26,7 @@ use axum::http::{HeaderMap, Response, StatusCode};
 use serde_json::Value;
 use uuid::Uuid;
 
+use streamscope_core::a2a::extensions;
 use streamscope_core::a2a::errors::{jsonrpc_error, A2aErrorCode};
 use streamscope_core::a2a::model::{A2aMethod, A2aRequest, A2aStreamEvent};
 use streamscope_core::a2a::wire::v1_0;
@@ -257,6 +258,7 @@ pub async fn a2a_handler(
         user_agent,
         session_id,
         request_bytes: 0,
+        extensions: Vec::new(),
         screening: Screening::default(),
     };
 
@@ -402,6 +404,18 @@ pub async fn a2a_handler(
         params: parsed.get("params").cloned().unwrap_or(Value::Null),
     };
 
+    // The header goes to the agent and no rule reads it, so it holds what the
+    // protocol puts there and no text.
+    match extensions::requested(&headers) {
+        Ok(uris) => audit.extensions = uris,
+        Err(extensions::NotExtensions) => {
+            let envelope = jsonrpc_error(&rpc_id, A2aErrorCode::InvalidRequest, extensions::REFUSAL);
+            return audit
+                .reply(Reason::BadRequest, Some(&request), StatusCode::BAD_REQUEST, envelope, None, 0)
+                .await;
+        }
+    }
+
     // ── Method gate ──
     if request.method.is_push_notification_config() {
         let envelope = jsonrpc_error(
@@ -479,11 +493,11 @@ pub async fn a2a_handler(
     }
 
     if request.method.is_streaming() {
-        return stream_response(state.clone(), audit, request, body, &headers).await;
+        return stream_response(state.clone(), audit, request, body).await;
     }
 
     // ── Forward ──
-    let service_headers = service_headers(&headers);
+    let service_headers = service_headers(&audit.extensions);
     let reply = match upstream::forward_call(&identity.agent, body.clone(), &service_headers).await
     {
         Ok(reply) => reply,
@@ -716,6 +730,14 @@ impl Screening {
         }
         Value::Object(diff)
     }
+}
+
+/// The row's diff with the extensions the client asked for, when it named any.
+fn with_extensions(mut diff: Value, requested: &[String]) -> Value {
+    if !requested.is_empty() {
+        diff["requested_extensions"] = serde_json::json!(requested);
+    }
+    diff
 }
 
 /// Whose texts the guardrail reads, and who asks the questions about them.
@@ -1030,19 +1052,13 @@ async fn screen_reply(
     changed
 }
 
-/// The A2A service parameters passed through verbatim in both directions
-/// (spec § 3.2.6). Everything else the client sent is the gateway's business,
-/// not the upstream's.
-fn service_headers(headers: &HeaderMap) -> Vec<(&'static str, String)> {
-    ["a2a-version", "a2a-extensions"]
-        .iter()
-        .filter_map(|name| {
-            headers
-                .get(*name)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| (*name, v.to_string()))
-        })
-        .collect()
+/// The A2A service parameters sent to the agent (spec § 3.2.6): the version this
+/// gateway speaks, which is the one the client named, and the extensions it asked
+/// for. Everything else the client sent is the gateway's business, not the agent's.
+fn service_headers(requested: &[String]) -> Vec<(&'static str, String)> {
+    let mut sent = vec![("a2a-version", SUPPORTED_VERSION.to_string())];
+    sent.extend(extensions::joined(requested).map(|list| (extensions::HEADER, list)));
+    sent
 }
 
 // ─── Streaming (SendStreamingMessage / SubscribeToTask) ──────────────────────
@@ -1154,7 +1170,6 @@ async fn stream_response(
     mut audit: AuditDraft<'_>,
     request: A2aRequest,
     body: bytes::Bytes,
-    headers: &HeaderMap,
 ) -> Response<Body> {
     use bytes::{Bytes, BytesMut};
     use futures::StreamExt;
@@ -1162,7 +1177,7 @@ async fn stream_response(
     use tokio_util::codec::Decoder;
 
     let upstream_resp =
-        match upstream::open_stream(&audit.identity.agent, body, &service_headers(headers)).await {
+        match upstream::open_stream(&audit.identity.agent, body, &service_headers(&audit.extensions)).await {
             Ok(upstream::StreamOpen::Sse(resp)) => resp,
             // The upstream declined to stream and answered an envelope
             // instead — e.g. `SubscribeToTask` on an already-terminal task,
@@ -1254,6 +1269,7 @@ async fn stream_response(
         });
     let read_for = reader(&state.app, audit.identity);
     let mut screening = std::mem::take(&mut audit.screening);
+    let extensions = std::mem::take(&mut audit.extensions);
 
     // Tracked, not a bare spawn: graceful shutdown waits on the tracker before
     // draining the audit writers, so a stream in flight still lands its row.
@@ -1408,7 +1424,7 @@ async fn stream_response(
         record.method = method;
         record.params = Some(params);
         record.badges = screening.badges.clone();
-        record.transform_diff = screening.transform_diff();
+        record.transform_diff = with_extensions(screening.transform_diff(), &extensions);
         record.detector_results = screening.results.clone();
         record.a2a_context_id = capture.context_id;
         record.a2a_task_id = capture.task_id;
@@ -1451,6 +1467,9 @@ struct AuditDraft<'a> {
     user_agent: Option<String>,
     session_id: Option<Uuid>,
     request_bytes: i32,
+    /// The extensions the client asked for, on the record of every outcome from
+    /// the moment they are read.
+    extensions: Vec<String>,
     /// What the policy + guardrail hops produced. Filled in as the call moves
     /// through them; stamped on the record by `base_record`, so no exit path can
     /// emit a row that forgets a rule fired.
@@ -1497,9 +1516,13 @@ impl AuditDraft<'_> {
             response_bytes: None,
             protocol_version: Some(SUPPORTED_VERSION.to_string()),
             badges: self.screening.badges.clone(),
-            transform_diff: self.screening.transform_diff(),
+            transform_diff: self.transform_diff(),
             detector_results: self.screening.results.clone(),
         }
+    }
+
+    fn transform_diff(&self) -> Value {
+        with_extensions(self.screening.transform_diff(), &self.extensions)
     }
 
     async fn emit(&self, record: A2aAuditRecord) {
@@ -1664,7 +1687,17 @@ fn json_response(status: StatusCode, body: Value) -> Response<Body> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ErrorCategory, UPSTREAM_ERROR, failure_category, rpc_error};
+    use super::{ErrorCategory, UPSTREAM_ERROR, failure_category, rpc_error, service_headers};
+
+    /// Several extensions go in one field, and none is no field: an empty one
+    /// would be a list of nothing.
+    #[test]
+    fn the_agent_is_sent_the_version_and_the_extensions_in_one_field() {
+        let version = ("a2a-version", "1.0".to_string());
+        assert_eq!(service_headers(&[]), std::slice::from_ref(&version));
+        let two = ["https://example.com/ext/v1".to_string(), "urn:example:b".to_string()];
+        assert_eq!(service_headers(&two), [version, ("a2a-extensions", "https://example.com/ext/v1,urn:example:b".to_string())]);
+    }
 
     #[test]
     fn a_null_error_member_is_no_error() {

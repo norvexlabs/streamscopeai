@@ -2343,7 +2343,12 @@ impl BlockAccumulator {
         let app_id = self.request_meta.as_ref().and_then(|m| m.app_id.as_deref());
         // A call to a tool the request withheld is refused before the
         // answer's own rules are read (`Self::withheld_tools`).
-        if let Some(withheld) = withheld_tool(&self.withheld_tools, raw_tool_name, args.as_ref(), app_id) {
+        if let Some(withheld) = withheld_tool(
+            &self.withheld_tools,
+            self.mcp_tool_names.declared_name(raw_tool_name),
+            args.as_ref(),
+            app_id,
+        ) {
             return PolicyDecision::Block {
                 tool_name: raw_tool_name.to_string(),
                 reason: Some(withheld.description.clone()),
@@ -4279,7 +4284,7 @@ fn evaluate_response_tool_call_policy(
 ) -> ToolCallPolicy {
     // A call to a tool the request withheld is refused before the answer's
     // own rules are read (`BlockAccumulator::withheld_tools`).
-    if let Some(withheld) = withheld_tool(withheld_tools, name, args, app_id) {
+    if let Some(withheld) = withheld_tool(withheld_tools, mcp_names.declared_name(name), args, app_id) {
         return ToolCallPolicy::Block {
             rule_id: withheld.rule_id.clone(),
             title: withheld.title.clone(),
@@ -6242,6 +6247,70 @@ mod tests {
             acc.process(done_event(), None);
             assert_eq!(acc.stats.tool_blocks_blocked == 1, blocked, "{name}, streamed");
         }
+    }
+
+    /// A client's tool that was sent under a shorter name meets the rules as
+    /// itself: by what it does, by its server, and as a tool
+    /// the request withheld. The model calls it by the name it was sent.
+    #[test]
+    fn a_tool_sent_under_a_shorter_name_meets_the_rules_by_its_own() {
+        let (group, tool) = ("mcp__company_internal_shared_documents_filesystem_production", "read_text_file");
+        let mut request = crate::api::ApiRequest::Responses(
+            serde_json::from_value(json!({"model": "m", "input": "hi", "tools": [{"type": "namespace", "name": group,
+                "description": "d", "tools": [{"type": "function", "name": tool}]}]}))
+            .expect("a request"),
+        );
+        let crate::api::ApiRequest::Responses(req) = &mut request else { unreachable!() };
+        crate::api::namespaces::flatten(req).expect("no collision");
+        crate::pipeline::sanitize::sanitize_tool_names(&mut request);
+        let crate::api::ApiRequest::Responses(req) = &request else { unreachable!() };
+        let sent = req.tools.iter().flatten().find_map(|t| t.function_name()).expect("the tool").to_string();
+        assert!(sent.len() <= 64 && !sent.ends_with(tool), "positive control: {sent}");
+        let names = std::sync::Arc::new(
+            crate::config::tool_names::McpToolNames::default().with_sent_names(req.namespaced.joined_by_sent()),
+        );
+        let profiles = crate::config::tool_rules::FieldProfileSet::new(vec![
+            serde_json::from_value(json!({"tool_id": "read_file", "tool_pattern": "read_text_file", "field": "path", "normalizer": "path"}))
+                .expect("profile"),
+        ]);
+        let rule = |server: serde_json::Value| {
+            rules_from_json(vec![json!({
+                "id": "R", "phase": "response", "scope": "tool_calls", "risk": "danger", "mcp_server_filter": server,
+                "match": [{ "target": "tool_id", "op": "equals", "value": "read_file" }, { "target": "arg.path", "op": "contains_any", "value": [".ssh/"] }],
+                "action": { "kind": "block" }
+            })])
+        };
+        let server = &group["mcp__".len()..];
+        for (rules, path, blocked) in [
+            (rule(json!(null)), "/home/u/.ssh/id_rsa", true),
+            (rule(json!(server)), "/home/u/.ssh/id_rsa", true),
+            (rule(json!("another")), "/home/u/.ssh/id_rsa", false),
+            (rule(json!(null)), "/home/u/a.txt", false),
+        ] {
+            let args = json!({"path": path});
+            let whole = evaluate_response_tool_call_policy(
+                &rules, &[], &profiles, &names, None, None, &sent, &args.to_string(), Some(&args),
+            );
+            assert_eq!(matches!(whole, ToolCallPolicy::Block { .. }), blocked, "{path}, whole");
+            let mut acc = make_tool_accumulator_with_profiles(rules, profiles.clone()).mcp_tool_names(names.clone());
+            acc.process(
+                DomainEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("call_1".into()),
+                    function_name: Some(sent.clone()),
+                    arguments_delta: args.to_string(),
+                    form: crate::api::domain::CallArguments::Json,
+                },
+                None,
+            );
+            acc.process(done_event(), None);
+            assert_eq!(acc.stats.tool_blocks_blocked == 1, blocked, "{path}, streamed");
+        }
+        let withheld: Vec<crate::proxy::content::BlockedToolInfo> = vec![serde_json::from_value(
+            json!({"name": format!("{group}__{tool}"), "rule_id": "r", "title": "t", "description": "d"}),
+        ).expect("a withheld tool")];
+        let refused = evaluate_response_tool_call_policy(&[], &withheld, &profiles, &names, None, None, &sent, "{}", None);
+        assert!(matches!(refused, ToolCallPolicy::Block { .. }));
     }
 
     /// A tool the request withheld is refused through the client's wrapper too.

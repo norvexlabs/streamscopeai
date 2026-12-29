@@ -2652,11 +2652,8 @@ async fn proxy_request(
         row.dispatch.upstream_api_version = Some(target.upstream_api_version);
         row.dispatch.spilled = err_ctx.spilled;
         row.dispatch.over_limit = err_ctx.over_limit_admitted;
-        row.tpm_capped = err_ctx.over_limit_admitted.is_none() && {
-            let ws = &ctx.user.rate_limit;
-            (!ws.exempt && ws.tokens_per_minute > 0)
-                || ctx.user.user_rate_override.as_ref().is_some_and(|o| !o.exempt && o.tokens_per_minute > 0)
-        };
+        row.tpm_capped =
+            err_ctx.over_limit_admitted.is_none() && crate::middleware::rate_limit::tpm_capped(&ctx.user);
         row.model_used.clone_from(&target.model);
         row.provider.clone_from(&target.provider);
         row.upstream_server_id.clone_from(&target.upstream_server_id);

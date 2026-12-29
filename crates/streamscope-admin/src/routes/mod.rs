@@ -3697,8 +3697,8 @@ pub fn mcp_oauth_public_router() -> Router<Arc<AdminState>> {
             "/{tenant_slug}/.well-known/oauth-authorization-server",
             get(mcp_oauth::authorization_server_metadata),
         )
-        // Public key set (RFC 7517) for the access tokens this surface issues (ES384; ES256 ones
-        // also verify). Unauthenticated, like the discovery document that points at it.
+        // Public key set (RFC 7517) for the access tokens this surface issues (ES384).
+        // Unauthenticated, like the discovery document that points at it.
         .route(
             "/{tenant_slug}/jwks.json",
             get(mcp_oauth::jwks_document),

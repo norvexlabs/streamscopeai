@@ -100,10 +100,9 @@ aes-gcm = "0.11"
 hkdf = "0.13"
 hmac = "0.13"
 base64 = "0.23"
-# P-256 and P-384 for the per-tenant ES256 / ES384 JWT signing keys. Only the key material is built
+# P-384 for the per-tenant ES384 JWT signing keys. Only the key material is built
 # here — jsonwebtoken does the signing and verifying — so the ECDSA feature is
 # deliberately left off.
-p256 = { version = "0.14", default-features = false, features = ["arithmetic", "pkcs8", "std"] }
 p384 = { version = "0.14", default-features = false, features = ["arithmetic", "pkcs8", "std"] }
 # Hex encoding of digest outputs — sha2 0.11 returns `Array<u8, _>` (hybrid-array)
 # which no longer implements `LowerHex`, so `format!("{:x}", h.finalize())` no longer

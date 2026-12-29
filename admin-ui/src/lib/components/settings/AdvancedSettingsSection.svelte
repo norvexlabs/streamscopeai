@@ -1,10 +1,12 @@
 <script lang="ts">
   import { adminApi } from '#lib/api-client.js';
-  import { extractError } from '#lib/api-helpers.js';
+  import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
   import Copyable from '#lib/components/Copyable.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
-  import Skeleton from '#lib/components/Skeleton.svelte';
+  import SaveBar from '#lib/components/forms/SaveBar.svelte';
+  import StoredForm from '#lib/components/forms/StoredForm.svelte';
+  import { useDraft } from '#lib/draft.svelte.js';
   import EmptyState from '#lib/components/EmptyState.svelte';
   import type { components } from '#lib/generated/api-types.js';
   import { onMount } from 'svelte';
@@ -14,8 +16,8 @@
 
   let loading = $state(true);
   let cfg = $state<RuntimeConfig | null>(null);
-  let editValues = $state<Record<string, string>>({});
-  let original = $state<Record<string, string>>({});
+  let loadError = $state('');
+  const draft = useDraft<Record<string, string>>({});
   let saving = $state(false);
 
   /** Snapshot the overridable tokens' current override values. */
@@ -30,48 +32,32 @@
   async function load() {
     loading = true;
     const { data, error } = await adminApi.GET('/api/v1/admin/global/runtime-config');
-    if (error) {
-      toast.error(extractError(error, 'Failed to load runtime config'));
-    } else if (data) {
+    loadError = error ? extractError(error) : '';
+    if (data) {
       cfg = data;
-      original = snapshot(data);
-      editValues = { ...original };
+      draft.seed(snapshot(data));
     }
     loading = false;
   }
 
   onMount(load);
 
-  let dirty = $derived(
-    Object.keys(original).some((t) => (editValues[t] ?? '') !== original[t]),
-  );
-
   async function save() {
-    if (!dirty || saving) return;
     saving = true;
+    const sent = draft.snapshot();
     const overrides: Record<string, string | null> = {};
-    for (const t of Object.keys(original)) {
-      const current = (editValues[t] ?? '').trim();
-      if (current !== original[t]) {
-        overrides[t] = current === '' ? null : current;
-      }
-    }
+    for (const token of Object.keys(draft.changes())) overrides[token] = sent[token].trim() || null;
     const { data, error } = await adminApi.PATCH('/api/v1/admin/global/runtime-config', {
       body: { overrides },
     });
     if (error) {
-      toast.error(extractError(error, 'Failed to save overrides'));
+      toast.error('Failed to save the overrides', { body: extractError(error), code: extractErrorCode(error) ?? undefined });
     } else if (data) {
       cfg = data;
-      original = snapshot(data);
-      editValues = { ...original };
+      draft.savedChanges(sent, snapshot(data));
       toast.success('Overrides saved — restart affected edges to apply.');
     }
     saving = false;
-  }
-
-  function discard() {
-    editValues = { ...original };
   }
 
   /** Group a descriptor list into category buckets, first-seen order.
@@ -133,15 +119,8 @@
     </p>
   </div>
 
-  {#if loading}
-    <div class="space-y-2">
-      {#each Array(8) as _, i (i)}
-        <Skeleton variant="row" />
-      {/each}
-    </div>
-  {:else if !cfg}
-    <EmptyState title="Failed to load runtime config" body="Try refreshing the page." />
-  {:else}
+  <StoredForm {loading} error={loadError} onretry={load}>
+  {#if cfg}
     <!-- Per-edge status -->
     <section>
       <h3 class="text-lg font-semibold text-(--text-primary) mb-3">Edge nodes</h3>
@@ -170,27 +149,12 @@
 
     <!-- Edge runtime config — editable -->
     <section>
-      <div class="flex items-center justify-between mb-4">
-        <div>
-          <h3 class="text-lg font-semibold text-(--text-primary)">Edge runtime config</h3>
-          <p class="text-xs text-(--text-secondary) mt-0.5">
-            Core + proxy settings. An empty override falls back to the edge's environment variable,
-            then the compiled default.
-          </p>
-        </div>
-        <div class="flex items-center gap-2">
-          {#if dirty}
-            <button
-              onclick={discard}
-              class="px-4 py-2 border border-(--border) rounded-lg text-sm text-(--text-secondary) hover:bg-(--bg-elevated) transition-colors"
-            >Discard</button>
-          {/if}
-          <button
-            onclick={save}
-            disabled={!dirty || saving}
-            class="px-5 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-colors disabled:opacity-50"
-          >{saving ? 'Saving…' : 'Save changes'}</button>
-        </div>
+      <div class="mb-4">
+        <h3 class="text-lg font-semibold text-(--text-primary)">Edge runtime config</h3>
+        <p class="text-xs text-(--text-secondary) mt-0.5">
+          Core + proxy settings. An empty override falls back to the edge's environment variable,
+          then the compiled default.
+        </p>
       </div>
 
       {#if caDescriptor}
@@ -211,7 +175,7 @@
             server picks this up immediately; proxy traffic applies it on the edge's next restart.
           </p>
           <textarea
-            bind:value={editValues[CA_TOKEN]}
+            bind:value={draft.value[CA_TOKEN]}
             rows="8"
             spellcheck="false"
             placeholder={'-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----'}
@@ -255,13 +219,17 @@
                     {effective(s.token)}
                   </td>
                   <td class="px-4 py-2.5 align-top">
+                    {#if s.overridable}
                     <input
                       type="text"
                       inputmode={s.kind === 'integer' ? 'numeric' : 'text'}
-                      bind:value={editValues[s.token]}
+                      bind:value={draft.value[s.token]}
                       placeholder={s.default || '(default)'}
                       class="w-full px-2 py-1 bg-(--bg-primary) border border-(--border) rounded-sm text-(--text-primary) text-xs font-mono focus:outline-hidden focus:border-(--accent) transition-colors"
                     />
+                    {:else}
+                    <span class="text-xs text-(--text-tertiary)">Environment only</span>
+                    {/if}
                   </td>
                   <td class="px-4 py-2.5 align-top text-xs text-(--text-secondary)">
                     {s.description}
@@ -350,5 +318,10 @@
         </table>
       </div>
     </section>
+
+    {#if draft.dirty}
+      <SaveBar {saving} data-testid="settings-save-bar" ondiscard={() => draft.discard()} onsave={save} />
+    {/if}
   {/if}
+  </StoredForm>
 </div>

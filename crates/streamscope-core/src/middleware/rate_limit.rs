@@ -299,6 +299,13 @@ fn rate_limited_scopes(
     Ok(pending)
 }
 
+/// Whether a tokens-per-minute cap applies to `user`: only then is its counter
+/// read, so only then is it worth keeping.
+pub fn tpm_capped(user: &UserContext) -> bool {
+    let caps = |cfg: &crate::auth::RateLimitConfig| !cfg.exempt && cfg.tokens_per_minute > 0;
+    caps(&user.rate_limit) || user.user_rate_override.as_ref().is_some_and(caps)
+}
+
 /// Approximate TPM check (token accrual happens post-response in
 /// [`update_token_usage`]). Rejects if any applicable bucket is over.
 pub fn check_tpm_limit(user: &UserContext, usage: &UsageTracker) -> Result<(), AppError> {

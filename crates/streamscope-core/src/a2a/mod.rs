@@ -7,11 +7,13 @@
 //! `card` handles AgentCard parsing + the gateway rewrite; `errors` carries
 //! the A2A error taxonomy and JSON-RPC envelope helpers; `domain` projects a
 //! message's parts into the canonical block vocabulary shared with the LLM
-//! protocols — the one place policy, guardrail, and rendering read content from.
+//! protocols — the one place policy, guardrail, and rendering read content from;
+//! `extensions` reads the `A2A-Extensions` header.
 
 pub mod answer;
 pub mod card;
 pub mod domain;
 pub mod errors;
+pub mod extensions;
 pub mod model;
 pub mod wire;

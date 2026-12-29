@@ -49,7 +49,6 @@ pub struct PurgeSummary {
     pub tool_definitions_deleted: u64,
     pub system_prompts_deleted: u64,
     pub history_chunks_deleted: u64,
-    pub suggestions_deleted: u64,
     pub media_blobs_deleted: u64,
     pub admin_audit_deleted: u64,
     pub portal_audit_deleted: u64,
@@ -100,7 +99,6 @@ pub async fn run_purge_with_override(
     let tool_defs = Arc::new(AtomicU64::new(0));
     let prompts = Arc::new(AtomicU64::new(0));
     let chunks = Arc::new(AtomicU64::new(0));
-    let suggestions = Arc::new(AtomicU64::new(0));
     let media_blobs = Arc::new(AtomicU64::new(0));
     let admin_audit = Arc::new(AtomicU64::new(0));
     let portal_audit = Arc::new(AtomicU64::new(0));
@@ -114,7 +112,6 @@ pub async fn run_purge_with_override(
     let td = tool_defs.clone();
     let sp = prompts.clone();
     let ch = chunks.clone();
-    let sg = suggestions.clone();
     let mb = media_blobs.clone();
     let aa = admin_audit.clone();
     let pa = portal_audit.clone();
@@ -129,7 +126,6 @@ pub async fn run_purge_with_override(
         let td = td.clone();
         let sp = sp.clone();
         let ch = ch.clone();
-        let sg = sg.clone();
         let mb = mb.clone();
         let aa = aa.clone();
         let pa = pa.clone();
@@ -146,7 +142,6 @@ pub async fn run_purge_with_override(
             td.fetch_add(tenant_summary.tool_definitions_deleted, Ordering::Relaxed);
             sp.fetch_add(tenant_summary.system_prompts_deleted, Ordering::Relaxed);
             ch.fetch_add(tenant_summary.history_chunks_deleted, Ordering::Relaxed);
-            sg.fetch_add(tenant_summary.suggestions_deleted, Ordering::Relaxed);
             mb.fetch_add(tenant_summary.media_blobs_deleted, Ordering::Relaxed);
             aa.fetch_add(tenant_summary.admin_audit_deleted, Ordering::Relaxed);
             pa.fetch_add(tenant_summary.portal_audit_deleted, Ordering::Relaxed);
@@ -201,7 +196,6 @@ pub async fn run_purge_with_override(
         tool_definitions_deleted: tool_defs.load(Ordering::Relaxed),
         system_prompts_deleted: prompts.load(Ordering::Relaxed),
         history_chunks_deleted: chunks.load(Ordering::Relaxed),
-        suggestions_deleted: suggestions.load(Ordering::Relaxed),
         media_blobs_deleted: media_blobs.load(Ordering::Relaxed),
         admin_audit_deleted: admin_audit.load(Ordering::Relaxed),
         portal_audit_deleted: portal_audit.load(Ordering::Relaxed),
@@ -343,17 +337,6 @@ pub async fn run_purge_tenant_with_override(
         crate::settings::admin_settings().retention_batch_size,
     )
     .await?;
-
-    // Agent-generated suggestions — accumulate per analysis cycle, purge by age
-    let prog_result = sqlx::query("DELETE FROM program_suggestions WHERE created_at < $1")
-        .bind(cutoff)
-        .execute(&mut *conn)
-        .await?;
-    let tool_result = sqlx::query("DELETE FROM tool_rule_suggestions WHERE created_at < $1")
-        .bind(cutoff)
-        .execute(&mut *conn)
-        .await?;
-    summary.suggestions_deleted = prog_result.rows_affected() + tool_result.rows_affected();
 
     // Admin-action audit log — operator mutations on /api/v1/admin/*. Plain
     // (non-partitioned) table; RLS-scoped DELETE on `at < cutoff`.

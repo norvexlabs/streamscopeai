@@ -809,6 +809,15 @@ pub async fn build_tenant_body(
     .fetch_all(&mut *conn)
     .await?;
 
+    // Every active user, not only those holding a token: an open notification
+    // stream ends when its user leaves this list, so a user may leave it only by
+    // being disabled or deleted, never by a housekeeping of another table.
+    let active_user_ids: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM users WHERE tenant_id = $1 AND is_active ORDER BY id")
+            .bind(tenant_id)
+            .fetch_all(&mut *conn)
+            .await?;
+
     // The tenant's public verification keys, for every generation this replica's
     // ring carries. The proxy has no signing secret, so a token it should accept
     // is only acceptable if the generation that signed it appears here — which
@@ -907,6 +916,7 @@ pub async fn build_tenant_body(
         mcp_user_credentials,
         mcp_user_inputs,
         mcp_revoked_jtis,
+        active_user_ids: Some(active_user_ids),
         mcp_jwks,
         a2a_agents,
         workspace_rate_limits,

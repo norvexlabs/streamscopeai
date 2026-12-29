@@ -3,7 +3,7 @@ import type { AgentExpert } from './api-types.js';
 import { blankForm, expertBody, expertName, expertProblem, formOf, storedName, type ExpertForm } from './expertQuestions.js';
 
 const stored = (over: Partial<AgentExpert> = {}): AgentExpert => ({
-	id: 'e1', axis: 'Too rude?', description: null, color: null, enabled: true, has_memory: false, input_types: ['session_question'], output_types: [],
+	id: 'e1', axis: 'Too rude?', description: null, color: null, enabled: true, input_types: ['session_question'], output_types: [],
 	is_builtin: false, last_processed_at: null, merge_enabled: false, model_override: null, prompt: '', sessions_analyzed: 0, used_by: [], question: null, prompt_snippets: [], created_at: '', updated_at: '', ...over,
 });
 

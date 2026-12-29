@@ -117,9 +117,6 @@ export type AppInfo = components['schemas']['AppInfo'];
 
 // ─── Transforms ───
 export type TransformProgram = components['schemas']['ProgramResponse'];
-export type TransformSuggestion = components['schemas']['SuggestionResponse'];
-export type ToolRuleSuggestion = components['schemas']['ToolRuleSuggestionResponse'];
-export type FieldProfileSuggestion = components['schemas']['FieldProfileSuggestionResponse'];
 
 // ─── Experts / Agent ───
 export type AgentExpert = components['schemas']['ExpertResponse'];

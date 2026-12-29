@@ -35,13 +35,6 @@ pub struct ProtectedResourceMetadata {
     /// We accept the bearer in the `Authorization: Bearer <token>` header.
     pub bearer_methods_supported: Vec<String>,
 
-    /// We sign access tokens for this resource with ES384, and an ES256 token
-    /// under the P-256 key also verifies: both are listed, the signing one
-    /// first. A
-    /// holder that wants to verify one locally fetches the authorization
-    /// server's `jwks_uri` and selects the key by the token's `kid`.
-    pub resource_signing_alg_values_supported: Vec<String>,
-
     /// Every scope a client may request for this resource. A client following
     /// least privilege picks the narrowest entry that covers what it intends to
     /// do; one that asks for nothing receives full access.
@@ -133,14 +126,14 @@ pub struct AuthorizationServerMetadata {
 
 /// One public key in the set published at `jwks_uri`.
 ///
-/// Only the shape we actually publish: an EC verification key, P-384 or P-256. Every field is
+/// Only the shape we actually publish: an EC P-384 verification key. Every field is
 /// mandatory on the wire because every field is one a verifier needs to select
 /// and use the key, so `Option` would only describe documents we never emit.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct JsonWebKey {
     /// Key type. Always `EC`.
     pub kty: String,
-    /// Curve: `P-384` for an `ES384` key, `P-256` for an `ES256` one.
+    /// Curve. Always `P-384`.
     pub crv: String,
     /// Base64url (unpadded) big-endian affine x coordinate.
     pub x: String,
@@ -149,7 +142,7 @@ pub struct JsonWebKey {
     /// Always `sig` — these keys verify signatures and nothing else.
     #[serde(rename = "use")]
     pub use_: String,
-    /// `ES384` or `ES256`: the one algorithm this key verifies.
+    /// The one algorithm this key verifies. Always `ES384`.
     pub alg: String,
     /// Matches the `kid` header of the tokens this key verifies, so a client
     /// selects by header rather than by trying each key in turn.
@@ -365,10 +358,6 @@ pub fn build_protected_resource_metadata(
             tenant_slug
         )],
         bearer_methods_supported: vec!["header".to_string()],
-        resource_signing_alg_values_supported: crate::keys::EcAlg::published()
-            .iter()
-            .map(|a| a.jwk_alg().to_string())
-            .collect(),
         scopes_supported: SUPPORTED_SCOPES.iter().map(|s| s.to_string()).collect(),
     }
 }
@@ -377,17 +366,19 @@ pub fn build_protected_resource_metadata(
 mod tests {
     use super::*;
 
-    /// The metadata names every algorithm a published key verifies, the
-    /// signing one first — the same pair the key set at `jwks_uri` carries.
+    /// The document names no signing algorithm: that field is for a resource that
+    /// signs its responses (RFC 9728 § 2), and the gateway signs none.
     #[test]
-    fn the_metadata_lists_both_token_algorithms_signing_one_first() {
+    fn the_metadata_claims_no_signed_responses() {
         let prm = build_protected_resource_metadata(
             "https://gw.example.com",
             "https://api.example.com",
             "acme",
             "files",
         );
-        assert_eq!(prm.resource_signing_alg_values_supported, ["ES384", "ES256"]);
+        let document = serde_json::to_value(prm).expect("serializes");
+        assert_eq!(document["bearer_methods_supported"], serde_json::json!(["header"]));
+        assert_eq!(document.get("resource_signing_alg_values_supported"), None);
     }
 
     #[test]
@@ -536,14 +527,12 @@ mod tests {
             resource: "https://gw.example.com/mcp/x".to_string(),
             authorization_servers: vec!["https://gw.example.com/mcp/auth/acme".to_string()],
             bearer_methods_supported: vec!["header".to_string()],
-            resource_signing_alg_values_supported: vec!["HS256".to_string()],
             scopes_supported: vec!["mcp:invoke".to_string()],
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains("\"resource\":"));
         assert!(s.contains("\"authorization_servers\":"));
         assert!(s.contains("\"bearer_methods_supported\":"));
-        assert!(s.contains("\"resource_signing_alg_values_supported\":"));
         assert!(s.contains("\"scopes_supported\":"));
     }
 }

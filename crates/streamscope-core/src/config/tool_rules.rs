@@ -1079,13 +1079,32 @@ fn resolve_canonical_arg(
         })
         .map(|m| (m.wire_field.unwrap_or(canonical_field), Some(m.normalizer)))
         .unwrap_or((canonical_field, None));
-    let raw = args.get(wire_field).map(|v| value_to_match_string(v, normalizer, wire_field, tool_name))?;
+    let value = args.get(wire_field)?;
     Some(match normalizer {
-        Some(n) => crate::config::tool_rules_normalize::apply_forms(n, &raw),
+        Some(n) => normalized_forms(value, n, wire_field, tool_name)?,
         // Unprofiled: the value is matched as it arrived, and it is ONE form —
         // whatever it contains is text, never a boundary between forms.
-        None => vec![raw],
+        None => vec![value_to_match_string(value, None, wire_field, tool_name)],
     })
+}
+
+/// The forms of one argument read under `normalizer`. A list of paths is each
+/// of its paths, normalised alone: joined in one text, no anchored pattern
+/// would meet any of them, and a `..` in one would climb out of the one before
+/// it. `None` for a list with nothing in it, which names no path.
+fn normalized_forms(
+    value: &Value,
+    normalizer: crate::config::tool_rules_normalize::Normalizer,
+    wire_field: &str,
+    tool_name: &str,
+) -> Option<Vec<String>> {
+    use crate::config::tool_rules_normalize::{Normalizer, apply_forms};
+    let forms = |v: &Value| apply_forms(normalizer, &value_to_match_string(v, Some(normalizer), wire_field, tool_name));
+    let forms = match value {
+        Value::Array(paths) if normalizer == Normalizer::Path => paths.iter().flat_map(forms).collect(),
+        one => forms(one),
+    };
+    (!forms.is_empty()).then_some(forms)
 }
 
 /// `target: "any_arg"` resolver: collect normalised values across every
@@ -1112,12 +1131,7 @@ fn resolve_any_canonical_arg(
     let mut forms: Vec<String> = Vec::new();
     for (field, m) in &matches {
         let wire = m.wire_field.unwrap_or(field.as_str());
-        if let Some(raw) = args.get(wire).map(|v| value_to_match_string(v, Some(m.normalizer), wire, tool_name)) {
-            forms.extend(crate::config::tool_rules_normalize::apply_forms(
-                m.normalizer,
-                &raw,
-            ));
-        }
+        forms.extend(args.get(wire).and_then(|v| normalized_forms(v, m.normalizer, wire, tool_name)).into_iter().flatten());
     }
     (!forms.is_empty()).then_some(forms)
 }
@@ -3605,6 +3619,49 @@ mod tests {
             .expect("profile matched")
             .join(" ");
         assert!(got.contains(".kube/config"), "value present, got: {got}");
+    }
+
+    /// A list of paths is each of its paths, read alone: an anchored glob meets
+    /// the one it names wherever it stands, and a `..` in one path climbs out of
+    /// no other.
+    #[test]
+    fn a_list_of_paths_is_read_one_path_at_a_time() {
+        let mut p = fp("read_file", "read_multiple_files", "path", Normalizer::Path, 100);
+        p.wire_field = Some("paths".into());
+        let set = FieldProfileSet::new(vec![p]);
+        let one = |args: Value| resolve_canonical_arg(Some(&args), Some(&set), "read_multiple_files", None, None, "path");
+        let any = |args: Value| resolve_any_canonical_arg(Some(&args), Some(&set), "read_multiple_files", None, None);
+        let args = json!({"paths": ["/h/.ssh/id_rsa", "../../x", "/a/../etc/shadow"]});
+        let want = Some(["/h/.ssh/id_rsa", "../../x", "/etc/shadow"].map(String::from).to_vec());
+        assert_eq!(one(args.clone()), want);
+        assert_eq!(any(args), want);
+        // An element that is no string is kept as it is written, never dropped.
+        assert_eq!(one(json!({"paths": [{"path": "/etc/shadow"}]})), Some(vec![r#"{"path":"/etc/shadow"}"#.to_string()]));
+        // No path at all is no value, as an absent argument.
+        assert_eq!(one(json!({"paths": []})), None);
+        assert_eq!(any(json!({"paths": []})), None);
+        // Control: one path is one form, as ever.
+        assert_eq!(one(json!({"paths": "/a/../etc/shadow"})), Some(vec!["/etc/shadow".to_string()]));
+    }
+
+    proptest::proptest! {
+        /// A list holds what its elements hold: a path rule meets it exactly when it meets one of them alone.
+        /// Not claimed: anything of an element that is no string.
+        #[test]
+        fn a_path_rule_meets_a_list_exactly_when_it_meets_an_element(
+            paths in proptest::collection::vec("(/|\\.\\./|etc/|shadow|srv/|a|\\.ssh/|\"|,){0,6}", 0..5),
+        ) {
+            let set = FieldProfileSet::new(vec![fp("read_file", "read", "path", Normalizer::Path, 100)]);
+            for (op, value) in [(Op::Glob, "/etc/shadow*"), (Op::Regex, r"\.ssh/")] {
+                let cond = MatchCondition { target: "arg.path".into(), op, value: json!(value) };
+                let meets = |path: Value| {
+                    let args = json!({ "path": path });
+                    resolve_canonical_arg(Some(&args), Some(&set), "read", None, None, "path")
+                        .is_some_and(|forms| forms.iter().any(|f| condition_matches(&cond, f)))
+                };
+                proptest::prop_assert_eq!(meets(json!(paths)), paths.iter().any(|p| meets(json!(p))), "{:?} {:?}", value, paths);
+            }
+        }
     }
 
     #[test]

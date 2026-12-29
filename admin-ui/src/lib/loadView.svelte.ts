@@ -1,6 +1,6 @@
 import { untrack } from 'svelte';
 import { refreshCycle } from '#lib/refreshCycle.svelte.js';
-import { refreshSkipped, refreshViewSkeleton, showSkeleton } from '#lib/loadView.js';
+import { markSkeleton, nextMark, refreshSkipped, refreshViewSkeleton, type LoadMark } from '#lib/loadView.js';
 import type { ReloadCause } from '#lib/refreshCycle.svelte.js';
 
 /**
@@ -11,31 +11,21 @@ import type { ReloadCause } from '#lib/refreshCycle.svelte.js';
  * is still in flight.
  */
 export function useLoadView(loading: () => boolean): { readonly skeleton: boolean; readonly reloading: boolean } {
-	const scope = () => refreshCycle.scopeGeneration;
-
-	let loadedScope = $state<number | null>(null);
-	// A finished load marks the view loaded for the scope it is in.
+	let mark = $state.raw<LoadMark>({ loadedScope: null, awaiting: false });
 	$effect(() => {
-		const busy = loading();
+		const [busy, queued, scope] = [loading(), refreshCycle.scopeLoadQueued, refreshCycle.scopeGeneration];
 		untrack(() => {
-			if (!busy) loadedScope = scope();
+			mark = nextMark(mark, busy, queued, scope);
 		});
 	});
-	// A scope change with no load running (a tab, an anchor, a URL a page does
-	// not load from) reloads nothing, so there is nothing to cover.
-	$effect(() => {
-		const current = scope();
-		untrack(() => {
-			if (!loading()) loadedScope = current;
-		});
-	});
+	const skeleton = () => markSkeleton(mark, loading(), refreshCycle.scopeLoadQueued, refreshCycle.scopeGeneration);
 
 	return {
 		get skeleton() {
-			return showSkeleton(loading(), loadedScope, scope());
+			return skeleton();
 		},
 		get reloading() {
-			return loading() && !showSkeleton(loading(), loadedScope, scope());
+			return loading() && !skeleton();
 		},
 	};
 }

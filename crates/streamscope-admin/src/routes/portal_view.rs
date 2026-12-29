@@ -971,6 +971,7 @@ mod tests {
                     would_rewrite_omitted_bytes: None,
                 }],
                 guardrail_steps: Vec::new(),
+                requested_extensions: vec![SECRET.into()],
             })),
             params: secret_json(),
             result: secret_json(),

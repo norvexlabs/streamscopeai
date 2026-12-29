@@ -1074,6 +1074,14 @@ pub struct CacheStoreTarget {
 }
 
 impl ResponsePipeline {
+    /// The tenant's tool names as the rules read this answer's calls by: a tool
+    /// this request sent under a shorter name is read by its own.
+    fn tool_names(&self) -> std::sync::Arc<crate::config::tool_names::McpToolNames> {
+        let names = &self.tenant_config.mcp.tool_names;
+        let sent = self.client_tools.namespaced.joined_by_sent();
+        if sent.is_empty() { names.clone() } else { std::sync::Arc::new(names.with_sent_names(sent)) }
+    }
+
     /// Whether JSON healing is active for this request. The per-route
     /// `healing_enabled` override wins; absent it, the tenant-wide
     /// `healing_enabled` setting is the fallback default.
@@ -1166,6 +1174,7 @@ impl ResponsePipeline {
         let heal_tool_args = self.healing_active();
         let heal_structured_text = self.healing_active() && self.wants_structured_output;
 
+        let tool_names = self.tool_names();
         let debug_echo_str = self.debug_echo;
 
         // ── Substitution agent-loop captures (used only when intercept bindings exist) ──
@@ -1276,7 +1285,7 @@ impl ResponsePipeline {
                 upstream_api_version,
             )
             .withheld_tools(self.meta.withheld_tools.clone())
-            .mcp_tool_names(self.tenant_config.mcp.tool_names.clone())
+            .mcp_tool_names(tool_names)
             .tool_enforcement(tc.effective_tool_enforcement(self.meta.workspace_id));
             Some(accumulator)
         } else {
@@ -1288,6 +1297,7 @@ impl ResponsePipeline {
         // moves all locals it touches.
         let sanitize_tool_names_enabled = self.tenant_config.sanitize_tool_names;
         let gemini_encoded = self.client_tools.gemini_encoded.clone();
+        let namespaced = self.client_tools.namespaced.clone();
 
         let output_stream = async_stream::stream! {
             // Handed to the audit task however the stream ends: a client that
@@ -1475,6 +1485,7 @@ impl ResponsePipeline {
                                 if sanitize_tool_names_enabled {
                                     let renames = crate::pipeline::sanitize::sanitize_domain_events(
                                         &mut domain_events,
+                                        &namespaced,
                                     );
                                     if !renames.is_empty() {
                                         crate::pipeline::sanitize::apply_renames_to_sse_event(
@@ -2076,7 +2087,7 @@ impl ResponsePipeline {
             // `local_state.usage`. Without this, only the final round's
             // counts make it into audit/billing.
             *cumulative_usage = sum_usage(cumulative_usage, &local_state.usage);
-            local_state.usage = crate::api::domain::Usage::default();
+            local_state.round_ended();
 
             // Cap concurrent dispatch fan-out so a model emitting 20+
             // tool_uses in one round doesn't spawn 20+ simultaneous SearXNG
@@ -2634,6 +2645,7 @@ impl ResponsePipeline {
             // inference is fully hidden behind the dominant re-forward cost
             // (≈0 added critical-path latency). The verdict is recorded after
             // the join; in observe mode the folded content is never mutated.
+            local_state.left_between_attempts = false;
             let forward_arm = async {
                 tokio::select! {
                     biased;
@@ -2687,6 +2699,7 @@ impl ResponsePipeline {
                         round, error = %e,
                         "agent loop: forward failed"
                     );
+                    local_state.left_between_attempts = true;
                     if let Some(acc) = &mut accumulator {
                         acc.badges.add(crate::audit::badge::AuditBadge::WebSubstitutionForwardFailed);
                         push_dropped_pending_injection_blocks(acc, &pending, "forward_failed");
@@ -3067,7 +3080,7 @@ impl ResponsePipeline {
                         sub_observe,
                         &sub_tool_rules,
                         &self.tenant_config.tool_field_profiles,
-                        &self.tenant_config.mcp.tool_names,
+                        &self.tool_names(),
                         sub_model.as_deref(),
                         self.meta.app_id.as_deref(),
                         &self.meta.withheld_tools,
@@ -3096,7 +3109,7 @@ impl ResponsePipeline {
                         bindings,
                         &sub_tool_rules,
                         &self.tenant_config.tool_field_profiles,
-                        &self.tenant_config.mcp.tool_names,
+                        &self.tool_names(),
                         sub_model.as_deref(),
                         self.meta.app_id.as_deref(),
                         &self.meta.withheld_tools,
@@ -4118,7 +4131,7 @@ impl ResponsePipeline {
                     self.upstream_api_version,
                     &effective_tool_rules,
                     &self.tenant_config.tool_field_profiles,
-                    &self.tenant_config.mcp.tool_names,
+                    &self.tool_names(),
                     model.as_deref(),
                     app_id_for_policy,
                     &self.meta.withheld_tools,
@@ -4142,7 +4155,7 @@ impl ResponsePipeline {
                         self.upstream_api_version,
                         &effective_tool_rules,
                         &self.tenant_config.tool_field_profiles,
-                        &self.tenant_config.mcp.tool_names,
+                        &self.tool_names(),
                         model.as_deref(),
                         app_id_for_policy,
                         &self.meta.withheld_tools,
@@ -5074,7 +5087,10 @@ impl StreamAuditState {
         }
         let api_version = self.state.api_version;
         let mut state = std::mem::replace(&mut self.state, TransformState::new(api_version));
-        fold_cumulative_usage(&mut state, &mut self.cumulative_usage);
+        // Kept apart from the round under way: what a client that left is
+        // charged is decided by what the provider counted of that round alone
+        // ([`finalize_audit`], which adds them up).
+        state.earlier_rounds = std::mem::take(&mut self.cumulative_usage);
         fold_accumulator(&mut state, self.accumulator.as_ref());
         match self.shared.try_lock() {
             Ok(mut shared) => *shared = state,
@@ -5463,15 +5479,26 @@ pub async fn finalize_audit(
         }
     }
 
-    // A client that left before the provider counted anything of the call
-    // under way is charged the input it sent, estimated ([`estimated_input`]):
-    // the provider received it, and a request that always hangs up first must
-    // not cost nothing.
-    let estimate = estimated_input(transform_state, meta, &transform_state.usage.billed_units());
+    // A client that left before the provider counted the call under way is
+    // charged what the provider received and wrote, estimated
+    // ([`estimated_tokens`]): a request that always hangs up first must not
+    // cost nothing.
+    // Decided on the call under way alone, before the earlier rounds are added:
+    // their counts say nothing of this one.
+    let left_uncounted = left_before_the_count(transform_state);
+    let estimate = estimated_tokens(transform_state, meta);
     transform_state.cost_estimated = estimate.is_some();
     // The rounds the provider answered before it (`earlier_rounds`, a web
     // substitution's) are charged as they were counted, beside the estimate.
     let earlier = std::mem::take(&mut transform_state.earlier_rounds);
+    // The call under way as it is charged: its own counts and the estimate, one
+    // call, so a price that depends on its size reads all of it.
+    let charged = estimate.map(|(input, output)| {
+        let mut call = transform_state.usage.clone();
+        call.prompt_tokens = call.prompt_tokens.saturating_add(input);
+        call.completion_tokens = call.completion_tokens.saturating_add(output);
+        sum_usage(&earlier, &call).billed_units()
+    });
     if earlier.reports_any() {
         transform_state.usage = sum_usage(&earlier, &transform_state.usage);
     }
@@ -5479,11 +5506,11 @@ pub async fn finalize_audit(
     let bill = |units: &crate::pricing::Units| {
         meta.pricing.bill(units, tenant_config.pricing.accounting_currency, &tenant_config.pricing.fx)
     };
-    let cost = match &estimate {
-        Some(estimate) => {
+    let cost = match &charged {
+        Some(charged) => {
             // The row's lines are what was counted; the estimate is in the cost alone.
             transform_state.counted_lines = bill(&billed).accounted_lines();
-            bill(&billed.clone().with_call(estimate.clone()))
+            bill(charged)
         }
         None => bill(&billed),
     };
@@ -5498,11 +5525,11 @@ pub async fn finalize_audit(
     // The embedding the response cache bought is charged to this row too, so a
     // charge it could not state makes this row's total a floor just as surely as
     // an unpriced completion does — and nothing else on the row would show it.
-    // So does a client that hung up before the provider counted the answer it was
-    // reading, once the input was counted: the output is not estimated, and the
-    // row says its total is a floor. One that left before anything was counted
-    // is charged the estimate, and the row says so instead.
-    let uncounted = left_before_the_count(transform_state)
+    // So does a client that hung up once the input was counted and before any of
+    // the answer was read: what the provider wrote is not known, and the row says
+    // its total is a floor. One charged an estimate says so instead.
+    let uncounted = left_uncounted
+        && !transform_state.left_between_attempts
         && transform_state.event_count > 0
         && !meta.pricing.zero_rated
         && estimate.is_none();
@@ -5643,8 +5670,8 @@ pub async fn finalize_audit(
 
     // The estimate counts toward the per-minute tokens as it does toward the
     // budget: both limits move by the same figure.
-    let estimated_tokens = estimate.as_ref().map_or(0, |u| u32::try_from(u.get(crate::pricing::Unit::InputToken)).unwrap_or(u32::MAX));
-    let total_tokens = transform_state.usage.total().total_tokens.saturating_add(estimated_tokens);
+    let estimated = estimate.map_or(0, |(input, output)| input.saturating_add(output));
+    let total_tokens = transform_state.usage.total().total_tokens.saturating_add(estimated);
     // Budget + TPM accrual are cheap in-memory increments on the fleet-counter
     // store — done inline, BEFORE the record is sent: the send may wait for
     // room, and a caller gone during that wait must not take the charge with
@@ -5716,27 +5743,28 @@ fn judge_calls(
     (!calls.is_empty()).then(|| crate::pipeline::inbound_scan::Judging::start(&budgets, check, meta.reader.clone(), meta.user_words.clone(), calls))
 }
 
-/// The input a client that left before the provider counted anything is
-/// charged: the request's text as the gateway measured it
-/// (`RequestMeta::chargeable_input_tokens`). `None` when the provider
-/// counted something (`billed`: that is charged, as reported), when the
-/// client left between two attempts (the last one sent had failed: no
-/// provider holds the request), or when the client funded the call.
+/// The `(input, output)` tokens a client that left before the provider counted
+/// the answer is charged, for what the provider did not count: the request's text
+/// as the gateway measured it (`RequestMeta::chargeable_input_tokens`), when the
+/// provider counted nothing at all, and what the model had written by then
+/// (`TransformState::output_chars`). `None` when there is nothing to estimate,
+/// when no provider was working on the request (between two attempts or two
+/// rounds), or when the client funded the call. What a provider never shows — a
+/// hidden reasoning — is in no estimate.
 ///
 /// Rule: a row's units are what the provider counted, never recomputed — so
 /// the estimate is charged (cost and budget) but recorded as no count and no
 /// billed line, and the row is badged `cost_estimated`.
-fn estimated_input(
-    state: &TransformState,
-    meta: &RequestMeta,
-    billed: &crate::pricing::Units,
-) -> Option<crate::pricing::Units> {
-    (left_before_the_count(state)
-        && billed.is_empty()
-        && !state.left_between_attempts
-        && !meta.pricing.zero_rated
-        && meta.chargeable_input_tokens > 0)
-        .then(|| crate::pricing::Units::new().with(crate::pricing::Unit::InputToken, u64::from(meta.chargeable_input_tokens)))
+fn estimated_tokens(state: &TransformState, meta: &RequestMeta) -> Option<(u32, u32)> {
+    if !left_before_the_count(state) || state.left_between_attempts || meta.pricing.zero_rated {
+        return None;
+    }
+    let input = if state.usage.billed_units().is_empty() { meta.chargeable_input_tokens } else { 0 };
+    let output = match state.output_chars {
+        0 => 0,
+        chars => crate::middleware::tokens::estimate_tokens_from_chars(chars),
+    };
+    (input > 0 || output > 0).then_some((input, output))
 }
 
 /// Read a whole (non-streamed) answer into `ts` as an analyzed exchange's row
@@ -12604,7 +12632,7 @@ mod tests {
             }
             drop(audit);
             let ts = shared.lock().await;
-            assert_eq!(ts.usage.total().prompt_tokens, 12);
+            assert_eq!((ts.usage.prompt_tokens, ts.earlier_rounds.prompt_tokens), (7, 5), "each kept, to be added once");
             assert_eq!(ts.pipeline_path, Some("fastpath"));
         }
 

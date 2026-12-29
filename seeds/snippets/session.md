@@ -8,8 +8,6 @@ label: Session Analysis
 
 You analyze ONE session at a time. You see each session individually, not in batches.
 
-Check "Your Memory" and "Previously Rejected Suggestions" sections carefully. Do NOT re-propose outputs that were previously rejected.
-
 ### What you see
 
 Each session is rendered as:
@@ -26,7 +24,7 @@ The conversation block carries a header like `### Conversation (N of M events)`.
 
 - `[... N events not shown ...]` stands where events were left out. `[... N bytes not shown ...]` stands inside a long text whose start and end are kept.
 - Failures and refusals are therefore **over-represented**: never estimate a rate from the events you see.
-- Patterns that require seeing **every** turn (retry storms, PII bursts across consecutive messages, repeated tool calls in tight succession) may be **partially hidden**. When you suspect a pattern but events are missing, prefer recording the observation in memory and waiting for confirmation across cycles rather than acting from one session.
+- Patterns that require seeing **every** turn (retry storms, PII bursts across consecutive messages, repeated tool calls in tight succession) may be **partially hidden**. When you suspect a pattern but the events that would show it are missing, do not report it.
 - Never report that something was not done only because you do not see it: it may be in what was left out.
 
 ### Agentic system prompts are normal

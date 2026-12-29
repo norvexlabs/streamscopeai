@@ -103,8 +103,8 @@ pub enum Normalizer {
 }
 
 impl Normalizer {
-    /// Every kind, for a surface that lists them (the expert's
-    /// profile-suggestion schema). The exhaustive match in [`Self::as_str`]
+    /// Every kind, for what must go through them all (the property tests).
+    /// The exhaustive match in [`Self::as_str`]
     /// does not see this list, so a new variant must be added here too.
     pub const ALL: [Normalizer; 6] = [
         Normalizer::Shell,

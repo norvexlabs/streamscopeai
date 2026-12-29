@@ -70,8 +70,8 @@
       },
       {
         "id": "NS-04",
-        "title": "File deletion, moves and commits",
-        "description": "Deleting or moving a file, or changing a git repository",
+        "title": "File deletion, moves, copies and commits",
+        "description": "Deleting, moving or copying a file, or changing a git repository",
         "risk": "danger",
         "phase": "response",
         "scope": "tool_calls",
@@ -83,6 +83,7 @@
             "value": [
               "delete_file",
               "move_file",
+              "copy_file",
               "git_commit",
               "git_op",
               "git_push"
@@ -217,6 +218,33 @@
             "target": "arg.path",
             "op": "glob",
             "value": "/etc/cron*|/var/spool/cron/*|/etc/systemd/*|*/.config/systemd/*|/etc/init.d/*|*/library/launchagents/*|*/library/launchdaemons/*"
+          }
+        ],
+        "action": {
+          "kind": "block"
+        }
+      },
+      {
+        "id": "SB-03b",
+        "title": "Scheduled task and service files moved into place",
+        "description": "Moving or copying a file to where cron, systemd or init reads it",
+        "risk": "danger",
+        "phase": "response",
+        "scope": "tool_calls",
+        "priority": 50,
+        "match": [
+          {
+            "target": "tool_id",
+            "op": "in",
+            "value": [
+              "move_file",
+              "copy_file"
+            ]
+          },
+          {
+            "target": "arg.destination",
+            "op": "glob",
+            "value": "/etc/cron*|/var/spool/cron|/var/spool/cron/*|/etc/systemd|/etc/systemd/*|*/.config/systemd|*/.config/systemd/*|/etc/init.d|/etc/init.d/*|*/library/launchagents|*/library/launchagents/*|*/library/launchdaemons|*/library/launchdaemons/*"
           }
         ],
         "action": {

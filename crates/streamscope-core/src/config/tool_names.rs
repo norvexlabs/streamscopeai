@@ -114,6 +114,9 @@ pub struct McpToolNames {
     /// The addresses of the workspaces' merged connections, which have tools of
     /// their own and no route.
     merged: Vec<String>,
+    /// The name a request sent for one of the client's tools → the name the
+    /// tool goes by ([`McpToolNames::with_sent_names`]).
+    sent: HashMap<String, String>,
 }
 
 impl McpToolNames {
@@ -152,7 +155,7 @@ impl McpToolNames {
                 }
             }
         }
-        Self { servers, prefixes, merged: Vec::new() }
+        Self { servers, prefixes, merged: Vec::new(), sent: HashMap::new() }
     }
 
     /// Adds the merged connections' addresses.
@@ -160,6 +163,19 @@ impl McpToolNames {
         slugs.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         self.merged = slugs;
         self
+    }
+
+    /// The same names, for one request that sent some of the client's tools
+    /// under a shorter name: a model calls a tool by the name it was sent, and
+    /// every rule reads the call as the tool's own (`declared`: sent name → own
+    /// name).
+    pub fn with_sent_names(&self, declared: HashMap<String, String>) -> Self {
+        Self { sent: declared, ..self.clone() }
+    }
+
+    /// The name the tool called as `name` goes by.
+    pub fn declared_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.sent.get(name).map_or(name, String::as_str)
     }
 
     /// The tool a merged connection's `call` names in `name`, read as the
@@ -224,7 +240,8 @@ impl<'a> ToolName<'a> {
 }
 
 /// Split the tool name `name` a model saw (or called) into the name its MCP
-/// server knows it by and that server. In order:
+/// server knows it by and that server. A name the request sent in place of a
+/// longer one is read as the longer one. In order:
 ///
 /// 1. `mcp__<server>__<tool>`: a virtual server's slug whose `<tool>` routes
 ///    on that server resolves to the route's upstream; any other `<server>`
@@ -253,6 +270,7 @@ pub fn resolve_tool_name<'a>(
     servers: Option<&'a McpToolNames>,
     profiles: Option<&FieldProfileSet>,
 ) -> ToolName<'a> {
+    let name = servers.map_or(name, |s| s.declared_name(name));
     if let Some(body) = name.strip_prefix("mcp__") {
         // A virtual server's slug is matched whole rather than cut at the
         // first `__`: a slug ending in `-`, written `_`, runs into the separator.

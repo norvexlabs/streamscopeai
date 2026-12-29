@@ -46,7 +46,7 @@ shown comes from real runs, with those names put in.
 - [Advanced topics](#advanced-topics) — [how programs in the sandbox reach the network](#how-programs-in-the-sandbox-reach-the-network),
   [SSH](#ssh-from-a-sandboxed-run), [servers the agent starts](#servers-the-agent-starts),
   [a key for each run](#a-key-for-each-run), [which sandbox a run uses](#which-sandbox-a-run-uses), [network profiles](#network-profiles-in-depth),
-  [private certificate](#a-gateway-with-a-private-certificate), [OpenCode's web UI](#opencodes-web-ui-in-the-sandbox),
+  [private certificate](#a-gateway-with-a-private-certificate), [P-256 authority on Windows](#a-p-256-certificate-authority-on-windows), [OpenCode's web UI](#opencodes-web-ui-in-the-sandbox),
   [a tool that asks you first](#a-tool-that-asks-you-first),
   [skills and local servers](#skills-and-local-servers-your-workspace-trusts),
   [what you have](#what-you-have-and-what-you-ask-for), [ask for access](#ask-your-administrator-for-access), [per-client notes](#per-client-notes),
@@ -1496,6 +1496,7 @@ project, then let the job run `ssai provision` again.
 | a tool fails in the sandbox with "permission denied" on a folder | `ssai run --sandbox learn <tool>` once (Linux and WSL2) |
 | the Windows sandbox agent cannot open a file | `ssai sandbox doctor`, then `--fix` ([When the agent cannot open a file](#when-the-agent-cannot-open-a-file)) |
 | the installer does not trust the gateway's certificate | [A gateway with a private certificate](#a-gateway-with-a-private-certificate) |
+| on Windows, `ssai` stops trusting a gateway that worked before | the gateway's certificate may come from an authority with a P-256 key: [A P-256 certificate authority on Windows](#a-p-256-certificate-authority-on-windows) |
 | a container sandbox run fails | [Container sandbox troubleshooting](#container-sandbox-troubleshooting) |
 | a lost or stolen computer | an administrator revokes that one device with its keys, and you revoke any other key it used: [Undo a provisioning, and lost devices](#undo-a-provisioning-and-lost-devices) |
 
@@ -3234,6 +3235,46 @@ Afterwards:
   Windows does. A certificate that Windows already knows as revoked is still refused. A program that
   insists on the list fails with `CRYPT_E_REVOCATION_OFFLINE`.
 - The installer uses Windows' proxy settings, signing in to a proxy with your Windows account.
+
+### A P-256 certificate authority on Windows
+
+**The idea.** A certificate authority signs with a key, and P-256 is one type of key. Windows stops
+trusting root authorities with a P-256 key on 2027-02-23. `ssai` on Windows trusts what Windows
+trusts, so from that day it can refuse a gateway that worked before. Nothing is wrong with your
+computer or with `ssai`. Only the operator of the gateway can correct it, with a certificate from
+another authority.
+
+| What you see | Why | What to do |
+|---|---|---|
+| on Windows, `ssai` says *presented a certificate this machine does not trust*, and it worked before | the authority may have a P-256 key | do the check below, then send the result to your gateway operator |
+| Chrome or Edge refuses the portal, from 2027-03-15 | these browsers refuse a P-256 authority too | the same |
+| you install the authority again, and `ssai` still refuses the gateway | Windows can refuse the type of the key, whatever you install | stop, and ask your gateway operator for a P-384 authority |
+
+**Example.** Ask the gateway for its certificates. Run this in Git Bash on Windows, or in a terminal on
+Linux or macOS. It needs OpenSSL 3 (`openssl version` shows the version), and it changes nothing:
+
+```console
+$ openssl s_client -connect ai.example.com:443 -servername ai.example.com </dev/null 2>/dev/null | grep -E "^ *([0-9] s|i|a):"
+ 0 s:CN=ai.example.com
+   i:CN=Example Corp Issuing CA
+   a:PKEY: id-ecPublicKey, 256 (bit); sigalg: ecdsa-with-SHA256
+ 1 s:CN=Example Corp Issuing CA
+   i:CN=Example Corp Root
+   a:PKEY: id-ecPublicKey, 256 (bit); sigalg: ecdsa-with-SHA256
+```
+
+How to read it:
+
+- **Certificate 0 is the gateway's own.** Its key can be P-256: that is not the problem.
+- **Certificate 1 and the next ones are the authorities.** `id-ecPublicKey, 256 (bit)` there is a P-256
+  authority. `384 (bit)`, or `rsaEncryption`, is another type of key.
+- **The last `i:` line names the root authority.** A gateway usually does not send the root itself, so
+  this check does not show its key. To see it, open `certmgr.msc`, find that name in **Trusted Root
+  Certification Authorities**, and read **Public key** in its details: `ECC (256 Bits)` is P-256.
+
+If you find a P-256 authority, send the output and the name of the root to your gateway operator, and
+ask for a certificate from a P-384 authority. When the new root is a private one, install it as in
+[A gateway with a private certificate](#a-gateway-with-a-private-certificate).
 
 ### The Windows CLI's signature
 

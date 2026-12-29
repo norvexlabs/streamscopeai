@@ -286,10 +286,15 @@ pub struct TransformState {
     /// closes on `response.completed`, before the upstream's trailing framing
     /// arrives — received the whole answer, so the exchange is not abandoned.
     pub answer_ended: bool,
-    /// The client left while the request waited for its next attempt: the
-    /// one sent before had failed, so no provider holds it, and nothing is
-    /// estimated for it.
+    /// No provider holds the request, so a client leaving now is charged no
+    /// estimate: it waits for its next attempt, the one sent before having
+    /// failed, or for the round after a web substitution's tools, the one before
+    /// having been counted.
     pub left_between_attempts: bool,
+    /// The characters the model wrote in the call under way (text, refusal,
+    /// reasoning, tool arguments): what a client that leaves before the
+    /// provider counts them is charged by.
+    pub output_chars: usize,
     /// The cost is an estimate (`finalize_audit`): the row records no billed
     /// line for it, only `counted_lines`.
     pub cost_estimated: bool,
@@ -347,6 +352,7 @@ impl TransformState {
             client_disconnected: false,
             answer_ended: false,
             left_between_attempts: false,
+            output_chars: 0,
             cost_estimated: false,
             counted_lines: Default::default(),
             earlier_rounds: Usage::default(),
@@ -509,6 +515,7 @@ impl TransformState {
     /// Process a domain event — accumulate usage and timing info.
     pub fn process_event(&mut self, event: &DomainEvent) {
         self.event_count += 1;
+        self.count_output(event);
 
         // A freeform call's end is the closing piece of its arguments.
         let event = event.as_tool_call_delta();
@@ -664,6 +671,26 @@ impl TransformState {
             | DomainEvent::ServerToolResult { .. }
             | DomainEvent::ServerToolError { .. } => {}
         }
+    }
+
+    /// Count the characters the model wrote in this event, whatever becomes of
+    /// them: the record's texts stop at their caps, and a charge must not.
+    fn count_output(&mut self, event: &DomainEvent) {
+        let written = match event {
+            DomainEvent::TextDelta(text) | DomainEvent::RefusalDelta(text) | DomainEvent::ReasoningDelta(text) => text,
+            DomainEvent::ToolCallDelta { arguments_delta, .. } => arguments_delta,
+            _ => return,
+        };
+        self.output_chars = self.output_chars.saturating_add(written.chars().count());
+    }
+
+    /// The provider's round is over and counted; `usage` was moved to the
+    /// rounds before the next one. Until that one is sent, no provider works on
+    /// the request.
+    pub fn round_ended(&mut self) {
+        self.usage = Usage::default();
+        self.output_chars = 0;
+        self.left_between_attempts = true;
     }
 
     /// Add a piece of the answer's text to the record: the first marks the

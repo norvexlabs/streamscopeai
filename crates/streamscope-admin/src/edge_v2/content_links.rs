@@ -36,6 +36,7 @@ use streamscope_core::proxy::fingerprint::{ANSWER_MAX, TurnFingerprints};
 use uuid::Uuid;
 
 use crate::db::tenant::IngestConn;
+use crate::link_ring::closes_a_ring;
 
 /// How far back an answer is quoted, in hours — and how long the fingerprints
 /// are kept.
@@ -348,26 +349,21 @@ async fn decide(conn: &mut IngestConn, opening: &Opening) -> Result<(), sqlx::Er
 /// Link `quoting` — a session opened by quoting `quoted` — to the quoted
 /// turn's session, unless `quoting` is already linked (the one-link index on
 /// the members, which every link writer conflicts on) or the quoted session is
-/// itself linked to `quoting` (a link never closes a cycle). Under a
-/// savepoint, so a refused relation leaves the transaction healthy.
+/// itself linked, through any number of links, to `quoting` (a link never closes
+/// a ring, [`closes_a_ring`]). Under a savepoint, so a refused relation leaves
+/// the transaction healthy.
+///
+/// The check takes no lock: one ingest transaction writes several tenants'
+/// links, so two of them taking a lock for each tenant could wait for each
+/// other. A link another transaction has not committed yet is therefore not
+/// seen, and two writers at the same moment, this one and an expert's or
+/// another ingest's, can still close a ring between them.
 async fn write_link(conn: &mut IngestConn, tenant: Uuid, quoting: Uuid, quoted: &Quoted) -> Result<(), sqlx::Error> {
     let (kind, role, other_role) = match quoted.kind {
         Kind::Argument => ("linkage", "child", "parent"),
         Kind::Answer => ("continuation", "successor", "predecessor"),
     };
-    let cycle: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM cross_session_relation_members up \
-                          JOIN cross_session_relation_members other ON other.relation_id = up.relation_id \
-                                AND other.tenant_id = up.tenant_id AND other.role IN ('parent', 'predecessor') \
-                         WHERE up.tenant_id = $1 AND up.session_id = $2 AND up.role IN ('child', 'successor') \
-                           AND other.session_id = $3)",
-    )
-    .bind(tenant)
-    .bind(quoted.session)
-    .bind(quoting)
-    .fetch_one(&mut *conn)
-    .await?;
-    if cycle {
+    if closes_a_ring(tenant, quoting, quoted.session).fetch_one(&mut *conn).await? {
         return Ok(());
     }
     let anchor = quoted.kind == Kind::Argument;

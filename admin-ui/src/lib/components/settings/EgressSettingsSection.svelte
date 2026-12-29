@@ -1,9 +1,10 @@
 <script lang="ts">
   import { adminApi } from '#lib/api-client.js';
-  import { extractError } from '#lib/api-helpers.js';
+  import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
-  import Skeleton from '#lib/components/Skeleton.svelte';
-  import EmptyState from '#lib/components/EmptyState.svelte';
+  import SaveBar from '#lib/components/forms/SaveBar.svelte';
+  import StoredForm from '#lib/components/forms/StoredForm.svelte';
+  import { useDraft } from '#lib/draft.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
   import { onMount } from 'svelte';
 
@@ -23,9 +24,9 @@
   ];
 
   let loading = $state(true);
+  let loadError = $state('');
   let saving = $state(false);
-  let original = $state<Record<Surface, string> | null>(null);
-  let edit = $state<Record<Surface, string> | null>(null);
+  const draft = useDraft(Object.fromEntries(SURFACES.map((s) => [s.id, ''])) as Record<Surface, string>);
 
   function toText(e: Egress): Record<Surface, string> {
     const out = {} as Record<Surface, string>;
@@ -43,41 +44,26 @@
   async function load() {
     loading = true;
     const { data, error } = await adminApi.GET('/api/v1/admin/global/egress');
-    if (error) {
-      toast.error(extractError(error, 'Failed to load the egress lists'));
-    } else if (data) {
-      original = toText(data);
-      edit = { ...original };
-    }
+    loadError = error ? extractError(error) : '';
+    if (data) draft.seed(toText(data));
     loading = false;
   }
 
   onMount(load);
 
-  let changed = $derived(
-    original && edit
-      ? SURFACES.filter((s) => toList(edit![s.id]).join('\n') !== toList(original![s.id]).join('\n')).map((s) => s.id)
-      : [],
-  );
-
   async function save() {
-    if (!edit || changed.length === 0 || saving) return;
     saving = true;
+    const sent = draft.snapshot();
     const body: components['schemas']['UpdateEgressSettings'] = {};
-    for (const id of changed) body[id] = toList(edit[id]);
+    for (const id of Object.keys(draft.changes()) as Surface[]) body[id] = toList(sent[id]);
     const { data, error } = await adminApi.PATCH('/api/v1/admin/global/egress', { body });
     if (error) {
-      toast.error(extractError(error, 'Failed to save the egress lists'));
+      toast.error('Failed to save the egress lists', { body: extractError(error), code: extractErrorCode(error) ?? undefined });
     } else if (data) {
-      original = toText(data);
-      edit = { ...original };
+      draft.savedChanges(sent, toText(data));
       toast.success('Egress lists saved — gateways apply them within seconds, no restart.');
     }
     saving = false;
-  }
-
-  function discard() {
-    if (original) edit = { ...original };
   }
 </script>
 
@@ -93,29 +79,7 @@
     </p>
   </div>
 
-  {#if loading}
-    <div class="space-y-2">
-      {#each Array(6) as _, i (i)}
-        <Skeleton variant="row" />
-      {/each}
-    </div>
-  {:else if !edit}
-    <EmptyState title="Failed to load the egress lists" body="Try refreshing the page." />
-  {:else}
-    <div class="flex items-center justify-end gap-2">
-      {#if changed.length > 0}
-        <button
-          onclick={discard}
-          class="px-4 py-2 border border-(--border) rounded-lg text-sm text-(--text-secondary) hover:bg-(--bg-elevated) transition-colors"
-        >Discard</button>
-      {/if}
-      <button
-        onclick={save}
-        disabled={changed.length === 0 || saving}
-        class="px-5 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-colors disabled:opacity-50"
-      >{saving ? 'Saving…' : 'Save changes'}</button>
-    </div>
-
+  <StoredForm {loading} error={loadError} onretry={load}>
     <div class="grid gap-4 md:grid-cols-2">
       {#each SURFACES as s (s.id)}
         <div class="card p-4">
@@ -124,7 +88,7 @@
           <textarea
             id={`egress-${s.id}`}
             data-surface={s.id}
-            bind:value={edit[s.id]}
+            bind:value={draft.value[s.id]}
             rows="4"
             spellcheck="false"
             placeholder="No private address"
@@ -133,5 +97,9 @@
         </div>
       {/each}
     </div>
-  {/if}
+
+    {#if draft.dirty}
+      <SaveBar {saving} data-testid="settings-save-bar" ondiscard={() => draft.discard()} onsave={save} />
+    {/if}
+  </StoredForm>
 </div>

@@ -448,7 +448,7 @@ pub(crate) async fn session_askers(conn: &mut Scoped, tenant_id: Uuid) -> Result
 /// itself.
 pub(crate) async fn audited(conn: &mut Scoped, tenant_id: Uuid, expert: Uuid) -> Result<Option<Value>, ApiError> {
     sqlx::query_scalar(
-        "SELECT to_jsonb(e) - ARRAY['memory', 'created_at', 'updated_at'] || jsonb_build_object('question', \
+        "SELECT to_jsonb(e) - ARRAY['created_at', 'updated_at'] || jsonb_build_object('question', \
                 to_jsonb(q) - ARRAY['tenant_id', 'expert_id', 'name', 'updated_at']) \
            FROM agent_experts e JOIN expert_questions q ON q.tenant_id = e.tenant_id AND q.expert_id = e.id \
           WHERE e.tenant_id = $1 AND e.id = $2 AND NOT e.suppressed",

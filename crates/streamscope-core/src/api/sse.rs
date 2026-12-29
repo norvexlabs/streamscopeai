@@ -1603,24 +1603,21 @@ fn parse_responses_event(event: &SseEvent, facts: &mut FrameFacts) -> Vec<Domain
                     return vec![];
                 }
             };
-            let mut events = Vec::with_capacity(2);
-            if let Some(inner) = &completed.response {
-                // Extract error details if present
-                if let Some(error) = &inner.error {
-                    events.push(DomainEvent::Error {
-                        message: error
-                            .message
-                            .clone()
-                            .unwrap_or_else(|| "unknown error".to_string()),
-                        code: error.code.clone(),
-                    });
-                }
-            }
-            events.push(DomainEvent::Done {
-                finish_reason: Some(FinishReason::Error),
-                native_finish_reason: Some("failed".to_string()),
-            });
-            events
+            // The spec's `response.error` is an object or null: a response that
+            // failed is an error whether it says why or not — read as a finish
+            // alone, a client on another protocol is asked to run its calls.
+            let (message, code) =
+                completed.response.and_then(|inner| inner.error).map_or((None, None), |error| (error.message, error.code));
+            vec![
+                DomainEvent::Error {
+                    message: message.unwrap_or_else(|| "the provider failed the response and gave no reason".to_string()),
+                    code,
+                },
+                DomainEvent::Done {
+                    finish_reason: Some(FinishReason::Error),
+                    native_finish_reason: Some("failed".to_string()),
+                },
+            ]
         }
         "response.done" => {
             // Simpler done event without usage
@@ -3265,6 +3262,24 @@ mod tests {
                 assert_eq!(native_finish_reason.as_deref(), Some("failed"));
             }
             other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    /// The spec's `response.error` is an object or null, so a failed response
+    /// may state no error: it is a failure all the same, told as one.
+    #[test]
+    fn a_failed_response_that_states_no_error_is_an_error() {
+        for response in [r#"{"status":"failed","error":null}"#, r#"{"status":"failed"}"#] {
+            let event = SseEvent {
+                event_type: Some("response.failed".to_string()),
+                data: format!(r#"{{"response":{response}}}"#),
+                id: None,
+            };
+            let result = parse_domain_event(&event, ApiVersion::Responses);
+            assert!(
+                matches!(&result[..], [DomainEvent::Error { message, .. }, DomainEvent::Done { finish_reason: Some(FinishReason::Error), .. }] if !message.is_empty()),
+                "{response}: {result:?}"
+            );
         }
     }
 

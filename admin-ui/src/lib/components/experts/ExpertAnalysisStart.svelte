@@ -65,7 +65,7 @@
   );
   const confirmMessage = $derived(
     (again
-      ? `Sessions with activity since ${named} are analyzed again at the next cycle. This spends the Agent workspace's budget. Alerts never get downgraded. A note at the same level, or an issue over the same sessions, is stored again only if the model words it differently. A suggestion may surface sooner.`
+      ? `Sessions with activity since ${named} are analyzed again at the next cycle. This spends the Agent workspace's budget. Alerts never get downgraded. A note at the same level, or an issue over the same sessions, is stored again only if the model words it differently.`
       : isToday
         ? 'Sessions with no new activity from now on are not analyzed. This applies at the next cycle.'
         : `Sessions with no activity since ${named} are not analyzed. This applies at the next cycle.`) + lagNote,

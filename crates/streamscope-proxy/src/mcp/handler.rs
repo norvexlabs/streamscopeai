@@ -683,7 +683,7 @@ fn resolve_addressed_vs(
     let ctx = &ctx.user;
     // A workspace's merged connection is used by that workspace alone, whatever
     // another one's grants say.
-    let foreign = vs.merged.as_ref().is_some_and(|m| m.workspace_id != ctx.workspace_id);
+    let foreign = vs.belongs_to_another(ctx.workspace_id);
     if foreign || !ctx.allows_virtual_server(vs.id) {
         return Err(AppError::Auth(AuthError::WorkspaceMcpAccessDenied {
             workspace_id: ctx.workspace_id,
@@ -768,6 +768,16 @@ fn only_connects(method: &str) -> bool {
 }
 
 impl Identity {
+    /// What an open stream of this caller checks for as long as it is open.
+    fn stream_access(&self, state: &AppState) -> super::stream_access::StreamAccess {
+        super::stream_access::StreamAccess::new(
+            state.tenant_registry.clone(),
+            &self.user,
+            &self.config,
+            self.virtual_server_id,
+        )
+    }
+
     fn new(ctx: TenantRequestCtx, virtual_server_id: Uuid) -> Self {
         Self {
             user_id: ctx.user.user_id,
@@ -1495,6 +1505,7 @@ async fn serve_get_channel(
     let (tx, rx) =
         tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(downstream_capacity);
     let keepalive_secs = crate::settings::proxy_settings().mcp_get_keepalive_secs.max(1);
+    let mut access = identity.stream_access(&state.app);
 
     // Initial preface so curl/etc see headers + a body byte right away.
     // Bounded `try_send` is fine: queue is empty at this point.
@@ -1633,6 +1644,11 @@ async fn serve_get_channel(
                     }
                 }
                 _ = keepalive.tick() => {
+                    if !access.holds() {
+                        let _ = tx.try_send(Ok(bytes::Bytes::from_static(b": access ended\n\n")));
+                        tracing::info!("mcp GET channel: its caller's access has ended; closing stream");
+                        break;
+                    }
                     // Same bounded semantics on keepalive — if we can't even
                     // queue a 16-byte comment, the subscriber is wedged.
                     if tx.try_send(Ok(bytes::Bytes::from_static(b": keepalive\n\n"))).is_err() {
@@ -8054,6 +8070,7 @@ async fn handle_modern_subscriptions_listen(
 
     let keepalive_secs = crate::settings::proxy_settings().mcp_get_keepalive_secs.max(1);
     let shutdown_token = state.mcp.shutdown_token.clone();
+    let mut access = identity.stream_access(&state.app);
     // The listeners feeding this stream, so the keepalive tick can keep them
     // alive. An open subscription makes no requests, so without this the
     // upstream streams behind it would look idle and be reaped out from under
@@ -8088,6 +8105,19 @@ async fn handle_modern_subscriptions_listen(
         let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(keepalive_secs));
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         keepalive.tick().await;
+
+        // § Graceful Closure: when the *server* ends the subscription it SHOULD
+        // answer the long-lived request before closing, so the client can tell a
+        // clean teardown from a dropped connection and decide whether to
+        // reconnect.
+        let close = || {
+            let close = modern::subscription_close(&subscription_id);
+            let frame = format!(
+                "event: message\ndata: {}\n\n",
+                serde_json::to_string(&close).unwrap_or_else(|_| "{}".into())
+            );
+            let _ = tx.try_send(Ok(bytes::Bytes::from(frame.into_bytes())));
+        };
 
         loop {
             tokio::select! {
@@ -8137,7 +8167,13 @@ async fn handle_modern_subscriptions_listen(
                     // on a long-lived stream so intermediaries and client
                     // idle timers do not close a subscription that is merely
                     // quiet. The same tick is what keeps the upstream
-                    // listeners behind this stream from being reaped as idle.
+                    // listeners behind this stream from being reaped as idle, so
+                    // a stream whose access has ended stops before it.
+                    if !access.holds() {
+                        close();
+                        tracing::info!("MCP subscriptions/listen: its caller's access has ended; closing stream");
+                        break;
+                    }
                     for key in &listener_keys {
                         listener_map.touch(key);
                     }
@@ -8146,17 +8182,7 @@ async fn handle_modern_subscriptions_listen(
                     }
                 }
                 _ = shutdown_token.cancelled() => {
-                    // § Graceful Closure: when the *server* ends the
-                    // subscription it SHOULD answer the long-lived request
-                    // before closing, so the client can tell a clean
-                    // teardown from a dropped connection and decide whether
-                    // to reconnect.
-                    let close = modern::subscription_close(&subscription_id);
-                    let frame = format!(
-                        "event: message\ndata: {}\n\n",
-                        serde_json::to_string(&close).unwrap_or_else(|_| "{}".into())
-                    );
-                    let _ = tx.try_send(Ok(bytes::Bytes::from(frame.into_bytes())));
+                    close();
                     tracing::info!("MCP subscriptions/listen: shutdown signalled; closing stream");
                     break;
                 }

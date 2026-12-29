@@ -3,14 +3,14 @@
 //!
 //! Each cycle: fetches recent sessions via direct DB queries, runs each session
 //! through relevant experts (security, compliance, cost, quality, anomaly, tool
-//! policy), and produces three outputs: transform program suggestions (scripts),
-//! per-session alerts (severity + note), and updated expert memory. Experts are
+//! policy), and produces two outputs: alerts (severity + note) and links between
+//! sessions. A cycle keeps nothing of what it read for a later one. Experts are
 //! loaded from seed files and execute via LLM tool calling (`submit_analysis`).
 
 pub(crate) mod analysis;
 pub mod experts;
 pub mod metrics;
-pub(crate) mod suggestion;
+pub(crate) mod session_links;
 
 use std::sync::Arc;
 use std::time::Duration;

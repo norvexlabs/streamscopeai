@@ -341,7 +341,7 @@ you are using or remove the last administrator.
 | Action | Consequence |
 |---|---|
 | **Disable** console access | The account stays disabled until you choose **Enable**, even if single sign-on succeeds. Access lost through group changes returns when the user qualifies again. |
-| **Disable** gateway access | This is a pause. Keys and the access of MCP clients stop within seconds. (A notification stream an MCP client already has open ends when that client closes it.) **Enable** asks whether to sign the person out everywhere first; if not, their MCP clients continue by themselves. The user must reconnect MCP servers because disabling deletes their sign-ins and saved values. |
+| **Disable** gateway access | This is a pause. Keys and the access of MCP clients stop within seconds. (A notification stream an MCP client already has open ends within about 30 seconds.) **Enable** asks whether to sign the person out everywhere first; if not, their MCP clients continue by themselves. The user must reconnect MCP servers because disabling deletes their sign-ins and saved values. |
 | **Edit → No access** | Review the confirmation before saving. This permanently deletes the selected account. Removing gateway access also revokes its keys. |
 
 #### When a password changes
@@ -540,7 +540,7 @@ They can run a web tool even without a direct grant.
 Check [organization settings](#organization-settings) before inviting users. Confirm the public
 addresses, accounting currency and audit retention period. Changes can affect every workspace.
 
-Use [experts](#experts) to review sessions and suggest rules. Use [transforms](#transforms)
+Use [experts](#experts) to review finished sessions. Use [transforms](#transforms)
 to change requests or responses, for example to remove sensitive text. Check the workspace
 profile before changing a shared rule.
 
@@ -1907,7 +1907,10 @@ Requests per minute are capped **per surface**, each with its own field at every
 built-in Web server included) and **A2A**.
 
 Each surface counts only its own requests, so a burst of MCP calls never throttles a member's chat
-and the reverse; tokens per minute and the budgets are shared by every surface. A rate is **per
+and the reverse. The budgets are shared by every surface. Tokens per minute count what LLM requests
+use: chat, and the media requests that are measured in tokens, such as embeddings. An MCP call and an
+A2A request have no token count, so they never move this limit. While the limit is reached, MCP calls are refused too, until
+the minute ends; A2A requests are not. A rate is **per
 surface**, never a combined total: a pool at 60 LLM, 60 MCP and 60 A2A requests a minute lets a
 member's requests on all three together reach 180 a minute.
 
@@ -1981,7 +1984,8 @@ charges an **estimate**, so that budgets still move, and marks the request **Est
 
 | What happened | What is charged |
 |---|---|
-| The client left before the answer began, or before the provider counted anything | the request's text, at about four characters per token, at the model's input price |
+| The client left before the answer began | the request's text, at about four characters per token, at the model's input price |
+| The client left in the middle of an answer | what the provider had counted by then. For the rest, an estimate at about four characters per token: the request's text if it was not counted, and the part of the answer that the model had written |
 | The client left while no provider was working on the request: waiting to retry after a refusal, reading a refusal, or before the request was sent | nothing |
 | A transcription or translation answered as `text`, `srt` or `vtt` (no duration in the answer), or whose client left before the answer | nothing: the request is marked **Unpriced**, and no budget stops it |
 | A speech request whose client left | the characters it asked to speak (counted from the request, not estimated) |
@@ -1990,8 +1994,8 @@ charges an **estimate**, so that budgets still move, and marks the request **Est
 | An image request whose answer counts no image | the number of images it asked for (at most 10) |
 | An embeddings answer with no token count | the input, at about four characters per token |
 
-The estimate counts toward every budget and toward the tokens-per-minute limit. The request's
-token and unit counts stay what the provider counted. A request whose client left is recorded with
+The estimate counts toward every budget. Estimated tokens count toward the tokens-per-minute limit
+too. The request's token and unit counts stay what the provider counted. A request whose client left is recorded with
 status 499 (**Client disconnect**). A model with no price for what was used is still marked
 **Unpriced** instead.
 
@@ -3728,6 +3732,10 @@ gateway doesn't serve are advertised as unavailable.
 Your users never see, and never need, the real agent's address or credential. Clients must send the
 `A2A-Version: 1.0` header; an older-dialect client is refused rather than silently mis-read.
 
+A client can also send `A2A-Extensions`: a list of extension addresses (URIs), separated by commas. Streamscope refuses a
+request whose list holds any other text, and the record of the request lists the addresses. An address can still contain
+words, so this is not a check of the content.
+
 Every call is rate-limited and counted against the workspace budget like any other traffic, and
 lands in the audit trail — see **Audit → A2A** for per-call method, task and conversation ids,
 task state, and the full request/response payloads. A2A calls interleave with LLM and MCP calls
@@ -4707,8 +4715,9 @@ requests.
 
   A refused call gets a clear "blocked by policy" error naming the rule, and is recorded with
   everything else.
-- **Default posture** — the highest-confidence rules ship as **block** rules: reads or writes of
-  credential files (`/etc/passwd`, `/etc/shadow`, SSH / cloud / cluster keys), destructive
+- **Default posture** — the highest-confidence rules ship as **block** rules: a credential
+  file (`/etc/passwd`, `/etc/shadow`, SSH / cloud / cluster keys) that is read, written, moved,
+  copied or deleted, also as one of several files in the same call, destructive
   commands (`rm -rf /`, `mkfs`, `DROP TABLE`), reverse shells, and cloud-metadata / paste-site
   exfiltration. The destructive-commands rule uses the **Destructive command** detector: a
   recursive delete is destructive when one of its targets is `/`, a top-level folder, a system
@@ -4968,8 +4977,8 @@ To find them all, choose **Ask rule** in the **Badges** filter.
 
 ### Experts
 
-**The idea.** An expert reads a session after it is finished. It finds problems, and can suggest changes to rules and transforms. It
-stops nothing: to check a text while a request passes, use the [guardrail](#screen-content). You choose the experts, their model and
+**The idea.** An expert reads a session after it is finished. It finds problems and writes what it found. It changes
+nothing and stops nothing: to check a text while a request passes, use the [guardrail](#screen-content). You choose the experts, their model and
 how often the analysis runs.
 
 **Example.** Enable the cost expert for a workspace and review its findings before making changes.
@@ -4978,15 +4987,15 @@ There are two kinds of expert:
 
 | | It writes findings | It gives a score |
 |---|---|---|
-| What it does | Follows a prompt, writes what it found and suggests changes | Answers one question with a number from 0 to 1 |
+| What it does | Follows a prompt and writes what it found | Answers one question with a number from 0 to 1 |
 | Its model | A large language model (LLM) | A [decision model](#decision-models): small, fast and cheap |
 | Read more | [Choose experts and a model](#choose-experts-and-a-model) | [Experts that give a score](#experts-that-give-a-score) |
 
 The page **Governance → Experts** has three tabs. **Profiles** says which experts read the sessions of a workspace.
 **Definitions** lists every expert, and is where you make one. **Prompts** holds the texts that the first kind uses.
 
-The analysis of sessions starts disabled. Configure a model, then enable the agent under **Settings → Agent** and choose
-how often it runs. Track the results in **Dashboard → Experts**.
+The analysis of sessions starts disabled. Configure a model, then enable the agent under **Settings → Agent**, choose
+how often it runs, and press **Save**. Track the results in **Dashboard → Experts**.
 
 #### Choose experts and a model
 
@@ -5004,7 +5013,7 @@ how often it runs. Track the results in **Dashboard → Experts**.
 | Default | Starts with security, tool policy, cost, compliance, quality, anomaly and session linkage. You can edit the list. **Reset to seed** restores all seven, and adds each expert of yours that reads finished conversations, is on and has a model. It uses the default LLM. |
 | Layered | Adds to Default. You cannot remove experts marked **From Default** here. |
 | Standalone | Uses its own list. As with Layered, **Organization default** uses the default LLM. |
-| Off | Stops conversation analysis for this workspace. The organization-wide tool inventory review continues. To stop an expert everywhere, take it out of every profile that uses it. Then switch it off in **Definitions**. |
+| Off | Stops conversation analysis for this workspace. To stop an expert everywhere, take it out of every profile that uses it. Then switch it off in **Definitions**. |
 
 **When a session is longer than the LLM can read**, the expert reads a selection. It starts with what
 tells most: the last answer, the user's requests, the tool calls a rule refused and the errors the client reported. The
@@ -5016,23 +5025,25 @@ An expert that has a model of its own uses it in every profile. For **quality**,
 a different model from the one under review to reduce bias. This expert checks relevance,
 instructions, format, use of context, consistency across turns and use of tools.
 
-If the model becomes unavailable or loses its grant, analysis pauses. Check the dashboard
+If the model becomes unavailable or loses its grant, analysis pauses. It also pauses when the context window of
+the LLM is too small for a session and the prompts of the experts. Check the dashboard
 notification. Restore access or choose another model. Analysis resumes where it stopped.
 
-#### Review suggestions and prompts
+#### Edit the prompts
 
-Open **Transforms → Suggestions** or **Tool Policy → Suggestions**. Approval activates the version
-you reviewed. Rejection gives the expert feedback. If the proposal changed, approval fails and
-the list reloads. Read it again before approving. Transform suggestions can also refresh automatically.
+An expert judges each session, or each group of sessions, from what it reads there. It keeps nothing for the next one.
+To change what it looks for, edit its prompt in **Definitions**.
 
-Each expert has memory you can edit. The **Prompts** tab lists the text for its inputs and outputs.
+The **Prompts** tab lists the text for what an expert reads and what it reports.
 Saving marks a prompt **Edited** and preserves it across upgrades. **Restore default** replaces
 your text with the supplied version and allows future updates.
 
 #### Control analysis costs
 
 **Pooled analysis** lets compatible experts share a call per session. Anomaly and session linkage
-share calls per group of sessions. Experts take turns and give separate verdicts for every item.
+share calls per group of sessions. A group is the sessions of one key and one
+application that are analyzed together. A session that stands alone is not read by them: an expert of your own that
+must read every session needs the input for one session. Experts take turns and give separate verdicts for every item.
 An expert with a model override shares calls only with experts using that model.
 Turn pooling off on an expert's edit panel to give it a dedicated call. Look for the **Solo** badge.
 
@@ -5042,7 +5053,7 @@ progress first. To change only one workspace, give it a separate profile.
 | Start point | Effect at the next cycle within the run window |
 |---|---|
 | Today | Start now and skip pending sessions. |
-| Earlier date | Analyze sessions active since that date again. This spends the Agent workspace's budget and may produce suggestions sooner. |
+| Earlier date | Analyze sessions active since that date again. This spends the Agent workspace's budget. |
 | Minute after a refused session | Skip the session identified in the notification and all earlier pending sessions. |
 
 Disabled experts keep their position. Repeating analysis never lowers the level of a session.
@@ -5196,7 +5207,7 @@ a match as it is, or `{'drop': True}` to remove it.
 | Return value | Return the whole `ctx`. A script that returns nothing or the wrong type fails |
 
 **When a script fails**, the content goes on without its change. To refuse the content instead, open
-**Configuration → Settings** and choose **Closed** for **Script Fail Mode**. Choose it when a script
+**Configuration → Settings** and choose **Closed** for **Script Fail Mode** on the **Scripts** tab, then **Save**. Choose it when a script
 protects something, such as personal information. The content itself can make a script fail: a very
 long conversation, or text made to slow a script down, can use up its limits. With **Open**, the
 person who sent that content gets it through without the script.
@@ -5225,7 +5236,8 @@ Two protections can still change the result and cause the provider to refuse the
 | You change | What happens |
 |---|---|
 | A switch on its own | It is saved at once. If the gateway refuses, the switch goes back and a message says why |
-| The fields of a card, a checkbox included | Nothing is saved until you press **Save** in that card. **Discard** puts the stored values back |
+| Anything on a tab of **Settings**, a checkbox included | Nothing is saved until you press **Save**, once for the whole tab. A tab of several cards shows a bar with **Save** and **Discard** as soon as you change something. Only what you changed is sent |
+| The fields of a card on another page, a checkbox included | Nothing is saved until you press **Save** in that card. **Discard** puts the stored values back |
 
 If you open another tab or page before you save, the console asks if you want to discard your changes. If the console
 cannot read the stored settings, it shows no fields: press **Try again**. The tabs of a workspace save in the same way.
@@ -6438,8 +6450,8 @@ run a command, the call is removed from the answer, and the person sees which ru
 | What the client does | **No sandbox** | **In a sandbox** |
 |---|---|---|
 | Read, list and search files; web search and web pages; sub-agents | Allowed | Allowed |
-| Read or write credential files, reach cloud metadata, open a reverse shell, use paste sites | Blocked | Blocked |
-| Create, edit, delete or move a file | Blocked | Allowed |
+| Read, write, move, copy or delete credential files, reach cloud metadata, open a reverse shell, use paste sites | Blocked | Blocked |
+| Create, edit, delete, move or copy a file | Blocked | Allowed |
 | Run a command, install a package | Blocked | Allowed, except the lines below |
 | `sudo`, services, scheduled tasks, network scanners | Blocked | Blocked |
 | `git push`, or a commit through a GitHub or GitLab server; `git reset --hard`, `git clean -f` | Blocked | Blocked |
@@ -6652,9 +6664,9 @@ Portal pages use `/portal/t/acme/`.
 | Governance | Workspaces | `/workspaces` | Members/roles, provider+MCP+A2A allowlists, limits/budgets, OIDC, tool profile |
 | Governance | Keys | `/users` | Unified key inventory — user gateway keys + service-account automation keys, filterable by status/type/owner/workspace |
 | Governance | Guardrail | `/guardrail` | Detectors that read texts as they pass, and the profiles that use them |
-| Governance | Tool Policy | `/policy` | Tool risk rules, profiles, field profiles, suggestions |
-| Governance | Transforms | `/transforms` | Python request and response scripts, expert suggestions |
-| Governance | Experts | `/experts` | Expert definitions, prompts, memory, agent control |
+| Governance | Tool Policy | `/policy` | Tool risk rules, profiles, field profiles |
+| Governance | Transforms | `/transforms` | Python request and response scripts |
+| Governance | Experts | `/experts` | Expert definitions, prompts, agent control |
 | Governance | Portal & clients | `/client-access` | Per workspace: the clients the portal and CLI offer; what the developers' sandbox may reach |
 | Governance | Destinations | `/destinations` | Destination lists the sandbox and the Web tool attach as allow or block |
 | Governance | Skills & local MCP | `/skills` | Per workspace: the skills and local MCP servers developers' tools may run with; the skill library; what is blocked |

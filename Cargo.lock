@@ -4596,7 +4596,6 @@ dependencies = [
  "chrono",
  "hkdf",
  "jsonwebtoken",
- "p256",
  "p384",
  "proptest",
  "rand 0.10.5",

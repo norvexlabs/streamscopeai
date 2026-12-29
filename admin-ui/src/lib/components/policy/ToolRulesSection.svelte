@@ -538,7 +538,7 @@
   <div class="py-2 space-y-3 text-sm">
     <p>Restore every builtin rule from the shipped seed and clear the <em>deleted builtins</em> list for this tenant.</p>
     <ul class="list-disc pl-5 text-(--text-secondary) space-y-1 text-xs">
-      <li>Custom rules (created by you or approved from suggestions) are preserved.</li>
+      <li>Custom rules (created by you) are preserved.</li>
       <li>Any edits you've made to a builtin rule will be overwritten with the shipped version.</li>
       <li>Any builtin rules you previously deleted will reappear.</li>
     </ul>

@@ -235,6 +235,7 @@ mod tests {
                 mcp_user_credentials: vec![],
                 mcp_user_inputs: vec![],
                 mcp_revoked_jtis: vec![],
+                active_user_ids: Some(vec![uuid::Uuid::nil()]),
                 mcp_jwks: vec![],
                 a2a_agents: vec![],
                 tenant_slug: String::new(),

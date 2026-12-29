@@ -1442,54 +1442,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/admin/experts/field-profile-suggestions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_field_profile_suggestions"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/experts/field-profile-suggestions/{id}/actions/approve": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["approve_field_profile_suggestion"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/experts/field-profile-suggestions/{id}/actions/reject": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["reject_field_profile_suggestion"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/admin/experts/found": {
         parameters: {
             query?: never;
@@ -1570,54 +1522,6 @@ export interface paths {
         patch: operations["update_expert_settings"];
         trace?: never;
     };
-    "/api/v1/admin/experts/tool-rule-suggestions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_tool_rule_suggestions"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/experts/tool-rule-suggestions/{id}/actions/approve": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["approve_tool_rule_suggestion"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/experts/tool-rule-suggestions/{id}/actions/reject": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["reject_tool_rule_suggestion"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/admin/experts/{id}": {
         parameters: {
             query?: never;
@@ -1632,22 +1536,6 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["update_expert"];
-        trace?: never;
-    };
-    "/api/v1/admin/experts/{id}/memory": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["get_expert_memory"];
-        put: operations["update_expert_memory"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
         trace?: never;
     };
     "/api/v1/admin/export/deliveries": {
@@ -4742,54 +4630,6 @@ export interface paths {
         patch: operations["update_program"];
         trace?: never;
     };
-    "/api/v1/admin/transforms/suggestions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_suggestions"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/transforms/suggestions/{id}/actions/approve": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["approve_suggestion"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/transforms/suggestions/{id}/actions/reject": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["reject_suggestion"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/admin/upstream-models/{model_id}/preset-parameters": {
         parameters: {
             query?: never;
@@ -7391,9 +7231,10 @@ export interface components {
             text?: string | null;
         };
         /**
-         * @description `a2a_audit.transform_diff` — what the gateway did to an agent call.
+         * @description `a2a_audit.transform_diff` — what the gateway did to an agent call, and the
+         *     extensions the call asked for.
          *
-         *     Both lists, because both phases can fire on one call: a rule may rewrite the
+         *     Both lists of findings, because both phases can fire on one call: a rule may rewrite the
          *     outbound message *and* another rewrite the reply, and an operator looking at a
          *     modified call has to see both.
          */
@@ -7404,6 +7245,11 @@ export interface components {
              */
             guardrail_steps?: components["schemas"]["GuardrailStepDiff"][];
             policy_findings?: components["schemas"]["A2aPolicyFinding"][];
+            /**
+             * @description The URIs of the extensions the client asked the agent for, in its
+             *     `A2A-Extensions` header.
+             */
+            requested_extensions?: string[];
         };
         AcceptInviteRequest: {
             email: string;
@@ -8135,8 +7981,6 @@ export interface components {
             interval_secs: number;
             last_cycle_at?: string | null;
             model: string;
-            /** Format: int64 */
-            pending_suggestions: number;
         };
         /**
          * @description Sessions one expert found something in once they were over, each counted once,
@@ -8658,26 +8502,6 @@ export interface components {
              * @description The profile the review showed (`profile_id` of the request). When the
              *     workspace is on another one by now, nothing is written: the approval
              *     would reach workspaces nobody reviewed.
-             */
-            profile_id?: string | null;
-        };
-        /**
-         * @description The content a reviewer approves: the suggestion's `content_hash` as the
-         *     list showed it. Required on every approve body — an agent re-proposal
-         *     rewrites a pending row in place, so the hash is what ties the installed
-         *     content to the content that was reviewed.
-         */
-        ApproveSuggestionRequest: {
-            /** @description `content_hash` of the suggestion as the reviewer saw it. */
-            content_hash: string;
-        };
-        ApproveToolRuleSuggestionRequest: {
-            /** @description `content_hash` of the suggestion as the reviewer saw it. */
-            content_hash: string;
-            /**
-             * Format: uuid
-             * @description The tool profile the promoted rule lands in. Omit (or `null`) to use
-             *     the tenant default profile.
              */
             profile_id?: string | null;
         };
@@ -15204,7 +15028,6 @@ export interface components {
             color?: string | null;
             description?: string | null;
             enabled: boolean;
-            has_memory: boolean;
             /** Format: uuid */
             id: string;
             input_types: string[];
@@ -15215,7 +15038,6 @@ export interface components {
             prompt_snippets?: string[] | null;
             /** Format: int64 */
             sessions_analyzed: number;
-            suggestion_counts: components["schemas"]["SuggestionCounts"];
         };
         ExpertDashboardResponse: {
             active_experts: number;
@@ -15224,11 +15046,6 @@ export interface components {
             found: components["schemas"]["FindingCounts"];
             /** @description The sessions each of `found`'s figures counts. */
             found_drill_downs: components["schemas"]["FindingDrillDowns"];
-            /** Format: int64 */
-            pending_suggestions: number;
-            /** Format: int64 */
-            pending_tool_rule_suggestions: number;
-            recent_suggestions: components["schemas"]["RecentSuggestion"][];
             /** Format: int64 */
             total_sessions_analyzed: number;
         };
@@ -15244,9 +15061,6 @@ export interface components {
              *     UI's "Reset to seed" affordance; no longer implies read-only.
              */
             is_default: boolean;
-        };
-        ExpertMemoryResponse: {
-            memory: string;
         };
         /** @description What an expert asks. */
         ExpertQuestion: {
@@ -15294,7 +15108,6 @@ export interface components {
             created_at: string;
             description?: string | null;
             enabled: boolean;
-            has_memory: boolean;
             /** Format: uuid */
             id: string;
             input_types: string[];
@@ -15711,40 +15524,6 @@ export interface components {
              *     Use this when the client emits a different name than the canonical:
              *     `field: "path"`, `wire_field: "target_file"` for Cursor, etc.
              */
-            wire_field?: string | null;
-        };
-        /**
-         * @description A pending/reviewed field-profile suggestion proposed by the agent. Displayed
-         *     read-only; on approval the row is registered in `tool_field_profiles`.
-         */
-        FieldProfileSuggestionResponse: {
-            app_filter?: string | null;
-            /**
-             * @description Hash of every field an approval installs; send it back on approve so
-             *     the approval installs exactly what was reviewed.
-             */
-            content_hash: string;
-            /** Format: date-time */
-            created_at: string;
-            description?: string | null;
-            expert_axis: string;
-            field: string;
-            /** Format: uuid */
-            id: string;
-            mcp_server?: string | null;
-            normalizer: string;
-            /** Format: int32 */
-            priority: number;
-            proposed_profile_id?: string | null;
-            rationale: string;
-            /** Format: date-time */
-            reviewed_at?: string | null;
-            server_type?: string | null;
-            source?: string | null;
-            source_sessions?: string[] | null;
-            status: string;
-            tool_id: string;
-            tool_pattern: string;
             wire_field?: string | null;
         };
         /**
@@ -16505,14 +16284,14 @@ export interface components {
         /**
          * @description One public key in the set published at `jwks_uri`.
          *
-         *     Only the shape we actually publish: an EC verification key, P-384 or P-256. Every field is
+         *     Only the shape we actually publish: an EC P-384 verification key. Every field is
          *     mandatory on the wire because every field is one a verifier needs to select
          *     and use the key, so `Option` would only describe documents we never emit.
          */
         JsonWebKey: {
-            /** @description `ES384` or `ES256`: the one algorithm this key verifies. */
+            /** @description The one algorithm this key verifies. Always `ES384`. */
             alg: string;
-            /** @description Curve: `P-384` for an `ES384` key, `P-256` for an `ES256` one. */
+            /** @description Curve. Always `P-384`. */
             crv: string;
             /**
              * @description Matches the `kid` header of the tokens this key verifies, so a client
@@ -20015,54 +19794,6 @@ export interface components {
          * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
          *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
          */
-        OffsetPage_FieldProfileSuggestionResponse: {
-            has_more: boolean;
-            items: {
-                app_filter?: string | null;
-                /**
-                 * @description Hash of every field an approval installs; send it back on approve so
-                 *     the approval installs exactly what was reviewed.
-                 */
-                content_hash: string;
-                /** Format: date-time */
-                created_at: string;
-                description?: string | null;
-                expert_axis: string;
-                field: string;
-                /** Format: uuid */
-                id: string;
-                mcp_server?: string | null;
-                normalizer: string;
-                /** Format: int32 */
-                priority: number;
-                proposed_profile_id?: string | null;
-                rationale: string;
-                /** Format: date-time */
-                reviewed_at?: string | null;
-                server_type?: string | null;
-                source?: string | null;
-                source_sessions?: string[] | null;
-                status: string;
-                tool_id: string;
-                tool_pattern: string;
-                wire_field?: string | null;
-            }[];
-            /** Format: int64 */
-            limit: number;
-            /** Format: int64 */
-            offset: number;
-            /**
-             * @description `true` when a text search stopped at its scan budget before it could
-             *     fill the page: more matches may exist past what was scanned, and
-             *     `has_more` says nothing about them — narrow the window or the term.
-             *     Always `false` for a list without a search.
-             */
-            scan_cut: boolean;
-        };
-        /**
-         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
-         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
-         */
         OffsetPage_Finding: {
             has_more: boolean;
             items: {
@@ -21285,52 +21016,6 @@ export interface components {
          * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
          *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
          */
-        OffsetPage_SuggestionResponse: {
-            has_more: boolean;
-            items: {
-                /**
-                 * @description Hash of every field an approval installs; send it back on approve so
-                 *     the approval installs exactly what was reviewed.
-                 */
-                content_hash: string;
-                /** Format: date-time */
-                created_at: string;
-                expert_axis: string;
-                /** Format: uuid */
-                id: string;
-                /** Format: uuid */
-                program_id?: string | null;
-                proposed_app_filter?: string | null;
-                /** @description `span` = per-match `def transform(m)`; `None`/`full` = whole-scope `def transform(ctx)`. */
-                proposed_match_mode?: string | null;
-                proposed_model_filter?: string | null;
-                proposed_phase: string;
-                proposed_scope: string;
-                proposed_source: string;
-                /** @description Optional fast-find / span-finder regex carried onto the promoted program. */
-                proposed_trigger_regex?: string | null;
-                rationale: string;
-                /** Format: date-time */
-                reviewed_at?: string | null;
-                status: string;
-                title: string;
-            }[];
-            /** Format: int64 */
-            limit: number;
-            /** Format: int64 */
-            offset: number;
-            /**
-             * @description `true` when a text search stopped at its scan budget before it could
-             *     fill the page: more matches may exist past what was scanned, and
-             *     `has_more` says nothing about them — narrow the window or the term.
-             *     Always `false` for a list without a search.
-             */
-            scan_cut: boolean;
-        };
-        /**
-         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
-         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
-         */
         OffsetPage_ToolCallRow: {
             has_more: boolean;
             items: (({
@@ -21695,70 +21380,6 @@ export interface components {
                  */
                 tool_count_window: number;
             })[];
-            /** Format: int64 */
-            limit: number;
-            /** Format: int64 */
-            offset: number;
-            /**
-             * @description `true` when a text search stopped at its scan budget before it could
-             *     fill the page: more matches may exist past what was scanned, and
-             *     `has_more` says nothing about them — narrow the window or the term.
-             *     Always `false` for a list without a search.
-             */
-            scan_cut: boolean;
-        };
-        /**
-         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
-         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
-         */
-        OffsetPage_ToolRuleSuggestionResponse: {
-            has_more: boolean;
-            items: {
-                /** @description The rule's action, read as stored (see `match_conditions`). */
-                action: components["schemas"]["RuleAction"];
-                app_filter?: string | null;
-                /**
-                 * @description Hash of every field an approval installs; send it back on approve so
-                 *     the approval installs exactly what was reviewed.
-                 */
-                content_hash: string;
-                /** Format: date-time */
-                created_at: string;
-                description?: string | null;
-                expert_axis: string;
-                /**
-                 * @description External security-framework entries the agent cited when proposing
-                 *     this rule (e.g. `["OWASP-LLM01", "CWE-78"]`). Populated only when the
-                 *     expert consumed the framework knowledge pack. Display-only.
-                 */
-                framework_refs?: string[] | null;
-                /** Format: uuid */
-                id: string;
-                /**
-                 * @description AND-of-conditions the rule would match, so the UI renders the rule
-                 *     preview without a second query. Read as stored, so a list never fails
-                 *     over one row: the spec states the shape an agent writes.
-                 */
-                match_conditions: components["schemas"]["MatchCondition"][];
-                mcp_server_filter?: string | null;
-                model_filter?: string | null;
-                phase: string;
-                /** Format: int32 */
-                priority: number;
-                /**
-                 * @description Agent-minted stable rule identifier (e.g. `ASI06-01`), carried onto
-                 *     the rule an approval creates.
-                 */
-                proposed_rule_id: string;
-                rationale: string;
-                /** Format: date-time */
-                reviewed_at?: string | null;
-                risk: string;
-                scope: string;
-                source_sessions?: string[] | null;
-                status: string;
-                title: string;
-            }[];
             /** Format: int64 */
             limit: number;
             /** Format: int64 */
@@ -23670,7 +23291,7 @@ export interface components {
              *     (and user-edited builtins) set this false so seeds don't overwrite them.
              */
             is_builtin?: boolean;
-            /** @description Stable key used in expert `prompt_snippets` arrays (e.g. `memory`, `session`). */
+            /** @description Stable key used in expert `prompt_snippets` arrays (e.g. `session`, `alert`). */
             key: string;
             /** @description Human-readable label shown in the admin UI. */
             label: string;
@@ -23700,14 +23321,6 @@ export interface components {
              *     `aud` claim.
              */
             resource: string;
-            /**
-             * @description We sign access tokens for this resource with ES384, and an ES256 token
-             *     under the P-256 key also verifies: both are listed, the signing one
-             *     first. A
-             *     holder that wants to verify one locally fetches the authorization
-             *     server's `jwks_uri` and selects the key by the token's `kid`.
-             */
-            resource_signing_alg_values_supported: string[];
             /**
              * @description Every scope a client may request for this resource. A client following
              *     least privilege picks the narrowest entry that covers what it intends to
@@ -23936,8 +23549,6 @@ export interface components {
             security_audit_deleted: number;
             /** Format: int64 */
             sessions_deleted: number;
-            /** Format: int64 */
-            suggestions_deleted: number;
             /** Format: int64 */
             system_prompts_deleted: number;
             /** Format: int64 */
@@ -24211,15 +23822,6 @@ export interface components {
          * @enum {string}
          */
         ReasoningControl: "client" | "gateway" | "none";
-        RecentSuggestion: {
-            /** Format: date-time */
-            created_at: string;
-            expert_axis: string;
-            /** Format: uuid */
-            id: string;
-            status: string;
-            title: string;
-        };
         /** @description `{ "kind": <RecordKind>, "body": <the record> }` — the body is the proxy's audit / MCP / A2A / web audit record, MCP SSE event row or rotated MCP credential */
         Record: Record<string, never>;
         /**
@@ -26269,42 +25871,6 @@ export interface components {
              */
             stripped: boolean;
         };
-        SuggestionCounts: {
-            /** Format: int64 */
-            implemented: number;
-            /** Format: int64 */
-            pending: number;
-            /** Format: int64 */
-            rejected: number;
-        };
-        SuggestionResponse: {
-            /**
-             * @description Hash of every field an approval installs; send it back on approve so
-             *     the approval installs exactly what was reviewed.
-             */
-            content_hash: string;
-            /** Format: date-time */
-            created_at: string;
-            expert_axis: string;
-            /** Format: uuid */
-            id: string;
-            /** Format: uuid */
-            program_id?: string | null;
-            proposed_app_filter?: string | null;
-            /** @description `span` = per-match `def transform(m)`; `None`/`full` = whole-scope `def transform(ctx)`. */
-            proposed_match_mode?: string | null;
-            proposed_model_filter?: string | null;
-            proposed_phase: string;
-            proposed_scope: string;
-            proposed_source: string;
-            /** @description Optional fast-find / span-finder regex carried onto the promoted program. */
-            proposed_trigger_regex?: string | null;
-            rationale: string;
-            /** Format: date-time */
-            reviewed_at?: string | null;
-            status: string;
-            title: string;
-        };
         SyncNowResponse: {
             /** Format: int32 */
             added: number;
@@ -27574,52 +27140,6 @@ export interface components {
              */
             tool_count_window: number;
         };
-        ToolRuleSuggestionResponse: {
-            /** @description The rule's action, read as stored (see `match_conditions`). */
-            action: components["schemas"]["RuleAction"];
-            app_filter?: string | null;
-            /**
-             * @description Hash of every field an approval installs; send it back on approve so
-             *     the approval installs exactly what was reviewed.
-             */
-            content_hash: string;
-            /** Format: date-time */
-            created_at: string;
-            description?: string | null;
-            expert_axis: string;
-            /**
-             * @description External security-framework entries the agent cited when proposing
-             *     this rule (e.g. `["OWASP-LLM01", "CWE-78"]`). Populated only when the
-             *     expert consumed the framework knowledge pack. Display-only.
-             */
-            framework_refs?: string[] | null;
-            /** Format: uuid */
-            id: string;
-            /**
-             * @description AND-of-conditions the rule would match, so the UI renders the rule
-             *     preview without a second query. Read as stored, so a list never fails
-             *     over one row: the spec states the shape an agent writes.
-             */
-            match_conditions: components["schemas"]["MatchCondition"][];
-            mcp_server_filter?: string | null;
-            model_filter?: string | null;
-            phase: string;
-            /** Format: int32 */
-            priority: number;
-            /**
-             * @description Agent-minted stable rule identifier (e.g. `ASI06-01`), carried onto
-             *     the rule an approval creates.
-             */
-            proposed_rule_id: string;
-            rationale: string;
-            /** Format: date-time */
-            reviewed_at?: string | null;
-            risk: string;
-            scope: string;
-            source_sessions?: string[] | null;
-            status: string;
-            title: string;
-        };
         /**
          * @description The `view` a tool-rule list can ask for.
          * @enum {string}
@@ -27943,7 +27463,6 @@ export interface components {
                 created_at: string;
                 description?: string | null;
                 enabled: boolean;
-                has_memory: boolean;
                 /** Format: uuid */
                 id: string;
                 input_types: string[];
@@ -28654,7 +28173,7 @@ export interface components {
                  *     (and user-edited builtins) set this false so seeds don't overwrite them.
                  */
                 is_builtin?: boolean;
-                /** @description Stable key used in expert `prompt_snippets` arrays (e.g. `memory`, `session`). */
+                /** @description Stable key used in expert `prompt_snippets` arrays (e.g. `session`, `alert`). */
                 key: string;
                 /** @description Human-readable label shown in the admin UI. */
                 label: string;
@@ -29778,9 +29297,6 @@ export interface components {
         };
         UpdateMemberRequest: {
             role: string;
-        };
-        UpdateMemoryRequest: {
-            memory: string;
         };
         UpdateModelRequest: {
             /**
@@ -33464,7 +32980,7 @@ export interface operations {
                 /**
                  * @description One app id, exactly — a dashboard's per-app figure; `_none` for the
                  *     requests no client was detected on (a client sending `X-App-Id: _none`
-                 *     is counted with them in the usage breakdown, and not listed here).
+                 *     named none: its referer, its user agent or its prompt decides).
                  */
                 app?: string;
                 finish_reason?: string;
@@ -37159,171 +36675,6 @@ export interface operations {
             };
         };
     };
-    list_field_profile_suggestions: {
-        parameters: {
-            query?: {
-                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
-                limit?: number;
-                /** @description Number of items to skip from the beginning. Default 0. */
-                offset?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Paginated list of field profile suggestions */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OffsetPage_FieldProfileSuggestionResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    approve_field_profile_suggestion: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Field profile suggestion ID */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ApproveSuggestionRequest"];
-            };
-        };
-        responses: {
-            /** @description Suggestion approved; the field profile is registered */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description The proposed profile is invalid */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Suggestion not found or not pending */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description The suggestion changed since it was reviewed (`suggestion_changed`), or the field profile id already exists */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    reject_field_profile_suggestion: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Field profile suggestion ID */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Suggestion rejected */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Suggestion not found or not pending */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
     list_found_by_experts: {
         parameters: {
             query?: {
@@ -37636,171 +36987,6 @@ export interface operations {
             };
         };
     };
-    list_tool_rule_suggestions: {
-        parameters: {
-            query?: {
-                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
-                limit?: number;
-                /** @description Number of items to skip from the beginning. Default 0. */
-                offset?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Paginated list of tool rule suggestions */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OffsetPage_ToolRuleSuggestionResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    approve_tool_rule_suggestion: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Tool rule suggestion ID */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ApproveToolRuleSuggestionRequest"];
-            };
-        };
-        responses: {
-            /** @description Suggestion approved; the rule is active */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description The proposed rule is invalid */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Suggestion not found or not pending */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description The suggestion changed since it was reviewed (`suggestion_changed`), or a rule with the proposed id already exists */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    reject_tool_rule_suggestion: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Tool rule suggestion ID */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Suggestion rejected */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Suggestion not found or not pending */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
     delete_expert: {
         parameters: {
             query?: never;
@@ -37914,110 +37100,6 @@ export interface operations {
             };
             /** @description A profile uses it, which the message names (`expert_in_use`) */
             409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    get_expert_memory: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Expert ID */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Expert memory content */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ExpertMemoryResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Expert not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    update_expert_memory: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Expert ID */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["UpdateMemoryRequest"];
-            };
-        };
-        responses: {
-            /** @description Expert memory updated */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["StatusMessageResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Expert not found */
-            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -50731,171 +49813,6 @@ export interface operations {
             };
             /** @description Another program has that name */
             409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    list_suggestions: {
-        parameters: {
-            query?: {
-                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
-                limit?: number;
-                /** @description Number of items to skip from the beginning. Default 0. */
-                offset?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Paginated list of transform suggestions */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OffsetPage_SuggestionResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    approve_suggestion: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Suggestion ID */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ApproveSuggestionRequest"];
-            };
-        };
-        responses: {
-            /** @description Suggestion approved; `impact.program_id` names the program it created */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description The proposed program is invalid */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Suggestion not found or not pending */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description The suggestion changed since it was reviewed (`suggestion_changed`), or a program with its title already exists */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    reject_suggestion: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Suggestion ID */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Suggestion rejected */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Suggestion not found or not pending */
-            404: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -75,8 +75,8 @@ pub fn upstream_matches_sql(idx: u32) -> String {
 }
 
 /// The exact App filter's value, and the usage breakdown's key, for the
-/// requests no client was detected on (no app id).
-pub const NO_APP: &str = "_none";
+/// requests no client was detected on (no app id): no request is recorded under it.
+pub const NO_APP: &str = streamscope_core::middleware::attribution::NO_APP;
 
 /// How many binds [`upstream_matches_sql`] reads: the pattern, then the text
 /// ([`text_match_binds`]).

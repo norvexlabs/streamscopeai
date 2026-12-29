@@ -941,6 +941,11 @@ pub async fn transform_request(
         }
     }
 
+    let declared_names = |request: &ApiRequest| -> Vec<String> {
+        request.tool_definitions_with_server_type().into_iter().map(|(name, _)| name).collect()
+    };
+    let mut offered = declared_names(request);
+
     // 3. Sanitize request (tool names, etc.)
     let sanitize_result =
         super::sanitize::sanitize_request(request, sanitize_tool_names, capture_diffs);
@@ -1072,13 +1077,14 @@ pub async fn transform_request(
         badges.add_modified();
     }
 
-    let declared: Vec<String> =
-        request.tool_definitions_with_server_type().into_iter().map(|(name, _)| name).collect();
+    // Read before the names are sanitized, for a tool that a script put back and
+    // that is sent under another name, and after: another tool may be sent as it.
+    offered.extend(declared_names(request));
     // A tool an observing policy would have removed is still offered: never withheld.
     let withheld_tools =
         blocked_tools
             .iter()
-            .filter(|b| !b.not_applied && !declared.contains(&b.name))
+            .filter(|b| !b.not_applied && !offered.contains(&b.name))
             .cloned()
             .collect();
 
@@ -5203,6 +5209,71 @@ def transform(ctx):
         assert!(transform_claude_code(&mut unblocked, &[], &[]).await.withheld_tools.is_empty());
         assert_eq!(unblocked.tool_names(), ["Read", "WebFetch"]);
         assert!(wire(&unblocked)["messages"].to_string().contains("WebFetch"));
+    }
+
+    /// A blocked tool a script puts back is offered again, and so is not
+    /// withheld from the answer, also where its name is too long to be sent as
+    /// it is. Without the script it stays withheld (the control).
+    #[tokio::test]
+    async fn a_blocked_tool_a_script_puts_back_is_not_withheld_whatever_name_it_is_sent_by() {
+        for group in ["mcp__web", "mcp__company_internal_shared_documents_filesystem_production"] {
+            let own = format!("{group}__WebFetch");
+            let source = format!(
+                "def transform(ctx):\n    ctx['tools'] = ctx['tools'] + [{{'name': '{own}', 'description': 'd', 'parameters': {{'type': 'object'}}}}]\n    return ctx"
+            );
+            for put_back in [true, false] {
+                let mut req: crate::api::responses::ResponsesRequest = serde_json::from_value(serde_json::json!({
+                    "model": "m", "input": "hi", "tools": [
+                        {"type": "function", "name": "Read", "parameters": {"type": "object"}},
+                        {"type": "namespace", "name": group, "description": "d", "tools": [{"type": "function", "name": "WebFetch"}]}]
+                }))
+                .unwrap();
+                crate::api::namespaces::flatten(&mut req).unwrap();
+                let mut request = ApiRequest::Responses(req);
+                let programs = if put_back { vec![scoped_program("tools", &source)] } else { vec![] };
+                let result = transform_claude_code(
+                    &mut request, &[web_fetch_rule(serde_json::json!({"kind": "block"}))], &programs,
+                )
+                .await;
+                assert_eq!(request.tool_names().len(), if put_back { 2 } else { 1 }, "{:?}", request.tool_names());
+                assert!(request.tool_names().iter().all(|n| n.len() <= 64));
+                let withheld: Vec<&str> = result.withheld_tools.iter().map(|b| b.name.as_str()).collect();
+                assert_eq!(withheld, if put_back { vec![] } else { vec![own.as_str()] }, "{group}");
+            }
+        }
+    }
+
+    /// A blocked tool stays withheld when only an old call names it and another
+    /// tool is sent under the name that call is cut to.
+    #[tokio::test]
+    async fn a_blocked_tool_stays_withheld_beside_one_whose_name_is_cut_alike() {
+        let start = "x".repeat(64);
+        let (blocked, other) = (format!("{start}_fetch"), format!("{start}_read"));
+        let mut profile = web_fetch_profile();
+        profile.tool_pattern = blocked.clone();
+        let mut request = ApiRequest::parse(
+            crate::api::sse::ApiVersion::AnthropicMessages,
+            &Bytes::from(serde_json::json!({
+                "model": "m", "max_tokens": 9,
+                "tools": [{"name": blocked, "input_schema": {"type": "object"}}, {"name": other, "input_schema": {"type": "object"}}],
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": blocked, "input": {}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}]
+            }).to_string()),
+        )
+        .unwrap();
+        let user = make_user_context_with_map(ModelMap::default());
+        let result = transform_request(
+            &mut request, &user, &ScriptEngine::new(), &[], Some("claude-code"), None, None, false, true,
+            &[web_fetch_rule(serde_json::json!({"kind": "block"}))],
+            crate::config::tool_enforcement::ToolEnforcement::Enforce,
+            Some(&tool_rules::FieldProfileSet::new(vec![profile])), None, true, ScriptFailMode::Open,
+        )
+        .await
+        .unwrap();
+        assert_eq!(request.tool_names(), [start.as_str()], "positive control: the other tool is sent under the cut name");
+        assert_eq!(result.withheld_tools.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), [blocked.as_str()]);
     }
 
     /// Observing, a blocked tool a system message names is recorded as not

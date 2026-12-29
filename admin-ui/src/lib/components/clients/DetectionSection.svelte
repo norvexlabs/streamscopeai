@@ -202,12 +202,12 @@
 </script>
 
 <div class="card">
-  <div class="flex items-center justify-between px-6 py-4 border-b border-(--border)">
+  <div class="flex items-center justify-between gap-4 px-6 py-4 border-b border-(--border)">
     <div>
       <h3 class="text-sm font-semibold text-(--text-primary)">App Registry</h3>
       <p class="text-xs text-(--text-secondary) mt-0.5">An app is named by the client's X-App-Id header, then its Referer, then its User-Agent; a system prompt pattern is tried only when none of those matched. Saved patterns name new traffic; past traffic keeps its app.</p>
     </div>
-    <div class="flex items-center gap-2">
+    <div class="flex items-center gap-2 shrink-0">
       <FormError message={appSaveError} />
       {#if appRegistrySaved}
         <span class="text-xs text-(--success)">Saved</span>
@@ -292,8 +292,9 @@
           </div>
         </div>
       {:else}
-        <div class="px-6 py-3 flex items-center justify-between">
-          <div class="flex items-center gap-2 min-w-0">
+        <div class="px-6 py-3 flex items-center justify-between gap-4">
+          <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
             <span class="text-sm font-medium text-(--text-primary)">{app.name}</span>
             <span class="text-xs text-(--text-secondary) font-mono">{app.id}</span>
             {#if app.builtin}
@@ -311,10 +312,11 @@
               <span class="font-mono text-[10px] text-(--text-secondary) truncate max-w-50" title="Prompt: {app.prompt_patterns.join(' | ')}">Prompt: {app.prompt_patterns.join(' | ')}</span>
             {/if}
           </div>
+          {#if app.description}
+            <p class="text-xs text-(--text-secondary) mt-0.5">{app.description}</p>
+          {/if}
+          </div>
           <div class="flex items-center gap-3 shrink-0">
-            {#if app.description}
-              <span class="text-xs text-(--text-secondary)">{app.description}</span>
-            {/if}
             <button onclick={() => startEditApp(app)} class="text-xs text-(--accent) hover:underline">Edit</button>
             <button onclick={() => removeApp(app.id)} disabled={appSaving} class="text-xs text-(--error) hover:underline disabled:opacity-50">Remove</button>
           </div>

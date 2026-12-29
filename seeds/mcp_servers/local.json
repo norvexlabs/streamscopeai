@@ -76,7 +76,7 @@
       "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
       "name": "com.upstash/context7",
       "description": "Current documentation of libraries",
-      "version": "4.9.20",
+      "version": "4.9.21",
       "title": "Context7",
       "repository": {
         "url": "https://github.com/upstash/context7",
@@ -86,7 +86,7 @@
         {
           "registryType": "npm",
           "identifier": "@upstash/context7-mcp",
-          "version": "4.9.20",
+          "version": "4.9.21",
           "runtimeHint": "npx",
           "transport": {
             "type": "stdio"

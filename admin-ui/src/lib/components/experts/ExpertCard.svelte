@@ -3,7 +3,7 @@
    * One expert, described for someone deciding whether it should run: its
    * name, what it looks for, what it reads, the model it asks, and where it runs. Shared by the expert-profile membership editor
    * (`membership` set: the whole card toggles membership) and the Definitions
-   * list (`control` and `actions` snippets: enable switch, edit, memory…).
+   * list (`control` and `actions` snippets: enable switch, edit…).
    */
   import type { Snippet } from 'svelte';
   import type { AgentExpert } from '#lib/api-types.js';
@@ -120,7 +120,7 @@
           <span class="text-(--error)">Its answers cannot be read. Edit it and save it again.</span>{/if}
       </dd>
     {:else}
-      <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">Proposes</dt>
+      <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">Reports</dt>
       <dd class="flex flex-wrap gap-1">
         {#each outputs as o, idx (idx)}
           <TagBadge color={o.color} title={o.hint} class="relative z-10 text-[10px]">{o.label}</TagBadge>
@@ -164,9 +164,6 @@
     </span>
     {#if expert.merge_enabled === false && !asks}
       <TagBadge color="amber" class="relative z-10 text-[10px]" title="Pooled analysis off: always runs its own dedicated call">Solo</TagBadge>
-    {/if}
-    {#if expert.has_memory}
-      <TagBadge color="violet" class="relative z-10 text-[10px]" title="Holds notes from earlier cycles">has memory</TagBadge>
     {/if}
   </div>
 

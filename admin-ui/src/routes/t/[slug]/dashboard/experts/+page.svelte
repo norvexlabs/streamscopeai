@@ -63,7 +63,6 @@
   /** The experts of the table: those a profile runs, and those that ran in the period. */
   const running = $derived(scored.filter((e) => !e.nowhere || e.checked + e.not_checked > 0));
   const idle = $derived(scored.length - running.length);
-  const suggestions = $derived(dashboard?.pending_suggestions ?? 0);
 
   type Window = ReturnType<typeof currentPeriodQuery> & ReturnType<typeof currentWorkspaceQuery>;
 
@@ -206,10 +205,9 @@
     {/snippet}
     <ScoredExperts experts={running} />
   </Panel>
-  {#if idle > 0 || suggestions > 0}
+  {#if idle > 0}
     <p class="mt-3 text-xs text-(--text-secondary)">
-      {#if idle > 0}{idle} more {idle === 1 ? 'expert runs' : 'experts run'} nowhere: <a href={thref(slug, '/experts?tab=experts')} class="text-(--accent) hover:underline">see them in Definitions</a>.{/if}
-      {#if suggestions > 0}{formatCount(suggestions)} proposed {suggestions === 1 ? 'transform waits' : 'transforms wait'} for a decision: <a href={thref(slug, '/transforms?tab=suggestions')} class="text-(--accent) hover:underline">review {suggestions === 1 ? 'it' : 'them'}</a>.{/if}
+      {idle} more {idle === 1 ? 'expert runs' : 'experts run'} nowhere: <a href={thref(slug, '/experts?tab=experts')} class="text-(--accent) hover:underline">see them in Definitions</a>.
     </p>
   {/if}
 </DashboardScaffold>

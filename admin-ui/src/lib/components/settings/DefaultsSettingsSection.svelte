@@ -29,6 +29,12 @@
     return '';
   }
 
+  const read = (s: ReturnType<typeof extractSettings>) => ({
+    proxy: s.proxy_public_url ?? '',
+    admin: s.admin_public_url ?? '',
+    api: s.api_public_url ?? '',
+  });
+
   async function loadConfig() {
     loading = true;
     const { data, error: err } = await adminApi.GET('/api/v1/admin/settings');
@@ -36,7 +42,7 @@
     if (data) {
       const s = extractSettings(data);
       const inh = extractInheritedDefaults(data);
-      draft.seed({ proxy: s.proxy_public_url ?? '', admin: s.admin_public_url ?? '', api: s.api_public_url ?? '' });
+      draft.seed(read(s));
       inheritedProxyUrl = inh.proxy_public_url ?? null;
       inheritedAdminUrl = inh.admin_public_url ?? null;
       inheritedApiUrl = inh.api_public_url ?? null;
@@ -47,16 +53,17 @@
   async function handleSave() {
     saving = true;
     const sent = draft.snapshot();
+    const changes = draft.changes();
     const stored = { proxy: sent.proxy.trim(), admin: sent.admin.trim(), api: sent.api.trim() };
     const { data, error: err } = await updateSettings({
-      proxy_public_url: stored.proxy || null,
-      admin_public_url: stored.admin || null,
-      api_public_url: stored.api || null,
+      ...('proxy' in changes && { proxy_public_url: stored.proxy || null }),
+      ...('admin' in changes && { admin_public_url: stored.admin || null }),
+      ...('api' in changes && { api_public_url: stored.api || null }),
     }, ['proxy_public_url', 'admin_public_url', 'api_public_url']);
     if (err) {
       toast.error('Failed to save public URLs', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
     } else if (data) {
-      draft.saved(sent, stored);
+      draft.savedChanges(sent, read(extractSettings(data)));
       const inh = extractInheritedDefaults(data);
       inheritedProxyUrl = inh.proxy_public_url ?? null;
       inheritedAdminUrl = inh.admin_public_url ?? null;

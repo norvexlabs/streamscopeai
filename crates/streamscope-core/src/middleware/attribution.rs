@@ -58,6 +58,11 @@ const MAX_END_USER_LEN: usize = 256;
 const MAX_GROUP_LEN: usize = 128;
 const MAX_GROUPS: usize = 64;
 
+/// The word the audit lists and the usage breakdown use for "no app was
+/// detected". It is never an app's id: a client that sends it named no app, so
+/// a figure and the list behind it hold the same requests.
+pub const NO_APP: &str = "_none";
+
 /// Three-level attribution extracted from request headers.
 #[derive(Debug, Clone)]
 pub struct Attribution {
@@ -85,7 +90,8 @@ pub struct Attribution {
 /// Extract attribution from request headers.
 ///
 /// `app_id` resolution order:
-/// 1. Explicit `X-App-Id` header (custom, highest priority)
+/// 1. Explicit `X-App-Id` header (custom, highest priority; [`NO_APP`] in it
+///    reads as no header)
 /// 2. `HTTP-Referer` header (matches referer_patterns from app registry)
 /// 3. `User-Agent` header (matches ua_patterns from app registry)
 ///
@@ -101,7 +107,7 @@ pub fn extract_attribution(
 ) -> Attribution {
     let ua = headers.get("user-agent").and_then(|v| v.to_str().ok());
     let referer = headers.get("referer").and_then(|v| v.to_str().ok());
-    let explicit = headers.get("x-app-id").and_then(|v| v.to_str().ok());
+    let explicit = headers.get("x-app-id").and_then(|v| v.to_str().ok()).filter(|id| *id != NO_APP);
 
     let (app_id, detection_method) = if let Some(id) = explicit {
         (Some(id.to_string()), Some("header".to_string()))
@@ -312,6 +318,31 @@ mod tests {
         let attr = extract_attribution(&headers, uuid::Uuid::nil(), &test_patterns(), false);
         assert_eq!(attr.app_id.as_deref(), Some("my-custom-app"));
         assert_eq!(attr.detection_method.as_deref(), Some("header"));
+    }
+
+    /// `_none` is the lists' word for "no app": naming it is naming none, so
+    /// the next tier decides, and a request no tier names stays without an app.
+    #[test]
+    fn the_no_app_value_in_the_header_reads_as_no_header() {
+        let patterns = test_patterns();
+        let named = |app: &'static str, other: Option<(&'static str, &'static str)>| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-app-id", HeaderValue::from_static(app));
+            if let Some((name, value)) = other {
+                headers.insert(name, HeaderValue::from_static(value));
+            }
+            let attr = extract_attribution(&headers, uuid::Uuid::nil(), &patterns, false);
+            (attr.app_id, attr.detection_method)
+        };
+        let by = |app: &str, method: &str| (Some(app.to_string()), Some(method.to_string()));
+
+        assert_eq!(named("_none", None), (None, None));
+        assert_eq!(named("_none", Some(("user-agent", "claude-code/1.0"))), by("claude-code", "user_agent"));
+        assert_eq!(named("_none", Some(("referer", "https://copilot.github.com/x"))), by("github-copilot", "referer"));
+        // Only that value: another id, close to it, is the client's own.
+        for app in ["none", "_none_", "_NONE"] {
+            assert_eq!(named(app, Some(("user-agent", "claude-code/1.0"))), by(app, "header"));
+        }
     }
 
     #[test]

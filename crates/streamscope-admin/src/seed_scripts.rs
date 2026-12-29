@@ -1416,7 +1416,7 @@ async fn sync_experts(
 
     for expert in loader.load_experts() {
         // `merge_enabled` is set on INSERT only — it is admin state the sync
-        // must never revert (same treatment as `enabled` / `memory`).
+        // must never revert (same treatment as `enabled`).
         sqlx::query(EXPERT_UPSERT)
         .bind(tenant_id)
         .bind(&expert.axis)

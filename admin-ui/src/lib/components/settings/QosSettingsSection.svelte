@@ -1,17 +1,18 @@
 <script lang="ts">
-  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
   import Callout from '#lib/components/Callout.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
+  import FormModal from '#lib/components/forms/FormModal.svelte';
   import Modal from '#lib/components/Modal.svelte';
   import NumberInput from '#lib/components/forms/NumberInput.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
+  import { useDirtyForm } from '#lib/hooks.svelte.js';
   import { formatDuration } from '#lib/formatters.js';
   import { assignmentSummary, effectiveWait, formatWaitRange } from '#lib/qos.js';
   import { onMount } from 'svelte';
@@ -25,6 +26,7 @@
   let loading = $state(true);
 
   // ── Editor ──
+  const form = useDirtyForm();
   let showForm = $state(false);
   let editing = $state<QosClass | null>(null);
   let formName = $state('');
@@ -87,6 +89,11 @@
     loading = false;
   }
 
+  function closeForm() {
+    form.markClean();
+    showForm = false;
+  }
+
   function openForm(c: QosClass | null) {
     editing = c;
     formName = c?.name ?? '';
@@ -98,6 +105,7 @@
     formMintInteractive = c?.mint_default_for === 'interactive';
     formMintAutomation = c?.mint_default_for === 'automation';
     formError = '';
+    form.markClean();
     showForm = true;
   }
 
@@ -170,7 +178,7 @@
       formError = starError;
       return;
     }
-    showForm = false;
+    closeForm();
     toast.success(editing ? 'Class updated' : 'Class created');
   }
 
@@ -323,93 +331,91 @@
   {/if}
 </div>
 
-<Modal open={showForm} title={editing ? 'Edit class' : 'New class'} onclose={() => (showForm = false)} maxWidth="max-w-lg">
-  <div class="space-y-4">
-    <FormField label="Name" for="qos-name">
-      <TextInput id="qos-name" bind:value={formName} placeholder="Interactive" />
-    </FormField>
-    <FormField label="Description" for="qos-description">
-      <TextInput id="qos-description" bind:value={formDescription} placeholder="A person is waiting for this answer." />
-    </FormField>
-    <FormField label="Rank" for="qos-rank" help="Lower goes first. The numbers themselves mean nothing — only their order does.">
-      <NumberInput id="qos-rank" bind:value={formRank} />
-    </FormField>
-    <FormField label="At saturation" for="qos-shed">
-      <SelectInput
-        id="qos-shed"
-        bind:value={() => (formSheddable ? 'shed' : 'queue'), (v) => (formSheddable = v === 'shed')}
-      >
-        <option value="queue">Wait its turn</option>
-        <option value="shed">Refuse right away</option>
-      </SelectInput>
-    </FormField>
-    {#if formSheddable}
-      <Callout severity="warning" title="Refused rather than delayed">
-        A request of this class is turned away the moment the model is full, instead of waiting.
-        Use it for traffic that is better retried later than served late.
-      </Callout>
-    {:else}
-      <FormField
-        label="Waits up to (seconds)"
-        for="qos-wait"
-        help={maxWaitText
-          ? `How long a request of this class waits for capacity before it is refused with a retry hint. Empty uses the deployment default; the deployment never holds a request longer than ${maxWaitText}.`
-          : 'How long a request of this class waits for capacity before it is refused with a retry hint. Empty uses the deployment default.'}
-      >
-        <NumberInput
-          id="qos-wait"
-          bind:value={formTtlSeconds}
-          min={1}
-          max={600}
-          placeholder={defaultWaitText ? `${defaultWaitText} — deployment default` : 'deployment default'}
-        />
-      </FormField>
-      {#if formWait?.capped}
-        <Callout severity="info" title="Capped by the deployment">
-          The gateways hold a request at most {maxWaitText}, so this class waits
-          {formatWaitRange(formWait, formatDuration)}.
-        </Callout>
-      {/if}
-    {/if}
-
-    <div class="pt-2 border-t border-(--border) space-y-3">
-      <p class="text-xs text-(--text-secondary) uppercase tracking-wider">Default for</p>
-      <ToggleSetting
-        label="Anything that names no class"
-        description={editing?.is_default
-          ? 'Workspaces and keys with no class of their own run as this. To change it, make another class the default.'
-          : `Workspaces and keys with no class of their own run as this.${holderOf((c) => c.is_default) ? ` Currently: ${holderOf((c) => c.is_default)}.` : ''}`}
-        bind:value={formDefault}
-        disabled={editing?.is_default ?? false}
-      />
-      <ToggleSetting
-        label="New keys for a person's own tool"
-        description={`Keys created from the portal Quickstart or a CLI sign-in start on this, within what the workspace allows.${!formMintInteractive && holderOf((c) => c.mint_default_for === 'interactive') ? ` Currently: ${holderOf((c) => c.mint_default_for === 'interactive')}.` : ''}`}
-        bind:value={formMintInteractive}
-        onValueChange={(v) => { if (v) formMintAutomation = false; }}
-      />
-      <ToggleSetting
-        label="New automation keys"
-        description={`Keys created for CI and service accounts start on this.${!formMintAutomation && holderOf((c) => c.mint_default_for === 'automation') ? ` Currently: ${holderOf((c) => c.mint_default_for === 'automation')}.` : ''}`}
-        bind:value={formMintAutomation}
-        onValueChange={(v) => { if (v) formMintInteractive = false; }}
-      />
-    </div>
-
-    <FormError message={formError} />
-  </div>
-  {#snippet footer()}
-    <button onclick={() => (showForm = false)} class="px-4 py-2 text-sm text-(--text-secondary)">Cancel</button>
-    <button
-      onclick={save}
-      disabled={saving}
-      class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium disabled:opacity-50"
-      data-testid="qos-class-save"
+<FormModal
+  open={showForm}
+  title={editing ? 'Edit class' : 'New class'}
+  {form}
+  {saving}
+  error={formError}
+  saveLabel="Save"
+  onclose={closeForm}
+  onsave={save}
+  maxWidth="max-w-lg"
+>
+  <FormField label="Name" for="qos-name">
+    <TextInput id="qos-name" bind:value={formName} oninput={form.markDirty} placeholder="Interactive" />
+  </FormField>
+  <FormField label="Description" for="qos-description">
+    <TextInput id="qos-description" bind:value={formDescription} oninput={form.markDirty} placeholder="A person is waiting for this answer." />
+  </FormField>
+  <FormField label="Rank" for="qos-rank" help="Lower goes first. The numbers themselves mean nothing — only their order does.">
+    <NumberInput id="qos-rank" bind:value={formRank} oninput={form.markDirty} />
+  </FormField>
+  <FormField label="At saturation" for="qos-shed">
+    <SelectInput
+      id="qos-shed"
+      bind:value={() => (formSheddable ? 'shed' : 'queue'), (v) => (formSheddable = v === 'shed')}
+      onchange={form.markDirty}
     >
-      {saving ? 'Saving…' : 'Save'}
-    </button>
-  {/snippet}
-</Modal>
+      <option value="queue">Wait its turn</option>
+      <option value="shed">Refuse right away</option>
+    </SelectInput>
+  </FormField>
+  {#if formSheddable}
+    <Callout severity="warning" title="Refused rather than delayed">
+      A request of this class is turned away the moment the model is full, instead of waiting.
+      Use it for traffic that is better retried later than served late.
+    </Callout>
+  {:else}
+    <FormField
+      label="Waits up to (seconds)"
+      for="qos-wait"
+      help={maxWaitText
+        ? `How long a request of this class waits for capacity before it is refused with a retry hint. Empty uses the deployment default; the deployment never holds a request longer than ${maxWaitText}.`
+        : 'How long a request of this class waits for capacity before it is refused with a retry hint. Empty uses the deployment default.'}
+    >
+      <NumberInput
+        id="qos-wait"
+        bind:value={formTtlSeconds}
+        oninput={form.markDirty}
+        min={1}
+        max={600}
+        placeholder={defaultWaitText ? `${defaultWaitText} — deployment default` : 'deployment default'}
+      />
+    </FormField>
+    {#if formWait?.capped}
+      <Callout severity="info" title="Capped by the deployment">
+        The gateways hold a request at most {maxWaitText}, so this class waits
+        {formatWaitRange(formWait, formatDuration)}.
+      </Callout>
+    {/if}
+  {/if}
+
+  <div class="pt-2 border-t border-(--border) space-y-3">
+    <p class="text-xs text-(--text-secondary) uppercase tracking-wider">Default for</p>
+    <ToggleSetting
+      label="Anything that names no class"
+      description={editing?.is_default
+        ? 'Workspaces and keys with no class of their own run as this. To change it, make another class the default.'
+        : `Workspaces and keys with no class of their own run as this.${holderOf((c) => c.is_default) ? ` Currently: ${holderOf((c) => c.is_default)}.` : ''}`}
+      bind:value={formDefault}
+      onValueChange={form.markDirty}
+      disabled={editing?.is_default ?? false}
+    />
+    <ToggleSetting
+      label="New keys for a person's own tool"
+      description={`Keys created from the portal Quickstart or a CLI sign-in start on this, within what the workspace allows.${!formMintInteractive && holderOf((c) => c.mint_default_for === 'interactive') ? ` Currently: ${holderOf((c) => c.mint_default_for === 'interactive')}.` : ''}`}
+      bind:value={formMintInteractive}
+      onValueChange={(v) => { form.markDirty(); if (v) formMintAutomation = false; }}
+    />
+    <ToggleSetting
+      label="New automation keys"
+      description={`Keys created for CI and service accounts start on this.${!formMintAutomation && holderOf((c) => c.mint_default_for === 'automation') ? ` Currently: ${holderOf((c) => c.mint_default_for === 'automation')}.` : ''}`}
+      bind:value={formMintAutomation}
+      onValueChange={(v) => { form.markDirty(); if (v) formMintInteractive = false; }}
+    />
+  </div>
+</FormModal>
 
 <Modal open={deleteTarget !== null} title="Delete priority class" onclose={() => (deleteTarget = null)} maxWidth="max-w-md">
   {#if deleteTarget}

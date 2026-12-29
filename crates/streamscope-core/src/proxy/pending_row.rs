@@ -485,6 +485,138 @@ pub(crate) mod tests {
         assert!(record.badges.contains(&AuditBadge::CostEstimated), "{:?}", record.badges);
     }
 
+    /// What was streamed when the client left, as the audit task finds it: the
+    /// call under way, and the rounds counted before it.
+    async fn left_a_stream(meta: RequestMeta, ts: TransformState) -> (AuditRecord, u64) {
+        let (state, mut rx) = state(8);
+        let mut meta = RequestMeta { tpm_capped: true, ..meta };
+        let mut ts = TransformState { client_disconnected: true, ..ts };
+        crate::pipeline::response_pipeline::finalize_audit(&mut ts, &mut meta, false, &state, &Default::default(), true).await;
+        let scope = crate::usage::UsageScope {
+            tenant_id: meta.tenant_id,
+            scope_kind: crate::usage::UsageScopeKind::Workspace,
+            scope_id: meta.workspace_id,
+            metric: crate::usage::UsageMetric::TokensPerMinute,
+        };
+        let per_minute = state.usage.estimate(scope, crate::usage::UsageWindowKind::Minute, crate::usage::now_ms());
+        (rx.recv().await.expect("its row"), per_minute)
+    }
+
+    /// $2 per million input tokens and $10 per million output ones.
+    fn priced_both_ways() -> RequestMeta {
+        let units = [(Unit::InputToken, Rate::Flat(2.0)), (Unit::OutputToken, Rate::Flat(10.0))];
+        RequestMeta { pricing: Rates::from_units(std::collections::BTreeMap::from(units), Currency::USD), ..priced_meta() }
+    }
+
+    fn wrote(ts: &mut TransformState, text: &str) {
+        ts.process_event(&crate::api::domain::DomainEvent::TextDelta(text.to_string()));
+    }
+
+    fn counted(input: u32, output: u32) -> crate::api::domain::Usage {
+        crate::api::domain::Usage { prompt_tokens: input, completion_tokens: output, total_tokens: input + output, ..Default::default() }
+    }
+
+    /// What the model had written when the client left is charged beside the
+    /// input, all of it: the text, the refusal, the reasoning and a call's
+    /// arguments, and what is past the record's own cap. The row counts none.
+    #[tokio::test]
+    async fn a_client_leaving_a_stream_is_charged_what_the_model_wrote() {
+        use crate::api::domain::DomainEvent;
+        let mut ts = TransformState::new(crate::api::sse::ApiVersion::ChatCompletions);
+        // 400 000 characters in four kinds, two bytes each: a character is counted, not a byte.
+        let part = "é".repeat(100_000);
+        wrote(&mut ts, &part);
+        ts.process_event(&DomainEvent::RefusalDelta(part.clone()));
+        ts.process_event(&DomainEvent::ReasoningDelta(part.clone()));
+        ts.process_event(&DomainEvent::ToolCallDelta {
+            index: 0, id: Some("c".into()), function_name: Some("f".into()), arguments_delta: part, form: crate::api::domain::CallArguments::Json,
+        });
+        let (record, per_minute) = left_a_stream(priced_both_ways(), ts).await;
+        // 1M input at $2 and 100 000 output at $10 per million.
+        assert!((record.cost - 3.0).abs() < 1e-9, "charged {}", record.cost);
+        assert_eq!((record.prompt_tokens, record.completion_tokens), (0, 0));
+        assert!(record.billed_units.is_empty(), "{:?}", record.billed_units);
+        assert!(record.badges.contains(&AuditBadge::CostEstimated) && !record.badges.contains(&AuditBadge::Unpriced), "{:?}", record.badges);
+        assert_eq!(per_minute, 1_100_000);
+
+        let mut long = TransformState::new(crate::api::sse::ApiVersion::ChatCompletions);
+        (0..10).for_each(|_| wrote(&mut long, &"a".repeat(100_000)));
+        assert!(long.accumulated_text.len() < 400_000, "the record is cut, or this proves nothing");
+        assert!((left_a_stream(priced_both_ways(), long).await.0.cost - 4.5).abs() < 1e-9);
+    }
+
+    /// A provider that counts the input as it starts (Anthropic) has it charged
+    /// as counted, and only what it wrote is estimated. When nothing it wrote was
+    /// read, the row says its total is a floor.
+    #[tokio::test]
+    async fn an_input_already_counted_is_not_estimated_again() {
+        let started = || {
+            let mut ts = TransformState::new(crate::api::sse::ApiVersion::AnthropicMessages);
+            ts.process_event(&crate::api::domain::DomainEvent::Usage(counted(500_000, 0)));
+            ts
+        };
+        let (floor, per_minute) = left_a_stream(priced_both_ways(), started()).await;
+        assert!((floor.cost - 1.0).abs() < 1e-9, "charged {}", floor.cost);
+        assert!(floor.badges.contains(&AuditBadge::Unpriced) && !floor.badges.contains(&AuditBadge::CostEstimated), "{:?}", floor.badges);
+        assert_eq!(per_minute, 500_000);
+
+        let mut ts = started();
+        wrote(&mut ts, &"a".repeat(400_000));
+        let (record, per_minute) = left_a_stream(priced_both_ways(), ts).await;
+        assert!((record.cost - 2.0).abs() < 1e-9, "charged {}", record.cost);
+        assert_eq!((record.prompt_tokens, record.completion_tokens), (500_000, 0));
+        assert_eq!(record.billed_units.get(&Unit::InputToken).map(|l| l.count), Some(500_000));
+        assert!(record.badges.contains(&AuditBadge::CostEstimated) && !record.badges.contains(&AuditBadge::Unpriced), "{:?}", record.badges);
+        assert_eq!(per_minute, 600_000);
+    }
+
+    /// Estimated for the call under way alone: a round the provider counted is
+    /// charged as counted, one it had not is estimated though an earlier one was
+    /// counted, and between two rounds there is nothing to estimate. So is
+    /// nothing once the provider counted the output, failed, or was paid by the
+    /// client.
+    #[tokio::test]
+    async fn only_the_call_under_way_is_estimated() {
+        let fresh = || TransformState::new(crate::api::sse::ApiVersion::ChatCompletions);
+        let after_a_round = || {
+            let mut ts = fresh();
+            wrote(&mut ts, &"a".repeat(400_000));
+            ts.process_event(&crate::api::domain::DomainEvent::Usage(counted(500_000, 100_000)));
+            let usage = ts.usage.clone();
+            ts.round_ended();
+            ts.earlier_rounds = usage;
+            ts
+        };
+        let marks = |r: &AuditRecord| (r.badges.contains(&AuditBadge::CostEstimated), r.badges.contains(&AuditBadge::Unpriced));
+
+        let (between, _) = left_a_stream(priced_both_ways(), after_a_round()).await;
+        assert!((between.cost - 2.0).abs() < 1e-9, "charged {}", between.cost);
+        assert_eq!(marks(&between), (false, false));
+
+        let mut second = after_a_round();
+        second.left_between_attempts = false;
+        wrote(&mut second, &"a".repeat(40_000));
+        let (under_way, per_minute) = left_a_stream(priced_both_ways(), second).await;
+        // $2 counted, then 1M input ($2) and 10 000 output ($0.10) estimated.
+        assert!((under_way.cost - 4.1).abs() < 1e-9, "charged {}", under_way.cost);
+        assert_eq!((under_way.prompt_tokens, under_way.completion_tokens), (500_000, 100_000));
+        assert_eq!(marks(&under_way), (true, false));
+        assert_eq!(per_minute, 1_610_000);
+
+        let mut whole = fresh();
+        wrote(&mut whole, "hello");
+        whole.process_event(&crate::api::domain::DomainEvent::Usage(counted(500_000, 100_000)));
+        assert!((left_a_stream(priced_both_ways(), whole).await.0.cost - 2.0).abs() < 1e-9);
+        let mut failed = fresh();
+        wrote(&mut failed, "hello");
+        failed.error_message = Some("boom".into());
+        assert_eq!(left_a_stream(priced_both_ways(), failed).await.0.cost, 0.0);
+        let mut funded = fresh();
+        wrote(&mut funded, "hello");
+        let (funded, _) = left_a_stream(RequestMeta { pricing: Rates::free(), ..priced_both_ways() }, funded).await;
+        assert_eq!((funded.cost, marks(&funded)), (0.0, (false, false)));
+    }
+
     /// An answer read and counted (prompt and completion) whose client then
     /// left during the response work is charged what the provider counted,
     /// output included, and nothing is estimated.

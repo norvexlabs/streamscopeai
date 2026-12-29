@@ -1054,8 +1054,7 @@ async fn build_authorization_server_metadata(
         token_endpoint: format!("{issuer}/token"),
         revocation_endpoint: Some(format!("{issuer}/revoke")),
         device_authorization_endpoint: None,
-        // Access tokens on this surface are ES384-signed, and ES256 ones under the P-256 key
-        // also verify, so a holder can verify one locally against the keys published here.
+        // Access tokens on this surface are ES384-signed, so a holder can verify one locally against the keys published here.
         jwks_uri: Some(format!("{issuer}/jwks.json")),
         grant_types_supported: vec![
             "authorization_code".to_string(),
@@ -1486,7 +1485,8 @@ async fn hold_mcp_grants(tx: &mut Scoped, tenant_id: Uuid) -> Result<(), ApiErro
     Ok(())
 }
 
-/// Revoke every live MCP OAuth token whose access path no longer exists.
+/// Revoke every MCP OAuth token whose access path no longer exists, an expired
+/// one included: a notification stream opened with it may still be open.
 ///
 /// Removing a workspace member, or a workspace's grant on a virtual server,
 /// cuts that member's `sk-` keys the moment config resync lands — but an OAuth
@@ -1499,7 +1499,8 @@ async fn hold_mcp_grants(tx: &mut Scoped, tenant_id: Uuid) -> Result<(), ApiErro
 /// survives exactly while some workspace both contains its subject and grants
 /// its virtual server, which is the same question asked at mint time. Sweeping
 /// the whole tenant rather than the pair that changed is what makes it
-/// impossible to miss a case; the table holds only live grants.
+/// impossible to miss a case; the table keeps a token for thirty days after it
+/// expires.
 ///
 /// On the transaction that removes the access, after the removal: the two
 /// commit or roll back together, and the lock orders them with a sign-in being
@@ -1515,7 +1516,6 @@ pub(crate) async fn revoke_orphaned_mcp_tokens(
             WHERE t.tenant_id = $1
               AND t.surface = 'mcp'
               AND t.revoked_at IS NULL
-              AND t.expires_at > NOW()
               AND NOT EXISTS (
                     SELECT 1
                       FROM workspaces w
@@ -3095,7 +3095,7 @@ impl super::oauth_common::RefreshClaims for RevocableClaims {
 /// Decode either kind of token RFC 7009 may be handed on this surface.
 ///
 /// **Two decoders because there are two signature algorithms, not two formats.**
-/// An MCP *access* token is ES384 or ES256 (its public key is published so a resource
+/// An MCP *access* token is ES384 (its public key is published so a resource
 /// server can verify it); a *refresh* token stays HS256, because only we ever
 /// verify one. `token_type_hint` is optional per RFC 7009 §2.1 and a client may
 /// not know which it holds, so the endpoint must try both — trying only one

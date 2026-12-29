@@ -24,7 +24,7 @@
   }
 </script>
 
-<div class="flex gap-1 border-b border-(--border) {extraClass}">
+<div class="flex flex-wrap gap-1 border-b border-(--border) {extraClass}">
   {#each tabs as tab}
     <button
       onclick={() => switchTab(tab.id)}

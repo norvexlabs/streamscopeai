@@ -137,7 +137,7 @@ pub struct AuditQuery {
     pub app_id: Option<String>,
     /// One app id, exactly — a dashboard's per-app figure; `_none` for the
     /// requests no client was detected on (a client sending `X-App-Id: _none`
-    /// is counted with them in the usage breakdown, and not listed here).
+    /// named none: its referer, its user agent or its prompt decides).
     pub app: Option<String>,
     pub finish_reason: Option<String>,
     /// One category, `_any` (every failed request), `_final` (those that failed for
@@ -748,9 +748,10 @@ pub struct A2aPolicyFinding {
     pub would_rewrite_omitted_bytes: Option<u64>,
 }
 
-/// `a2a_audit.transform_diff` — what the gateway did to an agent call.
+/// `a2a_audit.transform_diff` — what the gateway did to an agent call, and the
+/// extensions the call asked for.
 ///
-/// Both lists, because both phases can fire on one call: a rule may rewrite the
+/// Both lists of findings, because both phases can fire on one call: a rule may rewrite the
 /// outbound message *and* another rewrite the reply, and an operator looking at a
 /// modified call has to see both.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -762,11 +763,15 @@ pub struct A2aTransformDiff {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schema(value_type = Vec<streamscope_core::proxy::content::GuardrailStepDiff>)]
     pub guardrail_steps: Vec<streamscope_core::proxy::content::GuardrailStepDiff>,
+    /// The URIs of the extensions the client asked the agent for, in its
+    /// `A2A-Extensions` header.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_extensions: Vec<String>,
 }
 
 impl A2aTransformDiff {
-    /// Whether there is anything to show. An empty diff renders no banner rather
-    /// than an empty one.
+    /// Whether nothing was found. An empty diff renders no banner rather than an
+    /// empty one.
     fn is_empty(&self) -> bool {
         self.policy_findings.is_empty() && self.guardrail_steps.is_empty()
     }

@@ -1,44 +1,32 @@
 <script lang="ts">
   import { adminApi } from '#lib/api-client.js';
-  import { extractSettings, extractError, extractErrorCode, updateSettings } from '#lib/api-helpers.js';
+  import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import NumberInput from '#lib/components/forms/NumberInput.svelte';
-  import SaveRow from '#lib/components/forms/SaveRow.svelte';
+  import SaveBar from '#lib/components/forms/SaveBar.svelte';
   import StoredForm from '#lib/components/forms/StoredForm.svelte';
   import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
   import SavingsMeter from '#lib/components/dashboard/SavingsMeter.svelte';
   import type { DbStatsResponse } from '#lib/api-types.js';
-  import { useDraft } from '#lib/draft.svelte.js';
+  import { useSettingsForm } from '#lib/settingsForm.svelte.js';
   import { toast } from '#lib/toast.svelte.js';
   import { onMount } from 'svelte';
 
-  let auditEnabled = $state(true);
-  let contentLoggingEnabled = $state(false);
-  let mediaStorageEnabled = $state(false);
-  const limits = useDraft({ retentionDays: 30, mediaBlobMaxSizeMb: 10 });
-  let loading = $state(true);
-  let loadError = $state('');
-  let saving = $state(false);
+  const form = useSettingsForm('audit settings', {
+    audit_enabled: true,
+    content_logging_enabled: false,
+    media_blob_storage_enabled: false,
+    retention_days: 30,
+    media_blob_max_size_mb: 10,
+  });
+  const daysError = $derived(form.range('retention_days', { min: 1, max: 36_500 }));
+  const sizeError = $derived(form.range('media_blob_max_size_mb', { min: 1 }));
   let purging = $state(false);
   let wiping = $state(false);
   let confirmWipe = $state(false);
   let dbStats = $state<DbStatsResponse | null>(null);
   let dbStatsLoading = $state(false);
-
-  async function loadConfig() {
-    loading = true;
-    const { data, error: err } = await adminApi.GET('/api/v1/admin/settings');
-    loadError = err ? extractError(err) : '';
-    if (data) {
-      const s = extractSettings(data);
-      auditEnabled = s.audit_enabled ?? true;
-      contentLoggingEnabled = s.content_logging_enabled ?? false;
-      mediaStorageEnabled = s.media_blob_storage_enabled ?? false;
-      limits.seed({ retentionDays: s.retention_days ?? 30, mediaBlobMaxSizeMb: s.media_blob_max_size_mb ?? 10 });
-    }
-    loading = false;
-  }
 
   async function loadDbStats() {
     dbStatsLoading = true;
@@ -49,35 +37,6 @@
       dbStats = data;
     }
     dbStatsLoading = false;
-  }
-
-  async function saveSwitch(
-    name: string,
-    change: { audit_enabled: boolean } | { content_logging_enabled: boolean } | { media_blob_storage_enabled: boolean },
-  ): Promise<boolean> {
-    const { error: err } = await updateSettings(change);
-    if (err) {
-      toast.error(`Failed to save ${name}`, { body: extractError(err), code: extractErrorCode(err) ?? undefined });
-      return false;
-    }
-    toast.success(`${name} saved`);
-    return true;
-  }
-
-  async function saveLimits() {
-    saving = true;
-    const sent = limits.snapshot();
-    const { error: err } = await updateSettings({
-      retention_days: sent.retentionDays,
-      media_blob_max_size_mb: sent.mediaBlobMaxSizeMb,
-    });
-    if (err) {
-      toast.error('Failed to save retention settings', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
-    } else {
-      limits.saved(sent);
-      toast.success('Retention settings saved');
-    }
-    saving = false;
   }
 
   async function runPurge() {
@@ -110,8 +69,8 @@
   }
 
   onMount(() => {
-    loadConfig();
-    loadDbStats();
+    void form.load();
+    void loadDbStats();
   });
 </script>
 
@@ -119,32 +78,29 @@
   <section>
     <h3 class="text-lg font-semibold text-(--text-primary) mb-4">Configuration</h3>
 
-    <StoredForm {loading} error={loadError} onretry={loadConfig}>
+    <StoredForm loading={form.loading} error={form.loadError} onretry={form.load}>
     <div class="card mb-4 divide-y divide-(--border)">
       <div class="p-5">
         <ToggleSetting
           label="Audit Logging"
           description="Record metadata for every request (model, tokens, cost, latency)"
-          bind:value={auditEnabled}
-          save={(next) => saveSwitch('Audit Logging', { audit_enabled: next })}
+          bind:value={form.value.audit_enabled}
         />
       </div>
       <div class="p-5 pl-10">
         <ToggleSetting
           label="Content Logging"
           description="Store conversation messages, system prompts, and responses for session replay. Needs Audit Logging."
-          bind:value={contentLoggingEnabled}
-          disabled={!auditEnabled}
-          save={(next) => saveSwitch('Content Logging', { content_logging_enabled: next })}
+          bind:value={form.value.content_logging_enabled}
+          disabled={!form.value.audit_enabled}
         />
       </div>
       <div class="p-5 pl-16">
         <ToggleSetting
           label="Store Media Blobs"
           description="Extract images, audio, and documents into content-addressed blob storage. Needs Content Logging."
-          bind:value={mediaStorageEnabled}
-          disabled={!auditEnabled || !contentLoggingEnabled}
-          save={(next) => saveSwitch('Store Media Blobs', { media_blob_storage_enabled: next })}
+          bind:value={form.value.media_blob_storage_enabled}
+          disabled={!form.value.audit_enabled || !form.value.content_logging_enabled}
         />
       </div>
     </div>
@@ -153,25 +109,13 @@
       <p class="font-medium text-(--text-primary)">Retention Policy</p>
       <p class="text-xs text-(--text-secondary) mt-0.5 mb-4">Audit rows older than the retention period are purged every 6 hours. Media blobs follow their referencing audit rows — they are removed once no row points at them.</p>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <FormField label="Keep for (days)" for="retention-days" help="Audit, sessions, conversations, media">
-          <NumberInput id="retention-days" bind:value={limits.value.retentionDays} min="1" max="365" />
+        <FormField label="Keep for (days)" for="retention-days" help="Audit, sessions, conversations, media" error={daysError}>
+          <NumberInput id="retention-days" bind:value={form.value.retention_days} min="1" max="36500" />
         </FormField>
-        <FormField label="Largest stored media file (MB)" for="media-blob-max-size" help="Applies while Store Media Blobs is on">
-          <NumberInput id="media-blob-max-size" bind:value={limits.value.mediaBlobMaxSizeMb} min="1" max="100" />
+        <FormField label="Largest stored media file (MB)" for="media-blob-max-size" help="Applies while Store Media Blobs is on. The platform has a limit of its own, and the lower of the two counts." error={sizeError}>
+          <NumberInput id="media-blob-max-size" bind:value={form.value.media_blob_max_size_mb} min="1" />
         </FormField>
       </div>
-      <SaveRow draft={limits} {saving} onsave={saveLimits}>
-        <button
-          onclick={runPurge}
-          disabled={purging}
-          class="px-4 py-2 border border-(--border) rounded-lg text-sm text-(--text-secondary) hover:text-(--text-primary) transition-colors disabled:opacity-50"
-        >{purging ? 'Purging…' : 'Run Purge Now'}</button>
-        <button
-          onclick={() => (confirmWipe = true)}
-          disabled={wiping}
-          class="px-4 py-2 border border-(--error)/30 rounded-lg text-sm text-(--error) hover:bg-(--error-bg) hover:border-(--error)/50 transition-colors disabled:opacity-50"
-        >{wiping ? 'Wiping…' : 'Wipe All Data'}</button>
-      </SaveRow>
     </div>
     </StoredForm>
 
@@ -216,13 +160,36 @@
         <p class="text-sm text-(--text-secondary)">Failed to load stats</p>
       {/if}
     </div>
+
+    <div class="card p-6 mt-4">
+      <p class="font-medium text-(--text-primary)">Delete now</p>
+      <p class="text-xs text-(--text-secondary) mt-0.5 mb-4">Run Purge Now deletes what is older than the saved retention period, without waiting for the next purge. Wipe All Data deletes everything recorded, and the notifications.</p>
+      <div class="flex flex-wrap gap-3">
+        <button
+          type="button"
+          onclick={runPurge}
+          disabled={purging}
+          class="px-4 py-2 border border-(--border) rounded-lg text-sm text-(--text-secondary) hover:text-(--text-primary) transition-colors disabled:opacity-50"
+        >{purging ? 'Purging…' : 'Run Purge Now'}</button>
+        <button
+          type="button"
+          onclick={() => (confirmWipe = true)}
+          disabled={wiping}
+          class="px-4 py-2 border border-(--error)/30 rounded-lg text-sm text-(--error) hover:bg-(--error-bg) hover:border-(--error)/50 transition-colors disabled:opacity-50"
+        >{wiping ? 'Wiping…' : 'Wipe All Data'}</button>
+      </div>
+    </div>
+
+    {#if form.draft.dirty}
+      <SaveBar saving={form.saving} problem={daysError || sizeError ? 'Correct the value marked above.' : null} data-testid="settings-save-bar" ondiscard={() => form.draft.discard()} onsave={form.save} />
+    {/if}
   </section>
 </div>
 
 <ConfirmDialog
   open={confirmWipe}
   title="Wipe all data?"
-  message="This deletes ALL audit logs, sessions and conversation data. It cannot be undone. Users, API keys, upstreams and the catalog are kept."
+  message="This deletes ALL audit logs, sessions, conversation data and notifications. It cannot be undone. Users, API keys, upstreams and the catalog are kept."
   confirmLabel="Wipe all data"
   destructive
   requireText="WIPE"

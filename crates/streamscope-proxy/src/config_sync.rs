@@ -741,6 +741,7 @@ fn build_mcp_config(resp: &ConfigResponse) -> streamscope_core::config::mcp::Mcp
             .collect(),
     );
     cfg.revoked_jtis = resp.mcp_revoked_jtis.iter().copied().collect();
+    cfg.active_users = resp.active_user_ids.as_ref().map(|ids| ids.iter().copied().collect());
     cfg.jwks = resp.mcp_jwks.clone();
     // The generations this replica will accept MCP tokens from. Retiring a key
     // reaches the edge in a config body, not a restart, so without this line a
@@ -1151,6 +1152,7 @@ pub(crate) mod tests {
             mcp_user_credentials: vec![],
             mcp_user_inputs: vec![],
             mcp_revoked_jtis: vec![],
+            active_user_ids: None,
             mcp_jwks: vec![],
             a2a_agents: vec![],
             tenant_slug: String::new(),
@@ -1382,6 +1384,7 @@ pub(crate) mod tests {
             mcp_user_credentials: vec![],
             mcp_user_inputs: vec![],
             mcp_revoked_jtis: vec![],
+            active_user_ids: None,
             mcp_jwks: vec![],
             a2a_agents: vec![],
             tenant_slug: String::new(),
@@ -1661,6 +1664,7 @@ pub(crate) mod tests {
             mcp_user_credentials: vec![],
             mcp_user_inputs: vec![],
             mcp_revoked_jtis: vec![],
+            active_user_ids: None,
             mcp_jwks: vec![],
             a2a_agents: vec![],
             tenant_slug: String::new(),
@@ -1927,6 +1931,7 @@ pub(crate) mod tests {
             mcp_user_credentials: vec![],
             mcp_user_inputs: vec![],
             mcp_revoked_jtis: vec![],
+            active_user_ids: None,
             mcp_jwks: vec![],
             a2a_agents: vec![],
             tenant_slug: String::new(),
@@ -1992,6 +1997,7 @@ pub(crate) mod tests {
             mcp_user_credentials: vec![],
             mcp_user_inputs: vec![],
             mcp_revoked_jtis: vec![],
+            active_user_ids: None,
             mcp_jwks: vec![],
             a2a_agents: vec![],
             tenant_slug: String::new(),
@@ -2305,6 +2311,19 @@ pub(crate) mod tests {
         resp.mcp_upstream_servers = vec![good.clone()];
         let cfg = build_mcp_config(&resp);
         assert_eq!(cfg.upstream_servers[&good.id].remote.headers[0].name, "X-Token");
+    }
+
+    /// The active users reach the snapshot, and a body that carries no list stays
+    /// apart from one that names nobody: the first ends no open stream.
+    #[test]
+    fn the_active_users_reach_the_snapshot_and_no_list_is_not_an_empty_one() {
+        let user = uuid::Uuid::new_v4();
+        let mut resp = make_response(vec![]);
+        for (sent, held) in [(None, None), (Some(vec![]), Some(0)), (Some(vec![user]), Some(1))] {
+            resp.active_user_ids = sent;
+            assert_eq!(build_mcp_config(&resp).active_users.map(|users| users.len()), held);
+        }
+        assert!(build_mcp_config(&resp).active_users.expect("a list").contains(&user));
     }
 
     /// A user's inputs reach the snapshot; a row whose values are not an

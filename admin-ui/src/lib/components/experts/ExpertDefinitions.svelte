@@ -14,7 +14,6 @@
   import Switch from '#lib/components/forms/Switch.svelte';
   import DefaultModels from './DefaultModels.svelte';
   import ExpertCard from './ExpertCard.svelte';
-  import ExpertMemoryModal from './ExpertMemoryModal.svelte';
   import ExpertModal from './ExpertModal.svelte';
   import { askedLlm, type AgentModels, type DefaultModels as Defaults } from '#lib/expertModels.js';
 
@@ -29,7 +28,6 @@
   const slug = $derived(page.params.slug ?? '');
 
   let editing = $state<{ saved: AgentExpert | null } | null>(null);
-  let memoryOf = $state<AgentExpert | null>(null);
   let deleting = $state<AgentExpert | null>(null);
   let inUse = $state<AgentExpert | null>(null);
 
@@ -103,8 +101,6 @@
             <button type="button" onclick={() => (editing = { saved: e })} class="text-(--accent) hover:underline">Edit</button>
             {#if e.question}
               <a href={resultsLink(e)} class="text-(--accent) hover:underline">See results</a>
-            {:else}
-              <button type="button" onclick={() => (memoryOf = e)} class="text-(--accent) hover:underline">Memory</button>
             {/if}
             <button type="button" onclick={() => { if (!refusedByUse(e)) deleting = e; }} class="ml-auto text-(--error) hover:underline">Delete</button>
           {/snippet}
@@ -123,9 +119,6 @@
     onsaved={async () => { editing = null; await onchange(); }}
   />
 {/if}
-{#if memoryOf}
-  <ExpertMemoryModal expert={memoryOf} onclose={() => (memoryOf = null)} onsaved={async () => { memoryOf = null; await onchange(); }} />
-{/if}
 
 <Modal open={inUse !== null} title="This expert is in use" maxWidth="max-w-md" onclose={() => (inUse = null)}>
   {#if inUse}
@@ -142,7 +135,7 @@
   open={deleting !== null}
   title="Delete expert"
   message={deleting
-    ? `“${expertName(deleting)}” will be deleted. ${deleting.question ? 'Its scores on sessions go with it. What it found stays on them, and the Audit Log keeps its calls.' : 'Its prompt and its memory go with it.'}${deleting.is_builtin ? ' It is built in and stays deleted: restarts and upgrades do not bring it back.' : ''}`
+    ? `“${expertName(deleting)}” will be deleted. ${deleting.question ? 'Its scores on sessions go with it. What it found stays on them, and the Audit Log keeps its calls.' : 'Its prompt goes with it.'}${deleting.is_builtin ? ' It is built in and stays deleted: restarts and upgrades do not bring it back.' : ''}`
     : ''}
   confirmLabel="Delete"
   destructive

@@ -942,12 +942,15 @@ pub(crate) async fn unlink_identity(conn: &mut Scoped, tenant_id: Uuid, email: &
 /// token rotation shares before it decides (`cli_oauth::lock_subject`), so a
 /// rotation in flight either commits first and is retired below, or sees its
 /// token retired.
+///
+/// An MCP token that has expired is retired too: a notification stream opened
+/// with it may still be open, and only its `jti` in the config body ends it.
 pub(crate) async fn end_user_sign_ins(conn: &mut Scoped, tenant_id: Uuid, user_id: Uuid) -> Result<(), ApiError> {
     let now = chrono::Utc::now();
     for sql in [
         "UPDATE users SET sessions_valid_after = $3 WHERE tenant_id = $1 AND id = $2",
         "UPDATE oauth_issued_tokens SET revoked_at = $3 \
-         WHERE tenant_id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > $3",
+         WHERE tenant_id = $1 AND user_id = $2 AND revoked_at IS NULL AND (surface = 'mcp' OR expires_at > $3)",
         "UPDATE oauth_authorization_codes SET consumed_at = $3 \
          WHERE tenant_id = $1 AND user_id = $2 AND consumed_at IS NULL",
         "UPDATE oauth_device_codes SET consumed_at = $3 \

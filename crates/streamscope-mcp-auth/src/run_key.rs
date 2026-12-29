@@ -126,7 +126,7 @@ fn check_shape(claims: &RunKeyClaims) -> Result<(), McpJwtError> {
 /// Mint a run key, `rk-` included. Refuses claims [`verify`] would refuse.
 pub fn mint(claims: &RunKeyClaims, ring: &Keyring) -> Result<String, McpJwtError> {
     check_shape(claims)?;
-    let (header, key) = ring.ec_signing_header(keys::SIGNING_EC_ALG, &claims.tenant_id.to_string());
+    let (header, key) = ring.ec_signing_header(&claims.tenant_id.to_string());
     let token = encode(&header, claims, &key).map_err(|e| {
         tracing::error!("run key encode: {e}");
         McpJwtError::Encode
@@ -136,8 +136,8 @@ pub fn mint(claims: &RunKeyClaims, ring: &Keyring) -> Result<String, McpJwtError
 
 /// Verify a run key's JWS (without its `rk-`) at `now` (Unix seconds).
 ///
-/// `kid_tenant` is the tenant the token's own `kid` names, `key` and `alg`
-/// what that `kid` selected — never the token header's `alg`. The payload must
+/// `kid_tenant` is the tenant the token's own `kid` names and `key` what that
+/// `kid` selected; the token header's `alg` selects nothing. The payload must
 /// name the same tenant: the `kid` is the presenter's text until the signature
 /// proves otherwise. The caller must still find the live parent key and match
 /// its tenant, user and workspace against the claims.
@@ -145,10 +145,9 @@ pub fn verify(
     jws: &str,
     kid_tenant: &str,
     key: &jsonwebtoken::DecodingKey,
-    alg: keys::EcAlg,
     now: i64,
 ) -> Result<RunKeyClaims, McpJwtError> {
-    let mut validation = Validation::new(alg.algorithm());
+    let mut validation = Validation::new(keys::EC_ALGORITHM);
     validation.validate_aud = false;
     // Decided below against `now`, so both sides of the boundary are testable.
     validation.validate_exp = false;
@@ -201,13 +200,13 @@ mod tests {
 
     /// Sign any payload as admin-api would, whatever it says.
     fn sign(payload: &impl Serialize, tenant: &str) -> String {
-        let (header, key) = ring().ec_signing_header(keys::SIGNING_EC_ALG, tenant);
+        let (header, key) = ring().ec_signing_header(tenant);
         encode(&header, payload, &key).expect("encode")
     }
 
     fn check(jws: &str, now: i64) -> Result<RunKeyClaims, McpJwtError> {
-        let (kid_tenant, key, alg) = keys::ec_verification_key_for(jws, &ring())?;
-        verify(jws, &kid_tenant, &key, alg, now)
+        let (kid_tenant, key) = keys::ec_verification_key_for(jws, &ring())?;
+        verify(jws, &kid_tenant, &key, now)
     }
 
     #[test]

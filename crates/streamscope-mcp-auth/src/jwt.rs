@@ -1,9 +1,8 @@
 //! MCP access-token issuance + validation, signed with the per-tenant key the
 //! [`keys`](crate::keys) ring derives.
 //!
-//! Algorithm: **ES384**, over the per-tenant P-384 key the ring derives; a
-//! token signed ES256 over the P-256 key still verifies while the key set
-//! publishes that key ([`keys::EcAlg`]). This is the one surface whose tokens
+//! Algorithm: **ES384** alone, over the per-tenant P-384 key the ring derives
+//! ([`keys::EC_ALGORITHM`]). This is the one surface whose tokens
 //! leave for a party that may want to check them without asking us, so it is
 //! the one surface that signs asymmetrically:
 //! the matching public key is published as a JWK set at the authorization
@@ -147,7 +146,7 @@ pub fn encode_access_token(
     if claims.iss != TOKEN_ISSUER {
         return Err(McpJwtError::WrongIssuer);
     }
-    let (header, key) = ring.ec_signing_header(keys::SIGNING_EC_ALG, &claims.tenant_id);
+    let (header, key) = ring.ec_signing_header(&claims.tenant_id);
     encode(&header, claims, &key).map_err(|e| {
         tracing::error!("mcp jwt encode: {e}");
         McpJwtError::Encode
@@ -165,15 +164,15 @@ pub fn encode_access_token(
 /// Audience matching is disabled here and done by the caller against the routed
 /// virtual server, so the error code is precise (`-32401` audience mismatch vs.
 /// generic signature failure).
-fn access_token_validation(alg: keys::EcAlg) -> Validation {
-    // Pinned to the one algorithm of the key the `kid` selected — never read
-    // from the token's header. `jsonwebtoken` refuses a token whose header
+fn access_token_validation() -> Validation {
+    // Pinned to the one algorithm of our keys — never read from the token's
+    // header. `jsonwebtoken` refuses a token whose header
     // algorithm is not in this set, which is what closes the substitution
     // attack a published key set invites: without the pin, an attacker could
     // present an HS256 token signed with our own **public** key as its HMAC
     // secret — the key is public precisely so that everyone has it — or an
     // ES256 token under a `kid` naming a P-384 key.
-    let mut validation = Validation::new(alg.algorithm());
+    let mut validation = Validation::new(keys::EC_ALGORITHM);
     validation.validate_aud = false;
     validation.validate_nbf = true;
     validation.set_required_spec_claims(&["exp", "iat", "nbf", "iss", "sub"]);
@@ -191,8 +190,8 @@ pub fn decode_and_verify(
     token: &str,
     ring: &Keyring,
 ) -> Result<McpAccessClaims, McpJwtError> {
-    let (kid_tenant, key, alg) = keys::ec_verification_key_for(token, ring)?;
-    decode_and_verify_with_key(token, &kid_tenant, &key, alg)
+    let (kid_tenant, key) = keys::ec_verification_key_for(token, ring)?;
+    decode_and_verify_with_key(token, &kid_tenant, &key)
 }
 
 /// Verify an MCP access token against a key the caller already resolved.
@@ -203,8 +202,7 @@ pub fn decode_and_verify(
 /// up from a ring instead.
 ///
 /// `kid_tenant` MUST be the tenant named by the **token's own `kid`**, i.e. the
-/// label that selected `key`, and `alg` the algorithm that key verifies (from
-/// the key, never from the token's header). The equality check below is what
+/// label that selected `key`. The equality check below is what
 /// binds the two: a caller that passed some other tenant here — the one it wishes the token
 /// belonged to, say — would disable the check rather than fail it.
 ///
@@ -219,9 +217,8 @@ pub fn decode_and_verify_with_key(
     token: &str,
     kid_tenant: &str,
     key: &jsonwebtoken::DecodingKey,
-    alg: keys::EcAlg,
 ) -> Result<McpAccessClaims, McpJwtError> {
-    let data = decode::<McpAccessClaims>(token, key, &access_token_validation(alg))
+    let data = decode::<McpAccessClaims>(token, key, &access_token_validation())
     .map_err(|e| match *e.kind() {
             jsonwebtoken::errors::ErrorKind::ExpiredSignature => McpJwtError::Expired,
             _ => McpJwtError::InvalidSignature,
@@ -291,7 +288,7 @@ mod tests {
     /// Re-encode a token's payload under the same key, so a single claim can be
     /// altered without the signature going stale.
     fn resign_with_payload(tenant: &str, ring: &Keyring, payload: serde_json::Value) -> String {
-        let (header, key) = ring.ec_signing_header(keys::SIGNING_EC_ALG, tenant);
+        let (header, key) = ring.ec_signing_header(tenant);
         encode(&header, &payload, &key).expect("encode")
     }
 
@@ -334,7 +331,7 @@ mod tests {
     fn a_token_with_an_unknown_critical_extension_is_rejected() {
         let ring = ring();
         let claims = fixture_claims("acme", "https://example.com/mcp/a");
-        let (header, key) = ring.ec_signing_header(keys::SIGNING_EC_ALG, "acme");
+        let (header, key) = ring.ec_signing_header("acme");
         assert!(decode_and_verify(&encode(&header, &claims, &key).unwrap(), &ring).is_ok());
         let critical = jsonwebtoken::Header { crit: Some(vec!["cnf-proof".into()]), ..header };
         assert_matches!(
@@ -347,9 +344,9 @@ mod tests {
     fn a_token_with_no_kid_is_rejected() {
         let ring = ring();
         let claims = fixture_claims("acme", "https://example.com/mcp/a");
-        let (_, key) = ring.ec_signing_header(keys::SIGNING_EC_ALG, "acme");
+        let (_, key) = ring.ec_signing_header("acme");
         let token = encode(
-            &jsonwebtoken::Header::new(keys::SIGNING_EC_ALG.algorithm()),
+            &jsonwebtoken::Header::new(keys::EC_ALGORITHM),
             &claims,
             &key,
         )
@@ -379,7 +376,7 @@ mod tests {
         let ring = ring();
         let claims = fixture_claims("acme", "https://example.com/mcp/a");
         let jwks = ring.public_jwks("acme");
-        assert_eq!(jwks.len(), 2, "both curves are published");
+        assert_eq!(jwks.len(), 1);
         for jwk in jwks {
             // The forger's material: exactly what the key set publishes.
             let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -426,7 +423,7 @@ mod tests {
         assert_eq!(jwk.alg, "ES384");
 
         let key = DecodingKey::from_ec_components(&jwk.x, &jwk.y).expect("jwk");
-        let decoded = decode::<McpAccessClaims>(&token, &key, &access_token_validation(keys::EcAlg::Es384))
+        let decoded = decode::<McpAccessClaims>(&token, &key, &access_token_validation())
             .expect("verifies under the published key");
         assert_eq!(decoded.claims.jti, claims.jti);
     }
@@ -440,8 +437,8 @@ mod tests {
             encode_access_token(&fixture_claims("acme", "https://example.com/mcp/a"), &ring)
                 .expect("encode");
         for other in ring.public_jwks("globex") {
-            let (key, alg) = keys::ec_key_from_jwks(&other.kid, std::slice::from_ref(&other)).expect("jwk");
-            assert!(decode::<McpAccessClaims>(&token, &key, &access_token_validation(alg)).is_err());
+            let key = keys::ec_key_from_jwks(&other.kid, std::slice::from_ref(&other)).expect("jwk");
+            assert!(decode::<McpAccessClaims>(&token, &key, &access_token_validation()).is_err());
         }
     }
 
@@ -547,11 +544,11 @@ mod tests {
     fn the_required_claims_refuse_a_token_with_no_nbf() {
         let ring = ring();
         let claims = fixture_claims("acme", "https://example.com/mcp/a");
-        let (header, _) = ring.ec_signing_header(keys::SIGNING_EC_ALG, "acme");
-        let (_, key, alg) = ring.ec_verification_key(&header.kid.expect("kid")).expect("key");
+        let (header, _) = ring.ec_signing_header("acme");
+        let (_, key) = ring.ec_verification_key(&header.kid.expect("kid")).expect("key");
 
         let check = |token: &str| {
-            decode::<SubsetAccessClaims>(token, &key, &access_token_validation(alg))
+            decode::<SubsetAccessClaims>(token, &key, &access_token_validation())
         };
 
         // Control: with `nbf` present the same subset shape decodes, so the
@@ -643,57 +640,60 @@ mod tests {
         assert!(header.kid.expect("kid").starts_with("es384:"));
     }
 
-    /// A token signed ES256 before the upgrade keeps verifying, through the
-    /// ring and through the published key set alike (the proxy's path).
-    #[test]
-    fn an_es256_token_from_before_still_verifies() {
-        let ring = ring();
-        let claims = fixture_claims("acme", "https://example.com/mcp/a");
-        let (header, key) = ring.ec_signing_header(keys::EcAlg::Es256, "acme");
-        let token = encode(&header, &claims, &key).expect("encode");
-        assert_eq!(decode_and_verify(&token, &ring).expect("ring").jti, claims.jti);
-
-        let kid = header.kid.expect("kid");
-        let jwks = ring.public_jwks("acme");
-        let (key, alg) = keys::ec_key_from_jwks(&kid, &jwks).expect("published");
-        assert_eq!(alg, keys::EcAlg::Es256);
-        assert_eq!(decode_and_verify_with_key(&token, "acme", &key, alg).expect("jwks").jti, claims.jti);
+    /// The per-tenant P-256 key `active-secret-at-least-32-characters` gave
+    /// `tenant-a`, from an independent derivation (HKDF-SHA256, info
+    /// `streamscope-jwt-es256-v1:tenant-a` + counter 0). A verifier that took
+    /// ES256 would take this key's signature, so its refusal is not that of a
+    /// key nobody knows.
+    fn p256_key() -> EncodingKey {
+        const PKCS8: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgjpDtDda69tkz4eKTY2w3sWQY7ctNkuNE6uvATYgA66ShRANCAAS+dwRqWkgtFU/3eq9m6jN/FquC6+aqj6nwHXbLjwaJoEedLmEHEg5+BW5lnh9EF8CELMDbjRwwcqs08p0gTwrI";
+        EncodingKey::from_ec_der(&base64::engine::general_purpose::STANDARD.decode(PKCS8).expect("base64"))
     }
 
-    /// The header's `alg` never chooses the algorithm: a token naming the
-    /// P-384 key but signed ES256 by the P-256 key, and the reverse, are
-    /// refused — the `kid` decides which key and which algorithm, and the
-    /// signature must be that key's under that algorithm.
+    /// An ES256 token is refused, through the ring and through the published key
+    /// set (the proxy's path), under the `kid` with no prefix it carries. The same
+    /// claims signed ES384 verify.
+    #[test]
+    fn an_es256_token_is_refused_wherever_its_key_comes_from() {
+        let ring = Keyring::new("active-secret-at-least-32-characters", None).expect("ring");
+        let claims = fixture_claims("tenant-a", "https://example.com/mcp/a");
+        let kid = format!("{}.tenant-a", ring.active_generation());
+        let header = jsonwebtoken::Header { kid: Some(kid.clone()), ..jsonwebtoken::Header::new(Algorithm::ES256) };
+        let token = encode(&header, &claims, &p256_key()).expect("encode");
+
+        assert!(decode_and_verify(&encode_access_token(&claims, &ring).expect("encode"), &ring).is_ok());
+        assert_matches!(
+            decode_and_verify(&token, &ring).unwrap_err(),
+            McpJwtError::Key(KeyError::UnknownGeneration)
+        );
+        let jwks = ring.public_jwks("tenant-a");
+        assert!(!jwks.is_empty() && jwks.iter().all(|k| k.alg == "ES384"), "{jwks:?}");
+        assert!(keys::ec_key_from_jwks(&kid, &jwks).is_err());
+    }
+
+    /// The header's `alg` never chooses the algorithm: a token that names the
+    /// P-384 key but is signed ES256 by another key is refused, and so is one
+    /// signed by the P-384 key whose header then says ES256.
     #[test]
     fn a_token_whose_alg_disagrees_with_its_kid_is_refused() {
         let ring = ring();
-        let claims = fixture_claims("acme", "https://example.com/mcp/a");
-        let (h384, _) = ring.ec_signing_header(keys::EcAlg::Es384, "acme");
-        let (h256, k256) = ring.ec_signing_header(keys::EcAlg::Es256, "acme");
-        let (_, k384) = ring.ec_signing_header(keys::EcAlg::Es384, "acme");
+        let claims = fixture_claims("tenant-a", "https://example.com/mcp/a");
+        let (ours, key) = ring.ec_signing_header("tenant-a");
+        let es256 = jsonwebtoken::Header { alg: Algorithm::ES256, ..ours.clone() };
+        let foreign = encode(&es256, &claims, &p256_key()).expect("encode");
+        let honest = encode(&ours, &claims, &key).expect("encode");
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let (_, signed) = honest.split_once('.').expect("a header");
+        let renamed = format!("{}.{signed}", b64.encode(serde_json::to_vec(&es256).expect("header")));
 
-        // ES256 signature, P-384 kid.
-        let es256_under_p384_kid = encode(
-            &jsonwebtoken::Header { kid: h384.kid.clone(), ..h256.clone() },
-            &claims,
-            &k256,
-        )
-        .expect("encode");
-        // ES384 signature, P-256 kid.
-        let es384_under_p256_kid = encode(
-            &jsonwebtoken::Header { kid: h256.kid.clone(), ..h384.clone() },
-            &claims,
-            &k384,
-        )
-        .expect("encode");
-
-        let jwks = ring.public_jwks("acme");
-        for token in [&es256_under_p384_kid, &es384_under_p256_kid] {
+        let jwks = ring.public_jwks("tenant-a");
+        let kid = ours.kid.expect("kid");
+        let published = keys::ec_key_from_jwks(&kid, &jwks).expect("published");
+        assert!(decode_and_verify_with_key(&honest, "tenant-a", &published).is_ok());
+        for token in [&foreign, &renamed] {
             assert_matches!(decode_and_verify(token, &ring).unwrap_err(), McpJwtError::InvalidSignature);
-            let kid = jsonwebtoken::decode_header(token).expect("header").kid.expect("kid");
-            let (key, alg) = keys::ec_key_from_jwks(&kid, &jwks).expect("published");
             assert_matches!(
-                decode_and_verify_with_key(token, "acme", &key, alg).unwrap_err(),
+                decode_and_verify_with_key(token, "tenant-a", &published).unwrap_err(),
                 McpJwtError::InvalidSignature
             );
         }

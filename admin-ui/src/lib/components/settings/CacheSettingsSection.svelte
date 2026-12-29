@@ -1,5 +1,4 @@
 <script lang="ts">
-  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
@@ -8,7 +7,8 @@
   import Icon from '#lib/components/Icon.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import Modal from '#lib/components/Modal.svelte';
-  import NumberSetting from '#lib/components/forms/NumberSetting.svelte';
+  import FormModal from '#lib/components/forms/FormModal.svelte';
+  import NumberInput from '#lib/components/forms/NumberInput.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
@@ -16,6 +16,8 @@
   import StoredForm from '#lib/components/forms/StoredForm.svelte';
   import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
   import { useDraft } from '#lib/draft.svelte.js';
+  import { useDirtyForm } from '#lib/hooks.svelte.js';
+  import { outOfRange } from '#lib/numberRange.js';
   import { onMount } from 'svelte';
 
   type CachePreset = components['schemas']['CachePreset'];
@@ -24,6 +26,8 @@
 
   // ── Tenant-wide backend settings ──
   const draft = useDraft({ enabled: true, maxEntryKb: 256, embeddingAlias: '', embeddingTimeoutMs: 3000 });
+  const sizeError = $derived(draft.changed('maxEntryKb') ? outOfRange(draft.value.maxEntryKb, { min: 1, max: 8192 }) : null);
+  const timeoutError = $derived(draft.changed('embeddingTimeoutMs') ? outOfRange(draft.value.embeddingTimeoutMs, { min: 50, max: 15_000 }) : null);
   let loading = $state(true);
   let loadError = $state('');
   let saving = $state(false);
@@ -76,6 +80,7 @@
   // ── Preset CRUD ──
   let presets = $state<CachePreset[]>([]);
   let presetsLoading = $state(true);
+  const presetForm = useDirtyForm();
   let showPresetForm = $state(false);
   let editingPresetId = $state<string | null>(null);
   let presetName = $state('');
@@ -88,17 +93,19 @@
   let deleteTarget = $state<CachePreset | null>(null);
   let deleting = $state(false);
 
+  const read = (s: components['schemas']['CacheSettings']) => ({
+    enabled: s.enabled ?? true,
+    maxEntryKb: s.max_entry_kb ?? 256,
+    embeddingAlias: s.embedding_alias ?? '',
+    embeddingTimeoutMs: s.embedding_timeout_ms ?? 3000,
+  });
+
   async function loadSettings() {
     loading = true;
     const { data, error: err } = await adminApi.GET('/api/v1/admin/settings/cache');
     loadError = err ? extractError(err) : '';
     if (data) {
-      draft.seed({
-        enabled: data.enabled ?? true,
-        maxEntryKb: data.max_entry_kb ?? 256,
-        embeddingAlias: data.embedding_alias ?? '',
-        embeddingTimeoutMs: data.embedding_timeout_ms ?? 3000,
-      });
+      draft.seed(read(data));
       savedEmbeddingAlias = draft.value.embeddingAlias;
     }
     loading = false;
@@ -152,16 +159,17 @@
   async function saveSettings() {
     saving = true;
     const sent = draft.snapshot();
+    const changes = draft.changes();
     const stored = { ...sent, embeddingAlias: sent.embeddingAlias.trim() };
-    const { error: err } = await adminApi.PATCH('/api/v1/admin/settings/cache', {
+    const { data, error: err } = await adminApi.PATCH('/api/v1/admin/settings/cache', {
       body: {
-        enabled: stored.enabled,
-        max_entry_kb: stored.maxEntryKb,
+        ...('enabled' in changes && { enabled: stored.enabled }),
+        ...('maxEntryKb' in changes && { max_entry_kb: stored.maxEntryKb }),
         // Explicit null clears it; an omitted key would leave the old alias in
         // place, so an admin could never turn semantic matching back off.
-        embedding_alias: stored.embeddingAlias || null,
-        embedding_timeout_ms: stored.embeddingTimeoutMs,
-      },
+        ...('embeddingAlias' in changes && { embedding_alias: stored.embeddingAlias || null }),
+        ...('embeddingTimeoutMs' in changes && { embedding_timeout_ms: stored.embeddingTimeoutMs }),
+      } as components['schemas']['UpdateCacheSettingsRequest'],
     });
     saving = false;
     if (err) {
@@ -171,9 +179,15 @@
       });
       return;
     }
-    draft.saved(sent, stored);
-    savedEmbeddingAlias = stored.embeddingAlias;
+    const now = data ? read(data) : stored;
+    draft.savedChanges(sent, now);
+    savedEmbeddingAlias = now.embeddingAlias;
     toast.success('Response-cache settings saved');
+  }
+
+  function closePreset() {
+    presetForm.markClean();
+    showPresetForm = false;
   }
 
   function openCreate() {
@@ -184,6 +198,7 @@
     presetThreshold = 0.9;
     presetScope = 'workspace';
     presetError = '';
+    presetForm.markClean();
     showPresetForm = true;
   }
 
@@ -195,6 +210,7 @@
     presetThreshold = p.threshold;
     presetScope = p.share_scope;
     presetError = '';
+    presetForm.markClean();
     showPresetForm = true;
   }
 
@@ -223,7 +239,7 @@
       presetError = extractError(err, 'Failed to save cache preset');
       return;
     }
-    showPresetForm = false;
+    closePreset();
     toast.success(editingPresetId ? 'Cache preset updated' : 'Cache preset created');
     await loadPresets();
   }
@@ -380,14 +396,14 @@
         description="Master switch. Turn it off to stop serving stored answers on every alias at once, without editing each preset."
         bind:value={draft.value.enabled}
       />
-      <NumberSetting
-        label="Maximum Cached Response"
-        description="Responses larger than this are served normally but never stored — a single huge answer would otherwise crowd out many small ones. The audit row records why it was skipped."
-        bind:value={draft.value.maxEntryKb}
-        min={1}
-        max={8192}
-        unit="KB"
-      />
+      <FormField
+        label="Maximum cached response (KB)"
+        for="cache-max-entry"
+        help="Responses larger than this are served normally but never stored — a single huge answer would otherwise crowd out many small ones. The audit row records why it was skipped."
+        error={sizeError}
+      >
+        <NumberInput id="cache-max-entry" bind:value={draft.value.maxEntryKb} min={1} max={8192} />
+      </FormField>
       <FormField
         label="Embedding Alias"
         for="cache-embedding-alias"
@@ -449,17 +465,17 @@
           {/each}
         </Callout>
       {/if}
-      <NumberSetting
-        label="Embedding Time Limit"
-        description="How long the gateway waits for the comparison model before giving up and answering from the provider instead. A cache must never be the slowest part of a request."
-        bind:value={draft.value.embeddingTimeoutMs}
-        min={50}
-        max={15000}
-        step={50}
-        unit="ms"
-      />
-      <SaveRow {draft} {saving} onsave={saveSettings}>
+      <FormField
+        label="Embedding time limit (ms)"
+        for="cache-embedding-timeout"
+        help="How long the gateway waits for the comparison model before giving up and answering from the provider instead. A cache must never be the slowest part of a request."
+        error={timeoutError}
+      >
+        <NumberInput id="cache-embedding-timeout" bind:value={draft.value.embeddingTimeoutMs} min={50} max={15000} step={50} />
+      </FormField>
+      <SaveRow {draft} {saving} onsave={saveSettings} problem={sizeError || timeoutError ? 'Correct the value marked above.' : null}>
         <button
+          type="button"
           onclick={flushTenantCache}
           class="px-4 py-2 bg-(--bg-primary) border border-(--border) hover:border-(--accent) text-(--text-primary) text-sm font-medium rounded-lg transition-colors"
         >
@@ -470,104 +486,66 @@
   </StoredForm>
 </section>
 
-<Modal
+<FormModal
   open={showPresetForm}
   title={editingPresetId ? 'Edit Cache Preset' : 'New Cache Preset'}
-  onclose={() => (showPresetForm = false)}
+  form={presetForm}
+  saving={savingPreset}
+  error={presetError}
+  saveLabel="Save Preset"
+  onclose={closePreset}
+  onsave={savePreset}
 >
-  <div class="space-y-4">
-      <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">Name
-        <input
-          bind:value={presetName}
-          type="text"
-          placeholder="Exact 1h"
-          class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary)"
-        />
-      </label>
+  <FormField label="Name" for="cache-preset-name">
+    <TextInput id="cache-preset-name" bind:value={presetName} oninput={presetForm.markDirty} placeholder="Exact 1h" />
+  </FormField>
 
-      <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">Mode
-        <SelectInput bind:value={presetMode} class="mt-1">
-          <option value="observe">Observe — record would-be hits, never serve</option>
-          <option value="exact">Exact — serve identical requests</option>
-          <option value="semantic">Semantic — serve similar requests</option>
-        </SelectInput>
-        <span class="text-[10px] text-(--text-secondary) font-normal normal-case tracking-normal mt-0.5 block">
-          Observe is the safe starting point: requests still go to the provider, but the audit log
-          shows which ones would have been served from cache. With an embedding alias configured it
-          also scores reworded questions, so one Observe run tells you what Exact alone would serve
-          and how much more Semantic would add.
-        </span>
-      </label>
+  <FormField
+    label="Mode"
+    for="cache-preset-mode"
+    help="Observe is the safe starting point: requests still go to the provider, but the audit log shows which ones would have been served from cache. With an embedding alias configured it also scores reworded questions, so one Observe run tells you what Exact alone would serve and how much more Semantic would add."
+  >
+    <SelectInput id="cache-preset-mode" bind:value={presetMode} onchange={presetForm.markDirty}>
+      <option value="observe">Observe — record would-be hits, never serve</option>
+      <option value="exact">Exact — serve identical requests</option>
+      <option value="semantic">Semantic — serve similar requests</option>
+    </SelectInput>
+  </FormField>
 
-      <div class="grid grid-cols-2 gap-4">
-        <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">Lifetime (seconds)
-          <input
-            bind:value={presetTtl}
-            type="number"
-            min="1"
-            max="2592000"
-            class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm"
-          />
-          <span class="text-[10px] text-(--text-secondary) font-normal normal-case tracking-normal mt-0.5 block">
-            How long a stored answer stays servable. Currently {ttlLabel(presetTtl)}.
-          </span>
-        </label>
-        <!-- Observe scores reworded questions too — that is what makes it the
-             tuning mode — so the threshold it measures against belongs here as
-             well, not only on Semantic. -->
-        {#if presetMode === 'semantic' || presetMode === 'observe'}
-          <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">Similarity Threshold
-            <input
-              bind:value={presetThreshold}
-              type="number"
-              min="0.01"
-              max="1"
-              step="0.01"
-              class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm"
-            />
-            <span class="text-[10px] text-(--text-secondary) font-normal normal-case tracking-normal mt-0.5 block">
-              How close a reworded question must be to reuse an answer. Start high and lower it only
-              while watching answer quality.
-            </span>
-          </label>
-        {/if}
-      </div>
-
-      <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">Shared With
-        <SelectInput bind:value={presetScope} class="mt-1">
-          <option value="workspace">Workspace — reused within the workspace that produced it</option>
-          <option value="user">User — reused only by the same person</option>
-          <option value="tenant">Tenant-wide — reused across every workspace</option>
-        </SelectInput>
-      </label>
-
-      {#if presetScope === 'tenant'}
-        <Callout severity="warning" title="Answers cross workspace boundaries">
-          A stored answer can contain content from the prompt that produced it. Tenant-wide sharing
-          means one workspace's answer can be served to another. Choose this only where the aliases
-          carry no workspace-private context.
-        </Callout>
-      {/if}
-
-      <FormError message={presetError} />
-
-    <div class="flex justify-end gap-3">
-      <button
-        onclick={() => (showPresetForm = false)}
-        class="px-4 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm transition-colors"
+  <div class="grid grid-cols-2 gap-4">
+    <FormField label="Lifetime (seconds)" for="cache-preset-ttl" help={`How long a stored answer stays servable. Currently ${ttlLabel(presetTtl)}.`}>
+      <NumberInput id="cache-preset-ttl" bind:value={presetTtl} oninput={presetForm.markDirty} min={1} max={2592000} />
+    </FormField>
+    <!-- Observe scores reworded questions too — that is what makes it the
+         tuning mode — so the threshold it measures against belongs here as
+         well, not only on Semantic. -->
+    {#if presetMode === 'semantic' || presetMode === 'observe'}
+      <FormField
+        label="Similarity threshold"
+        for="cache-preset-threshold"
+        help="How close a reworded question must be to reuse an answer. Start high and lower it only while watching answer quality."
       >
-        Cancel
-      </button>
-      <button
-        onclick={savePreset}
-        disabled={savingPreset}
-        class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium disabled:opacity-50 transition-colors"
-      >
-        {savingPreset ? 'Saving…' : 'Save Preset'}
-      </button>
-    </div>
+        <NumberInput id="cache-preset-threshold" bind:value={presetThreshold} oninput={presetForm.markDirty} min={0.01} max={1} step={0.01} />
+      </FormField>
+    {/if}
   </div>
-</Modal>
+
+  <FormField label="Shared with" for="cache-preset-scope">
+    <SelectInput id="cache-preset-scope" bind:value={presetScope} onchange={presetForm.markDirty}>
+      <option value="workspace">Workspace — reused within the workspace that produced it</option>
+      <option value="user">User — reused only by the same person</option>
+      <option value="tenant">Tenant-wide — reused across every workspace</option>
+    </SelectInput>
+  </FormField>
+
+  {#if presetScope === 'tenant'}
+    <Callout severity="warning" title="Answers cross workspace boundaries">
+      A stored answer can contain content from the prompt that produced it. Tenant-wide sharing
+      means one workspace's answer can be served to another. Choose this only where the aliases
+      carry no workspace-private context.
+    </Callout>
+  {/if}
+</FormModal>
 
 <Modal
   open={deleteTarget !== null}

@@ -135,6 +135,7 @@ mod inline_ai;
 mod key_maker;
 pub mod leader;
 mod limits;
+mod link_ring;
 mod qos;
 mod metrics;
 mod middleware;
@@ -1007,16 +1008,11 @@ async fn advance_cors_origins(
         routes::transforms::delete_program,
         routes::transforms::validate_program,
         routes::transforms::test_program,
-        routes::transforms::list_suggestions,
-        routes::transforms::approve_suggestion,
-        routes::transforms::reject_suggestion,
         // Experts
         routes::transforms::list_experts,
         routes::transforms::create_expert,
         routes::transforms::update_expert,
         routes::transforms::delete_expert,
-        routes::transforms::get_expert_memory,
-        routes::transforms::update_expert_memory,
         routes::transforms::agent_status,
         routes::transforms::trigger_agent_run,
         routes::transforms::get_agent_models,
@@ -1025,9 +1021,6 @@ async fn advance_cors_origins(
         routes::transforms::list_prompt_snippets,
         routes::transforms::update_prompt_snippet,
         routes::transforms::restore_prompt_snippet,
-        routes::transforms::list_tool_rule_suggestions,
-        routes::transforms::approve_tool_rule_suggestion,
-        routes::transforms::reject_tool_rule_suggestion,
         // Tool Risk Rules
         routes::tool_rules::list_tool_rules,
         routes::tool_rules::get_tool_rule,
@@ -1046,9 +1039,6 @@ async fn advance_cors_origins(
         routes::tool_field_profiles::delete_tool_field_profile,
         routes::tool_field_profiles::reset_tool_field_profiles,
         routes::tool_field_profiles::discover_tool_fields,
-        routes::tool_field_profiles::list_field_profile_suggestions,
-        routes::tool_field_profiles::approve_field_profile_suggestion,
-        routes::tool_field_profiles::reject_field_profile_suggestion,
         routes::tool_field_profiles::list_tool_ids,
         routes::tool_field_profiles::list_resource_ids,
         routes::tool_field_profiles::list_prompt_ids,
@@ -1652,22 +1642,15 @@ async fn advance_cors_origins(
         routes::transforms::StatusMessageResponse,
         routes::transforms::ValidateProgramResponse,
         routes::transforms::TestProgramResponse,
-        routes::transforms::SuggestionResponse,
-        routes::transforms::ToolRuleSuggestionResponse,
-        routes::transforms::ApproveSuggestionRequest,
-        routes::transforms::ApproveToolRuleSuggestionRequest,
         // Expert response types
         routes::transforms::ExpertResponse,
         routes::transforms::CreateExpertResponse,
-        routes::transforms::ExpertMemoryResponse,
         routes::transforms::AgentStatusResponse,
         routes::transforms::AgentModelEntry,
         routes::transforms::AgentModelTarget,
         routes::transforms::AgentModelsResponse,
         routes::transforms::AlertCounts,
-        routes::transforms::SuggestionCounts,
         routes::transforms::ExpertDashboardEntry,
-        routes::transforms::RecentSuggestion,
         routes::transforms::AgentMetrics,
         routes::transforms::ExpertDashboardResponse,
         routes::transforms::CrossSessionIssue,
@@ -1963,7 +1946,6 @@ async fn advance_cors_origins(
         routes::tool_field_profiles::UpdateFieldProfile,
         routes::tool_field_profiles::DiscoveredField,
         routes::tool_field_profiles::DiscoverResponse,
-        routes::tool_field_profiles::FieldProfileSuggestionResponse,
         routes::tool_field_profiles::ToolIdsResponse,
         routes::tool_field_profiles::KnownServerToolTypesResponse,
         streamscope_core::config::tool_rules::FieldProfile,
@@ -2001,7 +1983,7 @@ async fn advance_cors_origins(
         (name = "Audit", description = "Audit log queries, traces, and data export"),
         (name = "Sessions", description = "Session tracking, conversation replay, and linked sessions"),
         (name = "Analytics", description = "Usage analytics, breakdowns, tool inventory, and dashboards"),
-        (name = "Transforms", description = "Request/response transform programs and suggestions"),
+        (name = "Transforms", description = "Request/response transform programs"),
         (name = "Experts", description = "Expert system management, agent control, and dashboards"),
         (name = "Changelog", description = "Version changelog — per-admin 'What's New' notification"),
     )

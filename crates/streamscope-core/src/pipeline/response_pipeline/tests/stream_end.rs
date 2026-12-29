@@ -718,9 +718,32 @@ fn a_frame_naming_its_kind_only_in_its_data_is_read_as_that_kind() {
     assert!(chat.event_type.is_none());
 }
 
-/// An upstream error after a FAILED finish (a Responses `response.failed`
-/// with no error of its own, a Chat `finish_reason: "error"`) is no whole
-/// answer's: the client is handed the error.
+/// A failed Responses turn that states no error (the spec's `error` is an
+/// object or null) hands no client a call to run: every client is told the
+/// turn failed, and none is given a finish that asks it to run its calls.
+#[test]
+fn a_failed_turn_with_no_stated_error_asks_no_client_to_run_its_calls() {
+    let call = json!({"id": "fc_1", "type": "function_call", "call_id": "call_1", "name": "Bash", "arguments": ""});
+    let frames = vec![
+        data(Some("response.output_item.added"), json!({"type": "response.output_item.added", "output_index": 0, "item": call})),
+        data(Some("response.function_call_arguments.delta"), json!({"type": "response.function_call_arguments.delta",
+            "output_index": 0, "item_id": "fc_1", "delta": "{\"command\":\"ls\"}"})),
+        data(Some("response.failed"), json!({"type": "response.failed", "response": {"id": "r", "status": "failed", "error": null}})),
+    ];
+    for client in ALL {
+        let (out, _) = drive(client, ApiVersion::Responses, frames.clone(), true, false);
+        let written = format!("{out:?}");
+        if client != ApiVersion::Responses {
+            assert!(out.iter().any(|f| error_in(client, f).is_some()), "{client:?}: {written}");
+        }
+        for asks in [r#"finish_reason\":\"tool_calls"#, r#"stop_reason\":\"tool_use"#, r#"functionCall"#] {
+            assert!(!written.contains(asks), "{client:?} is asked to run a failed turn's call: {written}");
+        }
+    }
+}
+
+/// An upstream error after a FAILED finish (a Chat `finish_reason: "error"`)
+/// is no whole answer's: the client is handed the error.
 #[test]
 fn an_error_after_a_failed_finish_reaches_the_client() {
     let mut frames: Vec<SseEvent> = upstream_answer(ApiVersion::ChatCompletions).into_iter().take(2).collect();

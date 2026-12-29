@@ -34,7 +34,12 @@ pub struct ConfigResponse {
     /// Revoked spec-OAuth JWT `jti`s. Set by the proxy on every
     /// inbound JWT bearer; tokens whose `jti` is here are rejected.
     pub mcp_revoked_jtis: Vec<uuid::Uuid>,
-    /// The tenant's ES384 and ES256 public keys — every generation on this admin-api's
+    /// Every active user of the tenant. An open notification stream ends once
+    /// its user leaves this list. Absent (a body saved before the field existed)
+    /// means unknown, never "nobody".
+    #[serde(default)]
+    pub active_user_ids: Option<Vec<uuid::Uuid>>,
+    /// The tenant's ES384 public keys — every generation on this admin-api's
     /// signing ring, derived at build time.
     ///
     /// The proxy holds no signing secret, so this is the *only* way it can
@@ -513,6 +518,10 @@ impl ConfigResponse {
         });
         self.mcp_revoked_jtis.sort();
         self.mcp_revoked_jtis.dedup();
+        if let Some(users) = &mut self.active_user_ids {
+            users.sort();
+            users.dedup();
+        }
         self.mcp_jwks.sort_by(|a, b| a.kid.cmp(&b.kid));
         self.a2a_agents.sort_by(|a, b| (&a.slug, a.id).cmp(&(&b.slug, b.id)));
         self.member_limit_exceptions.sort_by_key(|e| (e.workspace_id, e.user_id));
@@ -634,6 +643,7 @@ mod tests {
             ],
             "mcp_virtual_routes": [route(4, 2, 0), route(3, 1, 1), route(2, 1, 1), route(1, 1, 0)],
             "mcp_revoked_jtis": [uuid(3), uuid(1), uuid(2), uuid(1)],
+            "active_user_ids": [uuid(5), uuid(4), uuid(6), uuid(4)],
             "mcp_jwks": [],
             "tenant_budget": null,
             "member_limit_exceptions": [],
@@ -703,6 +713,7 @@ mod tests {
             shuffle(&mut shuffled.transform_programs, seed ^ 2);
             shuffle(&mut shuffled.mcp_virtual_routes, seed ^ 3);
             shuffle(&mut shuffled.mcp_revoked_jtis, seed ^ 4);
+            shuffle(shuffled.active_user_ids.as_mut().unwrap(), seed ^ 20);
             shuffle(&mut shuffled.workspace_profiles, seed ^ 5);
             shuffle(&mut shuffled.default_profiles, seed ^ 6);
             shuffle(&mut shuffled.profile_modes, seed ^ 7);
@@ -721,6 +732,19 @@ mod tests {
         }
     }
 
+    /// A body with no list of active users is one that says nothing about them,
+    /// and reads apart from one that names nobody.
+    #[test]
+    fn a_body_without_the_active_users_is_not_an_empty_list() {
+        let mut body = serde_json::to_value(fixture()).expect("serializes");
+        body.as_object_mut().expect("an object").remove("active_user_ids").expect("the field ships");
+        let read: ConfigResponse = serde_json::from_value(body.clone()).expect("an older body still reads");
+        assert_eq!(read.active_user_ids, None);
+        body["active_user_ids"] = serde_json::json!([]);
+        let read: ConfigResponse = serde_json::from_value(body).expect("reads");
+        assert_eq!(read.active_user_ids, Some(vec![]));
+    }
+
     #[test]
     fn canonical_order_keeps_each_consumers_order() {
         let mut body = fixture();
@@ -734,6 +758,7 @@ mod tests {
         let routes: Vec<_> = body.mcp_virtual_routes.iter().map(|r| (r.virtual_server_id, r.position)).collect();
         assert_eq!(routes, [(uuid(1), 0), (uuid(1), 1), (uuid(1), 1), (uuid(2), 0)]);
         assert_eq!(body.mcp_revoked_jtis, [uuid(1), uuid(2), uuid(3)]);
+        assert_eq!(body.active_user_ids.as_deref(), Some(&[uuid(4), uuid(5), uuid(6)][..]));
         let apps = body.apps.unwrap();
         assert_eq!(apps.apps.iter().map(|a| a.id).collect::<Vec<_>>(), [uuid(1), uuid(2)]);
         assert_eq!(apps.issuer.keys.iter().map(|k| k.kid.as_str()).collect::<Vec<_>>(), ["k1", "k2"]);

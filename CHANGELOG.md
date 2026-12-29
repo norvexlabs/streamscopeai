@@ -5,6 +5,71 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.90]
+
+### Before you upgrade
+
+- **BREAKING: an expert only reports what it finds.** It no longer keeps a memory from one analysis to the next, and no longer
+  proposes transforms, tool rules or field profiles. The upgrade deletes the stored memories and all the proposals, those you
+  approved or rejected included; the rules, transforms and field profiles you made from them stay. The **Suggestions** tabs are gone
+  from **Transforms** and **Tool Policy**. For the API: the routes of the suggestions and of the experts' memory are gone, and an
+  expert accepts only the inputs `session` and `session_cluster` and the outputs `alert` and `session_label`. An expert of your own
+  that did nothing but propose now reports alerts. One that read only the tool inventory is switched off. After this
+  upgrade you cannot go back to the previous version without a backup.
+- **BREAKING: Wipe All Data also deletes the notifications of the organization.**
+- **BREAKING: embeddings and other media requests count toward the tokens per minute.** Until now only chat did, although the
+  field covered both. If a workspace or a member has a limit of tokens per minute and uses embeddings, a transcription
+  priced by tokens or a decision model, check that the limit is high enough: above it, these requests are refused as a chat request
+  is, and so are MCP calls until the minute ends. Images, video, and speech priced by characters or seconds have no token count and are not concerned. The questions that the
+  guardrail asks itself do not count and are never refused.
+- **BREAKING: the tool rules block more calls on credential files.** A tool that moves, copies or deletes such a file is blocked, and
+  so is a tool that reads several files at once when one of them is such a file. A whole folder of keys (`~/.ssh`) and the
+  credentials of a cloud or a cluster (`~/.kube/config`) are such files too. This is for profiles in **Block** mode; in
+  **Observe** the calls are only recorded. A rule that you edited is not changed. In the ready-made profile **No sandbox**, copying a
+  file is blocked as moving one is. In **In a sandbox**, a file that is moved or copied to where scheduled tasks and services are
+  read is blocked, as writing one there is.
+- **BREAKING: MCP access tokens are signed and accepted with ES384 only.** The key set no longer has P-256 keys. If you upgrade
+  directly from 2026.12.9 or older, each MCP client renews its token once. A server of your own that verifies these tokens must
+  allow `ES384`.
+- **BREAKING: an A2A request is refused when its `A2A-Extensions` header holds anything but extension addresses (URIs).** It may name
+  at most 32, of at most 512 bytes each. The agent is not contacted. The record of a request lists the addresses.
+
+### Changed
+
+- **The scroll bar is always visible in Safari on macOS**, in the console and the portal, whatever the system's setting for scroll bars.
+  In a narrow window, a row of tabs goes on a second line, and the lists of clients and workspaces are no longer cut off.
+- **Each tab of Settings has one save.** On **Budget**, **Accounting**, **Proxy**, **Scripts**, **Audit Retention**, **Agent**, **Egress**
+  and **System**, a change is stored when you choose **Save**, switches included, and leaving with unsaved changes asks first. Only
+  what you changed is sent. A number that cannot work, such as a retention of 0 days, is refused with the reason. **Run Purge Now** and **Wipe All Data** are in a
+  card of their own, away from **Save**.
+- **The open MCP notification streams of a user end when you disable or delete the user**, within about 30 seconds. The same happens
+  when you revoke the key or the token, sign the user out everywhere, or remove their access to the server. Before, a stream stayed open until its client closed it.
+- **The MCP document that describes a server no longer has the field `resource_signing_alg_values_supported`.** It is for servers that
+  sign their answers, and the gateway does not.
+- **An expert that reads groups of sessions no longer reads a session that stands alone.** It compares sessions, so it needs at least
+  two of the same key and application in one analysis. This saves one call of the LLM for each such session. It is for **Anomaly**
+  and for the experts of your own: one that must also read each session needs the input for one session (`session`).
+- **A client that leaves in the middle of an answer is charged for what the model had written by then.** It is an estimate, at about
+  four characters per token, and the request is marked **Estimated cost**. Until now only the text of the request was charged, or the
+  request was marked **Unpriced**.
+
+### Fixed
+
+- **What an expert finds is no longer lost when its LLM answers in the wrong form.** An answer that described a problem without a level
+  was stored as "nothing found". The expert now asks once more. If the LLM's context window is too small to read a session, the
+  analysis waits and you get a notification. Before, the session was judged almost unread.
+- **An `A2A-Extensions` header sent on several lines reaches the agent whole.** Only the first line did.
+- **An answer that failed at the provider without a reason is shown as a failure.** With a model used through the Responses API and a
+  client of another API, the client was told to run the tools of the failed answer.
+- **A tool with a long name works when its server is declared as a group**, as Codex does. When the name of the server and the name of
+  the tool were over 64 characters together, the client received a call to a tool that it did not know.
+- **A period chosen while a page refreshes no longer shows the old figures.** The page shows that it is loading until the figures of
+  the new period arrive.
+- **A client that names itself `_none` is counted as a client without a name.** The usage breakdown and the app filter now agree on
+  it.
+- **Linked sessions no longer disappear from the session list.** A link that would make a session its own ancestor is now refused.
+  Links stored before this release are not changed.
+
 ## [2026.12.89]
 
 ### Before you upgrade

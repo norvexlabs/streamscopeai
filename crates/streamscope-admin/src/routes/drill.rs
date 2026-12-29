@@ -274,7 +274,8 @@ pub fn exact_value(value: &str) -> Option<String> {
 }
 
 /// A recorded app id as the exact `app` filter's value: `_none` there means
-/// "no app detected", so an app literally named so has no drill.
+/// "no app detected", so a row stored under that name (an older release kept
+/// one) has no drill.
 pub fn exact_app(app: &str) -> Option<String> {
     (app != crate::audit_store::filters::NO_APP).then(|| app.to_owned())
 }

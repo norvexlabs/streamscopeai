@@ -1709,18 +1709,6 @@ pub(crate) async fn seed_rules_onto_profile(
     Ok(count)
 }
 
-/// Allocate an append `seq` and insert a new rule. Used by the agent
-/// suggestion-applier (`transforms::approve_tool_rule_suggestion`); returns
-/// `None` on a live `rule_id` collision (mirrors create's 409).
-pub(crate) async fn add_rule(
-    conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
-    rule: &ToolRule,
-) -> Result<Option<ToolRule>, ApiError> {
-    let seq = next_rule_seq(conn, tenant_id).await?;
-    insert_rule(conn, tenant_id, rule, seq).await
-}
-
 /// Overwrite a live rule's content in place (single-row update, addressed by
 /// `rule_id`). `is_builtin`/`suppressed`/`seq` are managed separately and not
 /// touched here.

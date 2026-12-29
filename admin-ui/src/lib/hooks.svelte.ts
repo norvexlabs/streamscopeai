@@ -3,7 +3,7 @@ import { consoleScope, periodFromFilters, periodToFilters, loadPersistedAuditFil
 import { beforeNavigate, goto } from '$app/navigation';
 import { navigating, page } from '$app/state';
 import { getTabFromUrl, setTabParam } from '#lib/tabs.js';
-import { singleFlight } from '#lib/singleFlight.js';
+import { PageReloads, QueuedScopeLoads } from '#lib/pageReloads.js';
 import { Pagination, type ClientList } from '#lib/pagination.svelte.js';
 export { Pagination, type ClientList };
 import { refreshCycle, PageLoads, reloadCause, type ReloadCause, type ReloadSignals } from '#lib/refreshCycle.svelte.js';
@@ -27,6 +27,8 @@ export function usePagination(opts?: { limit?: number; list?: ClientList }): Pag
 
 /** Page loads in flight across every mounted page loader. */
 const pageLoads = new PageLoads();
+/** Page loaders with a scope change waiting behind the load they are running. */
+const queuedScopes = new QueuedScopeLoads();
 
 /**
  * Composable that handles the common data-loading lifecycle:
@@ -39,6 +41,9 @@ const pageLoads = new PageLoads();
  * 3. Publishes the refresh cycle for the trend chips (`#lib/refreshCycle.svelte.js`):
  *    a scope signal or a URL change moves `scopeGeneration`, and once every
  *    page load in flight has finished, `loadsSettled` names the current refresh.
+ * 4. Publishes `scopeLoadQueued` while a period or a workspace chosen during a
+ *    load waits for it to end, so no view takes that load for the new scope's.
+ *    A URL change queues no load, so it never sets it.
  *
  * Must be called at the top level of a component's <script> block (not inside event handlers).
  *
@@ -73,19 +78,14 @@ export function usePeriodicLoad(
 	// (dashboards included): the initial unfiltered query completes, then the
 	// corrective default-filtered reload runs after it — never overlapping, so a
 	// slower earlier load cannot clobber a faster later one. Coalescing semantics
-	// live with the runner in `#lib/singleFlight.js`. A page's OWN direct loader
+	// live with the runner in `#lib/pageReloads.js`. A page's OWN direct loader
 	// calls (pagination, applyFilters) bypass this and are guarded page-side.
-	//
-	// The reload is told its cause; a trailing run that coalesced several
-	// triggers is a scope change if any of them was one.
-	let trailingCause: ReloadCause | null = null;
-	const runExclusive = singleFlight(
-		served(() => {
-			const cause = trailingCause ?? 'refresh';
-			trailingCause = null;
-			return reload(cause);
-		}),
-	);
+	const loader = {};
+	function publishQueued(queued: boolean): void {
+		queuedScopes.set(loader, queued, Date.now());
+		refreshCycle.scopeLoadQueued = queuedScopes.any(Date.now());
+	}
+	const reloads = new PageReloads((cause) => served(() => reload(cause))(), publishQueued);
 
 	// Settling for the trend chips (`#lib/refreshCycle.svelte.js`) follows the loads that
 	// actually RUN: each trigger joins the page-wide set when it fires and
@@ -100,6 +100,7 @@ export function usePeriodicLoad(
 		mine.clear();
 		waiting = [];
 		if (!pageLoads.busy(Date.now())) refreshCycle.loadsInFlight = false;
+		publishQueued(false);
 	});
 	function served(task: () => Promise<void> | void): () => Promise<void> {
 		return async () => {
@@ -114,6 +115,8 @@ export function usePeriodicLoad(
 	}
 	function finish(id: number): void {
 		if (!mine.delete(id)) return;
+		// Read again at each load's end: another loader's wait can have gone stale.
+		refreshCycle.scopeLoadQueued = queuedScopes.any(Date.now());
 		const settled = pageLoads.end(id, Date.now());
 		if (settled === null) return;
 		// Let the loaded values reach their cards before the loads are declared
@@ -127,12 +130,11 @@ export function usePeriodicLoad(
 		});
 	}
 	function trigger(task: () => Promise<void> | void, refresh: number, cause?: ReloadCause): void {
-		if (cause) trailingCause = trailingCause === 'scope' ? 'scope' : cause;
 		const id = pageLoads.begin(refresh, Date.now());
 		refreshCycle.loadsInFlight = true;
 		mine.add(id);
 		waiting.push(id);
-		void runExclusive(served(task));
+		void reloads.trigger(served(task), cause);
 	}
 
 	// The first run is the mount: it records the signals and runs `onMountFn`;
@@ -155,12 +157,7 @@ export function usePeriodicLoad(
 				trigger(onMountFn, next.refresh);
 			} else if (cause === 'scope' || cause === 'refresh') {
 				if (cause === 'scope') refreshCycle.noteScopeChange();
-				// Run now (it clears the trailing cause it set), or coalesced
-				// into the trailing run, which reads it.
-				trigger(() => {
-					trailingCause = null;
-					return reload(cause);
-				}, next.refresh, cause);
+				trigger(() => reload(cause), next.refresh, cause);
 			}
 		});
 	});

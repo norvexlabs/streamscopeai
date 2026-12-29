@@ -1264,9 +1264,12 @@ impl MediaErrorAuditCtx<'_> {
     }
 }
 
-/// Charge a media request's cost to every budget that covers it. A cost of
-/// nothing moves nothing.
-fn accrue_media_cost(ctx: &TenantRequestCtx, state: &AppState, cost: f64) {
+/// Count a media request against every limit that covers it: its cost against
+/// the budgets, its tokens against the tokens per minute. Nothing moves nothing.
+///
+/// A call the gateway makes itself (`called`) is counted by no rate: the request
+/// it serves was, and a limit reached by it would leave a text unread.
+fn accrue_media(ctx: &TenantRequestCtx, state: &AppState, cost: f64, tokens: u32, called: Option<&super::decide::Called>) {
     crate::middleware::rate_limit::update_budget_usage(
         ctx.user.tenant_id,
         ctx.user.tenant_budget.is_some(),
@@ -1277,6 +1280,16 @@ fn accrue_media_cost(ctx: &TenantRequestCtx, state: &AppState, cost: f64) {
         cost,
         &state.usage,
     );
+    if called.is_none() && crate::middleware::rate_limit::tpm_capped(&ctx.user) {
+        crate::middleware::rate_limit::update_token_usage(
+            ctx.user.tenant_id,
+            ctx.user.workspace_id,
+            ctx.user.user_id,
+            ctx.user.user_rate_override.is_some(),
+            tokens,
+            &state.usage,
+        );
+    }
 }
 
 /// What a media request whose client left while a provider worked on it is
@@ -1377,9 +1390,10 @@ impl Drop for MediaRow<'_> {
         self.ctx.describe(&mut record);
         record.upstream_model_id = target.upstream_model_id.as_deref().and_then(|s| uuid::Uuid::parse_str(s).ok());
         if !panicked && self.working.get() {
-            abandoned_charge(&target.pricing, self.endpoint, &self.body, self.content_type, &self.user.config.pricing)
-                .stamp(&mut record);
-            accrue_media_cost(self.user, self.state, record.cost);
+            let charge =
+                abandoned_charge(&target.pricing, self.endpoint, &self.body, self.content_type, &self.user.config.pricing);
+            charge.stamp(&mut record);
+            accrue_media(self.user, self.state, record.cost, charge.tokens, self.ctx.called);
         }
         if let Some(called) = self.ctx.called {
             called.wrote(&record);
@@ -1465,6 +1479,21 @@ pub(super) async fn ask_in_process(
         .map_err(|e| AppError::Internal(format!("failed to read an answer held in memory: {e}")))
 }
 
+/// A request to `endpoint` as a client of `ctx` sends it: what [`ask_in_process`]
+/// makes, without being the gateway's own.
+#[cfg(test)]
+pub(super) async fn ask_as_a_client(
+    state: Arc<AppState>,
+    ctx: TenantRequestCtx,
+    endpoint: MediaEndpoint,
+    body: serde_json::Value,
+) -> Result<Response, AppError> {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("content-type", axum::http::HeaderValue::from_static("application/json"));
+    let path = endpoint.upstream_path().to_string();
+    media_handler_inner(state, headers, path, Body::from(body.to_string()), None, Some(ctx), uuid::Uuid::now_v7(), None).await
+}
+
 /// Shared media handler implementation: auth -> rate limit -> route -> forward -> audit.
 /// Its row, if it writes one, is `request_id`'s.
 #[expect(clippy::too_many_arguments)]
@@ -1547,8 +1576,17 @@ async fn media_handler_inner(
     let attr = attribution::extract_attribution(&headers, ctx.user.user_id, &ctx.config.app_patterns, ctx.user.inline_ai);
     err_ctx.sent_by = Some(&attr);
 
-    // --- Rate limit (RPM only for media) — no-op unless a cap is configured ---
-    if let Err(e) = crate::middleware::rate_limit::check_rate_limit(&ctx.user, &state.usage, crate::middleware::rate_limit::RateSurface::Llm) {
+    // --- Rate limits (requests, then tokens per minute) — no-op unless a cap is configured ---
+    // The tokens of a call the gateway makes itself are counted by no limit
+    // (`accrue_media`), and refuse none.
+    let within = {
+        use crate::middleware::rate_limit::{RateSurface, admit_llm, check_rate_limit};
+        match called {
+            Some(_) => check_rate_limit(&ctx.user, &state.usage, RateSurface::Llm),
+            None => admit_llm(&ctx.user, &state.usage, false).map(|_| ()),
+        }
+    };
+    if let Err(e) = within {
         send_media_error_audit(&state, &err_ctx, &e).await;
         state.proxy_stats.inc_errors();
         return Err(e);
@@ -2142,6 +2180,7 @@ async fn media_handler_inner(
     record.is_baseline = Some(session_info.is_baseline);
 
     // --- Calculate media cost from resolved pricing ---
+    let mut tokens = 0;
     if upstream_status.is_success() {
         let measured = extract_billable_units(&result_bytes, &body_bytes, endpoint);
         if endpoint == MediaEndpoint::Decisions && !measured.is_empty() {
@@ -2149,16 +2188,18 @@ async fn media_handler_inner(
             record.prompt_tokens = count(crate::pricing::Unit::InputToken);
             record.completion_tokens = count(crate::pricing::Unit::OutputToken);
         }
-        media_charge(&actual_target.pricing, endpoint, measured, &body_bytes, &content_type, &ctx.config.pricing).stamp(&mut record);
+        let charge = media_charge(&actual_target.pricing, endpoint, measured, &body_bytes, &content_type, &ctx.config.pricing);
+        charge.stamp(&mut record);
+        tokens = charge.tokens;
     }
 
     // /metrics: media requests carry the upstream's actual status
     // (record.status_code is only set on failure), relayed to the client.
     state.proxy_stats.record_upstream_duration(super::outcome::ProviderLabel::of(&record.provider), latency_total_ms);
     super::outcome::report(super::outcome::Reason::of_upstream_status(upstream_status.as_u16()));
-    // The budget moves before the row is sent, since the send may wait for
+    // The limits move before the row is sent, since the send may wait for
     // room and a caller gone then must not take the charge with it.
-    accrue_media_cost(&ctx, &state, record.cost);
+    accrue_media(&ctx, &state, record.cost, tokens, called);
     send_row(&state, record, called).await;
 
     // --- Validate response Content-Type for binary endpoints (audio/speech) ---
@@ -2224,6 +2265,15 @@ struct MediaCharge {
     /// Nothing priced was measured or estimated, or a price could not be
     /// stated in the accounting currency: the cost is a floor.
     unpriced: bool,
+    /// The tokens of it, measured or estimated as the charge is: what counts
+    /// toward the tokens per minute. Characters, images and seconds are none.
+    tokens: u32,
+}
+
+/// The tokens among `units`. An input's audio tokens are part of its input ones.
+fn tokens_of(units: &crate::pricing::Units) -> u32 {
+    use crate::pricing::Unit;
+    u32::try_from(units.get(Unit::InputToken).saturating_add(units.get(Unit::OutputToken))).unwrap_or(u32::MAX)
 }
 
 /// Price a media request: what the provider counted (`measured`), else — when
@@ -2249,15 +2299,15 @@ fn media_charge(
         // response carrying no meterable unit is a gap in what is measured,
         // not a free request — unless the client funded it.
         let unpriced = !billing.is_known() || (measured.is_empty() && !rates.zero_rated);
-        return MediaCharge { billing, estimated: false, unpriced };
+        return MediaCharge { billing, estimated: false, unpriced, tokens: tokens_of(&measured) };
     }
     let priced = |unit: crate::pricing::Unit| rates.units.contains_key(&unit);
     match super::media_measure::estimate(endpoint, body, content_type, priced) {
         Some(estimate) => {
             let billing = bill(&estimate);
-            MediaCharge { unpriced: !billing.is_known(), estimated: true, billing }
+            MediaCharge { unpriced: !billing.is_known(), estimated: true, billing, tokens: tokens_of(&estimate) }
         }
-        None => MediaCharge { billing: bill(&measured), estimated: false, unpriced: true },
+        None => MediaCharge { billing: bill(&measured), estimated: false, unpriced: true, tokens: 0 },
     }
 }
 
@@ -3451,6 +3501,27 @@ data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":3}}\n\n",
             .stamp(&mut transcription);
         assert_eq!(transcription.cost, 0.0);
         assert_eq!(transcription.badges, vec![crate::audit::AuditBadge::Unpriced]);
+    }
+
+    /// The tokens a media request is limited by are the provider's count, else
+    /// the estimate it is charged by; characters, images and seconds are none, and
+    /// an input's audio tokens are not counted twice.
+    #[test]
+    fn only_tokens_count_toward_the_tokens_per_minute() {
+        use crate::pricing::{Currency, PricingSettings, Rate, Rates, Unit};
+        let rates = Rates::from_units(std::collections::BTreeMap::from([(Unit::InputToken, Rate::Flat(1.0))]), Currency::USD);
+        let tokens = |endpoint, answer: &str, body: &str| {
+            let measured = extract_billable_units(answer.as_bytes(), body.as_bytes(), endpoint);
+            media_charge(&rates, endpoint, measured, body.as_bytes(), "application/json", &PricingSettings::default()).tokens
+        };
+        assert_eq!(tokens(MediaEndpoint::Embeddings, r#"{"usage":{"prompt_tokens":7,"total_tokens":7}}"#, "{}"), 7);
+        assert_eq!(tokens(MediaEndpoint::Embeddings, r#"{"data":[]}"#, &"a".repeat(400)), 100);
+        let transcribed = r#"{"text":"hi","usage":{"type":"tokens","input_tokens":14,"input_token_details":{"audio_tokens":10},"output_tokens":5}}"#;
+        assert_eq!(tokens(MediaEndpoint::AudioTranscriptions, transcribed, ""), 19);
+        assert_eq!(tokens(MediaEndpoint::AudioTranscriptions, r#"{"text":"hi","duration":9.2}"#, ""), 0);
+        assert_eq!(tokens(MediaEndpoint::AudioSpeech, "", r#"{"input":"hello"}"#), 0);
+        assert_eq!(tokens(MediaEndpoint::ImagesGenerations, r#"{"data":[{"b64_json":"QQ=="}]}"#, r#"{"prompt":"a cat"}"#), 0);
+        assert_eq!(tokens(MediaEndpoint::VideosGenerations, "{}", r#"{"seconds":4}"#), 0);
     }
 
     /// A guard's row for a handler unwound by a panic is the gateway's

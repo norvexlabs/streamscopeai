@@ -259,8 +259,8 @@ pub(crate) async fn open_stream(
 
 /// Forward one JSON-RPC envelope to the agent and return its reply.
 ///
-/// `service_headers` carries the pass-through A2A service parameters
-/// (`A2A-Version`, `A2A-Extensions`) exactly as the client sent them.
+/// `service_headers` carries the A2A service parameters (`A2A-Version`,
+/// `A2A-Extensions`).
 /// Transport-level failures come back as `AppError::Upstream`-free internal
 /// errors — the caller renders a sanitized JSON-RPC `-32603`, never the raw
 /// transport error.

@@ -9,11 +9,46 @@
 //  - Any other load (a refresh, an auto-refresh tick) keeps what is shown —
 //    content or empty state — until the new data lands, so a live dashboard
 //    never blinks.
+//  - A scope change during a load waits for it (`refreshCycle.scopeLoadQueued`):
+//    the load that ends answers the scope before, so the skeleton stays until
+//    the waiting one has answered.
 //
 // `loadedScope` is the scope generation of the last finished load, or null
 // before any.
 export function showSkeleton(loading: boolean, loadedScope: number | null, scope: number): boolean {
 	return loading && loadedScope !== scope;
+}
+
+/** What a view remembers of its loads. */
+export interface LoadMark {
+	/** The scope its last finished load answered, or null before any. */
+	readonly loadedScope: number | null;
+	/** A load ran since: the view waits for an answer. */
+	readonly awaiting: boolean;
+}
+
+/**
+ * The mark after `loading`, `queued` or `scope` moved. A view that is not
+ * loading is loaded for the current scope: its load ended, or the change
+ * reloads nothing of it (a tab, an anchor, a URL a page does not load from).
+ * While a scope load is queued it is neither: what it holds answers the scope
+ * before, so the mark waits — for the end of the queue, never for a load of this
+ * view, which may have none to come. An unchanged mark is the same object, so a
+ * reader is not told of a change there was not.
+ */
+export function nextMark(mark: LoadMark, loading: boolean, queued: boolean, scope: number): LoadMark {
+	if (loading) return mark.awaiting ? mark : { ...mark, awaiting: true };
+	if (queued || (mark.loadedScope === scope && !mark.awaiting)) return mark;
+	return { loadedScope: scope, awaiting: false };
+}
+
+/**
+ * The skeleton of a view: `showSkeleton`, where a view whose load ended with a
+ * scope load queued behind it is still loading. A view that was not loading
+ * keeps what it shows until a load of its own starts.
+ */
+export function markSkeleton(mark: LoadMark, loading: boolean, queued: boolean, scope: number): boolean {
+	return showSkeleton(loading || (queued && mark.awaiting), mark.loadedScope, scope);
 }
 
 // A list the viewer drives (`useRefreshView`): only a refresh keeps what is

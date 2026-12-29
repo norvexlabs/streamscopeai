@@ -63,9 +63,52 @@ pub struct NamespacedTools {
     /// Each declared namespace's own object without its `tools`
     /// (`description`, `defer_loading`, …), in declaration order.
     declared: Vec<(String, Map<String, Value>)>,
+    /// Joined name → the name sent in its place ([`Self::fit_names`]).
+    shortened: HashMap<String, String>,
 }
 
+/// How much of a joined name [`NamespacedTools::fit_names`] keeps before `_`
+/// and eight characters of the whole name's hash: 64 in all, the most a Chat
+/// Completions function name may be.
+const KEPT_OF_A_LONG_NAME: usize = 55;
+
 impl NamespacedTools {
+    /// Give each member whose joined name no upstream takes — too long, or with
+    /// a character a tool name may not have — a name one takes, and know the
+    /// member by it from here on: a model answers with the name it was sent.
+    /// The name is the start of the joined one and a hash of all of it, so two
+    /// members never share one and a member has the same one on every turn.
+    /// Returns what was renamed, as `(joined, sent)`.
+    pub(crate) fn fit_names(&mut self) -> Vec<(String, String)> {
+        use sha2::{Digest, Sha256};
+        let mut long: Vec<String> =
+            self.members.keys().filter(|name| crate::pipeline::sanitize::sanitize_name(name).1).cloned().collect();
+        long.sort();
+        for joined in &long {
+            let (clean, _) = crate::pipeline::sanitize::sanitize_name(joined);
+            let hash = hex::encode(&Sha256::digest(joined.as_bytes())[..4]);
+            // A sanitized name is ASCII: any cut is at a character.
+            let sent = format!("{}_{hash}", &clean[..clean.len().min(KEPT_OF_A_LONG_NAME)]);
+            if let Some(member) = self.members.remove(joined) {
+                self.members.insert(sent.clone(), member);
+            }
+            self.shortened.insert(joined.clone(), sent);
+        }
+        long.into_iter().filter_map(|joined| self.shortened.get(&joined).cloned().map(|sent| (joined, sent))).collect()
+    }
+
+    /// The name a member's joined name was sent as, where that is another one:
+    /// a Responses upstream names the member of its namespace, which reads as
+    /// the joined name.
+    pub(crate) fn sent_as(&self, joined: &str) -> Option<&str> {
+        self.shortened.get(joined).map(String::as_str)
+    }
+
+    /// Every name sent in place of a joined one → the joined name.
+    pub(crate) fn joined_by_sent(&self) -> HashMap<String, String> {
+        self.shortened.iter().map(|(joined, sent)| (sent.clone(), joined.clone())).collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.members.is_empty()
     }
@@ -575,6 +618,42 @@ mod answer {
         assert_eq!(crate::api::domain::tool_call_item(&item).unwrap().name, "mcp__web__web_fetch");
     }
 
+    /// A model answers with the name it was sent, so a member whose joined name
+    /// is longer than a tool name may be still comes back as that member: from
+    /// an upstream that was sent the joined name, and from a Responses one that
+    /// was sent the group and answers with it.
+    #[test]
+    fn a_member_with_a_long_joined_name_comes_back_as_itself() {
+        let (ns, member) = ("mcp__customer_relationship_management", "list_every_open_opportunity_of_an_account");
+        let mut request = crate::api::ApiRequest::Responses(
+            serde_json::from_value(json!({"model": "m", "input": "hi", "tools": [{"type": "namespace", "name": ns, "description": "d",
+                "tools": [{"type": "function", "name": member}, {"type": "function", "name": format!("{member}s")}]}]}))
+            .unwrap(),
+        );
+        let crate::api::ApiRequest::Responses(req) = &mut request else { unreachable!() };
+        flatten(req).unwrap();
+        crate::pipeline::sanitize::sanitize_tool_names(&mut request);
+        let crate::api::ApiRequest::Responses(req) = &request else { unreachable!() };
+        let sent: Vec<&str> = req.tools.iter().flatten().filter_map(|t| t.function_name()).collect();
+        assert_eq!(sent.iter().collect::<std::collections::HashSet<_>>().len(), 2, "two tools, two names: {sent:?}");
+        for (name, own) in sent.iter().zip([member.to_string(), format!("{member}s")]) {
+            assert!(name.len() <= 64, "{name}");
+            assert_eq!(req.namespaced.split(name), (Some(ns), own.as_str()));
+            // The upstream's own spelling of the call reads as the same name.
+            let item = json!({"type": "function_call", "namespace": ns, "name": own, "arguments": "{}"});
+            let mut events = vec![DomainEvent::ToolCallDelta {
+                index: 0,
+                id: Some("c".into()),
+                function_name: call_item_name(&item).map(Cow::into_owned),
+                arguments_delta: String::new(),
+                form: CallArguments::Json,
+            }];
+            let renames = crate::pipeline::sanitize::sanitize_domain_events(&mut events, &req.namespaced);
+            assert!(renames.is_empty(), "the client is told of no rename: {renames:?}");
+            assert!(matches!(&events[0], DomainEvent::ToolCallDelta { function_name: Some(n), .. } if n == name), "{events:?}");
+        }
+    }
+
     #[test]
     fn a_translated_stream_names_the_member_of_its_namespace_to_a_responses_client() {
         let mut builder = crate::pipeline::translate::ResponsesResponseBuilder::new("resp_1".into(), "m".into())
@@ -615,8 +694,10 @@ mod properties {
     use serde_json::json;
 
     fn namespaces() -> impl Strategy<Value = Vec<(String, Vec<String>)>> {
-        // Lower-case names hold no `__`, so no two joined names can meet.
-        proptest::collection::btree_map("[a-z]{1,6}", proptest::collection::btree_set("[a-z]{1,6}", 1..4), 0..4)
+        // Lower-case names hold no `__`, so no two joined names can meet. Some are longer than a tool name
+        // may be, alike in all but their last letters, or hold a character no tool name may.
+        let name = || prop_oneof![4 => "[a-z]{1,6}", 1 => "a{60}[a-z]{1,6}", 1 => "[a-z]{1,3}[.é][a-z]{1,3}"];
+        proptest::collection::btree_map(name(), proptest::collection::btree_set(name(), 1..4), 0..4)
             .prop_map(|m| m.into_iter().map(|(ns, members)| (ns, members.into_iter().collect())).collect())
     }
 
@@ -650,10 +731,21 @@ mod properties {
             let mut req: ResponsesRequest = serde_json::from_value(body).unwrap();
             let original = serde_json::to_value(&req).unwrap();
             flatten(&mut req).unwrap();
+            let mut request = crate::api::ApiRequest::Responses(req);
+            crate::pipeline::sanitize::sanitize_tool_names(&mut request);
+            let crate::api::ApiRequest::Responses(req) = request else { unreachable!() };
+            for (ns, members) in &groups {
+                for member in members {
+                    let flat = flat_name(ns, member);
+                    let sent = req.namespaced.sent_as(&flat).unwrap_or(&flat);
+                    prop_assert_eq!(req.namespaced.split(sent), (Some(ns.as_str()), member.as_str()));
+                }
+            }
 
             let names: Vec<&str> = req.tools.iter().flatten().filter_map(|t| t.function_name()).collect();
             let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
             prop_assert_eq!(unique.len(), names.len());
+            prop_assert!(names.iter().all(|n| !crate::pipeline::sanitize::sanitize_name(n).1), "a name no upstream takes: {:?}", names);
             prop_assert_eq!(names.len(), top.len() + all_members.len());
             prop_assert!(req.tools.iter().flatten().all(|t| t.r#type != "namespace"));
             // A history of only a message reads as messages, with no call to fold.

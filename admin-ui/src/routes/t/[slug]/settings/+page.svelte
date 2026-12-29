@@ -11,7 +11,6 @@
   import EgressSettingsSection from '#lib/components/settings/EgressSettingsSection.svelte';
   import DefaultsSettingsSection from '#lib/components/settings/DefaultsSettingsSection.svelte';
   import BudgetSettingsSection from '#lib/components/settings/BudgetSettingsSection.svelte';
-  import LoopGuardSettingsSection from '#lib/components/settings/LoopGuardSettingsSection.svelte';
   import AccountingSettingsSection from '#lib/components/settings/AccountingSettingsSection.svelte';
   import PlatformStorageSection from '#lib/components/settings/PlatformStorageSection.svelte';
   import { adminApi } from '#lib/api-client.js';
@@ -102,10 +101,7 @@
     {:else if active === 'defaults'}
       <DefaultsSettingsSection {isSystemTenant} />
     {:else if active === 'budget'}
-      <div class="space-y-8">
-        <BudgetSettingsSection />
-        <LoopGuardSettingsSection />
-      </div>
+      <BudgetSettingsSection />
     {:else if active === 'accounting'}
       <AccountingSettingsSection />
     {:else if active === 'proxy'}

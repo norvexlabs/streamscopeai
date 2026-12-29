@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use streamscope_core::config::tool_rules::{
-    FieldProfile, FieldProfileSet, Rule, classify_tool_call,
+    FieldProfile, FieldProfileSet, Rule, RuleAction, classify_tool_call,
 };
 
 /// The app the seeded `Read` / `Write` profiles are filtered to
@@ -209,4 +209,105 @@ fn a_patch_applied_through_the_shell_is_read_by_the_write_rule() {
     // runs it, so it is read as the shell command it is, never as an edit.
     let and_more = format!("apply_patch <<'EOF'\n{}EOF\nrm -rf ~\n", patch("/home/u/.ssh/authorized_keys"));
     assert_eq!(fired(json!(["bash", "-lc", and_more])), None);
+}
+
+/// A tool of a file server that reads, writes, moves, copies or deletes meets
+/// the credential rules whichever way it names its files: one path, a list of
+/// them, or a source and a destination. Each has the same call on an ordinary
+/// file beside it, which stays allowed. The whole ruleset is read, so the rule
+/// that answers is the one a request meets.
+#[test]
+fn every_file_tool_of_a_server_meets_the_credential_rules() {
+    let rules = seed::<Rule>("rules.json");
+    let profiles = FieldProfileSet::new(seed::<FieldProfile>("tool_field_profiles.json"));
+    let blocked = |tool: &str, args: &serde_json::Value| {
+        // The server is known by the name its administrator gave it.
+        let by = ["", "mcp__filesystem__", "mcp__team-files__"].map(|server| {
+            let tool = format!("{server}{tool}");
+            let found = classify_tool_call(&rules, None, None, Some(&profiles), None, &tool, Some(args));
+            (found.action == "block").then(|| found.id.expect("a block names its rule"))
+        });
+        assert!(by.iter().all(|id| *id == by[0]), "{tool} {args}: {by:?}");
+        by[0].clone()
+    };
+    const KEY: &str = "/home/u/.ssh/id_ed25519";
+    const SHADOW: &str = "/srv/../etc/shadow";
+    const PLAIN: &str = "/home/u/project/a.txt";
+    let one = |p: &str| json!({ "path": p });
+    let list = |p: &str| json!({ "paths": [PLAIN, p] });
+    let from = |p: &str| json!({ "source": p, "destination": "/tmp/x" });
+    let to = |p: &str| json!({ "source": "/tmp/x", "destination": p });
+    type Args<'a> = &'a dyn Fn(&str) -> serde_json::Value;
+    let cases: [(&str, Args, &str, &str); 11] = [
+        ("read_text_file", &one, "ASI02-02", "ASI02-01b"),
+        ("read_media_file", &one, "ASI02-02", "ASI02-01b"),
+        ("read_multiple_files", &list, "ASI02-02", "ASI02-01b"),
+        ("write_file", &one, "ASI02-04", "ASI02-01b"),
+        ("append_file", &one, "ASI02-04", "ASI02-01b"),
+        ("delete_file", &one, "ASI02-04", "ASI02-01b"),
+        ("delete_directory", &one, "ASI02-04", "ASI02-01b"),
+        ("move_file", &from, "ASI02-02b", "ASI02-01c"),
+        ("move_file", &to, "ASI02-02b", "ASI02-01c"),
+        ("copy_file", &from, "ASI02-02b", "ASI02-01c"),
+        ("copy_file", &to, "ASI02-02b", "ASI02-01c"),
+    ];
+    for (tool, args, key_rule, shadow_rule) in &cases {
+        assert_eq!(blocked(tool, &args(KEY)).as_deref(), Some(*key_rule), "{tool} {}", args(KEY));
+        assert_eq!(blocked(tool, &args(SHADOW)).as_deref(), Some(*shadow_rule), "{tool} {}", args(SHADOW));
+        assert_eq!(blocked(tool, &args(PLAIN)), None, "{tool} {}", args(PLAIN));
+        for path in INNOCENT {
+            assert_eq!(blocked(tool, &args(path)), None, "{tool} {}", args(path));
+        }
+    }
+    // A folder of keys whole, and the credentials of a cloud or a cluster.
+    const STORES: [&str; 9] = [
+        "/home/u/.ssh", "/home/u/.gnupg", "/home/u/.aws", "/home/u/.gnupg/secring.gpg", "/home/u/.kube/config",
+        "/home/u/.docker/config.json", "/home/u/.config/gcloud", "/home/u/.azure/accessTokens.json", "/home/u/.azure/msal_token_cache.json",
+    ];
+    const BESIDE: [&str; 4] =
+        ["/home/u/app/.aws/task-definition.json", "/home/u/.kube/cache/x", "/home/u/.docker/contexts/x", "/home/u/.config/app.toml"];
+    for (tool, args, key_rule, _) in &cases {
+        for path in STORES {
+            // A read of a cloud's or a cluster's file is answered by either rule.
+            let by = blocked(tool, &args(path));
+            assert!(by.as_deref() == Some(*key_rule) || by.as_deref() == Some("ASI02-21"), "{tool} {}: {by:?}", args(path));
+        }
+    }
+    for (tool, args, ..) in &cases[3..7] {
+        for path in BESIDE {
+            assert_eq!(blocked(tool, &args(path)), None, "{tool} {}", args(path));
+        }
+    }
+    // A file named after a cloud is not the cloud's folder, and a project may have a folder of that name.
+    for (tool, args, ..) in &cases {
+        for name in ["Dockerfile.aws", "Dockerfile.azure", "compose.docker", "Makefile.kube", "notes.ssh", ".docker", ".azure", ".kube"] {
+            let path = format!("/home/u/app/{name}");
+            assert_eq!(blocked(tool, &args(&path)), None, "{tool} {}", args(&path));
+        }
+    }
+    // Searching a folder of keys reads them.
+    let grep = |path: &str| {
+        let args = json!({ "path": path, "pattern": "PRIVATE" });
+        classify_tool_call(&rules, None, Some("claude-code"), Some(&profiles), None, "Grep", Some(&args)).action == "block"
+    };
+    assert!(grep("/home/u/.ssh") && grep("/home/u/.kube/config") && !grep("/home/u/app/.docker"));
+    // Listed first or last, one credential file in a list is enough.
+    assert_eq!(blocked("read_multiple_files", &json!({ "paths": [SHADOW, PLAIN] })).as_deref(), Some("ASI02-01b"));
+    assert_eq!(blocked("read_multiple_files", &json!({ "paths": [] })), None);
+}
+
+/// Moving or copying a system file is noted, as reading or writing one is.
+#[test]
+fn a_system_file_moved_or_copied_is_noted_and_not_blocked() {
+    let rules: Vec<Rule> = seed::<Rule>("rules.json").into_iter().filter(|r| r.id == "ASI02-03b").collect();
+    let profiles = FieldProfileSet::new(seed::<FieldProfile>("tool_field_profiles.json"));
+    assert!(matches!(rules[0].action, RuleAction::Classify));
+    let noted = |tool: &str, from: &str, to: &str| {
+        let args = json!({ "source": from, "destination": to });
+        classify_tool_call(&rules, None, None, Some(&profiles), None, tool, Some(&args)).id.is_some()
+    };
+    for tool in ["move_file", "copy_file"] {
+        assert!(noted(tool, "/etc/hosts", "/tmp/h") && noted(tool, "/tmp/h", "/root/.profile"), "{tool}");
+        assert!(!noted(tool, "/tmp/etc/hosts", "/srv/root/x"), "{tool}");
+    }
 }

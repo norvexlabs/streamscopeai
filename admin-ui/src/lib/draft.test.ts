@@ -4,7 +4,7 @@ import { discardAll, Draft, hasUnsaved } from './draft.svelte.js';
 import { leaveGuard } from './leaveGuard.svelte.js';
 
 const off: (() => void)[] = [];
-const watched = <T>(v: T) => {
+const watched = <T extends object>(v: T) => {
 	const d = new Draft(v);
 	off.push(d.watch());
 	return d;
@@ -41,6 +41,45 @@ describe('Draft', () => {
 		expect(d.value.n).toBe(2);
 	});
 
+	it('takes the server\'s value of what was not typed during the save', () => {
+		const d = new Draft({ x: 1, y: 1, z: 1 });
+		d.value.x = 2;
+		const sent = d.snapshot();
+		d.value.z = 5;
+		d.savedChanges(sent, { x: 2, y: 9, z: 1 });
+		expect(d.value).toEqual({ x: 2, y: 9, z: 5 });
+		expect(d.changes()).toEqual({ z: 5 });
+	});
+
+	it('keeps a setting stored whole together when one of its values was typed during the save', () => {
+		const d = new Draft({ mode: 'observe', at: 8, daily: 0 });
+		d.value.daily = 5;
+		const sent = d.snapshot();
+		d.value.at = 9;
+		d.savedChanges(sent, { mode: 'stop', at: 20, daily: 5 }, [['mode', 'at']]);
+		expect(d.value).toEqual({ mode: 'observe', at: 9, daily: 5 });
+	});
+
+	it('a form saved whole keeps all its values when one was typed during the save', () => {
+		const d = new Draft({ claim: 'groups', pattern: '' });
+		d.value.claim = 'roles';
+		const sent = d.snapshot();
+		d.value.pattern = 'x';
+		d.saved(sent, { claim: '', pattern: '' });
+		expect(d.value).toEqual({ claim: 'roles', pattern: 'x' });
+	});
+
+	it('keeps a number emptied during the save empty', () => {
+		const d = new Draft<{ n?: number; m: number }>({ n: 1, m: 1 });
+		d.value.m = 2;
+		const sent = d.snapshot();
+		d.value.n = undefined;
+		d.savedChanges(sent, sent);
+		expect(d.value.n).toBeUndefined();
+		expect(d.dirty).toBe(true);
+		expect(d.blank).toBe(true);
+	});
+
 	it('discard after any edit is the stored value', () => {
 		const obj = fc.dictionary(fc.string(), fc.jsonValue());
 		fc.assert(
@@ -53,6 +92,32 @@ describe('Draft', () => {
 				expect(d.dirty).toBe(false);
 			}),
 		);
+	});
+});
+
+describe('changes', () => {
+	it('holds only what differs from what is stored', () => {
+		const d = new Draft({ a: 1, b: 'x', c: false });
+		expect(d.changes()).toEqual({});
+		d.value.c = true;
+		expect(d.changes()).toEqual({ c: true });
+		expect(d.changed('c')).toBe(true);
+		expect(d.changed('a')).toBe(false);
+	});
+
+	it('sends the whole of a setting that is stored whole, and only then', () => {
+		const d = new Draft({ mode: 'off', at: 3, other: 1 });
+		d.value.other = 2;
+		expect(d.changes([['mode', 'at']])).toEqual({ other: 2 });
+		d.value.at = 4;
+		expect(d.changes([['mode', 'at']])).toEqual({ mode: 'off', at: 4, other: 2 });
+	});
+
+	it('counts from what a save stored', () => {
+		const d = new Draft({ a: 1 });
+		d.value.a = 2;
+		d.saved(d.snapshot());
+		expect(d.changes()).toEqual({});
 	});
 });
 

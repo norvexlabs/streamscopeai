@@ -209,18 +209,6 @@ pub struct AdminSettings {
     pub agent_http_max_retries: usize,
     /// Sessions per analysis batch. Env: `AGENT_SESSION_BATCH_LIMIT`. Default: 50.
     pub agent_session_batch_limit: i64,
-    /// Maximum new suggestions stored per (tenant, expert axis, cycle, kind).
-    /// Excess proposals from a single analysis call are truncated with a warn
-    /// log. Prevents a single noisy cycle from flooding the suggestions queue.
-    /// Env: `AGENT_SUGGESTIONS_PER_CYCLE_CAP`. Default: 3.
-    pub agent_suggestions_per_cycle_cap: usize,
-    /// Minimum number of cycles a pending suggestion must be re-proposed
-    /// before it surfaces to operators. One-shot hallucinations accumulate
-    /// `seen_count = 1` and never reach the UI; only patterns the agent
-    /// re-proposes across multiple cycles cross the gate. Set to `1` to
-    /// surface every proposal on first sight (legacy behavior).
-    /// Env: `AGENT_SUGGESTION_MIN_SEEN`. Default: 2.
-    pub agent_suggestion_min_seen: i32,
 
     // -- Misc --
     /// Max script upload size (bytes). Env: `MAX_SCRIPT_SIZE`. Default: 100000.
@@ -328,8 +316,6 @@ impl Default for AdminSettings {
             agent_session_concurrency: 4,
             agent_http_max_retries: 2,
             agent_session_batch_limit: 50,
-            agent_suggestions_per_cycle_cap: 3,
-            agent_suggestion_min_seen: 2,
             max_script_size: 100_000,
             seeds_dir: "seeds".to_string(),
             mcp_oauth_pending_ttl_secs: 600,
@@ -424,8 +410,6 @@ impl AdminSettings {
         parse_env!("AGENT_SESSION_CONCURRENCY", cfg.agent_session_concurrency);
         parse_env!("AGENT_HTTP_MAX_RETRIES", cfg.agent_http_max_retries);
         parse_env!("AGENT_SESSION_BATCH_LIMIT", cfg.agent_session_batch_limit);
-        parse_env!("AGENT_SUGGESTIONS_PER_CYCLE_CAP", cfg.agent_suggestions_per_cycle_cap);
-        parse_env!("AGENT_SUGGESTION_MIN_SEEN", cfg.agent_suggestion_min_seen);
         parse_env!("MAX_SCRIPT_SIZE", cfg.max_script_size);
         if let Ok(v) = std::env::var("SEEDS_DIR") {
             cfg.seeds_dir = v;
@@ -593,14 +577,6 @@ impl AdminSettings {
                 "AGENT_SESSION_BATCH_LIMIT".to_string(),
                 self.agent_session_batch_limit.to_string(),
             ),
-            (
-                "AGENT_SUGGESTIONS_PER_CYCLE_CAP".to_string(),
-                self.agent_suggestions_per_cycle_cap.to_string(),
-            ),
-            (
-                "AGENT_SUGGESTION_MIN_SEEN".to_string(),
-                self.agent_suggestion_min_seen.to_string(),
-            ),
             ("MAX_SCRIPT_SIZE".to_string(), self.max_script_size.to_string()),
             ("SEEDS_DIR".to_string(), self.seeds_dir.clone()),
             (
@@ -673,8 +649,6 @@ impl AdminSettings {
         check!(agent_session_concurrency, "AGENT_SESSION_CONCURRENCY");
         check!(agent_http_max_retries, "AGENT_HTTP_MAX_RETRIES");
         check!(agent_session_batch_limit, "AGENT_SESSION_BATCH_LIMIT");
-        check!(agent_suggestions_per_cycle_cap, "AGENT_SUGGESTIONS_PER_CYCLE_CAP");
-        check!(agent_suggestion_min_seen, "AGENT_SUGGESTION_MIN_SEEN");
         check!(max_script_size, "MAX_SCRIPT_SIZE");
         check!(seeds_dir, "SEEDS_DIR");
         check!(mcp_oauth_pending_ttl_secs, "MCP_OAUTH_PENDING_TTL_SECS");

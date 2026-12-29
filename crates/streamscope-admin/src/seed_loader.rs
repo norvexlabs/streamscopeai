@@ -1012,8 +1012,8 @@ fn parse_script(raw: &str) -> Option<ScriptDef> {
 /// ---
 /// axis: security
 /// description: Detects prompt injection...
-/// input_types: [session, memory]
-/// output_types: [transform_suggestion, alert, memory]
+/// input_types: [session]
+/// output_types: [alert]
 /// ---
 ///
 /// <prompt content>
@@ -1178,8 +1178,8 @@ mod tests {
     #[test]
     fn parse_yaml_list_basic() {
         assert_eq!(
-            parse_yaml_list("[session, memory]"),
-            vec!["session", "memory"]
+            parse_yaml_list("[session, session_cluster]"),
+            vec!["session", "session_cluster"]
         );
     }
 
@@ -1207,16 +1207,16 @@ mod tests {
 ---
 axis: security
 description: Detects threats
-input_types: [session, memory]
-output_types: [transform_suggestion, alert, memory]
+input_types: [session, session_cluster]
+output_types: [alert, session_label]
 ---
 
 You are a security expert.";
         let expert = parse_expert_frontmatter(content).unwrap();
         assert_eq!(expert.axis, "security");
         assert_eq!(expert.description, "Detects threats");
-        assert_eq!(expert.input_types, vec!["session", "memory"]);
-        assert_eq!(expert.output_types, vec!["transform_suggestion", "alert", "memory"]);
+        assert_eq!(expert.input_types, vec!["session", "session_cluster"]);
+        assert_eq!(expert.output_types, vec!["alert", "session_label"]);
         assert!(expert.raw_prompt.contains("You are a security expert."));
     }
 
@@ -1925,8 +1925,6 @@ let y = 2;
                 .flat_map(|m| m.snippet_keys.iter().map(String::as_str))
                 .collect();
             for (phrase, key) in [
-                ("Tool Risk Rules Output snippet", "tool_rules"),
-                ("Field Profile Suggestions snippet", "field_profile_suggestion"),
                 ("Session Label Output snippet", "session_label"),
                 ("Session Label snippet", "session_label"),
             ] {
@@ -1941,9 +1939,8 @@ let y = 2;
             // A body may only mention an output channel its axis carries.
             for m in &members {
                 for (token, output_type) in [
-                    ("proposed_tool_rules", "tool_rules"),
-                    ("proposed_field_profiles", "field_profile_suggestion"),
                     ("session_labels", "session_label"),
+                    ("alert_level", "alert"),
                 ] {
                     if m.raw_prompt.contains(token) {
                         assert!(
@@ -1968,8 +1965,7 @@ let y = 2;
 
     #[test]
     fn seed_expert_frontmatter_matches_default_pools() {
-        // The seeded topology this release ships: 5 session-path axes (incl.
-        // tool_policy's session leg), 2 cluster-path axes (linkage + anomaly),
+        // The seeded topology this release ships: 5 session-path axes, 2 cluster-path axes (linkage + anomaly),
         // everything merge-enabled.
         let experts = repo_seed_loader().load_experts();
         let by_axis: std::collections::HashMap<&str, &ExpertSeed> =
@@ -1993,6 +1989,14 @@ let y = 2;
         }
         for e in &experts {
             assert!(e.merge_enabled, "{}: seeded experts default to merge-enabled", e.axis);
+            // The loader only warns about a type the agent does not know.
+            for raw in &e.input_types {
+                assert!(raw.parse::<crate::agent::experts::ExpertInput>().is_ok(), "{}: input {raw}", e.axis);
+            }
+            for raw in &e.output_types {
+                assert!(raw.parse::<crate::agent::experts::ExpertOutput>().is_ok(), "{}: output {raw}", e.axis);
+            }
+            assert!(!e.input_types.is_empty() && !e.output_types.is_empty(), "{}: reads or reports nothing", e.axis);
         }
     }
 

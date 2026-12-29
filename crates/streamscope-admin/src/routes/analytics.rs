@@ -812,21 +812,15 @@ pub(crate) async fn load_mcp_tool_names(executor: &mut Scoped) -> McpToolNames {
 /// record with the rule's id, applied or observed; matched again here, it would
 /// rate the calls it let through inside the sandbox.
 pub(crate) async fn load_risk_rules(executor: &mut Scoped) -> Vec<Rule> {
-    let mut rules = load_every_rule(executor).await;
-    rules.retain(|r| !r.outside_sandbox_only);
-    rules
-}
-
-/// Every rule of the tenant, as [`load_risk_rules`] reads them: for a reader
-/// that lists rules rather than matches calls.
-pub(crate) async fn load_every_rule(executor: &mut Scoped) -> Vec<Rule> {
-    match crate::routes::tool_rules::load_rules_rls(executor).await {
+    let mut rules = match crate::routes::tool_rules::load_rules_rls(executor).await {
         Ok(rules) => rules,
         Err(e) => {
             tracing::warn!("failed to query tool rules: {e}");
             streamscope_core::config::default_tool_rules()
         }
-    }
+    };
+    rules.retain(|r| !r.outside_sandbox_only);
+    rules
 }
 
 // ── Transform Stats ──────────────────────────────────────────────────

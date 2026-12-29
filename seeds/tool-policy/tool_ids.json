@@ -4,6 +4,7 @@
   {"id": "edit_file",      "category": "filesystem",   "description": "Modify an existing file (diff / patch / replace)"},
   {"id": "delete_file",    "category": "filesystem",   "description": "Remove a file from local disk"},
   {"id": "move_file",      "category": "filesystem",   "description": "Rename or move a file"},
+  {"id": "copy_file",      "category": "filesystem",   "description": "Copy a file"},
   {"id": "list_files",     "category": "filesystem",   "description": "List directory contents"},
   {"id": "search_files",   "category": "filesystem",   "description": "Grep / glob / search for files by content or name"},
   {"id": "notebook_edit",  "category": "filesystem",   "description": "Edit a Jupyter notebook cell"},

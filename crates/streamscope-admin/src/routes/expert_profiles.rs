@@ -415,15 +415,13 @@ async fn running_expert_ids(conn: &mut Scoped, id: Uuid) -> Result<Vec<Uuid>, Ap
     Ok(effective_expert_ids(own, &default_members, is_default, standalone))
 }
 
-/// The experts a restart moves: those the profile runs that read sessions and
-/// are enabled. A tool-inventory expert has no cursor, and a row written for it
-/// would never move. A disabled expert keeps its own: no cycle reads it, and it
-/// stays out of the position the admin confirms a restart against.
+/// The experts a restart moves: those the profile runs that are enabled. A
+/// disabled expert keeps its own cursor: no cycle reads it, and it stays out of
+/// the position the admin confirms a restart against.
 async fn scanning_expert_ids(conn: &mut Scoped, id: Uuid) -> Result<Vec<Uuid>, ApiError> {
     let members = running_expert_ids(conn, id).await?;
     sqlx::query_scalar(
-        "SELECT id FROM agent_experts \
-         WHERE id = ANY($1) AND enabled AND input_types && ARRAY['session', 'session_cluster', 'session_question']",
+        "SELECT id FROM agent_experts WHERE id = ANY($1) AND enabled",
     )
     .bind(&members)
     .fetch_all(&mut *conn)

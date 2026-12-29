@@ -161,8 +161,8 @@
     "licence": "MIT",
     "source": "github.com/microsoft/azure-skills",
     "warning": "It works on your Azure account, with the developer's own rights.",
-    "url": "https://github.com/microsoft/azure-skills/tree/0d4ddd407ee765b60b432b58b725ee0a7094e19e/skills/azure-ai",
-    "commit": "0d4ddd407ee765b60b432b58b725ee0a7094e19e",
+    "url": "https://github.com/microsoft/azure-skills/tree/e64f40c83efc03501dd1d264bc6d8a5df3eff10f/skills/azure-ai",
+    "commit": "e64f40c83efc03501dd1d264bc6d8a5df3eff10f",
     "hash": "sha256:30fe79b35764c5ec27cdb2af04e7d52a84c1980a461f371c078d96713aa9353d",
     "file_count": 93,
     "has_scripts": true
@@ -175,8 +175,8 @@
     "licence": "MIT",
     "source": "github.com/microsoft/azure-skills",
     "warning": "It works on your Azure account, with the developer's own rights.",
-    "url": "https://github.com/microsoft/azure-skills/tree/0d4ddd407ee765b60b432b58b725ee0a7094e19e/skills/azure-compliance",
-    "commit": "0d4ddd407ee765b60b432b58b725ee0a7094e19e",
+    "url": "https://github.com/microsoft/azure-skills/tree/e64f40c83efc03501dd1d264bc6d8a5df3eff10f/skills/azure-compliance",
+    "commit": "e64f40c83efc03501dd1d264bc6d8a5df3eff10f",
     "hash": "sha256:14a51e587468ac4d721cbbc5504b664c9ae8fad6f9be3335d9cd1cf0e10a75b1",
     "file_count": 16,
     "has_scripts": false
@@ -189,8 +189,8 @@
     "licence": "MIT",
     "source": "github.com/microsoft/azure-skills",
     "warning": "It works on your Azure account, with the developer's own rights.",
-    "url": "https://github.com/microsoft/azure-skills/tree/0d4ddd407ee765b60b432b58b725ee0a7094e19e/skills/azure-diagnostics",
-    "commit": "0d4ddd407ee765b60b432b58b725ee0a7094e19e",
+    "url": "https://github.com/microsoft/azure-skills/tree/e64f40c83efc03501dd1d264bc6d8a5df3eff10f/skills/azure-diagnostics",
+    "commit": "e64f40c83efc03501dd1d264bc6d8a5df3eff10f",
     "hash": "sha256:5c3e060b893a0e422e97652a0373b1ddcb53b97e9c57e4e32f5514e19ca0d70c",
     "file_count": 54,
     "has_scripts": true
@@ -203,8 +203,8 @@
     "licence": "MIT",
     "source": "github.com/microsoft/azure-skills",
     "warning": "It works on your Azure account, with the developer's own rights.",
-    "url": "https://github.com/microsoft/azure-skills/tree/0d4ddd407ee765b60b432b58b725ee0a7094e19e/skills/azure-storage",
-    "commit": "0d4ddd407ee765b60b432b58b725ee0a7094e19e",
+    "url": "https://github.com/microsoft/azure-skills/tree/e64f40c83efc03501dd1d264bc6d8a5df3eff10f/skills/azure-storage",
+    "commit": "e64f40c83efc03501dd1d264bc6d8a5df3eff10f",
     "hash": "sha256:47801dd12c1155b78a3f24858e3e632d81060fac883314a1a8758bc97372f182",
     "file_count": 14,
     "has_scripts": false
@@ -217,8 +217,8 @@
     "licence": "MIT",
     "source": "github.com/microsoft/azure-skills",
     "warning": "It works on your Azure account, with the developer's own rights.",
-    "url": "https://github.com/microsoft/azure-skills/tree/0d4ddd407ee765b60b432b58b725ee0a7094e19e/skills/azure-validate",
-    "commit": "0d4ddd407ee765b60b432b58b725ee0a7094e19e",
+    "url": "https://github.com/microsoft/azure-skills/tree/e64f40c83efc03501dd1d264bc6d8a5df3eff10f/skills/azure-validate",
+    "commit": "e64f40c83efc03501dd1d264bc6d8a5df3eff10f",
     "hash": "sha256:88494fcd56dbaf0b921a49cc6f94c4b0d2cfa9377ac64b0fc67df7ce7e39b00c",
     "file_count": 27,
     "has_scripts": true
@@ -343,9 +343,9 @@
     "licence": "",
     "source": "github.com/vercel-labs/skills",
     "warning": "It helps the agent find and install other skills, from any publisher.",
-    "url": "https://github.com/vercel-labs/skills/tree/cf40f6eb937e8ec9212250622e95d59b276f6802/skills/find-skills",
-    "commit": "cf40f6eb937e8ec9212250622e95d59b276f6802",
-    "hash": "sha256:479ad5d27033c87e9aefbd8deeb63ad48957f8e221d704a7fb92a1cbcb0a8b79",
+    "url": "https://github.com/vercel-labs/skills/tree/d39719a60cc463f507bec94c362b15b2bdd08a4e/skills/find-skills",
+    "commit": "d39719a60cc463f507bec94c362b15b2bdd08a4e",
+    "hash": "sha256:d0e2b8e701c5ace2f6d4a04fcadba0a809c142475f036bb3390d7f900998f827",
     "file_count": 1,
     "has_scripts": false
   }

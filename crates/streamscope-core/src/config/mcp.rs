@@ -267,6 +267,14 @@ pub struct McpVirtualServer {
     pub merged: Option<MergedConnection>,
 }
 
+impl McpVirtualServer {
+    /// A merged connection of another workspace than `workspace`, which alone
+    /// uses it, whatever another one's grants say.
+    pub fn belongs_to_another(&self, workspace: Uuid) -> bool {
+        self.merged.as_ref().is_some_and(|m| m.workspace_id != workspace)
+    }
+}
+
 /// A workspace's merged connection: one address whose `search` and `call` reach
 /// the servers granted to the workspace in `search` mode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,7 +376,11 @@ pub struct McpConfig {
     /// `oauth_issued_tokens WHERE revoked_at IS NOT NULL` for tokens not yet
     /// past `expires_at + slop`.
     pub revoked_jtis: std::collections::HashSet<Uuid>,
-    /// The tenant's ES384 and ES256 public keys — every generation that can verify a live
+    /// The tenant's active users: an open notification stream ends once its user
+    /// was here and no longer is. `None` when the configuration carries no list,
+    /// which says nothing about anyone. No request is refused by it.
+    pub active_users: Option<std::collections::HashSet<Uuid>>,
+    /// The tenant's ES384 public keys — every generation that can verify a live
     /// MCP access token, as admin-api derived them at snapshot-build time.
     ///
     /// **This is the proxy's only source of MCP token verification keys.** The
@@ -538,6 +550,7 @@ impl McpConfig {
             user_credentials,
             user_inputs: HashMap::new(),
             revoked_jtis: std::collections::HashSet::new(),
+            active_users: None,
             jwks: Vec::new(),
             tool_names,
         }

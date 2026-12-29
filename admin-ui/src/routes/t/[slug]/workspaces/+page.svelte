@@ -108,7 +108,7 @@
       {#snippet icon()}<Icon name="building" size="lg" tone="neutral" />{/snippet}
     </EmptyState>
   {:else}
-    <div class="card overflow-hidden">
+    <div class="card overflow-x-auto">
       <table class="w-full text-sm">
         <thead>
           <tr class="border-b border-(--border) bg-(--bg-primary)/30">

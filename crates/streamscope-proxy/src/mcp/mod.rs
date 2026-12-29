@@ -35,6 +35,7 @@ mod screen_lists;
 pub mod session;
 pub mod spec_oauth;
 pub mod sse_seq;
+mod stream_access;
 pub mod tool_search;
 pub mod upstream;
 pub mod upstream_auth;
