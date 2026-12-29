@@ -8,15 +8,14 @@
 //! On process crash the PG connection closes, auto-releasing the lock (instant
 //! failover).
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::db::{Db, Maintenance, MaintenanceConn, Global};
 
 /// A leader-elected worker's session advisory lock. Each variant is one worker;
 /// its number is an arbitrary constant in the 737xxx range, and its name is the
-/// `lock` label of the `/metrics` leader families
-/// (`streamscope_core::metrics::catalog::LEADER_LOCKS`, kept equal to
+/// `worker` label of the `/metrics` worker families
+/// (`streamscope_core::metrics::catalog::WORKERS`, kept equal to
 /// [`WorkerLock::ALL`]'s names by `every_worker_lock_is_catalogued_and_numbered_apart`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerLock {
@@ -74,7 +73,7 @@ pub enum WorkerLock {
 }
 
 impl WorkerLock {
-    /// Every worker lock, in `LEADER_LOCKS` order (each variant's index is its
+    /// Every worker lock, in `WORKERS` order (each variant's index is its
     /// position here).
     pub const ALL: [WorkerLock; 10] = [
         Self::Retention,
@@ -149,47 +148,20 @@ pub const LOCK_MCP_GRANTS: i32 = 737015;
 /// two keys, as [`LOCK_ORG_CEILING`].
 pub const LOCK_SESSION_LINKS: i32 = 737017;
 
-/// What became of one attempt to take a worker lock (the `result` label).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Acquisition {
-    Won,
-    HeldElsewhere,
-    Error,
-}
-
-/// The `result` label values, by [`Acquisition`] index.
-pub const ACQUISITION_RESULTS: [&str; 3] = ["won", "held_elsewhere", "error"];
-
-/// One won lock, as the database knows it: which acquisition (a number this
-/// process never gives twice, so a check read for one run never speaks for the
-/// next) and the backend pid of the connection that holds it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Holder {
-    pub generation: u64,
-    pub pid: i32,
-}
-
-/// This process's leader-lock figures, per [`WorkerLock`] index. Cumulative
-/// counts never reset; the holder follows the [`LeaderConn`] guard.
-pub struct LeaderMetrics {
-    holders: [Mutex<Option<Holder>>; WorkerLock::ALL.len()],
-    /// The last acquisition number given.
-    generations: AtomicU64,
-    acquisitions: [[AtomicU64; 3]; WorkerLock::ALL.len()],
-    /// Unix seconds of the last [`release_leader`]; 0 until the first.
-    last_release: [AtomicU64; WorkerLock::ALL.len()],
+/// This process's figures of the background workers, per [`WorkerLock`] index.
+pub struct WorkerMetrics {
+    /// Unix seconds of the last run that succeeded ([`release_leader`]); 0
+    /// until the first.
+    last_success: [AtomicU64; WorkerLock::ALL.len()],
     /// Seconds the worker's loop last chose to wait before its next attempt
-    /// ([`LeaderMetrics::set_interval`]); 0 until it first has.
+    /// ([`WorkerMetrics::set_interval`]); 0 until it first has.
     intervals: [AtomicU64; WorkerLock::ALL.len()],
 }
 
-impl LeaderMetrics {
+impl WorkerMetrics {
     pub(crate) const fn new() -> Self {
         Self {
-            holders: [const { Mutex::new(None) }; WorkerLock::ALL.len()],
-            generations: AtomicU64::new(0),
-            acquisitions: [const { [const { AtomicU64::new(0) }; 3] }; WorkerLock::ALL.len()],
-            last_release: [const { AtomicU64::new(0) }; WorkerLock::ALL.len()],
+            last_success: [const { AtomicU64::new(0) }; WorkerLock::ALL.len()],
             intervals: [const { AtomicU64::new(0) }; WorkerLock::ALL.len()],
         }
     }
@@ -208,152 +180,65 @@ impl LeaderMetrics {
         Some(self.intervals[lock.index()].load(Ordering::Relaxed)).filter(|s| *s > 0)
     }
 
-    fn holder_slot(&self, lock: WorkerLock) -> std::sync::MutexGuard<'_, Option<Holder>> {
-        self.holders[lock.index()].lock().unwrap_or_else(|e| e.into_inner())
+    /// Record the end of a run of `lock` at `now` (Unix seconds): only a run
+    /// that succeeded moves the figure, so a worker that fails every run ages
+    /// like one that never runs.
+    pub(crate) fn ended(&self, lock: WorkerLock, succeeded: bool, now: u64) {
+        if succeeded {
+            self.last_success[lock.index()].store(now, Ordering::Relaxed);
+        }
     }
 
-    fn record(&self, lock: WorkerLock, result: Acquisition) {
-        self.acquisitions[lock.index()][result as usize].fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The run holding `lock` in this process now, if one does — whether the
-    /// database still holds it for that run is [`locks_lost`]'s to say.
-    pub fn holder(&self, lock: WorkerLock) -> Option<Holder> {
-        *self.holder_slot(lock)
-    }
-
-    /// Every lock a run of this process holds now, with its holder.
-    pub fn holders(&self) -> Vec<(WorkerLock, Holder)> {
-        WorkerLock::ALL.into_iter().filter_map(|lock| Some((lock, self.holder(lock)?))).collect()
-    }
-
-    /// Attempts on `lock` by result, in [`ACQUISITION_RESULTS`] order.
-    pub fn acquisitions(&self, lock: WorkerLock) -> [u64; 3] {
-        std::array::from_fn(|i| self.acquisitions[lock.index()][i].load(Ordering::Relaxed))
-    }
-
-    /// Unix seconds of this process's last release of `lock`, 0 if none.
-    pub fn last_release(&self, lock: WorkerLock) -> u64 {
-        self.last_release[lock.index()].load(Ordering::Relaxed)
+    /// Unix seconds of the last run of `lock` that succeeded in this process,
+    /// if one has.
+    pub fn last_success(&self, lock: WorkerLock) -> Option<u64> {
+        Some(self.last_success[lock.index()].load(Ordering::Relaxed)).filter(|s| *s > 0)
     }
 }
 
-/// The process's leader-lock figures (an advisory lock is held per process, so
-/// one set per process is the whole truth).
-pub static LEADER_METRICS: LeaderMetrics = LeaderMetrics::new();
+/// The process's worker figures (an advisory lock is held per process, so one
+/// set per process is the whole truth).
+pub static WORKER_METRICS: WorkerMetrics = WorkerMetrics::new();
 
 /// A won worker lock: the dedicated connection that holds it. Dropping it —
-/// through [`release_leader`], or without it (a panic, a cancelled task) — clears
-/// the holder (its [`Holding`]), because a dropped connection returns to the
-/// pool, whose `after_release` unlocks every session advisory lock (or drops a
-/// connection it cannot reset, which ends the session and its locks).
-///
-/// The holder follows this guard; the `held` figure also asks the database
-/// ([`locks_lost`]), so a lock whose session died mid-run reads 0 though the
-/// guard lives on until the run ends.
+/// through [`release_leader`], or without it (a panic, a cancelled task) — frees
+/// the lock, because a dropped connection returns to the pool, whose
+/// `after_release` unlocks every session advisory lock (or drops a connection
+/// it cannot reset, which ends the session and its locks).
 pub struct LeaderConn {
     conn: MaintenanceConn,
     lock: WorkerLock,
-    _holding: Holding,
-}
-
-/// Records a lock's holder — a fresh acquisition number and the backend pid
-/// of the connection that won it — while it lives, and clears it when dropped.
-struct Holding {
-    metrics: &'static LeaderMetrics,
-    lock: WorkerLock,
-}
-
-impl Holding {
-    fn new(metrics: &'static LeaderMetrics, lock: WorkerLock, pid: i32) -> Self {
-        let generation = metrics.generations.fetch_add(1, Ordering::Relaxed) + 1;
-        *metrics.holder_slot(lock) = Some(Holder { generation, pid });
-        Self { metrics, lock }
-    }
-}
-
-impl Drop for Holding {
-    fn drop(&mut self) {
-        *self.metrics.holder_slot(self.lock) = None;
-    }
-}
-
-/// A holder of `lock` in `metrics` by the session `pid`, until the guard drops
-/// — what a won lock records, without a database.
-#[cfg(test)]
-pub(crate) fn holding_for_test(metrics: &'static LeaderMetrics, lock: WorkerLock, pid: i32) -> impl Drop {
-    Holding::new(metrics, lock, pid)
 }
 
 /// Try to acquire a worker's session-level advisory lock on a dedicated connection.
 ///
 /// Returns the connection if the lock was acquired; the lock lives as long as the
-/// caller holds it. Release it with [`release_leader`] when done. Every attempt
-/// is counted by result in [`LEADER_METRICS`].
+/// caller holds it. Release it with [`release_leader`] when done.
 pub async fn try_acquire_leader(pool: &Db, lock: WorkerLock) -> Option<LeaderConn> {
-    let (result, conn) = match pool.maintenance(Maintenance::LeaderLock).await {
-        Err(e) => {
-            tracing::debug!(lock = lock.name(), "leader lock: no connection: {e}");
-            (Acquisition::Error, None)
-        }
-        Ok(mut conn) => {
-            // The pid of the session that takes it, in the same round trip:
-            // what the scrape asks `pg_locks` about (`locks_lost`).
-            match sqlx::query_as::<_, (bool, i32)>("SELECT pg_try_advisory_lock($1), pg_backend_pid()")
-                .bind(lock.id())
-                .fetch_one(&mut *conn)
-                .await
-            {
-                Ok((true, pid)) => (Acquisition::Won, Some((conn, pid))),
-                Ok((false, _)) => (Acquisition::HeldElsewhere, None),
-                Err(e) => {
-                    tracing::debug!(lock = lock.name(), "leader lock: attempt failed: {e}");
-                    (Acquisition::Error, None)
-                }
-            }
-        }
-    };
-    LEADER_METRICS.record(lock, result);
-    conn.map(|(conn, pid)| LeaderConn { conn, lock, _holding: Holding::new(&LEADER_METRICS, lock, pid) })
+    let mut conn = pool
+        .maintenance(Maintenance::LeaderLock)
+        .await
+        .inspect_err(|e| tracing::debug!(lock = lock.name(), "leader lock: no connection: {e}"))
+        .ok()?;
+    let won: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(lock.id())
+        .fetch_one(&mut *conn)
+        .await
+        .inspect_err(|e| tracing::debug!(lock = lock.name(), "leader lock: attempt failed: {e}"))
+        .ok()?;
+    won.then_some(LeaderConn { conn, lock })
 }
 
-/// Of the locks `held` — each with the run holding it in this process — those
-/// the database no longer holds for that run's connection, as `(lock,
-/// acquisition number)`: its session died, and PostgreSQL freed the lock
-/// with it. One read of `pg_locks`, a catalog view every role may read, on the
-/// global pool; none when nothing is held.
-pub async fn locks_lost(db: &Db, held: &[(WorkerLock, Holder)]) -> Result<Vec<(WorkerLock, u64)>, sqlx::Error> {
-    if held.is_empty() {
-        return Ok(Vec::new());
-    }
-    let pids: Vec<i32> = held.iter().map(|(_, h)| h.pid).collect();
-    // A one-key advisory lock below 2^32 shows its key in `objid`, with
-    // `classid` 0 and `objsubid` 1 (a two-key lock has `objsubid` 2).
-    let granted: Vec<(i64, i32)> = sqlx::query_as(
-        "SELECT objid::int8, pid FROM pg_locks \
-         WHERE locktype = 'advisory' AND granted AND classid = 0 AND objsubid = 1 AND pid = ANY($1)",
-    )
-    .bind(pids)
-    .fetch_all(db.global(Global::CatalogStats))
-    .await?;
-    Ok(lost_of(held, &granted))
-}
-
-/// The held locks no `(lock id, pid)` row of `granted` holds.
-fn lost_of(held: &[(WorkerLock, Holder)], granted: &[(i64, i32)]) -> Vec<(WorkerLock, u64)> {
-    held.iter()
-        .filter(|(lock, h)| !granted.contains(&(lock.id(), h.pid)))
-        .map(|(lock, h)| (*lock, h.generation))
-        .collect()
-}
-
-/// Release a leader lock after its work and return the connection to the pool,
-/// stamping the release time.
+/// Release a leader lock after a run and return the connection to the pool.
+/// `succeeded` is whether the run did its work: false when it was cut short or
+/// one of its own steps failed (a provider or a destination that refused is not
+/// the worker's failure). It alone moves the worker's last success
+/// ([`WorkerMetrics::ended`]).
 ///
 /// The explicit unlock frees the lock at once; should it fail, returning the
 /// connection still frees it (the pool's `after_release` unlocks every session
 /// advisory lock, and drops a connection it cannot reset).
-pub async fn release_leader(mut leader: LeaderConn) {
+pub async fn release_leader(mut leader: LeaderConn, succeeded: bool) {
     let lock = leader.lock;
     if let Err(e) = sqlx::query("SELECT pg_advisory_unlock($1)").bind(lock.id()).execute(&mut *leader.conn).await {
         tracing::warn!(lock = lock.name(), "advisory unlock failed — the pool releases it on return: {e}");
@@ -361,7 +246,7 @@ pub async fn release_leader(mut leader: LeaderConn) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    LEADER_METRICS.last_release[lock.index()].store(now, Ordering::Relaxed);
+    WORKER_METRICS.ended(lock, succeeded, now);
     drop(leader);
 }
 
@@ -401,13 +286,13 @@ pub async fn has_agent_triggers(pool: &Db) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use streamscope_core::metrics::catalog::{ADMIN_LEADER_ACQUISITIONS_TOTAL, LEADER_LOCKS};
+    use streamscope_core::metrics::catalog::WORKERS;
 
     #[test]
     fn every_worker_lock_is_catalogued_and_numbered_apart() {
         // The names are the catalog's lock label values, in its order, and each
         // variant sits at its own index (the figures are indexed by it).
-        assert_eq!(WorkerLock::ALL.map(WorkerLock::name), LEADER_LOCKS);
+        assert_eq!(WorkerLock::ALL.map(WorkerLock::name), WORKERS);
         for (i, lock) in WorkerLock::ALL.iter().enumerate() {
             assert_eq!(lock.index(), i, "{lock:?} is out of place in ALL");
         }
@@ -434,71 +319,20 @@ mod tests {
         distinct.sort_unstable();
         distinct.dedup();
         assert_eq!(distinct.len(), ids.len(), "two locks share a number: {ids:?}");
-        assert_eq!(
-            ADMIN_LEADER_ACQUISITIONS_TOTAL.label_values("result"),
-            Some(&ACQUISITION_RESULTS[..]),
-            "the result spellings are the catalog's"
-        );
     }
 
+    /// A run that failed leaves the last success where it was: a worker that
+    /// fails every run never looks alive.
     #[test]
-    fn acquisitions_count_by_result_and_only_a_win_holds() {
-        static M: LeaderMetrics = LeaderMetrics::new();
-        let m = &M;
+    fn only_a_run_that_succeeded_moves_the_last_success() {
+        let m = WorkerMetrics::new();
         let lock = WorkerLock::Alerts;
-        m.record(lock, Acquisition::HeldElsewhere);
-        m.record(lock, Acquisition::Error);
-        assert_eq!(m.holder(lock), None, "losing or failing never holds");
-        m.record(lock, Acquisition::Won);
-        assert_eq!(m.holder(lock), None, "a count alone never holds");
-        // The holder is the guard's: set while it lives, with the pid that won
-        // it and a fresh acquisition number, and cleared when it drops.
-        let holding = Holding::new(m, lock, 41);
-        let first = m.holder(lock).expect("a live guard holds");
-        assert_eq!(first.pid, 41);
-        assert_eq!(m.holders(), vec![(lock, first)]);
-        drop(holding);
-        assert_eq!(m.holder(lock), None, "a dropped guard still claims the lock");
-        assert!(m.holders().is_empty());
-        let again = Holding::new(m, lock, 41);
-        let second = m.holder(lock).expect("a live guard holds");
-        assert_ne!(first.generation, second.generation, "two runs on one connection share a number");
-        drop(again);
-        assert_eq!(m.acquisitions(lock), [1, 1, 1]);
-        assert_eq!(m.acquisitions(WorkerLock::Agent), [0, 0, 0], "another lock is untouched");
-        assert_eq!(m.holder(WorkerLock::Agent), None);
-        assert_eq!(m.last_release(lock), 0, "no release yet");
-    }
-
-    /// A held lock is lost only when no granted row names both its id and its
-    /// holder's pid: the same lock on another session, or another lock on the
-    /// same session, does not keep it.
-    #[test]
-    fn a_lock_is_lost_unless_its_own_session_holds_it() {
-        let agent = (WorkerLock::Agent, Holder { generation: 7, pid: 100 });
-        let alerts = (WorkerLock::Alerts, Holder { generation: 8, pid: 200 });
-        let held = [agent, alerts];
-        let (agent_id, alerts_id) = (WorkerLock::Agent.id(), WorkerLock::Alerts.id());
-        assert!(lost_of(&held, &[(agent_id, 100), (alerts_id, 200)]).is_empty(), "both still held");
-        assert_eq!(lost_of(&held, &[(agent_id, 100)]), vec![(WorkerLock::Alerts, 8)]);
-        assert_eq!(
-            lost_of(&held, &[(agent_id, 999), (alerts_id, 100)]),
-            vec![(WorkerLock::Agent, 7), (WorkerLock::Alerts, 8)],
-            "another session's lock, or another lock of this session, keeps neither"
-        );
-        assert_eq!(lost_of(&held, &[]).len(), 2);
-        assert!(lost_of(&[], &[(agent_id, 100)]).is_empty());
-    }
-
-    /// Nothing held asks nothing; a database that cannot answer is an error,
-    /// never a list of lost locks.
-    #[tokio::test]
-    async fn the_lock_check_asks_only_when_a_lock_is_held_and_fails_on_a_dead_pool() {
-        let db = Db::unreachable_for_test();
-        let start = std::time::Instant::now();
-        assert_eq!(locks_lost(&db, &[]).await.expect("nothing to ask"), Vec::new());
-        assert!(start.elapsed() < std::time::Duration::from_millis(200), "asked the dead pool");
-        let held = [(WorkerLock::Agent, Holder { generation: 1, pid: 1 })];
-        assert!(locks_lost(&db, &held).await.is_err(), "a dead pool reads as lost locks");
+        m.ended(lock, false, 100);
+        assert_eq!(m.last_success(lock), None, "a failed first run is no success");
+        m.ended(lock, true, 200);
+        assert_eq!(m.last_success(lock), Some(200));
+        m.ended(lock, false, 300);
+        assert_eq!(m.last_success(lock), Some(200), "a failed run moved the last success");
+        assert_eq!(m.last_success(WorkerLock::Agent), None, "another worker is untouched");
     }
 }

@@ -21,6 +21,8 @@
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import FilterField from '#lib/components/filter/FilterField.svelte';
   import Spinner from '#lib/components/Spinner.svelte';
+  import RichText from '#lib/components/RichText.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   type CliSessionRow = components['schemas']['CliSessionRow'];
   type StatusFilter = components['schemas']['TokenStatusFilter'];
@@ -74,25 +76,25 @@
       { params: { path: { id: session.id }, query: { keep_keys: !revokeKeys } } },
     );
     if (err) {
-      toast.error('Failed to revoke the CLI session', {
+      toast.error(m.cli_sess_err_revoke(), {
         body: extractError(err),
         code: extractErrorCode(err) ?? undefined,
       });
       return;
     }
-    toast.success('CLI session revoked');
+    toast.success(m.cli_sess_revoked_toast());
     void load();
   }
 
   /** Lifecycle of one row, as a dot colour plus the phrase next to it. */
   function lifecycle(s: CliSessionRow): { kind: 'active' | 'revoked' | 'expired'; label: string } {
-    if (s.revoked_at) return { kind: 'revoked', label: 'revoked' };
+    if (s.revoked_at) return { kind: 'revoked', label: m.cli_sess_revoked() };
     const left = new Date(s.expires_at).getTime() - Date.now();
-    if (left <= 0) return { kind: 'expired', label: 'expired' };
+    if (left <= 0) return { kind: 'expired', label: m.cli_sess_expired() };
     const hours = left / 3_600_000;
-    if (hours >= 24) return { kind: 'active', label: `${Math.round(hours / 24)}d left` };
-    if (hours >= 1) return { kind: 'active', label: `${Math.round(hours)}h left` };
-    return { kind: 'active', label: `${Math.round(left / 60_000)}m left` };
+    if (hours >= 24) return { kind: 'active', label: m.portal_keys_status_days_left({ days: Math.round(hours / 24) }) };
+    if (hours >= 1) return { kind: 'active', label: m.cli_sess_hours_left({ count: Math.round(hours) }) };
+    return { kind: 'active', label: m.cli_sess_minutes_left({ count: Math.round(left / 60_000) }) };
   }
 
   const DOT: Record<'active' | 'revoked' | 'expired', string> = {
@@ -106,17 +108,14 @@
   <div class="card p-4">
     <div class="flex flex-wrap gap-3 items-end justify-between">
       <p class="text-sm text-(--text-secondary) max-w-2xl">
-        Every <span class="font-mono text-(--text-primary)">ssai login</span> registers the
-        machine it ran on. Revoke one to cut that device off at its next call, with the gateway keys
-        it made, without touching the user's other devices or their account. A sign-in ends after 30
-        days without use.
+        <RichText text={m.cli_sess_intro()} codeClass="font-mono text-(--text-primary)" />
       </p>
-      <FilterField label="Status" class="min-w-35">
+      <FilterField label={m.common_status()} class="min-w-35">
         <SelectInput bind:value={status}>
-          <option value="active">Active</option>
-          <option value="revoked">Revoked</option>
-          <option value="expired">Expired</option>
-          <option value="all">All</option>
+          <option value="active">{m.cli_sess_filter_active()}</option>
+          <option value="revoked">{m.cli_sess_filter_revoked()}</option>
+          <option value="expired">{m.cli_sess_filter_expired()}</option>
+          <option value="all">{m.cli_sess_filter_all()}</option>
         </SelectInput>
       </FilterField>
     </div>
@@ -129,21 +128,21 @@
       <div class="px-5 py-12 flex justify-center"><Spinner /></div>
     {:else if rows.length === 0}
       <EmptyState
-        title="No CLI sessions"
-        body="Nobody has run `ssai login` under this filter yet."
+        title={m.cli_sess_empty()}
+        body={m.cli_sess_empty_body()}
       />
     {:else}
       <div class="overflow-x-auto">
         <table class="w-full text-sm">
           <thead>
             <tr class="border-b border-(--border) bg-(--bg-primary)">
-              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Device</th>
-              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">User</th>
-              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Signed in</th>
-              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Last active</th>
-              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium" title="Gateway keys this device made that still work. Keys made before this was recorded are not counted.">Keys</th>
-              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Status</th>
-              <th class="px-5 py-3 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Actions</th>
+              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.cli_sess_device()}</th>
+              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_user()}</th>
+              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.cli_sess_signed_in()}</th>
+              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.cli_sess_last_active()}</th>
+              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium" title={m.cli_sess_keys_help()}>{m.common_keys()}</th>
+              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_status()}</th>
+              <th class="px-5 py-3 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_actions()}</th>
             </tr>
           </thead>
           <tbody>
@@ -151,7 +150,7 @@
               {const lc = $derived(lifecycle(session))}
               <tr class="border-b border-(--border) hover:bg-(--bg-elevated)">
                 <td class="px-5 py-2.5 text-(--text-primary)">
-                  {session.device_name ?? 'Unnamed device'}
+                  {session.device_name ?? m.cli_sess_unnamed()}
                   <span class="ml-2 font-mono text-xs text-(--text-secondary)">{session.id.slice(0, 8)}…</span>
                 </td>
                 <td class="px-5 py-2.5 text-xs">{session.user_display_name ?? session.user_email}</td>
@@ -159,8 +158,8 @@
                 <td
                   class="px-5 py-2.5 text-xs text-(--text-secondary)"
                   title={session.last_used_at
-                    ? 'Recorded about once a minute, so this is when the device was last active rather than its exact last request.'
-                    : 'This device has not called since last-activity was recorded.'}
+                    ? m.cli_sess_last_active_help()
+                    : m.cli_sess_no_activity()}
                 >{session.last_used_at ? formatTimeAgo(session.last_used_at) : '—'}</td>
                 <td class="px-5 py-2.5 text-xs text-(--text-secondary)">{session.live_keys}</td>
                 <td class="px-5 py-2.5">
@@ -174,7 +173,7 @@
                     <button
                       onclick={() => askRevoke(session)}
                       class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm"
-                    >Revoke</button>
+                    >{m.common_revoke()}</button>
                   {/if}
                 </td>
               </tr>
@@ -189,15 +188,15 @@
 
 <ConfirmDialog
   open={pendingRevoke !== null}
-  title="Revoke CLI session"
+  title={m.cli_sess_revoke_title()}
   message={pendingRevoke
-    ? `Revoke ${pendingRevoke.device_name ?? 'this device'} for ${pendingRevoke.user_email}? It stops working on its next call and the user must run ssai login again. Keys it made before this version are not linked to it: check the Keys page.`
+    ? m.cli_sess_revoke_body({ device: pendingRevoke.device_name ?? m.cli_sess_this_device(), user: pendingRevoke.user_email })
     : ''}
   option={pendingRevoke && pendingRevoke.live_keys > 0
-    ? `Also revoke the ${pendingRevoke.live_keys} gateway ${pendingRevoke.live_keys === 1 ? 'key' : 'keys'} this device made`
+    ? pendingRevoke.live_keys === 1 ? m.cli_sess_revoke_keys_one() : m.cli_sess_revoke_keys_other({ count: pendingRevoke.live_keys })
     : undefined}
   bind:optionChecked={revokeKeys}
-  confirmLabel="Revoke"
+  confirmLabel={m.common_revoke()}
   destructive
   onconfirm={confirmRevoke}
   oncancel={() => (pendingRevoke = null)}

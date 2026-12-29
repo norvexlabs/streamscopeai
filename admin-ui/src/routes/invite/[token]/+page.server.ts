@@ -1,4 +1,6 @@
 import { fail, redirect } from '@sveltejs/kit';
+import { extractError } from '#lib/server-errors.js';
+import { m } from '#lib/paraglide/messages.js';
 import type { Actions, PageServerLoad } from './$types';
 import { cookiesAreSecure } from '#lib/server/cookie-security.js';
 import { adminFetch } from '#lib/server/admin-fetch.js';
@@ -32,15 +34,15 @@ export const actions: Actions = {
     const confirm = formData.get('confirm')?.toString() || '';
 
     if (!email || !password) {
-      return fail(400, { error: 'Email and password are required', email });
+      return fail(400, { error: m.account_err_email_password(), email });
     }
 
     if (password !== confirm) {
-      return fail(400, { error: 'Passwords do not match', email });
+      return fail(400, { error: m.account_err_mismatch(), email });
     }
 
     if (password.length < 8) {
-      return fail(400, { error: 'Password must be at least 8 characters', email });
+      return fail(400, { error: m.account_err_short(), email });
     }
 
     try {
@@ -52,7 +54,7 @@ export const actions: Actions = {
 
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        return fail(res.status, { error: body.error?.message || body.error || 'Failed to accept invite', email });
+        return fail(res.status, { error: extractError(body, m.invite_err_failed()), email });
       }
 
       const { token, tenant_slug } = await res.json();
@@ -78,7 +80,7 @@ export const actions: Actions = {
       redirect(303, `/t/${tenant_slug}/`);
     } catch (e) {
       if (e && typeof e === 'object' && 'status' in e) throw e;
-      return fail(500, { error: 'Failed to connect to authentication service', email });
+      return fail(500, { error: m.account_err_unreachable(), email });
     }
   },
 };

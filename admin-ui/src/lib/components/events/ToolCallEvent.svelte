@@ -187,7 +187,7 @@
               <div class="text-[10px] text-(--warning) mt-0.5 wrap-break-word">{event.blocked.reason}</div>
             {/if}
           </div>
-          <span class="text-[9px] uppercase tracking-wider text-(--warning) font-semibold">{event.blocked.phase}</span>
+          <span class="text-[9px] uppercase tracking-wider text-(--warning) font-semibold">{event.blocked.phase === 'response' ? msg.event_response() : msg.event_request()}</span>
         </div>
       {:else if event.blocked}
         <div class="flex items-start gap-2 px-4 py-2 border-t border-(--error)/30 bg-(--error-bg)">
@@ -209,7 +209,7 @@
               <div class="text-[10px] text-(--error) mt-0.5 wrap-break-word">{event.blocked.reason}</div>
             {/if}
           </div>
-          <span class="text-[9px] uppercase tracking-wider text-(--error) font-semibold">{event.blocked.phase}</span>
+          <span class="text-[9px] uppercase tracking-wider text-(--error) font-semibold">{event.blocked.phase === 'response' ? msg.event_response() : msg.event_request()}</span>
         </div>
       {/if}
       {#if event.intercepted}

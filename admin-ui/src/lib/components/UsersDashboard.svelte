@@ -1,5 +1,6 @@
 <script lang="ts">
   import { formatCount, formatSpend, formatTimeAgo, formatDate, formatKeyLabel } from '#lib/formatters.js';
+  import { m } from '#lib/paraglide/messages.js';
   import { amountBeside } from '#lib/spend.js';
   import { drillLink } from '#lib/drillLinks.svelte.js';
   import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
@@ -17,7 +18,7 @@
     data: Dashboard | null;
     loading: boolean;
     periodDays: number;
-    onRevokeDormantKey: (keyId: string) => void;
+    onRevokeDormantKey: (keyId: string, name: string) => void;
   }
 
   let { data, loading, periodDays, onRevokeDormantKey }: Props = $props();
@@ -47,10 +48,10 @@
   function expiryCountdown(expiresAt: string): { text: string; color: string } {
     const diff = new Date(expiresAt).getTime() - Date.now();
     const days = Math.ceil(diff / (1000 * 60 * 60 * 24));
-    if (days <= 0) return { text: 'Expired', color: 'var(--error)' };
-    if (days < 7) return { text: `${days}d left`, color: 'var(--error)' };
-    if (days < 30) return { text: `${days}d left`, color: 'var(--warning)' };
-    return { text: `${days}d left`, color: 'var(--text-secondary)' };
+    if (days <= 0) return { text: m.portal_comp_expired(), color: 'var(--error)' };
+    if (days < 7) return { text: m.portal_keys_status_days_left({ days }), color: 'var(--error)' };
+    if (days < 30) return { text: m.portal_keys_status_days_left({ days }), color: 'var(--warning)' };
+    return { text: m.portal_keys_status_days_left({ days }), color: 'var(--text-secondary)' };
   }
 
   const metricCards: Array<{
@@ -63,26 +64,26 @@
     trendValue: number | undefined;
   }> = $derived([
     {
-      label: 'Spend',
-      period: `${periodDays}d`,
+      label: m.dash_spend(),
+      period: m.period_days({ days: periodDays }),
       value: data ? formatSpend(summary.spend) : '--',
-      subtitle: data ? `${formatCount(summary.total_requests)} model requests` : '',
+      subtitle: data ? m.dash_users_model_requests({ count: formatCount(summary.total_requests) }) : '',
       icon: 'cost',
       iconTone: 'info',
       trendValue: data ? summary.spend?.amount : undefined,
     },
     {
-      label: 'Users',
+      label: m.common_users(),
       value: data ? formatCount(summary.total_users) : '--',
-      subtitle: data ? `${formatCount(summary.active_users)} enabled · ${formatCount(summary.disabled_users)} disabled` : '',
+      subtitle: data ? m.dash_users_enabled_disabled({ enabled: formatCount(summary.active_users), disabled: formatCount(summary.disabled_users) }) : '',
       icon: 'users',
       iconTone: 'info',
       trendValue: data ? summary.total_users : undefined,
     },
     {
-      label: 'Valid keys',
+      label: m.dash_users_valid_keys(),
       value: data ? formatCount(summary.active_keys) : '--',
-      subtitle: data ? `${formatCount(summary.expired_keys)} expired · ${formatCount(summary.revoked_keys)} revoked` : '',
+      subtitle: data ? m.dash_users_expired_revoked({ expired: formatCount(summary.expired_keys), revoked: formatCount(summary.revoked_keys) }) : '',
       icon: 'key',
       iconTone: 'success',
       trendValue: data ? summary.active_keys : undefined,
@@ -113,11 +114,11 @@
 </MetricGrid>
 
 <!-- Ranked sections -->
-<div class="grid grid-cols-1 md:grid-cols-2 gap-6 mt-6">
+<div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-6">
   <BreakdownPanel
-    title="Top Users by Cost"
+    title={m.dash_top_users_cost()}
     {loading}
-    emptyMessage="No usage in this window"
+    emptyMessage={m.dash_users_no_usage()}
     items={topUsersByCost}
     getKey={(u) => u.user_id}
     getValue={(u) => (u.spend ? amountBeside(u.spend, costLeader) : null)}
@@ -125,7 +126,7 @@
     getRow={(item) => ({
       label: item.email ?? item.user_id,
       value: formatSpend(item.spend),
-      meta: [{ text: `${formatCount(item.request_count)} req` }],
+      meta: [{ text: m.dash_req({ count: formatCount(item.request_count) }) }],
       // The user's model requests, by id: an email filter matches a fragment.
       href: drillLink(item.drill_down),
       title: item.display_name ?? undefined,
@@ -134,11 +135,11 @@
   />
 
   <BreakdownPanel
-    title="Top Keys by Requests"
-    action="Manage"
+    title={m.dash_users_top_keys()}
+    action={m.dash_manage()}
     actionHref="/users"
     {loading}
-    emptyMessage="No key usage in this window"
+    emptyMessage={m.dash_users_no_key_usage()}
     items={topKeysByRequests}
     getKey={(k) => k.key_id}
     getValue={(k) => k.request_count ?? 0}
@@ -155,10 +156,10 @@
   />
 
   <KeyListPanel
-    title="Dormant Keys"
+    title={m.dash_users_dormant()}
     {loading}
-    subtitle="Over 30 days old, with no request in the period"
-    emptyMessage="No dormant keys"
+    subtitle={m.dash_users_dormant_sub()}
+    emptyMessage={m.dash_users_dormant_empty()}
     {periodDays}
     items={dormantKeys}
     getKeyId={(i) => i.key_id}
@@ -169,24 +170,24 @@
   >
     {#snippet metaTail(item)}
       {#if item.last_used_at}
-        <span>Last used {formatTimeAgo(item.last_used_at)}</span>
+        <span>{m.dash_users_last_used({ ago: formatTimeAgo(item.last_used_at) })}</span>
       {:else}
-        <span class="text-(--warning)" title="No request in the records this organisation still keeps">No recorded use</span>
+        <span class="text-(--warning)" title={m.dash_users_no_use_hint()}>{m.dash_users_no_use()}</span>
       {/if}
     {/snippet}
     {#snippet trailing(item)}
       <button
-        onclick={(e) => { e.preventDefault(); e.stopPropagation(); onRevokeDormantKey(item.key_id); }}
+        onclick={(e) => { e.preventDefault(); e.stopPropagation(); onRevokeDormantKey(item.key_id, formatKeyLabel(item.key_name, item.key_prefix)); }}
         class="text-xs px-2 py-1 rounded-sm text-(--error) hover:bg-(--error-bg) transition-colors shrink-0"
-      >Revoke</button>
+      >{m.common_revoke()}</button>
     {/snippet}
   </KeyListPanel>
 
   <KeyListPanel
-    title="Expiring Soon"
-    subtitle="In the next 30 days"
+    title={m.dash_users_expiring()}
+    subtitle={m.dash_users_expiring_sub()}
     {loading}
-    emptyMessage="No keys expiring soon"
+    emptyMessage={m.dash_users_expiring_empty()}
     items={expiringSoon}
     getKeyId={(i) => i.key_id}
     getName={(i) => formatKeyLabel(i.key_name, i.key_prefix)}
@@ -195,7 +196,7 @@
     getHref={(i) => keyHref(i.user_id)}
   >
     {#snippet metaTail(item)}
-      <span>Expires {formatDate(item.expires_at)}</span>
+      <span>{m.dash_users_expires({ date: formatDate(item.expires_at) })}</span>
     {/snippet}
     {#snippet trailing(item)}
       {const countdown = $derived(expiryCountdown(item.expires_at))}

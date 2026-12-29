@@ -47,6 +47,7 @@
   import { parseBadgeFilter, sentBadgeFilter } from '#lib/badges.js';
   import { levelWord } from '#lib/findings.js';
   import { RESULT_FILTERS, RESULT_IS } from '#lib/expertResults.js';
+  import { filterChips, type FilterChip } from '#lib/browse/filterChips.js';
   import { FIGURE_SORT_MAX_DAYS, figureSortFits } from '#lib/browse/sort.js';
   import { m } from '#lib/paraglide/messages.js';
 
@@ -157,7 +158,7 @@
 
   // What the rows shown were asked with: a run opened under them, and its links,
   // read it, never the filter boxes, whose text may not be applied yet.
-  let asked = $state.raw<{ q: SessionFilterQuery; scope: Record<string, string> }>({ q: {}, scope: {} });
+  let asked = $state.raw<{ q: SessionFilterQuery; scope: Record<string, string>; linked?: string }>({ q: {}, scope: {} });
 
   // Monotonic load token: only the latest load writes.
   let loadGen = 0;
@@ -168,10 +169,12 @@
     try {
       const q = query();
       const askedScope = scope;
+      // Said before the answer: a filter the server refuses must show, to be removed.
+      // `linked`: the viewer's choice; the query's own may be how the tree is listed.
+      asked = { q, scope: askedScope, linked: oneOf(LINKAGE_CHOICES, filters.values.linked) };
       const { data, error: err } = await p.listSessions(q, askedScope);
       if (gen !== loadGen) return;
       nested = nests(q.linked);
-      if (!err) asked = { q, scope: askedScope };
       if (err) {
         toast.error(extractError(err));
         // A failed refresh keeps the list it showed.
@@ -339,17 +342,37 @@
     filters.values = { ...filters.values, workspace_id: id ?? '', user_email: '' };
     void applyFilters();
   }
+
+  // The order stands in the bar; what else the rows shown were asked with is a chip.
+  const chips = $derived(filterChips({ ...asked.q, sort: undefined, linked: asked.linked, user_id: asked.scope.user_id }, { apps, experts }));
+
+  function dropFilter(chip: FilterChip) {
+    for (const key of chip.keys) filters.values[key] = '';
+    void applyFilters();
+  }
 </script>
 
 <Page title={head.title} subtitle={head.subtitle}>
   <!-- No Kind filter: a session is a conversation; its MCP and web calls show
        inside its turns. -->
-  <FilterBar>
+  <FilterBar active={chips} onremove={dropFilter} onclear={clearFilters} dirty={!!(filters.values.search || filters.values.user_email || filters.values.workspace_ids)}>
     <FilterField label={m.browse_filter_search()} class="flex-1 min-w-40">
-      <TextInput bind:value={filters.values.search} onkeydown={handleFilterKeydown} placeholder={m.browse_search_placeholder()} />
+      <TextInput bind:value={filters.values.search} onkeydown={handleFilterKeydown} placeholder={m.browse_search_placeholder()} aria-label={m.browse_filter_search()} />
     </FilterField>
     <ScopeFilters {plane} {filters} {userFilter} onchange={applyFilters} onteam={changeTeam} />
     <div class="pb-px"><PeriodSelector selected={period.value} onchange={period.change} /></div>
+    <FilterField label={m.browse_sort()} class="min-w-32.5">
+      <SelectInput
+        bind:value={filters.values.sort}
+        onchange={applyFilters}
+        title={searching ? m.browse_sort_with_search() : !sortWindow ? m.browse_sort_needs_window({ days: FIGURE_SORT_MAX_DAYS }) : undefined}>
+        <option value="">{m.browse_sort_newest()}</option>
+        {#each SORTS as sort (sort)}
+          <option value={sort} disabled={unservable(sort)}>{sortLabel[sort]()}</option>
+        {/each}
+      </SelectInput>
+    </FilterField>
+    {#snippet more()}
     <AppFilter bind:value={filters.values.app_id} {apps} onapply={applyFilters} />
     <FilterField label={m.browse_filter_model()} class="min-w-30">
       <TextInput bind:value={filters.values.model} onkeydown={handleFilterKeydown} placeholder={m.browse_filter_model_placeholder()} />
@@ -368,36 +391,20 @@
     <ResultFilter by="expert" bind:values={filters.values} readers={experts} results={RESULT_IS} onchange={applyFilters} />
     <!-- Only a figure of the Experts dashboard sets it. -->
     {#if filters.values.expert_found}
-      <FilterField label="Found by experts" class="min-w-32.5">
+      <FilterField label={m.result_filter_found_by_experts()} class="min-w-32.5">
         <SelectInput bind:value={filters.values.expert_found} onchange={applyFilters} data-testid="filter-expert-found">
-          <option value="">All</option>
-          <option value="any">Anything</option>
+          <option value="">{m.browse_all()}</option>
+          <option value="any">{m.result_filter_anything()}</option>
           {#each ['major', 'minor'] as const as level (level)}<option value={level}>{levelWord(level)}</option>{/each}
         </SelectInput>
       </FilterField>
     {/if}
-    <FilterField label={m.browse_sort()} class="min-w-32.5">
-      <SelectInput
-        bind:value={filters.values.sort}
-        onchange={applyFilters}
-        title={searching ? m.browse_sort_with_search() : !sortWindow ? m.browse_sort_needs_window({ days: FIGURE_SORT_MAX_DAYS }) : undefined}>
-        <option value="">{m.browse_sort_newest()}</option>
-        {#each SORTS as sort (sort)}
-          <option value={sort} disabled={unservable(sort)}>{sortLabel[sort]()}</option>
-        {/each}
-      </SelectInput>
-    </FilterField>
     {#if runShown}
       <FilterField label={m.browse_filter_run()} class="min-w-40">
         <TextInput bind:value={filters.values.run_id} onkeydown={handleFilterKeydown} mono data-testid="filter-run" />
       </FilterField>
     {/if}
-    <button
-      onclick={clearFilters}
-      class="px-3 py-1.5 border border-(--border) rounded-lg text-(--text-secondary) text-sm hover:text-(--text-primary) transition-colors"
-    >
-      {m.browse_clear()}
-    </button>
+    {/snippet}
   </FilterBar>
   {#if shortSearch}
     <p class="-mt-3 text-xs text-(--warning)">{m.browse_search_too_short({ min: MIN_SEARCH_CHARS })}</p>
@@ -468,7 +475,7 @@
 {/snippet}
 
 {#snippet opening()}
-  <p class="px-4 py-2 text-xs text-(--text-secondary)">{m.browse_opening()}</p>
+  <div class="px-4 py-2"><Skeleton variant="text" count={1} /></div>
 {/snippet}
 
 <!-- What an open run holds, and the way to its requests. -->

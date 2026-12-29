@@ -20,7 +20,7 @@ use axum::response::IntoResponse;
 
 pub mod catalog;
 
-use catalog::Family;
+use catalog::{Family, Page};
 use tokio_util::sync::CancellationToken;
 
 /// Content type mandated by the Prometheus text exposition format v0.0.4.
@@ -60,30 +60,15 @@ pub const ADMIN_POOL_ACQUIRE_BOUNDS_US: [u64; 14] = [
     5_000_000, 10_000_000,
 ];
 
-/// Upper bounds, in milliseconds, of `streamscope_proxy_upstream_duration_seconds`
-/// (latency measured from when the gateway starts forwarding, any wait for
-/// capacity included, so LLM generation time dominates: 50 ms … 5 min).
-pub const UPSTREAM_DURATION_BOUNDS_MS: [u64; 12] =
-    [50, 100, 250, 500, 1000, 2000, 5000, 10000, 30000, 60000, 120000, 300000];
-
-/// Upper bounds, in microseconds, of a request's or an MCP operation's whole
-/// duration (`streamscope_proxy_request_duration_seconds`,
-/// `streamscope_proxy_mcp_operation_duration_seconds`): the OTel MCP advice for
-/// `mcp.server.operation.duration` (10 ms … 300 s), which is the GenAI request
-/// advice (… 60 s) extended to 120 s and 300 s — an agent turn runs for
-/// minutes. One list for both, so the two families' `le` values agree.
+/// Upper bounds, in microseconds, of how long a request, a provider's call or
+/// an MCP operation took (`streamscope_proxy_request_duration_seconds`,
+/// `gen_ai_client_*_seconds`, `mcp_server_operation_duration_seconds`): the
+/// OpenTelemetry MCP advice (10 ms … 300 s), which is the GenAI advice (… 60 s)
+/// extended to 120 s and 300 s — an agent turn runs for minutes. One list for
+/// all, so their `le` values agree.
 pub const REQUEST_DURATION_BOUNDS_US: [u64; 14] = [
     10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000,
     30_000_000, 60_000_000, 120_000_000, 300_000_000,
-];
-
-/// Upper bounds, in microseconds, of `streamscope_proxy_time_to_first_token_seconds`:
-/// the OTel GenAI advice for `gen_ai.server.time_to_first_token` (1 ms … 10 s),
-/// extended to 30 s and 60 s for reasoning models, which think before their
-/// first token.
-pub const TTFT_BOUNDS_US: [u64; 15] = [
-    1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000,
-    10_000_000, 30_000_000, 60_000_000,
 ];
 
 /// Upper bounds, in microseconds, of `streamscope_proxy_dispatch_wait_seconds`
@@ -134,9 +119,16 @@ pub fn histogram_quantile(bounds: &[u64], counts: &[u64], q: f64) -> f64 {
 }
 
 /// Buffer building a Prometheus text-format payload.
+///
+/// A buffer made for one [`Page`] ([`Self::for_page`]) writes the families that
+/// page serves and drops the rest, samples included: a renderer writes all it
+/// has, and the family's catalog entry alone decides where it is read.
 #[derive(Default)]
 pub struct PromBuf {
     buf: String,
+    page: Option<Page>,
+    /// The family whose header came last is another page's.
+    skipping: bool,
 }
 
 /// Escape a label value per the exposition format: backslash, double-quote,
@@ -157,9 +149,19 @@ impl PromBuf {
         Self::default()
     }
 
+    /// A buffer that keeps only the families `page` serves.
+    pub fn for_page(page: Page) -> Self {
+        Self { page: Some(page), ..Self::default() }
+    }
+
     /// Write the `# HELP` / `# TYPE` header of a catalog family. The text
     /// and the type come from its [`catalog`] entry, never from the caller.
+    /// Every sample until the next header is this family's.
     pub fn family(&mut self, family: &Family) {
+        self.skipping = self.page.is_some_and(|page| page != family.page);
+        if self.skipping {
+            return;
+        }
         // HELP text escaping: backslash and newline only (no quotes here).
         let mut escaped = String::with_capacity(family.help.len());
         for c in family.help.chars() {
@@ -174,7 +176,10 @@ impl PromBuf {
         let _ = writeln!(self.buf, "# TYPE {name} {}", family.kind.as_str());
     }
 
-    fn write_name_and_labels(&mut self, name: &str, labels: &[(&str, &str)]) {
+    fn write_sample(&mut self, name: &str, labels: &[(&str, &str)], value: impl std::fmt::Display) {
+        if self.skipping {
+            return;
+        }
         self.buf.push_str(name);
         if !labels.is_empty() {
             self.buf.push('{');
@@ -189,25 +194,23 @@ impl PromBuf {
             }
             self.buf.push('}');
         }
+        let _ = writeln!(self.buf, " {value}");
     }
 
     /// Write one integer-valued sample line.
     pub fn sample_u64(&mut self, name: &str, labels: &[(&str, &str)], value: u64) {
-        self.write_name_and_labels(name, labels);
-        let _ = writeln!(self.buf, " {value}");
+        self.write_sample(name, labels, value);
     }
 
     /// Write one integer-valued sample line for a signed value (gauges that can
     /// transiently dip below zero, e.g. relaxed inc/dec counters).
     pub fn sample_i64(&mut self, name: &str, labels: &[(&str, &str)], value: i64) {
-        self.write_name_and_labels(name, labels);
-        let _ = writeln!(self.buf, " {value}");
+        self.write_sample(name, labels, value);
     }
 
     /// Write one float-valued sample line.
     pub fn sample_f64(&mut self, name: &str, labels: &[(&str, &str)], value: f64) {
-        self.write_name_and_labels(name, labels);
-        let _ = writeln!(self.buf, " {value}");
+        self.write_sample(name, labels, value);
     }
 
     /// Write a full histogram family with one unlabelled series: the header,
@@ -244,6 +247,9 @@ impl PromBuf {
     ) {
         debug_assert_eq!(upper_bounds_secs.len(), cumulative_counts.len());
         debug_assert_eq!(family.kind, catalog::Kind::Histogram);
+        if self.skipping {
+            return;
+        }
         let name = family.name;
         let bucket = format!("{name}_bucket");
         let with_le = |le: &str, buf: &mut Self, value: u64| {
@@ -314,6 +320,26 @@ mod tests {
              # TYPE streamscope_proxy_active_streams gauge\n\
              streamscope_proxy_active_streams -1\n"
         );
+    }
+
+    /// A page's buffer keeps its own families whole and nothing of the other
+    /// page's, whatever the order they are written in.
+    #[test]
+    fn a_page_holds_its_own_families_only() {
+        let (key, debug) = (&catalog::PROXY_OVERHEAD_SECONDS, &catalog::PROXY_ACTIVE_STREAMS);
+        assert_eq!((key.page, debug.page), (Page::Key, Page::Debug));
+        let render = |mut buf: PromBuf| {
+            buf.family(debug);
+            buf.sample_i64(debug.name, &[], 1);
+            buf.histogram(key, &[0.1], &[1], 0.05, 1);
+            buf.family(debug);
+            buf.sample_i64(debug.name, &[], 2);
+            buf.finish()
+        };
+        let (at_key, at_debug) = (render(PromBuf::for_page(Page::Key)), render(PromBuf::for_page(Page::Debug)));
+        assert!(at_key.contains("streamscope_proxy_overhead_seconds_count 1\n") && !at_key.contains("active_streams"), "{at_key}");
+        assert!(at_debug.contains("streamscope_proxy_active_streams 2\n") && !at_debug.contains("overhead"), "{at_debug}");
+        assert_eq!(render(PromBuf::new()).lines().count(), at_key.lines().count() + at_debug.lines().count());
     }
 
     #[test]

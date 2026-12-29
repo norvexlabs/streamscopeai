@@ -1667,7 +1667,7 @@ pub async fn add_provider(
     let failed = |what: &'static str| {
         move |e: sqlx::Error| {
             tracing::error!("add provider ({what}): {e}");
-            ApiError::internal("failed to allowlist provider")
+            ApiError::internal("failed to give the workspace access to this provider")
         }
     };
     let mut tx = db.conn().begin().await.map_err(failed("begin"))?;
@@ -1686,7 +1686,7 @@ pub(super) async fn grant_provider(conn: &mut Scoped, tenant_id: Uuid, id: Uuid,
     let failed = |what: &'static str| {
         move |e: sqlx::Error| {
             tracing::error!("grant provider ({what}): {e}");
-            ApiError::internal("failed to allowlist provider")
+            ApiError::internal("failed to give the workspace access to this provider")
         }
     };
     // FK validation bypasses RLS, so a cross-tenant provider_id would otherwise
@@ -1886,7 +1886,7 @@ pub(super) async fn grant_mcp_server(
         .await
         .map_err(|e| {
             tracing::error!("check mcp server: {e}");
-            ApiError::internal("failed to allowlist MCP server")
+            ApiError::internal("failed to give the workspace access to this MCP server")
         })?;
     if exists.is_none() {
         return Err(ApiError::not_found("MCP server not found", ApiErrorCode::McpVirtualServerNotFound));
@@ -1906,7 +1906,7 @@ pub(super) async fn grant_mcp_server(
     .map(|done| done.rows_affected() == 0)
     .map_err(|e| {
         tracing::error!("add mcp server: {e}");
-        ApiError::internal("failed to allowlist MCP server")
+        ApiError::internal("failed to give the workspace access to this MCP server")
     })
 }
 
@@ -2077,7 +2077,7 @@ pub async fn add_a2a_agent(
         .await
         .map_err(|e| {
             tracing::error!("check a2a agent: {e}");
-            ApiError::internal("failed to allowlist A2A agent")
+            ApiError::internal("failed to give the workspace access to this A2A agent")
         })?;
     if exists.is_none() {
         return Err(ApiError::not_found("A2A agent not found", ApiErrorCode::A2aAgentNotFound));
@@ -2093,7 +2093,7 @@ pub async fn add_a2a_agent(
     .await
     .map_err(|e| {
         tracing::error!("add a2a agent: {e}");
-        ApiError::internal("failed to allowlist A2A agent")
+        ApiError::internal("failed to give the workspace access to this A2A agent")
     })?;
     audit_sink.set(
         serde_json::Value::Null,
@@ -2788,8 +2788,8 @@ pub async fn put_member_defaults(
         || defaults.monthly_budget.is_some();
     if sets_any && matches!(role, WorkspaceRole::Agent | WorkspaceRole::Inline) {
         return Err(ApiError::bad_request(
-            "The Agent and Inline AI workspaces take no default member limit — one service member \
-             carries all of their traffic. Set the workspace pool instead.",
+            "The Agent and Inline AI workspaces have no default member limit, because one service \
+             account sends all their requests. Set the limit of the workspace instead.",
         )
         .code(ApiErrorCode::MemberDefaultsNotAllowed));
     }
@@ -3009,7 +3009,7 @@ pub async fn update_loop_guard(
     if let Some(g) = &own {
         if matches!(role, WorkspaceRole::Agent) {
             return Err(ApiError::bad_request(
-                "The Agent workspace is never guarded — its analysis traffic is the gateway's own.",
+                "The Agent workspace cannot have a loop guard: its requests are the gateway's own.",
             )
             .code(ApiErrorCode::LoopGuardNotAllowed));
         }

@@ -133,7 +133,7 @@ pub async fn create(
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
     {
         return Err(ApiError::bad_request(
-            "profile id must match ^[a-z0-9_-]+$",
+            "profile id must contain only lowercase letters, digits, '_' and '-'",
         )
         .code(ApiErrorCode::ValidationFailed));
     }
@@ -156,7 +156,7 @@ pub async fn create(
     // Insert a new user profile (one statement, no lock). A suppressed row with
     // the same key is resurrected as a user profile; a live row is a 409 (the
     // `WHERE suppressed` excludes it, so the upsert returns no row).
-    let restored: Option<(String,)> = sqlx::query_as(
+    let restored: Option<(bool,)> = sqlx::query_as(
         "INSERT INTO client_profiles \
            (tenant_id, profile_key, label, homepage, supports_llm, supports_mcp, launch_command, templates, is_builtin, suppressed) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, false, false) \
@@ -165,7 +165,7 @@ pub async fn create(
            supports_mcp = EXCLUDED.supports_mcp, launch_command = EXCLUDED.launch_command, \
            templates = EXCLUDED.templates, is_builtin = false, suppressed = false, updated_at = now() \
          WHERE client_profiles.suppressed \
-         RETURNING profile_key",
+         RETURNING seeded",
     )
     .bind(tenant_id)
     .bind(&body.id)
@@ -181,9 +181,10 @@ pub async fn create(
         tracing::error!("client_profiles create: {e}");
         ApiError::internal("internal error")
     })?;
-    if restored.is_none() {
+    let Some((seeded,)) = restored else {
         return Err(ApiError::conflict("profile with that id already exists", ApiErrorCode::ClientProfileIdExists));
-    }
+    };
+    body.seeded = seeded;
     // A client an admin creates is offered at once; only a client a release
     // ships later waits for an admin to enable it.
     super::client_access_profiles::offer_on_default(db.conn(), tenant_id, &body.id).await?;
@@ -229,12 +230,12 @@ pub async fn update(
     // Single-statement update of this profile's row (flips `is_builtin=false`).
     // A suppressed (deleted) row is not addressable → 404, matching the old
     // blob behaviour where a deleted profile wasn't present.
-    let updated: Option<(String,)> = sqlx::query_as(
+    let updated: Option<(bool,)> = sqlx::query_as(
         "UPDATE client_profiles SET \
            label = $3, homepage = $4, supports_llm = $5, supports_mcp = $6, \
            launch_command = $7, templates = $8, is_builtin = false, updated_at = now() \
          WHERE tenant_id = $1 AND profile_key = $2 AND NOT suppressed \
-         RETURNING profile_key",
+         RETURNING seeded",
     )
     .bind(tenant_id)
     .bind(&id)
@@ -250,9 +251,10 @@ pub async fn update(
         tracing::error!("client_profiles update: {e}");
         ApiError::internal("internal error")
     })?;
-    if updated.is_none() {
+    let Some((seeded,)) = updated else {
         return Err(ApiError::not_found("client profile not found", ApiErrorCode::ClientProfileNotFound));
-    }
+    };
+    body.seeded = seeded;
     Ok(Json(body))
 }
 
@@ -274,12 +276,12 @@ pub async fn reset(
     Path(id): Path<String>,
 ) -> Result<Json<ClientProfile>, ApiError> {
     let loader = SeedLoader::new();
-    let builtin = loader
+    let mut builtin = loader
         .load_client_profiles()
         .into_iter()
         .find(|p| p.id == id)
         .ok_or_else(|| {
-            ApiError::not_found("no builtin profile with that id on disk", ApiErrorCode::ClientProfileNotFound)
+            ApiError::not_found("there is no built-in client profile with this id", ApiErrorCode::ClientProfileNotFound)
         })?;
 
     let tenant_id = db.tenant_uuid();
@@ -309,6 +311,7 @@ pub async fn reset(
         tracing::error!("client_profiles reset: {e}");
         ApiError::internal("internal error")
     })?;
+    builtin.seeded = true;
     Ok(Json(builtin))
 }
 
@@ -346,7 +349,7 @@ pub async fn reset_all(
         // Never proceed on an empty seed read: the orphan prune below would
         // delete every builtin the tenant has.
         tracing::error!("client_profiles reset: no builtin profiles on disk");
-        return Err(ApiError::internal("no builtin client profiles on disk"));
+        return Err(ApiError::internal("the built-in client profiles were not found on this server"));
     }
 
     let tenant_id = db.tenant_uuid();
@@ -607,7 +610,7 @@ pub async fn preview(
     // Validation above already proved every one of these renders, so a failure
     // here is not reachable; map it rather than unwrap.
     let render_err = |e: streamscope_client_templates::RenderError| {
-        ApiError::bad_request(format!("preview render failed: {e}"))
+        ApiError::bad_request(format!("the preview could not be made from the template: {e}"))
             .code(ApiErrorCode::ClientProfileTemplateInvalid)
     };
 
@@ -718,6 +721,7 @@ struct ClientProfileRow {
     launch_command: Option<String>,
     templates: serde_json::Value,
     is_builtin: bool,
+    seeded: bool,
 }
 
 impl ClientProfileRow {
@@ -734,6 +738,7 @@ impl ClientProfileRow {
             // admin-editable (see `VendorTraffic`).
             vendor_traffic: Default::default(),
             builtin: self.is_builtin,
+            seeded: self.seeded,
         })
     }
 }
@@ -745,7 +750,7 @@ pub(crate) async fn load_snapshot(
     conn: &mut Scoped,
 ) -> Result<Vec<ClientProfile>, ApiError> {
     let rows: Vec<ClientProfileRow> = sqlx::query_as(
-        "SELECT profile_key, label, homepage, supports_llm, supports_mcp, launch_command, templates, is_builtin \
+        "SELECT profile_key, label, homepage, supports_llm, supports_mcp, launch_command, templates, is_builtin, seeded \
          FROM client_profiles WHERE NOT suppressed ORDER BY profile_key",
     )
     .fetch_all(&mut *conn)

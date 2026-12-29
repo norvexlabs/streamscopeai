@@ -2,6 +2,7 @@
  * Which workspaces each profile of one kind applies to, read from the
  * workspaces' own assignments — the "Used by" line of a profile list.
  */
+import { m } from '#lib/paraglide/messages.js';
 
 /** The part of a workspace the usage reads. */
 export type UsageWorkspace = {
@@ -52,10 +53,10 @@ export function profileUsage(
 
 /** The first three names, and how many more. */
 export function firstNames(names: string[]): string {
-	return names.length <= 3 ? names.join(', ') : `${names.slice(0, 3).join(', ')} and ${names.length - 3} more`;
+	return names.length <= 3 ? names.join(', ') : m.names_and_more({ names: names.slice(0, 3).join(', '), count: names.length - 3 });
 }
 
 /** The "Used by" line for one profile's workspaces. */
 export function usedByLabel(names: string[]): string {
-	return names.length === 0 ? 'Used by no workspace' : `Used by ${firstNames(names)}`;
+	return names.length === 0 ? m.profile_used_by_none() : m.profile_used_by({ names: firstNames(names) });
 }

@@ -95,7 +95,7 @@ export function eventTurn(ev: ConversationEvent): number | null {
  * `ConversationEvent` variant (regen after a Rust enum change) makes any switch
  * that forgot a branch fail `svelte-check`. */
 export function assertNever(x: never): never {
-  throw new Error(`unhandled variant: ${JSON.stringify(x)}`);
+  throw new Error(`unhandled variant: ${JSON.stringify(x)}`); // i18n-ok: a fault of the code, for its developer
 }
 export type DomainRequestMeta = components['schemas']['DomainRequestMeta'];
 export type DomainToolSummary = components['schemas']['DomainToolSummary'];

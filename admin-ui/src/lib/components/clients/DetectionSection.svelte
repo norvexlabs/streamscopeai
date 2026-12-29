@@ -5,6 +5,7 @@
   import { toast } from '#lib/toast.svelte.js';
   import type { AppInfo } from '#lib/api-types.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
+  import { m } from '#lib/paraglide/messages.js';
 
   interface Props { activate?: boolean; }
   let { activate = true }: Props = $props();
@@ -48,7 +49,7 @@
       appRegistryAll = items.sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id));
       appRegistryLoaded = true;
     } catch (e) {
-      toast.error('Failed to load app registry', {
+      toast.error(m.app_reg_err_load(), {
         body: extractError(e),
         code: extractErrorCode(e) ?? undefined,
       });
@@ -65,7 +66,7 @@
     try {
       const { error: saveErr } = await updateSettings({ app_registry: JSON.parse(JSON.stringify(next)) });
       if (saveErr) {
-        appSaveError = extractError(saveErr) || 'Failed to save';
+        appSaveError = extractError(saveErr) || m.common_save_failed();
         return false;
       }
       // The saved list is the registry now: a read still in flight is older.
@@ -76,7 +77,7 @@
       setTimeout(() => appRegistrySaved = false, 2000);
       return true;
     } catch (e: unknown) {
-      appSaveError = e instanceof Error ? e.message : 'Failed to save app registry';
+      appSaveError = e instanceof Error ? e.message : m.app_reg_err_save();
       return false;
     } finally {
       appSaving = false;
@@ -103,12 +104,12 @@
     const promptPatterns = promptLines(promptPatternsInput);
 
     if (appRegistryAll.some(a => a.id === newAppId.trim())) {
-      appSaveError = `App ID "${newAppId.trim()}" already exists`;
+      appSaveError = m.app_reg_id_taken({ id: newAppId.trim() });
       return;
     }
     const dup = findAppWithPattern(uaPatterns, refPatterns, promptPatterns);
     if (dup) {
-      appSaveError = `Pattern already used by "${dup.name || dup.id}" — edit that app instead`;
+      appSaveError = m.app_reg_pattern_taken({ name: dup.name || dup.id });
       return;
     }
     appSaveError = '';
@@ -204,19 +205,19 @@
 <div class="card">
   <div class="flex items-center justify-between gap-4 px-6 py-4 border-b border-(--border)">
     <div>
-      <h3 class="text-sm font-semibold text-(--text-primary)">App Registry</h3>
-      <p class="text-xs text-(--text-secondary) mt-0.5">An app is named by the client's X-App-Id header, then its Referer, then its User-Agent; a system prompt pattern is tried only when none of those matched. Saved patterns name new traffic; past traffic keeps its app.</p>
+      <h3 class="text-sm font-semibold text-(--text-primary)">{m.app_reg_title()}</h3>
+      <p class="text-xs text-(--text-secondary) mt-0.5">{m.app_reg_intro()}</p>
     </div>
     <div class="flex items-center gap-2 shrink-0">
       <FormError message={appSaveError} />
       {#if appRegistrySaved}
-        <span class="text-xs text-(--success)">Saved</span>
+        <span class="text-xs text-(--success)">{m.common_saved()}</span>
       {/if}
       <button
         onclick={() => showAddApp = !showAddApp}
         class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors"
       >
-        {showAddApp ? 'Cancel' : '+ Add App'}
+        {showAddApp ? m.common_cancel() : m.app_reg_add()}
       </button>
     </div>
   </div>
@@ -224,37 +225,37 @@
   {#if showAddApp}
     <div data-app-edit class="px-6 py-4 border-b border-(--border) bg-(--bg-primary)/30">
       <div class="grid grid-cols-2 gap-3 mb-3">
-        <label class="block text-xs text-(--text-secondary)">App ID
-          <input bind:value={newAppId} placeholder="e.g. my-tool" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
+        <label class="block text-xs text-(--text-secondary)">{m.app_reg_id()}
+          <input bind:value={newAppId} placeholder={m.app_reg_id_example()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
         </label>
-        <label class="block text-xs text-(--text-secondary)">Display Name
-          <input bind:value={newAppName} placeholder="Display Name" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
+        <label class="block text-xs text-(--text-secondary)">{m.common_display_name()}
+          <input bind:value={newAppName} placeholder={m.common_display_name()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
         </label>
-        <label class="block text-xs text-(--text-secondary)">Description
-          <input bind:value={newAppDesc} placeholder="Description" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
+        <label class="block text-xs text-(--text-secondary)">{m.common_description()}
+          <input bind:value={newAppDesc} placeholder={m.common_description()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
         </label>
         <label class="block text-xs text-(--text-secondary)">URL
-          <input bind:value={newAppUrl} placeholder="URL (optional)" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
+          <input bind:value={newAppUrl} placeholder={m.app_reg_url_optional()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
         </label>
       </div>
       <div class="grid grid-cols-2 gap-3 mb-3">
-        <label class="block text-xs text-(--text-secondary)">UA Patterns (comma-separated)
+        <label class="block text-xs text-(--text-secondary)">{m.app_reg_ua()}
           <input type="text" bind:value={uaPatternsInput}
-                 placeholder="e.g. my-tool/, mytool-cli"
+                 placeholder={m.app_reg_ua_example()}
                  class="w-full mt-1 px-3 py-2 text-sm bg-(--bg-secondary) border border-(--border) rounded-lg text-(--text-primary)" />
         </label>
-        <label class="block text-xs text-(--text-secondary)">Referer Patterns (comma-separated)
+        <label class="block text-xs text-(--text-secondary)">{m.app_reg_referer()}
           <input type="text" bind:value={refererPatternsInput}
-                 placeholder="e.g. mytool.com, mytool.dev"
+                 placeholder={m.app_reg_referer_example()}
                  class="w-full mt-1 px-3 py-2 text-sm bg-(--bg-secondary) border border-(--border) rounded-lg text-(--text-primary)" />
         </label>
-        <label class="col-span-2 block text-xs text-(--text-secondary)">System prompt patterns (one per line, at least 12 characters, matched in the prompt's opening)
+        <label class="col-span-2 block text-xs text-(--text-secondary)">{m.app_reg_prompt()}
           <textarea bind:value={promptPatternsInput} rows="2"
-                    placeholder="e.g. you are mytool, a coding agent"
+                    placeholder={m.app_reg_prompt_example()}
                     class="w-full mt-1 px-3 py-2 text-sm font-mono bg-(--bg-secondary) border border-(--border) rounded-lg text-(--text-primary)"></textarea>
         </label>
       </div>
-      <button onclick={addCustomApp} disabled={appSaving || !newAppId.trim() || !newAppName.trim()} class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium disabled:opacity-50">Add</button>
+      <button onclick={addCustomApp} disabled={appSaving || !newAppId.trim() || !newAppName.trim()} class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium disabled:opacity-50">{m.common_add()}</button>
     </div>
   {/if}
 
@@ -264,31 +265,31 @@
         <div data-app-edit class="px-6 py-4 bg-(--bg-primary)/30">
           <div class="grid grid-cols-2 gap-3 mb-3">
             <div>
-              <span class="block text-xs text-(--text-secondary) mb-1">ID (read-only)</span>
+              <span class="block text-xs text-(--text-secondary) mb-1">{m.app_reg_id_read_only()}</span>
               <span class="text-sm font-mono text-(--text-primary)">{app.id}</span>
             </div>
-            <label class="block text-xs text-(--text-secondary)">Display Name
-              <input bind:value={editApp.name} placeholder="Display Name" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
+            <label class="block text-xs text-(--text-secondary)">{m.common_display_name()}
+              <input bind:value={editApp.name} placeholder={m.common_display_name()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
             </label>
-            <label class="block text-xs text-(--text-secondary)">Description
-              <input bind:value={editApp.description} placeholder="Description" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
+            <label class="block text-xs text-(--text-secondary)">{m.common_description()}
+              <input bind:value={editApp.description} placeholder={m.common_description()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
             </label>
             <label class="block text-xs text-(--text-secondary)">URL
               <input bind:value={editApp.url} placeholder="URL" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
             </label>
-            <label class="block text-xs text-(--text-secondary)">UA patterns (comma-separated)
-              <input bind:value={editApp.ua_patterns} placeholder="UA patterns" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
+            <label class="block text-xs text-(--text-secondary)">{m.app_reg_edit_ua()}
+              <input bind:value={editApp.ua_patterns} placeholder={m.app_reg_ua_short()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
             </label>
-            <label class="block text-xs text-(--text-secondary)">Referer patterns (comma-separated)
-              <input bind:value={editApp.referer_patterns} placeholder="Referer patterns" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
+            <label class="block text-xs text-(--text-secondary)">{m.app_reg_edit_referer()}
+              <input bind:value={editApp.referer_patterns} placeholder={m.app_reg_referer_short()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
             </label>
-            <label class="col-span-2 block text-xs text-(--text-secondary)">System prompt patterns (one per line, at least 12 characters)
-              <textarea bind:value={editApp.prompt_patterns} rows="2" placeholder="System prompt patterns" class="w-full mt-1 px-3 py-2 font-mono bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm"></textarea>
+            <label class="col-span-2 block text-xs text-(--text-secondary)">{m.app_reg_edit_prompt()}
+              <textarea bind:value={editApp.prompt_patterns} rows="2" placeholder={m.app_reg_prompt_short()} class="w-full mt-1 px-3 py-2 font-mono bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm"></textarea>
             </label>
           </div>
           <div class="flex gap-2">
-            <button onclick={saveEditApp} disabled={appSaving} class="px-4 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">Save</button>
-            <button onclick={() => editingAppId = null} class="px-4 py-1.5 bg-(--bg-secondary) border border-(--border) rounded-lg text-(--text-primary) text-xs font-medium">Cancel</button>
+            <button onclick={saveEditApp} disabled={appSaving} class="px-4 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">{m.common_save()}</button>
+            <button onclick={() => editingAppId = null} class="px-4 py-1.5 bg-(--bg-secondary) border border-(--border) rounded-lg text-(--text-primary) text-xs font-medium">{m.common_cancel()}</button>
           </div>
         </div>
       {:else}
@@ -298,15 +299,15 @@
             <span class="text-sm font-medium text-(--text-primary)">{app.name}</span>
             <span class="text-xs text-(--text-secondary) font-mono">{app.id}</span>
             {#if app.builtin}
-              <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--bg-primary) text-(--text-secondary) border border-(--border)">built-in</span>
+              <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--bg-primary) text-(--text-secondary) border border-(--border)">{m.app_reg_builtin()}</span>
             {:else}
-              <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--info-bg) text-(--info-text) border border-(--info-border)">custom</span>
+              <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--info-bg) text-(--info-text) border border-(--info-border)">{m.app_reg_custom()}</span>
             {/if}
             {#if app.ua_patterns && app.ua_patterns.length > 0}
               <span class="font-mono text-[10px] text-(--text-secondary) truncate max-w-50" title="UA: {app.ua_patterns.join(', ')}">UA: {app.ua_patterns.join(', ')}</span>
             {/if}
             {#if app.referer_patterns && app.referer_patterns.length > 0}
-              <span class="font-mono text-[10px] text-(--text-secondary) truncate max-w-50" title="Ref: {app.referer_patterns.join(', ')}">Ref: {app.referer_patterns.join(', ')}</span>
+              <span class="font-mono text-[10px] text-(--text-secondary) truncate max-w-50" title="{/* i18n-ok: the header's name */ 'Referer'}: {app.referer_patterns.join(', ')}">{/* i18n-ok: the header's name */ 'Referer'}: {app.referer_patterns.join(', ')}</span>
             {/if}
             {#if app.prompt_patterns && app.prompt_patterns.length > 0}
               <span class="font-mono text-[10px] text-(--text-secondary) truncate max-w-50" title="Prompt: {app.prompt_patterns.join(' | ')}">Prompt: {app.prompt_patterns.join(' | ')}</span>
@@ -317,15 +318,15 @@
           {/if}
           </div>
           <div class="flex items-center gap-3 shrink-0">
-            <button onclick={() => startEditApp(app)} class="text-xs text-(--accent) hover:underline">Edit</button>
-            <button onclick={() => removeApp(app.id)} disabled={appSaving} class="text-xs text-(--error) hover:underline disabled:opacity-50">Remove</button>
+            <button onclick={() => startEditApp(app)} class="text-xs text-(--accent) hover:underline">{m.common_edit()}</button>
+            <button onclick={() => removeApp(app.id)} disabled={appSaving} class="text-xs text-(--error) hover:underline disabled:opacity-50">{m.common_remove()}</button>
           </div>
         </div>
       {/if}
     {/each}
     {#if appRegistryAll.length === 0}
       <div class="px-6 py-8 text-center text-sm text-(--text-secondary)">
-        No apps detected yet. Apps are identified automatically from proxy traffic.
+        {m.app_reg_empty()}
       </div>
     {/if}
   </div>

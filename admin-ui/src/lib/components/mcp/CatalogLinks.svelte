@@ -1,12 +1,16 @@
 <!-- The pages a catalogue entry names: its website and its repository. -->
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import Icon from '#lib/components/Icon.svelte';
 
   let { website, repository }: { website: string | null; repository: string | null } = $props();
-  const links = $derived([
-    { href: website, label: 'Website' },
-    { href: repository, label: 'Repository' },
-  ].filter((l): l is { href: string; label: string } => !!l.href));
+  const links = $derived.by(() => {
+    const all: { href: string | null; label: string }[] = [
+      { href: website, label: m.mcp_link_website() },
+      { href: repository, label: m.mcp_link_repository() },
+    ];
+    return all.filter((l): l is { href: string; label: string } => !!l.href);
+  });
 </script>
 
 {#if links.length > 0}

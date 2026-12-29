@@ -22,11 +22,11 @@
 	} = $props();
 </script>
 
-<div class="flex items-center justify-between gap-4 mb-6 pb-4 border-b border-(--border)">
-	<div class="min-w-0">
-		<h1 class="text-2xl font-semibold text-(--text-primary) truncate">{title}</h1>
+<div class="flex items-center justify-between gap-4 mb-4">
+	<div class="flex flex-wrap items-baseline gap-x-3 min-w-0">
+		<h1 class="text-xl font-semibold text-(--text-primary) truncate">{title}</h1>
 		{#if subtitle}
-			<p class="text-sm text-(--text-secondary) mt-1">{subtitle}</p>
+			<p class="text-[13px] text-(--text-tertiary)">{subtitle}</p>
 		{/if}
 	</div>
 	{#if filters}

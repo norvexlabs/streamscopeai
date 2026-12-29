@@ -4528,7 +4528,8 @@
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
-    "supports_response_schema": true
+    "supports_response_schema": true,
+    "supports_vision": true
   },
   {
     "provider": "azure_openai",
@@ -4547,7 +4548,8 @@
     "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
-    "supports_response_schema": true
+    "supports_response_schema": true,
+    "supports_vision": true
   },
   {
     "provider": "azure_openai",
@@ -8481,9 +8483,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.06,
-        "output_token": 0.36,
-        "cache_read_token": 0.003
+        "input_token": 0.048,
+        "output_token": 0.288,
+        "cache_read_token": 0.0024
       }
     },
     "context_window": 1048576,
@@ -14050,12 +14052,14 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.02,
-        "output_token": 0.15
+        "input_token": 0.03,
+        "output_token": 0.18,
+        "cache_read_token": 0.003
       }
     },
     "context_window": 1048576,
     "max_output_tokens": 262144,
+    "supports_caching": true,
     "supports_reasoning": true,
     "supports_function_calling": true,
     "supports_response_schema": true,
@@ -14249,12 +14253,12 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.26,
-        "output_token": 0.38,
-        "cache_read_token": 0.13
+        "input_token": 0.63,
+        "output_token": 1.12,
+        "cache_read_token": 0.07
       }
     },
-    "context_window": 163840,
+    "context_window": 131072,
     "max_output_tokens": 32768,
     "supports_caching": true,
     "supports_reasoning": true,
@@ -14326,7 +14330,7 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.89,
+        "input_token": 0.8789,
         "output_token": 1.5069,
         "cache_read_token": 0.2
       }
@@ -14404,8 +14408,8 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.02,
-        "output_token": 0.1,
+        "input_token": 0.05,
+        "output_token": 0.15,
         "cache_read_token": 0.018
       }
     },
@@ -14505,9 +14509,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.0638,
-        "output_token": 0.1913,
-        "cache_read_token": 0.0319
+        "input_token": 0.056,
+        "output_token": 0.203,
+        "cache_read_token": 0.028
       }
     },
     "context_window": 262144,
@@ -14525,9 +14529,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.09,
-        "output_token": 0.15,
-        "cache_read_token": 0.045
+        "input_token": 0.083,
+        "output_token": 0.139,
+        "cache_read_token": 0.042
       }
     },
     "context_window": 262144,
@@ -14696,9 +14700,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.27,
+        "input_token": 0.26,
         "output_token": 1.08,
-        "cache_read_token": 0.036
+        "cache_read_token": 0.035
       }
     },
     "context_window": 1048576,
@@ -15179,8 +15183,8 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.15,
-        "output_token": 0.5,
+        "input_token": 0.3,
+        "output_token": 1.0,
         "cache_read_token": 0.03
       }
     },
@@ -16809,7 +16813,7 @@
       "currency": "USD",
       "units": {
         "input_token": 0.35,
-        "output_token": 1.35,
+        "output_token": 1.4,
         "cache_read_token": 0.035
       }
     },
@@ -21417,7 +21421,7 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.89,
+        "input_token": 0.8789,
         "output_token": 1.5069,
         "cache_read_token": 0.2
       }
@@ -22206,9 +22210,9 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.063,
-        "output_token": 0.106,
-        "cache_read_token": 0.032
+        "input_token": 0.083,
+        "output_token": 0.139,
+        "cache_read_token": 0.042
       }
     },
     "context_window": 262144,
@@ -27262,14 +27266,12 @@
     "rates": {
       "currency": "USD",
       "units": {
-        "input_token": 0.15,
-        "output_token": 0.5,
-        "cache_read_token": 0.03
+        "input_token": 0.19,
+        "output_token": 1.5
       }
     },
     "context_window": 1048576,
-    "max_output_tokens": 262144,
-    "supports_caching": true,
+    "max_output_tokens": 40960,
     "supports_reasoning": true,
     "supports_function_calling": true,
     "supports_response_schema": true,

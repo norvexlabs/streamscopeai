@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   /** One detector: what it asks or who it calls, and the profiles that use it. */
   import type { Snippet } from 'svelte';
   import { page } from '$app/state';
@@ -6,6 +7,7 @@
   import { typeLabel, usedIn, whyNotReading, type Detector } from '#lib/guardrailDetectors.js';
   import { KIND_NAME } from '#lib/guardrailPolicy.js';
   import { problemAnswers } from '#lib/questions.js';
+  import { formatDecimal } from '#lib/formatters.js';
   import { thref } from '#lib/tenant.js';
   import TagBadge from '#lib/components/TagBadge.svelte';
   import DetectorTestResult from './DetectorTestResult.svelte';
@@ -33,30 +35,30 @@
   </div>
   <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-xs items-baseline text-(--text-primary)">
     {#if question}
-      {@render term('Asks')}
+      {@render term(m.detector_term_asks())}
       <dd class="line-clamp-3 wrap-anywhere" title={question.instructions}>{question.instructions}</dd>
       {#if question.answer}
-        {@render term('Problem')}
+        {@render term(m.detector_result_problem())}
         <dd class="wrap-anywhere">{problemAnswers(question)}</dd>
       {/if}
-      {@render term('Model')}
-      <dd class="wrap-anywhere">{question.asks ? `${question.asks}${question.model ? '' : ' (default)'}` : '--'}</dd>
+      {@render term(m.common_model())}
+      <dd class="wrap-anywhere">{!question.asks ? '--' : question.model ? question.asks : m.detector_model_default({ model: question.asks })}</dd>
     {:else if classifier}
-      {@render term('Type')}
+      {@render term(m.common_type())}
       <dd>{typeLabel(classifier.protocol)}</dd>
-      {@render term('Address')}
+      {@render term(m.common_address())}
       <dd class="font-mono wrap-anywhere">{classifier.url}</dd>
       {#if classifier.model}
-        {@render term('Model')}
+        {@render term(m.common_model())}
         <dd class="font-mono wrap-anywhere">{classifier.model}</dd>
       {/if}
-      {@render term('Problem')}
-      <dd>{classifier.problem_from === null ? 'The service decides' : `“attack” from ${classifier.problem_from.toFixed(2)}`}</dd>
+      {@render term(m.detector_result_problem())}
+      <dd>{classifier.problem_from === null ? m.detector_service_decides() : m.detector_attack_from({ from: formatDecimal(classifier.problem_from, 2) })}</dd>
     {/if}
-    {@render term('Used in')}
+    {@render term(m.detector_used_in())}
     <dd data-testid="detector-used-in">
       {#each profiles as p, at (p.id)}{at > 0 ? ', ' : ''}<a href={thref(slug, `/guardrail/profiles/${p.id}`)} title={p.texts.join(', ')} class="hover:text-(--accent) hover:underline">{p.name}</a>{:else}
-        <span class="text-(--text-secondary)">No profile yet</span>
+        <span class="text-(--text-secondary)">{m.detector_used_nowhere()}</span>
       {/each}
     </dd>
   </dl>

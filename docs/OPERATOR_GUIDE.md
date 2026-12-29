@@ -118,7 +118,7 @@ With the default settings, only your computer can reach the services.
   - [Request limits, memory and cache capacity](#request-limits-memory-and-cache-capacity)
     - [Gateway memory examples](#gateway-memory-examples)
   - [Monitoring — Prometheus metrics](#monitoring--prometheus-metrics)
-  - [Alert rules, Grafana dashboards, Kibana alerting and Zabbix templates](#alert-rules-grafana-dashboards-kibana-alerting-and-zabbix-templates)
+  - [Set up monitoring](#set-up-monitoring), [Read the tiles](#read-the-tiles), [Find an alert](#find-an-alert)
   - [Find an alert](#find-an-alert)
   - [PostgreSQL metrics](#postgresql-metrics)
     - [PostgreSQL alerts](#postgresql-alerts)
@@ -443,9 +443,9 @@ means the 20 GiB is available for application data. Do not add the OS twice.
 
 #### Check your estimate after installation
 
-1. During a busy period, check CPU, memory and [request memory](#request-limits-memory-and-cache-capacity)
-   on the [Gateway and Control plane dashboards](#alert-rules-grafana-dashboards-kibana-alerting-and-zabbix-templates).
-   Check each service separately. The gateway also limits how much memory requests can share.
+1. During a busy period, open the row **Resources** of the [dashboard](#monitoring--prometheus-metrics) and check
+   the CPU and the memory of each service. Then open the chart **Limits reached**: the gateway also limits how much
+   [memory requests can share](#request-limits-memory-and-cache-capacity).
 2. Run `ssai-stow status` at the same time each day during the first week. Compare the change
    in disk use with your estimate. Account for local backups and any data that expired.
 3. Adjust the VM before the next increase in load. If you add RAM, the appliance recalculates
@@ -2073,7 +2073,7 @@ size until the gateway writes the audit record to its disk buffer.
 | Response | Why it happens | What to do |
 |---|---|---|
 | HTTP 413 | The body exceeds the effective size limit. The gateway stops reading it. | Reduce the body or check both the configured size and memory budget. |
-| HTTP 429 with `Retry-After: 1` | After upload, the request needs more memory than is currently free. | Retry after one second. Coding agents and provider SDKs generally retry. For repeated [memory refusals](#streamscoperequestmemoryrefusals), increase gateway memory or add replicas. |
+| HTTP 429 with `Retry-After: 1` | After upload, the request needs more memory than is currently free. | Retry after one second. Coding agents and provider SDKs generally retry. For repeated [memory refusals](#streamscopelimitreached), increase gateway memory or add replicas. |
 
 Unless you set `REQUEST_MEMORY_MIB`, the budget is 35% of the gateway memory limit, or 1 GiB without a
 limit. The minimum is 64 MiB even with an explicit setting. Change it in **Settings → System → Request limits** only
@@ -2198,655 +2198,314 @@ restart the gateway.
 | `0`, or less than `200` | This gateway runs no programs |
 | `200` or more | This number of MB, but never more than half of the memory limit |
 
-To see how much of it is used, read [Models' programs](#monitoring--prometheus-metrics) in the
-metrics.
+The chart **Limits reached** of the [dashboard](#monitoring--prometheus-metrics) shows each program that was
+refused or stopped (`run_code`). To see how much memory programs hold now, read the gateway's
+[debug page](#the-debug-page).
 
 ### Monitoring — Prometheus metrics
 
-Configure Prometheus to scrape `/metrics` on the dedicated internal port of each service.
-The gateway and admin API do not serve metrics on their public ports.
+**The idea.** A gateway in production needs a few signs that say "something needs attention", and a way to
+find the cause. Streamscope AI gives you 35 alerts and one dashboard for this. The dashboard answers two
+questions, in this order:
 
-**Gateway.** Use these signals to find where a request spent time and whether the gateway has room for
-more work.
+1. **Is everything healthy?** At the top, the alerts that fire now. Under them, twelve tiles, one for each part.
+   Each tile shows its figure and its limit. A plain tile is healthy. A coloured one is past its limit: amber (look
+   at it today) or red (act now).
+2. **Why not?** Under the tiles, each part has a row with two to four charts. A red dashed line is the limit of an
+   alert.
 
-| Question | What to check |
+The same dashboard exists for Grafana, Kibana and Zabbix.
+
+**Example.** The tile **Providers** is amber and says **1 failing**. In the row **Providers**, the chart **Failed calls
+by provider** shows that 40 % of the calls to one provider fail, and that the others are healthy. The provider
+has a problem, not your gateway.
+
+#### Set up monitoring
+
+**1. Let your monitoring system read the metrics.** The gateway and the admin API each have an internal metrics
+port. It needs no sign-in, so keep it closed to everyone else. It holds counts only: no organisation, user, key,
+model or conversation is named.
+
+- **VM and Docker.** The front end exposes `metrics-gateway` and `metrics-api`. In TLS modes each has its own
+  host name, for example `https://<metrics-gateway-host>/metrics`. Name the addresses that may read them:
+  `--set METRICS_ALLOW=10.0.0.5,192.168.10.0/24`, at installation or later. An empty list answers HTTP 403 to
+  everyone. Use the source address that the front end sees: a Docker host itself can appear as the bridge
+  gateway.
+- **Kubernetes.** The internal Service has the port `metrics.port` (9464 by default, `0` turns it off). With
+  NetworkPolicy enabled, allow your monitoring namespace in `metrics.scrapeNamespaceSelector`, for example
+  `{kubernetes.io/metadata.name: monitoring}`. For Prometheus Operator, set
+  `metrics.serviceMonitor.enabled: true`.
+
+Read **every replica** at its own address, and give the gateway and the admin API a job each.
+
+**2. Load the alerts and the dashboard.** The files are in the monitoring documentation, in one directory for
+each tool, with a README that gives the steps.
+
+| Tool | What to load |
 |---|---|
-| What did callers receive? | Arrivals by surface, completed requests by status class, origin and reason, active streams and time to the last byte |
-| Where did time go? | Gateway overhead excluding the provider, upstream latency by provider including generation, time to first streamed token, provider token counts and MCP duration by method and outcome |
-| Is the model busy? | Dispatch waits and refusals by reason, engine readings, learned concurrency limits and upstream circuit breaker states and transitions |
-| Are records and settings current? | Audit queue depth, buffer size, ceiling and evictions, last configuration sync, refused updates and pending restarts |
-| What uses resources? | Cache occupancy, hits and misses, per-user and per-session state, MCP stream endings, web search and fetch outcomes, fetch memory, container CPU, memory and start time |
-**Admin API.** Check startup health, response status classes and latency. Gateway sync and audit
-delivery count towards traffic but have no latency measurement. An idle sync request can stay open for
-seconds by design.
+| Prometheus | `prometheus/rules.yaml`, in `rule_files:` |
+| Grafana 10.4 or later | `grafana/streamscope.json`, under **Dashboards → New → Import** |
+| Kibana | `kibana/streamscope-dashboards.ndjson`, under **Stack Management → Saved Objects → Import**, and the alerts with `kibana/install-rules.py` |
+| Zabbix 7.0 or later | `zabbix/streamscope-templates.yaml`, under **Data collection → Templates → Import** |
+| Kubernetes | Set `metrics.prometheusRule.enabled` and `metrics.grafanaDashboards.enabled` in the chart. Give the labels that your Prometheus and your Grafana select. |
 
-The admin API also reports database pool capacity and wait time, incoming audit batches and outcomes,
-live and synchronised gateways, worker ownership and completion times, sign-in results by method,
-analysis backlog and model calls, notifications, container CPU, memory and start time.
+**3. Send each alert to the right place.** Every alert has a `severity`:
 
-Find each series, type, unit, label and description in the published `metrics.json` catalogue. For
-Kibana, configure the Elastic Agent Prometheus integration or Metricbeat's `prometheus` module with
-typed metrics and counter rates. Import the Essential, Gateway and Control plane dashboards under
-**Stack Management → Saved Objects → Import**. See [Dashboard and alert
-setup](#alert-rules-grafana-dashboards-kibana-alerting-and-zabbix-templates) for the other tools.
+| Severity | What it means | What to do with it |
+|---|---|---|
+| `critical` | Users or your audit trail are affected now, or will be soon. | Call someone. |
+| `warning` | A part works badly, or will fail if nobody acts. | Open a ticket. |
 
-**Restrict access to your monitoring system.** The endpoint requires no authentication. It contains
-aggregate operational counters and excludes tenant and conversation data.
+Each alert also has a `runbook_url` (the instructions below), and a `panel` (the dashboard panel to open) if the
+dashboard shows it.
 
-- **VM and Docker.** The front end exposes `metrics-gateway` and `metrics-api` separately. In TLS
-  modes each has its own hostname, for example `https://<metrics-gateway-host>/metrics`. Set
-  `--set METRICS_ALLOW=10.0.0.5,192.168.10.0/24` at installation or later. Separate IP addresses and
-  CIDRs with commas or spaces. An empty list returns HTTP 403 to everyone. Use the source address the
-  front end sees. Remote Prometheus hosts retain their address. A local Docker host may appear as the
-  bridge gateway.
-- **Kubernetes.** The internal ClusterIP uses `metrics.port` (default 9464, `0` disables it). With
-  NetworkPolicy enabled, allow your monitoring namespace in `metrics.scrapeNamespaceSelector`, for
-  example `{kubernetes.io/metadata.name: monitoring}`. For Prometheus Operator, set
-  `metrics.serviceMonitor.enabled: true` to configure both services.
+#### Read the tiles
 
-**Read the counters.** Counters and histograms accumulate from process startup. Use `rate()`,
-`increase()` and `histogram_quantile()` over a time window.
-
-| What to measure | Series |
-|---|---|
-| Completed requests | `streamscope_proxy_request_outcomes_total` |
-| Client wait from arrival to last byte | `streamscope_proxy_request_duration_seconds{surface}` |
-| Time spent in the gateway | `streamscope_proxy_overhead_seconds` |
-| Provider latency | `streamscope_proxy_upstream_duration_seconds{provider}` |
-| Content sent to the console, including retries | `streamscope_proxy_content_shipped_bytes_total` and `…_bodies_shipped_total` |
-
-The gateway references content the console already has. During normal operation these counters grow
-with new content added to sessions.
-
-**How requests end.** `streamscope_proxy_requests_total{surface}` counts arrivals.
-`streamscope_proxy_request_outcomes_total` counts each completed request once, at the last byte for a
-stream. Subtract completions from arrivals to estimate requests in progress.
-
-| Label | How to read it |
-|---|---|
-| `surface` | `llm` for model protocols, `media` for embeddings, audio, images, video and pass-through routes, `mcp` for MCP including the built-in Web server, `a2a` for A2A |
-| `class` | HTTP status class received by the client, or `other` if it left before a status arrived |
-| `origin` | `none` for a served request, `gateway` for a gateway refusal or failure, `upstream` for a server error, timeout or unreachable provider, `client` for a malformed request or disconnect |
-| `reason` | The audit reason, described below |
-
-| Reason group | Values |
-|---|---|
-| Served | `ok` |
-| Gateway checks and errors | `auth`, `rate_limit`, `budget_exceeded`, `policy_block`, `no_route`, `egress_refused`, `internal` |
-| Dispatch | `shed`, `queue_timeout`, `gateway_saturated`, `shutting_down`, `superseded` |
-| Client or model request | `bad_request`, `model_not_found`, `client_cancelled` |
-| Server or tool | `upstream_error`, `upstream_timeout`, `upstream_unreachable`, `tool_error` (the tool reported failure), `guardrail_unavailable` (a detector of the guardrail did not answer, and the profile says to stop what was not checked) |
-
-Report `unclassified` if it appears. It means an error status has no recorded reason.
-
-**Example.** An MCP or A2A operation can fail with HTTP 200. It still appears under `2xx`. Read
-`origin` and `reason` to find the failure. Conversely, an MCP server can return 405 when it does not
-support session closure or a notification stream for that revision. This counts as `4xx` with
-`origin="none"` and `reason="ok"`.
-
-An MCP server error passed through the gateway is `origin="upstream"` and `upstream_error` regardless
-of its JSON-RPC code. When the gateway generates the code, its meaning matters. For example, `-32602`
-for a missing tool on a virtual server is a client `bad_request`.
-
-For the error fraction per surface, divide
-`sum by (surface) (rate(streamscope_proxy_request_outcomes_total{origin!="none"}[5m]))` by the
-same sum without the filter. Use `origin="upstream"` for the provider share.
-
-`streamscope_proxy_mcp_operation_duration_seconds{mcp_method, error_type}` times MCP methods through
-the final answer. The error types are `none`, `jsonrpc_error`, `tool_error`, `upstream`, `timeout`,
-`refused` and `cancelled`. A notification channel counts at close but neither duration histogram times
-it. The client decides how long to listen.
-
-Upstream latency and time to first token exclude cache hits and inline exchanges sent only for
-analysis. This gateway did not forward them.
-
-**Dispatch wait.** `streamscope_proxy_dispatch_wait_seconds{outcome}` records the wait when the
-gateway decides whether to send a request to a capacity-limited endpoint. A caller that disconnects
-before the decision has no observation.
-
-| Outcome | What the wait means |
-|---|---|
-| `dispatched` | Time until a slot became available. Zero means immediate dispatch. The lowest bucket shows how many requests had little or no wait. |
-| `refused` | Time before refusal. A class that cannot queue has zero wait. Check `streamscope_proxy_dispatch_refused_total{reason}`. |
-
-If the 95th percentile for `dispatched` rises, the queue is growing. Add capacity or raise the
-concurrency limit if the engine has room.
-
-**Check unapplied configuration.** `streamscope_proxy_config_refused_bodies_total` should stay at
-zero. It counts unreadable organisation or platform updates. The gateway skips them, logs which one
-failed and tells the console.
-
-`streamscope_proxy_config_restart_pending` is `1` when the latest **Settings → System** values differ
-from the startup settings. Restart the gateway to apply them.
-
-**MCP notification streams.** `streamscope_proxy_mcp_listener_reconnects_total{result}` counts
-connections when they end. The gateway retries after an increasing delay of up to 30 seconds, except
-when the server offers no stream.
-
-| Result | What to check |
-|---|---|
-| `ended` | The connection closed normally. |
-| `failed` | Check for a refused, unreachable or broken server connection. |
-| `egress_refused` | Check the platform egress list for the server address. |
-| `settled_unsupported` | The server offers no stream. The gateway stops retrying. |
-
-**Models' programs.** `streamscope_proxy_mcp_programs_total{result}` counts the programs that models
-sent to `run_code`, by how they ended.
-
-| Result | What it means |
-|---|---|
-| `ok` | The program gave a result. |
-| `program_error` | The program has an error, or a tool it called failed. The model reads the error and corrects it. |
-| `limit` | It used too much computing, memory or running time. |
-| `timeout` | It took more than 45 seconds, its tools included. Look for a slow tool server. |
-| `busy` | No place was free. Nothing ran. See [ProgramsRefused](#streamscopeprogramsrefused). |
-| `unavailable` | The Python sandbox failed. Check the gateway log. |
-| `restarting` | The gateway stopped while it ran. |
-| `client_left` | The client closed the connection. |
-| `memory` | It was stopped: programs held all the memory they may. See [ProgramsRefused](#streamscopeprogramsrefused). |
-
-`streamscope_proxy_mcp_program_memory_held_bytes` is the memory that programs hold now, and
-`streamscope_proxy_mcp_program_memory_limit_bytes` is the most they may hold. The limit is `0` on a
-gateway with too little memory: it does not offer `run_code`.
-
-**Web tools.** `streamscope_proxy_web_operations_total{operation, result}` counts each `search` or
-`fetch` once, whether a Web MCP client or a model tool initiated it. The result is `ok` or the audit
-category.
-
-| Result | Meaning |
-|---|---|
-| `bot_challenge` | The site returned a bot check instead of the page. |
-| `url_filter_denied` or `ssrf_refused` | The URL or address was blocked. |
-| `oversized` or `fetch_memory_exceeded` | The page was too large. |
-| `fetch_memory_busy` | Other fetches used the budget. Review `WEB_FETCH_MEMORY_MIB` if this rises. |
-| `upstream_error`, `rate_limited`, `transport_error` or `config_missing` | Check the service response, limits, connection or configuration respectively. |
-
-**When the admin API boots degraded.** If startup fails while the database is reachable, check
-`/ready` and the admin API log. A failed migration is a common cause. Requests return HTTP 503 with
-`error.code` set to `migration_failed`. The `/health` endpoint still returns HTTP 200.
-On Kubernetes, [the startup probe](#step-4--verify-the-install) can restart the container
-even while `/health` succeeds.
-
-Metrics still show build and process information. Database-dependent series are absent until normal
-startup. Alert on `max(streamscope_admin_degraded) > 0` for a few minutes. The value is `1` during
-degraded startup and `0` after normal startup.
-
-**Database connection wait.** `streamscope_admin_db_pool_acquire_seconds{pool}` measures how long the
-admin API waits for a connection. The `tenant` pool handles organisation requests and gateway audit
-delivery. The `global` pool handles sign-in, configuration sync and platform tables.
-
-A healthy pool usually responds in about a millisecond. Each increase in
-`streamscope_admin_db_pool_acquire_timeouts_total{pool}` means a request failed. Check database
-reachability. If the 95th percentile rises while `streamscope_admin_db_pool_connections` is at its
-maximum, look for slow queries holding connections. If load is too high, add a replica where
-supported.
-
-**Audit rows lost.** The admin API writes one audit row for each change and each sign-in attempt. If
-the database does not answer, it tries again for one minute.
-`streamscope_admin_audit_rows_lost_total{trail}` counts the rows it could not store. It must stay at
-zero.
-
-**Sign-in attempts.** `streamscope_admin_auth_attempts_total{method, result}` counts each attempt
-without identifying the user, address or organisation.
-
-| Method | What counts |
-|---|---|
-| `console_password`, `portal_password` | Password attempts in each interface |
-| `oidc`, `claim_exchange` | Completed provider sign-in or trusted header or claim exchange |
-| `automation_key` | Every request presenting an `ak-` key |
-| `cli_token`, `mcp_token` | OAuth token requests and refreshes. Devices still waiting for a user do not count. |
-
-Compare successful attempts (`ok`) with `refused` (invalid, unknown, revoked or expired credentials or
-malformed requests) and `rate_limited` (address or account limits before verification). Rising
-refusals with steady successes can indicate guessing. A rise in `error` points to an unavailable
-database or identity provider.
-
-**Background workers.** At scrape time the admin API checks `streamscope_admin_leader_held{lock}`
-against the database at most once every few seconds. If the session dies, the old replica reports `0`
-as its run ends. Only one replica reports ownership.
-
-`streamscope_admin_worker_interval_seconds{lock}` gives each worker's chosen delay before its next
-run. Compare it with the time since `max(streamscope_admin_leader_last_release_timestamp_seconds)`.
-Several missed intervals suggest a [stalled worker](#streamscopeworkerstalled).
-
-**Analysis backlog.** Use `max` for both `streamscope_admin_agent_backlog_sessions` and
-`…_agent_backlog_oldest_seconds`. These show sessions the slowest active expert has yet to read and
-the oldest wait. Only enabled organisations inside their run window count, up to 10,000 sessions each.
-The check runs at most every 30 seconds. A timeout leaves the series absent.
-
-A session normally waits through its organisation's cooldown and up to one interval. Age alone
-triggers no alert. If it grows beyond the interval, check
-`streamscope_admin_agent_calls_total{result}`. Results include `ok`, `refused`, `model_unavailable`
-and `failed`. A rise in the last two suggests the agent cannot reach its model. See
-[StreamscopeAgentCallsFailing](#streamscopeagentcallsfailing).
-
-For notifications, compare `delivered` and `failed` in
-`streamscope_admin_notifications_dispatched_total{result}`.
-
-**Check memory per user and session.** Use these gauges before increasing gateway memory.
-
-| Gauge | What it tracks |
-|---|---|
-| `streamscope_proxy_session_detector_held_bytes`, `…_turns` and `…_users` | Recent conversation turns within the session tracking limit |
-| `streamscope_proxy_usage_counters{map}` | Budget and rate counters |
-| `streamscope_proxy_mcp_sessions` and `…_mcp_upstream_sessions` | Client sessions and the upstream sessions behind them |
-| `…_mcp_upstream_handshakes`, `…_mcp_upstream_eras` and `…_mcp_upstream_listeners` | Upstream connections, protocol versions and notification streams |
-
-**MCP limits.** `MCP_SESSION_MAX_ENTRIES` defaults to 65,536. Client sessions, upstream protocol
-versions and client log levels each have this limit. Entries use a few hundred bytes each. One
-organisation can use at most half of each limit.
-
-The gateway's own upstream connections use 2–4 KB each. Their default allowance is 64 MB, a quarter of
-the entry setting in 4 KB units. Responses over 4 KB use several units. Above 64 KB the gateway uses
-the connection for the request without keeping it.
-
-Upstream sessions tied to a client cost about 230 bytes per upstream. They have no separate cap and
-last while the client session is held or in use. Notification streams have their own limit. The
-gateway logs when it reaches it.
-
-`streamscope_proxy_mcp_session_cap_drops_total{map}` counts entries refused at the overall or
-organisation limit. Calls still succeed but can slow down. A log level may be lost. Calls from a
-client whose session was refused can reach the server without the negotiated protocol version.
-
-Idle entries expire after `MCP_SESSION_IDLE_TTL_SECS` (30 minutes by default). If drops keep rising,
-increase the cap under **Settings → System** and restart each gateway.
-
-For audit delivery, compare `streamscope_proxy_outbox_shipped_records_total` (records acknowledged by
-the console) with `streamscope_proxy_pending_audit_records` to see whether the backlog is shrinking.
-
-**When audit records arrive faster than the disk can store them.** Each gateway queues records in
-memory before writing them to a local disk buffer. The console receives them from disk. During a
-console outage, disk writes continue and the buffer fills.
-
-If traffic exceeds disk write capacity, the memory queue fills first. `AUDIT_CHANNEL_CAPACITY`
-defaults to 1,000 per record type. Choose `AUDIT_FAIL_MODE` in **Settings → System** and restart each
-gateway. Unrecognised values use `closed`.
-- **`closed` (default).** Each new request waits for queue space. No record for that request is lost
-  before the disk buffer. `streamscope_proxy_audit_held_requests_total` counts held requests. If the
-  disk stops responding, the gateway stops serving.
-- **`open`.** Requests do not wait for queue space. The gateway drops records that find the queue
-  full. `streamscope_proxy_audit_dropped_records_total` counts each loss. The gateway logs an error at
-  most once a minute.
-
-In both modes, queued model records count against request memory until written to disk. If the
-remaining budget cannot hold a new request, the gateway returns HTTP 429
-([StreamscopeRequestMemoryRefusals](#streamscoperequestmemoryrefusals)). Even in `open` mode, a
-stalled disk can leave no memory for any new model request.
-
-In either mode, unsolicited MCP stream events that reach a full queue are dropped and counted. The
-disk buffer also has a ceiling (`EDGE_OUTBOX_MAX_MB`). Beyond it the oldest records are lost.
-
-**Requests without a valid key.** Anyone who can reach the gateway can send these, so they must not push
-other records out. Each gateway records the first 600 of them, then one a second, and logs a warning.
-All are refused, and `streamscope_proxy_request_outcomes_total` counts every one. To stop a large flood
-before it uses gateway CPU, limit requests by source address in your load balancer or firewall.
-
-Choose `open` only if serving without waiting matters more than a complete audit trail. If held
-requests rise under `closed` or drops rise under `open`, review gateway CPU and replica capacity.
-
-**If the console becomes unreachable**, gateways keep serving the last configuration they received.
-Revocations and provider removals take effect only after contact resumes. Each failed contact logs a
-warning.
-
-VM and Docker gateways can restart from the saved copy on disk. A Kubernetes container can do the same
-inside its existing pod. A new pod waits for the console before becoming ready. The gateway logs when
-it uses its saved copy.
-
-`streamscope_proxy_config_synced_timestamp_seconds` records the Unix time when the console last had no
-newer configuration to send. It starts at `0`. Alert on
-`time() - streamscope_proxy_config_synced_timestamp_seconds > 300`. Set `for:` longer than
-normal startup to avoid false alarms.
-
-A rejected configuration does not stop this timestamp advancing. Check the gateway log and refusal
-counter separately.
-
-#### Alert rules, Grafana dashboards, Kibana alerting and Zabbix templates
-
-**Choose a dashboard.** Kibana, Grafana and Zabbix offer three views.
-
-- **Essential** helps you decide whether to act now. Each tile shows its current value and threshold.
-  Amber gives early warning. Red marks a critical threshold. The tile changes immediately, before the
-  alert's waiting period ends.
-
-  The eight tiles cover reporting gateways, gateway server errors and slow requests over the last
-  hour, audit losses in the last 10 minutes, the fullest audit buffer, the oldest configuration,
-  control plane health and database connection timeouts. The two request tiles turn red at 14.4 times
-  the sustainable error rate. Database timeouts only turn amber.
-
-  Below the tiles, compare successful requests with client, provider and gateway errors. Check gateway
-  overhead at p99 and time to first token at p95.
-
-  Zabbix shows Essential first for each replica. The gateway template has six tiles. **Metrics
-  arriving** replaces the fleet count and turns amber when data stops. The control plane template
-  shows its state, database waits and **Gateways not in sync**.
-- **Gateway** helps you investigate traffic, errors, latency, queues, providers, audit, sync, MCP, web
-  tools and resources. **Failures by kind** groups access failures, limits and load, refused requests,
-  provider failures and other causes.
-- **Control plane** shows admin API traffic, database health, gateway replicas, background workers and
-  resources.
-
-Across all dashboards, colour indicates status. Simple counts stay neutral and do not appear on
-Essential.
-
-**Set up your monitoring tools.** The monitoring documentation includes the following files alongside
-the catalogue and Kibana dashboards.
-
-- **Prometheus.** Add `prometheus/rules.yaml` to `rule_files:` in `prometheus.yml`. It includes
-  recording rules and alerts. Each alert has a `runbook_url` linking to the instructions below. Use
-  `severity` to page for `critical` alerts and open tickets for `warning` alerts. The cases in
-  `prometheus/tests.yaml` show when each alert should fire or remain silent. Run them with
-  `docker run --rm -v "$PWD":/w -w /w --entrypoint promtool prom/prometheus:v3.16.0 test rules tests.yaml`.
-- **Grafana 10.4 or later.** Import each JSON file from `grafana/` under **Dashboards → New → Import**
-  and select a Prometheus data source. Filter Gateway and Control plane by **Service** (`job`) and
-  **Replica** (`instance`). Essential covers all services and replicas. Load the recording rules below
-  for its server error and slow request tiles.
-- **Kibana.** `kibana/alert-rules.json` contains ES|QL rules for lost audit records, degraded admin
-  API startup, stale configuration and gateway server errors. Saved Objects imports rules disabled.
-  Use `kibana/install-rules.py` to enable them through the alerting API
-  (`KIBANA_API_KEY=… python3 install-rules.py --kibana https://<kibana>`). Rerunning the
-  script updates rules and keeps your Kibana actions.
-- **Zabbix 7.0 or later.** Import `zabbix/streamscope-templates.yaml` under **Data collection →
-  Templates → Import**. Link the service template to one host per replica. Set
-  `{$STREAMSCOPE.METRICS.URL}` to that replica's metrics address. Group the admin API hosts for one
-  deployment under `{$STREAMSCOPE.FLEET.GROUP}` (default `Streamscope AI`).
-
-  Each template includes Essential and the detailed dashboards. Triggers carry the alert name and a
-  link to the instructions below. Use the Zabbix PostgreSQL templates for the database. See
-  `zabbix/README.md`. For Kubernetes, prefer Grafana and Prometheus because static Zabbix hosts do not
-  follow replacement pods.
-
-**Kubernetes.** Set `metrics.prometheusRule.enabled` to create a `PrometheusRule`. Supply the labels
-your Prometheus selects in `metrics.prometheusRule.labels`. For Grafana's dashboard sidecar, set
-`metrics.grafanaDashboards.enabled`. The chart creates ConfigMaps with `labels` defaulting to
-`grafana_dashboard: "1"`.
-
-**Service-level objectives.** Each objective allows a small share of requests to miss the target. This
-is the error budget. An alert compares how quickly you spend it over two windows. Both must exceed the
-threshold. The shorter window lets the alert clear soon after recovery.
-
-| Alert suffix | Rate relative to the sustainable rate | Windows | Severity |
+| Tile | Healthy | Coloured when | Alert |
 |---|---|---|---|
-| `…BurnFast` | 14.4 times | 1 hour and 5 minutes | Critical |
-| `…BurnMedium` | 6 times | 6 hours and 30 minutes | Critical |
-| `…BurnSlow` | 1 time | 3 days and 6 hours | Warning |
+| Gateways | As many as you run, for example **3 of 3** | Red at 0 | [GatewayMetricsAbsent](#streamscopemetricsabsent) |
+| Gateway errors, 1 h | Near 0 % | Red above 1.44 % | [GatewayAvailabilityBurn](#streamscopegatewayavailabilityburn) |
+| Slowed by the gateway | Under 1 % of the requests of the last hour took over 65 ms in the gateway | Amber above 1 % | [GatewayOverheadSlow](#streamscopegatewayoverheadslow) |
+| Providers | **All answer** | Amber when a provider fails more than 10 % of its calls | [ProviderFailing](#streamscopeproviderfailing) |
+| Refused, no capacity | 0 % | Amber above 5 % | [CapacityShort](#streamscopecapacityshort) |
+| Audit records lost | 0 in the last hour | Red above 0 | [AuditRecordsLost](#streamscopeauditrecordslost), [AuditRowsRefused](#streamscopeauditrowsrefused) |
+| Audit delay | A few seconds | Amber above 15 minutes | [AuditDeliveryLate](#streamscopeauditdeliverylate) |
+| Configuration age | A few seconds | Red above 5 minutes | [ConfigSyncStale](#streamscopeconfigsyncstale) |
+| Control plane | As many as you run, for example **2 of 2** | Red at 0 or degraded | [AdminDegraded](#streamscopeadmindegraded), [AdminMetricsAbsent](#streamscopemetricsabsent) |
+| Database waits failed | 0 in the last 15 minutes | Amber above 0 | [DbPoolAcquireTimeouts](#streamscopedbpoolacquiretimeouts) |
+| Jobs overdue | 0, for example **0 of 8** | Amber above 0 | [WorkerFailing](#streamscopeworkerfailing) |
+| Fullest memory | Under 90 % | Amber above 90 % | [MemoryNearLimit](#streamscopememorynearlimit) |
 
-- **Availability.** At most 0.1% of completed requests may be gateway server errors. Count
-  `request_outcomes_total` with `origin="gateway"` and `class="5xx"`. Client and provider errors,
-  invalid keys, rate limits, budgets and policy blocks do not consume this budget.
-- **Overhead.** For 99% of requests, gateway processing should take at most 65.5 ms.
-  `overhead_seconds` excludes provider time.
+A tile changes at once. Its alert waits a few minutes first, so that a short problem calls nobody. A tile that
+says **no traffic** had no request to measure.
 
-Chart `streamscope:gateway_availability_errors:ratio_rate<window>` and
-`streamscope:gateway_overhead_slow:ratio_rate<window>` by `job` to track the two error ratios.
+Zabbix shows one host for each replica, so its dashboard is in two parts: the gateway's panels and the control
+plane's.
 
 #### Find an alert
 
-Use the part of the alert name after `Streamscope`. For example, for
-`StreamscopeConfigSyncStale`, select **ConfigSyncStale**. Alerts with several severity
-levels share the same instructions.
+Use the part of the alert name after `Streamscope`. For example, for `StreamscopeConfigSyncStale`, select
+**ConfigSyncStale**.
 
-| Area | Alert |
+| Part | Alerts |
 |---|---|
-| Availability and latency | [GatewayAvailabilityBurn](#streamscopegatewayavailabilityburn), [GatewayOverheadBurn](#streamscopegatewayoverheadburn) |
-| Audit delivery | [AuditRecordsLost](#streamscopeauditrecordslost), [AuditOutboxNearCeiling](#streamscopeauditoutboxnearceiling), [AuditOutboxNotDraining](#streamscopeauditoutboxnotdraining) |
-| Gateway configuration | [ConfigSyncStale](#streamscopeconfigsyncstale), [ConfigRefused](#streamscopeconfigrefused), [ConfigRestartPending](#streamscopeconfigrestartpending) |
-| Providers and queues | [UpstreamBreakersOpen](#streamscopeupstreambreakersopen), [DispatchRefusalsRising](#streamscopedispatchrefusalsrising), [DispatchWaitHigh](#streamscopedispatchwaithigh), [GuardrailScansUnread](#streamscopeguardrailscansunread), [EngineQuiet](#streamscopeenginequiet) |
-| Sessions, requests and tools | [McpSessionCapDrops](#streamscopemcpsessioncapdrops), [RequestMemoryRefusals](#streamscoperequestmemoryrefusals), [WebFetchMemoryRefusals](#streamscopewebfetchmemoryrefusals), [ProgramsRefused](#streamscopeprogramsrefused), [VendorChannelUnmatched](#streamscopevendorchannelunmatched) |
-| Resources and monitoring | [MemoryNearLimit](#streamscopememorynearlimit), [ProcessRestarting](#streamscopeprocessrestarting), [MetricsAbsent](#streamscopemetricsabsent) |
-| Control plane and sign-in | [AdminDegraded](#streamscopeadmindegraded), [AdminServerErrors](#streamscopeadminservererrors), [SignInFailuresHigh](#streamscopesigninfailureshigh), [SignInErrors](#streamscopesigninerrors), [DbPoolAcquireTimeouts](#streamscopedbpoolacquiretimeouts), [AuditRowsLost](#streamscopeauditrowslost) |
-| Audit ingestion and gateway sync | [EdgeIngestRejected](#streamscopeedgeingestrejected), [GatewaysNotSynced](#streamscopegatewaysnotsynced) |
-| Workers and notifications | [WorkerStalled](#streamscopeworkerstalled), [AgentCallsFailing](#streamscopeagentcallsfailing), [NotificationsFailing](#streamscopenotificationsfailing), [SessionExportsGivenUp](#streamscopesessionexportsgivenup) |
+| Gateway | [GatewayAvailabilityBurn](#streamscopegatewayavailabilityburn), [GatewayOverheadSlow](#streamscopegatewayoverheadslow), [MetricsAbsent](#streamscopemetricsabsent), [ReplicaDown](#streamscopereplicadown) |
+| Providers | [ProviderFailing](#streamscopeproviderfailing), [UpstreamBreakersOpen](#streamscopeupstreambreakersopen) |
+| Capacity | [CapacityShort](#streamscopecapacityshort), [LimitReached](#streamscopelimitreached) |
+| Audit and configuration | [AuditRecordsLost](#streamscopeauditrecordslost), [AuditOutboxFull](#streamscopeauditoutboxfull), [AuditDeliveryLate](#streamscopeauditdeliverylate), [AuditRowsRefused](#streamscopeauditrowsrefused), [ConfigSyncStale](#streamscopeconfigsyncstale), [ConfigRefused](#streamscopeconfigrefused) |
+| Guardrail | [GuardrailScansUnread](#streamscopeguardrailscansunread) |
+| Control plane | [AdminDegraded](#streamscopeadmindegraded), [AdminServerErrors](#streamscopeadminservererrors), [SignInFailuresHigh](#streamscopesigninfailureshigh), [SignInErrors](#streamscopesigninerrors) |
+| Database and background jobs | [DbPoolAcquireTimeouts](#streamscopedbpoolacquiretimeouts), [WorkerFailing](#streamscopeworkerfailing), [AgentCallsFailing](#streamscopeagentcallsfailing), [DeliveriesFailing](#streamscopedeliveriesfailing), [PostgreSQL alerts](#postgresql-alerts) |
+| Resources | [MemoryNearLimit](#streamscopememorynearlimit), [ProcessRestarting](#streamscopeprocessrestarting) |
 
 ##### StreamscopeGatewayAvailabilityBurn
 
-The gateway's own server errors are consuming the availability budget (`…BurnFast`, `…BurnMedium` or
-`…BurnSlow`). Kibana's “gateway server errors above 1 %” rule measures the same share.
+The gateway itself fails too many requests. A provider's errors, a client's mistakes and refusals by policy do
+not count. The objective is that at most 0.1 % of the requests fail this way.
 
-Open **Gateway → Why requests failed**.
+| Alert | How fast it fails, compared with the objective | Over | Severity |
+|---|---|---|---|
+| `…BurnFast` | 14.4 times too fast, and at least 5 errors | 1 hour and 5 minutes | Critical |
+| `…BurnMedium` | 6 times too fast, and at least 10 errors | 6 hours and 30 minutes | Critical |
+| `…BurnSlow` | Faster than the objective, and at least 10 errors | 3 days and 6 hours | Warning |
 
-| Reason | Next check |
+Open **Gateway errors by reason**:
+
+| Reason | What to do |
 |---|---|
 | `internal` or `unclassified` | Read the gateway log. |
-| `shed`, `queue_timeout` or `gateway_saturated` | Check [dispatch capacity](#streamscopedispatchrefusalsrising). |
-| `shutting_down` | A short increase during deployment is expected. Check that it ends. |
+| `shed`, `queue_timeout` or `gateway_saturated` | Too many requests for your models. See [CapacityShort](#streamscopecapacityshort). |
+| `shutting_down` | Normal for a moment during an update. Check that it ends. |
 
-##### StreamscopeGatewayOverheadBurn
+##### StreamscopeGatewayOverheadSlow
 
-Too many requests spend over 65.5 ms in the gateway. Compare CPU use with the limit and check the
-dispatch queue. Guardrails and transforms that scan large requests add processing time. Increase CPU
-or add a replica if needed.
+In the last hour, more than 1 % of the requests spent over 65 ms in the gateway itself. The provider's time is
+not counted. Look at **CPU cores used**: at its limit, give the gateway more CPU or add a replica. Guardrails and
+transforms that read large requests also add time.
 
-##### StreamscopeAuditRecordsLost
+##### StreamscopeProviderFailing
 
-**These records will never reach the console.** Check whether the disk buffer reached
-`EDGE_OUTBOX_MAX_MB` or the memory queue dropped records under `AUDIT_FAIL_MODE=open`. For disk
-evictions, [check delivery](#streamscopeauditoutboxnotdraining). For a full queue, check gateway CPU
-and disk performance. Increase the buffer limit or add a replica as appropriate.
+More than one call in ten to this provider failed in the last 10 minutes. A call that a fallback replaced is
+counted too, so your users may see nothing yet.
 
-##### StreamscopeAuditOutboxNearCeiling
+The label `error_type` of `gen_ai_client_inference_duration_seconds` says why:
 
-The disk buffer has exceeded 80% for 10 minutes (warning) or 95% for 5 minutes
-(`StreamscopeAuditOutboxFull`, critical). Once full, it loses the oldest records first. Check for a
-slow or unreachable console using
-[StreamscopeAuditOutboxNotDraining](#streamscopeauditoutboxnotdraining).
-
-##### StreamscopeAuditOutboxNotDraining
-
-The gateway has had pending records and no acknowledgements for 20 minutes. Check [admin API
-health](#streamscopeadmindegraded) and [metrics](#streamscopemetricsabsent). Read the gateway log for
-failed connections. If the console responds, check for [rejected audit
-data](#streamscopeedgeingestrejected).
-
-##### StreamscopeConfigSyncStale
-
-The gateway has been out of date for over five minutes or has never caught up since startup. It may
-still accept revoked keys or route to removed providers. Check admin API availability and connectivity
-from the gateway. Look for unreadable configuration in the gateway log.
-
-##### StreamscopeConfigRefused
-
-The gateway could not read an update and skipped it. Check its log and compare versions. During a
-rolling upgrade the gateway may still be older than the admin API. Complete the upgrade and check that
-refusals stop.
-
-##### StreamscopeConfigRestartPending
-
-A gateway still uses its startup values after a change in **Settings → System**. Schedule a restart to
-apply the change. Use `ssai-stow restart proxy` on VM or Docker and a rollout on Kubernetes.
+| `error_type` | What to do |
+|---|---|
+| `401`, `403` | The provider refuses your key. Replace it in the console. |
+| `402`, `429` | Your account has no credit, or its quota is used. Raise the quota, or send a part of the traffic to another provider. |
+| `500`, `502`, `503`, `504`, `529` | The provider has a problem. Look at its status page. |
+| `timeout`, `connection_error` | The gateway gets no answer. Check the network, or your own inference server. |
 
 ##### StreamscopeUpstreamBreakersOpen
 
-Repeated failures caused the gateway to stop sending traffic to some targets. Find their names on the
-console's server pages or in notifications. Check the provider's status or your inference server.
+A server did not answer several times, so the gateway sends it no more requests for a while. It tries again by
+itself. The console's server pages and its notifications name the server. Check that server.
 
-##### StreamscopeDispatchRefusalsRising
+##### StreamscopeCapacityShort
 
-For 10 minutes, dispatch refusals excluding shutdown have exceeded 5% of incoming model and media
-traffic. Check which endpoints are busy. Add capacity, reduce load or raise concurrency limits if the
-engines have room.
+For 10 minutes, more than 5 % of the model requests were refused because every server was busy or the gateway was
+full, or the slowest 5 % waited more than 30 seconds for a free server. A request that a fallback answered is not
+counted as refused.
 
-##### StreamscopeDispatchWaitHigh
+Open **Wait for a free slot** and **Refused by the queue**. The reason says what to do:
 
-For 15 minutes, the 95th percentile wait for dispatched requests has exceeded 30 seconds. Check **Time
-at the gate** on the Gateway dashboard. These requests eventually reached an endpoint. Check
-[refusals](#streamscopedispatchrefusalsrising) separately. Add capacity, raise concurrency if the
-engines have room or reduce load.
+| Reason | What to do |
+|---|---|
+| Shed, Timed out | Every server was busy. Add a server, or send a part of the traffic to another model. If the inference servers still have room, raise their concurrency limit in the console. |
+| Saturated | The gateway already keeps as many waiting requests as it may. Add a server. If the servers still have room, add a gateway replica. |
+
+##### StreamscopeLimitReached
+
+A gateway met one of its own limits more than five times in 15 minutes. These limits protect its memory.
+
+| `limit` | What happened | What to do |
+|---|---|---|
+| `request_memory` | Active requests used the memory for request bodies. New ones got HTTP 429 and may try again. | Give the gateway more memory, or add a replica. |
+| `request_too_large` | One request alone needs more memory than a gateway may use for it (HTTP 413). | Make the request smaller, or give the gateway more memory. Another replica does not help. |
+| `web_fetch_memory` | Web pages used the memory for page reading. | Raise `WEB_FETCH_MEMORY_MIB`, within the gateway's memory. |
+| `mcp_sessions` | The gateway remembers as many MCP sessions as it may. Calls still work, some slower. | Raise `MCP_SESSION_MAX_ENTRIES` under **Settings → System** and restart each gateway. |
+| `run_code` | A model's program found no free place, or was stopped for memory. | See [Memory for models' programs](#memory-for-models-programs). If memory is free, one person runs many programs: find them in **Requests**, tool `run_code`. |
+| `conversations` | The gateway remembers as many recent conversations as it may. A long pause can start a new session in the console. | Give the gateway more memory, or add a replica. |
+| `audit_queue` | Audit records arrive faster than the disk takes them. Requests wait. | Use a faster disk, or add a replica. |
+
+##### StreamscopeAuditRecordsLost
+
+**These records will never reach the console.** The label `cause` says why.
+
+| `cause` | What happened | What to do |
+|---|---|---|
+| `buffer_full` | The audit buffer on disk is full (`EDGE_OUTBOX_MAX_MB`). | Find out why records do not leave: [AuditDeliveryLate](#streamscopeauditdeliverylate). |
+| `queue_full` | `AUDIT_FAIL_MODE` is `open`, and the disk is too slow. | Use a faster disk, add a replica, or set `closed`. See [When records arrive too fast](#how-audit-records-travel). |
+
+##### StreamscopeAuditOutboxFull
+
+The gateway's audit buffer is more than 95 % full. When it is full, the oldest records are lost. Find out why
+records do not leave: [AuditDeliveryLate](#streamscopeauditdeliverylate). To win time, raise
+`EDGE_OUTBOX_MAX_MB`.
+
+##### StreamscopeAuditDeliveryLate
+
+The oldest audit record on this gateway has waited more than 15 minutes. Nothing is lost yet.
+
+1. Is the control plane healthy? See [AdminDegraded](#streamscopeadmindegraded).
+2. Can the gateway reach it? Its log has a warning for each failed contact.
+3. If both are good, the control plane may refuse the records: see
+   [AuditRowsRefused](#streamscopeauditrowsrefused).
+
+##### StreamscopeAuditRowsRefused
+
+The control plane could not store audit rows. The console's notifications name what a gateway sent and was
+refused.
+
+For a change or a sign-in in the console or the portal, the admin API tries for one minute before it gives up:
+
+1. Check the [database](#streamscopedbpoolacquiretimeouts).
+2. Search the admin API log for `audit row lost`. Each line gives the reason and the request ID.
+3. To know who sent the request, look for this ID in your reverse proxy's log.
+
+##### StreamscopeConfigSyncStale
+
+For more than five minutes, this gateway did not have the current configuration. **It may still accept a revoked
+key, or send requests to a provider you removed.** Check that the admin API runs and that the gateway can reach
+it. The gateway log has a warning for each failed contact. See
+[If the control plane is unreachable](#if-the-control-plane-is-unreachable).
+
+##### StreamscopeConfigRefused
+
+The gateway received a part of the configuration that it cannot read, and does not apply it. Its log names the
+part. This can happen during an update, while the gateway is older than the admin API: complete the update, and
+check that the alert ends.
 
 ##### StreamscopeGuardrailScansUnread
 
-For 10 minutes, more than one guardrail check in ten was not completed. A detector
-fails, or does not answer within its longest wait. Messages it did not read go to the
-model unchecked, or are withheld if the guardrail profile says so.
+For 10 minutes, more than one guardrail check in ten got no answer. Those messages went to the model unchecked,
+or were withheld if the guardrail profile says so.
 
-1. Look at **Guardrail check p95 by outcome** on the Gateway dashboard. Checks that end at the longest
-   wait of the detector (2 seconds by default) mean a slow detector. Checks that end at once mean one that cannot
-   be reached or refuses the call.
-2. In the console, open **Dashboard → Guardrail** to see which detector could not check, and why. For a
-   classifier, open **Governance → Guardrail → Definitions** and press **Test** on its card. It shows the error, or
-   how long 8 KB of text takes. "Too old: upgrade it" means that the classifier extension must be
+1. In the console, open **Dashboard → Guardrail** to see which detector could not check, and why.
+2. For a classifier, open **Governance → Guardrail → Definitions** and press **Test** on its card. It shows the
+   error, or how long 8 KB of text takes. "Too old: upgrade it" means that the classifier extension must be
    [upgraded](#extensions-web-search-and-the-prompt-injection-classifier).
 3. For a slow classifier, run it on a GPU or add replicas. A classifier on a CPU is for tests only.
 
-##### StreamscopeEngineQuiet
-
-The gateway has no fresh load readings from an engine it monitors. It cannot apply that engine's
-waiting queue limit. Check that the gateway can reach the engine's metrics endpoint and receives a
-response.
-
-##### StreamscopeMcpSessionCapDrops
-
-An MCP session map reached `MCP_SESSION_MAX_ENTRIES`. Calls can still succeed but may take longer.
-Increase the cap in **Settings → System** and restart each gateway to apply it.
-
-##### StreamscopeRequestMemoryRefusals
-
-Check the refusal reason. The alert counts more than five refusals for a reason in 15 minutes.
-
-| Reason | What happened | What to do |
-|---|---|---|
-| `busy` (HTTP 429 with `Retry-After`) | Active requests and queued audit records leave too little memory. | Allow retries. Raise gateway memory or add replicas. |
-| `exceeded` (HTTP 413) | A single body requires too much memory. | Reduce the request or increase gateway memory. Extra replicas cannot fit a larger request on one gateway. |
-
-If `streamscope_proxy_audit_held_requests_total` rises in `closed` mode, disk writes cannot keep up.
-Check disk throughput. Lower `MAX_BODY_SIZE_BYTES` if you want to exclude large requests.
-
-##### StreamscopeWebFetchMemoryRefusals
-
-Check `WEB_FETCH_MEMORY_MIB`. With `busy`, other fetches hold the available memory. With `exceeded`,
-one page is too large. Increase the budget only within the gateway's memory limit.
-
-##### StreamscopeProgramsRefused
-
-A gateway refused or stopped models' programs (`run_code`). The model was told why. The alert counts
-more than five in 15 minutes.
-
-| `result` | What happened |
-|---|---|
-| `busy` | A new program found no free place or no free memory. It made no call. |
-| `memory` | A running program was stopped because programs held all the memory they may. |
-
-Compare what is used with its limit, on the same gateway:
-
-| `streamscope_proxy_mcp_programs_running` with `…_program_places`, or `streamscope_proxy_mcp_program_memory_held_bytes` with `…_limit_bytes` | What to do |
-|---|---|
-| One of them is close to its limit | The gateway is full. Raise its memory limit or add replicas. See [Memory for models' programs](#memory-for-models-programs). |
-| Both are far below | One person or one service account runs many programs at once. Find it in **Requests**, tool `run_code`. |
-
-##### StreamscopeVendorChannelUnmatched
-
-A client using its own vendor sign-in, such as Codex with ChatGPT, requested an unlisted vendor path.
-The gateway returned HTTP 403. Nothing reached the vendor. A new client version may rely on the
-blocked operation.
-
-Search the gateway log for `vendor channel: a call no rule lists was refused`. It
-includes the path and tenant and redacts the key. Report the path and client version to the
-Streamscope AI project. You need no installation change. The project decides whether a future release
-will relay, answer or refuse the request.
-
-##### StreamscopeMemoryNearLimit
-
-A gateway (`StreamscopeGatewayMemoryNearLimit`) or admin API (`StreamscopeAdminMemoryNearLimit`) has
-used over 90% of its container memory limit for 10 minutes. Exceeding the limit can terminate the
-container. Check the gateway's user and session gauges. Increase memory or add a replica.
-
-##### StreamscopeProcessRestarting
-
-A gateway or admin API process restarted at least twice in an hour. Read the service log. On
-Kubernetes, check the pod's last state for `OOMKilled` or a failed liveness probe.
-
 ##### StreamscopeMetricsAbsent
 
-| Monitor | What the last 10 minutes tell you | What to check |
-|---|---|---|
-| Prometheus | No gateway (`StreamscopeGatewayMetricsAbsent`) or no admin API (`StreamscopeAdminMetricsAbsent`) reported metrics. | Check all replicas and the scrape configuration. Verify `METRICS_ALLOW` on VM and Docker or `metrics.scrapeNamespaceSelector` on Kubernetes. |
-| Zabbix | One replica stopped reporting. | Check that host, its metrics URL and whether `METRICS_ALLOW` admits the Zabbix server or proxy. |
+For 10 minutes, no gateway (`StreamscopeGatewayMetricsAbsent`) or no admin API
+(`StreamscopeAdminMetricsAbsent`) reported.
+
+1. Is the service running?
+2. Can your monitoring system read it? Check `METRICS_ALLOW` on a VM or Docker, or
+   `metrics.scrapeNamespaceSelector` on Kubernetes.
+
+In Zabbix, the alert is for one replica: check that host and its metrics address.
+
+##### StreamscopeReplicaDown
+
+One replica stopped answering 5 minutes ago. The others still serve. Read its log, or check its host. If you
+removed it on purpose, the alert ends when it leaves your scrape configuration, or after 6 hours.
 
 ##### StreamscopeAdminDegraded
 
-An admin API replica started in degraded mode. Requests return HTTP 503. Check the `/ready` response
-or the replica log for the failed startup step.
+An admin API replica started, but a start-up step failed: most often a database migration. It answers every
+request with HTTP 503 and the code `migration_failed`. Open `/ready` on that replica, or read its log, for the
+step that failed. `/health` still answers 200. On Kubernetes, the start-up probe can restart the container.
 
 ##### StreamscopeAdminServerErrors
 
-For 10 minutes, over 5% of admin API responses have been server errors. Read the API log and check
-[database connection waits](#streamscopedbpoolacquiretimeouts).
+For 10 minutes, more than 5 % of the admin API's answers were server errors. Read its log and check the
+[database](#streamscopedbpoolacquiretimeouts).
 
 ##### StreamscopeSignInFailuresHigh
 
-For 10 minutes, more than one attempt per second has been refused or rate-limited. Open **Control
-plane → Sign-in attempts refused, by method**. Identify the accounts in the console security audit.
-Check for a client retrying a revoked key or token before concluding that someone is guessing
-credentials.
+For 10 minutes, more than one sign-in a second was refused. Open the security audit in the console to see the
+accounts and the addresses. Often it is a program that repeats a revoked key. If not, somebody guesses
+passwords.
 
 ##### StreamscopeSignInErrors
 
-The service could not verify credentials. Check [database
-availability](#streamscopedbpoolacquiretimeouts). For `oidc`, check the identity provider too.
+A sign-in could not be checked. Check the [database](#streamscopedbpoolacquiretimeouts). For the method `oidc`,
+check your identity provider too.
 
 ##### StreamscopeDbPoolAcquireTimeouts
 
-Requests timed out waiting for a connection. With `StreamscopeDbPoolExhausted`, every connection has
-been busy for 10 minutes. Check database reachability, queries holding connections and the load per
-replica.
+Requests waited for a database connection and got none. Open **Connections in use**:
 
-##### StreamscopeAuditRowsLost
-
-Something happened in the console or the portal, and its audit row was not stored. The `trail` label
-says which trail misses it: `admin`, `portal` or `security`. The admin API tries for one minute before
-it gives up.
-
-1. Check [database availability](#streamscopedbpoolacquiretimeouts).
-2. Search the admin API log for `audit row lost`. Each line gives the reason and the request ID.
-3. Find the same request ID in your reverse proxy's log if you need to know who sent the request.
-
-##### StreamscopeEdgeIngestRejected
-
-The console rejected audit data from gateways. Read its notifications to identify the rejected data
-and the reason.
-
-##### StreamscopeGatewaysNotSynced
-
-For 10 minutes, fewer gateways have the current configuration than are live. Open **Platform → Edge
-Nodes** in the SYSTEM tenant to find the affected replicas.
-
-##### StreamscopeWorkerStalled
-
-No admin API replica has completed this worker for three times its chosen interval. Find the lock in
-**Control plane → Background workers**. Compare the displayed wait
-(`streamscope_admin_worker_interval_seconds`) with the admin API log. A long run, such as clearing a
-retention backlog, keeps its lock until it finishes.
-
-| Worker | What determines its interval |
+| What you see | What to do |
 |---|---|
-| Retention | `RETENTION_CYCLE_INTERVAL_SECS` |
-| Usage cleanup | `USAGE_JANITOR_INTERVAL_SECS` |
-| Alert dispatch | `ALERT_DISPATCH_INTERVAL_SECS` |
-| Session export | `EXPORT_INTERVAL_SECS` |
-| Analysis agent | Each organisation's configured interval |
+| In use is at the maximum | A slow query holds the connections, or there is too much work for one replica. Look for slow queries. Add a replica where your installation allows it. |
+| In use is low | The database does not answer. Check it and the network. |
 
-The alert excludes processes younger than three intervals and workers without a schedule, including
-startup seed sync and the upgrade check outside the VM.
+##### StreamscopeWorkerFailing
+
+A background job has not succeeded for three times its own interval: it fails each time, or it does not run.
+Search the admin API log for the name of the job.
+
+| Job | What stops when it fails | Its interval |
+|---|---|---|
+| `retention` | Old data is not deleted: the disk fills. | `RETENTION_CYCLE_INTERVAL_SECS` |
+| `usage_janitor` | Old usage counters are not deleted. | `USAGE_JANITOR_INTERVAL_SECS` |
+| `alerts` | Notifications are not sent. | `ALERT_DISPATCH_INTERVAL_SECS` |
+| `export` | Sessions and security events are not exported. | `EXPORT_INTERVAL_SECS` |
+| `agent` | The experts do not read sessions. | Set by each organisation |
+| `model_autosync` | New models of your providers do not appear. | Set in the console |
+| `idp_keys` | The sign-in keys of your identity provider are not refreshed. | Fixed |
+| `mcp_oauth_cleanup` | Expired sign-ins are not deleted. | Fixed |
+
+A long run, such as the first clean-up of old data, can last more than three intervals.
 
 ##### StreamscopeAgentCallsFailing
 
-For 15 minutes, more than half of the experts' LLM calls of the previous hour have failed or found
-the model unavailable. Check the LLM of each expert profile. Verify that the gateway routes requests to
-it.
+In the last hour, more than half of the experts' calls to their model failed, so sessions are not analysed. Check
+the model of each expert profile, and that the gateway has a route to it.
 
-##### StreamscopeNotificationsFailing
+##### StreamscopeDeliveriesFailing
 
-A notification failed to reach its delivery channel in the last 30 minutes. Check the email or webhook
-settings and confirm that the endpoint responds.
+In the last hour, a notification did not reach its channel, or sessions and security events were given up after 24
+hours of attempts.
 
-##### StreamscopeSessionExportsGivenUp
-
-In the last hour, sessions or security events were not sent to a destination that an organisation set.
-The gateway tries for 24 hours before it gives up. If the destination refuses the data itself, it gives
-up at once.
-
-1. Ask the organisation's administrator to open **Session export**. The page shows the last error of each
-   destination.
-2. Fix the cause:
+- **Notifications.** Check the email or webhook settings, and that the address answers.
+- **Exports.** Ask the organisation's administrator to open **Session export**. It shows the last error of each
+  destination:
 
 | Error | What to do |
 |---|---|
@@ -2856,42 +2515,130 @@ up at once.
 | HTTP 400, 413, 415 or 422 | The destination does not accept OTLP protobuf of this size. Check its address and its limits. |
 | over the 16 MiB limit | Use the content level **Metadata** in the rule. |
 
-3. Click **Retry failed** on the destination.
+Then click **Retry failed** on the destination.
 
-#### PostgreSQL metrics
+##### StreamscopeMemoryNearLimit
 
-On every deployment, start with the admin API metrics. Compare connection pool use with its limit,
-check wait times and timeouts, and look for degraded startup. For database metrics, use the option for
-your deployment.
+A process has used more than 90 % of its container's memory for 10 minutes. Above the limit, the container is
+killed. Give it more memory, or add a replica. To see which part of the gateway holds the memory, read its
+[debug page](#the-debug-page).
 
-- **VM and Docker.** The internal database exposes no metrics of its own.
-- **Kubernetes with `cnpg`.** Each CloudNativePG instance runs an exporter. Set
-  `postgres.cnpg.monitoring.enablePodMonitor: true` and configure `podMonitorLabels` to match your
-  Prometheus selector. The resulting `PodMonitor` scrapes the exporter.
-- **Kubernetes with `external`.** Use your provider's monitoring or run the Prometheus community
-  `postgres_exporter` with its own database role. Create that role as follows.
+##### StreamscopeProcessRestarting
+
+A gateway or an admin API started at least twice in an hour. Read its log. On Kubernetes, look at the last state
+of the pod: `OOMKilled` means that it needs more memory.
+
+##### PostgreSQL alerts
+
+Start with the tile **Database waits failed** and the chart **Connections in use**: they work on every
+installation. The database's own metrics need an exporter.
+
+- **VM and Docker.** The internal database has no metrics of its own.
+- **Kubernetes with `cnpg`.** Each CloudNativePG instance has an exporter. Set
+  `postgres.cnpg.monitoring.enablePodMonitor: true`, and in `podMonitorLabels` the labels that your Prometheus
+  selects.
+- **Kubernetes with `external`.** Use your provider's monitoring, or run the Prometheus community's
+  `postgres_exporter` with a database role of its own:
 
   ```sql
   CREATE ROLE streamscope_monitor LOGIN PASSWORD '<strong-password>';
   GRANT pg_monitor TO streamscope_monitor;
   ```
 
-  Point the exporter at the database with `DATA_SOURCE_URI=<host>:5432/streamscope` and
-  `DATA_SOURCE_USER=streamscope_monitor`. Supply the password through `DATA_SOURCE_PASS_FILE`. Scrape
-  the exporter alongside the services.
+  Give the exporter `DATA_SOURCE_URI=<host>:5432/streamscope`, `DATA_SOURCE_USER=streamscope_monitor` and the
+  password in `DATA_SOURCE_PASS_FILE`.
 
-##### PostgreSQL alerts
+Without its exporter, a group of alerts is silent.
 
-The two groups in `rules.yaml` stay silent without their exporters.
-
-| Rule group | Metrics | What triggers an alert |
+| Alert | What happened | What to do |
 |---|---|---|
-| `streamscope-postgres-cloudnativepg` | `cnpg_*` | An instance is down, connections exceed 80% of `max_connections`, replication lag exceeds 30 seconds, WAL archiving fails or transaction ID age exceeds one billion. |
-| `streamscope-postgres-exporter` | `pg_*` | The database is unreachable, connections exceed 80% of `max_connections` or deadlocks occur. |
+| `CnpgInstanceDown`, `PostgresDown` (critical) | The database does not answer its exporter. | Check the database. |
+| `CnpgConnectionsNearMax`, `PostgresConnectionsNearMax` | More than 80 % of `max_connections` are used. | Check that the number of admin API replicas fits the database. |
+| `CnpgReplicationLag` | A standby is more than 30 seconds behind. A failover now would lose data. | Check the standby and its disk. |
+| `CnpgArchivingFailing` | The database log does not reach the backup store. A restore to a chosen time is at risk. | Check the store and its key. |
+| `CnpgXidAgeHigh` | Clean-up inside the database is far behind. | Look for a transaction that never ends, and check autovacuum. |
 
-Replication lag and archiving failures put recovery at risk. Check cluster state using the
-CloudNativePG documentation. If connections approach the limit while the admin API pool is full, check
-whether the replica count exceeds the database connection capacity.
+#### Write your own queries
+
+`metrics.json` in the monitoring documentation lists every metric with its type, unit and labels. Counters and
+histograms grow from the start of the process: use `rate()`, `increase()` and `histogram_quantile()` over a time.
+
+**OpenTelemetry names.** Calls to providers and MCP requests follow the OpenTelemetry conventions for generative
+AI, so other tools know them. These conventions are still in development and can change.
+
+| What to measure | Metric |
+|---|---|
+| Calls to a provider: how many, how long, which errors | `gen_ai_client_inference_duration_seconds`, `gen_ai_client_embeddings_duration_seconds` |
+| Start and speed of a streamed answer | `gen_ai_client_inference_time_to_first_chunk_seconds`, `gen_ai_client_inference_time_per_output_chunk_seconds` |
+| Tokens | `gen_ai_client_inference_usage_input_tokens_total`, `gen_ai_client_inference_usage_output_tokens_total` |
+| MCP requests | `mcp_server_operation_duration_seconds` |
+
+The label `error_type` is absent when the call succeeded. A provider call is one provider that a request was sent
+to:
+
+- With a fallback, one request can be two calls.
+- When the gateway searches the web for the model, each answer of the model is one call.
+- A retry at the same address is a part of the same call. It makes the call longer.
+- A refusal (`401`, `402`, `403` or `429`) of a user's own provider key is not counted. It is not a problem of your
+  installation.
+
+**How requests end.** `streamscope_proxy_request_outcomes_total` counts each request once, when it ends.
+
+| Label | How to read it |
+|---|---|
+| `surface` | `llm` (model protocols), `media` (embeddings, audio, images, video), `mcp`, `a2a` |
+| `class` | The HTTP status class that the client got. `other`: the client left before a status |
+| `origin` | `none` (served), `gateway` (refused or failed in the gateway), `upstream` (the provider or the server failed), `client` (a wrong request, or the client left) |
+| `reason` | The reason, as in the console's audit |
+
+An MCP or A2A request can fail with HTTP 200. Read `origin` and `reason`, not only `class`.
+
+**Example.** The share of the requests that did not succeed, for each surface:
+
+```text
+sum by (surface) (rate(streamscope_proxy_request_outcomes_total{origin!="none"}[5m]))
+/
+sum by (surface) (rate(streamscope_proxy_request_outcomes_total[5m]))
+```
+
+#### How audit records travel
+
+Each gateway puts its audit records in a queue in memory, writes them to a buffer on its disk, and sends them to
+the control plane from there. If the control plane does not answer, the buffer fills, up to `EDGE_OUTBOX_MAX_MB`.
+Then the oldest records are lost.
+
+If records arrive faster than the disk takes them, the queue fills first. Choose what happens then with
+`AUDIT_FAIL_MODE` under **Settings → System**, and restart each gateway:
+
+| `AUDIT_FAIL_MODE` | When the queue is full | Choose it when |
+|---|---|---|
+| `closed` (default) | New requests wait. No record is lost here. If the disk stops, the gateway stops serving. | The audit trail must be complete. |
+| `open` | Requests do not wait. Their records are dropped and counted. | Serving matters more than a complete audit trail. |
+
+In both modes, records in the queue use request memory. A disk that stops can therefore leave no memory for new
+requests, and the gateway answers HTTP 429.
+
+**Requests without a valid key.** Anyone who can reach the gateway can send them, so they must not push out other
+records. Each gateway records the first 600, then one a second, and writes a warning to its log. All are refused
+and counted. To stop a flood earlier, limit requests by address in your load balancer or firewall.
+
+#### If the control plane is unreachable
+
+Gateways keep serving with the last configuration they received. A revoked key or a removed provider takes effect
+only when the contact is back. Gateways on a VM or Docker can restart from their copy on disk. On Kubernetes, a
+container can do so inside its pod, but a new pod waits for the control plane.
+
+#### The debug page
+
+**The idea.** `/metrics` has only what the alerts and the dashboard use. `/metrics/debug`, on the same port, has
+the inside of each service: the memory each part of the gateway holds, what it learned about your inference
+servers, its MCP sessions and connections. Read it to size a gateway, or when support asks for it.
+
+```sh
+curl https://<metrics-gateway-host>/metrics/debug
+```
+
+Do not build alerts on it: its names can change in any release.
 
 ---
 
@@ -3402,7 +3149,8 @@ or IPsec.
   **Gateway buffers use temporary pod storage.** Replacing a pod loses its undelivered records. During
   normal shutdown a pod attempts delivery while the control plane is available. Each gateway holds up
   to 1 GiB by default (`EDGE_OUTBOX_MAX_MB` under **Settings → System**). Above that limit, it drops
-  the oldest records and logs the loss. Watch `streamscope_proxy_pending_audit_records`.
+  the oldest records and logs the loss. Watch **Audit delay** on the
+  [dashboard](#monitoring--prometheus-metrics).
 
   During failover the console, sign-in and admin API are unavailable. Existing control plane pods
   become unready. Kubernetes stops routing to them. They recover without a restart when the primary

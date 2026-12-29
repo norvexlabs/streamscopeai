@@ -21,6 +21,8 @@
  * branch work unchanged.
  */
 
+import { m } from './paraglide/messages.js';
+
 /**
  * Error code for a request that never reached admin-api — synthesized here when
  * the browser cannot reach the console, and by the console's own server
@@ -29,10 +31,6 @@
  * this code always means "the API is out of reach, keep retrying".
  */
 export const NETWORK_UNREACHABLE = 'network_unreachable';
-
-/** Human-readable message paired with {@link NETWORK_UNREACHABLE}. */
-const NETWORK_UNREACHABLE_MESSAGE =
-  'Cannot reach the server — it may be restarting.';
 
 /**
  * A `fetch` rejection rendered as the error envelope the rest of the app
@@ -43,9 +41,9 @@ const NETWORK_UNREACHABLE_MESSAGE =
 export function networkErrorResponse(): Response {
   return new Response(
     JSON.stringify({
-      error: { code: NETWORK_UNREACHABLE, message: NETWORK_UNREACHABLE_MESSAGE },
+      error: { code: NETWORK_UNREACHABLE, message: m.error_network_unreachable() },
     }),
-    { status: 503, statusText: 'Service Unavailable', headers: { 'Content-Type': 'application/json' } }
+    { status: 503, statusText: 'Service Unavailable' /* i18n-ok: the name HTTP gives the status */, headers: { 'Content-Type': 'application/json' } }
   );
 }
 
@@ -53,7 +51,7 @@ export function networkErrorResponse(): Response {
  *  the API out of reach; another names the status, all there is to say. */
 function foreignResponse({ status, ok }: Response): Response {
   if (ok || [502, 503, 504].includes(status)) return networkErrorResponse();
-  const error = { code: 'unexpected_response', message: `The server answered with HTTP ${status} and no explanation.` };
+  const error = { code: 'unexpected_response', message: m.api_err_unexpected({ status }) };
   return new Response(JSON.stringify({ error }), { status, headers: { 'Content-Type': 'application/json' } });
 }
 

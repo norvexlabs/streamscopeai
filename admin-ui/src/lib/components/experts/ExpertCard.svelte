@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   /**
    * One expert, described for someone deciding whether it should run: its
    * name, what it looks for, what it reads, the model it asks, and where it runs. Shared by the expert-profile membership editor
@@ -16,7 +17,7 @@
   import { levelWord } from '#lib/findings.js';
   import { page } from '$app/state';
   import { thref } from '#lib/tenant.js';
-  import { formatCount, formatTimeAgo } from '#lib/formatters.js';
+  import { formatCount, formatDateTime, formatTimeAgo } from '#lib/formatters.js';
 
   interface Props {
     expert: AgentExpert;
@@ -38,8 +39,8 @@
 
   // In selection mode a label stretched over the card makes all of it toggle;
   // only the chips that carry a tooltip sit above it (`relative z-10`).
-  const INHERITED_HINT = 'Runs here because the Default profile includes it. Remove it from the Default to stop it.';
-  const ALSO_HINT = 'This profile lists it, and the Default includes it too: unticking removes this profile\'s own listing, and it keeps running here while the Default includes it.';
+  const INHERITED_HINT = m.expert_inherited_hint();
+  const ALSO_HINT = m.expert_also_hint();
 
   const slug = $derived(page.params.slug ?? '');
   const selectable = $derived(membership !== undefined);
@@ -68,12 +69,12 @@
       <div class="flex items-center gap-2 flex-wrap">
         <h3 class="text-sm font-semibold text-(--text-primary)">{title}</h3>
         <TagBadge color={expert.is_builtin ? 'blue' : 'neutral'} class="text-[10px]">
-          {expert.is_builtin ? 'Built-in' : 'Custom'}
+          {expert.is_builtin ? m.common_built_in() : m.expert_custom()}
         </TagBadge>
         {#if inherited}
-          <TagBadge color="teal" class="relative z-10 text-[10px]" title={INHERITED_HINT}>From Default</TagBadge>
+          <TagBadge color="teal" class="relative z-10 text-[10px]" title={INHERITED_HINT}>{m.expert_from_default()}</TagBadge>
         {:else if membership?.inDefault}
-          <TagBadge color="teal" class="relative z-10 text-[10px]" title={ALSO_HINT}>Also in Default</TagBadge>
+          <TagBadge color="teal" class="relative z-10 text-[10px]" title={ALSO_HINT}>{m.expert_also_default()}</TagBadge>
         {/if}
       </div>
     </div>
@@ -84,7 +85,7 @@
         class="relative z-10 mt-1 w-4 h-4 shrink-0 accent-(--accent) cursor-pointer"
         checked={selected}
         disabled={inherited || disabled || noModel}
-        title={inherited ? INHERITED_HINT : noModel ? 'It needs a model first. Choose one in Definitions.' : undefined}
+        title={inherited ? INHERITED_HINT : noModel ? m.expert_needs_model_first() : undefined}
         onchange={(e) => {
           const box = e.currentTarget as HTMLInputElement;
           onselect?.(box.checked);
@@ -93,7 +94,7 @@
           // write the box back: set it to what now runs.
           box.checked = box.checked || (membership?.inDefault ?? false);
         }}
-        aria-label="Run {title} in this profile"
+        aria-label={m.expert_run_here({ name: title })}
       />
     {:else if control}
       <div class="shrink-0">{@render control()}</div>
@@ -106,7 +107,7 @@
 
   <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-xs items-baseline">
     {#if inputs.length > 0}
-      <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">Reads</dt>
+      <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">{m.expert_term_reads()}</dt>
       <dd class="flex flex-wrap gap-1">
         {#each inputs as i, idx (idx)}
           <TagBadge color={i.color} title={i.hint} class="relative z-10 text-[10px]">{i.label}</TagBadge>
@@ -114,41 +115,41 @@
       </dd>
     {/if}
     {#if asks}
-      <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">Problem</dt>
+      <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">{m.detector_result_problem()}</dt>
       <dd class="text-(--text-primary) wrap-break-word">
-        {#if asks.answer}{problemAnswers(asks)}: {levelWord(asks.level)}{:else}
-          <span class="text-(--error)">Its answers cannot be read. Edit it and save it again.</span>{/if}
+        {#if asks.answer}{m.expert_answers_level({ answers: problemAnswers(asks), level: levelWord(asks.level) })}{:else}
+          <span class="text-(--error)">{m.expert_answers_unreadable()}</span>{/if}
       </dd>
     {:else}
-      <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">Reports</dt>
+      <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">{m.expert_term_reports()}</dt>
       <dd class="flex flex-wrap gap-1">
         {#each outputs as o, idx (idx)}
           <TagBadge color={o.color} title={o.hint} class="relative z-10 text-[10px]">{o.label}</TagBadge>
         {/each}
       </dd>
     {/if}
-    <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">Model</dt>
+    <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">{m.common_model()}</dt>
     <dd class="flex flex-wrap items-center gap-1 text-(--text-primary)">
       {#if asks}
-        {#if asks.asks}<span class="wrap-anywhere">{asks.asks}{asks.model ? '' : ' (default)'}</span>{/if}
-        <TagBadge color="orange" class="text-[10px]">decision model</TagBadge>
+        {#if asks.asks}<span class="wrap-anywhere">{asks.model ? asks.asks : m.detector_model_default({ model: asks.asks })}</span>{/if}
+        <TagBadge color="orange" class="text-[10px]">{m.expert_decision_model()}</TagBadge>
         {#if asks.needs_model}
-          <span class="basis-full text-(--warning-text)">{!asks.asks ? 'It needs a model. It reads nothing until then.' : asks.model ? 'Not available: the Agent workspace has no access to it, or no route serves it. It reads nothing until then.' : 'The default model is not available.'}</span>
+          <span class="basis-full text-(--warning-text)">{!asks.asks ? m.expert_no_model() : asks.model ? m.expert_model_unavailable() : m.expert_default_unavailable()}</span>
         {/if}
       {:else}
-        {#if llm.model}<span class="wrap-anywhere">{llm.model}{llm.from === 'expert' ? '' : llm.from === 'profile' ? ' (the profile’s)' : ' (default)'}</span>{/if}
+        {#if llm.model}<span class="wrap-anywhere">{llm.from === 'expert' ? llm.model : llm.from === 'profile' ? m.expert_model_profile({ model: llm.model }) : m.detector_model_default({ model: llm.model })}</span>{/if}
         <TagBadge color="violet" class="text-[10px]">LLM</TagBadge>
         {#if llm.unusable}
-          <span class="basis-full text-(--warning-text)">{!llm.model ? 'It needs a model. It reads nothing until then.' : llm.from === 'expert' ? 'Not available: the Agent workspace has no access to it, or no route serves it. It reads nothing until then.' : llm.from === 'profile' ? 'The model of the profile is not available.' : 'The default model is not available.'}</span>
+          <span class="basis-full text-(--warning-text)">{!llm.model ? m.expert_no_model() : llm.from === 'expert' ? m.expert_model_unavailable() : llm.from === 'profile' ? m.expert_profile_unavailable() : m.expert_default_unavailable()}</span>
         {/if}
       {/if}
     </dd>
     {#if !selectable}
-      <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">Runs in</dt>
+      <dt class="text-(--text-secondary) uppercase tracking-wider text-[10px]">{m.expert_runs_in()}</dt>
       <dd class="text-(--text-primary)" data-testid="expert-runs-in">
         {#each expert.used_by as use, at (use.profile_id)}{at > 0 ? ', ' : ''}<a href={thref(slug, profileHref(use.profile_id))} class="hover:text-(--accent) hover:underline">{use.profile_name}</a>{:else}
-          <span class="text-(--text-secondary)">No profile yet.</span>
-          <a href={thref(slug, '/experts?tab=profiles')} class="text-(--accent) hover:underline">Choose a profile</a>
+          <span class="text-(--text-secondary)">{m.expert_runs_nowhere()}</span>
+          <a href={thref(slug, '/experts?tab=profiles')} class="text-(--accent) hover:underline">{m.expert_choose_profile()}</a>
         {/each}
       </dd>
     {/if}
@@ -156,14 +157,14 @@
 
   <div class="mt-auto pt-2 border-t border-(--border) flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-(--text-secondary)">
     {#if !expert.enabled}
-      <span class="relative z-10 text-(--warning)" title="Switched off in Definitions: it analyzes nothing, in any profile.">Off everywhere</span>
+      <span class="relative z-10 text-(--warning)" title={m.expert_off_hint()}>{m.expert_off()}</span>
     {/if}
-    <span title="Analyses this expert has run: a session analyzed again counts again">{formatCount(expert.sessions_analyzed ?? 0)} sessions analyzed</span>
-    <span title={expert.last_processed_at ?? undefined}>
-      {expert.last_processed_at ? `analyzed up to ${formatTimeAgo(expert.last_processed_at)}` : 'never run'}
+    <span title={m.expert_analyzed_hint()}>{expert.sessions_analyzed === 1 ? m.expert_analyzed_one() : m.expert_analyzed_other({ count: formatCount(expert.sessions_analyzed ?? 0) })}</span>
+    <span title={expert.last_processed_at ? formatDateTime(expert.last_processed_at) : undefined}>
+      {expert.last_processed_at ? m.expert_analyzed_up_to({ when: formatTimeAgo(expert.last_processed_at) }) : m.expert_never_run()}
     </span>
     {#if expert.merge_enabled === false && !asks}
-      <TagBadge color="amber" class="relative z-10 text-[10px]" title="Pooled analysis off: always runs its own dedicated call">Solo</TagBadge>
+      <TagBadge color="amber" class="relative z-10 text-[10px]" title={m.expert_solo_hint()}>{m.expert_solo()}</TagBadge>
     {/if}
   </div>
 

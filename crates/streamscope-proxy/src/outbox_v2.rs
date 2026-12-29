@@ -325,12 +325,9 @@ impl PendingShare {
         })
     }
 
-    /// How many bodies it carries, and their bytes as they travel in an
-    /// ingest request.
-    pub fn content_weight(&self) -> (u64, u64) {
-        let c = &self.share.content;
-        let bodies = c.messages.len() + c.tool_definitions.len() + c.system_prompts.len() + c.blobs.len();
-        (bodies as u64, self.content_bytes as u64)
+    /// The bytes of the bodies it carries, as they travel in an ingest request.
+    pub fn content_weight(&self) -> u64 {
+        self.content_bytes as u64
     }
 
     /// What admin-api holds once it commits the share: every key its records
@@ -840,6 +837,14 @@ impl OutboxV2 {
     pub async fn pending(&self) -> Result<u64, anyhow::Error> {
         let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM records").fetch_one(&self.reads).await?;
         Ok(n.max(0) as u64)
+    }
+
+    /// How long the oldest buffered record has waited, in seconds; 0 when none
+    /// waits. Records are numbered as they are stored, so it is the first row.
+    pub async fn oldest_age_secs(&self) -> Result<u64, anyhow::Error> {
+        let at: Option<(i64,)> =
+            sqlx::query_as("SELECT created_at FROM records ORDER BY id LIMIT 1").fetch_optional(&self.reads).await?;
+        Ok(at.map_or(0, |(at,)| ((chrono::Utc::now().timestamp_millis() - at) / 1000).max(0) as u64))
     }
 
     /// Assemble shares for one request, oldest records first, up to
@@ -2125,6 +2130,19 @@ mod tests {
         assert!(shares[0].share.records.iter().all(|r| r.tenant_id() == a));
         assert_eq!(shares[1].share.tenant, b);
         assert_eq!(content_key_set(&shares[1].share)["message"], BTreeSet::from(["m2".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn the_oldest_records_age_counts_the_seconds_since_it_was_stored() {
+        let o = outbox().await;
+        let t = uuid::Uuid::new_v4();
+        assert_eq!(o.oldest_age_secs().await.unwrap(), 0, "nothing waits");
+        o.enqueue_content(t, &[with(event(t, 1))], Content::default()).await.unwrap();
+        assert!(o.oldest_age_secs().await.unwrap() < 60, "just stored");
+        sqlx::query("UPDATE records SET created_at = created_at - 90000").execute(&o.writer).await.unwrap();
+        o.enqueue_content(t, &[with(event(t, 2))], Content::default()).await.unwrap();
+        let age = o.oldest_age_secs().await.unwrap();
+        assert!((90..150).contains(&age), "the older of the two: {age}");
     }
 
     #[tokio::test]

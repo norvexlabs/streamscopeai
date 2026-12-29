@@ -1216,7 +1216,7 @@ async fn upload(
     drop(blob);
     let timeout = transfer_timeout(proxy_settings().edge_request_timeout, data.len());
     // It goes up raw: its decoded bytes.
-    stats.record_content_shipped((1, data.len() as u64));
+    stats.record_content_shipped(data.len() as u64);
     let resp = client
         .put(&url)
         .bearer_auth(token)

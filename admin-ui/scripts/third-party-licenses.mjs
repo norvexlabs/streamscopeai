@@ -2,8 +2,8 @@
 // bundled (`.bundled-packages.json`, written by vite.config.js) with the
 // packages they depend on, tailwindcss, and every package in the production
 // node_modules.
-// Fails on a package that declares no licence, or one outside ACCEPTED: adding
-// a licence there is a licensing decision, read in review.
+// Fails on a package that declares no licence (READ_FROM_FILE excepted), or one
+// outside ACCEPTED: adding to either is a licensing decision, read in review.
 // With `--sbom FILE`, it also writes a CycloneDX document of the bundled
 // packages that are not also in the production node_modules: compiled into the
 // build, no scanner of the image sees them, while a package the image installs
@@ -13,6 +13,7 @@
 import { readFileSync, readdirSync, existsSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 
 function fail(message) {
 	console.error(`third-party-licenses: ${message}`);
@@ -20,6 +21,22 @@ function fail(message) {
 }
 
 const ACCEPTED = new Set(['MIT', 'ISC', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', '0BSD', 'MPL-2.0', 'CC0-1.0', 'Unlicense', 'OFL-1.1']);
+
+// Packages whose package.json has no `license` field but which ship their licence
+// text. Each was read, and holds for that exact text only: a release that changes
+// it is refused until it is read again.
+const READ_FROM_FILE = {
+	'svelte-toolbelt': { license: 'MIT', file: 'LICENSE', sha256: '8914f144af4333312a07b30438dc6b75dd8da7a665c3ae9fa751f229eb615e8b' }
+};
+
+function licenseOf(dir, m) {
+	const declared = typeof m.license === 'string' ? m.license : m.license?.type;
+	if (declared) return declared;
+	const read = Object.hasOwn(READ_FROM_FILE, m.name) ? READ_FROM_FILE[m.name] : undefined;
+	if (!read || !existsSync(join(dir, read.file))) return undefined;
+	const sha256 = createHash('sha256').update(readFileSync(join(dir, read.file))).digest('hex');
+	return sha256 === read.sha256 ? read.license : undefined;
+}
 
 const pkgDir = (name) => join('node_modules', name);
 const manifest = (dir) => JSON.parse(readFileSync(join(dir, 'package.json'), 'utf-8'));
@@ -99,7 +116,7 @@ const entries = [];
 const refused = [];
 for (const dir of dirs) {
 	const m = manifest(dir);
-	const license = typeof m.license === 'string' ? m.license : m.license?.type;
+	const license = licenseOf(dir, m);
 	if (!license || !accepted(license)) refused.push(`${m.name}@${m.version}: ${license ?? 'no licence declared'}`);
 	// Every licence file it ships: LICENSE, LICENCE, COPYING, with any suffix
 	// (LICENSE-MIT, LICENSE.md, …) or as a prefix (MIT-LICENSE).
@@ -128,7 +145,7 @@ if (sbomAt >= 0) {
 		const m = manifest(dir);
 		// Installed in the image's node_modules as well: the image's own scan lists it.
 		if (prodIds.has(`${m.name}@${m.version}`)) continue;
-		const license = typeof m.license === 'string' ? m.license : m.license?.type;
+		const license = licenseOf(dir, m);
 		const purl = `pkg:npm/${m.name.replace(/^@/, '%40')}@${m.version}`;
 		components.set(purl, {
 			type: 'library',

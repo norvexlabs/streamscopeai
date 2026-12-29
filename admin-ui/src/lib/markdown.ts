@@ -131,9 +131,11 @@ export function renderMarkdown(text: string, hljs?: HljsLike): string {
       highlighted = code;
     }
     const safeLang = lang.replace(/[^a-zA-Z0-9_-]/g, '');
+    // i18n-ok: markup
     return park(`<pre class="bg-(--bg-secondary) rounded-lg p-3 my-2 overflow-x-auto text-sm"><code class="hljs language-${safeLang}">${highlighted}</code></pre>`);
   });
   html = html.replace(/`([^`\n]+)`/g, (_m, code: string) =>
+    // i18n-ok: markup
     park(`<code class="bg-(--bg-secondary) px-1.5 py-0.5 rounded-sm text-sm font-mono">${code}</code>`));
   // Tables: consecutive lines starting with |
   html = html.replace(/((?:^\|.+\|$\n?){2,})/gm, (tableBlock) => {
@@ -143,6 +145,7 @@ export function renderMarkdown(text: string, hljs?: HljsLike): string {
     const headerLines = sepIdx > 0 ? lines.slice(0, sepIdx) : [];
     const bodyLines = sepIdx >= 0 ? lines.slice(sepIdx + 1) : lines;
     const parseCells = (line: string) => line.replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+    // i18n-ok: markup
     let t = '<div class="overflow-x-auto my-2"><table class="text-xs font-mono border-collapse w-full">';
     if (headerLines.length > 0) {
       t += '<thead>';

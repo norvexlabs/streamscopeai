@@ -119,9 +119,9 @@
   {#snippet skeleton()}
     <Skeleton variant="row" count={skeletonCount} />
   {/snippet}
-  <div class="space-y-3">
+  <div class="@container -mx-2"><div class="grid gap-y-1.5 gap-x-6 @3xl:grid-cols-2">
     {#each rows as item, i (getKey ? getKey(item, i) : i)}
       <BreakdownRow {...getRow(item)} percent={bars[i]} />
     {/each}
-  </div>
+  </div></div>
 </Panel>

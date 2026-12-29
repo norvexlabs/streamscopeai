@@ -26,6 +26,7 @@
  * Nothing is expanded: no variable, glob, tilde or substitution. A variable
  * set twice keeps its first position and its last value.
  */
+import { m } from '#lib/paraglide/messages.js';
 
 type ParsedCommandLine =
   | { ok: true; env: { name: string; value: string }[]; command: string; args: string[] }
@@ -33,7 +34,6 @@ type ParsedCommandLine =
 
 const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=/;
 
-const SHELL_SCRIPT = 'This is a shell script, not one command line — nothing goes through a shell.';
 const SHELL_OPERATORS = ';&|<>()`';
 
 interface Word {
@@ -67,7 +67,7 @@ function splitWords(line: string): { ok: true; words: Word[] } | { ok: false; er
       i += 1;
     } else if (c === "'") {
       const close = line.indexOf("'", i + 1);
-      if (close < 0) return { ok: false, error: 'A single quote is never closed.' };
+      if (close < 0) return { ok: false, error: m.skills_paste_single_quote() };
       endPlain();
       inWord = true;
       text += line.slice(i + 1, close);
@@ -95,9 +95,9 @@ function splitWords(line: string): { ok: true; words: Word[] } | { ok: false; er
           i += 1;
         }
       }
-      if (!closed) return { ok: false, error: 'A double quote is never closed.' };
+      if (!closed) return { ok: false, error: m.skills_paste_double_quote() };
     } else if (c === '\\') {
-      if (i + 1 >= line.length) return { ok: false, error: 'The line ends with a backslash that escapes nothing.' };
+      if (i + 1 >= line.length) return { ok: false, error: m.skills_paste_backslash() };
       if (line[i + 1] === '\n') {
         // A line continuation: it neither starts nor ends a word.
         i += 2;
@@ -108,7 +108,7 @@ function splitWords(line: string): { ok: true; words: Word[] } | { ok: false; er
         i += 2;
       }
     } else if (SHELL_OPERATORS.includes(c) || (c === '$' && line[i + 1] === '(') || (c === '#' && !inWord)) {
-      return { ok: false, error: SHELL_SCRIPT };
+      return { ok: false, error: m.skills_paste_shell() };
     } else {
       inWord = true;
       text += c;
@@ -123,7 +123,7 @@ export function parseCommandLine(line: string): ParsedCommandLine {
   const split = splitWords(line);
   if (!split.ok) return split;
   const { words } = split;
-  if (words.length === 0) return { ok: false, error: 'The command line is empty.' };
+  if (words.length === 0) return { ok: false, error: m.skills_paste_empty() };
 
   const env: { name: string; value: string }[] = [];
   let next = 0;
@@ -138,7 +138,7 @@ export function parseCommandLine(line: string): ParsedCommandLine {
     else env.push({ name, value });
   }
   if (next >= words.length) {
-    return { ok: false, error: 'The line sets variables but has no command after them.' };
+    return { ok: false, error: m.skills_paste_no_command() };
   }
   return {
     ok: true,

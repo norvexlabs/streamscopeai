@@ -191,17 +191,22 @@ pub(super) fn offered() -> bool {
 }
 
 static RESULTS: [AtomicU64; MCP_PROGRAM_RESULTS.len()] = [const { AtomicU64::new(0) }; MCP_PROGRAM_RESULTS.len()];
-static CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// What this gateway's programs came to, for its metrics.
 pub struct Counts {
     /// In the order of [`MCP_PROGRAM_RESULTS`].
     pub results: [u64; MCP_PROGRAM_RESULTS.len()],
-    pub calls: u64,
     pub running: u64,
-    pub places: u64,
     pub memory_held: u64,
     pub memory_limit: u64,
+}
+
+impl Counts {
+    /// The programs this gateway had no room for: no place came free, or the
+    /// memory for programs was full.
+    pub fn limited(&self) -> u64 {
+        MCP_PROGRAM_RESULTS.iter().zip(self.results).filter(|(r, _)| matches!(**r, "busy" | "memory")).map(|(_, n)| n).sum()
+    }
 }
 
 pub fn counts() -> Counts {
@@ -209,9 +214,7 @@ pub fn counts() -> Counts {
     let free = CAPACITY.as_ref().map_or(0, |c| c.places.available_permits());
     Counts {
         results: std::array::from_fn(|i| RESULTS[i].load(Ordering::Relaxed)),
-        calls: CALLS.load(Ordering::Relaxed),
         running: places.saturating_sub(free) as u64,
-        places: places as u64,
         memory_held: CAPACITY.as_ref().map_or(0, |c| {
             c.memory.held_bytes(c.memory.threads.saturating_sub(c.threads.available_permits()))
         }),
@@ -449,7 +452,6 @@ where
                 });
                 journal.made.len() - 1
             };
-            CALLS.fetch_add(1, Ordering::Relaxed);
             let answer = arguments.map(|arguments| call(tool.map(|t| t.name.clone()).unwrap_or_default(), arguments));
             let share = Arc::new(capacity.memory.share(&place.person.memory));
             async move {

@@ -12,6 +12,7 @@
  */
 
 import type { DomainMediaCall } from './api-types';
+import { m } from '#lib/paraglide/messages.js';
 
 export type BlobRef = {
   content_hash: string;
@@ -51,28 +52,28 @@ export function mediaCallCategory(call: DomainMediaCall | null | undefined): str
  * "Media Request" for endpoints we don't recognise.
  */
 export function mediaCallTitle(call: DomainMediaCall | null | undefined): string {
-  if (!call) return 'Media Request';
+  if (!call) return m.media_call_request();
   switch (call.endpoint) {
     case 'embeddings':
-      return 'Embedding';
+      return m.media_call_embedding();
     case 'audio_speech':
-      return 'Text to Speech';
+      return m.media_call_speech();
     case 'audio_transcription':
-      return 'Audio Transcription';
+      return m.media_call_transcription();
     case 'audio_translation':
-      return 'Audio Translation';
+      return m.media_call_translation();
     case 'image_generation':
-      return 'Image Generation';
+      return m.media_call_image();
     case 'image_edit':
-      return 'Image Edit';
+      return m.media_call_image_edit();
     case 'image_variation':
-      return 'Image Variation';
+      return m.media_call_image_variation();
     case 'video_generation':
-      return 'Video Generation';
+      return m.media_call_video();
     case 'decision':
-      return 'Decision';
+      return m.browse_kind_decision();
     default:
-      return 'Media Request';
+      return m.media_call_request();
   }
 }
 

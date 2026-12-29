@@ -20,6 +20,8 @@
    * the server's key in every client config already written, so it is set
    * at creation and shown read-only afterwards.
    */
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
@@ -85,10 +87,10 @@
   const edited = $derived(adopt ? null : editing);
   const title = $derived(
     adopt
-      ? `Add ${displayName(adopt.entry.server_json)} as a local server`
+      ? m.skills_server_adopt_title({ name: displayName(adopt.entry.server_json) })
       : editing
-        ? 'Edit local server'
-        : 'New local server',
+        ? m.skills_server_edit_title()
+        : m.skills_server_new_title(),
   );
 
   const dirty = useDirtyForm();
@@ -188,11 +190,11 @@
     const applied = applyCommandLine(launch, parsed);
     launch = applied.form;
     const kept = applied.keptSecrets;
-    if (kept.length === 0) pasteNote = 'Applied to the rows below.';
+    if (kept.length === 0) pasteNote = m.skills_server_paste_applied();
     else if (kept.length === 1) {
-      pasteNote = `Applied to the rows below. ${kept[0]} is a secret variable and was left as it is.`;
+      pasteNote = m.skills_server_paste_kept_one({ name: kept[0] });
     } else {
-      pasteNote = `Applied to the rows below. ${kept.join(', ')} are secret variables and were left as they are.`;
+      pasteNote = m.skills_server_paste_kept_other({ names: kept.join(', ') });
     }
   }
 
@@ -218,7 +220,7 @@
     }
     // Adopting may leave the name empty: the server names it after the entry.
     if (!adopt && typedName === '') {
-      formError = 'Name is required.';
+      formError = m.skills_server_name_required();
       return;
     }
     const problem = launchProblem(built);
@@ -242,7 +244,7 @@
         refused(error);
         return;
       }
-      toast.success('Local server added', data?.slug ? `${data.slug} is one of your servers` : undefined);
+      toast.success(m.skills_server_added(), data?.slug ? m.skills_server_added_body({ slug: data.slug }) : undefined);
     } else if (editing) {
       // Only what changed is sent: an untouched command line is not re-validated
       // against rules its stored form predates, and a concurrent edit to
@@ -294,13 +296,12 @@
   <Modal {open} {title} {onclose} onCloseRequest={dirty.confirmDiscard} maxWidth="max-w-2xl">
     <div class="space-y-3 text-sm" data-testid="local-server-form">
       <p class="text-xs text-(--text-secondary)">
-        This server runs on each developer's own machine: client provisioning writes the command line below
-        into the client configs of the workspaces whose profile approves it. The gateway never connects to it.
+        {m.skills_server_intro()}
       </p>
 
       {#if adopt}
         <p class="text-xs text-(--text-secondary)" data-testid="local-server-package">
-          Package
+          {m.skills_server_package()}
           <code class="font-mono text-(--text-primary)">{adopt.pkg.identifier}{adopt.pkg.version ? `@${adopt.pkg.version}` : ''}</code>
           ({adopt.pkg.registry_type}, {adopt.pkg.transport}).
         </p>
@@ -318,7 +319,7 @@
         <label class="block">
           <span class="text-sm font-medium text-(--text-primary)">
             Slug
-            {#if adopt}<span class="text-xs text-(--text-secondary) font-normal">(optional)</span>{/if}
+            {#if adopt}<span class="text-xs text-(--text-secondary) font-normal">{m.common_optional_suffix()}</span>{/if}
           </span>
           {#if edited}
             <!-- Raw input, not <TextInput>: a muted, read-only mirror of the
@@ -335,69 +336,66 @@
               bind:value={slug}
               spellcheck="false"
               maxlength={31}
-              placeholder={adopt ? 'Derived from the entry when empty' : 'github'}
+              placeholder={adopt ? m.skills_server_slug_derived() : 'github' /* i18n-ok: an example slug */}
               aria-invalid={slugTaken}
               data-testid="local-server-slug" />
           {/if}
           {#if slugTaken}
             <span class="mt-1 block text-xs text-(--error-text)" data-testid="local-server-slug-taken">
-              An MCP endpoint or another local server already uses this slug.
+              {m.skills_server_slug_taken()}
             </span>
           {/if}
         </label>
         <label class="block">
           <span class="text-sm font-medium text-(--text-primary)">
-            Name
-            {#if adopt}<span class="text-xs text-(--text-secondary) font-normal">(optional)</span>{/if}
+            {m.common_name()}
+            {#if adopt}<span class="text-xs text-(--text-secondary) font-normal">{m.common_optional_suffix()}</span>{/if}
           </span>
           <TextInput
             bind:value={name}
             maxlength={100}
-            placeholder={adopt ? 'Named after the entry when empty' : ''}
+            placeholder={adopt ? m.skills_server_name_derived() : ''}
             data-testid="local-server-name" />
         </label>
       </div>
       <p class="text-xs text-(--text-secondary)">
-        The slug is the server's key in a client's config and the prefix of its tool names
-        (<code class="font-mono">mcp__{slug.trim() || 'slug'}__…</code>).
+        <RichText text={m.skills_server_slug_help({ prefix: `mcp__${slug.trim() || 'slug'}__…` })} />
         {#if edited}
           <span data-testid="local-server-slug-locked">
-            It is the server's key in every client config already written, so it cannot be changed: delete the
-            server and add it again under another slug.
+            {m.skills_server_slug_locked()}
           </span>
         {:else}
-          It starts with a letter and holds up to 31 of a–z, 0–9 and "-"; no MCP endpoint or other local server
-          may already use it.
+          {m.skills_server_slug_rule()}
         {/if}
       </p>
 
       {#if !adopt}
         <label class="block">
-          <span class="text-sm font-medium text-(--text-primary)">Description <span class="text-xs text-(--text-secondary) font-normal">(optional)</span></span>
+          <span class="text-sm font-medium text-(--text-primary)">{m.common_description()} <span class="text-xs text-(--text-secondary) font-normal">{m.common_optional_suffix()}</span></span>
           <TextInput bind:value={description} />
         </label>
       {/if}
 
       <div class="space-y-3 rounded-lg border border-(--border) p-3">
-        <div class="text-xs uppercase tracking-wide text-(--text-secondary)">Command line</div>
+        <div class="text-xs uppercase tracking-wide text-(--text-secondary)">{m.skills_server_command_line()}</div>
         <div class="space-y-1">
           <label class="block">
             <span class="text-sm font-medium text-(--text-primary)">
-              Paste a command line <span class="text-xs text-(--text-secondary) font-normal">(optional)</span>
+              {m.skills_server_paste()} <span class="text-xs text-(--text-secondary) font-normal">{m.common_optional_suffix()}</span>
             </span>
             <span class="mt-1 flex items-center gap-2">
               <TextInput
                 mono
                 bind:value={pasted}
                 spellcheck="false"
-                placeholder="REGION=eu npx -y @example/server --root '/my files'"
+                placeholder={"REGION=eu npx -y @example/server --root '/my files'" /* i18n-ok: an example command */}
                 aria-invalid={pasteError !== ''}
                 data-testid="local-server-paste" />
               <button
                 type="button"
                 class="shrink-0 rounded-lg border border-(--border) px-3 py-1.5 text-xs font-medium text-(--accent) hover:bg-(--bg-primary)"
                 onclick={applyPasted}
-                data-testid="local-server-paste-apply">Apply</button>
+                data-testid="local-server-paste-apply">{m.skills_server_apply()}</button>
             </span>
           </label>
           {#if pasteError}
@@ -406,62 +404,56 @@
             <p class="text-xs text-(--text-secondary)" data-testid="local-server-paste-note">{pasteNote}</p>
           {/if}
           <p class="text-xs text-(--text-secondary)">
-            Apply splits the line as a shell would — quotes and backslashes group words, leading
-            <code class="font-mono">NAME=value</code> words become variables — and fills the rows below: the
-            command and arguments are replaced, variables are added or updated by name. The rows are what is saved.
+            <RichText text={m.skills_server_paste_help()} />
           </p>
         </div>
         <label class="block">
-          <span class="text-sm font-medium text-(--text-primary)">Command</span>
-          <TextInput mono bind:value={launch.command} spellcheck="false" placeholder="npx" data-testid="local-server-command" />
+          <span class="text-sm font-medium text-(--text-primary)">{m.skills_server_command()}</span>
+          <TextInput mono bind:value={launch.command} spellcheck="false" placeholder={'npx' /* i18n-ok: a command */} data-testid="local-server-command" />
           <span class="mt-1 block text-xs text-(--text-secondary)">
-            The command must be installed on each developer's machine (<code class="font-mono">npx</code> needs
-            Node.js, <code class="font-mono">uvx</code> needs uv).
+            <RichText text={m.skills_server_command_help()} />
           </span>
         </label>
 
         <div class="space-y-1.5">
           <div class="flex items-center justify-between">
             <span class="text-sm font-medium text-(--text-primary)">
-              Arguments <span class="text-xs text-(--text-secondary) font-normal">(one per row, up to {MAX_ARGS})</span>
+              {m.skills_server_args()} <span class="text-xs text-(--text-secondary) font-normal">{m.skills_server_args_note({ max: MAX_ARGS })}</span>
             </span>
             <button
               type="button"
               class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) disabled:opacity-50"
               disabled={launch.args.length >= MAX_ARGS}
               onclick={addArg}
-              data-testid="local-server-add-arg">+ Add argument</button>
+              data-testid="local-server-add-arg">{m.skills_server_add_arg()}</button>
           </div>
           {#each launch.args as _, i (i)}
             <div class="flex items-center gap-2" data-testid="local-server-arg">
-              <TextInput mono bind:value={launch.args[i]} spellcheck="false" aria-label={`Argument ${i + 1}`} />
+              <TextInput mono bind:value={launch.args[i]} spellcheck="false" aria-label={m.skills_server_arg_label({ number: i + 1 })} />
               <button
                 type="button"
                 class="shrink-0 rounded-sm p-1 hover:bg-(--error-bg)"
-                aria-label={`Remove argument ${i + 1}`}
-                title="Remove argument"
+                aria-label={m.skills_server_remove_arg_label({ number: i + 1 })}
+                title={m.skills_server_remove_arg()}
                 onclick={() => removeArg(i)}><Icon name="trash" size="sm" /></button>
             </div>
           {/each}
           <p class="text-xs text-(--text-secondary)">
-            Each argument is one argument: nothing goes through a shell. Some clients expand variable-looking text
-            in a value (<code class="font-mono">{'${VAR}'}</code>, <code class="font-mono">$VAR</code>,
-            <code class="font-mono">{'{env:X}'}</code>), so what you type is not always what runs. An empty row is
-            an empty argument: remove a row with its delete button.
+            <RichText text={m.skills_server_args_help({ braces: '${VAR}', env: '{env:X}' })} />
           </p>
         </div>
 
         <div class="space-y-1.5">
           <div class="flex items-center justify-between">
             <span class="text-sm font-medium text-(--text-primary)">
-              Environment <span class="text-xs text-(--text-secondary) font-normal">(up to {MAX_ENV})</span>
+              {m.skills_server_env()} <span class="text-xs text-(--text-secondary) font-normal">{m.skills_server_env_note({ max: MAX_ENV })}</span>
             </span>
             <button
               type="button"
               class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) disabled:opacity-50"
               disabled={launch.env.length >= MAX_ENV}
               onclick={addEnv}
-              data-testid="local-server-add-env">+ Add variable</button>
+              data-testid="local-server-add-env">{m.skills_server_add_env()}</button>
           </div>
           {#each launch.env as row, i (i)}
             {const locked = $derived(row.locked)}
@@ -474,33 +466,33 @@
                     mono
                     bind:value={launch.env[i].name}
                     spellcheck="false"
-                    placeholder="NAME"
+                    placeholder={m.skills_server_env_name()}
                     disabled={locked}
                     aria-invalid={nameless}
-                    aria-label={`Variable ${i + 1} name`} />
+                    aria-label={m.skills_server_env_name_label({ number: i + 1 })} />
                 </div>
                 {#if secret}
                   <span class="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-(--text-secondary)" data-testid="local-server-env-secret-note">
                     <Icon name="lock" size="xs" />
-                    Secret — each developer fills it in their own config.
+                    {m.skills_server_env_secret_note()}
                   </span>
                 {:else if row.developerFilled}
                   <span class="min-w-0 flex-1 text-xs text-(--text-secondary)">
-                    Each developer fills it in their own config.
+                    {m.skills_server_env_developer_note()}
                   </span>
                 {:else}
                   <TextInput
                     mono
                     bind:value={launch.env[i].value}
                     spellcheck="false"
-                    placeholder="value"
-                    aria-label={`Variable ${i + 1} value`} />
+                    placeholder={m.skills_server_env_value()}
+                    aria-label={m.skills_server_env_value_label({ number: i + 1 })} />
                 {/if}
                 <button
                   type="button"
                   class="shrink-0 rounded-sm p-1 hover:bg-(--error-bg)"
-                  aria-label={`Remove variable ${i + 1}`}
-                  title="Remove variable"
+                  aria-label={m.skills_server_remove_env_label({ number: i + 1 })}
+                  title={m.skills_server_remove_env()}
                   onclick={() => removeEnv(i)}><Icon name="trash" size="sm" /></button>
               </div>
               <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-(--text-secondary)">
@@ -512,7 +504,7 @@
                     disabled={secret}
                     onchange={(e) => setDeveloperFilled(i, e.currentTarget.checked)}
                     data-testid="local-server-env-developer" />
-                  Each developer fills this in
+                  {m.skills_server_env_developer()}
                 </label>
                 <label class="flex items-center gap-2">
                   <input
@@ -522,30 +514,26 @@
                     disabled={locked}
                     onchange={(e) => setSecret(i, e.currentTarget.checked)}
                     data-testid="local-server-env-secret" />
-                  Secret
+                  {m.skills_server_env_secret()}
                 </label>
               </div>
               {#if locked}
                 <p class="text-xs text-(--text-secondary)" data-testid="local-server-env-locked">
-                  Marked secret on this server: it cannot be given a value here.
+                  {m.skills_server_env_locked()}
                 </p>
               {/if}
               {#if nameless}
                 <p class="text-xs text-(--error-text)" data-testid="local-server-env-nameless">
-                  Name this variable, or remove its row.
+                  {m.skills_server_env_nameless()}
                 </p>
               {/if}
             </div>
           {/each}
           <p class="text-xs text-(--text-secondary)">
-            No secret goes here: a token or password is left for each developer, who pastes it into their own
-            config. A value typed here is written into every member's client config, where some clients expand
-            variable-looking text.
+            {m.skills_server_no_secret()}
           </p>
           <p class="text-xs text-(--text-secondary)" data-testid="local-server-secret-hint">
-            A variable marked secret keeps the mark for as long as it exists on this server: it cannot be given a
-            value here. The mark guards against a mistake — it does not stop an administrator from typing a secret
-            into another field.
+            {m.skills_server_secret_hint()}
           </p>
         </div>
       </div>
@@ -556,7 +544,7 @@
       {#if !adopt}
         <label class="flex items-center gap-2 text-sm text-(--text-primary)">
           <input type="checkbox" bind:checked={enabled} class="accent-(--accent)" data-testid="local-server-enabled" />
-          Enabled
+          {m.common_enabled()}
         </label>
       {/if}
 
@@ -570,7 +558,7 @@
         disabled={saving}
         onclick={async () => { if (await dirty.confirmDiscard()) onclose(); }}
       >
-        Cancel
+        {m.common_cancel()}
       </button>
       <button
         type="button"
@@ -579,7 +567,7 @@
         disabled={saving}
         onclick={save}
       >
-        {adopt ? (saving ? 'Adding…' : 'Add local server') : editing ? 'Save changes' : 'Create server'}
+        {adopt ? (saving ? m.skills_server_adding() : m.skills_server_add()) : editing ? m.common_save_changes() : m.skills_server_create()}
       </button>
     {/snippet}
   </Modal>
@@ -587,10 +575,10 @@
 
 <ConfirmDialog
   open={dirty.confirmOpen}
-  title="Discard changes?"
-  message="You have unsaved edits. Discard them?"
-  confirmLabel="Discard"
-  cancelLabel="Keep editing"
+  title={m.common_discard_title()}
+  message={m.common_discard_body()}
+  confirmLabel={m.common_discard()}
+  cancelLabel={m.common_keep_editing()}
   destructive
   onconfirm={dirty.acceptDiscard}
   oncancel={dirty.rejectDiscard}

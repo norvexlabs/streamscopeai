@@ -1,5 +1,6 @@
 <script lang="ts">
   // What no run starts with, in every workspace: skills and local MCP servers.
+  import { m } from '#lib/paraglide/messages.js';
   import { onMount } from 'svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode, fetchAllPages } from '#lib/api-helpers.js';
@@ -32,19 +33,19 @@
       ]);
       lines = [
         ...skills.map((b): Line => ({
-          id: b.id, of: 'skill', what: b.name ? 'Skill, every version' : 'Skill, one version', name: b.name ?? b.hash ?? '', reason: b.reason, created_at: b.created_at,
+          id: b.id, of: 'skill', what: b.name ? m.skills_block_skill_all() : m.skills_block_skill_one(), name: b.name ?? b.hash ?? '', reason: b.reason, created_at: b.created_at,
         })),
         ...servers.map((b): Line => ({
           id: b.id,
           of: 'server',
-          what: 'package' in b.server ? 'MCP package, every version' : 'MCP command',
+          what: 'package' in b.server ? m.skills_block_package_all() : m.skills_block_command(),
           name: 'package' in b.server ? b.server.package : b.server.command.join(' '),
           reason: b.reason,
           created_at: b.created_at,
         })),
       ].sort((a, b) => b.created_at.localeCompare(a.created_at));
     } catch (e: unknown) {
-      loadError = e instanceof Error ? e.message : 'Failed to load what is blocked';
+      loadError = extractError(e, m.skills_block_load_failed());
     } finally {
       loading = false;
     }
@@ -78,12 +79,12 @@
         : await adminApi.POST('/api/v1/admin/local-mcp-blocks', { body: { server: { package: name.trim() }, reason: reason.trim() } });
     saving = false;
     if (error) {
-      addError = extractError(error, 'Failed to block it');
+      addError = extractError(error, m.skills_block_failed());
       return;
     }
     form.markClean();
     adding = false;
-    toast.success(`${name.trim()} blocked`);
+    toast.success(m.skills_blocked_toast({ name: name.trim() }));
     await load();
   }
 
@@ -97,16 +98,16 @@
         ? await adminApi.DELETE('/api/v1/admin/skill-blocks/{id}', { params })
         : await adminApi.DELETE('/api/v1/admin/local-mcp-blocks/{id}', { params });
     if (error) {
-      toast.error('Failed to unblock it', { body: extractError(error), code: extractErrorCode(error) ?? undefined });
+      toast.error(m.skills_unblock_failed(), { body: extractError(error), code: extractErrorCode(error) ?? undefined });
       return;
     }
-    toast.success(`${line.name} is not blocked any more`);
+    toast.success(m.skills_unblocked_toast({ name: line.name }));
     await load();
   }
 </script>
 
 <p class="text-xs text-(--text-secondary) mb-4 max-w-3xl">
-  No run starts with these, in any workspace: not when a profile approves them, not when the developer trusts them.
+  {m.skills_block_help()}
 </p>
 
 <div class="rounded-lg border border-(--border) bg-(--bg-card) overflow-hidden">
@@ -115,7 +116,7 @@
   {:else if loading && lines.length === 0}
     <div class="px-4 py-3"><Skeleton variant="row" /></div>
   {:else if lines.length === 0}
-    <EmptyState title="Nothing is blocked" body="Block a skill or an MCP package you never want to see run." />
+    <EmptyState title={m.skills_block_empty()} body={m.skills_block_empty_help()} />
   {:else}
     <div class="divide-y divide-(--border)">
       {#each lines as l (l.id)}
@@ -124,7 +125,7 @@
             <p class="text-sm font-medium text-(--text-primary) break-all">{l.name}</p>
             <p class="text-xs text-(--text-secondary) mt-0.5">{l.what} · {formatDate(l.created_at)}{l.reason ? ` · ${l.reason}` : ''}</p>
           </div>
-          <button type="button" onclick={() => (removing = l)} class="text-xs text-(--error-text) hover:underline shrink-0">Unblock</button>
+          <button type="button" onclick={() => (removing = l)} class="text-xs text-(--error-text) hover:underline shrink-0">{m.skills_unblock()}</button>
         </div>
       {/each}
     </div>
@@ -133,31 +134,31 @@
 
 <FormModal
   open={adding}
-  title="Block a skill or an MCP package"
+  title={m.skills_block_add_title()}
   {form}
   {saving}
   error={addError}
-  saveLabel="Block"
+  saveLabel={m.common_block()}
   saveDisabled={!name.trim()}
-  saveDisabledHint="Give its name"
+  saveDisabledHint={m.skills_block_name_hint()}
   onclose={() => (adding = false)}
   onsave={add}
 >
   <div class="space-y-4">
-    <FormField label="What" for="block-kind">
+    <FormField label={m.skills_block_what()} for="block-kind">
       <SelectInput id="block-kind" bind:value={kind} onchange={form.markDirty}>
-        <option value="skill">A skill</option>
-        <option value="package">A local MCP server's package</option>
+        <option value="skill">{m.skills_block_kind_skill()}</option>
+        <option value="package">{m.skills_block_kind_package()}</option>
       </SelectInput>
     </FormField>
     <FormField
-      label="Name"
+      label={m.common_name()}
       for="block-name"
-      help={kind === 'skill' ? 'The name of its folder. Every version is blocked, from any publisher.' : 'The package, without a version. A server started another way, from a file for example, is not recognised.'}
+      help={kind === 'skill' ? m.skills_block_name_skill_help() : m.skills_block_name_package_help()}
     >
-      <TextInput id="block-name" bind:value={name} oninput={form.markDirty} mono placeholder={kind === 'skill' ? 'release-notes' : '@acme/mcp-server'} />
+      <TextInput id="block-name" bind:value={name} oninput={form.markDirty} mono placeholder={kind === 'skill' ? 'release-notes' : '@acme/mcp-server' /* i18n-ok: example names */} />
     </FormField>
-    <FormField label="Reason" for="block-reason" help="Optional. The developer reads it when a run is refused.">
+    <FormField label={m.skills_block_reason()} for="block-reason" help={m.skills_block_reason_help()}>
       <TextInput id="block-reason" bind:value={reason} oninput={form.markDirty} />
     </FormField>
   </div>
@@ -165,9 +166,9 @@
 
 <ConfirmDialog
   open={removing !== null}
-  title="Unblock"
-  message={removing ? `Unblock "${removing.name}"? Each workspace's profile then decides on it again.` : ''}
-  confirmLabel="Unblock"
+  title={m.skills_unblock()}
+  message={removing ? m.skills_unblock_body({ name: removing.name }) : ''}
+  confirmLabel={m.skills_unblock()}
   onconfirm={remove}
   oncancel={() => (removing = null)}
 />

@@ -6,6 +6,7 @@
   // surrounding header, toolbar, banners, footer and the diff side-sheet (driven
   // by the `ondiff` callback). Plane-aware: links resolve under /t or /portal/t
   // via `scopeHref`, and `selfScoped` suppresses admin-only deep-links.
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import { page } from '$app/state';
   import { scopeHref } from '#lib/tenant.js';
   import { tagClasses } from '#lib/components/TagBadge.svelte';
@@ -15,7 +16,7 @@
   import { eventMetadata, eventRaw, eventTurn, assertNever } from '#lib/api-types.js';
   import type { LinkedSession } from '#lib/api-types.js';
   import type { components } from '#lib/generated/api-types.js';
-  import { formatBytes, formatDuration, formatTokens, formatSpend, finishReasonColor, formatFinishReason } from '#lib/formatters.js';
+  import { formatBytes, formatDecimal, formatDuration, formatNumber, withUnit, formatTokens, formatSpend, finishReasonColor, formatFinishReason } from '#lib/formatters.js';
   import { errorCategoryColor, formatErrorCategory, refusalText } from '#lib/failures.js';
   import { summarizeTransforms, formatTelemetryDropped, type InjectionBlock } from '#lib/diff-utils.js';
   import { guardrailsTone } from '#lib/badges.js';
@@ -232,7 +233,7 @@
     if (ms < 1000) return m.conv_immediately();
     if (ms < 60_000) return m.conv_seconds_later({ n: (ms / 1000).toFixed(0) });
     if (ms < 3600_000) return m.conv_minutes_later({ n: (ms / 60_000).toFixed(0) });
-    if (ms < 86400_000) return m.conv_hours_later({ n: (ms / 3600_000).toFixed(1) });
+    if (ms < 86400_000) return m.conv_hours_later({ n: formatDecimal(ms / 3600_000, 1) });
     return m.conv_days_later({ n: (ms / 86400_000).toFixed(0) });
   }
 
@@ -282,14 +283,12 @@
             <div class="flex-1 border-t border-dashed border-(--warning)"></div>
             <span class="text-xs text-(--warning) font-medium flex items-center gap-1.5 px-3 py-1 rounded-full bg-(--warning)/10 border border-(--warning)">
               <span>&#9986;</span>
-              {#if event.requested}
-                {m.conv_compaction_requested()}
-              {:else}
-                {m.conv_context_compacted()}
-              {/if}
-              {#if event.messages_before && event.messages_after}
-                : {m.conv_compacted_messages({ before: event.messages_before, after: event.messages_after })}
-              {/if}
+              {event.messages_before && event.messages_after
+                ? m.text_with_names({
+                    text: event.requested ? m.conv_compaction_requested() : m.conv_context_compacted(),
+                    names: m.conv_compacted_messages({ before: formatNumber(event.messages_before), after: formatNumber(event.messages_after) }),
+                  })
+                : event.requested ? m.conv_compaction_requested() : m.conv_context_compacted()}
             </span>
             <div class="flex-1 border-t border-dashed border-(--warning)"></div>
           </div>
@@ -302,7 +301,7 @@
               >
                 <span class="inline-block text-[10px] transition-transform {expandedBlocks[`compact-${idx}`] ? 'rotate-90' : ''} text-(--warning)">&#9654;</span>
                 <span class="text-[10px] font-semibold uppercase tracking-wider text-(--warning)">{m.conv_compaction_summary()}</span>
-                <span class="text-[10px] text-(--text-secondary)">{m.conv_n_chars({ count: event.summary.length })}</span>
+                <span class="text-[10px] text-(--text-secondary)">{m.conv_n_chars({ count: formatNumber(event.summary.length) })}</span>
               </button>
               {#if expandedBlocks[`compact-${idx}`]}
                 <div class="px-3 pb-2 text-sm text-(--text-primary)">
@@ -328,7 +327,7 @@
               <span>&#8635;</span>
               {m.conv_context_reset()}
               {#if event.message_count}
-                &middot; {m.conv_n_messages({ count: event.message_count })}
+                &middot; {event.message_count === 1 ? m.conv_n_messages_one() : m.conv_n_messages({ count: formatNumber(event.message_count) })}
               {/if}
             </span>
             <div class="flex-1 border-t border-dashed border-(--accent)"></div>
@@ -518,7 +517,7 @@
             {const ws = $derived(webSearches[meta.request_id])}
             <div class="rounded-lg bg-(--bg-primary) border border-(--border) p-3 space-y-2">
               {#if ws === undefined || ws === null}
-                <div class="text-xs text-(--text-secondary)">{m.conv_loading_web_searches()}</div>
+                <Skeleton variant="text" count={2} />
               {:else if ws.length === 0}
                 <div class="text-xs text-(--text-secondary)">{m.conv_no_web_calls()}</div>
               {:else}
@@ -667,7 +666,7 @@
             >
               <span class="inline-block text-[10px] transition-transform {expandedBlocks[`sys-${idx}`] ? 'rotate-90' : ''}" style="color: {isModified ? 'var(--tag-teal-text)' : 'var(--tag-violet-text)'}">&#9654;</span>
               <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: {isModified ? 'var(--tag-teal-text)' : 'var(--tag-violet-text)'}">{m.conv_system_prompt()}</span>
-              <span class="text-[10px] text-(--text-secondary)">{m.conv_n_chars({ count: displayContent.length })}</span>
+              <span class="text-[10px] text-(--text-secondary)">{m.conv_n_chars({ count: formatNumber(displayContent.length) })}</span>
               {#if isModified}
                 <span class="px-1.5 py-0.5 text-[9px] font-semibold rounded-sm bg-(--tag-teal-bg) text-(--tag-teal-text) border border-(--success-border)">{m.conv_modified()}</span>
               {/if}
@@ -782,7 +781,7 @@
                       >
                         <span class="inline-block text-[10px] transition-transform {expandedBlocks[`think-${idx}`] ? 'rotate-90' : ''}" style="color: var(--tag-violet-text)">&#9654;</span>
                         <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tag-violet-text)">{m.conv_thinking()}</span>
-                        <span class="text-[10px] text-(--text-secondary)">{m.conv_n_chars({ count: event.thinking.length })}</span>
+                        <span class="text-[10px] text-(--text-secondary)">{m.conv_n_chars({ count: formatNumber(event.thinking.length) })}</span>
                       </button>
                       {#if expandedBlocks[`think-${idx}`]}
                         <div class="px-3 pb-2">
@@ -816,7 +815,7 @@
                 >
                   <span class="inline-block text-[10px] transition-transform {expandedBlocks[`sysmsg-${idx}`] ? 'rotate-90' : ''}" style="color: var(--tag-violet-text)">&#9654;</span>
                   <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tag-violet-text)">{m.conv_system_message()}</span>
-                  <span class="text-[10px] text-(--text-secondary)">{m.conv_n_chars({ count: event.content?.length ?? 0 })}</span>
+                  <span class="text-[10px] text-(--text-secondary)">{m.conv_n_chars({ count: formatNumber(event.content?.length ?? 0) })}</span>
                   {#if !event.is_new}
                     <span class="text-[9px] px-1.5 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-secondary) font-medium">{m.conv_prior()}</span>
                   {/if}
@@ -906,11 +905,11 @@
             {/if}
             {#if event.operation === 'search' && (event.result_count ?? 0) > 0}
               <span class="text-(--text-tertiary)">·</span>
-              <span>{m.conv_hits({ count: event.result_count ?? 0 })}</span>
+              <span>{event.result_count === 1 ? m.conv_hits_one() : m.conv_hits({ count: formatNumber(event.result_count ?? 0) })}</span>
             {/if}
             {#if event.latency_ms != null}
               <span class="text-(--text-tertiary)">·</span>
-              <span class="font-mono">{event.latency_ms}ms</span>
+              <span class="font-mono">{withUnit(event.latency_ms, 'ms')}</span>
             {/if}
             {#each gs as g}
               <GuardrailPill guardrail={g} />
@@ -1048,7 +1047,7 @@
                   {/if}
                 </div>
               {:else if mcat === 'embedding'}
-                <p class="text-sm text-(--success)">{m.conv_embedding_vectors({ count: mcall?.output_units ?? 1 })}</p>
+                <p class="text-sm text-(--success)">{(mcall?.output_units ?? 1) === 1 ? m.count_vectors_one() : m.count_vectors_other({ count: formatNumber(mcall?.output_units) })}</p>
               {:else if !moutput && !resp_blob}
                 <p class="text-xs text-(--text-secondary) italic">{m.conv_processing()}</p>
               {/if}

@@ -3,6 +3,7 @@
  * and whether the answer to the click is in yet. A session is only queued by the
  * click, so the panel reads the products again until its delivery has settled.
  */
+import { m } from '#lib/paraglide/messages.js';
 import type { components } from '#lib/generated/api-types.js';
 import { formatDateTime, formatTimeAgo } from '#lib/formatters.js';
 
@@ -50,24 +51,24 @@ function tookIt(offer: ExportOffer, click: Click): boolean {
  *  for one never sent there. */
 export function sendStatus(offer: ExportOffer, click: Click | undefined, now: number): SendStatus | null {
 	const why = offer.last_error;
-	if (click && tookIt(offer, click)) return { tone: 'good', text: `Sent ${formatTimeAgo(offer.sent_at)}` };
+	if (click && tookIt(offer, click)) return { tone: 'good', text: m.export_status_sent({ when: formatTimeAgo(offer.sent_at) }) };
 	switch (offer.state) {
 		case 'failed':
-			return { tone: 'bad', text: `Not sent${why ? `: ${why}` : ''}`, follow: true };
+			return { tone: 'bad', text: why ? m.export_status_not_sent_why({ reason: why }) : m.export_status_not_sent(), follow: true };
 		case 'waiting':
-			if (why) return { tone: 'bad', text: `Not sent yet: ${why}.${nextTry(offer)}`, follow: true };
+			if (why) return { tone: 'bad', text: notYet(why, offer.due_at), follow: true };
 			if (click && now - click.at >= LOOK_FOR_MS) {
-				return { tone: 'busy', text: 'Still waiting. It is sent as soon as its turn comes', follow: true };
+				return { tone: 'busy', text: m.export_status_still_waiting(), follow: true };
 			}
-			if (click) return { tone: 'busy', text: 'Queued. It is sent within a minute' };
-			return { tone: 'plain', text: offer.sent_at ? `Sent ${formatTimeAgo(offer.sent_at)}. What came since is waiting to be sent` : 'Waiting to be sent' };
+			if (click) return { tone: 'busy', text: m.export_status_queued() };
+			return { tone: 'plain', text: offer.sent_at ? m.export_status_sent_more({ when: formatTimeAgo(offer.sent_at) }) : m.export_status_waiting() };
 		case 'sent':
-			return { tone: 'plain', text: `Sent ${formatTimeAgo(offer.sent_at)}` };
+			return { tone: 'plain', text: m.export_status_sent({ when: formatTimeAgo(offer.sent_at) }) };
 		default:
 			return null;
 	}
 }
 
-function nextTry(offer: ExportOffer): string {
-	return offer.due_at ? ` Next try: ${formatDateTime(offer.due_at)}` : '';
+function notYet(reason: string, next: string | null | undefined): string {
+	return next ? m.export_status_not_yet_next({ reason, when: formatDateTime(next) }) : m.export_status_not_yet({ reason });
 }

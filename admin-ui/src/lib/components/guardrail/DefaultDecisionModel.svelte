@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   /** The decision model of the detectors that name none. The experts have one of
    *  their own. */
   import { adminApi } from '#lib/api-client.js';
@@ -36,16 +37,16 @@
     refused = error ? extractError(error) : '';
     if (error) return;
     draft.saved(sent, { model: data?.default_decision_model ?? '' });
-    toast.success('Default decision model saved');
+    toast.success(m.decision_default_saved());
     await onsaved();
   }
 </script>
 
 <section class="card p-5 max-w-2xl" data-testid="guardrail-default-model">
   <FormField
-    label="Default decision model"
+    label={m.decision_default()}
     for="guardrail-decision-model"
-    help={`For the detectors that ask a question and name no other model.${stored ? ` ${using} detector${using === 1 ? ' uses' : 's use'} it.` : ''}`}
+    help={!stored ? m.decision_default_help() : using === 1 ? m.decision_default_help_one() : m.decision_default_help_other({ count: using })}
   >
     <DecisionModelField
       id="guardrail-decision-model"
@@ -53,10 +54,10 @@
       {stored}
       {models}
       disabled={saving}
-      warning="A detector that asks a question reads nothing until you choose a model here, or one in the detector."
+      warning={m.decision_default_warning()}
     />
   </FormField>
   {#if refused}<FormError class="mt-3" message={refused} />{/if}
   {#if !none}<SaveRow {draft} {saving} onsave={save} />{/if}
-  {#if models.error}<FormError class="mt-3" message={`The list of models could not be read: ${models.error}`} />{/if}
+  {#if models.error}<FormError class="mt-3" message={m.decision_models_failed({ error: models.error })} />{/if}
 </section>

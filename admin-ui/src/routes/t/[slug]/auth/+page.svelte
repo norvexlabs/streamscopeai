@@ -8,24 +8,25 @@
   import AppsTab from '#lib/components/auth/AppsTab.svelte';
   import { getTabFromUrl } from '#lib/tabs.js';
   import type { PageProps } from './$types';
+  import { m } from '#lib/paraglide/messages.js';
 
   let { data }: PageProps = $props();
 
   type TabId = 'settings' | 'accounts' | 'service-accounts' | 'apps';
   const TAB_IDS: TabId[] = ['settings', 'accounts', 'service-accounts', 'apps'];
   const tabs: { id: TabId; label: string }[] = [
-    { id: 'settings', label: 'Settings' },
-    { id: 'accounts', label: 'Accounts' },
-    { id: 'service-accounts', label: 'Service Accounts' },
-    { id: 'apps', label: 'Apps' },
+    { id: 'settings', label: m.common_settings() },
+    { id: 'accounts', label: m.auth_tab_accounts() },
+    { id: 'service-accounts', label: m.auth_tab_service_accounts() },
+    { id: 'apps', label: m.auth_tab_apps() },
   ];
 
   let activeTab = $state<TabId>(getTabFromUrl(TAB_IDS, 'settings'));
 </script>
 
 <TabbedPage
-  title="Authentication"
-  subtitle="Identity and authentication configuration — auth mode, human accounts, service accounts, apps"
+  title={m.auth_page_title()}
+  subtitle={m.auth_page_subtitle()}
   {tabs}
   {activeTab}
   onTabChange={(next) => (activeTab = next)}

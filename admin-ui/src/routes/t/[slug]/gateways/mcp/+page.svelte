@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
@@ -155,7 +157,7 @@
       body: { enabled },
     });
     if (error) {
-      reportError(`Failed to ${enabled ? 'enable' : 'disable'} upstream`, error);
+      reportError(enabled ? m.mcp_upstream_enable_failed() : m.mcp_upstream_disable_failed(), error);
       return;
     }
     await loadUpstreams();
@@ -167,7 +169,7 @@
       body: { enabled },
     });
     if (error) {
-      reportError(`Failed to ${enabled ? 'enable' : 'disable'} endpoint`, error);
+      reportError(enabled ? m.mcp_endpoint_enable_failed() : m.mcp_endpoint_disable_failed(), error);
       return;
     }
     await loadVirtualServers();
@@ -179,7 +181,7 @@
       body: { enabled },
     });
     if (error) {
-      reportError(`Failed to ${enabled ? 'enable' : 'disable'} route`, error);
+      reportError(enabled ? m.mcp_route_enable_failed() : m.mcp_route_disable_failed(), error);
       return;
     }
     await loadRoutes();
@@ -215,7 +217,7 @@
       params: { path: { id: row.id } },
     });
     if (error) {
-      reportError(`Failed to delete upstream "${row.name}"`, error);
+      reportError(m.mcp_upstream_delete_failed({ name: row.name }), error);
       return;
     }
     void loadUpstreams();
@@ -237,7 +239,7 @@
       params: { path: { id: row.id } },
     });
     if (error) {
-      reportError(`Failed to delete endpoint "${row.slug}"`, error);
+      reportError(m.mcp_endpoint_delete_failed({ name: row.slug }), error);
       return;
     }
     void loadVirtualServers();
@@ -285,7 +287,7 @@
       }),
     ]);
     if (e1 || e2) {
-      reportError('Failed to reorder route', e1 ?? e2);
+      reportError(m.mcp_route_move_failed(), e1 ?? e2);
       void loadRoutes();
       return;
     }
@@ -299,7 +301,7 @@
       params: { path: { id: row.id } },
     });
     if (error) {
-      reportError('Failed to detach upstream', error);
+      reportError(m.mcp_route_detach_failed(), error);
       return;
     }
     void loadRoutes();
@@ -321,7 +323,7 @@
       params: { path: { id: row.id } },
     });
     if (error) {
-      reportError(`Failed to delete OAuth client "${row.name}"`, error);
+      reportError(m.mcp_client_delete_failed({ name: row.name }), error);
       return;
     }
     void loadOauthClients();
@@ -334,36 +336,33 @@
     const row = pendingRevokeCimd;
     if (!row) return;
     pendingRevokeCimd = null;
-    const { data, error } = await adminApi.POST('/api/v1/admin/mcp/cimd-clients/actions/revoke', {
+    const { error } = await adminApi.POST('/api/v1/admin/mcp/cimd-clients/actions/revoke', {
       body: { client_id: row.client_id },
     });
     if (error) {
-      reportError('Failed to revoke the client\u2019s tokens', error);
+      reportError(m.mcp_client_revoke_failed(), error);
       return;
     }
-    toast.success(data?.message ?? 'Tokens revoked');
+    toast.success(m.mcp_client_revoked());
     void loadCimdClients();
   }
 </script>
 
 <TabbedPage
-  title="MCP Gateway"
+  title={m.mcp_title()}
   tabs={[
-    { id: 'endpoints', label: 'Endpoints' },
-    { id: 'oauth', label: 'OAuth' },
-    { id: 'upstream-servers', label: 'Upstream Servers' },
-    { id: 'catalog', label: 'Catalog' },
-    { id: 'tokens', label: 'Tokens' },
-    { id: 'web', label: 'Web' },
+    { id: 'endpoints', label: m.mcp_endpoints() },
+    { id: 'oauth', label: 'OAuth' /* i18n-ok: the name of a protocol */ },
+    { id: 'upstream-servers', label: m.mcp_tab_upstreams() },
+    { id: 'catalog', label: m.mcp_tab_catalog() },
+    { id: 'tokens', label: m.mcp_tab_tokens() },
+    { id: 'web', label: m.mcp_tab_web() },
   ]}
   activeTab={tab.current}
   onTabChange={(t: Tab) => (tab.current = t)}
 >
   {#snippet description()}
-    Operator-defined endpoints exposed at
-    <code class="bg-(--bg-primary) px-1.5 py-0.5 rounded-sm text-(--text-primary)">/mcp/&lt;slug&gt;</code>. Each upstream
-    declares the headers it needs — filled by you, by each user in the portal, or by the client on every
-    request — optionally with each user's own OAuth sign-in.
+    <RichText text={m.mcp_help()} codeClass="bg-(--bg-primary) px-1.5 py-0.5 rounded-sm text-(--text-primary)" />
   {/snippet}
 
   {#snippet children(active: Tab)}
@@ -458,9 +457,9 @@
 
 <ConfirmDialog
   open={pendingDeleteUpstream !== null}
-  title="Delete upstream server"
-  message={pendingDeleteUpstream ? `Delete upstream "${pendingDeleteUpstream.name}"? Detach it from every endpoint route first — the gateway refuses the delete while routes still reference it.` : ''}
-  confirmLabel="Delete"
+  title={m.mcp_upstream_delete_title()}
+  message={pendingDeleteUpstream ? m.mcp_upstream_delete_body({ name: pendingDeleteUpstream.name }) : ''}
+  confirmLabel={m.common_delete()}
   destructive
   onconfirm={confirmDeleteUpstream}
   oncancel={() => (pendingDeleteUpstream = null)}
@@ -468,9 +467,9 @@
 
 <ConfirmDialog
   open={pendingDeleteVs !== null}
-  title="Delete endpoint"
-  message={pendingDeleteVs ? `Delete endpoint /mcp/${pendingDeleteVs.slug}? This deletes all attached routes and invalidates every active token audienced to it. Apps using this endpoint will break.` : ''}
-  confirmLabel="Delete endpoint"
+  title={m.mcp_endpoint_delete_title()}
+  message={pendingDeleteVs ? m.mcp_endpoint_delete_body({ path: `/mcp/${pendingDeleteVs.slug}` }) : ''}
+  confirmLabel={m.mcp_endpoint_delete_title()}
   destructive
   requireText={pendingDeleteVs?.slug}
   onconfirm={confirmDeleteVs}
@@ -479,9 +478,11 @@
 
 <ConfirmDialog
   open={pendingDeleteRoute !== null}
-  title="Detach upstream"
-  message={pendingDeleteRoute ? `Detach upstream "${pendingDeleteRoute.prefix || '(no prefix)'}" from this endpoint?` : ''}
-  confirmLabel="Detach"
+  title={m.mcp_route_detach_title()}
+  message={pendingDeleteRoute ? pendingDeleteRoute.prefix
+      ? m.mcp_route_detach_body({ prefix: pendingDeleteRoute.prefix })
+      : m.mcp_route_detach_body_no_prefix() : ''}
+  confirmLabel={m.mcp_endpoints_detach()}
   destructive
   onconfirm={confirmDeleteRoute}
   oncancel={() => (pendingDeleteRoute = null)}
@@ -489,9 +490,9 @@
 
 <ConfirmDialog
   open={pendingDeleteOauthClient !== null}
-  title="Delete OAuth client"
-  message={pendingDeleteOauthClient ? `Delete OAuth client "${pendingDeleteOauthClient.name}" (${pendingDeleteOauthClient.client_id})? Every token it holds is revoked, so apps signed in through it stop working immediately.` : ''}
-  confirmLabel="Delete client"
+  title={m.mcp_client_delete_title()}
+  message={pendingDeleteOauthClient ? m.mcp_client_delete_body({ name: pendingDeleteOauthClient.name, id: pendingDeleteOauthClient.client_id }) : ''}
+  confirmLabel={m.mcp_client_delete()}
   destructive
   requireText={pendingDeleteOauthClient?.name}
   onconfirm={confirmDeleteOauthClient}
@@ -500,9 +501,13 @@
 
 <ConfirmDialog
   open={pendingRevokeCimd !== null}
-  title="Revoke all tokens"
-  message={pendingRevokeCimd ? `Revoke every token held by ${pendingRevokeCimd.client_id}? ${pendingRevokeCimd.tokens_active} live token(s) across ${pendingRevokeCimd.grants} grant(s) stop working immediately. The client can consent again unless CIMD is turned off for this tenant.` : ''}
-  confirmLabel="Revoke all"
+  title={m.mcp_revoke_all_title()}
+  message={pendingRevokeCimd ? m.mcp_revoke_all_body({
+    client: pendingRevokeCimd.client_id,
+    tokens: pendingRevokeCimd.tokens_active,
+    grants: pendingRevokeCimd.grants,
+  }) : ''}
+  confirmLabel={m.mcp_revoke_all()}
   destructive
   onconfirm={confirmRevokeCimd}
   oncancel={() => (pendingRevokeCimd = null)}

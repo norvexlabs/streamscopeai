@@ -3,15 +3,16 @@
  * names them. Scope values mirror the console role words (`admin`/`read_only`)
  * plus the SYSTEM-tenant-only `super_admin` operator scope.
  */
+import { m } from '#lib/paraglide/messages.js';
 
 export function scopeLabel(scope: string | null | undefined): string {
   switch (scope) {
     case 'read_only':
-      return 'Read-only';
+      return m.common_read_only();
     case 'admin':
-      return 'Admin';
+      return m.key_scope_admin();
     case 'super_admin':
-      return 'Operator (super-admin)';
+      return m.key_scope_operator();
     default:
       return scope ?? '';
   }
@@ -21,13 +22,13 @@ export function scopeLabel(scope: string | null | undefined): string {
 export function keyKindLabel(kind: string | null | undefined): string {
   switch (kind) {
     case 'sk':
-      return 'Gateway';
+      return m.key_kind_gateway();
     case 'vk':
-      return 'Gateway (BYOK)';
+      return m.key_kind_gateway_byok();
     case 'ak_admin':
-      return 'Admin automation';
+      return m.key_kind_admin_automation();
     case 'ak_portal':
-      return 'Portal automation';
+      return m.key_kind_portal_automation();
     default:
       return kind ?? '';
   }
@@ -37,11 +38,11 @@ export function keyKindLabel(kind: string | null | undefined): string {
 export function ownerKindLabel(kind: string | null | undefined): string {
   switch (kind) {
     case 'service':
-      return 'Service account';
+      return m.key_owner_service();
     case 'agent':
-      return 'Agent';
+      return m.key_owner_agent();
     default:
-      return 'User';
+      return m.key_owner_user();
   }
 }
 
@@ -52,12 +53,12 @@ export function keyOriginLabel(
   device: string | null | undefined,
   makerEmail?: string | null,
 ): string {
-  if (device) return `Made by ssai on ${device}`;
+  if (device) return m.key_made_by_cli({ device });
   switch (mintedBy) {
-    case 'owner': return 'Made by its user';
-    case 'manager': return makerEmail ? `Made by ${makerEmail} (manager)` : 'Made by a manager';
-    case 'admin': return makerEmail ? `Made by ${makerEmail} (administrator)` : 'Made by an administrator';
-    case 'member': return makerEmail ? `Asked for and taken by ${makerEmail}` : 'Asked for and taken by a member';
-    default: return 'Maker not recorded';
+    case 'owner': return m.key_made_by_owner();
+    case 'manager': return makerEmail ? m.key_made_by_manager({ email: makerEmail }) : m.key_made_by_a_manager();
+    case 'admin': return makerEmail ? m.key_made_by_admin({ email: makerEmail }) : m.key_made_by_an_admin();
+    case 'member': return makerEmail ? m.key_taken_by({ email: makerEmail }) : m.key_taken_by_a_member();
+    default: return m.key_maker_unknown();
   }
 }

@@ -28,15 +28,15 @@
 </script>
 
 {#if todos.length > 0}
-  <section class="rounded-lg border border-(--border) bg-(--bg-card) overflow-hidden" aria-label={m.portal_home_todo()} data-testid="home-todo">
-    <header class="flex items-center gap-2 px-5 py-3 border-b border-(--border)">
+  <section class="card overflow-hidden" aria-label={m.portal_home_todo()} data-testid="home-todo">
+    <header class="flex items-center gap-2 px-4 h-11 border-b border-(--border)">
       <h2 class="text-sm font-semibold text-(--text-primary)">{m.portal_home_todo()}</h2>
       <span class="px-1.5 min-w-5 text-center rounded-full text-[11px] font-semibold bg-(--warning-bg) text-(--warning)" data-testid="home-todo-count">{todos.length}</span>
     </header>
     <ul class="divide-y divide-(--border)">
       {#each todos as t, i (i)}
         {const l = $derived(look(t))}
-        <li class="flex items-center gap-3 px-5 py-2.5 text-sm" data-testid="home-todo-item" data-kind={t.kind}>
+        <li class="flex items-center gap-3 px-4 py-2 text-[13px] leading-5" data-testid="home-todo-item" data-kind={t.kind}>
           <Icon name={l.icon} size="sm" tone={l.tone} />
           {#if t.kind === 'no_key'}
             <span class="flex-1 min-w-0 text-(--text-primary)">{m.portal_home_todo_no_key_title()}</span>
@@ -51,7 +51,9 @@
             <a href={pthref(slug, '/portal/keys')} class={linkClass}>{m.portal_home_action_keys()}</a>
           {:else if t.kind === 'mcp'}
             <span class="flex-1 min-w-0 text-(--text-primary)">
-              {m.portal_home_todo_mcp({ count: t.count, names: t.names.join(', ') })}
+              {t.count === 1
+                ? m.portal_home_todo_mcp_one({ names: t.names.join(', ') })
+                : m.portal_home_todo_mcp_other({ count: t.count, names: t.names.join(', ') })}
             </span>
             <a href={pthref(slug, '/portal/mcp/connections')} class={linkClass} data-testid="home-todo-mcp-link">{m.portal_home_todo_mcp_action()}</a>
           {:else if t.kind === 'answers'}

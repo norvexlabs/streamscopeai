@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import type { GlobalEdgeStats, EdgeStatsSeries, GlobalUsageSummary, EdgeNode, AuditLogRow } from '#lib/api-types.js';
   import type { components } from '#lib/generated/api-types.js';
   import { adminApi } from '#lib/api-client.js';
@@ -17,7 +18,7 @@
   const linkScope = $derived(dashboardScopeParams(consoleScope.period, consoleScope.workspace));
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import { LatestRead, readFailure } from '#lib/latestRead.js';
-  import { formatBytes, formatCount, formatShare } from '#lib/formatters.js';
+  import { formatBytes, formatCount, formatDecimal, formatPercent, formatShare, withUnit } from '#lib/formatters.js';
   import { auditLossByEdge, cacheHitRatio } from '#lib/edgeHealth.js';
 
   type ApplianceDisk = components['schemas']['ApplianceDisk'];
@@ -32,7 +33,7 @@
   import Callout from '#lib/components/Callout.svelte';
   import TimeSeriesChart from '#lib/components/charts/TimeSeriesChart.svelte';
   import { foldSmallest, type ChartRow, type ChartSeries } from '#lib/chartSeries.js';
-  import { seriesColor, seriesDash } from '#lib/chartHelpers.js';
+  import { seriesColor, seriesDash, trailingIncomplete } from '#lib/chartHelpers.js';
   import AuditRowCard from '#lib/components/audit/AuditRowCard.svelte';
 
   // Latency percentile lines — severity colours, like the LLM latency card.
@@ -61,7 +62,7 @@
   let auditError = $state('');
 
   const series = $derived<EdgeStatsSeries[]>(edgeStats?.edges ?? []);
-  const period = $derived(`${consoleScope.periodDays}d`);
+  const period = $derived(m.period_days({ days: consoleScope.periodDays }));
   const chartSeries = $derived<ChartSeries[]>(
     series.map((e, i) => ({ key: e.edge_name, label: e.edge_name, color: seriesColor(i), dashArray: seriesDash(i) })),
   );
@@ -90,6 +91,10 @@
   const lostTotal = $derived(lostEdges.reduce((sum, e) => sum + e.lost, 0));
   const heldEdges = $derived(auditLoss.filter((e) => e.held > 0));
   const heldTotal = $derived(heldEdges.reduce((sum, e) => sum + e.held, 0));
+
+  const recordsText = (n: number) => (n === 1 ? m.platform_records_one({ count: 1 }) : m.platform_records_other({ count: formatCount(n) }));
+  const requestsText = (n: number) => (n === 1 ? m.platform_requests_n_one({ count: 1 }) : m.platform_requests_n_other({ count: formatCount(n) }));
+  const edgesText = (n: number) => (n === 1 ? m.platform_edges_n_one({ count: 1 }) : m.platform_edges_n_other({ count: n }));
 
   // Response-cache occupancy per edge, from each edge's latest heartbeat. This
   // is process state — what the store is holding and what it gave up to hold it
@@ -132,6 +137,9 @@
       .filter((e) => e.entries > 0 || e.stores > 0),
   );
 
+  const partialLast = $derived(trailingIncomplete((series[0]?.buckets ?? []).map((b) => b.bucket_start), (edgeStats?.bucket_secs ?? 86_400) / 3600));
+  /** Over every edge, which all carry the same buckets. */
+  const perBucket = (k: 'requests' | 'errors') => (series[0]?.buckets ?? []).map((_, i) => series.reduce((n, e) => n + (e.buckets[i]?.[k] ?? 0), 0));
   // Window aggregates for the metric cards.
   const totalRequests = $derived(
     series.reduce((sum, e) => sum + e.buckets.reduce((s, b) => s + b.requests, 0), 0),
@@ -184,18 +192,18 @@
   // Idle proxies run well below 1% CPU; rounding to a whole percent makes
   // every Y-axis tick read "0%" even when the line is clearly rising.
   function formatPct(v: number): string {
-    if (v <= 0) return '0%';
-    if (v < 0.1) return `${v.toFixed(2)}%`;
-    if (v < 10) return `${v.toFixed(1)}%`;
-    return `${Math.round(v)}%`;
+    if (v <= 0) return formatPercent(0, 0);
+    if (v < 0.1) return formatPercent(v, 2);
+    if (v < 10) return formatPercent(v);
+    return formatPercent(v, 0);
   }
   // Proxy overhead is small (sub-ms to low-ms) — keep µs resolution so the
   // axis and metric card don't round everything to "0ms".
   function formatLatency(ms: number): string {
     if (ms <= 0) return '0';
-    if (ms < 1) return `${Math.round(ms * 1000)}µs`;
-    if (ms < 1000) return ms < 10 ? `${ms.toFixed(1)}ms` : `${Math.round(ms)}ms`;
-    return `${(ms / 1000).toFixed(1)}s`;
+    if (ms < 1) return withUnit(Math.round(ms * 1000), 'µs');
+    if (ms < 1000) return withUnit(formatDecimal(ms, ms < 10 ? 1 : 0), 'ms');
+    return withUnit(formatDecimal(ms / 1000, 1), 's');
   }
 
   const reads = new LatestRead();
@@ -236,7 +244,7 @@
     // Appliance disk is pulled live from the host daemon — but ONLY on the VM
     // appliance. Elsewhere the route 404s; gating on the appliance flag keeps a
     // 404 off the page (it would surface as a browser console error) and the
-    // Storage tile degrades to "Host service not running" exactly as before.
+    // Storage tile degrades to m.platform_no_host() exactly as before.
     if (page.data.user?.appliance) {
       const applianceRes = await adminApi.GET('/api/v1/admin/global/appliance/status');
       platformDisk = applianceRes.data?.disk ?? null;
@@ -261,15 +269,15 @@
     const counted = platformDisk.used_bytes + platformDisk.available_bytes;
     return counted > 0 ? (platformDisk.used_bytes * 100) / counted : undefined;
   });
-  const storageValue = $derived(storageUsedPct != null ? `${storageUsedPct.toFixed(0)}%` : '--');
+  const storageValue = $derived(storageUsedPct != null ? formatPercent(storageUsedPct, 0) : '--');
   const storageSubtitle = $derived.by(() => {
-    if (!platformDisk) return platformPressure ? 'Disk size unknown' : 'Host service not running';
+    if (!platformDisk) return platformPressure ? m.platform_disk_unknown() : m.platform_no_host();
     return `${formatBytes(platformDisk.used_bytes)} / ${formatBytes(platformDisk.total_bytes)}`;
   });
   const storageSubtitle2 = $derived.by(() => {
     switch (platformPressure?.level) {
-      case 'soft': return 'Soft pressure';
-      case 'hard': return 'Hard pressure';
+      case 'soft': return m.platform_pressure_soft();
+      case 'hard': return m.platform_pressure_hard();
       default: return undefined;
     }
   });
@@ -309,20 +317,20 @@
   });
   const memoryValue = $derived(
     memoryPressure?.pct != null
-      ? `${memoryPressure.pct.toFixed(0)}%`
+      ? formatPercent(memoryPressure.pct, 0)
       : memoryPressure
         ? formatBytes(memoryPressure.used)
         : '--',
   );
   const memorySubtitle = $derived.by(() => {
-    if (!memoryPressure) return !edgesLoaded ? undefined : edges.length === 0 ? 'No edges connected' : 'No limit reported';
-    if (memoryPressure.limit == null) return `${formatBytes(memoryPressure.used)} · no limit`;
+    if (!memoryPressure) return !edgesLoaded ? undefined : edges.length === 0 ? m.platform_no_edges() : m.platform_no_limit_reported();
+    if (memoryPressure.limit == null) return m.platform_used_no_limit({ used: formatBytes(memoryPressure.used) });
     return `${formatBytes(memoryPressure.used)} / ${formatBytes(memoryPressure.limit)}`;
   });
   const memorySubtitle2 = $derived.by(() => {
     if (memoryPressure?.pct == null) return undefined;
-    if (memoryPressure.pct >= 90) return 'Hard pressure';
-    if (memoryPressure.pct >= 75) return 'Soft pressure';
+    if (memoryPressure.pct >= 90) return m.platform_pressure_hard();
+    if (memoryPressure.pct >= 75) return m.platform_pressure_soft();
     return undefined;
   });
   const memoryColor = $derived.by(() => {
@@ -345,42 +353,42 @@
   const memoryChart = $derived.by(() => {
     const rows = chartData('avg_memory_mb');
     const top = Math.max(memLimitMb ?? 0, ...rows.flatMap((r) => series.map((e) => Number(r[e.edge_name]))));
-    if (top < 1024) return { rows, limit: memLimitMb, format: (v: number) => `${Math.round(v)} MB` };
+    if (top < 1024) return { rows, limit: memLimitMb, format: (v: number) => m.platform_mb({ n: formatDecimal(v, 0) }) };
     return {
       rows: rows.map((r): ChartRow => ({
         timestamp: r.timestamp,
         ...Object.fromEntries(series.map((e) => [e.edge_name, Number(r[e.edge_name]) / 1024])),
       })),
       limit: memLimitMb == null ? null : memLimitMb / 1024,
-      format: (v: number) => `${v.toFixed(v < 1 ? 2 : 1)} GB`,
+      format: (v: number) => m.platform_gb({ n: formatDecimal(v, v < 1 ? 2 : 1) }),
     };
   });
 </script>
 
 <DashboardScaffold
-  title="Platform Overview"
-  subtitle="Edge infrastructure — throughput, platform-induced latency, and resource usage"
+  title={m.platform_title()}
+  subtitle={m.platform_subtitle()}
 >
   {#if statsError}
     <div class="mb-6"><Callout severity="error" title={statsError} /></div>
   {/if}
   {#if leftMakerKeys > 0}
     <div class="mb-6">
-      <Callout severity="warning" title={`${leftMakerKeys} key${leftMakerKeys === 1 ? '' : 's'} of people who left still work${leftMakerKeys === 1 ? 's' : ''}`}>
-        <p>The person who made an Operator key saw its value. Rotate or revoke it.</p>
+      <Callout severity="warning" title={leftMakerKeys === 1 ? m.platform_left_keys_one() : m.platform_left_keys_other({ count: leftMakerKeys })}>
+        <p>{m.platform_left_keys_body()}</p>
         {#snippet action()}
-          <a href={thref(slug, '/users?status=maker_left')} class="text-sm hover:underline">Open the keys</a>
+          <a href={thref(slug, '/users?status=maker_left')} class="text-sm hover:underline">{m.platform_open_keys()}</a>
         {/snippet}
       </Callout>
     </div>
   {/if}
 
   <!-- Infrastructure metric cards -->
-  <MetricGrid class="mb-6">
+  <MetricGrid class="mb-4">
     <MetricCard
-      label="Edge Nodes"
+      label={m.nav_admin_edge_nodes()}
       value={edgesLoaded ? `${connectedEdges}/${edges.length}` : '--'}
-      subtitle="connected"
+      subtitle={m.platform_connected()}
       icon="edge"
       valueColor={edgeColor}
       href={thref(slug, '/admin/edge')}
@@ -388,35 +396,38 @@
       {loading}
     />
     <MetricCard
-      label="Requests"
+      label={m.common_requests()}
       value={edgeStats ? formatCount(totalRequests) : '--'}
       {period}
-      subtitle="every organisation, agent traffic included"
+      subtitle={m.platform_requests_scope()}
       icon="requests"
       trendValue={edgeStats ? totalRequests : undefined}
+      spark={{ values: perBucket('requests'), partialLast }}
       {loading}
     />
     <MetricCard
-      label="Platform Latency"
+      label={m.platform_latency()}
       period={period}
       value={p95LatencyMs != null ? formatLatency(p95LatencyMs) : '--'}
-      subtitle="P95 time added by the gateway"
+      subtitle={m.platform_latency_help()}
       icon="clock"
       trendValue={p95LatencyMs}
+      spark={{ values: (edgeStats?.overhead_buckets ?? []).map((o) => o?.p95_ms ?? null), partialLast }}
       {loading}
     />
     <MetricCard
-      label="Errors"
+      label={m.common_errors()}
       value={edgeStats ? formatCount(totalErrors) : '--'}
       {period}
-      subtitle={edgeStats ? `${formatShare(totalErrors, totalRequests)} of requests` : undefined}
+      subtitle={edgeStats ? m.platform_errors_share({ share: formatShare(totalErrors, totalRequests) }) : undefined}
       icon="errorCircle"
       valueColor={totalErrors > 0 ? 'var(--error)' : 'var(--text-primary)'}
       trendValue={edgeStats ? totalErrors : undefined}
+      spark={{ values: perBucket('errors'), partialLast, color: 'var(--error)' }}
       {loading}
     />
     <MetricCard
-      label="Memory now"
+      label={m.platform_memory_now()}
       value={memoryValue}
       subtitle={memorySubtitle}
       subtitle2={memorySubtitle2}
@@ -427,7 +438,7 @@
       {loading}
     />
     <MetricCard
-      label="Storage now"
+      label={m.platform_storage_now()}
       value={storageValue}
       subtitle={storageSubtitle}
       subtitle2={storageSubtitle2}
@@ -443,17 +454,15 @@
     <div class="mb-6" data-testid="audit-loss">
       <Callout
         severity="error"
-        title={`${formatCount(lostTotal)} audit record${lostTotal === 1 ? '' : 's'} lost on ${lostEdges.length} edge${lostEdges.length === 1 ? '' : 's'} this period`}
+        title={m.platform_lost_title({ records: recordsText(lostTotal), edges: edgesText(lostEdges.length) })}
       >
         <p>
-          These requests are missing from the audit trail. Dropped records found their audit channel full
-          (a request's record when the audit fail mode is open; an MCP server's event in either mode);
-          evicted records were pushed out of a full outbox before admin-api took them.
+          {m.platform_lost_body()}
         </p>
         <ul class="mt-2 flex flex-wrap gap-2">
           {#each lostEdges as edge (edge.name)}
             <li class="font-mono tabular-nums bg-(--error-bg) border border-(--error-border) rounded-md px-2 py-0.5">
-              {edge.name} · {formatCount(edge.dropped)} dropped · {formatCount(edge.evicted)} evicted
+              {m.platform_lost_edge({ edge: edge.name, dropped: formatCount(edge.dropped), evicted: formatCount(edge.evicted) })}
             </li>
           {/each}
         </ul>
@@ -465,11 +474,10 @@
     <div class="mb-6" data-testid="audit-held">
       <Callout
         severity="warning"
-        title={`${formatCount(heldTotal)} request${heldTotal === 1 ? '' : 's'} waited for audit room on ${heldEdges.length} edge${heldEdges.length === 1 ? '' : 's'} this period`}
+        title={m.platform_held_title({ requests: requestsText(heldTotal), edges: edgesText(heldEdges.length) })}
       >
         <p>
-          Nothing was lost: with the audit fail mode closed, a full audit channel slows requests until it
-          drains.
+          {m.platform_held_body()}
         </p>
         <ul class="mt-2 flex flex-wrap gap-2">
           {#each heldEdges as edge (edge.name)}
@@ -486,11 +494,10 @@
     <div class="mb-6">
       <Callout
         severity="warning"
-        title={`${formatCount(pendingTotal)} audit record${pendingTotal === 1 ? '' : 's'} buffered on ${pendingByEdge.length} edge${pendingByEdge.length === 1 ? '' : 's'}`}
+        title={m.platform_buffered_title({ records: recordsText(pendingTotal), edges: edgesText(pendingByEdge.length) })}
       >
         <p>
-          Edges drain on heartbeat once admin-api is reachable; a non-zero
-          backlog usually means a recent reconnect or backpressure.
+          {m.platform_buffered_body()}
         </p>
         <ul class="mt-2 flex flex-wrap gap-2">
           {#each pendingByEdge as edge (edge.name)}
@@ -506,9 +513,9 @@
   {/if}
 
   <!-- Operational time-series — side by side -->
-  <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+  <div class="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-4 gap-4 mb-4">
     <TimeSeriesChart
-      title="Requests"
+      title={m.common_requests()}
       {loading}
       rows={requestChart.rows}
       series={requestChart.series}
@@ -517,7 +524,7 @@
       unit="count"
     />
     <TimeSeriesChart
-      title="Platform Latency"
+      title={m.platform_latency()}
       {loading}
       rows={latencyRows}
       series={LATENCY_SERIES}
@@ -534,37 +541,37 @@
       bucketSecs={edgeStats?.bucket_secs}
     />
     <TimeSeriesChart
-      title="Memory"
+      title={m.platform_memory()}
       {loading}
       rows={memoryChart.rows}
       series={chartSeries}
       formatY={memoryChart.format}
       bucketSecs={edgeStats?.bucket_secs}
       yFloor={memoryChart.limit ?? 0}
-      references={memoryChart.limit == null ? [] : [{ value: memoryChart.limit, label: `Limit ${memoryChart.format(memoryChart.limit)}`, color: 'var(--warning-mark)' }]}
+      references={memoryChart.limit == null ? [] : [{ value: memoryChart.limit, label: m.platform_memory_limit({ value: memoryChart.format(memoryChart.limit) }), color: 'var(--warning-mark)' }]}
     />
   </div>
 
   <!-- Tenant load + platform events — side by side -->
-  <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
     <Panel
-      title="Top Tenants"
-      subtitle="By request volume, without each tenant's agent traffic"
+      title={m.platform_top_tenants()}
+      subtitle={m.platform_top_tenants_help()}
       flush
       {loading}
       error={tenantsError}
       empty={tenants.length === 0}
-      emptyMessage="No tenant traffic in the selected period."
-      action="Manage"
+      emptyMessage={m.platform_no_traffic()}
+      action={m.platform_manage()}
       actionHref={thref(slug, '/admin/tenants')}
     >
       {#snippet headerExtra()}<PeriodBadge {period} />{/snippet}
       <DataTable
         columns={[
-          { key: 'tenant', label: 'Tenant' },
-          { key: 'requests', label: 'Requests', numeric: true },
-          { key: 'errors', label: 'Errors', numeric: true },
-          { key: 'users', label: 'Active users', numeric: true },
+          { key: 'tenant', label: m.platform_tenant() },
+          { key: 'requests', label: m.common_requests(), numeric: true },
+          { key: 'errors', label: m.common_errors(), numeric: true },
+          { key: 'users', label: m.platform_active_users(), numeric: true },
         ]}
         items={tenants.slice(0, 8)}
         getKey={(t) => t.tenant_id}
@@ -575,7 +582,7 @@
           {:else if column === 'requests'}<span class="text-(--text-primary)">{formatCount(t.total_requests)}</span>
           {:else if column === 'errors'}
             <span class={t.total_requests > 0 && t.error_count / t.total_requests > 0.05 ? 'text-(--error)' : ''}>
-              {formatCount(t.error_count)}{#if t.error_count > 0} <span class="text-xs">({formatShare(t.error_count, t.total_requests)})</span>{/if}
+              {formatCount(t.error_count)}{#if t.error_count > 0}{" "}<span class="text-xs">({formatShare(t.error_count, t.total_requests)})</span>{/if}
             </span>
           {:else}{formatCount(t.active_users)}{/if}
         {/snippet}
@@ -583,21 +590,21 @@
     </Panel>
 
     <Panel
-      title="Response Cache"
-      subtitle="Per edge, from its latest heartbeat; ratios and evictions since it started"
+      title={m.settings_tab_cache()}
+      subtitle={m.platform_cache_help()}
       flush
       {loading}
       empty={cacheByEdge.length === 0}
-      emptyMessage="No edge is reporting cached responses."
+      emptyMessage={m.platform_cache_empty()}
     >
-      {#snippet headerExtra()}<PeriodBadge period="now" />{/snippet}
+      {#snippet headerExtra()}<PeriodBadge period={m.platform_now()} />{/snippet}
       <DataTable
         columns={[
-          { key: 'edge', label: 'Edge' },
-          { key: 'entries', label: 'Entries', numeric: true },
-          { key: 'used', label: 'Used', numeric: true },
-          { key: 'ratio', label: 'Hit ratio', numeric: true },
-          { key: 'evicted', label: 'Evicted', numeric: true },
+          { key: 'edge', label: m.platform_edge() },
+          { key: 'entries', label: m.platform_entries(), numeric: true },
+          { key: 'used', label: m.platform_used(), numeric: true },
+          { key: 'ratio', label: m.platform_hit_ratio(), numeric: true },
+          { key: 'evicted', label: m.platform_evicted(), numeric: true },
         ]}
         items={cacheByEdge}
         getKey={(e) => e.name}
@@ -609,36 +616,42 @@
               <span
                 class="ml-2 text-xs font-mono"
                 style="color: var(--warning);"
-                title="Indexed prompt vectors outnumber cached entries — vectors are outliving the answers they point at."
-              >{formatCount(e.leakedVectors)} orphan vectors</span>
+                title={m.platform_orphan_tip()}
+              >{m.platform_orphans({ count: formatCount(e.leakedVectors) })}</span>
             {/if}
           {:else if column === 'entries'}{formatCount(e.entries)}
           {:else if column === 'used'}
-            {formatBytes(e.bytes)}{#if e.pct != null}<span
+            {formatBytes(e.bytes)}{#if e.pct != null}{' '}<span
                 style="color: {e.pct >= 90 ? 'var(--error)' : e.pct >= 75 ? 'var(--warning)' : 'var(--text-tertiary)'}"
-              > · {e.pct.toFixed(0)}%</span>
+              >· {formatPercent(e.pct, 0)}</span>
               <span class="block mt-1 ml-auto w-24"><Meter percent={e.pct} color={e.pct >= 90 ? 'var(--error)' : e.pct >= 75 ? 'var(--warning)' : 'var(--accent)'} /></span>{/if}
           {:else if column === 'ratio'}
             <span
               title={e.hitRatio
-                ? `${formatCount(e.hitRatio.served)} served from the cache, ${formatCount(e.hitRatio.observed)} matched under observe (not served), ${formatCount(e.hitRatio.missed)} missed. ${formatCount(e.hitRatio.bypassed)} bypassed by the client are left out.`
-                : 'No request under a cache policy since this replica started.'}
-            >{e.hitRatio ? `${(e.hitRatio.ratio * 100).toFixed(0)}%` : '--'}</span>
+                ? m.platform_ratio_tip({
+                    served: formatCount(e.hitRatio.served),
+                    observed: formatCount(e.hitRatio.observed),
+                    missed: formatCount(e.hitRatio.missed),
+                    bypassed: formatCount(e.hitRatio.bypassed),
+                  })
+                : m.platform_ratio_none()}
+            >{e.hitRatio ? formatPercent(e.hitRatio.ratio * 100, 0) : '--'}</span>
           {:else}
-            <span title="Entries given up to make room. The live signal for a cache that is too small is the Used column.">{formatCount(e.evictions)}</span>
+            <span title={m.platform_evicted_tip()}>{formatCount(e.evictions)}</span>
           {/if}
         {/snippet}
       </DataTable>
     </Panel>
 
+    <div class="lg:col-span-2 min-w-0">
     <Panel
-      title="Recent Platform Events"
+      title={m.platform_events()}
       flush
       {loading}
       error={auditError}
       empty={events.length === 0}
-      emptyMessage="No pre-auth failures or platform events in the selected period."
-      action="View all"
+      emptyMessage={m.platform_events_empty()}
+      action={m.platform_view_all()}
       actionHref={thref(slug, '/audit')}
     >
       {#each events as row (row.request_id)}
@@ -649,5 +662,6 @@
         />
       {/each}
     </Panel>
+    </div>
   </div>
 </DashboardScaffold>

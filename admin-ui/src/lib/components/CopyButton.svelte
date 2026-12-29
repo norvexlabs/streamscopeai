@@ -19,7 +19,7 @@
 >
 	{#if copied}
 		<Icon name="check" size="sm" tone="success" />
-		Copied
+		{m.copy_done()}
 	{:else}
 		<Icon name="copy" size="sm" tone="neutral" />
 		{label}

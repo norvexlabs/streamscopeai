@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import Callout from '#lib/components/Callout.svelte';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import Switch from '#lib/components/forms/Switch.svelte';
@@ -10,6 +11,7 @@
   import ProfileDetailShell from '#lib/components/policy/ProfileDetailShell.svelte';
   import TransformProgramEditor from '#lib/components/policy/TransformProgramEditor.svelte';
   import { scopeColor, filterChipColor } from '#lib/colormaps/transforms.js';
+  import { transformScopeLabel } from '#lib/transformScopes.js';
   import type { PageProps } from './$types';
 
   let { params }: PageProps = $props();
@@ -85,7 +87,7 @@
       params: { path: { id: p.id } },
       body: { enabled: next },
     });
-    if (err) error = extractError(err, 'Failed to toggle program');
+    if (err) error = extractError(err, m.transform_toggle_failed());
     else programs = programs.map((prog) => (prog.id === p.id ? { ...prog, enabled: next } : prog));
   }
   async function removeProgram() {
@@ -95,7 +97,7 @@
     const { error: err } = await adminApi.DELETE('/api/v1/admin/transforms/programs/{id}', {
       params: { path: { id: p.id } },
     });
-    if (err) error = extractError(err, 'Failed to delete program');
+    if (err) error = extractError(err, m.transform_delete_failed());
     else await loadData();
   }
 </script>
@@ -110,12 +112,12 @@
       {const ownPhase = $derived(byPhase(own, phase))}
       <section class="mb-8">
         <div class="flex items-center justify-between mb-3">
-          <h2 class="text-sm font-semibold text-(--text-primary) capitalize">{phase} programs</h2>
-          <button onclick={() => openCreate(phase)} class="btn-primary px-3 py-1.5">+ Create {phase} program</button>
+          <h2 class="text-sm font-semibold text-(--text-primary)">{phase === 'request' ? m.transform_programs_request() : m.transform_programs_response()}</h2>
+          <button onclick={() => openCreate(phase)} class="btn-primary px-3 py-1.5">{phase === 'request' ? m.transform_add_request() : m.transform_add_response()}</button>
         </div>
 
         {#if ownPhase.length === 0}
-          <EmptyState title={`No ${phase} programs`} body={`Add a ${phase} program scoped to this profile.`} />
+          <EmptyState title={phase === 'request' ? m.transform_none_request() : m.transform_none_response()} body={phase === 'request' ? m.transform_none_request_body() : m.transform_none_response_body()} />
         {:else}
           <div class="card divide-y divide-(--border)">
             {#each ownPhase as p (p.id)}
@@ -123,18 +125,18 @@
                 <div class="min-w-0">
                   <div class="flex items-center gap-2.5">
                     <span class="font-medium text-(--text-primary) truncate">{p.name}</span>
-                    <TagBadge color={scopeColor(p.scope)} class="text-xs shrink-0">{p.scope}</TagBadge>
+                    <TagBadge color={scopeColor(p.scope)} class="text-xs shrink-0">{transformScopeLabel(p.scope)}</TagBadge>
                     <span class="text-xs text-(--text-secondary) font-mono shrink-0">p:{p.priority}</span>
-                    {#if p.match_mode === 'span'}<TagBadge color={scopeColor(p.scope)} class="text-xs">per-match</TagBadge>{/if}
-                    {#if p.model_filter}<TagBadge color={filterChipColor.models} class="text-xs">models: {p.model_filter}</TagBadge>{/if}
-                    {#if p.app_filter}<TagBadge color={filterChipColor.apps} class="text-xs">apps: {p.app_filter}</TagBadge>{/if}
+                    {#if p.match_mode === 'span'}<TagBadge color={scopeColor(p.scope)} class="text-xs">{m.transform_per_match()}</TagBadge>{/if}
+                    {#if p.model_filter}<TagBadge color={filterChipColor.models} class="text-xs">{m.transform_models_chip({ filter: p.model_filter })}</TagBadge>{/if}
+                    {#if p.app_filter}<TagBadge color={filterChipColor.apps} class="text-xs">{m.transform_apps_chip({ filter: p.app_filter })}</TagBadge>{/if}
                   </div>
                   {#if p.description}<p class="text-xs text-(--text-secondary) mt-1 line-clamp-2">{p.description}</p>{/if}
                 </div>
                 <div class="flex items-center gap-4 shrink-0">
-                  <Switch checked={p.enabled} label="Enable {p.name}" save={(next) => toggleProgram(p, next)} />
-                  <button onclick={() => openEdit(p)} class="text-(--accent) hover:underline text-sm">Edit</button>
-                  <button onclick={() => (confirmDelete = p)} class="text-(--error) hover:underline text-sm">Delete</button>
+                  <Switch checked={p.enabled} label={m.transform_enable({ name: p.name })} save={(next) => toggleProgram(p, next)} />
+                  <button onclick={() => openEdit(p)} class="text-(--accent) hover:underline text-sm">{m.common_edit()}</button>
+                  <button onclick={() => (confirmDelete = p)} class="text-(--error) hover:underline text-sm">{m.common_delete()}</button>
                 </div>
               </div>
             {/each}
@@ -144,14 +146,14 @@
         {#if isLayered}
           {const inh = $derived(byPhase(inherited, phase))}
           {#if inh.length > 0}
-            <p class="text-xs text-(--text-secondary) mt-4 mb-2">Inherited from the Default profile (also runs here — edit them on the Default profile):</p>
+            <p class="text-xs text-(--text-secondary) mt-4 mb-2">{m.transform_inherited()}</p>
             <div class="bg-(--bg-card)/50 rounded-xl border border-dashed border-(--border) divide-y divide-(--border)">
               {#each inh as p (p.id)}
                 <div class="flex items-center gap-2.5 px-5 py-2.5 text-(--text-secondary)">
                   <span class="text-sm truncate">{p.name}</span>
-                  <TagBadge color={scopeColor(p.scope)} class="text-xs shrink-0">{p.scope}</TagBadge>
+                  <TagBadge color={scopeColor(p.scope)} class="text-xs shrink-0">{transformScopeLabel(p.scope)}</TagBadge>
                   <span class="text-xs font-mono shrink-0">p:{p.priority}</span>
-                  {#if !p.enabled}<span class="text-xs">(disabled)</span>{/if}
+                  {#if !p.enabled}<span class="text-xs">{m.transform_disabled_note()}</span>{/if}
                 </div>
               {/each}
             </div>
@@ -174,9 +176,9 @@
 
 <ConfirmDialog
   open={confirmDelete !== null}
-  title="Delete program"
-  message={confirmDelete ? `Delete “${confirmDelete.name}”? Its script is removed and no longer runs.` : ''}
-  confirmLabel="Delete"
+  title={m.transform_delete_title()}
+  message={confirmDelete ? m.transform_delete_ask({ name: confirmDelete.name }) : ''}
+  confirmLabel={m.common_delete()}
   destructive
   onconfirm={removeProgram}
   oncancel={() => (confirmDelete = null)}

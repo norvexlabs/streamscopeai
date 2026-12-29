@@ -10,6 +10,7 @@
  *   const { data, error } = await adminApi.GET('/api/v1/admin/users');
  */
 import createClient from 'openapi-fetch';
+import { m } from './paraglide/messages.js';
 import type { paths } from './generated/api-types';
 import { toast } from './toast.svelte';
 import { networkErrorMiddleware } from './network-error';
@@ -81,8 +82,8 @@ adminApi.use({
       try {
         const body = await response.clone().json();
         if (body?.error?.code === 'read_only_account') {
-          toast.error('Read-only access', {
-            body: 'Your account cannot make changes. Ask an administrator for write access.',
+          toast.error(m.api_err_read_only_title(), {
+            body: m.api_err_read_only_body(),
             code: 'read_only_account',
           });
         }

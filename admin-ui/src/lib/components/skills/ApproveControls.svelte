@@ -3,6 +3,7 @@
   the profile, how its developers get it, and the button.
 -->
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { untrack } from 'svelte';
   import { profileLists } from '#lib/scope.svelte.js';
   import StatusChip from '#lib/components/StatusChip.svelte';
@@ -35,19 +36,19 @@
 </script>
 
 <div class="flex items-end gap-3 flex-wrap">
-  <FormField label="Profile" for="approve-profile">
+  <FormField label={m.common_profile()} for="approve-profile">
     <SelectInput id="approve-profile" bind:value={profileId} fluid={false}>
       {#each profileLists.skillsMcp as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
     </SelectInput>
   </FormField>
-  <FormField label="For its developers" for="approve-how">
+  <FormField label={m.skills_approve_for()} for="approve-how">
     <SelectInput id="approve-how" bind:value={() => how, (next) => (chosen = { profile: profileId, how: next })} fluid={false} disabled={availableOnly}>
-      <option value="available">Available: each one adds it</option>
-      <option value="installed">Installed for everyone</option>
+      <option value="available">{m.skills_approve_available()}</option>
+      <option value="installed">{m.skills_installed()}</option>
     </SelectInput>
   </FormField>
   {#if approvedIn.includes(profileId)}<StatusChip label={approvedLabel} icon="checkCircle" tone="success" />{/if}
   <button type="button" onclick={() => profile && onapprove(profile, how === 'installed')} disabled={disabled || !profile || approving} class="btn-primary">
-    {approving ? 'Approving…' : 'Approve'}
+    {approving ? m.skills_approving() : m.portal_consent_approve()}
   </button>
 </div>

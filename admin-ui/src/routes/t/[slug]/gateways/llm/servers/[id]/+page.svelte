@@ -1,15 +1,17 @@
 <script lang="ts">
   // One upstream server: its replica endpoints and which models each serves.
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
-  import { extractError, extractErrorCode, isOverridableUpstreamError, orphanedRoutes } from '#lib/api-helpers.js';
+  import { extractError, extractErrorCode, isOverridableUpstreamError, serverDeleteText } from '#lib/api-helpers.js';
   import { goto } from '$app/navigation';
   import { thref } from '#lib/tenant.js';
   import type { components } from '#lib/generated/api-types.js';
   import { useTabState } from '#lib/hooks.svelte.js';
   import { toast } from '#lib/toast.svelte.js';
-  import { formatDuration, formatTimeAgo } from '#lib/formatters.js';
-  import { ENDPOINT_STATUS, breakerTitle, endpointStatus, isOutOfRotation, moveEndpoint, removalSummary } from '#lib/endpoints.js';
+  import { formatDuration, formatNumber, formatTimeAgo } from '#lib/formatters.js';
+  import { ENDPOINT_STATUS, breakerTitle, endpointStatus, isOutOfRotation, keptReason, moveEndpoint, removalSummary } from '#lib/endpoints.js';
   import { DECISION_FORMAT, UPSTREAM_FORMATS, UPSTREAM_TRANSPORTS } from '#lib/constants.js';
   import { PROVIDER_DEFAULTS } from '#lib/generated/providers.js';
   import { providerSeeds } from '#lib/provider-seeds.js';
@@ -64,6 +66,9 @@
   type Preview = components['schemas']['EndpointDiscoveryPreview'];
   type Probe = components['schemas']['EngineProbeResponse'];
 
+  const endpointCount = (count: number) => (count === 1 ? m.llm_count_endpoints_one() : m.llm_count_endpoints_other({ count }));
+  const modelCount = (count: number) => (count === 1 ? m.llm_count_models_one() : m.llm_count_models_other({ count }));
+
   const id = $derived(params.id);
   const slug = $derived(params.slug);
 
@@ -84,7 +89,7 @@
   let loadGen = 0;
   async function load(serverId: string) {
     const gen = ++loadGen;
-    const [s, e, m] = await Promise.all([
+    const [s, e, served] = await Promise.all([
       adminApi.GET('/api/v1/admin/servers/{id}', { params: { path: { id: serverId } } }),
       adminApi.GET('/api/v1/admin/servers/{id}/endpoints', { params: { path: { id: serverId }, query: { limit: 500 } } }),
       adminApi.GET('/api/v1/admin/servers/{id}/membership', { params: { path: { id: serverId } } }),
@@ -92,15 +97,15 @@
     if (gen !== loadGen) return;
     loading = false;
     if (s.error || !s.data) {
-      loadError = extractError(s.error, 'Failed to load the server');
+      loadError = extractError(s.error, m.llm_server_load_failed());
       return;
     }
     loadError = '';
     server = s.data;
     endpoints = e.data?.items ?? [];
-    membership = m.data ?? null;
-    if (e.error) toast.error('Failed to load the endpoints', { body: extractError(e.error) });
-    if (m.error) toast.error('Failed to load the model membership', { body: extractError(m.error) });
+    membership = served.data ?? null;
+    if (e.error) toast.error(m.llm_server_load_endpoints_failed(), { body: extractError(e.error) });
+    if (served.error) toast.error(m.llm_server_load_membership_failed(), { body: extractError(served.error) });
   }
 
   $effect(() => {
@@ -235,11 +240,11 @@
     });
     savingSettings = false;
     if (error || !data) {
-      settingsError = extractError(error, 'Failed to save the server');
+      settingsError = extractError(error, m.llm_server_save_failed());
       settingsErrorCode = extractErrorCode(error);
       return;
     }
-    toast.success('Server saved');
+    toast.success(m.llm_server_saved());
     // Re-seed from the WRITE'S OWN ANSWER, so the next save's diff is taken
     // against what was stored rather than against what was typed, and the
     // credential box clears after a rotation. Not from the reload below: that
@@ -257,7 +262,7 @@
       body: { auto_sync_enabled: next, force: true },
     });
     if (error) {
-      toast.error('Failed to change auto-sync', { body: extractError(error) });
+      toast.error(m.llm_server_autosync_failed(), { body: extractError(error) });
       return false;
     }
     void load(id);
@@ -271,12 +276,13 @@
     const { data, error } = await adminApi.DELETE('/api/v1/admin/servers/{id}', { params: { path: { id } } });
     deleting = false;
     if (error) {
-      toast.error('Failed to delete the server', { body: extractError(error) });
+      toast.error(m.llm_server_delete_failed(), { body: extractError(error) });
       return;
     }
-    if (orphanedRoutes(data) > 0 && data?.message) toast.warning('Routes orphaned', data.message);
+    const left = serverDeleteText(data);
+    if (left.orphaned) toast.warning(m.llm_server_routes_orphaned(), left.text);
     // The answer names the keys a pass-through's server delete revoked.
-    else toast.success(data?.message ?? 'Server deleted.');
+    else toast.success(m.llm_server_deleted(), left.text);
     await goto(thref(slug, server?.byok ? '/gateways/llm?tab=passthrough' : '/gateways/llm?tab=upstream'));
   }
 
@@ -288,9 +294,9 @@
   let schedSeededId = $state('');
   let schedMode = $state<QosMode>('off');
   const QOS_MODES: { value: QosMode; label: string; description: string }[] = [
-    { value: 'off', label: 'Off', description: 'Every request goes straight to the engine, which serves them first come, first served. Classes change nothing. The right choice for a hosted provider, which queues on its own side.' },
-    { value: 'engine_priority', label: 'Engine priority only', description: "The gateway holds nothing; it sends each request's class to vLLM as its priority, and vLLM reorders its own waiting queue. No fairness between users, no wait limit, and nothing ever refused by the gateway." },
-    { value: 'gateway', label: 'Gateway-managed (recommended for self-hosted engines)', description: 'The gateway sends each engine only what it can run, holds the rest, and releases it most important class first — and, within a class, the user who has used the least first. A request that waits too long is refused with a retry hint.' },
+    { value: 'off', label: m.common_off(), description: m.llm_server_mode_off_text() },
+    { value: 'engine_priority', label: m.llm_server_mode_engine(), description: m.llm_server_mode_engine_text() },
+    { value: 'gateway', label: m.llm_server_mode_gateway(), description: m.llm_server_mode_gateway_text() },
   ];
   let schedPriority = $state(false);
   let schedMaxInFlight = $state<number | undefined>(undefined);
@@ -305,13 +311,13 @@
   /** The figure of a fixed target, in ms; kept while another mode is shown. */
   let schedItlTarget = $state<number | undefined>(undefined);
   const ITL_TARGET_MODES = [
-    { value: 'auto', label: 'Automatic', description: "Each engine is held to three times its own time per token at low load (one or two requests running), learned by every gateway replica as it goes, and learned again when the engine restarts. Until an engine has run at low load there is no target." },
-    { value: 'fixed', label: 'Fixed', description: 'The figure set below, for every engine of this server.' },
-    { value: 'off', label: 'Off', description: "No target: the limit grows as far as the engine's memory holds — the most work, each request slower, and the history of paused agent sessions evicted as more requests run." },
+    { value: 'auto', label: m.llm_server_itl_auto(), description: m.llm_server_itl_auto_text() },
+    { value: 'fixed', label: m.llm_server_itl_fixed(), description: m.llm_server_itl_fixed_text() },
+    { value: 'off', label: m.common_off(), description: m.llm_server_itl_off_text() },
   ];
   const CAPACITY_MODES = [
-    { value: 'learned', label: 'Learned from the engine', description: "Each gateway replica finds the limit on its own from the engine's /metrics (vLLM): it grows while the engine's memory has room, each running request counted at the size requests reach by their end, and is cut when the engine preempts or fills its cache." },
-    { value: 'fixed', label: 'Fixed', description: 'The limits set below, whatever the engine is doing.' },
+    { value: 'learned', label: m.llm_server_capacity_learned(), description: m.llm_server_capacity_learned_text() },
+    { value: 'fixed', label: m.llm_server_capacity_fixed(), description: m.llm_server_capacity_fixed_text() },
   ];
   let schedError = $state('');
   let savingSched = $state(false);
@@ -386,7 +392,7 @@
     // Refused here rather than bent into range: a 0 meant as "no target" must
     // not be saved as a 1 ms target that holds every engine at one request.
     if (learned && schedItlMode === 'fixed' && (schedItlTarget == null || schedItlTarget < 1 || schedItlTarget > 60000)) {
-      schedError = 'A fixed token latency target is between 1 and 60 000 ms; choose Off for no target.';
+      schedError = m.llm_server_itl_range();
       return;
     }
     schedError = '';
@@ -418,10 +424,10 @@
     });
     savingSched = false;
     if (error || !data) {
-      schedError = extractError(error, 'Failed to save the QoS settings');
+      schedError = extractError(error, m.llm_server_qos_save_failed());
       return;
     }
-    toast.success('QoS settings saved');
+    toast.success(m.llm_server_qos_saved());
     // Re-seed from the WRITE'S OWN ANSWER, never by re-arming the seeding
     // effect: that runs before the reload below lands, against the row read
     // before the save, and would show — and a second save write back — the
@@ -447,7 +453,7 @@
     });
     probing = false;
     if (error || !data) {
-      toast.error('Could not probe the engines', { body: extractError(error) });
+      toast.error(m.llm_server_probe_failed(), { body: extractError(error) });
       return;
     }
     probe = data;
@@ -459,16 +465,16 @@
   let relearning = $state(false);
   async function relearn() {
     relearning = true;
-    const { data, error } = await adminApi.POST('/api/v1/admin/servers/{id}/actions/relearn', {
+    const { error } = await adminApi.POST('/api/v1/admin/servers/{id}/actions/relearn', {
       params: { path: { id } },
     });
     relearning = false;
-    if (error || !data) {
-      toast.error('Could not relearn the engines', { body: extractError(error) });
+    if (error) {
+      toast.error(m.llm_server_relearn_failed(), { body: extractError(error) });
       return;
     }
     probe = null;
-    toast.success(data.message ?? 'The engines will be learned again');
+    toast.success(m.llm_server_relearn_done());
   }
 
   // --- Add endpoint ---------------------------------------------------------
@@ -504,7 +510,7 @@
     });
     previewing = false;
     if (error || !data) {
-      addError = extractError(error, 'Discovery failed');
+      addError = extractError(error, m.llm_endpoint_discovery_failed());
       if (extractErrorCode(error) === 'stored_secret_reentry_required') addNeedsKey = true;
       return;
     }
@@ -520,14 +526,14 @@
     });
     adding = false;
     if (error) {
-      addError = extractError(error, 'Failed to add the endpoint');
+      addError = extractError(error, m.llm_server_add_failed());
       if (extractErrorCode(error) === 'stored_secret_reentry_required') addNeedsKey = true;
       // A URL the check objected to can still be saved on purpose.
       if (isOverridableUpstreamError(extractErrorCode(error))) addForce = true;
       return;
     }
     addOpen = false;
-    toast.success('Endpoint added');
+    toast.success(m.llm_server_endpoint_added());
     await load(id);
   }
 
@@ -542,7 +548,7 @@
     });
     busyId = null;
     if (error) {
-      toast.error(enabled ? 'Failed to enable the endpoint' : 'Failed to disable the endpoint', { body: extractError(error) });
+      toast.error(enabled ? m.llm_server_enable_failed() : m.llm_server_disable_failed(), { body: extractError(error) });
       return;
     }
     await load(id);
@@ -558,7 +564,7 @@
     });
     busyId = null;
     if (error) {
-      toast.error('Failed to reorder the endpoints', { body: extractError(error) });
+      toast.error(m.llm_server_reorder_failed(), { body: extractError(error) });
       return;
     }
     await load(id);
@@ -609,7 +615,7 @@
     });
     saving = false;
     if (error) {
-      editError = extractError(error, 'Failed to save the endpoint');
+      editError = extractError(error, m.llm_server_endpoint_save_failed());
       // A URL the check objected to can still be saved on purpose.
       if (isOverridableUpstreamError(extractErrorCode(error))) editForce = true;
       if (extractErrorCode(error) === 'stored_secret_reentry_required') editNeedsKey = true;
@@ -628,7 +634,7 @@
     });
     busyId = null;
     if (error || !data) {
-      toast.error('Cannot remove the endpoint', { body: extractError(error) });
+      toast.error(m.llm_server_cannot_remove(), { body: extractError(error) });
       return;
     }
     removing = { endpoint: e, message: removalSummary(data, e.url) };
@@ -644,12 +650,12 @@
     });
     busyId = null;
     if (error || !data) {
-      toast.error('Failed to remove the endpoint', { body: extractError(error) });
+      toast.error(m.llm_server_remove_failed(), { body: extractError(error) });
       return;
     }
     toast.success(
-      'Endpoint removed',
-      data.retired_models.length ? `Retired: ${data.retired_models.join(', ')}` : undefined,
+      m.llm_server_endpoint_removed(),
+      data.retired_models.length ? m.llm_server_retired_models({ models: data.retired_models.join(', ') }) : undefined,
     );
     await load(id);
   }
@@ -662,17 +668,17 @@
   </div>
 {:else if loadError || !server}
   <div class="p-8">
-    <EmptyState title="Server not available" body={loadError || 'This server does not exist.'} />
+    <EmptyState title={m.llm_server_not_available()} body={loadError || m.llm_server_not_found()} />
   </div>
 {:else}
   {const srv = $derived(server)}
   <TabbedPage
     title={srv.name}
-    subtitle={`${srv.provider} · ${endpoints.length} endpoint${endpoints.length === 1 ? '' : 's'} · ${srv.model_count} model${srv.model_count === 1 ? '' : 's'}`}
+    subtitle={`${srv.provider} · ${endpointCount(endpoints.length)} · ${modelCount(srv.model_count)}`}
     tabs={[
-      { id: 'server', label: 'Server' },
-      { id: 'endpoints', label: 'Endpoints' },
-      { id: 'models', label: 'Models' },
+      { id: 'server', label: m.common_server() },
+      { id: 'endpoints', label: m.llm_server_endpoints() },
+      { id: 'models', label: m.common_models() },
       { id: 'scheduling', label: 'QoS' },
     ]}
     activeTab={tab.current}
@@ -682,10 +688,10 @@
       <!-- This page configures the server; its load, latency and scheduling
            live on its dashboard. -->
       <a href={thref(slug, `/dashboard/servers/${id}`)} class="text-sm text-(--accent) hover:text-(--accent-hover) inline-flex items-center gap-1" data-server-dashboard-link>
-        <Icon name="edge" size="sm" color="currentColor" /> View dashboard
+        <Icon name="edge" size="sm" color="currentColor" /> {m.llm_server_view_dashboard()}
       </a>
       <a href={thref(slug, '/gateways/llm')} class="text-sm text-(--accent) hover:text-(--accent-hover) inline-flex items-center gap-1">
-        <Icon name="arrowLeft" size="sm" color="currentColor" /> LLM gateway
+        <Icon name="arrowLeft" size="sm" color="currentColor" /> {m.llm_server_back_to_gateway()}
       </a>
     {/snippet}
 
@@ -697,25 +703,24 @@
              is the whole page's news, and which tab it is read from must not
              decide whether it is seen at all. -->
         <div class="mb-4">
-          <Callout severity="error" title="Every enabled endpoint is out of rotation">
-            A connected gateway's breaker is open for every enabled endpoint. Requests for this server's
-            models fail over to other route targets, or fail.
+          <Callout severity="error" title={m.llm_server_all_down()}>
+            {m.llm_server_all_down_text()}
           </Callout>
         </div>
       {/if}
       <MetricGrid class="mb-6" data-testid="server-health">
-        <MetricCard label="Endpoints healthy" value={`${healthyCount}/${endpoints.length}`} icon="reliability" subtitle="enabled, breaker closed" />
-        <MetricCard label="Breaker open" value={downCount} icon="errorCircle" iconTone={downCount > 0 ? 'error' : 'neutral'} subtitle="on a connected gateway" />
-        <MetricCard label="Models" value={srv.model_count} icon="cube" subtitle="fused across endpoints" />
+        <MetricCard label={m.llm_server_card_healthy()} value={`${healthyCount}/${endpoints.length}`} icon="reliability" subtitle={m.llm_server_card_healthy_sub()} />
+        <MetricCard label={m.llm_endpoint_breaker_open()} value={downCount} icon="errorCircle" iconTone={downCount > 0 ? 'error' : 'neutral'} subtitle={m.llm_server_card_open_sub()} />
+        <MetricCard label={m.common_models()} value={srv.model_count} icon="cube" subtitle={m.llm_server_card_models_sub()} />
         <!-- Value, colour and subtitle all read ONE answer, so the tile cannot
              contradict the panel below it. The icon is category identity and
              never moves; `valueColor` is the data-driven channel. -->
         <MetricCard
-          label="Last sync"
-          value={lastSync ? (lastSync.age ?? '--') : 'never'}
+          label={m.llm_server_last_sync()}
+          value={lastSync ? (lastSync.age ?? '--') : m.llm_server_never()}
           icon="refresh"
           valueColor={lastSync && !lastSync.ok ? 'var(--error-text)' : 'var(--text-primary)'}
-          subtitle={lastSync && !lastSync.ok ? 'last run failed' : srv.auto_sync_enabled ? 'auto-sync on' : 'auto-sync off'}
+          subtitle={lastSync && !lastSync.ok ? m.llm_server_last_run_failed() : srv.auto_sync_enabled ? m.llm_server_autosync_on() : m.llm_server_autosync_off()}
         />
       </MetricGrid>
     {/snippet}
@@ -728,20 +733,20 @@
               <ProviderIcon name={srv.provider} size="lg" className="text-(--text-secondary)" />
               <h3 class="text-sm font-semibold text-(--text-primary)">{providerLabel}</h3>
               {#if srv.byok}
-                <ByokBadge title="BYOK pass-through — keyless upstream; the client forwards its own credential." />
+                <ByokBadge title={m.llm_wizard_byok_badge()} />
               {:else if srv.has_credential}
-                <TagBadge color="teal" title="A credential is stored for this server">Credential set</TagBadge>
+                <TagBadge color="teal" title={m.llm_server_credential_set_title()}>{m.llm_server_credential_set()}</TagBadge>
               {:else}
-                <TagBadge color="amber" title="No credential is stored — requests go out unauthenticated">No credential</TagBadge>
+                <TagBadge color="amber" title={m.llm_server_no_credential_title()}>{m.llm_server_no_credential()}</TagBadge>
               {/if}
-              {#if !srv.enabled}<TagBadge color="neutral">Disabled</TagBadge>{/if}
+              {#if !srv.enabled}<TagBadge color="neutral">{m.common_disabled()}</TagBadge>{/if}
             </div>
 
-            <FormField label="Name" for="srv-name">
+            <FormField label={m.common_name()} for="srv-name">
               <TextInput id="srv-name" bind:value={form.name} disabled={savingSettings} />
             </FormField>
 
-            <FormField label="Provider" for="srv-provider">
+            <FormField label={m.common_provider()} for="srv-provider">
               <SelectInput id="srv-provider" value={form.provider} disabled={savingSettings} onchange={(e) => pickProvider((e.currentTarget as HTMLSelectElement).value)}>
                 {#each PROVIDER_DEFAULTS as p (p.value)}<option value={p.value}>{p.label}</option>{/each}
               </SelectInput>
@@ -750,53 +755,50 @@
             {#if addressIsEndpoints}
               <!-- Replicas make "the server's URL" meaningless: the addresses
                    are the endpoints, and the primary is simply the first. -->
-              <FormField label="Address">
+              <FormField label={m.common_address()}>
                 <div class="flex items-baseline gap-2 flex-wrap px-2.5 py-1.5 rounded-lg border border-(--border) bg-(--bg-primary)/50">
                   <span class="font-mono text-xs text-(--text-primary) break-all">{primaryUrl || '--'}</span>
-                  <TagBadge color="blue">Primary</TagBadge>
+                  <TagBadge color="blue">{m.llm_server_primary()}</TagBadge>
                   <button
                     onclick={() => (tab.current = 'endpoints')}
                     class="ml-auto text-xs font-medium text-(--accent) hover:text-(--accent-hover)"
                     data-testid="to-endpoints"
-                  >{endpoints.length} endpoint{endpoints.length === 1 ? '' : 's'} →</button>
+                  >{endpointCount(endpoints.length)} →</button>
                 </div>
               </FormField>
               {#if providerLeftAddressBehind}
-                <Callout severity="warning" title="The address still points at the old provider">
-                  This server answers at <span class="font-mono">{primaryUrl}</span>, which the provider
-                  change does not move — the addresses belong to the endpoints. Saving will send
-                  {providerLabel} requests there. Change it on the Endpoints tab, or add the new provider
-                  as its own server.
+                <Callout severity="warning" title={m.llm_server_old_address()}>
+                  {m.llm_server_old_address_text({ url: primaryUrl, provider: providerLabel })}
                 </Callout>
               {/if}
             {:else}
               <FormField
-                label="Address"
+                label={m.common_address()}
                 for="srv-url"
-                help="This server's single endpoint. A transport that owns its URL, or a keyless pass-through, has no replicas."
+                help={m.llm_server_address_help()}
               >
-                <TextInput id="srv-url" bind:value={form.upstream_url} mono disabled={savingSettings} placeholder={urlIsRequired ? 'e.g. http://vllm:8000' : 'provider default'} />
+                <TextInput id="srv-url" bind:value={form.upstream_url} mono disabled={savingSettings} placeholder={urlIsRequired ? m.llm_wizard_url_placeholder() : m.llm_server_provider_default()} />
               </FormField>
             {/if}
 
             {#if !srv.byok}
               <FormField
-                label={form.transport === 'azure_openai_entra' ? 'Entra credential' : 'API key'}
+                label={form.transport === 'azure_openai_entra' ? m.llm_wizard_entra_credential() : m.common_api_key()}
                 for="srv-key"
-                help="Write-only. Leave empty to keep the stored credential; type a new one to rotate it."
+                help={m.llm_server_key_help()}
               >
-                <TextInput id="srv-key" bind:value={form.api_key} type="password" disabled={savingSettings} placeholder="Leave empty to keep the current one" />
+                <TextInput id="srv-key" bind:value={form.api_key} type="password" disabled={savingSettings} placeholder={m.llm_server_key_placeholder()} />
               </FormField>
             {/if}
 
-            <FormField label="Transport" for="srv-transport">
+            <FormField label={m.common_transport()} for="srv-transport">
               <SelectInput id="srv-transport" value={form.transport} disabled={savingSettings} onchange={(e) => pickTransport((e.currentTarget as HTMLSelectElement).value)}>
                 {#each UPSTREAM_TRANSPORTS as t (t.value)}<option value={t.value} disabled={!srv.byok && transportPassThroughOnly(t.value)}>{t.label}</option>{/each}
               </SelectInput>
               <TransportHelp transport={form.transport} />
             </FormField>
 
-            <FormField label="Upstream protocol" for="srv-format" help={form.upstream_api_format === DECISION_FORMAT ? 'It answers questions about a text with probabilities. Clients call it at /v1/systemone; no chat request reaches it.' : 'The wire this server speaks natively. The gateway translates every client protocol onto it.'}>
+            <FormField label={m.llm_wizard_protocol()} for="srv-format" help={form.upstream_api_format === DECISION_FORMAT ? m.llm_wizard_protocol_decision_help() : m.llm_wizard_protocol_help()}>
               <SelectInput id="srv-format" bind:value={form.upstream_api_format} disabled={savingSettings}>
                 {#each UPSTREAM_FORMATS as f (f.value)}<option value={f.value}>{f.label}</option>{/each}
               </SelectInput>
@@ -804,9 +806,9 @@
 
             {#if !ownsUrl && form.upstream_api_format !== DECISION_FORMAT}
               <FormField
-                label="Chat endpoint path"
+                label={m.llm_wizard_chat_path()}
                 for="srv-path"
-                help="Appended to the address for OpenAI-compatible chat requests. Blank uses the provider default (usually /v1/chat/completions)."
+                help={m.llm_server_chat_path_help()}
               >
                 <TextInput id="srv-path" bind:value={form.chat_endpoint_path} mono disabled={savingSettings} placeholder="/v1/chat/completions" />
               </FormField>
@@ -816,7 +818,7 @@
               <UpstreamWriteError
                 message={settingsError}
                 code={settingsErrorCode}
-                retryLabel="Save anyway"
+                retryLabel={m.llm_server_save_anyway()}
                 busy={savingSettings}
                 onretry={() => saveSettings({ force: true })}
               />
@@ -827,53 +829,47 @@
               disabled={savingSettings || !settingsDirty || !form.name.trim() || addressMissing}
               data-testid="save-server"
               class="btn-primary py-1.5"
-            >{savingSettings ? 'Saving…' : settingsDirty ? 'Save server' : 'Saved'}</button>
+            >{savingSettings ? m.common_saving() : settingsDirty ? m.llm_server_save() : m.common_saved()}</button>
           </div>
 
           <div class="card p-5 space-y-3">
-            <h3 class="text-sm font-semibold text-(--text-primary)">Model discovery</h3>
+            <h3 class="text-sm font-semibold text-(--text-primary)">{m.llm_server_discovery()}</h3>
             {#if srv.byok}
-              <p class="text-xs text-(--text-secondary)">A keyless pass-through has no credential to ask with, so its models are never discovered.</p>
+              <p class="text-xs text-(--text-secondary)">{m.llm_server_discovery_byok()}</p>
             {:else if !discoverable}
               <p class="text-xs text-(--text-secondary)">
                 {#if !providerPublishesModelList(srv.provider)}
-                  {savedProviderLabel} serves no model list the gateway can read.
+                  {m.llm_server_no_list_provider({ provider: savedProviderLabel })}
                 {:else}
-                  A {UPSTREAM_TRANSPORTS.find((t) => t.value === srv.transport)?.label ?? srv.transport} endpoint
-                  serves no model list the gateway can read.
+                  {m.llm_server_no_list_transport({ transport: UPSTREAM_TRANSPORTS.find((t) => t.value === srv.transport)?.label ?? srv.transport })}
                 {/if}
-                Add this server's models by name on the LLM gateway page.
+                {m.llm_server_add_by_name()}
               </p>
             {:else}
               <ToggleSetting
-                label="Auto-sync models"
-                description="Periodically re-discover this server's models and keep a same-named mirror downstream in sync. Off makes it a manual server — no discovery, and you build the downstream yourself."
+                label={m.llm_server_autosync()}
+                description={m.llm_server_autosync_help()}
                 bind:value={autoSync}
                 save={saveAutoSync}
               />
               {#if lastSync && !lastSync.ok}
-                <Callout severity="error" title="The last discovery run failed">
-                  {lastSync.detail}. This server serves whatever models it already had; nothing new was
-                  imported. Fix the cause and run a sync from the LLM gateway page.
+                <Callout severity="error" title={m.llm_server_discovery_failed()}>
+                  {m.llm_server_discovery_failed_text({ detail: lastSync.detail })}
                 </Callout>
               {/if}
               <p class="text-xs text-(--text-secondary)" data-testid="server-last-sync">
-                Last run: {lastSync ? lastSync.label : 'never'}.
-                Review or force a run from the LLM gateway page.
+                {m.llm_server_last_run({ when: lastSync ? lastSync.label : m.llm_server_never() })}
               </p>
             {/if}
           </div>
 
           {#if !srv.is_builtin}
           <div class="card p-5 space-y-3">
-            <h3 class="text-sm font-semibold text-(--text-primary)">Delete this server</h3>
+            <h3 class="text-sm font-semibold text-(--text-primary)">{m.llm_server_delete_title()}</h3>
             <p class="text-xs text-(--text-secondary)">
-              Removes the server, its {endpoints.length} endpoint{endpoints.length === 1 ? '' : 's'} and its
-              {srv.model_count} model{srv.model_count === 1 ? '' : 's'}. Downstream routes pointing at them are
-              left orphaned and have to be cleaned up.
+              {m.llm_server_delete_text({ endpoints: endpointCount(endpoints.length), models: modelCount(srv.model_count) })}
               {#if srv.byok}
-                It is a pass-through: its provider, its model overrides and its workspace grants go with it,
-                and every key bound to it is revoked.
+                {m.llm_server_delete_byok()}
               {/if}
             </p>
             <button
@@ -881,31 +877,31 @@
               disabled={deleting}
               data-testid="delete-server"
               class="px-4 py-1.5 text-sm font-medium rounded-lg border border-(--error-border) text-(--error-text) hover:bg-(--error)/10 transition-colors disabled:opacity-50"
-            >{deleting ? 'Deleting…' : 'Delete server'}</button>
+            >{deleting ? m.common_deleting() : m.llm_server_delete()}</button>
           </div>
           {/if}
         </div>
       {:else if active === 'endpoints'}
         <div class="space-y-4">
         {#if missingReports > 0}
-          <Callout severity="warning" title="An endpoint answered “model not found”">
-            An endpoint refused a model it was expected to serve; those requests moved to another endpoint. The next discovery answer from that endpoint settles what it serves.
+          <Callout severity="warning" title={m.llm_server_model_missing()}>
+            {m.llm_server_model_missing_text()}
           </Callout>
         {/if}
         {#if assumedEndpoints.length > 0}
-          <Callout severity="info" title="{assumedEndpoints.length} endpoint{assumedEndpoints.length === 1 ? ' has' : 's have'} not listed its models">
-            Until discovery answers from an endpoint, it is assumed to serve every model of this server. Replicas that serve different models need endpoints that answer the model list.
+          <Callout severity="info" title={assumedEndpoints.length === 1 ? m.llm_server_not_listed_one() : m.llm_server_not_listed_other({ count: assumedEndpoints.length })}>
+            {m.llm_server_not_listed_text()}
           </Callout>
         {/if}
         <div class="card overflow-hidden">
           <div class="px-5 py-3 flex items-center gap-3 border-b border-(--border)">
-            <h3 class="text-sm font-semibold text-(--text-primary)">Endpoints</h3>
-            <HelpTooltip body="Replicas of one engine behind this server, sharing its credential and protocol. A conversation stays on one replica; it moves only when that replica fails or its breaker is open." />
+            <h3 class="text-sm font-semibold text-(--text-primary)">{m.llm_server_endpoints()}</h3>
+            <HelpTooltip body={m.llm_server_endpoints_help()} />
             {#if canReplicate}
-              <button onclick={openAdd} class="ml-auto text-xs font-medium text-(--accent) hover:text-(--accent-hover)" data-testid="add-endpoint">+ Add endpoint</button>
+              <button onclick={openAdd} class="ml-auto text-xs font-medium text-(--accent) hover:text-(--accent-hover)" data-testid="add-endpoint">{m.llm_server_add_endpoint_plus()}</button>
             {:else}
               <span class="ml-auto text-xs text-(--text-secondary)">
-                {srv.byok ? 'A pass-through server has one endpoint.' : 'Only a server on the default transport has replicas.'}
+                {srv.byok ? m.llm_server_one_endpoint_byok() : m.llm_server_one_endpoint_transport()}
               </span>
             {/if}
           </div>
@@ -913,13 +909,13 @@
             <table class="w-full text-sm">
               <thead>
                 <tr class="border-b border-(--border) bg-(--bg-primary)/50">
-                  <th class="px-4 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Order</th>
-                  <th class="px-4 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Status</th>
+                  <th class="px-4 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_server_col_order()}</th>
+                  <th class="px-4 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_status()}</th>
                   <th class="px-4 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">URL</th>
-                  <th class="px-4 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Weight</th>
-                  <th class="px-4 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Models</th>
-                  <th class="px-4 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Last discovery</th>
-                  <th class="px-4 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Actions</th>
+                  <th class="px-4 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_server_weight()}</th>
+                  <th class="px-4 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_models()}</th>
+                  <th class="px-4 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_server_col_last_discovery()}</th>
+                  <th class="px-4 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_actions()}</th>
                 </tr>
               </thead>
               <tbody>
@@ -927,8 +923,8 @@
                   {const status = $derived(endpointStatus(e))}
                   <tr class="border-b border-(--border)" data-endpoint-row={e.url}>
                     <td class="px-4 py-2 whitespace-nowrap">
-                      <button onclick={() => move(e, -1)} disabled={i === 0 || busyId !== null} aria-label="Move up" class="disabled:opacity-30"><Icon name="chevronUp" size="sm" tone="neutral" /></button>
-                      <button onclick={() => move(e, 1)} disabled={i === endpoints.length - 1 || busyId !== null} aria-label="Move down" class="disabled:opacity-30"><Icon name="chevronDown" size="sm" tone="neutral" /></button>
+                      <button onclick={() => move(e, -1)} disabled={i === 0 || busyId !== null} aria-label={m.llm_server_move_up()} class="disabled:opacity-30"><Icon name="chevronUp" size="sm" tone="neutral" /></button>
+                      <button onclick={() => move(e, 1)} disabled={i === endpoints.length - 1 || busyId !== null} aria-label={m.llm_server_move_down()} class="disabled:opacity-30"><Icon name="chevronDown" size="sm" tone="neutral" /></button>
                     </td>
                     <td class="px-4 py-2">
                       <StatusChip
@@ -937,7 +933,9 @@
                         title={isOutOfRotation(status)
                           ? breakerTitle(e.health, formatTimeAgo(e.health.down_since))
                           : status === 'engine_silent'
-                            ? `A gateway reading this engine's metrics no longer hears it (${e.health.silent_gateways} gateway${e.health.silent_gateways === 1 ? '' : 's'}) — restarting, or unreachable. It stays in rotation until requests to it get no answer.`
+                            ? e.health.silent_gateways === 1
+                              ? m.llm_server_silent_one()
+                              : m.llm_server_silent_other({ count: e.health.silent_gateways })
                             : status === 'discovery_failed'
                               ? (e.last_discovery?.reason ?? undefined)
                               : undefined}
@@ -946,27 +944,29 @@
                     <td class="px-4 py-2">
                       <Copyable value={e.url} />
                       {#if e.primary}
-                        <TagBadge color="blue" class="ml-1" title="The first enabled endpoint: its URL is the server's URL">Primary</TagBadge>
+                        <TagBadge color="blue" class="ml-1" title={m.llm_server_primary_title()}>{m.llm_server_primary()}</TagBadge>
                       {/if}
                     </td>
                     <td class="px-4 py-2 text-right font-mono text-xs">{e.weight}</td>
                     <td class="px-4 py-2 text-xs text-(--text-secondary)">
                       {#if e.membership === 'assumed'}
-                        <span title="Discovery has not answered from this endpoint; it is assumed to serve every model of the server">all (assumed)</span>
+                        <span title={m.llm_server_assumed_title()}>{m.llm_server_assumed()}</span>
                       {:else}
-                        {e.model_count} listed
+                        {m.llm_server_listed({ count: e.model_count })}
                       {/if}
                       {#if e.mismatched_models > 0}
-                        <TagBadge color="amber" class="ml-1" title="Answered “model not found” since its last discovery">{e.mismatched_models} missing</TagBadge>
+                        <TagBadge color="amber" class="ml-1" title={m.llm_server_missing_title()}>{m.llm_server_missing({ count: e.mismatched_models })}</TagBadge>
                       {/if}
                     </td>
                     <td class="px-4 py-2 text-xs text-(--text-secondary)">
                       {#if e.last_discovery_at}
                         {formatTimeAgo(e.last_discovery_at)} ·
                         {#if e.last_discovery?.ok}
-                          {e.last_discovery.listed ?? 0} listed{#if e.last_discovery.kept} (omitted ones kept: {e.last_discovery.kept.replaceAll('_', ' ')}){/if}
+                          {e.last_discovery.kept
+                            ? m.llm_server_listed_kept({ count: e.last_discovery.listed ?? 0, reason: keptReason(e.last_discovery.kept) })
+                            : m.llm_server_listed({ count: e.last_discovery.listed ?? 0 })}
                         {:else}
-                          <span class="text-(--warning-text)">{e.last_discovery?.reason ?? 'no answer'}</span>
+                          <span class="text-(--warning-text)">{e.last_discovery?.reason ?? m.llm_server_no_answer_lower()}</span>
                         {/if}
                       {:else}
                         --
@@ -974,10 +974,10 @@
                     </td>
                     <td class="px-4 py-2 text-right whitespace-nowrap">
                       <div class="flex items-center justify-end gap-3">
-                        <button onclick={() => setEnabled(e, !e.enabled)} disabled={busyId !== null} class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) disabled:opacity-50">{e.enabled ? 'Disable' : 'Enable'}</button>
+                        <button onclick={() => setEnabled(e, !e.enabled)} disabled={busyId !== null} class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) disabled:opacity-50">{e.enabled ? m.common_disable() : m.common_enable()}</button>
                         {#if canReplicate}
-                          <button onclick={() => openEdit(e)} disabled={busyId !== null} class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) disabled:opacity-50">Edit</button>
-                          <button onclick={() => askRemove(e)} disabled={busyId !== null || endpoints.length === 1} class="text-xs font-medium text-(--error) disabled:opacity-50">Remove</button>
+                          <button onclick={() => openEdit(e)} disabled={busyId !== null} class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) disabled:opacity-50">{m.common_edit()}</button>
+                          <button onclick={() => askRemove(e)} disabled={busyId !== null || endpoints.length === 1} class="text-xs font-medium text-(--error) disabled:opacity-50">{m.common_remove()}</button>
                         {/if}
                       </div>
                     </td>
@@ -991,15 +991,15 @@
       {:else if active === 'models'}
         <div class="space-y-4">
           {#if mismatchedModels.length > 0}
-            <Callout severity="warning" title="Replicas disagree about {mismatchedModels.length} model{mismatchedModels.length === 1 ? '' : 's'}">
-              Endpoints report different context windows or serve different weights under one name ({mismatchedModels.map((m) => m.upstream_model).join(', ')}). The smallest window is advertised; check the replicas run the same model.
+            <Callout severity="warning" title={mismatchedModels.length === 1 ? m.llm_server_disagree_one() : m.llm_server_disagree_other({ count: mismatchedModels.length })}>
+              {m.llm_server_disagree_text({ models: mismatchedModels.map((m) => m.upstream_model).join(', ') })}
             </Callout>
           {/if}
           <div class="card overflow-hidden">
             {#if membership && membership.models.length > 0}
               <MembershipMatrix {membership} />
             {:else}
-              <EmptyState title="No models yet" body="Sync the server, or add its models by hand on the LLM gateway page." compact />
+              <EmptyState title={m.llm_server_no_models()} body={m.llm_server_no_models_text()} compact />
             {/if}
           </div>
         </div>
@@ -1009,35 +1009,29 @@
         <fieldset class="space-y-4 max-w-3xl min-w-0" disabled={savingSched} data-qos-tab>
           <div class="card p-5 space-y-4">
             <div>
-              <h3 class="text-sm font-semibold text-(--text-primary)">Under load</h3>
+              <h3 class="text-sm font-semibold text-(--text-primary)">{m.llm_server_under_load()}</h3>
               <p class="text-xs text-(--text-secondary) mt-1">
-                What happens to requests when this server's engines are full. Priority classes
-                (Settings → Priority) only change anything here while requests wait.
+                {m.llm_server_under_load_text()}
               </p>
               <p class="text-xs text-(--text-tertiary) mt-2">
-                Terms: an <strong>engine</strong> is one inference process (a vLLM instance); an
-                <strong>endpoint</strong> is the URL of one engine; this <strong>server</strong> groups
-                the endpoints that share a credential; the <strong>gateway</strong> is Streamscope,
-                which may run as several replicas.
+                <RichText text={m.llm_server_terms()} />
               </p>
             </div>
-            <ScopePicker label="Mode" options={QOS_MODES} bind:value={schedMode} />
+            <ScopePicker label={m.common_mode()} options={QOS_MODES} bind:value={schedMode} />
 
             {#if schedMode === 'engine_priority'}
-              <Callout severity="warning" title="Start the engine for it">
-                Every engine must run with <span class="font-mono">--scheduling-policy priority</span>;
-                otherwise vLLM ignores the priority. vLLM only reorders what is still waiting — it never
-                interrupts a request already running.
+              <Callout severity="warning" title={m.llm_server_start_engine()}>
+                <RichText text={m.llm_server_start_engine_text()} />
               </Callout>
             {:else if schedMode === 'gateway'}
-              <ScopePicker label="In-flight limit" options={CAPACITY_MODES} bind:value={schedCapacity} />
+              <ScopePicker label={m.llm_server_in_flight_limit()} options={CAPACITY_MODES} bind:value={schedCapacity} />
               {#if learned}
-                <ScopePicker label="Token latency target" options={ITL_TARGET_MODES} bind:value={schedItlMode} />
+                <ScopePicker label={m.llm_qos_adaptive_latency_bound()} options={ITL_TARGET_MODES} bind:value={schedItlMode} />
                 {#if schedItlMode === 'fixed'}
                   <FormField
-                    label="Target"
+                    label={m.llm_server_itl_target()}
                     for="sched-itl-target"
-                    help="The engine's time between two output tokens of a request, in milliseconds. While it is above this, the limit does not grow, and it steps down while it stays above it: fewer requests run, and each generates faster. Needs the engine to publish its time between tokens (vLLM does); without it the target does nothing."
+                    help={m.llm_server_itl_target_help()}
                   >
                     <NumberInput id="sched-itl-target" bind:value={schedItlTarget} min={1} max={60000} step={1} placeholder="ms" />
                   </FormField>
@@ -1045,97 +1039,79 @@
                 {#if schedItlMode === 'auto'}
                 <p class="text-xs text-(--text-secondary)" data-qos-auto-itl>
                   {#if autoItlTarget != null}
-                    The automatic target is <strong>{formatDuration(autoItlTarget)}</strong> now (the slowest engine's; each
-                    engine is held to its own). A target keeps paused agent sessions' history cached and turns fast.
+                    <RichText text={m.llm_server_itl_auto_now({ target: formatDuration(autoItlTarget) })} />
                   {:else}
-                    The automatic target is still learning: some gateway replica has not yet seen an engine run one or two
-                    requests long enough to learn its time per token (since the engine, or that replica, last started), and
-                    an engine that does not publish its time between tokens (vLLM does) never teaches one. A replica still
-                    learning holds nothing.
+                    {m.llm_server_itl_auto_learning()}
                   {/if}
                 </p>
                 {/if}
                 <FormField
-                  label="Ceiling per engine (optional)"
+                  label={m.llm_server_ceiling()}
                   for="sched-inflight"
-                  help="The learned limit never goes above this. While an engine's metrics are not heard, the last learned limit applies, within this ceiling; an engine never heard is held only to the ceiling. Empty: no ceiling. Counted by each gateway replica."
+                  help={m.llm_server_ceiling_help()}
                 >
-                  <NumberInput id="sched-inflight" bind:value={schedMaxInFlight} min={1} placeholder="no ceiling" />
+                  <NumberInput id="sched-inflight" bind:value={schedMaxInFlight} min={1} placeholder={m.llm_server_no_ceiling()} />
                 </FormField>
               {:else}
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <FormField
-                  label="Requests in flight per engine"
+                  label={m.llm_server_in_flight_per_engine()}
                   for="sched-inflight"
                   help={gatewayReplicas && gatewayReplicas > 1 && schedMaxInFlight
-                    ? `Counted by each gateway replica: ${gatewayReplicas} are connected, so an engine can receive up to ${gatewayReplicas * schedMaxInFlight}. Divide the engine's capacity by the replicas, or rely on the engine queue bound, which every replica reads.`
-                    : "Start from what the engine sustains (the probe's suggestion); vLLM's --max-num-seqs is a cap, not a capacity. Counted by each gateway replica."}
+                    ? m.llm_server_in_flight_help_replicas({ replicas: gatewayReplicas, total: gatewayReplicas * schedMaxInFlight })
+                    : m.llm_server_in_flight_help()}
                 >
-                  <NumberInput id="sched-inflight" bind:value={schedMaxInFlight} min={1} placeholder="no limit" />
+                  <NumberInput id="sched-inflight" bind:value={schedMaxInFlight} min={1} placeholder={m.llm_server_no_limit()} />
                 </FormField>
                 <FormField
-                  label="Engine queue allowed"
+                  label={m.llm_server_engine_queue_allowed()}
                   for="sched-waiting"
-                  help="How many requests may wait inside the engine before the gateway stops sending more. 0 keeps every wait at the gateway, where priority applies. Read from the engine's /metrics, shared by every gateway replica."
+                  help={m.llm_server_engine_queue_help()}
                 >
-                  <NumberInput id="sched-waiting" bind:value={schedWaiting} min={0} placeholder="not read" />
+                  <NumberInput id="sched-waiting" bind:value={schedWaiting} min={0} placeholder={m.llm_server_not_read()} />
                 </FormField>
               </div>
               {#if probeEnginesDiffer}
                 <!-- One server-wide value would hold the bigger engine to the
                      smaller one's batch: suggest per endpoint instead. -->
                 <p class="text-xs text-(--text-secondary)" data-qos-engines-differ>
-                  The engines are not alike: they ran {probeSuggestions.map((p) => p.observed_peak_running).join(', ')} at once
-                  while queueing. Set a limit per endpoint below — each has its own suggestion — and keep this value as the
-                  default for any endpoint without one.
+                  {m.llm_server_engines_differ({ counts: probeSuggestions.map((p) => p.observed_peak_running).join(', ') })}
                 </p>
               {:else if probe?.suggested_max_in_flight}
                 <p class="text-xs text-(--text-secondary)">
-                  The engine that queues first ran {probe.observed_peak_running} at once while queueing; split across
-                  {probe.gateway_replicas} gateway replica{probe.gateway_replicas === 1 ? '' : 's'}, suggest
-                  <strong>{probe.suggested_max_in_flight}</strong> per replica.
-                  <button class="ml-1 text-(--accent) hover:underline" onclick={() => (schedMaxInFlight = probe?.suggested_max_in_flight ?? undefined)} data-qos-use-suggestion>Use it</button>
+                  <RichText
+                    text={probe.gateway_replicas === 1
+                      ? m.llm_server_suggestion_one({ running: probe.observed_peak_running ?? '--', suggested: probe.suggested_max_in_flight })
+                      : m.llm_server_suggestion_other({ running: probe.observed_peak_running ?? '--', replicas: probe.gateway_replicas, suggested: probe.suggested_max_in_flight })}
+                  />
+                  <button class="ml-1 text-(--accent) hover:underline" onclick={() => (schedMaxInFlight = probe?.suggested_max_in_flight ?? undefined)} data-qos-use-suggestion>{m.llm_server_use_it()}</button>
                 </p>
               {/if}
               {/if}
               <label class="flex items-start gap-2 text-sm text-(--text-primary)">
                 <input type="checkbox" bind:checked={schedPriority} class="mt-1" data-qos-engine-priority />
                 <span>
-                  The engines run with <span class="font-mono">--scheduling-policy priority</span> — also send
-                  each request's class as its vLLM priority
-                  <span class="block text-xs text-(--text-secondary)">Orders the few requests the engine itself holds. Leave off for an engine started without it.</span>
+                  <RichText text={m.llm_server_send_priority()} />
+                  <span class="block text-xs text-(--text-secondary)">{m.llm_server_send_priority_help()}</span>
                 </span>
               </label>
             {/if}
             {#if isVllm && schedMode !== 'off'}
-              <Callout severity="info" title="vLLM engine settings">
+              <Callout severity="info" title={m.llm_server_vllm_settings()}>
                 <ul class="list-disc pl-4 space-y-1.5" data-qos-vllm-settings>
                   <li>
-                    <span class="font-mono">--max-num-seqs</span>: make sure it never limits the engine — set it to about
-                    the KV cache size (vLLM logs <em>GPU KV cache size: N tokens</em> at start-up) divided by the
-                    smallest request you serve (prompt + answer, in tokens), and not far above: vLLM sizes some
-                    per-request buffers by it. A cap that binds keeps requests waiting inside the engine, out of the
-                    gateway's priority order.
+                    <RichText text={m.llm_server_vllm_num_seqs()} strongClass="font-normal italic" />
                   </li>
                   <li>
-                    <span class="font-mono">--max-num-batched-tokens</span>: the engine's token budget per step (vLLM
-                    logs the value it chose at start-up). If the engine queues requests while its cache has room, this
-                    budget is usually why: long prompts use it all. Higher: waiting requests start sooner, but running
-                    requests generate more slowly while long prompts are computed, so a token-latency target lets fewer
-                    requests run. Lower: the reverse. The best value depends on the GPU, the model and the prompts;
-                    change it only after measuring your own load.
+                    <RichText text={m.llm_server_vllm_batched_tokens()} />
                   </li>
                   <li>
-                    <span class="font-mono">--kv-offloading-size</span> (optional, suggested): a CPU KV cache tier
-                    improves agent workloads — conversations evicted from GPU memory while an agent pauses are reloaded
-                    from RAM instead of recomputed. It helps most with long conversations, little with short ones, and
-                    uses the host RAM you give it.
+                    <RichText text={m.llm_server_vllm_kv_offload()} />
                   </li>
                   {#if schedMode === 'gateway'}
                     <!-- Engine-priority mode has its own warning for it, above. -->
                     <li>
-                      <span class="font-mono">--scheduling-policy priority</span>: needed to send each request's class
-                      as its vLLM priority (the option above) — without it vLLM ignores the priority.
+                      <RichText text={m.llm_server_vllm_scheduling()} />
                     </li>
                   {/if}
                 </ul>
@@ -1145,38 +1121,38 @@
 
           <div class="card p-5 space-y-4">
             <ToggleSetting
-              label="Read engine metrics"
+              label={m.llm_server_read_metrics()}
               description={metricsForced
                 ? learned
-                  ? "Required while the in-flight limit is learned: it follows the engine's /metrics."
-                  : "Required while an engine queue is allowed: that bound is read from the engine's /metrics."
-                : "Each gateway replica reads every endpoint's /metrics every few seconds — queue, running requests, KV cache, throughput — for the server dashboard. On by default for vLLM."}
+                  ? m.llm_server_read_metrics_learned()
+                  : m.llm_server_read_metrics_queue()
+                : m.llm_server_read_metrics_help()}
               value={schedEngineMetrics || metricsForced}
               disabled={metricsForced}
               onValueChange={(v) => (schedEngineMetrics = v)}
             />
             <div class="flex items-center gap-3">
-              <button onclick={runProbe} disabled={probing} class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm font-medium rounded-lg disabled:opacity-50" data-qos-probe>
-                {probing ? 'Probing…' : 'Probe engines'}
+              <button onclick={runProbe} disabled={probing} class="shrink-0 px-3 py-1.5 bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm font-medium rounded-lg disabled:opacity-50" data-qos-probe>
+                {probing ? m.llm_server_probing() : m.llm_server_probe()}
               </button>
-              <span class="text-xs text-(--text-secondary)">Asks every endpoint for its metrics now, as the gateways do. Nothing is saved.</span>
+              <span class="text-xs text-(--text-secondary)">{m.llm_server_probe_help()}</span>
             </div>
             <div class="flex items-center gap-3">
-              <button onclick={relearn} disabled={relearning} class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm font-medium rounded-lg disabled:opacity-50" data-qos-relearn>
-                {relearning ? 'Relearning…' : 'Relearn engines'}
+              <button onclick={relearn} disabled={relearning} class="shrink-0 px-3 py-1.5 bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm font-medium rounded-lg disabled:opacity-50" data-qos-relearn>
+                {relearning ? m.llm_server_relearning() : m.llm_server_relearn()}
               </button>
-              <span class="text-xs text-(--text-secondary)">After the engines change model or settings: the gateways forget the limits they learned, and the queueing peaks are read from now on. Changing an endpoint's URL does the same for it; the history is kept.</span>
+              <span class="text-xs text-(--text-secondary)">{m.llm_server_relearn_help()}</span>
             </div>
             {#if probe}
               <div class="overflow-x-auto">
                 <table class="w-full text-sm" data-qos-probe-result>
                   <thead>
                     <tr class="border-b border-(--border) text-xs text-(--text-secondary) uppercase tracking-wider">
-                      <th class="px-3 py-2 text-left font-medium">Endpoint</th>
-                      <th class="px-3 py-2 text-left font-medium">Metrics</th>
-                      <th class="px-3 py-2 text-right font-medium">Waiting</th>
-                      <th class="px-3 py-2 text-right font-medium">Running</th>
-                      <th class="px-3 py-2 text-right font-medium">KV cache</th>
+                      <th class="px-3 py-2 text-left font-medium">{m.llm_server_col_endpoint()}</th>
+                      <th class="px-3 py-2 text-left font-medium">{m.llm_server_col_metrics()}</th>
+                      <th class="px-3 py-2 text-right font-medium">{m.llm_server_col_waiting()}</th>
+                      <th class="px-3 py-2 text-right font-medium">{m.llm_server_col_running()}</th>
+                      <th class="px-3 py-2 text-right font-medium">{m.llm_server_col_kv_cache()}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1185,15 +1161,17 @@
                         <td class="px-3 py-2"><Copyable value={p.metrics_url} /></td>
                         <td class="px-3 py-2 text-xs">
                           {#if p.answered}
-                            <span class="text-(--success-text)">vLLM answering</span>
+                            <span class="text-(--success-text)">{m.llm_server_vllm_answering()}</span>
                           {:else}
-                            <span class="text-(--warning-text)">{p.reason}{p.credential_presented ? ' (credential presented)' : ''}</span>
+                            <span class="text-(--warning-text)">{p.credential_presented ? m.llm_server_credential_presented({ reason: p.reason ?? '' }) : p.reason}</span>
                           {/if}
                         </td>
                         <td class="px-3 py-2 text-right font-mono">{p.waiting ?? '--'}</td>
                         <td class="px-3 py-2 text-right font-mono">{p.running ?? '--'}</td>
                         <td class="px-3 py-2 text-right font-mono text-xs">
-                          {p.kv_usage != null ? formatShare(p.kv_usage, 1) : '--'}{p.kv_capacity_tokens ? ` of ${p.kv_capacity_tokens.toLocaleString()} tokens` : ''}
+                          {p.kv_capacity_tokens
+                            ? m.llm_server_kv_share({ share: p.kv_usage != null ? formatShare(p.kv_usage, 1) : '--', tokens: formatNumber(p.kv_capacity_tokens) })
+                            : p.kv_usage != null ? formatShare(p.kv_usage, 1) : '--'}
                         </td>
                       </tr>
                     {/each}
@@ -1204,17 +1182,15 @@
           </div>
 
           {#if schedMode !== 'gateway' && endpointOverrides.length > 0}
-            <Callout severity="warning" title="Endpoints with limits of their own">
-              {endpointOverrides.length} endpoint{endpointOverrides.length === 1 ? ' has' : 's have'} limits of
-              {endpointOverrides.length === 1 ? 'its' : 'their'} own (disabled ones included), which gate whatever this
-              server says. Saving this mode clears them.
+            <Callout severity="warning" title={m.llm_server_own_limits()}>
+              {endpointOverrides.length === 1 ? m.llm_server_own_limits_one() : m.llm_server_own_limits_other({ count: endpointOverrides.length })}
             </Callout>
           {/if}
           {#if schedMode === 'gateway' && (endpoints.length > 1 || endpointOverrides.length > 0 || probeEnginesDiffer)}
             <div class="card p-5 space-y-3">
               <div>
-                <h3 class="text-sm font-semibold text-(--text-primary)">Per endpoint</h3>
-                <p class="text-xs text-(--text-secondary) mt-1">Replicas are not always identical machines: an endpoint may override the server's limits.</p>
+                <h3 class="text-sm font-semibold text-(--text-primary)">{m.llm_server_per_endpoint()}</h3>
+                <p class="text-xs text-(--text-secondary) mt-1">{m.llm_server_per_endpoint_text()}</p>
               </div>
               <table class="w-full text-sm" data-qos-endpoint-overrides>
                 <tbody>
@@ -1223,17 +1199,19 @@
                     <tr class="border-b border-(--border) last:border-0">
                       <td class="py-2 pr-3"><span class="font-mono text-xs">{e.url}</span></td>
                       <td class="py-2 px-3 text-xs text-(--text-secondary)">
-                        In flight {e.max_in_flight ?? `${server?.max_in_flight ?? 'no limit'} (server)`} ·
-                        engine queue {e.waiting_threshold ?? `${server?.waiting_threshold ?? 'not read'} (server)`}
+                        {m.llm_server_own_values({
+                          in_flight: e.max_in_flight ?? m.llm_server_server_value({ value: server?.max_in_flight ?? m.llm_server_no_limit() }),
+                          queue: e.waiting_threshold ?? m.llm_server_server_value({ value: server?.waiting_threshold ?? m.llm_server_not_read() }),
+                        })}
                         {#if own != null && own !== (e.max_in_flight ?? server?.max_in_flight)}
                           <span class="block mt-0.5" data-qos-endpoint-suggestion>
-                            Suggested {own} per gateway for this engine
-                            <button class="ml-1 text-(--accent) hover:underline" onclick={() => openEdit(e, own)}>Use it</button>
+                            {m.llm_server_suggested({ count: own })}
+                            <button class="ml-1 text-(--accent) hover:underline" onclick={() => openEdit(e, own)}>{m.llm_server_use_it()}</button>
                           </span>
                         {/if}
                       </td>
                       <td class="py-2 pl-3 text-right">
-                        <button onclick={() => openEdit(e)} class="text-xs font-medium text-(--accent) hover:text-(--accent-hover)">Edit</button>
+                        <button onclick={() => openEdit(e)} class="text-xs font-medium text-(--accent) hover:text-(--accent-hover)">{m.common_edit()}</button>
                       </td>
                     </tr>
                   {/each}
@@ -1249,7 +1227,7 @@
             class="btn-primary px-3 py-1.5"
             data-testid="save-scheduling"
           >
-            {savingSched ? 'Saving…' : 'Save QoS settings'}
+            {savingSched ? m.common_saving() : m.llm_server_qos_save()}
           </button>
         </fieldset>
       {/if}
@@ -1257,87 +1235,87 @@
   </TabbedPage>
 {/if}
 
-<Modal open={addOpen} title="Add endpoint" onclose={() => (addOpen = false)} maxWidth="max-w-lg">
+<Modal open={addOpen} title={m.llm_server_add_endpoint()} onclose={() => (addOpen = false)} maxWidth="max-w-lg">
   <div class="space-y-4">
     <FormField label="URL" for="endpoint-url">
       <TextInput id="endpoint-url" bind:value={addUrl} oninput={() => (addForce = false)} placeholder="http://vllm-2:8000" mono />
     </FormField>
     {#if addNeedsKey}
-      <FormField label="Server API key" for="endpoint-key" help="This host is new to the server. Its key is sent there only if you enter it again.">
+      <FormField label={m.llm_server_server_key()} for="endpoint-key" help={m.llm_server_server_key_help()}>
         <TextInput id="endpoint-key" type="password" bind:value={addKey} />
       </FormField>
     {/if}
-    <FormField label="Weight" for="endpoint-weight" help="Relative share of new conversations. Give a larger GPU a larger weight.">
+    <FormField label={m.llm_server_weight()} for="endpoint-weight" help={m.llm_server_weight_help()}>
       <NumberInput id="endpoint-weight" bind:value={addWeight} min={1} max={1000} />
     </FormField>
     <button onclick={discover} disabled={previewing || !addUrl.trim()} class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) disabled:opacity-50">
-      {previewing ? 'Asking…' : 'Discover — preview what it serves'}
+      {previewing ? m.llm_server_asking() : m.llm_server_discover()}
     </button>
     {#if preview}
       {#if preview.answered}
         <div class="text-xs text-(--text-secondary) space-y-1" data-testid="discover-preview">
-          <p>Lists {preview.models.length} model{preview.models.length === 1 ? '' : 's'}:</p>
+          <p>{preview.models.length === 1 ? m.llm_server_lists_one() : m.llm_server_lists_other({ count: preview.models.length })}</p>
           <ul class="pl-4 list-disc">
-            {#each preview.models as m, i (i)}
-              <li><span class="font-mono">{m.upstream_model}</span> — {m.status === 'new' ? 'new, will be added' : 'matches'}</li>
+            {#each preview.models as model, i (i)}
+              <li><span class="font-mono">{model.upstream_model}</span> — {model.status === 'new' ? m.llm_server_status_new() : m.llm_server_status_matches()}</li>
             {/each}
           </ul>
           {#if preview.not_listed.length > 0}
-            <p>Does not list: <span class="font-mono">{preview.not_listed.join(', ')}</span> — those stay on the other endpoints.</p>
+            <p>{m.llm_server_does_not_list()} <span class="font-mono">{preview.not_listed.join(', ')}</span> — {m.llm_server_stay_on_others()}</p>
           {/if}
         </div>
       {:else}
-        <Callout severity="info" title="Could not list models">
-          {preview.reason ?? 'No answer'}. Saved anyway, it is assumed to serve every model of this server.
+        <Callout severity="info" title={m.llm_server_cannot_list()}>
+          {m.llm_server_cannot_list_text({ reason: preview.reason ?? m.llm_server_no_answer() })}
         </Callout>
       {/if}
     {/if}
     <FormError message={addError} />
   </div>
   {#snippet footer()}
-    <button onclick={() => (addOpen = false)} class="px-4 py-2 text-sm text-(--text-secondary)">Cancel</button>
+    <button onclick={() => (addOpen = false)} class="px-4 py-2 text-sm text-(--text-secondary)">{m.common_cancel()}</button>
     <button onclick={saveAdd} disabled={adding || !addUrl.trim()} class="btn-primary">
-      {adding ? 'Adding…' : addForce ? 'Save anyway' : 'Add endpoint'}
+      {adding ? m.llm_server_adding() : addForce ? m.llm_server_save_anyway() : m.llm_server_add_endpoint()}
     </button>
   {/snippet}
 </Modal>
 
-<Modal open={editing !== null} title="Edit endpoint" onclose={() => (editing = null)} maxWidth="max-w-lg">
+<Modal open={editing !== null} title={m.llm_server_edit_endpoint()} onclose={() => (editing = null)} maxWidth="max-w-lg">
   <div class="space-y-4">
-    <FormField label="URL" for="edit-endpoint-url" help="A new URL starts the endpoint over: it is assumed to serve every model until discovery answers from the new host.">
+    <FormField label="URL" for="edit-endpoint-url" help={m.llm_server_edit_url_help()}>
       <TextInput id="edit-endpoint-url" bind:value={editUrl} oninput={() => (editForce = false)} mono />
     </FormField>
     {#if editNeedsKey}
-      <FormField label="Server API key" for="edit-endpoint-key" help="This host is new to the server. Its key is sent there only if you enter it again.">
+      <FormField label={m.llm_server_server_key()} for="edit-endpoint-key" help={m.llm_server_server_key_help()}>
         <TextInput id="edit-endpoint-key" type="password" bind:value={editKey} />
       </FormField>
     {/if}
-    <FormField label="Weight" for="edit-endpoint-weight">
+    <FormField label={m.llm_server_weight()} for="edit-endpoint-weight">
       <NumberInput id="edit-endpoint-weight" bind:value={editWeight} min={1} max={1000} />
     </FormField>
     <div class="grid grid-cols-2 gap-3">
-      <FormField label="Requests in flight" for="edit-endpoint-inflight" help="Empty: the server's value.">
-        <NumberInput id="edit-endpoint-inflight" bind:value={editMaxInFlight} min={1} placeholder={server?.max_in_flight != null ? `${server.max_in_flight} (server)` : 'server value'} />
+      <FormField label={m.llm_server_requests_in_flight()} for="edit-endpoint-inflight" help={m.llm_server_empty_server_value()}>
+        <NumberInput id="edit-endpoint-inflight" bind:value={editMaxInFlight} min={1} placeholder={server?.max_in_flight != null ? m.llm_server_server_value({ value: server.max_in_flight }) : m.llm_server_server_value_empty()} />
       </FormField>
-      <FormField label="Engine queue allowed" for="edit-endpoint-waiting" help="Empty: the server's value.">
-        <NumberInput id="edit-endpoint-waiting" bind:value={editWaiting} min={0} placeholder={server?.waiting_threshold != null ? `${server.waiting_threshold} (server)` : 'server value'} />
+      <FormField label={m.llm_server_engine_queue_allowed()} for="edit-endpoint-waiting" help={m.llm_server_empty_server_value()}>
+        <NumberInput id="edit-endpoint-waiting" bind:value={editWaiting} min={0} placeholder={server?.waiting_threshold != null ? m.llm_server_server_value({ value: server.waiting_threshold }) : m.llm_server_server_value_empty()} />
       </FormField>
     </div>
     <FormError message={editError} />
   </div>
   {#snippet footer()}
-    <button onclick={() => (editing = null)} class="px-4 py-2 text-sm text-(--text-secondary)">Cancel</button>
+    <button onclick={() => (editing = null)} class="px-4 py-2 text-sm text-(--text-secondary)">{m.common_cancel()}</button>
     <button onclick={saveEdit} disabled={saving || !editUrl.trim()} class="btn-primary">
-      {saving ? 'Saving…' : editForce ? 'Save anyway' : 'Save'}
+      {saving ? m.common_saving() : editForce ? m.llm_server_save_anyway() : m.common_save()}
     </button>
   {/snippet}
 </Modal>
 
 <ConfirmDialog
   open={removing !== null}
-  title="Remove endpoint"
+  title={m.llm_server_remove_endpoint()}
   message={removing?.message ?? ''}
-  confirmLabel="Remove"
+  confirmLabel={m.common_remove()}
   destructive
   onconfirm={confirmRemove}
   oncancel={() => (removing = null)}
@@ -1345,9 +1323,12 @@
 
 <ConfirmDialog
   open={deleteOpen}
-  title="Delete server"
-  message={`Delete ${server?.name ?? 'this server'} with its ${endpoints.length} endpoint${endpoints.length === 1 ? '' : 's'} and ${server?.model_count ?? 0} model${server?.model_count === 1 ? '' : 's'}? Downstream routes pointing at them are left orphaned.${server?.byok ? ' It is a pass-through: its provider, its model overrides and its workspace grants go with it, and every key bound to it is revoked.' : ''}`}
-  confirmLabel="Delete"
+  title={m.llm_server_delete()}
+  message={[
+    m.llm_server_delete_confirm({ name: server?.name ?? '--', endpoints: endpointCount(endpoints.length), models: modelCount(server?.model_count ?? 0) }),
+    server?.byok ? m.llm_server_delete_byok() : '',
+  ].filter(Boolean).join(' ')}
+  confirmLabel={m.common_delete()}
   destructive
   onconfirm={deleteServer}
   oncancel={() => (deleteOpen = false)}

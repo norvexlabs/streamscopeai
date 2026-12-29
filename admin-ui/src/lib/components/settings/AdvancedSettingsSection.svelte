@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
+  import RichText from '#lib/components/RichText.svelte';
   import Copyable from '#lib/components/Copyable.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
   import SaveBar from '#lib/components/forms/SaveBar.svelte';
@@ -51,11 +53,11 @@
       body: { overrides },
     });
     if (error) {
-      toast.error('Failed to save the overrides', { body: extractError(error), code: extractErrorCode(error) ?? undefined });
+      toast.error(m.settings_rt_save_failed(), { body: extractError(error), code: extractErrorCode(error) ?? undefined });
     } else if (data) {
       cfg = data;
       draft.savedChanges(sent, snapshot(data));
-      toast.success('Overrides saved — restart affected edges to apply.');
+      toast.success(m.settings_rt_saved());
     }
     saving = false;
   }
@@ -95,7 +97,7 @@
     cfg ? byCategory(cfg.catalog.filter((s) => s.group === 'secret')) : [],
   );
 
-  // Representative edge for the "Effective" column — first edge that has
+  // Representative edge for the m.settings_rt_effective() column — first edge that has
   // reported a runtime block. The per-edge strip below shows all of them.
   let repEdge = $derived(
     cfg?.edges.find((e) => Object.keys(e.effective).length > 0) ?? cfg?.edges[0] ?? null,
@@ -111,11 +113,9 @@
   <div
     class="p-4 rounded-lg bg-(--info-bg) border border-(--info-border) text-(--info-text) text-sm"
   >
-    <p class="font-semibold mb-1">Deploy-time settings</p>
+    <p class="font-semibold mb-1">{m.settings_rt_deploy()}</p>
     <p>
-      These are process environment settings. Edits to edge values are pushed to every edge node
-      but take effect only after the edge process <strong>restarts</strong> — they do not apply
-      live like the other Settings tabs.
+      <RichText text={m.settings_rt_deploy_help()} />
     </p>
   </div>
 
@@ -123,9 +123,9 @@
   {#if cfg}
     <!-- Per-edge status -->
     <section>
-      <h3 class="text-lg font-semibold text-(--text-primary) mb-3">Edge nodes</h3>
+      <h3 class="text-lg font-semibold text-(--text-primary) mb-3">{m.settings_rt_edges()}</h3>
       {#if cfg.edges.length === 0}
-        <EmptyState title="No edge nodes" body="No proxy has connected yet." />
+        <EmptyState title={m.settings_rt_no_edges()} body={m.settings_rt_no_edges_body()} />
       {:else}
         <div class="flex flex-wrap gap-3">
           {#each cfg.edges as edge (edge.node_id)}
@@ -134,11 +134,11 @@
             >
               <span class="font-medium text-(--text-primary) text-sm">{edge.node_name}</span>
               <TagBadge color={edge.connected ? 'teal' : 'neutral'}>
-                {edge.connected ? 'connected' : 'offline'}
+                {edge.connected ? m.settings_rt_connected() : m.settings_rt_offline()}
               </TagBadge>
               {#if edge.restart_pending.length > 0}
                 <TagBadge color="amber">
-                  {edge.restart_pending.length} restart pending
+                  {m.settings_rt_pending_count({ count: edge.restart_pending.length })}
                 </TagBadge>
               {/if}
             </div>
@@ -150,10 +150,9 @@
     <!-- Edge runtime config — editable -->
     <section>
       <div class="mb-4">
-        <h3 class="text-lg font-semibold text-(--text-primary)">Edge runtime config</h3>
+        <h3 class="text-lg font-semibold text-(--text-primary)">{m.settings_rt_edge_config()}</h3>
         <p class="text-xs text-(--text-secondary) mt-0.5">
-          Core + proxy settings. An empty override falls back to the edge's environment variable,
-          then the compiled default.
+          {m.settings_rt_edge_config_help()}
         </p>
       </div>
 
@@ -161,18 +160,15 @@
         <!-- Trusted CAs — multi-line PEM, its own panel (not a table row). -->
         <div class="card p-4 mb-4">
           <div class="flex items-center gap-2 mb-1.5">
-            <h4 class="text-sm font-semibold text-(--text-primary)">Trusted CAs</h4>
+            <h4 class="text-sm font-semibold text-(--text-primary)">{m.settings_rt_cas()}</h4>
             {#if pendingTokens.has(CA_TOKEN)}
-              <TagBadge color="amber" title="A restart is needed to apply this on the edge">
-                restart pending
+              <TagBadge color="amber" title={m.settings_rt_ca_pending_tip()}>
+                {m.settings_rt_pending()}
               </TagBadge>
             {/if}
           </div>
           <p class="text-xs text-(--text-secondary) mb-3">
-            PEM CA bundle trusted for all outbound HTTPS — upstream providers, the liveness probe,
-            and model discovery — on top of the system roots. Paste one or more
-            <span class="font-mono">-----BEGIN CERTIFICATE-----</span> blocks. Adding/validating a
-            server picks this up immediately; proxy traffic applies it on the edge's next restart.
+            <RichText text={m.settings_rt_cas_help()} />
           </p>
           <textarea
             bind:value={draft.value[CA_TOKEN]}
@@ -188,12 +184,12 @@
         <table class="w-full text-sm">
           <thead>
             <tr class="border-b border-(--border) text-(--text-tertiary) text-xs uppercase tracking-wider">
-              <th class="text-left font-medium px-4 py-2.5">Token</th>
+              <th class="text-left font-medium px-4 py-2.5">{m.settings_rt_variable()}</th>
               <th class="text-left font-medium px-4 py-2.5 w-40">
-                Effective{repEdge ? ` · ${repEdge.node_name}` : ''}
+                {repEdge ? m.settings_rt_effective_on({ node: repEdge.node_name }) : m.settings_rt_effective()}
               </th>
-              <th class="text-left font-medium px-4 py-2.5 w-44">Override</th>
-              <th class="text-left font-medium px-4 py-2.5">Description</th>
+              <th class="text-left font-medium px-4 py-2.5 w-44">{m.settings_rt_override()}</th>
+              <th class="text-left font-medium px-4 py-2.5">{m.common_description()}</th>
             </tr>
           </thead>
           <tbody>
@@ -209,8 +205,8 @@
                     <Copyable value={s.token} />
                     {#if pendingTokens.has(s.token)}
                       <span class="ml-2 align-middle">
-                        <TagBadge color="amber" title="A restart is needed to apply this override">
-                          restart pending
+                        <TagBadge color="amber" title={m.settings_rt_pending_tip()}>
+                          {m.settings_rt_pending()}
                         </TagBadge>
                       </span>
                     {/if}
@@ -224,16 +220,16 @@
                       type="text"
                       inputmode={s.kind === 'integer' ? 'numeric' : 'text'}
                       bind:value={draft.value[s.token]}
-                      placeholder={s.default || '(default)'}
+                      placeholder={s.default || m.common_default_suffix()}
                       class="w-full px-2 py-1 bg-(--bg-primary) border border-(--border) rounded-sm text-(--text-primary) text-xs font-mono focus:outline-hidden focus:border-(--accent) transition-colors"
                     />
                     {:else}
-                    <span class="text-xs text-(--text-tertiary)">Environment only</span>
+                    <span class="text-xs text-(--text-tertiary)">{m.settings_rt_env_only()}</span>
                     {/if}
                   </td>
                   <td class="px-4 py-2.5 align-top text-xs text-(--text-secondary)">
                     {s.description}
-                    <span class="text-(--text-tertiary)">Default: <span class="font-mono">{s.default || '--'}</span></span>
+                    <span class="text-(--text-tertiary)">{m.settings_rt_default()} <span class="font-mono">{s.default || '--'}</span></span>
                   </td>
                 </tr>
               {/each}
@@ -245,17 +241,17 @@
 
     <!-- Admin API — read-only -->
     <section>
-      <h3 class="text-lg font-semibold text-(--text-primary) mb-1">Admin API</h3>
+      <h3 class="text-lg font-semibold text-(--text-primary) mb-1">{m.settings_rt_admin_api()}</h3>
       <p class="text-xs text-(--text-secondary) mb-4">
-        Live values from the admin-api process — read-only (set via the admin-api deploy environment).
+        {m.settings_rt_admin_api_help()}
       </p>
       <div class="card overflow-hidden">
         <table class="w-full text-sm">
           <thead>
             <tr class="border-b border-(--border) text-(--text-tertiary) text-xs uppercase tracking-wider">
-              <th class="text-left font-medium px-4 py-2.5">Token</th>
-              <th class="text-left font-medium px-4 py-2.5 w-44">Value</th>
-              <th class="text-left font-medium px-4 py-2.5">Description</th>
+              <th class="text-left font-medium px-4 py-2.5">{m.settings_rt_variable()}</th>
+              <th class="text-left font-medium px-4 py-2.5 w-44">{m.settings_rt_value()}</th>
+              <th class="text-left font-medium px-4 py-2.5">{m.common_description()}</th>
             </tr>
           </thead>
           <tbody>
@@ -282,17 +278,17 @@
 
     <!-- Secrets & bootstrap — presence only -->
     <section>
-      <h3 class="text-lg font-semibold text-(--text-primary) mb-1">Secrets &amp; bootstrap</h3>
+      <h3 class="text-lg font-semibold text-(--text-primary) mb-1">{m.settings_rt_secrets()}</h3>
       <p class="text-xs text-(--text-secondary) mb-4">
-        Presence of secret and bootstrap variables in the admin-api process — values are never displayed.
+        {m.settings_rt_secrets_help()}
       </p>
       <div class="card overflow-hidden">
         <table class="w-full text-sm">
           <thead>
             <tr class="border-b border-(--border) text-(--text-tertiary) text-xs uppercase tracking-wider">
-              <th class="text-left font-medium px-4 py-2.5">Token</th>
-              <th class="text-left font-medium px-4 py-2.5 w-44">Status</th>
-              <th class="text-left font-medium px-4 py-2.5">Description</th>
+              <th class="text-left font-medium px-4 py-2.5">{m.settings_rt_variable()}</th>
+              <th class="text-left font-medium px-4 py-2.5 w-44">{m.common_status()}</th>
+              <th class="text-left font-medium px-4 py-2.5">{m.common_description()}</th>
             </tr>
           </thead>
           <tbody>
@@ -307,7 +303,7 @@
                   <td class="px-4 py-2.5 align-top"><Copyable value={s.token} /></td>
                   <td class="px-4 py-2.5 align-top">
                     <TagBadge color={cfg.secrets_present[s.token] ? 'teal' : 'rose'}>
-                      {cfg.secrets_present[s.token] ? 'set' : 'not set'}
+                      {cfg.secrets_present[s.token] ? m.settings_rt_set() : m.settings_rt_not_set()}
                     </TagBadge>
                   </td>
                   <td class="px-4 py-2.5 align-top text-xs text-(--text-secondary)">{s.description}</td>

@@ -4,6 +4,9 @@
  * labels and tells a bucket that is still filling.
  */
 
+import { localeTag, localMark, withUnit } from '#lib/formatters.js';
+import { m } from '#lib/paraglide/messages.js';
+
 type BucketState = 'settled' | 'partial' | 'future';
 
 const HOUR = 3_600_000;
@@ -125,8 +128,8 @@ export function durationLabels(ticks: ReadonlyArray<number>): string[] {
     : top <= 2 * MINUTE || step % MINUTE !== 0 ? [SECOND, 's']
     : top <= 2 * HOUR || step % HOUR !== 0 ? [MINUTE, 'min']
     : top <= 2 * DAY || step % DAY !== 0 ? [HOUR, 'h']
-    : [DAY, 'd'];
-  return ticks.map((t) => (t === 0 ? '0' : `${Number((t / size).toPrecision(6))}${unit}`));
+    : [DAY, m.chart_unit_day()];
+  return ticks.map((t) => (t === 0 ? '0' : withUnit(localMark(String(Number((t / size).toPrecision(6)))), unit)));
 }
 
 /** A row's plotted value, a missing or non-finite one read as 0. */
@@ -196,12 +199,12 @@ export function chartHasValue(
 /** A clock tick (hours and minutes) for a short window of second-grained
  *  buckets. */
 export function formatClockTick(d: Date): string {
-  return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
+  return d.toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
 /** The tooltip label of a second-grained bucket. */
 export function formatClockTooltip(d: Date): string {
-  return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+  return d.toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 }
 
 /** An x-axis tick for a bucket start. Buckets shorter than a day read as a
@@ -210,20 +213,20 @@ export function formatClockTooltip(d: Date): string {
  *  the API aligns buckets to UTC. */
 export function formatBucketTick(d: Date, hourly: boolean, hours = 1): string {
   if (hourly && d.getHours() + d.getMinutes() / 60 >= hours) {
-    return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
+    return d.toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit', hour12: false });
   }
-  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  return d.toLocaleDateString(localeTag(), { month: 'short', day: 'numeric' });
 }
 
 /** The full bucket label a chart tooltip leads with; a bucket that is not one
  *  hour says when it ends. */
 export function formatBucketTooltip(d: Date, hourly: boolean, hours = 1): string {
   if (hourly) {
-    const date = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-    const time = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
+    const date = d.toLocaleDateString(localeTag(), { month: 'short', day: 'numeric' });
+    const time = d.toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit', hour12: false });
     return `${date} · ${time}${hours === 1 ? '' : `–${formatClockTick(new Date(d.getTime() + hours * HOUR))}`}`;
   }
-  return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+  return d.toLocaleDateString(localeTag(), { weekday: 'short', month: 'short', day: 'numeric' });
 }
 
 /** How many hours one point of a small plot stands for, so that `hours` hourly

@@ -3,6 +3,7 @@
   // the same scaffold and the same shared panels. What differs is what is worth
   // asking: an agent call has no tool and no tokens, so the pivots are the AGENT
   // it addressed, the operation, and how the remote task ended.
+  import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { callLink, drillHref, drillLink } from '#lib/drillLinks.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
@@ -94,27 +95,27 @@
 
   const metricCards = $derived([
     {
-      label: 'Agent calls',
-      period: `${consoleScope.periodDays}d`,
+      label: m.dash_a2a_calls(),
+      period: m.period_days({ days: consoleScope.periodDays }),
       value: summary ? formatCount(summary.calls) : '--',
       subtitle: summary
-        ? `${formatCount(summary.agents)} ${summary.agents === 1 ? 'agent' : 'agents'} · ${formatCount(summary.streamed)} streamed`
+        ? summary.agents === 1 ? m.dash_a2a_agents_one({ streamed: formatCount(summary.streamed) }) : m.dash_a2a_agents_other({ count: formatCount(summary.agents), streamed: formatCount(summary.streamed) })
         : undefined,
       subtitle2: summary && summary.unique_users > 0
-        ? `${formatCount(summary.unique_users)} ${summary.unique_users === 1 ? 'user' : 'users'}`
+        ? summary.unique_users === 1 ? m.dash_n_users_one() : m.dash_n_users_other({ count: formatCount(summary.unique_users) })
         : undefined,
       icon: 'requests' as const,
       trendValue: summary?.calls,
       change: periodChange(summary?.calls, summary?.previous?.calls),
     },
     {
-      label: 'Tasks · Conversations',
-      period: `${consoleScope.periodDays}d`,
+      label: m.dash_a2a_tasks(),
+      period: m.period_days({ days: consoleScope.periodDays }),
       value: summary ? formatCount(summary.tasks) : '--',
       subtitle: summary
-        ? `${formatCount(summary.contexts)} ${summary.contexts === 1 ? 'conversation' : 'conversations'}`
+        ? summary.contexts === 1 ? m.dash_a2a_conversations_one() : m.dash_a2a_conversations_other({ count: formatCount(summary.contexts) })
         : undefined,
-      subtitle2: 'Remote units of work',
+      subtitle2: m.dash_a2a_units(),
       icon: 'bag' as const,
       trendValue: summary?.tasks,
     },
@@ -133,10 +134,10 @@
       previous: summary?.previous && { requests: summary.previous.calls, errors: summary.previous.errors },
     }),
     {
-      label: 'Blocked',
-      period: `${consoleScope.periodDays}d`,
+      label: m.common_blocked(),
+      period: m.period_days({ days: consoleScope.periodDays }),
       value: summary ? formatCount(summary.blocked) : '--',
-      subtitle: 'by a tool rule, before the agent was called',
+      subtitle: m.dash_a2a_blocked_sub(),
       icon: 'blocked' as const,
       valueColor: summary && summary.blocked > 0 ? 'var(--error)' : 'var(--text-primary)',
       href: drillLink(summary?.blocked_drill_down),
@@ -147,15 +148,15 @@
       // which a detector found a problem have a card of their own, which opens them.
       // MetricCard scopes the href to the active tenant plane, so pass the
       // tenant-relative link as-is.
-      label: 'Guardrail',
-      period: `${consoleScope.periodDays}d`,
+      label: m.common_guardrail(),
+      period: m.period_days({ days: consoleScope.periodDays }),
       value: summary ? formatCount(summary.guardrail_flagged) : '--',
       subtitle: summary
         ? summary.guardrail_flagged > 0
-          ? summary.guardrail_flagged === 1 ? 'call with a problem' : 'calls with a problem'
+          ? summary.guardrail_flagged === 1 ? m.dash_a2a_problem_one() : m.dash_a2a_problem_other()
           : // Neutral at zero: a tenant whose guardrail is off has no rows to
             // count either, so this must not read as "checked, and clean".
-            'No problem found'
+            m.dash_a2a_no_problem()
         : undefined,
       icon: 'shield' as const,
       valueColor:
@@ -168,10 +169,10 @@
 
 <DashboardScaffold
   title="A2A"
-  subtitle="Agent-to-agent calls: which agents, which operations, how their tasks ended"
+  subtitle={m.dash_a2a_subtitle()}
   {error}
 >
-  <MetricGrid class="mb-6">
+  <MetricGrid class="mb-4">
     {#each metricCards as card}
       <MetricCard {...card} loading={loading && summary == null} />
     {/each}
@@ -179,31 +180,31 @@
 
   <RankedLists sortOptions={CALL_SORTS} {sortBy} onSort={sortLists} columns={2}>
     <BreakdownPanel
-      title="Top Agents"
-      subtitle="Registered agents called"
+      title={m.dash_a2a_top_agents()}
+      subtitle={m.dash_a2a_top_agents_sub()}
       {loading}
       items={byAgent?.items ?? []}
       period={consoleScope.periodDays}
       getKey={(x) => x.key}
       getValue={(x) => callValue(figures(x), sortBy)}
       getRow={(x) => ({
-        label: x.key || '(unregistered)',
+        label: x.key || m.dash_a2a_unregistered(),
         mono: true,
         barColor: BAR,
-        ...callLink(x, sortBy, x.key || '(unregistered)'),
+        ...callLink(x, sortBy, x.key || m.dash_a2a_unregistered()),
         ...callRow(figures(x), sortBy),
       })}
     >
       {#snippet emptySlot()}
         <EmptyState
-          title="No agent calls in this window"
-          body="Nothing reached a registered A2A agent during the selected period."
+          title={m.dash_a2a_agents_none()}
+          body={m.dash_a2a_agents_none_body()}
         />
       {/snippet}
     </BreakdownPanel>
     <BreakdownPanel
-      title="Top Users"
-      subtitle="Who called them"
+      title={m.dash_top_users()}
+      subtitle={m.dash_a2a_users_sub()}
       {loading}
       items={byUser?.items ?? []}
       period={consoleScope.periodDays}
@@ -219,14 +220,14 @@
     >
       {#snippet emptySlot()}
         <EmptyState
-          title="No user-attributed agent calls"
-          body="No A2A call in this window carried a resolved user."
+          title={m.dash_a2a_users_none()}
+          body={m.dash_a2a_users_none_body()}
         />
       {/snippet}
     </BreakdownPanel>
     <BreakdownPanel
-      title="Operations"
-      subtitle="A2A methods"
+      title={m.dash_a2a_ops()}
+      subtitle={m.dash_a2a_ops_sub()}
       {loading}
       items={byMethod?.items ?? []}
       period={consoleScope.periodDays}
@@ -242,14 +243,14 @@
     >
       {#snippet emptySlot()}
         <EmptyState
-          title="No operations in this window"
-          body="No A2A method was invoked during the selected period."
+          title={m.dash_a2a_ops_none()}
+          body={m.dash_a2a_ops_none_body()}
         />
       {/snippet}
     </BreakdownPanel>
     <BreakdownPanel
-      title="Task Outcomes"
-      subtitle="How remote work ended"
+      title={m.dash_a2a_outcomes()}
+      subtitle={m.dash_a2a_outcomes_sub()}
       {loading}
       items={byTaskState?.items ?? []}
       period={consoleScope.periodDays}
@@ -265,8 +266,8 @@
     >
       {#snippet emptySlot()}
         <EmptyState
-          title="No task outcomes yet"
-          body="Calls in this window created no remote task, or none reported a state."
+          title={m.dash_a2a_outcomes_none()}
+          body={m.dash_a2a_outcomes_none_body()}
         />
       {/snippet}
     </BreakdownPanel>

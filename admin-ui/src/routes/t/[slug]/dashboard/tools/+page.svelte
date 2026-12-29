@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { toast } from '#lib/toast.svelte.js';
   import { extractError } from '#lib/api-helpers.js';
   import type { AppInfo, ToolInventoryTool, ToolInventorySummary } from '#lib/api-types.js';
@@ -47,9 +48,9 @@
   // or stopped; the other orders are traffic and reach.
   type Sort = 'risk' | 'calls' | 'users';
   const SORTS: { value: Sort; label: string }[] = [
-    { value: 'risk', label: 'Risk' },
-    { value: 'calls', label: 'Calls' },
-    { value: 'users', label: 'Users' },
+    { value: 'risk', label: m.dash_tools_sort_risk() },
+    { value: 'calls', label: m.common_calls() },
+    { value: 'users', label: m.common_users() },
   ];
   const TOP_N = 10;
   let sortBy = $state<Sort>('risk');
@@ -137,28 +138,28 @@
     href?: string;
   }>>([
     {
-      label: 'Tool calls',
+      label: m.dash_tools_calls(),
       value: summaryLoaded ? formatCount(summary.total_calls) : '--',
-      subtitle: `${formatCount(summary.total_tools)} tools`,
+      subtitle: m.dash_tools_n_tools({ count: formatCount(summary.total_tools) }),
       icon: 'requests',
       trendValue: summaryLoaded ? summary.total_calls : undefined,
     },
     {
-      label: 'Dangerous',
+      label: m.dash_tools_dangerous(),
       value: summaryLoaded ? formatCount(summary.danger_count) : '--',
-      subtitle: classified > 0 ? `${formatShare(summary.danger_count, classified)} of calls that ran` : undefined,
-      subtitle2: classified === 0 ? undefined : `${formatCount(summary.caution_count)} caution · ${formatCount(summary.safe_count)} safe · ${formatCount(summary.unknown_count)} unknown`,
+      subtitle: classified > 0 ? m.dash_tools_of_ran({ pct: formatShare(summary.danger_count, classified) }) : undefined,
+      subtitle2: classified === 0 ? undefined : m.dash_tools_split({ caution: formatCount(summary.caution_count), safe: formatCount(summary.safe_count), unknown: formatCount(summary.unknown_count) }),
       icon: 'errorCircle',
       iconTone: 'error',
       valueColor: riskValueColor(summary.danger_count, 'var(--error)'),
       trendValue: summaryLoaded ? summary.danger_count : undefined,
     },
     {
-      label: 'Blocked',
+      label: m.common_blocked(),
       value: summaryLoaded ? formatCount(summary.blocked_count) : '--',
       // The calls an observing policy let through: what enforcing would change.
-      subtitle: summary.not_applied_count > 0 ? `${formatCount(summary.not_applied_count)} more if policy enforced` : undefined,
-      subtitle2: summary.removed_count > 0 ? `${formatCount(summary.removed_count)} tools removed from requests` : undefined,
+      subtitle: summary.not_applied_count > 0 ? m.dash_tools_if_enforced({ count: formatCount(summary.not_applied_count) }) : undefined,
+      subtitle2: summary.removed_count > 0 ? m.dash_tools_removed({ count: formatCount(summary.removed_count) }) : undefined,
       icon: 'blocked',
       iconTone: 'error',
       valueColor: riskValueColor(summary.blocked_count, 'var(--error)'),
@@ -166,9 +167,9 @@
       href: drillLink(summary.blocked_drill_down),
     },
     {
-      label: 'Redacted results',
+      label: m.dash_tools_redacted(),
       value: summaryLoaded ? formatCount(summary.redacted_count) : '--',
-      subtitle: 'rewritten by a policy rule',
+      subtitle: m.dash_tools_redacted_sub(),
       icon: 'lock',
       iconTone: 'info',
       trendValue: summaryLoaded ? summary.redacted_count : undefined,
@@ -178,16 +179,16 @@
   /** A tool's figures by outcome, worst first, the zero ones left out. */
   function outcomes(t: ToolEntry) {
     return [
-      { text: t.danger_count, word: 'dangerous', accent: 'var(--error)' },
-      { text: t.blocked_count, word: 'blocked', accent: 'var(--error)' },
-      { text: t.not_applied_count, word: 'would be blocked', accent: 'var(--warning)' },
-      { text: t.caution_count, word: 'caution', accent: 'var(--warning)' },
-      { text: t.unknown_count, word: 'unknown', accent: undefined },
-      { text: t.removed_count, word: 'times removed from a request', accent: undefined },
-      { text: t.would_remove_count, word: 'times it would be removed', accent: undefined },
+      { n: t.danger_count, text: m.dash_tools_o_dangerous, accent: 'var(--error)' },
+      { n: t.blocked_count, text: m.dash_ov_blocked, accent: 'var(--error)' },
+      { n: t.not_applied_count, text: m.dash_tools_o_would_block, accent: 'var(--warning)' },
+      { n: t.caution_count, text: m.dash_tools_o_caution, accent: 'var(--warning)' },
+      { n: t.unknown_count, text: m.dash_tools_o_unknown, accent: undefined },
+      { n: t.removed_count, text: m.dash_tools_o_removed, accent: undefined },
+      { n: t.would_remove_count, text: m.dash_tools_o_would_remove, accent: undefined },
     ]
-      .filter((o) => o.text > 0)
-      .map((o) => ({ text: `${formatCount(o.text)} ${o.word}`, accent: o.accent }));
+      .filter((o) => o.n > 0)
+      .map((o) => ({ text: o.text({ count: formatCount(o.n) }), accent: o.accent }));
   }
   /** The list a tool opens: exactly the rows its figure counts. Ordered by risk
    *  the figure can add up both kinds, which no one list holds — then it is all
@@ -205,22 +206,22 @@
   const feedScope = $derived(dashboardScopeParams(consoleScope.period, consoleScope.workspace));
 </script>
 
-<DashboardScaffold {error} title="Tools" subtitle="What tools agents call, which calls are risky, and what policy stopped">
-  <MetricGrid class="mb-6">
+<DashboardScaffold {error} title={m.dash_tools_title()} subtitle={m.dash_tools_subtitle()}>
+  <MetricGrid class="mb-4">
     {#each summaryCards as card (card.label)}
-      <MetricCard {...card} period={`${consoleScope.periodDays}d`} {loading} />
+      <MetricCard {...card} period={m.period_days({ days: consoleScope.periodDays })} {loading} />
     {/each}
   </MetricGrid>
 
   <RankedLists sortOptions={SORTS} {sortBy} onSort={(by) => (sortBy = by)}>
     <div class="xl:col-span-2">
       <BreakdownPanel
-        title="Top Tools"
-        subtitle={sortBy === 'risk' ? 'Most dangerous and blocked calls first' : undefined}
-        action="All tool calls"
+        title={m.dash_tools_top()}
+        subtitle={sortBy === 'risk' ? m.dash_tools_top_sub() : undefined}
+        action={m.dash_tools_all_calls()}
         actionHref={toolCallsListHref({ kind: 'llm', ...feedScope }) /* drilldown-ok: the whole LLM feed, no figure */}
         {loading}
-        emptyMessage={sortBy === 'risk' ? 'No dangerous or blocked call in this period.' : 'No tool calls in this period.'}
+        emptyMessage={sortBy === 'risk' ? m.dash_tools_none_risky() : m.dash_tools_none()}
         skeletonCount={TOP_N}
         items={rankedTools}
         limit={TOP_N}
@@ -231,18 +232,18 @@
           label: t.tool_name,
           value:
             sortBy === 'risk'
-              ? `${formatCount(riskyOf(t))} risky`
+              ? m.dash_tools_risky({ count: formatCount(riskyOf(t)) })
               : sortBy === 'users'
-                ? `${formatCount(t.user_count)} ${t.user_count === 1 ? 'user' : 'users'}`
-                : `${formatCount(callsOf(t))} calls`,
+                ? t.user_count === 1 ? m.dash_n_users_one() : m.dash_n_users_other({ count: formatCount(t.user_count) })
+                : (callsOf(t) === 1 ? m.dash_n_calls_one() : m.dash_n_calls({ count: formatCount(callsOf(t)) })),
           meta: [
-            { text: sortBy === 'calls' ? '' : `${formatCount(callsOf(t))} calls` },
-            { text: sortBy === 'users' ? '' : `${formatCount(t.user_count)} ${t.user_count === 1 ? 'user' : 'users'}` },
+            { text: sortBy === 'calls' ? '' : (callsOf(t) === 1 ? m.dash_n_calls_one() : m.dash_n_calls({ count: formatCount(callsOf(t)) })) },
+            { text: sortBy === 'users' ? '' : t.user_count === 1 ? m.dash_n_users_one() : m.dash_n_users_other({ count: formatCount(t.user_count) }) },
             ...outcomes(t),
             { text: t.app_ids.map((id) => appName(appRegistry, id)).slice(0, 3).join(', ') },
           ],
           href: toolHref(t),
-          title: t.rule_title ?? `View the calls of ${t.tool_name}`,
+          title: t.rule_title ?? m.dash_tools_view({ tool: t.tool_name }),
           mono: true,
           barColor: riskColor(t.risk_level),
         })}
@@ -250,23 +251,23 @@
     </div>
 
     <Panel
-      title="Recognised Tools"
-      subtitle="Calls whose tool the gateway knows, so rules can match them"
-      action="Field profiles"
+      title={m.dash_tools_known()}
+      subtitle={m.dash_tools_known_sub()}
+      action={m.dash_tools_field_profiles()}
       actionHref="/policy?tab=field-profiles"
       {loading}
       empty={!loading && coverage.total_calls === 0}
-      emptyMessage="No tool calls in this period."
+      emptyMessage={m.dash_tools_none()}
     >
       {#snippet headerExtra()}<PeriodBadge period={consoleScope.periodDays} />{/snippet}
       <p class="text-2xl font-semibold text-(--text-primary)">{formatShare(coverage.profiled_calls, coverage.total_calls)}</p>
       <div class="mt-2 mb-2"><Meter percent={coverage.total_calls > 0 ? (coverage.profiled_calls / coverage.total_calls) * 100 : 0} /></div>
-      <p class="text-xs text-(--text-secondary) mt-1">{formatCount(coverage.profiled_calls)} of {formatCount(coverage.total_calls)} calls that ran</p>
+      <p class="text-xs text-(--text-secondary) mt-1">{m.dash_tools_known_of({ known: formatCount(coverage.profiled_calls), total: formatCount(coverage.total_calls) })}</p>
       {#if coverage.top_unprofiled.length > 0}
-        <p class="text-xs text-(--text-secondary) mt-4 mb-2">Not recognised, by calls</p>
+        <p class="text-xs text-(--text-secondary) mt-4 mb-2">{m.dash_tools_unrecognised()}</p>
         <ul class="space-y-1">
           {#each coverage.top_unprofiled.slice(0, 8) as t (t.tool_name)}
-            <li class="flex justify-between gap-3 text-xs font-mono">
+            <li class="flex justify-between gap-3 text-xs tabular-nums">
               <span class="truncate text-(--text-primary)" title={t.tool_name}>{t.tool_name}</span>
               <span class="text-(--text-secondary)">{formatCount(t.call_count)}</span>
             </li>
@@ -276,15 +277,15 @@
     </Panel>
   </RankedLists>
 
-  <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+  <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
     {#each [
-      { panel: resourcePanel, title: 'Top MCP Resources' },
-      { panel: promptPanel, title: 'Top MCP Prompts' },
+      { panel: resourcePanel, title: m.dash_tools_resources() },
+      { panel: promptPanel, title: m.dash_tools_prompts() },
     ] as { panel, title } (title)}
       <BreakdownPanel
         {title}
         {loading}
-        emptyMessage="None read in this period."
+        emptyMessage={m.dash_tools_none_read()}
         items={panel.items}
         period={consoleScope.periodDays}
         getKey={(x) => x.key}

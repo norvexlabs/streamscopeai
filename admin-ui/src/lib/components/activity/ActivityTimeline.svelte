@@ -10,6 +10,7 @@
   import { signalTitle } from '#lib/findings.js';
   import Icon from '#lib/components/Icon.svelte';
   import type { Span } from '#lib/activity/window.js';
+  import { formatNumber } from '#lib/formatters.js';
   import { m } from '#lib/paraglide/messages.js';
 
   interface Props {
@@ -48,7 +49,7 @@
   const ticks = $derived(x.ticks(Math.max(2, Math.floor(plot / 110))));
   const tickText = $derived(x.tickFormat());
   const height = $derived(TOP + lanes.length * LANE);
-  const requests = (n: number) => (n === 1 ? m.activity_requests_one() : m.activity_requests_many({ count: n.toLocaleString() }));
+  const requests = (n: number) => (n === 1 ? m.activity_requests_one() : m.activity_requests_many({ count: formatNumber(n) }));
   const says = (e: Ev) => [formatClockTooltip(new Date(e.t)), e.title, e.what, e.error, e.finding && signalTitle(e.finding)].filter(Boolean).join(' · ');
 
   let drag = $state<{ a: number; b: number } | null>(null);

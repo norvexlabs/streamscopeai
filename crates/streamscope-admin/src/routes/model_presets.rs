@@ -244,7 +244,7 @@ fn validate_preset(settings: &serde_json::Value, posture: &ClientPosture, ctx: &
     for key in STRUCTURAL_KEYS {
         if top.contains_key(*key) {
             return Err(invalid(format!(
-                "Preset settings may not set the structural field '{key}' — presets only tune sampling/reasoning"
+                "A preset cannot set '{key}': it sets only sampling and reasoning parameters"
             )));
         }
     }
@@ -256,8 +256,8 @@ fn validate_preset(settings: &serde_json::Value, posture: &ClientPosture, ctx: &
     // one that was never accepted.
     if top.contains_key("priority") && ctx.scheduling_dialect != "none" {
         return Err(invalid(
-            "This server expresses a request's priority class itself, so a preset may not set \
-             'priority'. Turn the scheduling dialect off on the server to set it by hand.",
+            "The gateway sets 'priority' for this server itself, so a preset cannot set it. To set \
+             it in a preset, turn off the scheduling dialect of the server.",
         ));
     }
 
@@ -805,7 +805,7 @@ pub async fn delete_preset(
                 && db.constraint() == Some("idx_downstream_routes_unique")
             {
                 return ApiError::bad_request(
-                    "A route on this preset would collide with the model's default-preset route under the same alias. Re-point or remove that route first.",
+                    "A route that uses this preset would be the same as the route of the default preset, with the same alias. Change or remove that route first.",
                 )
                 .code(ApiErrorCode::PresetSettingsInvalid);
             }

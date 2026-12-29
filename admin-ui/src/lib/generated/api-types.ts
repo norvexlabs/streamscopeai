@@ -7520,11 +7520,22 @@ export interface components {
             custom_preserved?: number | null;
             /** @description Reset to seed: deleted builtins brought back. */
             deleted_builtins_cleared?: number | null;
+            /**
+             * Format: int64
+             * @description Retry of failed deliveries: how many wait again.
+             */
+            deliveries_retried?: number | null;
             /** @description Model or server delete: the downstream providers that lost a route. */
             downstreams?: string[] | null;
             /**
+             * @description Analysis restart: the experts whose position moved; 0 when the profile
+             *     has nothing to restart.
+             */
+            experts_restarted?: number | null;
+            /**
              * Format: int64
-             * @description Profile reset: content items the profile holds again.
+             * @description Profile reset: content items the profile holds again. MCP catalog reset:
+             *     the shipped entries written back.
              */
             items_restored?: number | null;
             /**
@@ -7569,6 +7580,8 @@ export interface components {
              * @description Cache preset delete: routes that now serve uncached.
              */
             routes_uncached?: number | null;
+            /** @description Refresh of the identity provider's keys: the signing keys it publishes. */
+            signing_keys?: number | null;
             tool_enforcement?: components["schemas"]["ToolEnforcement"] | null;
             /**
              * Format: int64
@@ -11470,6 +11483,11 @@ export interface components {
              *     instead — the CLI then prints a "Restart <label>" hint.
              */
             launch_command?: string | null;
+            /**
+             * @description Whether a release ships this profile, changed here or not: only such a
+             *     profile can be reset. Set by the server; what a request says is ignored.
+             */
+            seeded?: boolean;
             supports_llm: boolean;
             supports_mcp: boolean;
             templates: components["schemas"]["ClientProfileTemplate"][];
@@ -11498,14 +11516,10 @@ export interface components {
             compatible: boolean;
             homepage: string;
             id: string;
-            /**
-             * @description User-actionable reason why `compatible = false`, naming the specific
-             *     gap (e.g. *no compatible LLM provider in your workspaces* or *no MCP
-             *     virtual servers your workspaces can reach*). `None` when `compatible`
-             *     is `true` — the UI shows this string as the disabled-card tooltip.
-             */
+            /** @description The same in a sentence, with what to do about it. */
             incompatibility_reason?: string | null;
             label: string;
+            missing_access?: components["schemas"]["MissingAccess"] | null;
             supports_llm: boolean;
             supports_mcp: boolean;
         };
@@ -17997,6 +18011,11 @@ export interface components {
             /** Format: int32 */
             total_models: number;
         };
+        /**
+         * @description What a workspace has to be given before a client can be set up.
+         * @enum {string}
+         */
+        MissingAccess: "llm" | "mcp" | "llm_and_mcp";
         ModelErrorEntry: {
             /** Format: int64 */
             count: number;

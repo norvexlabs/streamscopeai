@@ -3,6 +3,7 @@
   // the plot — and the same figures as a table, one click away. Cards of one
   // row stretch to the same height, whatever their key takes.
   import { useLoadView } from '#lib/loadView.svelte.js';
+  import { m } from '#lib/paraglide/messages.js';
   import Icon from '#lib/components/Icon.svelte';
   import ChartLegend from './ChartLegend.svelte';
   import type { ChartReference, ChartSeries } from '#lib/chartSeries.js';
@@ -14,7 +15,7 @@
     aside,
     loading = false,
     empty = false,
-    emptyText = 'No data for this period',
+    emptyText = m.chart_empty(),
     legend = [],
     references = [],
     flow = false,
@@ -75,8 +76,8 @@
         'shrink-0 -mt-1 p-1.5 rounded-md text-(--text-tertiary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors',
         { invisible: !drawn },
       ]}
-      aria-label={asTable ? `Show ${title} as a chart` : `Show ${title} as a table`}
-      title={asTable ? 'Show as a chart' : 'Show as a table'}
+      aria-label={asTable ? m.chart_show_as_chart({ title }) : m.chart_show_as_table({ title })}
+      title={asTable ? m.chart_as_chart() : m.chart_as_table()}
       onclick={() => (asTable = !asTable)}
       data-chart-table-toggle
     >

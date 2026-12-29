@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   /** What the search for personal information looks for, on every text of the
    *  profile, and what it writes in its place. */
   import { FOLLOW, heldEntities, type Follow, type PiiDraft, type Policy } from '#lib/guardrailPolicy.js';
@@ -32,16 +33,16 @@
 
   // The types by country. One that no group names is shown under "Other".
   const GROUPS: { label: string; prefixes: string[] }[] = [
-    { label: 'General', prefixes: ['EMAIL', 'CREDIT', 'IBAN', 'PHONE', 'IP_', 'CRYPTO', 'US_'] },
-    { label: 'France', prefixes: ['FR_'] },
-    { label: 'Germany', prefixes: ['DE_'] },
-    { label: 'Italy', prefixes: ['IT_'] },
-    { label: 'Spain', prefixes: ['ES_'] },
-    { label: 'United Kingdom', prefixes: ['UK_'] },
+    { label: m.pii_group_general(), prefixes: ['EMAIL', 'CREDIT', 'IBAN', 'PHONE', 'IP_', 'CRYPTO', 'US_'] },
+    { label: m.pii_group_france(), prefixes: ['FR_'] },
+    { label: m.pii_group_germany(), prefixes: ['DE_'] },
+    { label: m.pii_group_italy(), prefixes: ['IT_'] },
+    { label: m.pii_group_spain(), prefixes: ['ES_'] },
+    { label: m.pii_group_uk(), prefixes: ['UK_'] },
   ];
-  const groupOf = (type: string) => GROUPS.find((g) => g.prefixes.some((p) => type.startsWith(p)))?.label ?? 'Other';
+  const groupOf = (type: string) => GROUPS.find((g) => g.prefixes.some((p) => type.startsWith(p)))?.label ?? m.pii_group_other();
   const groups = $derived(
-    [...GROUPS.map((g) => g.label), 'Other']
+    [...GROUPS.map((g) => g.label), m.pii_group_other()]
       .map((label) => ({ label, types: types.filter((t) => groupOf(t) === label) }))
       .filter((g) => g.types.length > 0),
   );
@@ -58,16 +59,16 @@
 
 {#snippet source(id: string, label: string, follows: boolean, pick: (v: Choice) => void)}
   <SelectInput {id} aria-label={label} class="max-w-sm" bind:value={() => (follows ? FOLLOW : 'own'), pick}>
-    <option value={FOLLOW}>Follow the Default</option>
-    <option value="own">Choose here</option>
+    <option value={FOLLOW}>{m.tool_policy_follow_default()}</option>
+    <option value="own">{m.pii_choose_here()}</option>
   </SelectInput>
 {/snippet}
 
 <div class="space-y-5">
   <div data-testid="pii-types">
-    <FormField label="What to find" help={`In tool-call arguments, only these are looked for: ${policy.pii_argument_entity_types.join(', ')}.`}>
+    <FormField label={m.pii_what()} help={m.pii_arguments_help({ types: policy.pii_argument_entity_types.join(', ') })}>
       {#if layered}
-        {@render source(`${uid}-types`, 'What to find', followsTypes, (v) =>
+        {@render source(`${uid}-types`, m.pii_what(), followsTypes, (v) =>
           onchange({ ...value, entities: v === FOLLOW ? null : (pii.entities ?? [...pii.inherited.entities]) }))}
       {/if}
       <div class="space-y-3 mt-2">
@@ -78,7 +79,7 @@
               <span class="text-[11px] font-semibold text-(--text-primary)">{group.label}</span>
               {#if !followsTypes}
                 <button type="button" onclick={() => setTypes(group.types, !allOn)} class="text-[10px] text-(--accent) hover:underline disabled:opacity-50"
-                  aria-label={`${group.label}: ${allOn ? 'clear' : 'all'}`}>{allOn ? 'clear' : 'all'}</button>
+                  aria-label={allOn ? m.pii_group_clear({ group: group.label }) : m.pii_group_all({ group: group.label })}>{allOn ? m.pii_clear() : m.pii_all()}</button>
               {/if}
             </div>
             <div class="flex flex-wrap gap-2">
@@ -100,7 +101,7 @@
       </div>
     </FormField>
     {#if held.length > 0}
-      <p class="text-xs text-(--warning) mt-2" data-testid="types-held">The lock also looks for {held.join(', ')}.</p>
+      <p class="text-xs text-(--warning) mt-2" data-testid="types-held">{m.pii_lock_adds({ types: held.join(', ') })}</p>
     {/if}
     {#if findsNothing}
       <p class="text-xs text-(--warning-text) mt-2" role="status">{findsNothing}</p>
@@ -116,9 +117,9 @@
     />
   </div>
 
-  <FormField label="Mask text" for={`${uid}-mask`} help={'Block writes it in place of a value. {entity} becomes the type that was found.'}>
+  <FormField label={m.pii_mask()} for={`${uid}-mask`} help={m.pii_mask_help({ entity: '{entity}' })}>
     {#if layered}
-      {@render source(`${uid}-mask-source`, 'Mask text: source', followsMask, (v) =>
+      {@render source(`${uid}-mask-source`, m.pii_mask_source(), followsMask, (v) =>
         onchange({ ...value, redaction_placeholder: v === FOLLOW ? null : (pii.redaction_placeholder ?? pii.inherited.redaction_placeholder) }))}
     {/if}
     <TextInput

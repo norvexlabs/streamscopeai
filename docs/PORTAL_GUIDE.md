@@ -1047,6 +1047,7 @@ for each of those 7 days, and your 5 latest sessions. Next to them, only what ap
   your team. **API Keys** is not shown when your workspaces have no personal keys and you hold none.
 - Every page has its own address, so you can bookmark any of them.
 - The button with the product's logo at the top of the menu makes the menu smaller (icons only).
+  **Go to…** (Ctrl K, or ⌘ K on a Mac) opens a page by its name.
   At the bottom of the full menu are the portal's version, a link to its **source code** and its
   licence (**AGPL-3.0**).
 - The small moon, sun or screen icon at the bottom of the menu changes the **theme**: dark, light, or
@@ -1245,6 +1246,7 @@ message says: the Admin Guide's
 They show the same filters and details as the admin console's Sessions and Audit pages (except the
 console's filter **Found by**), for your own traffic. With **Team** on a workspace that shares activity,
 they show that workspace's traffic, with a teammate filter. The default period is the last 7 days.
+Click a request to read it beside the list; **Open the page** shows it on its own page. **Filters** holds the filters that are not on the first line.
 
 Your administrator can hide conversations (the Sessions page and the content of every request), or
 the Requests page, for a team. With conversations hidden, Requests lists each request's model,
@@ -3675,7 +3677,7 @@ What your administrator blocked never starts, in every mode.
 
 ### What you have, and what you ask for
 
-**The idea.** One page answers three questions about your workspace: what you have, what you do there on your own, and what you ask your administrator for. It is **My access** in the portal, and `ssai access` in the terminal prints the same.
+**The idea.** One page answers three questions about your workspace: what you have, what you do there on your own, and what you ask your administrator for. It is **My access** in the portal, and `ssai access` in the terminal prints the same. In the portal, a name with a **+** is one that you do not have: click it to ask for it.
 
 **Example.**
 

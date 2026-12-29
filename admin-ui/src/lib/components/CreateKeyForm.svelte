@@ -6,6 +6,7 @@
   import { buildKeyBudget, type KeyBudget } from '#lib/keyBudget.js';
   import { presetToExpiresAt } from '#lib/keyExpiry.js';
   import { byokKeySnippet, gatewayKeySnippet } from '#lib/keySnippets.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import { m } from '#lib/paraglide/messages.js';
 
@@ -243,7 +244,7 @@
         >{m.portal_comp_byok_vk()}</button>
       </div>
       {#if forwardAuth}
-        <p class="text-[10px] text-(--text-secondary) mt-1">{m.portal_comp_byok_client_credential()} <code class="font-mono">/fwd/{'{key}'}/</code> {m.portal_comp_byok_route_suffix()}</p>
+        <p class="text-[10px] text-(--text-secondary) mt-1"><RichText text={m.portal_comp_byok_route_help({ route: '`/fwd/{key}/`' })} /></p>
       {/if}
     </div>
 
@@ -260,7 +261,7 @@
           </SelectInput>
         </label>
         <p class="text-[10px] text-(--text-secondary) mt-1">
-          {m.portal_comp_byok_provider_help_prefix()} <em>{m.portal_comp_byok_provider_none_word()}</em> {m.portal_comp_byok_provider_help_suffix()}
+          {m.portal_comp_byok_provider_help()}
         </p>
       </div>
     {/if}

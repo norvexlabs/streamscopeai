@@ -319,7 +319,7 @@ pub fn record_dropped() {
             dropped_total = total,
             "audit pipeline behind: records are dropped while an audit channel is full (a request's under \
              AUDIT_FAIL_MODE=open, an upstream MCP event's in either mode; counted in \
-             streamscope_proxy_audit_dropped_records_total)"
+             streamscope_proxy_audit_records_lost_total)"
         );
     }
 }

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RichText from '#lib/components/RichText.svelte';
   import { FINAL_FAILURES } from '#lib/failures.js';
   import { oneOf, TOOL_CALL_OUTCOMES, TOOL_RISKS } from '#lib/filter-values.js';
   import { toast } from '#lib/toast.svelte.js';
@@ -29,9 +30,13 @@
   import WebAuditDetail from '#lib/components/WebAuditDetail.svelte';
   import ToolCallRowCard from '#lib/components/tool-calls/ToolCallRowCard.svelte';
   import LlmToolInvocationDetail from '#lib/components/tool-calls/LlmToolInvocationDetail.svelte';
+  import Page from '#lib/components/page/Page.svelte';
+  import FilterBar from '#lib/components/filter/FilterBar.svelte';
+  import { filterChips, type FilterChip } from '#lib/browse/filterChips.js';
   import FilterField from '#lib/components/filter/FilterField.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import AppFilter from '#lib/components/filter/AppFilter.svelte';
+  import { auditKindLabel } from '#lib/colormaps/audit_kinds.js';
   import { consolePlane } from '#lib/browse/planes.js';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import { searchTooShort, MIN_SEARCH_CHARS } from '#lib/browse/search.js';
@@ -47,16 +52,14 @@
   // a filter or page change shows the skeleton (`useRefreshView`).
   const view = useRefreshView(() => loading);
   let expandedId = $state<string | null>(null);
-  // One-shot deep-link focus consumed at first load. The URL can carry either
-  // `?request_id=…` (MCP / Web) or `?invocation_id=…` (LLM) — the resolver
-  // tries both. After the initial expansion, subsequent loads ignore the
-  // param so the operator can leave the focused row. The sync-back path lives
-  // in `syncExpansionUrl()` below.
-  let pendingFocusRid: string | null = page.url.searchParams.get('request_id');
-  let pendingFocusInv: string | null = page.url.searchParams.get('invocation_id');
-  /** The focus the page's last own load used — what a refresh keeps. */
-  let focusedRid: string | null = null;
-  let focusedInv: string | null = null;
+  // The one call a link opens (`?request_id=…`, MCP / Web, or `?invocation_id=…`,
+  // LLM): the list is narrowed to it until the viewer asks for something else. A
+  // load the viewer did not start (a refresh, the workspace list arriving) keeps it.
+  // An opened row writes the same two parameters.
+  let focus: { rid: string | null; inv: string | null } | null = {
+    rid: page.url.searchParams.get('request_id'),
+    inv: page.url.searchParams.get('invocation_id'),
+  };
 
   // `TOOLCALLS_FILTER_KEYS` (shared with the typed `toolCallsHref` deep-link
   // builder) is the single source of truth for this page's filter keys, plus the
@@ -123,19 +126,9 @@
     const { start, end } = pv.kind === 'absolute'
       ? { start: pv.start, end: pv.end }
       : daysToDateRange(pv.days);
-    // Deep-link focus skips the time window so a row outside the current
-    // period still resolves. Consumed by the page's own load; a refresh keeps
-    // the focus that load used, so a tick never swaps the focused row for the
-    // whole list.
     const refreshing = view.refreshing;
-    let focusRid = (refreshing ? focusedRid : pendingFocusRid) ?? undefined;
-    const focusInv = (refreshing ? focusedInv : pendingFocusInv) ?? undefined;
-    if (!refreshing) {
-      focusedRid = pendingFocusRid;
-      focusedInv = pendingFocusInv;
-    }
-    pendingFocusRid = null;
-    pendingFocusInv = null;
+    let focusRid = focus?.rid ?? undefined;
+    const focusInv = focus?.inv ?? undefined;
     // `invocation_id` is `{request_id}:{the call's place in the turn}` — derive the turn's
     // request_id so the LLM-side helper narrows to that one turn (matches
     // the audit page's request_id-narrowing pattern). MCP/Web rows aren't
@@ -144,33 +137,41 @@
       const colon = focusInv.indexOf(':');
       if (colon > 0) focusRid = focusInv.slice(0, colon);
     }
-    const narrowed = focusRid || focusInv;
+    // The call linked is shown wherever it is: outside the period, and in a
+    // workspace the default filter leaves out.
+    const narrowed = !!(focusRid || focusInv);
 
+    // What the page's filters narrow by; the rows shown are described from it.
+    const q = {
+      user_email: filters.values.user_email || undefined,
+      user_id: filters.values.user_id || undefined,
+      ...(narrowed && !filters.values.workspace_ids ? {} : workspaceIdsQuery(filters.values.workspace_ids, consoleScope.workspaces)),
+      app_id: filters.values.app_id || undefined,
+      // A term too short to search is left out (the API refuses it): the
+      // bar says why, and every other filter still applies.
+      search: searchTooShort(filters.values.search) ? undefined : filters.values.search?.trim() || undefined,
+      // Per-kind filters skipped on the wire under `kind=all` (operator
+      // narrows by kind first, then refines — matches /audit semantics).
+      tool_name: filterKind === 'llm' ? (filters.values.tool_name || undefined) : undefined,
+      tool: filterKind === 'llm' ? (filters.values.tool || undefined) : undefined,
+      outcome: filterKind === 'llm' ? oneOf(TOOL_CALL_OUTCOMES, filters.values.outcome) : undefined,
+      risk: filterKind === 'llm' ? oneOf(TOOL_RISKS, filters.values.risk) : undefined,
+      tool_id: filterKind === 'mcp' ? (filters.values.tool_id || undefined) : undefined,
+      resource_uri: filterKind === 'mcp' ? (filters.values.resource_uri || undefined) : undefined,
+      resource: filterKind === 'mcp' ? (filters.values.resource || undefined) : undefined,
+      prompt_id: filterKind === 'mcp' ? (filters.values.prompt_id || undefined) : undefined,
+      virtual_server_id: filterKind === 'mcp' ? (filters.values.virtual_server_id || undefined) : undefined,
+      upstream_server_id: filterKind === 'mcp' ? (filters.values.upstream_server_id || undefined) : undefined,
+      error_category: filterKind === 'mcp' || filterKind === 'web' ? (filters.values.error_category || undefined) : undefined,
+      surface: filterKind === 'web' ? (filters.values.surface || undefined) : undefined,
+      operation: filterKind === 'web' ? (filters.values.operation || undefined) : undefined,
+    };
+    // Said before the answer: a filter the server refuses must show, to be removed.
+    asked = { sent: { ...q, request_id: focusInv ?? focusRid }, kind: filterKind };
     const { data, error: err } = await adminApi.GET('/api/v1/admin/tool-calls', {
       params: { query: {
         kind: filterKind,
-        user_email: filters.values.user_email || undefined,
-        user_id: filters.values.user_id || undefined,
-        ...workspaceIdsQuery(filters.values.workspace_ids, consoleScope.workspaces),
-        app_id: filters.values.app_id || undefined,
-        // A term too short to search is left out (the API refuses it): the
-        // bar says why, and every other filter still applies.
-        search: searchTooShort(filters.values.search) ? undefined : filters.values.search?.trim() || undefined,
-        // Per-kind filters skipped on the wire under `kind=all` (operator
-        // narrows by kind first, then refines — matches /audit semantics).
-        tool_name: filterKind === 'llm' ? (filters.values.tool_name || undefined) : undefined,
-        tool: filterKind === 'llm' ? (filters.values.tool || undefined) : undefined,
-        outcome: filterKind === 'llm' ? oneOf(TOOL_CALL_OUTCOMES, filters.values.outcome) : undefined,
-        risk: filterKind === 'llm' ? oneOf(TOOL_RISKS, filters.values.risk) : undefined,
-        tool_id: filterKind === 'mcp' ? (filters.values.tool_id || undefined) : undefined,
-        resource_uri: filterKind === 'mcp' ? (filters.values.resource_uri || undefined) : undefined,
-        resource: filterKind === 'mcp' ? (filters.values.resource || undefined) : undefined,
-        prompt_id: filterKind === 'mcp' ? (filters.values.prompt_id || undefined) : undefined,
-        virtual_server_id: filterKind === 'mcp' ? (filters.values.virtual_server_id || undefined) : undefined,
-        upstream_server_id: filterKind === 'mcp' ? (filters.values.upstream_server_id || undefined) : undefined,
-        error_category: filterKind === 'mcp' || filterKind === 'web' ? (filters.values.error_category || undefined) : undefined,
-        surface: filterKind === 'web' ? (filters.values.surface || undefined) : undefined,
-        operation: filterKind === 'web' ? (filters.values.operation || undefined) : undefined,
+        ...q,
         start: narrowed ? undefined : start,
         end: narrowed ? undefined : end,
         request_id: focusRid,
@@ -205,17 +206,43 @@
   const exactSet = () => EXACT_FILTERS.filter((k) => !!filters.values[k]);
   let exactShown = $state<string[]>(exactSet());
 
+  /** The viewer asks for another list: neither the call a link opened nor the
+   *  row that was open belongs to it. */
+  function leaveOpened() {
+    focus = null;
+    expandedId = null;
+    filters.forget('request_id', 'invocation_id');
+  }
+
   async function applyFilters() {
+    leaveOpened();
     exactShown = exactSet();
     pager.reset();
     await loadCalls();
   }
 
   async function clearFilters() {
+    leaveOpened();
     filters.clear();
     exactShown = [];
     pager.reset();
     await loadCalls();
+  }
+
+  // What the rows shown were asked with, whatever stands in the fields now.
+  let asked = $state.raw<{ sent: Record<string, unknown>; kind: ToolCallKind }>({ sent: {}, kind: 'all' });
+  const chips = $derived(filterChips(asked.sent, {
+    apps,
+    virtualServers: virtualServers.map((v) => ({ id: v.id, name: v.slug })),
+    upstreamServers,
+  }, asked.kind).map((c) => (c.keys[0] === 'error_category' ? { ...c, label: m.browse_filter_result(), text: RESULTS[asked.sent.error_category as string]?.() ?? c.text } : c)));
+  // This page asks whether a call failed, not which error it met.
+  const RESULTS: Record<string, () => string> = { _any: m.tool_calls_failed, _none: m.tool_calls_succeeded };
+
+  function dropFilter(chip: FilterChip) {
+    // The one call a link opened is no filter of the page: the next load leaves it.
+    for (const key of chip.keys) if (key !== 'request_id') filters.values[key as FilterKey] = '';
+    void applyFilters();
   }
 
   function handleFilterKeydown(e: KeyboardEvent) {
@@ -251,113 +278,98 @@
   function filterByUser(email: string) {
     if (!email) return;
     filters.values.user_email = email;
-    pager.reset();
-    loadCalls();
+    void applyFilters();
   }
 </script>
 
-<div>
-  <header class="flex items-end justify-between gap-4 pb-4 mb-6 border-b border-(--border)">
-    <div>
-      <h1 class="text-2xl font-semibold text-(--text-primary)">Tool Calls</h1>
-      <p class="text-sm text-(--text-secondary) mt-1">
-        Cross-protocol invocations: LLM tool calls, MCP
-        <code class="font-mono text-xs">tools/call</code> /
-        <code class="font-mono text-xs">resources/read</code> /
-        <code class="font-mono text-xs">prompts/get</code>,
-        and built-in Web <code class="font-mono text-xs">search</code> /
-        <code class="font-mono text-xs">fetch</code>.
-      </p>
-    </div>
-  </header>
+<Page title={m.tool_calls_title()}>
+  {#snippet description()}<RichText text={m.tool_calls_subtitle()} codeClass="font-mono text-xs" />{/snippet}
 
-  <!-- Filter Bar — Kind → Common → Kind-specific. The kind-specific block is
-       hidden under `kind=all` so the operator narrows by kind first, then
-       refines. Same layout as /audit. -->
-  <div class="card p-3 mb-6">
-    <div class="flex flex-wrap items-end gap-3">
-      <!-- ── Kind (plain combo, matches App / Risk styling) ── -->
-      <FilterField label="Kind" class="min-w-30">
+  <!-- In the bar: the kind and what every kind has. In the box: the selected
+       kind's own, hidden under `all`: narrow by kind first. -->
+  <FilterBar active={chips} onremove={dropFilter} onclear={clearFilters} dirty={!!(filters.values.search || filters.values.user_email || filters.values.workspace_ids)}>
+      <FilterField label={m.browse_filter_kind()} class="min-w-30">
         <SelectInput bind:value={filters.values.kind} onchange={applyFilters}>
-          <option value="all">All</option>
-          <option value="llm">LLM</option>
-          <option value="mcp">MCP</option>
-          <option value="web">Web</option>
+          <option value="all">{m.browse_kind_every()}</option>
+          <option value="llm">{auditKindLabel('llm')}</option>
+          <option value="mcp">{auditKindLabel('mcp')}</option>
+          <option value="web">{auditKindLabel('web')}</option>
         </SelectInput>
       </FilterField>
 
       <!-- ── Common (apply across every kind) ── -->
-      <FilterField label="Search" class="flex-1 min-w-40">
+      <FilterField label={m.browse_filter_search()} class="flex-1 min-w-40">
         <TextInput
           bind:value={filters.values.search}
           onkeydown={handleFilterKeydown}
-          placeholder="Search content (3+ characters)..."
-          aria-label="Search"
+          placeholder={m.browse_search_placeholder()}
+          aria-label={m.browse_filter_search()}
         />
       </FilterField>
       <UserEmailFilter bind:value={filters.values.user_email} onfilter={applyFilters} />
       <WorkspaceFilter bind:value={filters.values.workspace_ids} onchange={applyFilters} />
       <div class="pb-px"><PeriodSelector selected={period.value} onchange={period.change} /></div>
-      <AppFilter bind:value={filters.values.app_id} {apps} label="App" onapply={applyFilters} />
+      {#snippet more()}
+      <AppFilter bind:value={filters.values.app_id} {apps} label={m.browse_filter_app()} onapply={applyFilters} />
 
       <!-- ── LLM-specific (visible only when kind=llm) ── -->
       {#if filterKind === 'llm'}
-        <FilterField label="Tool" class="min-w-35">
+        <FilterField label={m.common_tool()} class="min-w-35">
           <TextInput
             bind:value={filters.values.tool_name}
             onkeydown={handleFilterKeydown}
-            placeholder="Tool name..."
+            placeholder={m.tool_calls_tool_placeholder()}
             mono
           />
         </FilterField>
         <!-- The exact tool, set by a dashboard's per-tool link: shown only
              while set, so the list says what narrows it. -->
         {#if exactShown.includes('tool')}
-          <FilterField label="Tool (exact)" class="min-w-35">
+          <FilterField label={m.tool_calls_tool_exact()} class="min-w-35">
             <TextInput bind:value={filters.values.tool} onkeydown={handleFilterKeydown} mono data-testid="filter-tool-exact" />
           </FilterField>
         {/if}
-        <FilterField label="Risk" class="min-w-30">
+        <FilterField label={m.tool_rule_risk()} class="min-w-30">
           <SelectInput
             bind:value={filters.values.risk}
             onchange={applyFilters}
           >
-            <option value="">All risks</option>
-            <option value="safe">Safe</option>
-            <option value="caution">Caution</option>
-            <option value="danger">Danger</option>
-            <option value="unknown">Unknown</option>
-            <option value="blocked">Blocked</option>
+            <option value="">{m.tool_rule_all_risks()}</option>
+            <option value="safe">{m.tool_rule_risk_safe()}</option>
+            <option value="caution">{m.tool_rule_risk_caution()}</option>
+            <option value="danger">{m.tool_rule_risk_danger()}</option>
+            <option value="unknown">{m.tool_rule_risk_unknown()}</option>
+            <option value="blocked">{m.browse_filter_blocked()}</option>
           </SelectInput>
         </FilterField>
-        <FilterField label="Outcome" class="min-w-32.5">
+        <FilterField label={m.tool_calls_outcome()} class="min-w-32.5">
           <SelectInput bind:value={filters.values.outcome} onchange={applyFilters}>
-            <option value="">All outcomes</option>
-            <option value="ok">OK</option>
-            <option value="blocked">Blocked</option>
-            <option value="redacted">Redacted</option>
-            <option value="args_modified">Args modified</option>
-            <option value="would_block">Would block</option>
-            <option value="not_applied">Would change</option>
+            <option value="">{m.tool_calls_outcome_all()}</option>
+            <option value="ok">{m.tool_calls_ok()}</option>
+            <option value="blocked">{m.browse_filter_blocked()}</option>
+            <option value="redacted">{m.tool_calls_redacted()}</option>
+            <option value="args_modified">{m.tool_calls_args_modified()}</option>
+            <option value="would_block">{m.tool_calls_would_block()}</option>
+            <option value="not_applied">{m.tool_calls_would_change()}</option>
           </SelectInput>
         </FilterField>
       {/if}
 
       <!-- ── MCP and web ── -->
       {#if filterKind === 'mcp' || filterKind === 'web'}
-        <FilterField label="Result" class="min-w-32.5">
+        <FilterField label={m.browse_filter_result()} class="min-w-32.5">
           <SelectInput bind:value={filters.values.error_category} onchange={applyFilters} data-testid="filter-failed">
-            <option value="">All calls</option>
-            <option value="_any">Failed</option>
-            <option value={FINAL_FAILURES}>Failed for good</option>
-            <option value="_none">Succeeded</option>
+            <option value="">{m.tool_calls_all()}</option>
+            <option value="_any">{m.tool_calls_failed()}</option>
+            <option value={FINAL_FAILURES}>{m.browse_filter_error_final()}</option>
+            <option value="_none">{m.tool_calls_succeeded()}</option>
           </SelectInput>
         </FilterField>
       {/if}
 
       <!-- ── MCP-specific (visible only when kind=mcp) ── -->
       {#if filterKind === 'mcp'}
-        <FilterField label="Tool ID" class="min-w-35">
+        <FilterField label={m.browse_filter_tool_id()} class="min-w-35">
           <TextInput
             bind:value={filters.values.tool_id}
             onkeydown={handleFilterKeydown}
@@ -365,7 +377,7 @@
             mono
           />
         </FilterField>
-        <FilterField label="Resource URI" class="min-w-40">
+        <FilterField label={m.browse_filter_resource_uri()} class="min-w-40">
           <TextInput
             bind:value={filters.values.resource_uri}
             onkeydown={handleFilterKeydown}
@@ -374,29 +386,29 @@
           />
         </FilterField>
         {#if exactShown.includes('resource')}
-          <FilterField label="Resource (exact)" class="min-w-40">
+          <FilterField label={m.browse_filter_resource_exact()} class="min-w-40">
             <TextInput bind:value={filters.values.resource} onkeydown={handleFilterKeydown} mono data-testid="filter-resource-exact" />
           </FilterField>
         {/if}
-        <FilterField label="Prompt ID" class="min-w-35">
+        <FilterField label={m.browse_filter_prompt_id()} class="min-w-35">
           <TextInput
             bind:value={filters.values.prompt_id}
             onkeydown={handleFilterKeydown}
-            placeholder="prompt id..."
+            placeholder={m.browse_filter_prompt_id_placeholder()}
             mono
           />
         </FilterField>
-        <FilterField label="Endpoint" class="min-w-40">
+        <FilterField label={m.browse_filter_endpoint()} class="min-w-40">
           <SelectInput bind:value={filters.values.virtual_server_id} onchange={applyFilters}>
-            <option value="">All endpoints</option>
+            <option value="">{m.browse_filter_endpoint_all()}</option>
             {#each virtualServers as vs (vs.id)}
               <option value={vs.id}>{vs.slug}</option>
             {/each}
           </SelectInput>
         </FilterField>
-        <FilterField label="Upstream" class="min-w-40">
+        <FilterField label={m.browse_filter_upstream()} class="min-w-40">
           <SelectInput bind:value={filters.values.upstream_server_id} onchange={applyFilters}>
-            <option value="">All upstreams</option>
+            <option value="">{m.browse_filter_upstream_all()}</option>
             {#each upstreamServers as us (us.id)}
               <option value={us.id}>{us.name}</option>
             {/each}
@@ -406,33 +418,27 @@
 
       <!-- ── Web-specific (visible only when kind=web) ── -->
       {#if filterKind === 'web'}
-        <FilterField label="Surface" class="min-w-35">
+        <FilterField label={m.browse_filter_surface()} class="min-w-35">
           <SelectInput bind:value={filters.values.surface} onchange={applyFilters}>
-            <option value="">All surfaces</option>
-            <option value="mcp">MCP</option>
-            <option value="substitution">Substitution</option>
-            <option value="admin_test">Admin test</option>
+            <option value="">{m.tool_calls_surface_all()}</option>
+            <option value="mcp">{auditKindLabel('mcp')}</option>
+            <option value="substitution">{m.browse_filter_surface_substitution()}</option>
+            <option value="admin_test">{m.browse_filter_surface_admin_test()}</option>
           </SelectInput>
         </FilterField>
-        <FilterField label="Operation" class="min-w-30">
+        <FilterField label={m.browse_filter_operation()} class="min-w-30">
           <SelectInput bind:value={filters.values.operation} onchange={applyFilters}>
-            <option value="">All operations</option>
-            <option value="search">Search</option>
-            <option value="fetch">Fetch</option>
+            <option value="">{m.browse_filter_operation_all()}</option>
+            <option value="search">{m.browse_filter_web_search()}</option>
+            <option value="fetch">{m.browse_filter_web_fetch()}</option>
           </SelectInput>
         </FilterField>
       {/if}
 
-      <button
-        onclick={clearFilters}
-        class="px-3 py-1.5 border border-(--border) rounded-lg text-(--text-secondary) text-sm hover:text-(--text-primary) transition-colors"
-      >
-        Clear
-      </button>
-    </div>
-  </div>
+      {/snippet}
+  </FilterBar>
   {#if searchTooShort(filters.values.search)}
-    <p class="-mt-3 mb-6 text-xs text-(--warning)">{m.browse_search_too_short({ min: MIN_SEARCH_CHARS })}</p>
+    <p class="text-xs text-(--warning)">{m.browse_search_too_short({ min: MIN_SEARCH_CHARS })}</p>
   {/if}
 
   <!-- Card list -->
@@ -465,15 +471,15 @@
       {/each}
       {#if calls.length === 0}
         <EmptyState
-          title="No tool calls match these filters"
-          body="Loosen the time window or clear filters above. If you're deep-linked to a specific request, the row may sit in a partition outside the current scan."
+          title={m.tool_calls_none()}
+          body={m.tool_calls_none_body()}
         >
           {#snippet action()}
             <button
               onclick={clearFilters}
               class="px-4 py-1.5 text-sm rounded-lg border border-(--border) text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors"
             >
-              Clear filters
+              {m.browse_clear_filters()}
             </button>
           {/snippet}
         </EmptyState>
@@ -481,4 +487,4 @@
     </div>
     <Pagination state={pager} onchange={loadCalls} itemsShown={calls.length} />
   {/if}
-</div>
+</Page>

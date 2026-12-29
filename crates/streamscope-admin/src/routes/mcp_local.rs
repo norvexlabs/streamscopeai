@@ -184,7 +184,7 @@ pub(crate) async fn slug_is_taken(conn: &mut Scoped, slug: &str) -> Result<bool,
 pub(crate) async fn refuse_taken_slug(conn: &mut Scoped, slug: &str) -> Result<(), ApiError> {
     if slug_is_taken(conn, slug).await? {
         return Err(slug_taken(
-            "a local server or an MCP endpoint already uses this slug — a client config holds one entry per slug",
+            "a local server or an MCP endpoint already uses this slug: choose another one",
         ));
     }
     Ok(())
@@ -276,7 +276,7 @@ pub(crate) async fn insert_local_server(
         .map_err(|e| {
             if is_unique_violation(&e) {
                 return slug_taken(
-                    "a local server or an MCP endpoint already uses this slug — a client config holds one entry per slug",
+                    "a local server or an MCP endpoint already uses this slug: choose another one",
                 );
             }
             tracing::error!(error = %e, "insert local server");
@@ -404,7 +404,7 @@ fn invalid(msg: impl Into<String>) -> ApiError {
 /// A server typed by hand.
 fn typed(req: &CreateMcpLocalServer) -> Result<Described, ApiError> {
     let (Some(slug), Some(name), Some(launch)) = (&req.slug, &req.name, &req.launch) else {
-        return Err(invalid("a server needs a slug, a name and a launch, or a catalog package to start from"));
+        return Err(invalid("give a slug, a name and a launch command, or choose a package of the catalog"));
     };
     let description = req.description.as_deref().map(str::trim).filter(|d| !d.is_empty());
     Ok(Described { slug: slug.clone(), name: name.clone(), description: description.map(str::to_string), launch: launch.clone() })
@@ -588,8 +588,8 @@ pub async fn update_mcp_local_server(
     // withdrawn: it never changes.
     if req.slug.as_deref().is_some_and(|slug| slug != stored_slug) {
         return Err(ApiError::bad_request(
-            "a local server's slug cannot be changed: client configs already written hold it under this slug — \
-             delete the server and add it again under the new one",
+            "a local server's slug cannot change, because client configs already use it. Delete \
+             the server, then add it again with the new slug",
         )
         .code(ApiErrorCode::McpLocalServerSlugImmutable));
     }

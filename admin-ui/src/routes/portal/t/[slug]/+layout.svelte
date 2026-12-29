@@ -10,6 +10,7 @@
   import PortalWorkspaceSelector from '#lib/components/PortalWorkspaceSelector.svelte';
   import { setPortalSlug } from '#lib/portal-client.js';
   import { setAccountingCurrency } from '#lib/currency.svelte.js';
+  import CommandPalette from '#lib/components/nav/CommandPalette.svelte';
   import SidebarNav from '#lib/components/nav/SidebarNav.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import BrandMark from '#lib/components/BrandMark.svelte';
@@ -119,6 +120,7 @@
       {/if}
     </div>
     <div class="flex-1 min-h-0 flex flex-col overflow-y-auto overflow-x-visible">
+      <CommandPalette nav={filteredPortalNav} {collapsed} />
       <SidebarNav nav={filteredPortalNav} {collapsed} />
     </div>
     <div class="border-t border-(--border) p-3 shrink-0 flex items-center justify-center gap-2">
@@ -132,7 +134,7 @@
       <PortalWorkspaceSelector />
       <!-- No auto-refresh on the portal: many members, each refreshes by hand. -->
       <RefreshButton label={m.portal_layout_refresh()} title={m.portal_layout_refresh_title()} />
-      <LocaleSelector />
+      <LocaleSelector compact />
       {#if data?.portalUser}
         <div class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg">
           <div class="w-7 h-7 rounded-full bg-(--accent)/15 flex items-center justify-center shrink-0">
@@ -157,7 +159,7 @@
     <!-- Page content, mounted afresh for each tenant: nothing a page set up
          for one tenant (its filters, the remembered lens it seeded) carries
          over to the next. -->
-    <main class="flex-1 p-8 overflow-x-clip">
+    <main class="flex-1 px-8 py-5 overflow-x-clip">
       {#key slug}
         {@render children()}
       {/key}

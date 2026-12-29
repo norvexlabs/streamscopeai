@@ -1,5 +1,6 @@
 <script lang="ts">
   import { useLoadView } from '#lib/loadView.svelte.js';
+  import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import type { components } from '#lib/generated/api-types.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
@@ -40,7 +41,7 @@
 
 <DashboardScaffold
   title="MCP"
-  subtitle="Which tools and servers are used, by whom, and which fail"
+  subtitle={m.dash_mcp_subtitle()}
 >
   {#if lookupView.skeleton}
     <div class="flex items-center justify-center py-16">

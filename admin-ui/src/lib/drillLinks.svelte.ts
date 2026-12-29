@@ -6,6 +6,7 @@
 import { consoleScope, dashboardWorkspaceParam } from '#lib/scope.svelte.js';
 import { drillTargetHref, type DrillDown } from '#lib/deeplinks.js';
 import type { CallSort } from '#lib/callList.js';
+import { m } from '#lib/paraglide/messages.js';
 
 export type { DrillDown };
 
@@ -27,5 +28,8 @@ export function callLink(
   name: string,
 ): { href: string | undefined; title: string } {
   const failed = sort === 'errors' ? row.errors_drill_down : null;
-  return { href: drillLink(failed ?? row.drill_down), title: `View ${failed ? 'failed calls' : 'calls'} for ${name}` };
+  return {
+    href: drillLink(failed ?? row.drill_down),
+    title: failed ? m.drill_view_failed_calls({ name }) : m.drill_view_calls({ name }),
+  };
 }

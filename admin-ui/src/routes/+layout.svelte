@@ -1,5 +1,6 @@
 <script lang="ts">
   import '@fontsource-variable/archivo';
+  import '@fontsource-variable/inter';
   import '../app.css';
   import ToastHost from '#lib/components/ToastHost.svelte';
   import NavigationProgress from '#lib/components/NavigationProgress.svelte';

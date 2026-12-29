@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
   import Callout from '#lib/components/Callout.svelte';
+  import RichText from '#lib/components/RichText.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import FormModal from '#lib/components/forms/FormModal.svelte';
   import Modal from '#lib/components/Modal.svelte';
@@ -71,6 +73,7 @@
 
   /** Which class holds a star now, for the editor's "currently" hint. */
   const holderOf = (pick: (c: QosClass) => boolean) => classes.find(pick)?.name ?? null;
+  const withHolder = (help: string, holder: string | null) => (holder ? `${help} ${m.settings_qos_currently({ name: holder })}` : help);
 
   async function load() {
     loading = true;
@@ -79,7 +82,7 @@
       adminApi.GET('/api/v1/admin/qos-classes/deployment-limits', {}),
     ]);
     if (c.error) {
-      toast.error('Failed to load priority classes', { body: extractError(c.error) });
+      toast.error(m.settings_qos_load_failed(), { body: extractError(c.error) });
     } else {
       classes = c.data?.items ?? [];
     }
@@ -116,7 +119,7 @@
       const { error } = await adminApi.POST('/api/v1/admin/qos-classes/{id}/actions/set-default', {
         params: { path: { id } },
       });
-      if (error) return `Could not make it the default class: ${extractError(error)}`;
+      if (error) return m.settings_qos_star_failed({ reason: extractError(error) });
     }
     const wasMint = before?.mint_default_for ?? null;
     const wantMint: MintKind | null = formMintInteractive ? 'interactive' : formMintAutomation ? 'automation' : null;
@@ -125,18 +128,18 @@
         params: { path: { id } },
         body: { kind: wantMint },
       });
-      if (error) return `Could not change which new keys start on it: ${extractError(error)}`;
+      if (error) return m.settings_qos_mint_failed({ reason: extractError(error) });
     }
     return null;
   }
 
   async function save() {
     if (!formName.trim()) {
-      formError = 'Name is required.';
+      formError = m.settings_name_required();
       return;
     }
     if (formRank == null) {
-      formError = 'Rank is required.';
+      formError = m.settings_qos_rank_required();
       return;
     }
     saving = true;
@@ -164,7 +167,7 @@
       const { data, error } = await adminApi.POST('/api/v1/admin/qos-classes', { body });
       if (error || !data) {
         saving = false;
-        formError = error ? extractError(error) : 'The class was not created.';
+        formError = error ? extractError(error) : m.settings_qos_not_created();
         return;
       }
       id = data.id;
@@ -179,7 +182,7 @@
       return;
     }
     closeForm();
-    toast.success(editing ? 'Class updated' : 'Class created');
+    toast.success(editing ? m.settings_qos_updated() : m.settings_qos_created());
   }
 
   async function confirmDelete() {
@@ -197,14 +200,14 @@
       const code = extractErrorCode(err);
       toast.error(
         code === 'qos_class_in_use'
-          ? 'Still in use — pick a class to move its workspaces and keys to.'
-          : 'Failed to delete the class',
+          ? m.settings_qos_in_use()
+          : m.settings_qos_delete_failed(),
         { body: extractError(err) },
       );
       return;
     }
     deleteTarget = null;
-    toast.success('Class deleted');
+    toast.success(m.settings_qos_deleted());
     await load();
   }
 
@@ -218,41 +221,35 @@
 
 <div class="space-y-6">
   <div>
-    <h3 class="text-sm font-semibold text-(--text-primary)">Priority under load</h3>
+    <h3 class="text-sm font-semibold text-(--text-primary)">{m.settings_qos_title()}</h3>
     <p class="text-xs text-(--text-secondary) mt-1 max-w-3xl">
-      Which requests go first when a model has no capacity left. Nothing here applies while an
-      upstream has room to spare — priority decides the order of a queue, and with capacity free
-      there is no queue. Set an upstream's capacity on its server page, under Scheduling.
+      {m.settings_qos_intro()}
     </p>
     {#if ladder}
       <p class="text-xs text-(--text-secondary) mt-2">
-        Served in this order: <span class="font-medium text-(--text-primary)">{ladder}</span>.
-        Within one class, the caller who has used the model least goes first.
+        {m.settings_qos_order()} <span class="font-medium text-(--text-primary)">{ladder}</span>.
+        {m.settings_qos_order_within()}
       </p>
     {/if}
     {#if defaultWaitText && maxWaitText}
       <p class="text-xs text-(--text-secondary) mt-2" data-testid="qos-deployment-limits">
-        Set by the operator for this deployment: a request waits
-        <span class="font-medium text-(--text-primary)">{defaultWaitText}</span> unless its class
-        says otherwise, and never longer than
-        <span class="font-medium text-(--text-primary)">{maxWaitText}</span>.
+        <RichText text={m.settings_qos_limits({ wait: defaultWaitText, max: maxWaitText })} strongClass="font-medium text-(--text-primary)" />
       </p>
     {/if}
   </div>
 
   <div class="flex items-center justify-between">
     <div>
-      <h4 class="text-sm font-semibold text-(--text-primary)">Classes</h4>
+      <h4 class="text-sm font-semibold text-(--text-primary)">{m.settings_qos_classes()}</h4>
       <p class="text-xs text-(--text-secondary) mt-0.5">
-        A ★ badge marks a default: the class for anything that names none, and the class new keys
-        start on. Change them in Edit.
+        {m.settings_qos_classes_help()}
       </p>
     </div>
     <button
       onclick={() => openForm(null)}
       class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) text-sm font-medium rounded-lg transition-colors"
     >
-      New Class
+      {m.settings_qos_new()}
     </button>
   </div>
 
@@ -260,18 +257,18 @@
     <div class="w-32 h-4 bg-(--bg-primary) rounded-sm animate-pulse"></div>
   {:else if classes.length === 0}
     <p class="text-xs text-(--text-secondary) px-3 py-4 text-center">
-      No priority classes. Every request is treated the same when a model is busy.
+      {m.settings_qos_none()}
     </p>
   {:else}
     <div class="overflow-x-auto">
       <table class="w-full text-sm">
         <thead>
           <tr class="border-b border-(--border)">
-            <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Class</th>
-            <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Rank</th>
-            <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">At saturation</th>
-            <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Waits up to</th>
-            <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium" title="Workspaces, keys and route targets set to this class">Assigned to</th>
+            <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.settings_qos_class()}</th>
+            <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.settings_qos_rank()}</th>
+            <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.settings_qos_saturation()}</th>
+            <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.settings_qos_waits()}</th>
+            <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium" title={m.settings_qos_assigned_tip()}>{m.settings_qos_assigned()}</th>
             <th class="px-3 py-2"></th>
           </tr>
         </thead>
@@ -284,13 +281,13 @@
                 <div class="flex items-center gap-2 flex-wrap">
                   <span class="font-medium text-(--text-primary)">{c.name}</span>
                   {#if c.is_default}
-                    <TagBadge color="teal" title="Workspaces and keys with no class of their own run as this">★ default</TagBadge>
+                    <TagBadge color="teal" title={m.settings_qos_default_tip()}>{m.settings_qos_star_default()}</TagBadge>
                   {/if}
                   {#if c.mint_default_for === 'interactive'}
-                    <TagBadge color="blue" title="New keys a person creates for their own tool start on this">★ new tool keys</TagBadge>
+                    <TagBadge color="blue" title={m.settings_qos_tool_tip()}>{m.settings_qos_star_tool()}</TagBadge>
                   {/if}
                   {#if c.mint_default_for === 'automation'}
-                    <TagBadge color="neutral" title="New keys for CI and service accounts start on this">★ new automation keys</TagBadge>
+                    <TagBadge color="neutral" title={m.settings_qos_auto_tip()}>{m.settings_qos_star_auto()}</TagBadge>
                   {/if}
                 </div>
                 {#if c.description}
@@ -299,28 +296,28 @@
               </td>
               <td class="px-3 py-2 text-right font-mono text-(--text-secondary)">{c.rank}</td>
               <td class="px-3 py-2 text-(--text-secondary)">
-                {c.sheddable ? 'Refused right away' : 'Waits its turn'}
+                {c.sheddable ? m.settings_qos_refused_now() : m.settings_qos_waits_turn()}
               </td>
               <td class="px-3 py-2 text-right font-mono whitespace-nowrap" data-qos-wait>
                 {#if c.sheddable}
-                  <span class="text-(--text-tertiary)" title="Refused right away: never waits">--</span>
+                  <span class="text-(--text-tertiary)" title={m.settings_qos_never_waits()}>--</span>
                 {:else if wait == null}
-                  <span class="text-(--text-tertiary)">{c.queue_ttl_ms == null ? 'deployment default' : formatDuration(c.queue_ttl_ms)}</span>
+                  <span class="text-(--text-tertiary)">{c.queue_ttl_ms == null ? m.settings_qos_deployment_default() : formatDuration(c.queue_ttl_ms)}</span>
                 {:else if wait.source === 'default'}
-                  <span class="text-(--text-tertiary)" title="The deployment default — this class names no wait of its own">{formatWaitRange(wait, formatDuration)} · default</span>
+                  <span class="text-(--text-tertiary)" title={m.settings_qos_default_wait_tip()}>{m.settings_qos_wait_default({ wait: formatWaitRange(wait, formatDuration) })}</span>
                 {:else if wait.capped}
-                  <span class="text-(--warning-text)" title="The class asks for {formatDuration(c.queue_ttl_ms)}; the deployment allows at most {maxWaitText}">{formatWaitRange(wait, formatDuration)} (capped)</span>
+                  <span class="text-(--warning-text)" title={m.settings_qos_capped_tip({ asked: formatDuration(c.queue_ttl_ms), max: maxWaitText ?? '--' })}>{m.settings_qos_wait_capped({ wait: formatWaitRange(wait, formatDuration) })}</span>
                 {:else}
                   <span class="text-(--text-secondary)">{formatWaitRange(wait, formatDuration)}</span>
                 {/if}
               </td>
               <td class="px-3 py-2 text-xs text-(--text-secondary)" data-qos-assigned>
-                {assigned.length > 0 ? assigned.join(' · ') : 'Nothing'}
+                {assigned.length > 0 ? assigned.join(' · ') : m.settings_qos_nothing()}
               </td>
               <td class="px-3 py-2 text-right whitespace-nowrap">
-                <button onclick={() => openForm(c)} class="text-xs text-(--accent) hover:underline">Edit</button>
+                <button onclick={() => openForm(c)} class="text-xs text-(--accent) hover:underline">{m.common_edit()}</button>
                 {#if !c.is_default}
-                  <button onclick={() => openDelete(c)} class="ml-3 text-xs text-(--error) hover:underline">Delete</button>
+                  <button onclick={() => openDelete(c)} class="ml-3 text-xs text-(--error) hover:underline">{m.common_delete()}</button>
                 {/if}
               </td>
             </tr>
@@ -333,46 +330,45 @@
 
 <FormModal
   open={showForm}
-  title={editing ? 'Edit class' : 'New class'}
+  title={editing ? m.settings_qos_edit_title() : m.settings_qos_new_title()}
   {form}
   {saving}
   error={formError}
-  saveLabel="Save"
+  saveLabel={m.common_save()}
   onclose={closeForm}
   onsave={save}
   maxWidth="max-w-lg"
 >
-  <FormField label="Name" for="qos-name">
-    <TextInput id="qos-name" bind:value={formName} oninput={form.markDirty} placeholder="Interactive" />
+  <FormField label={m.common_name()} for="qos-name">
+    <TextInput id="qos-name" bind:value={formName} oninput={form.markDirty} placeholder={m.settings_qos_name_example()} />
   </FormField>
-  <FormField label="Description" for="qos-description">
-    <TextInput id="qos-description" bind:value={formDescription} oninput={form.markDirty} placeholder="A person is waiting for this answer." />
+  <FormField label={m.common_description()} for="qos-description">
+    <TextInput id="qos-description" bind:value={formDescription} oninput={form.markDirty} placeholder={m.settings_qos_description_example()} />
   </FormField>
-  <FormField label="Rank" for="qos-rank" help="Lower goes first. The numbers themselves mean nothing — only their order does.">
+  <FormField label={m.settings_qos_rank()} for="qos-rank" help={m.settings_qos_rank_help()}>
     <NumberInput id="qos-rank" bind:value={formRank} oninput={form.markDirty} />
   </FormField>
-  <FormField label="At saturation" for="qos-shed">
+  <FormField label={m.settings_qos_saturation()} for="qos-shed">
     <SelectInput
       id="qos-shed"
       bind:value={() => (formSheddable ? 'shed' : 'queue'), (v) => (formSheddable = v === 'shed')}
       onchange={form.markDirty}
     >
-      <option value="queue">Wait its turn</option>
-      <option value="shed">Refuse right away</option>
+      <option value="queue">{m.settings_qos_opt_wait()}</option>
+      <option value="shed">{m.settings_qos_opt_refuse()}</option>
     </SelectInput>
   </FormField>
   {#if formSheddable}
-    <Callout severity="warning" title="Refused rather than delayed">
-      A request of this class is turned away the moment the model is full, instead of waiting.
-      Use it for traffic that is better retried later than served late.
+    <Callout severity="warning" title={m.settings_qos_shed_title()}>
+      {m.settings_qos_shed_body()}
     </Callout>
   {:else}
     <FormField
-      label="Waits up to (seconds)"
+      label={m.settings_qos_wait_label()}
       for="qos-wait"
       help={maxWaitText
-        ? `How long a request of this class waits for capacity before it is refused with a retry hint. Empty uses the deployment default; the deployment never holds a request longer than ${maxWaitText}.`
-        : 'How long a request of this class waits for capacity before it is refused with a retry hint. Empty uses the deployment default.'}
+        ? m.settings_qos_wait_help_max({ max: maxWaitText })
+        : m.settings_qos_wait_help()}
     >
       <NumberInput
         id="qos-wait"
@@ -380,55 +376,53 @@
         oninput={form.markDirty}
         min={1}
         max={600}
-        placeholder={defaultWaitText ? `${defaultWaitText} — deployment default` : 'deployment default'}
+        placeholder={defaultWaitText ? m.settings_qos_wait_placeholder({ wait: defaultWaitText }) : m.settings_qos_deployment_default()}
       />
     </FormField>
     {#if formWait?.capped}
-      <Callout severity="info" title="Capped by the deployment">
-        The gateways hold a request at most {maxWaitText}, so this class waits
-        {formatWaitRange(formWait, formatDuration)}.
+      <Callout severity="info" title={m.settings_qos_capped_title()}>
+        {m.settings_qos_capped_body({ max: maxWaitText ?? '--', wait: formatWaitRange(formWait, formatDuration) })}
       </Callout>
     {/if}
   {/if}
 
   <div class="pt-2 border-t border-(--border) space-y-3">
-    <p class="text-xs text-(--text-secondary) uppercase tracking-wider">Default for</p>
+    <p class="text-xs text-(--text-secondary) uppercase tracking-wider">{m.settings_qos_default_for()}</p>
     <ToggleSetting
-      label="Anything that names no class"
+      label={m.settings_qos_any()}
       description={editing?.is_default
-        ? 'Workspaces and keys with no class of their own run as this. To change it, make another class the default.'
-        : `Workspaces and keys with no class of their own run as this.${holderOf((c) => c.is_default) ? ` Currently: ${holderOf((c) => c.is_default)}.` : ''}`}
+        ? m.settings_qos_any_locked()
+        : withHolder(m.settings_qos_any_help(), holderOf((c) => c.is_default))}
       bind:value={formDefault}
       onValueChange={form.markDirty}
       disabled={editing?.is_default ?? false}
     />
     <ToggleSetting
-      label="New keys for a person's own tool"
-      description={`Keys created from the portal Quickstart or a CLI sign-in start on this, within what the workspace allows.${!formMintInteractive && holderOf((c) => c.mint_default_for === 'interactive') ? ` Currently: ${holderOf((c) => c.mint_default_for === 'interactive')}.` : ''}`}
+      label={m.settings_qos_tool_keys()}
+      description={withHolder(m.settings_qos_tool_keys_help(), formMintInteractive ? null : holderOf((c) => c.mint_default_for === 'interactive'))}
       bind:value={formMintInteractive}
       onValueChange={(v) => { form.markDirty(); if (v) formMintAutomation = false; }}
     />
     <ToggleSetting
-      label="New automation keys"
-      description={`Keys created for CI and service accounts start on this.${!formMintAutomation && holderOf((c) => c.mint_default_for === 'automation') ? ` Currently: ${holderOf((c) => c.mint_default_for === 'automation')}.` : ''}`}
+      label={m.settings_qos_auto_keys()}
+      description={withHolder(m.settings_qos_auto_keys_help(), formMintAutomation ? null : holderOf((c) => c.mint_default_for === 'automation'))}
       bind:value={formMintAutomation}
       onValueChange={(v) => { form.markDirty(); if (v) formMintInteractive = false; }}
     />
   </div>
 </FormModal>
 
-<Modal open={deleteTarget !== null} title="Delete priority class" onclose={() => (deleteTarget = null)} maxWidth="max-w-md">
+<Modal open={deleteTarget !== null} title={m.settings_qos_delete_title()} onclose={() => (deleteTarget = null)} maxWidth="max-w-md">
   {#if deleteTarget}
     <p class="text-sm text-(--text-primary)">
-      Delete <strong>{deleteTarget.name}</strong>?
+      {m.settings_delete_named({ name: deleteTarget.name })}
     </p>
     {#if referenceCount(deleteTarget) > 0}
       <p class="text-sm text-(--text-secondary) mt-2">
-        {deleteTarget.workspace_count} workspace(s), {deleteTarget.key_count} key(s) and
-        {deleteTarget.route_target_count} route target(s) run as this class. Pick where they go:
+        {m.settings_qos_delete_used({ uses: assignmentSummary({ ...deleteTarget, is_default: false }).join(', ') })}
       </p>
       <div class="mt-3">
-        <FormField label="Move them to" for="qos-reassign">
+        <FormField label={m.settings_qos_move()} for="qos-reassign">
           <SelectInput id="qos-reassign" bind:value={reassignTo}>
             {#each classes.filter((c) => c.id !== deleteTarget?.id) as c (c.id)}
               <option value={c.id}>{c.name}</option>
@@ -437,7 +431,7 @@
         </FormField>
       </div>
     {:else}
-      <p class="text-sm text-(--text-secondary) mt-2">Nothing runs as this class.</p>
+      <p class="text-sm text-(--text-secondary) mt-2">{m.settings_qos_delete_unused()}</p>
     {/if}
     <div class="flex items-center gap-3 mt-4">
       <button
@@ -445,13 +439,13 @@
         disabled={deleting || (referenceCount(deleteTarget) > 0 && !reassignTo)}
         class="px-3 py-1.5 bg-(--error) hover:bg-(--error)/85 text-(--error-fg) text-sm font-medium rounded-lg transition-colors disabled:opacity-50"
       >
-        {deleting ? 'Deleting…' : 'Delete'}
+        {deleting ? m.common_deleting() : m.common_delete()}
       </button>
       <button
         onclick={() => (deleteTarget = null)}
         class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm font-medium rounded-lg transition-colors"
       >
-        Cancel
+        {m.common_cancel()}
       </button>
     </div>
   {/if}

@@ -1,4 +1,5 @@
-import { formatAmount, formatCost } from '#lib/formatters.js';
+import { formatAmount, formatCost, formatPercent } from '#lib/formatters.js';
+import { m } from '#lib/paraglide/messages.js';
 
 /** Per-key budget payload shared by the create form, mint form, and edit modal. */
 export interface KeyBudget {
@@ -17,8 +18,8 @@ export function budgetSummary(
   monthly: number | null | undefined,
 ): string | null {
   const parts: string[] = [];
-  if (daily != null) parts.push(`${formatCost(daily)}/day`);
-  if (monthly != null) parts.push(`${formatCost(monthly)}/mo`);
+  if (daily != null) parts.push(m.budget_per_day({ amount: formatCost(daily) }));
+  if (monthly != null) parts.push(m.budget_per_month({ amount: formatCost(monthly) }));
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
@@ -34,9 +35,8 @@ export function spendVsCap(
 ): string | null {
   if (cap == null || cap <= 0) return null;
   const s = spent ?? 0;
-  const pct = Math.round((s / cap) * 100);
   // Exact amounts (not abbreviated) — a spend/cap comparison must stay precise.
-  return `${formatAmount(s)} / ${formatAmount(cap)} (${pct}%)`;
+  return `${formatAmount(s)} / ${formatAmount(cap)} (${formatPercent(Math.round((s / cap) * 100), 0)})`;
 }
 
 /**
@@ -62,7 +62,7 @@ export function buildKeyBudget(
   mode: string,
 ): KeyBudget | undefined {
   const d = parseCap(daily);
-  const m = parseCap(monthly);
-  if (d == null && m == null) return undefined;
-  return { daily_budget: d, monthly_budget: m, budget_mode: mode };
+  const month = parseCap(monthly);
+  if (d == null && month == null) return undefined;
+  return { daily_budget: d, monthly_budget: month, budget_mode: mode };
 }

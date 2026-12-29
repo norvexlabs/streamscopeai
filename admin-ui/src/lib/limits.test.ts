@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  inheritedNote,
   allowsInherit,
   asLimitBucket,
   compareToDefault,
@@ -151,5 +152,16 @@ describe('asLimitBucket', () => {
     expect(asLimitBucket('organisation')).toBe('organisation');
     expect(asLimitBucket('user')).toBeNull();
     expect(asLimitBucket(null)).toBeNull();
+  });
+});
+
+describe('inheritedNote', () => {
+  it('marks a cap from the default only in a layer that has its own too', () => {
+    const own = { bucket: 'member', source: 'exception' };
+    expect(inheritedNote(own, { inherited: true })).toBeTruthy();
+    expect(inheritedNote(own, { inherited: false })).toBeUndefined();
+    expect(inheritedNote({ bucket: 'member', source: 'member_default' }, { inherited: true })).toBeUndefined();
+    expect(inheritedNote({ bucket: 'workspace', source: 'own' }, { inherited: true })).toBeTruthy();
+    expect(inheritedNote({ bucket: 'workspace', source: 'tenant_default' }, { inherited: true })).toBeUndefined();
   });
 });

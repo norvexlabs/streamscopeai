@@ -883,6 +883,7 @@ async fn metrics_are_not_exposed_on_the_main_port() {
 /// and label values, and nothing it does not list.
 #[tokio::test]
 async fn the_exposition_matches_the_catalog() {
+    use streamscope_core::metrics::catalog::Page;
     let rig = rig();
     let dir = std::env::temp_dir().join(format!("streamscope_metrics_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -895,8 +896,10 @@ async fn the_exposition_matches_the_catalog() {
         app: rig.state.clone(),
         mcp: rig.mcp.clone(),
     });
-    let resp = router
-        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+    let features: &[&str] = if cfg!(feature = "alloc-stats") { &["alloc-stats"] } else { &[] };
+    for page in [Page::Key, Page::Debug] {
+    let resp = router.clone()
+        .oneshot(Request::builder().uri(page.path()).body(Body::empty()).unwrap())
         .await
         .expect("router responds");
     assert_eq!(resp.status(), StatusCode::OK);
@@ -904,16 +907,17 @@ async fn the_exposition_matches_the_catalog() {
         axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body").to_vec(),
     )
     .expect("utf-8 exposition");
-    let _ = std::fs::remove_dir_all(&dir);
 
     // Every family, help text, type, label and label value is the catalog's.
-    let features: &[&str] = if cfg!(feature = "alloc-stats") { &["alloc-stats"] } else { &[] };
     let problems = streamscope_core::metrics::catalog::exposition_problems(
         streamscope_core::metrics::catalog::Service::Proxy,
+        page,
         &text,
         features,
     );
     assert!(problems.is_empty(), "the exposition departs from the catalog:\n{}\n\n{text}", problems.join("\n"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The outcome series of a rendered exposition that counted anything, with
@@ -990,7 +994,7 @@ async fn a_refusal_on_each_surface_is_counted_once_at_its_end() {
     assert_eq!(rig.stats.snapshot().requests_total, 2);
     // The MCP refusal is an operation too.
     assert!(
-        text.lines().any(|l| l == "streamscope_proxy_mcp_operation_duration_seconds_count{mcp_method=\"other\",error_type=\"refused\"} 1"),
+        text.lines().any(|l| l == "mcp_server_operation_duration_seconds_count{mcp_method_name=\"other\",error_type=\"refused\"} 1"),
         "{text}"
     );
 }

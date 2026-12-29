@@ -12,6 +12,7 @@
   import { signalTitle } from '#lib/findings.js';
   import Icon from '#lib/components/Icon.svelte';
   import { m } from '#lib/paraglide/messages.js';
+  import { formatNumber } from '#lib/formatters.js';
 
   interface Props {
     graph: Graph;
@@ -60,7 +61,7 @@
   const stroke = (l: { active: number; failed: number }, to: GraphNode) =>
     !l.active ? 'var(--border)' : l.failed / l.active > FAILING ? 'var(--error)' : color(to);
   const hint = (n: GraphNode) =>
-    n.folded ? m.activity_more_hint() : `${n.hint ?? n.label}\n${m.activity_node_hint({ active: n.active, count: n.count, failed: n.failed })}${MARKED.filter((s) => n[s]).map((s) => `\n${SIGNALS[s].label()}: ${n[s]}`).join('')}${n.finding ? `\n${signalTitle(n.finding)}` : ''}`;
+    n.folded ? m.activity_more_hint() : `${n.hint ?? n.label}\n${m.activity_node_hint({ active: formatNumber(n.active), count: formatNumber(n.count), failed: formatNumber(n.failed) })}${MARKED.filter((s) => n[s]).map((s) => `\n${m.text_with_names({ text: SIGNALS[s].label(), names: formatNumber(n[s]) })}`).join('')}${n.finding ? `\n${signalTitle(n.finding)}` : ''}`;
 
   // The flow draws what is active alone, so it counts its own columns: one that
   // a selection empties takes no room.
@@ -161,7 +162,7 @@
                   stroke={stroke({ active: l.value, failed: l.failed }, l.target as unknown as GraphNode)}
                   stroke-width={Math.max(1, l.width ?? 1)}
                   opacity="0.35"
-                ><title>{m.activity_link_hint({ from: l.source.label, to: l.target.label, count: l.value })}</title></path>
+                ><title>{m.activity_link_hint({ from: l.source.label, to: l.target.label, count: formatNumber(l.value) })}</title></path>
               {/each}
               {#each nodes as n (n.id)}
                 {const own = $derived(n as unknown as GraphNode)}

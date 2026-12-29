@@ -277,7 +277,7 @@ pub(crate) fn require_stored_values_valid(
             && streamscope_core::mcp::header_inputs::validate_value(id, &spec.declared.input, value).is_err()
         {
             return Err(ApiError::bad_request(format!(
-                "the stored value of '{id}' no longer fits its declaration; set a new value for it"
+                "the saved value of '{id}' is not valid any more: set a new one"
             ))
             .code(ApiErrorCode::McpRemoteInvalid));
         }
@@ -497,11 +497,10 @@ pub(crate) fn first_unusable_on_oauth(bound: &[Bound]) -> Option<&Bound> {
 fn oauth_binding_error(virtual_server_slug: &str, upstream_name: &str) -> ApiError {
     ApiError::conflict(
         format!(
-            "upstream '{upstream_name}' reads the client's own Authorization header, and virtual \
-             server '{virtual_server_slug}' signs its clients in with OAuth, whose Authorization \
-             carries the gateway's token — such a client can never reach the upstream; turn OAuth \
-             sign-in off on the virtual server, or have the administrator or each user fill \
-             Authorization"
+            "upstream '{upstream_name}' needs the client's own Authorization header, but with \
+             OAuth sign-in on virtual server '{virtual_server_slug}' that header holds the \
+             gateway's token. Turn OAuth sign-in off on the virtual server, or let the \
+             administrator or each user fill in Authorization"
         ),
         ApiErrorCode::McpOauthClientAuthorization,
     )
@@ -528,9 +527,10 @@ fn search_obstacle(specs: &[InputSpec], transport: RemoteType) -> Option<String>
 fn search_binding_error(virtual_server_slug: &str, upstream_name: &str, obstacle: &str) -> ApiError {
     ApiError::conflict(
         format!(
-            "upstream '{upstream_name}' {obstacle}, and virtual server '{virtual_server_slug}' is reached \
-             through a workspace's shared connection (\"Search and call\"), which cannot carry it — or give \
-             the workspace the server's own connection (\"All tools\")"
+            "a workspace reaches virtual server '{virtual_server_slug}' through its shared \
+             connection (\"Search and call\"), which does not work with upstream \
+             '{upstream_name}': it {obstacle}. You can also give the workspace the server's own \
+             connection (\"All tools\")"
         ),
         ApiErrorCode::McpSearchNotSupported,
     )
@@ -554,8 +554,8 @@ async fn searched_server(conn: &mut Scoped, virtual_server_ids: &[Uuid]) -> Resu
 fn collision_error(header: &str, b: &Bound) -> ApiError {
     ApiError::conflict(
         format!(
-            "the client header '{header}' is already read by upstream '{}' on virtual server '{}' — \
-             the gateway could not tell which upstream a client's value is for",
+            "upstream '{}' on virtual server '{}' already reads the client header '{header}': two \
+             upstreams cannot read the same one",
             b.upstream_name, b.virtual_server_slug
         ),
         ApiErrorCode::McpClientHeaderCollision,

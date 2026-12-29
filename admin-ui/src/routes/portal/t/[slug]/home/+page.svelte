@@ -10,7 +10,7 @@
   import { extractError } from '#lib/api-helpers.js';
   import { onRefresh } from '#lib/hooks.svelte.js';
   import { portalScope, resolvePortalWorkspace } from '#lib/scope.svelte.js';
-  import { formatAmount, formatCost, formatSpend } from '#lib/formatters.js';
+  import { formatAmount, formatCost, formatCount, formatSpend } from '#lib/formatters.js';
   import { homeTodos } from '#lib/portalHome.js';
   import { pthref } from '#lib/tenant.js';
   import { drillLink } from '#lib/drillLinks.svelte.js';
@@ -22,7 +22,7 @@
   import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
   import Panel from '#lib/components/dashboard/Panel.svelte';
   import LimitMeter from '#lib/components/limits/LimitMeter.svelte';
-  import EffectiveLimitStack from '#lib/components/limits/EffectiveLimitStack.svelte';
+  import LimitMatrix from '#lib/components/limits/LimitMatrix.svelte';
   import AccessNote from '#lib/components/portal/AccessNote.svelte';
   import HomeTodoCard from '#lib/components/portal/HomeTodoCard.svelte';
   import SpendStripCard from '#lib/components/portal/SpendStripCard.svelte';
@@ -64,7 +64,7 @@
   const personalKeys = $derived(membership?.personal_keys ?? true);
   // No figures yet (loading, or the load failed) reads "--", never "mixed".
   const spendOf = (w: PortalHome['today'] | undefined) => (w ? formatSpend(w.spend) : formatCost(null));
-  const requestsOf = (w: PortalHome['today'] | undefined) => (w ? m.portal_home_requests_count({ count: w.requests }) : undefined);
+  const requestsOf = (w: PortalHome['today'] | undefined) => (!w ? undefined : w.requests === 1 ? m.portal_home_requests_one() : m.portal_home_requests_count({ count: formatCount(w.requests) }));
 
   // Only the latest load writes: a refresh or a header switch never lands
   // under a newer read.
@@ -149,15 +149,15 @@
   <!-- The caller's own figures span every workspace they use: the header
        workspace scopes only the limits and the team block below. -->
   <section aria-label={m.portal_home_your_activity()}>
-    <h2 class="text-[11px] font-semibold uppercase tracking-wider text-(--text-tertiary) mb-3">{m.portal_home_your_activity()}</h2>
-    <MetricGrid>
+    <h2 class="text-xs font-medium text-(--text-secondary) mb-2">{m.portal_home_your_activity()}</h2>
+    <MetricGrid columns="minmax(0,1fr) minmax(0,1fr) minmax(0,2fr)">
       <MetricCard label={m.portal_home_today()} value={spendOf(home?.today)} subtitle={requestsOf(home?.today)} icon="cost" loading={loading && !home} />
       <MetricCard label={m.portal_home_last_7_days()} value={spendOf(home?.last_7_days)} subtitle={requestsOf(home?.last_7_days)} icon="requests" loading={loading && !home} href={requestsHidden ? undefined : last7Days} />
       <SpendStripCard days={home?.daily} loading={loading && !home} />
     </MetricGrid>
   </section>
 
-  <div class="grid grid-cols-1 gap-6 {hasSide ? 'lg:grid-cols-3' : ''}">
+  <div class="grid grid-cols-1 gap-4 {hasSide ? 'lg:grid-cols-3' : ''}">
     <div class={hasSide ? 'lg:col-span-2' : ''}>
       {#if (home || loading) && !sessionsHidden}
         <Panel
@@ -179,13 +179,13 @@
     </div>
 
     {#if hasSide && home}
-      <div class="space-y-6 min-w-0">
+      <div class="space-y-4 min-w-0">
         <HomeTodoCard slug={params.slug} {todos} />
 
         {#if home.limits}
           <div data-testid="home-my-limits">
             <Panel title={membership ? m.portal_home_my_limits_in({ workspace: membership.name }) : m.portal_home_my_limits()}>
-              <EffectiveLimitStack stack={home.limits} compact />
+              <LimitMatrix stack={home.limits} />
               <div class="mt-3"><AccessNote text={m.portal_note_limits()} kind="limit" {workspaceId} /></div>
             </Panel>
           </div>

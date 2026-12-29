@@ -623,7 +623,7 @@ pub struct DeviceConsentPreviewResponse {
 /// the preview/approve/deny consent backends.
 fn pending_user_code(raw: &str) -> Result<String, ApiError> {
     normalize_user_code(raw).ok_or_else(|| {
-        ApiError::bad_request("that doesn't look like a device code — check for typos")
+        ApiError::bad_request("this is not a device code: check what you typed")
             .code(ApiErrorCode::OauthInvalidGrant)
     })
 }

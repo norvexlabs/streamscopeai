@@ -584,7 +584,7 @@ pub(crate) const MAX_ERROR_BODY_BYTES: usize = 256 * 1024;
 /// flow through write paths.
 const REDACT_KEYS: &[&str] = &[
     // Secret-shaped `system_settings` keys — keep in step with the secret
-    // keys of `config_admin_only_setting` (migration 020)
+    // keys of `config_admin_only_setting` (migration 062)
     "agent_api_key",
     "inline_ai_api_key",
     "encryption_key",

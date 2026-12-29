@@ -2,8 +2,10 @@
  * The rules of an export profile as the console edits them: what a new one
  * starts as, what each says in words, and what keeps one from being saved.
  */
+import { m } from '#lib/paraglide/messages.js';
 import type { components } from '#lib/generated/api-types.js';
 import { expertTitle } from './colormaps/experts.js';
+import { formatNumber } from './formatters.js';
 
 export type ExportRule = components['schemas']['ExportRule'];
 export type ExportTrigger = components['schemas']['ExportTrigger'];
@@ -12,27 +14,27 @@ export type ContentLevel = components['schemas']['ExportLevel'];
 export type Destination = components['schemas']['ExportDestination'];
 
 export const TRIGGERS: readonly { value: TriggerType; label: string }[] = [
-	{ value: 'alert', label: 'An expert or a question raises an alert' },
-	{ value: 'guardrail', label: 'The guardrail finds something' },
-	{ value: 'tool_blocked', label: 'The tool policy blocks a call' },
-	{ value: 'sample', label: 'A share of all sessions' },
-	{ value: 'manual', label: 'An administrator sends it by hand' },
+	{ value: 'alert', get label() { return m.export_trigger_alert(); } },
+	{ value: 'guardrail', get label() { return m.export_trigger_guardrail(); } },
+	{ value: 'tool_blocked', get label() { return m.export_trigger_tool_blocked(); } },
+	{ value: 'sample', get label() { return m.export_trigger_sample(); } },
+	{ value: 'manual', get label() { return m.export_trigger_manual(); } },
 ];
 
 export const CATEGORIES: readonly { value: components['schemas']['GuardrailCategory']; label: string }[] = [
-	{ value: 'prompt_injection', label: 'Prompt injection' },
-	{ value: 'jailbreak', label: 'Jailbreak' },
-	{ value: 'pii', label: 'Personal data' },
+	{ value: 'prompt_injection', get label() { return m.export_category_injection(); } },
+	{ value: 'jailbreak', get label() { return m.export_category_jailbreak(); } },
+	{ value: 'pii', get label() { return m.export_category_pii(); } },
 ];
 
 export const LEVELS: readonly { value: ContentLevel; label: string; note: string }[] = [
 	{
 		value: 'redacted',
-		label: 'Redacted',
-		note: 'Names and credentials become pseudonyms. Personal data the gateway recognises (emails, card and ID numbers) is masked. Names and addresses written in the text are not recognised.',
+		get label() { return m.export_level_redacted(); },
+		get note() { return m.export_level_redacted_note(); },
 	},
-	{ value: 'metadata', label: 'Metadata only', note: 'No text: structure, timing, models, tokens, cost and alerts.' },
-	{ value: 'full', label: 'Full', note: 'Everything, as it was sent. Personal data and confidential text leave the gateway.' },
+	{ value: 'metadata', get label() { return m.export_level_metadata(); }, get note() { return m.export_level_metadata_note(); } },
+	{ value: 'full', get label() { return m.export_level_full(); }, get note() { return m.export_level_full_note(); } },
 ];
 
 /** The settings a trigger starts with. */
@@ -85,34 +87,35 @@ export function newRule(destination: string): ExportRule {
 }
 
 const list = (words: string[]): string =>
-	words.length < 2 ? (words[0] ?? '') : `${words.slice(0, -1).join(', ')} or ${words[words.length - 1]}`;
+	words.length < 2 ? (words[0] ?? '') : m.export_list_or({ items: words.slice(0, -1).join(', '), last: words[words.length - 1] });
 
 /** What a trigger says, after "When ". */
 export function triggerText(t: ExportTrigger): string {
 	switch (t.type) {
 		case 'alert': {
-			const who = t.experts?.length ? list(t.experts.map((e) => `“${expertTitle(e)}”`)) : 'an expert or a question of the guardrail';
-			const level = t.min_level === 'major' ? 'major' : `${t.min_level} or more severe`;
-			return `${who} raises an alert (${level})`;
+			const who = t.experts?.length ? list(t.experts.map((e) => m.export_quoted({ name: expertTitle(e) }))) : m.export_when_any_expert();
+			const level = t.min_level === 'major' ? m.export_severity_major() : t.min_level === 'minor' ? m.export_severity_minor_up() : m.export_severity_info_up();
+			return m.export_when_alert({ who, level });
 		}
 		case 'guardrail': {
 			const what = list((t.categories ?? []).map((c) => CATEGORIES.find((k) => k.value === c)?.label.toLowerCase() ?? c));
-			return `the guardrail ${t.blocked_only ? 'blocks' : 'finds'} ${what || 'something'}`;
+			if (!what) return t.blocked_only ? m.export_when_guardrail_blocks_any() : m.export_when_guardrail_finds_any();
+			return t.blocked_only ? m.export_when_guardrail_blocks({ what }) : m.export_when_guardrail_finds({ what });
 		}
 		case 'tool_blocked':
-			return 'the tool policy blocks a call';
+			return m.export_when_tool_blocked();
 		case 'sample':
-			return `a session is in a random ${t.percent} % of all`;
+			return m.export_when_sample({ percent: formatNumber(t.percent) });
 		case 'manual':
-			return 'an administrator sends it by hand';
+			return m.export_when_manual();
 	}
 }
 
 /** What keeps `rule` from being saved; `null` when nothing does. */
 export function ruleProblem(rule: ExportRule): string | null {
-	if (!rule.destination_id) return 'Choose a destination';
+	if (!rule.destination_id) return m.export_rule_no_destination();
 	if (rule.trigger.type === 'sample' && !(rule.trigger.percent > 0 && rule.trigger.percent <= 100)) {
-		return 'The share is over 0 and at most 100 percent';
+		return m.export_rule_bad_share();
 	}
 	return null;
 }

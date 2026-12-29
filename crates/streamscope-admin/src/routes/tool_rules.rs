@@ -515,7 +515,7 @@ pub async fn create_tool_rule(
     let id = body.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if !is_valid_rule_id(&id) {
         return Err(ApiError::bad_request(format!(
-            "rule id must be 1..={MAX_RULE_ID_LEN} chars of [A-Za-z0-9._-]"
+            "rule id must be 1 to {MAX_RULE_ID_LEN} letters, digits, '.', '_' or '-'"
         ))
         .code(ApiErrorCode::ToolRiskRuleIdInvalid));
     }
@@ -547,7 +547,7 @@ pub async fn create_tool_rule(
     if let Some(origin) = &body.forked_from {
         let Some(pid) = body.profile_id else {
             return Err(ApiError::bad_request(
-                "forked_from requires a profile_id (a fork is profile-specific)",
+                "forked_from needs a profile_id: a customized rule belongs to one profile",
             )
             .code(ApiErrorCode::ValidationFailed));
         };
@@ -556,7 +556,7 @@ pub async fn create_tool_rule(
         });
         if !origin_is_default_rule {
             return Err(ApiError::bad_request(
-                "forked_from must reference an existing Default-profile rule",
+                "forked_from must be the id of a rule of the Default profile",
             )
             .code(ApiErrorCode::ValidationFailed));
         }
@@ -1178,6 +1178,18 @@ pub async fn test_tool_rule(
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// The name the API gives a unit variant: `ToolCalls` → `tool_calls`.
+fn wire_name(variant: &impl std::fmt::Debug) -> String {
+    let mut name = String::new();
+    for c in format!("{variant:?}").chars() {
+        if c.is_ascii_uppercase() && !name.is_empty() {
+            name.push('_');
+        }
+        name.push(c.to_ascii_lowercase());
+    }
+    name
+}
+
 /// Map a `tool_rules::ValidationError` into a typed `ApiError` so the admin UI can
 /// branch on `error.code` instead of parsing the message.
 fn map_validate(result: Result<(), ValidationError>) -> Result<(), ApiError> {
@@ -1185,61 +1197,66 @@ fn map_validate(result: Result<(), ValidationError>) -> Result<(), ApiError> {
         Ok(()) => Ok(()),
         Err(ValidationError::ScopeForbidsAction { phase, scope, action }) => {
             Err(ApiError::bad_request(format!(
-                "action {action:?} is not permitted on (phase={phase:?}, scope={scope:?})"
+                "the action {} cannot be used in the phase {} with the scope {}",
+                wire_name(&action),
+                wire_name(&phase),
+                wire_name(&scope)
             ))
             .code(ApiErrorCode::ToolRiskRuleScopeInvalid))
         }
         Err(ValidationError::InvalidTarget { target, scope }) => {
             Err(ApiError::bad_request(format!(
-                "target {target:?} is not permitted on scope {scope:?}"
+                "the target `{target}` cannot be used with the scope {}",
+                wire_name(&scope)
             ))
             .code(ApiErrorCode::ToolRiskRuleTargetInvalid))
         }
         Err(ValidationError::InvalidRegex { which, error }) => Err(ApiError::bad_request(
-            format!("invalid regex at {which}: {error}"),
+            format!("the regex in {which} is not valid: {error}"),
         )
         .code(ApiErrorCode::ToolRiskRuleRegexInvalid)),
         Err(ValidationError::InvalidRiskLevel { value }) => {
             Err(ApiError::bad_request(format!(
-                "risk must be one of safe|caution|danger|unknown, got {value:?}"
+                "risk must be safe, caution, danger or unknown, not {value:?}"
             ))
             .code(ApiErrorCode::ToolRiskRuleRiskInvalid))
         }
         Err(ValidationError::InvalidArrayValue) => Err(ApiError::bad_request(
-            "contains_any/in value must be a non-empty array of strings",
+            "the value of a condition with contains_any or in must be a list with at least one text",
         )
         .code(ApiErrorCode::ValidationFailed)),
         Err(ValidationError::InvalidScalarValue { target, op }) => Err(ApiError::bad_request(
-            format!("condition target={target:?} op={op:?} requires a non-empty string value"),
+            format!("the condition on `{target}` with {} needs a text as its value", wire_name(&op)),
         )
         .code(ApiErrorCode::ValidationFailed)),
         Err(ValidationError::InvalidOpForTarget { target, op }) => Err(ApiError::bad_request(
             format!(
-                "op {op:?} is not valid on target {target:?} — `equals`/`in` are reserved for `tool_id`, \
-                 `glob`/`contains_any`/`regex` are forbidden on `tool_id`"
+                "{} cannot be used with the target `{target}`. `tool_id`, `resource_id` and \
+                 `prompt_id` take only `equals` or `in`; no other target takes these two, except `argv`",
+                wire_name(&op)
             ),
         )
         .code(ApiErrorCode::ToolRiskRuleTargetInvalid)),
         Err(ValidationError::InvalidModelFilter) => Err(ApiError::bad_request(
-            "model_filter must be a non-empty glob or null — empty string would suppress every match",
+            "model_filter must be a glob or null: with an empty text, the rule would never match",
         )
         .code(ApiErrorCode::ValidationFailed)),
         Err(ValidationError::InvalidAppFilter) => Err(ApiError::bad_request(
-            "app_filter must be a non-empty glob or null — empty string would suppress every match",
+            "app_filter must be a glob or null: with an empty text, the rule would never match",
         )
         .code(ApiErrorCode::ValidationFailed)),
         Err(ValidationError::InvalidMcpServerFilter) => Err(ApiError::bad_request(
-            "mcp_server_filter must be a non-empty glob or null — empty string would suppress every match",
+            "mcp_server_filter must be a glob or null: with an empty text, the rule would never match",
         )
         .code(ApiErrorCode::ValidationFailed)),
         Err(ValidationError::InvalidA2aAgentFilter) => Err(ApiError::bad_request(
-            "a2a_agent_filter must be a non-empty glob or null — empty string would suppress every match",
+            "a2a_agent_filter must be a glob or null: with an empty text, the rule would never match",
         )
         .code(ApiErrorCode::ValidationFailed)),
         Err(ValidationError::NeedleCarriesFormSeparator { target }) => {
             Err(ApiError::bad_request(format!(
-                "condition target={target:?} has a match value containing a NUL character — \
-                 no canonicalised value can contain one, so the rule could never match"
+                "the value of the condition on `{target}` contains a NUL character, so the rule \
+                 would never match: remove it"
             ))
             .code(ApiErrorCode::ValidationFailed))
         }
@@ -1249,16 +1266,16 @@ fn map_validate(result: Result<(), ValidationError>) -> Result<(), ApiError> {
         ))
         .code(ApiErrorCode::ValidationFailed)),
         Err(ValidationError::OutsideSandboxOnlyNeedsBlock { action }) => Err(ApiError::bad_request(format!(
-            "outside_sandbox_only is accepted on a block rule only, not on {action:?}"
+            "outside_sandbox_only can be used only on a rule that blocks, not on one with the action {}",
+            wire_name(&action)
         ))
         .code(ApiErrorCode::ToolRiskRuleActionInvalid)),
         Err(ValidationError::AskTakesNoFilter { filter }) => Err(ApiError::bad_request(format!(
-            "an ask rule takes no {filter}: an MCP call does not state it, so the user would not be asked"
+            "a rule that asks cannot have {filter}: an MCP call does not say it, so the user would not be asked"
         ))
         .code(ApiErrorCode::ToolRiskRuleActionInvalid)),
         Err(ValidationError::AmbiguousReplaceAction) => Err(ApiError::bad_request(
-            "Replace action must specify at least one of `regex`, `with`, or `drop: true` — \
-             omitting all three is almost always unintentional",
+            "a Replace action needs at least one of `regex`, `with` or `drop: true`",
         )
         .code(ApiErrorCode::ToolRiskRuleActionInvalid)),
     }

@@ -1,3 +1,4 @@
+import { m } from '#lib/paraglide/messages.js';
 import { adminApi } from '#lib/api-client.js';
 import { extractError, extractErrorCode, extractSettings, updateSettings, type TenantSettings } from '#lib/api-helpers.js';
 import { useDraft, type Draft } from '#lib/draft.svelte.js';
@@ -20,7 +21,7 @@ class SettingsForm<K extends keyof TenantSettings> {
 	constructor(
 		readonly draft: Draft<Values<K>>,
 		private readonly defaults: Values<K>,
-		/** What the form is called in a message: "Failed to save the agent settings". */
+		/** What the form is called in a message: "Failed to save the agent settings". In French a masculine plural ("paramètres de l’agent"). */
 		private readonly name: string,
 		private readonly together: readonly (readonly K[])[],
 	) {}
@@ -56,11 +57,11 @@ class SettingsForm<K extends keyof TenantSettings> {
 		const sent = this.draft.snapshot();
 		const { data, error } = await updateSettings(this.draft.changes(this.together) as Partial<TenantSettings>);
 		if (error) {
-			toast.error(`Failed to save the ${this.name}`, { body: extractError(error), code: extractErrorCode(error) ?? undefined });
+			toast.error(m.settings_form_save_failed({ name: this.name }), { body: extractError(error), code: extractErrorCode(error) ?? undefined });
 		} else {
 			// The answer holds what others stored meanwhile, which this save did not send.
 			this.draft.savedChanges(sent, data ? this.read(data) : sent, this.together);
-			toast.success(`${this.name.charAt(0).toUpperCase()}${this.name.slice(1)} saved`);
+			toast.success(m.settings_form_saved({ name: `${this.name.charAt(0).toUpperCase()}${this.name.slice(1)}` }));
 		}
 		this.saving = false;
 	};

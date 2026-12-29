@@ -1056,7 +1056,8 @@ fn web_list_sql(
         && !ALLOWED_WEB_SURFACES.contains(&s.as_str())
     {
         return Err(ApiError::bad_request(format!(
-            "surface must be one of {ALLOWED_WEB_SURFACES:?}"
+            "surface must be one of: {}",
+            ALLOWED_WEB_SURFACES.join(", ")
         )));
     }
     if let Some(op) = &query.operation
@@ -1064,7 +1065,8 @@ fn web_list_sql(
         && !ALLOWED_WEB_OPERATIONS.contains(&op.as_str())
     {
         return Err(ApiError::bad_request(format!(
-            "operation must be one of {ALLOWED_WEB_OPERATIONS:?}"
+            "operation must be one of: {}",
+            ALLOWED_WEB_OPERATIONS.join(", ")
         )));
     }
 

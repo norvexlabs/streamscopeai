@@ -3,6 +3,7 @@
 // Read from the stored row rather than re-derived per surface: the LLM gateway
 // list and the server's own page both report it, and a failure that only one of
 // them can see is a failure nobody acts on.
+import { m } from '#lib/paraglide/messages.js';
 import { formatAge, formatTimeAgo } from '#lib/formatters.js';
 
 /** The stored fields a run leaves behind. */
@@ -63,14 +64,12 @@ export function syncStatus(server: SyncedServer | null | undefined): SyncStatus 
   const age = at ? formatAge(at) : null;
   if (!status) {
     if (!ago) return null;
-    const ran = `Ran ${ago}`;
-    return { ok: true, label: ran, detail: `${ran} — nothing was recorded about the result`, ago, age };
+    return { ok: true, label: m.sync_status_ran({ when: ago }), detail: m.sync_status_ran_unrecorded({ when: ago }), ago, age };
   }
-  const when = ago ? ` ${ago}` : '';
   if (status.ok !== true) {
     const reason = typeof status.reason === 'string' ? status.reason : '';
-    const label = `Failed${when}`;
-    return { ok: false, label, detail: reason ? `${label} — ${reason}` : label, ago, age };
+    const label = ago ? m.sync_status_failed_when({ when: ago }) : m.sync_status_failed();
+    return { ok: false, label, detail: reason ? m.sync_status_reason({ label, reason }) : label, ago, age };
   }
   const parts: string[] = [];
   const added = count(status.added);
@@ -78,6 +77,6 @@ export function syncStatus(server: SyncedServer | null | undefined): SyncStatus 
   if (added) parts.push(`+${added}`);
   if (removed) parts.push(`-${removed}`);
   const delta = parts.length ? ` (${parts.join(' ')})` : '';
-  const label = `Synced${when}${delta}`;
+  const label = `${ago ? m.sync_status_synced_when({ when: ago }) : m.sync_status_synced()}${delta}`;
   return { ok: true, label, detail: label, ago, age };
 }

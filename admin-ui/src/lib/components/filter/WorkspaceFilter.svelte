@@ -12,6 +12,7 @@
   // "all non-agent" stores `''` to keep the URL clean.
   import { consoleScope } from '#lib/scope.svelte.js';
   import FilterField from '#lib/components/filter/FilterField.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   let {
     value = $bindable(''),
@@ -64,18 +65,18 @@
 
   const label = $derived.by(() => {
     const arr = allIds.filter((id) => selected.has(id));
-    if (arr.length === 0) return 'No workspaces';
-    if (allSelected) return 'All workspaces';
-    if (value === '') return 'All except agent';
-    if (arr.length === 1) return sorted.find((w) => w.id === arr[0])?.name ?? '1 workspace';
-    return `${arr.length} workspaces`;
+    if (arr.length === 0) return m.workspaces_none();
+    if (allSelected) return m.workspaces_all();
+    if (value === '') return m.workspace_all_but_agent();
+    if (arr.length === 1) return sorted.find((w) => w.id === arr[0])?.name ?? m.workspaces_one();
+    return m.workspaces_other({ count: arr.length });
   });
 
   const visible = $derived(consoleScope.workspaceCount >= 2);
 </script>
 
 {#if visible}
-  <FilterField label="Workspace" class="min-w-40" for="ws-filter-summary">
+  <FilterField label={m.common_workspace()} class="min-w-40" for="ws-filter-summary">
     <details class="ws-filter">
       <summary id="ws-filter-summary">
         <span class="truncate">{label}</span>
@@ -85,15 +86,15 @@
       </summary>
       <div class="ws-panel">
         <div class="ws-actions">
-          <button type="button" onclick={() => commit(new Set(allIds))} disabled={allSelected}>All</button>
-          <button type="button" onclick={() => commit(new Set(nonAgentIds))} disabled={value === ''}>Default</button>
+          <button type="button" onclick={() => commit(new Set(allIds))} disabled={allSelected}>{m.browse_all()}</button>
+          <button type="button" onclick={() => commit(new Set(nonAgentIds))} disabled={value === ''}>{m.common_default()}</button>
         </div>
         {#each sorted as w (w.id)}
           <label class="ws-row">
             <input type="checkbox" checked={selected.has(w.id)} onchange={() => toggle(w.id)} />
             <span class="truncate">{w.name}</span>
             {#if w.role === 'agent'}<span class="ws-tag">Agent</span>{/if}
-            {#if w.role === 'default' && w.name.toLowerCase() !== 'default'}<span class="ws-tag">Default</span>{/if}
+            {#if w.role === 'default' && w.name.toLowerCase() !== 'default'}<span class="ws-tag">{m.common_default()}</span>{/if}
           </label>
         {/each}
       </div>
@@ -151,6 +152,7 @@
   }
   .ws-actions > button {
     flex: 1;
+    white-space: nowrap;
     padding: 0.25rem 0.5rem;
     background: var(--bg-primary);
     border: 1px solid var(--border);

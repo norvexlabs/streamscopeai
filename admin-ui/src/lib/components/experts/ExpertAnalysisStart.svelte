@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   /**
    * Where a profile's analysis stands, and the action that restarts it from a
    * date. The cursor is kept per expert and profile, so it moves for every
@@ -11,7 +12,7 @@
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import DateInput from '#lib/components/forms/DateInput.svelte';
-  import { formatDateTime } from '#lib/formatters.js';
+  import { formatDate, formatDateTime } from '#lib/formatters.js';
   import { toast } from '#lib/toast.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
 
@@ -51,8 +52,9 @@
   const isToday = $derived(day === today && !time.trim());
   const from = $derived(localInstant(day, time));
   // A time is the admin's own; a notification dates a session in UTC.
+  const dayText = $derived(from ? formatDate(from.toISOString()) : day);
   const named = $derived(
-    time.trim() && from ? `${day} ${shownTime} your time (${from.toISOString().slice(0, 16).replace('T', ' ')} UTC)` : day,
+    time.trim() && from ? m.analysis_named_time({ day: dayText, time: shownTime, utc: from.toISOString().slice(0, 16).replace('T', ' ') }) : dayText,
   );
   const again = $derived(!isToday && !!from && analyzesAgain(from, current?.furthest_through));
   // Today already says everything so far is dropped; only an earlier date can
@@ -60,16 +62,14 @@
   const dropsLagging = $derived(
     !isToday && !!from && leavesBehind(from, current?.analyzed_through, current?.furthest_through),
   );
-  const lagNote = $derived(
-    dropsLagging ? ' An expert that is behind skips what it has not reached before this date.' : '',
-  );
-  const confirmMessage = $derived(
-    (again
-      ? `Sessions with activity since ${named} are analyzed again at the next cycle. This spends the Agent workspace's budget. Alerts never get downgraded. A note at the same level, or an issue over the same sessions, is stored again only if the model words it differently.`
+  const confirmMessage = $derived.by(() => {
+    const effect = again
+      ? m.analysis_again({ when: named })
       : isToday
-        ? 'Sessions with no new activity from now on are not analyzed. This applies at the next cycle.'
-        : `Sessions with no activity since ${named} are not analyzed. This applies at the next cycle.`) + lagNote,
-  );
+        ? m.analysis_from_now()
+        : m.analysis_from_date({ when: named });
+    return dropsLagging ? `${effect} ${m.analysis_lag_note()}` : effect;
+  });
 
   // A page left open past midnight: a field still on the old today follows it.
   function refreshToday() {
@@ -83,7 +83,7 @@
   async function askToRestart() {
     refreshToday();
     if (from && from.getTime() > Date.now()) {
-      toast.error('That time is still to come. Pick a past time, or clear it to restart from now.');
+      toast.error(m.analysis_future());
       return;
     }
     await load();
@@ -101,7 +101,7 @@
     if (gen !== loadGen) return;
     // A failed read keeps the last position, and the button can read it again.
     if (data) current = data;
-    loadError = error ? extractError(error, 'Failed to load the analysis position') : '';
+    loadError = error ? extractError(error, m.analysis_load_failed()) : '';
   }
 
   $effect(() => {
@@ -120,10 +120,12 @@
     });
     saving = false;
     if (error) {
-      toast.error('Could not restart the analysis', { body: extractError(error) });
+      toast.error(m.analysis_restart_failed(), { body: extractError(error) });
       return;
     }
-    toast.success(data?.message ?? 'Analysis restarted');
+    // The profile may have lost its last expert or workspace since the page was read.
+    if (data?.impact?.experts_restarted === 0) toast.info(m.analysis_restarted_none(), m.analysis_nothing());
+    else toast.success(m.analysis_restarted());
     time = '';
     await load();
   }
@@ -132,41 +134,38 @@
 <section class="card p-5 mb-6">
   <div class="grid gap-4 md:grid-cols-[1fr_minmax(16rem,24rem)] md:items-start">
     <div>
-      <h2 class="font-medium text-(--text-primary)">Analysis start</h2>
+      <h2 class="font-medium text-(--text-primary)">{m.analysis_title()}</h2>
       <p class="text-xs text-(--text-secondary) mt-1 leading-relaxed">
-        Skip a backlog by restarting from today, which means from now, or pick an earlier date to
-        analyze sessions with activity since then again, for every enabled expert this profile runs.
-        Add a time to restart from that minute, in your own time zone: just after a session the
-        LLM's provider refuses, for one. A disabled expert keeps its own position.
+        {m.analysis_help()}
       </p>
       {#if unsaved}
-        <p class="text-xs text-(--warning) mt-1.5">Save or discard your expert changes first: a restart moves the saved experts.</p>
+        <p class="text-xs text-(--warning) mt-1.5">{m.analysis_unsaved()}</p>
       {/if}
       <FormError message={loadError} class="mt-1.5" />
       {#if timeIncomplete}
-        <p class="text-xs text-(--warning) mt-1.5">Enter a 24-hour time (HH:MM), or clear it.</p>
+        <p class="text-xs text-(--warning) mt-1.5">{m.analysis_time_invalid()}</p>
       {:else if day && time && !from}
-        <p class="text-xs text-(--warning) mt-1.5">That minute does not exist on this day: the clocks change. Pick another.</p>
+        <p class="text-xs text-(--warning) mt-1.5">{m.analysis_time_missing()}</p>
       {:else if !day}
-        <p class="text-xs text-(--warning) mt-1.5">Pick a day up to today (YYYY-MM-DD).</p>
+        <p class="text-xs text-(--warning) mt-1.5">{m.analysis_day_invalid()}</p>
       {/if}
       {#if current}
         <p class="text-xs text-(--text-secondary) mt-1.5">
-          Applies to:
-          <span class="text-(--text-primary)">{[...current.workspaces.map((w) => w.name), ...(isDefault ? ['sessions with no workspace'] : [])].join(', ') || 'no workspace'}</span>
+          {m.analysis_applies_to()}
+          <span class="text-(--text-primary)">{[...current.workspaces.map((w) => w.name), ...(isDefault ? [m.analysis_no_workspace_sessions()] : [])].join(', ') || m.analysis_no_workspace()}</span>
         </p>
         <p class="text-xs text-(--text-secondary) mt-1">
           {#if !current.restartable}
-            <span class="block mb-1">This profile has nothing to restart: it needs an enabled expert that reads sessions, and a workspace using it.</span>
+            <span class="block mb-1">{m.analysis_nothing()}</span>
           {/if}
-          Analyzed up to:
-          <span class="text-(--text-primary)">{current.analyzed_through ? formatDateTime(current.analyzed_through) : current.furthest_through ? 'not every expert has started' : 'not started'}</span>
+          {m.analysis_position()}
+          <span class="text-(--text-primary)">{current.analyzed_through ? formatDateTime(current.analyzed_through) : current.furthest_through ? m.analysis_partly_started() : m.analysis_not_started()}</span>
         </p>
       {/if}
     </div>
     <div class="flex items-end gap-2 flex-wrap">
       <div class="flex-1 min-w-40">
-        <label for="analysis-start-date" class="block text-sm text-(--text-secondary) mb-1">Analyze from</label>
+        <label for="analysis-start-date" class="block text-sm text-(--text-secondary) mb-1">{m.analysis_from()}</label>
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <!-- A click on the calendar button focuses nothing in Safari: the press
              refreshes too, before the calendar opens on it. -->
@@ -175,7 +174,7 @@
         </div>
       </div>
       <div class="w-44">
-        <label for="analysis-start-time" class="block text-sm text-(--text-secondary) mb-1">Time, yours (optional)</label>
+        <label for="analysis-start-time" class="block text-sm text-(--text-secondary) mb-1">{m.analysis_time()}</label>
         <TextInput
           id="analysis-start-time"
           bind:value={time}
@@ -191,7 +190,7 @@
         disabled={saving || unsaved || current?.restartable === false || !from || day > today || timeIncomplete}
         class="px-3 py-2 border border-(--border) rounded-lg text-sm text-(--text-primary) hover:bg-(--bg-primary) disabled:opacity-50"
       >
-        Restart from this date
+        {m.analysis_restart()}
       </button>
     </div>
   </div>
@@ -199,9 +198,9 @@
 
 <ConfirmDialog
   open={confirming}
-  title="Restart the analysis?"
+  title={m.analysis_confirm_title()}
   message={confirmMessage}
-  confirmLabel="Restart"
+  confirmLabel={m.analysis_confirm()}
   onconfirm={restart}
   oncancel={() => (confirming = false)}
 />

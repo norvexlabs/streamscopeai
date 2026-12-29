@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   /**
    * An expert profile's content: the LLM its experts ask and
    * which experts run on the workspaces assigned to it, behind one Save (two
@@ -111,17 +113,17 @@
     if (gen !== loadGen) return;
     const err = prof.error ?? members.error ?? (layered ? list.error : undefined);
     if (err) {
-      loadError = extractError(err, 'Failed to load the profile');
+      loadError = extractError(err, m.expert_profile_load_failed());
       return;
     }
     // Only the model list drives the picker's checks; a missing profile list
     // costs the Inherit option its model name, nothing more.
-    if (opts.error) modelsError = extractError(opts.error, 'Failed to load the model list');
+    if (opts.error) modelsError = extractError(opts.error, m.expert_profile_models_failed());
     const base = list.items.find((p) => p.is_default);
     if (layered && !base) {
       // Without the Default's members the page would show experts that run
       // here as not running.
-      loadError = 'The Default expert profile could not be found';
+      loadError = m.expert_profile_no_default();
       return;
     }
     if (layered && base) {
@@ -130,7 +132,7 @@
       });
       if (gen !== loadGen) return;
       if (error) {
-        loadError = extractError(error, 'Failed to load the Default profile');
+        loadError = extractError(error, m.expert_profile_default_failed());
         return;
       }
       inherited = new Set(data?.expert_ids ?? []);
@@ -187,7 +189,7 @@
     try {
       await saveChanges();
     } catch (e: unknown) {
-      toast.error('Failed to save', { body: e instanceof Error ? e.message : String(e) });
+      toast.error(m.expert_profile_save_failed(), { body: e instanceof Error ? e.message : String(e) });
     } finally {
       saving = false;
     }
@@ -202,7 +204,7 @@
         params: { path: { id: profileId } },
         body: { model: model === '' ? null : model },
       });
-      if (error) failed.push(`Could not save the LLM: ${extractError(error)}`);
+      if (error) failed.push(m.expert_profile_llm_failed({ error: extractError(error) }));
       else savedModel = model = data?.model ?? '';
     }
     if (membershipDirty) {
@@ -210,15 +212,15 @@
         params: { path: { id: profileId } },
         body: { expert_ids: [...selected] },
       });
-      if (error) failed.push(`Could not save the experts: ${extractError(error)}`);
+      if (error) failed.push(m.expert_profile_experts_failed({ error: extractError(error) }));
       else {
         savedSelected = new Set(data?.expert_ids ?? []);
         selected = new Set(savedSelected);
       }
     }
     savedCount += 1;
-    if (failed.length > 0) toast.error('Not everything was saved', { body: failed.join('\n') });
-    else toast.success('Profile saved');
+    if (failed.length > 0) toast.error(m.expert_profile_partly_saved(), { body: failed.join('\n') });
+    else toast.success(m.guardrail_profile_saved());
   }
 </script>
 
@@ -232,15 +234,14 @@
       <div>
         <h2 class="font-medium text-(--text-primary)">LLM</h2>
         <p class="text-xs text-(--text-secondary) mt-1 leading-relaxed">
-          Asked by the experts below that write findings, unless the expert has its own.
-          An expert that gives a score asks a decision model instead.
+          {m.expert_profile_llm_help()}
         </p>
       </div>
       <div>
       {#if isDefault}
         <p class="text-sm text-(--text-primary)" data-testid="organisation-llm">
-          <span class="font-mono">{defaultModel}</span>, the default LLM of the organization.
-          <a href={thref(slug, '/experts?tab=experts')} class="text-(--accent) hover:underline">Change it in Definitions</a>
+          {m.expert_profile_org_llm({ model: defaultModel })}
+          <a href={thref(slug, '/experts?tab=experts')} class="text-(--accent) hover:underline">{m.expert_profile_change_llm()}</a>
         </p>
       {:else}
         <AgentModelSelect
@@ -249,11 +250,11 @@
           {models}
           loaded={!modelsError}
           disabled={saving}
-          emptyLabel={`Organization default (${defaultModel})`}
+          emptyLabel={m.expert_profile_org_default({ model: defaultModel })}
         />
       {/if}
       {#if modelsError}
-        <p class="text-xs text-(--error-text) mt-1.5">{modelsError}: the list cannot be checked right now.</p>
+        <FormError message={m.expert_profile_models_unchecked({ error: modelsError })} />
       {/if}
       </div>
     </div>
@@ -264,24 +265,23 @@
   <section>
     <div class="flex items-end justify-between gap-4 mb-3 flex-wrap">
       <div>
-        <h2 class="font-medium text-(--text-primary)">Experts</h2>
+        <h2 class="font-medium text-(--text-primary)">{m.common_experts()}</h2>
         <p class="text-xs text-(--text-secondary) mt-1">
           {#if isDefault}
-            Every workspace without its own expert profile runs these. Layered profiles add to this set;
-            standalone profiles pick their own.
+            {m.expert_profile_about_default()}
           {:else if layered}
-            Runs every expert of the Default profile, plus the ones you add here.
+            {m.expert_profile_about_layered()}
           {:else}
-            Runs only the experts selected here.
+            {m.expert_profile_about_standalone()}
           {/if}
-          <span class="text-(--text-primary)">{chosen} of {experts.length} chosen{able < chosen ? `, ${able} can run` : ''}.</span>
+          <span class="text-(--text-primary)">{able < chosen ? m.expert_profile_chosen_able({ chosen, total: experts.length, able }) : m.expert_profile_chosen({ chosen, total: experts.length })}</span>
         </p>
       </div>
       {#if experts.length > 0}
         <div class="flex items-center gap-3 text-xs">
-          <button type="button" onclick={selectAll} disabled={saving} class="text-(--accent) hover:underline disabled:opacity-50">Select all</button>
-          <button type="button" onclick={clearAll} disabled={saving} class="text-(--text-secondary) hover:text-(--text-primary) disabled:opacity-50">Clear</button>
-          <a href={thref(slug, '/experts?tab=experts')} class="text-(--text-secondary) hover:text-(--text-primary)">Edit definitions ›</a>
+          <button type="button" onclick={selectAll} disabled={saving} class="text-(--accent) hover:underline disabled:opacity-50">{m.expert_select_all()}</button>
+          <button type="button" onclick={clearAll} disabled={saving} class="text-(--text-secondary) hover:text-(--text-primary) disabled:opacity-50">{m.expert_clear()}</button>
+          <a href={thref(slug, '/experts?tab=experts')} class="text-(--text-secondary) hover:text-(--text-primary)">{m.expert_edit_definitions()}</a>
         </div>
       {/if}
     </div>
@@ -292,7 +292,7 @@
       <Skeleton variant="card" />
     {:else if experts.length === 0}
       <p class="text-sm text-(--text-secondary)">
-        No experts are defined yet. <a href={thref(slug, '/experts?tab=experts')} class="text-(--accent) hover:underline">Create one</a>.
+        <RichText text={m.expert_profile_none()} links={{ create: thref(slug, '/experts?tab=experts') }} />
       </p>
     {:else}
       <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">

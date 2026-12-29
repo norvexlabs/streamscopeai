@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
@@ -86,7 +87,7 @@
     });
     // Another profile was opened meanwhile: its own load owns the page.
     if (!shown.land(visit, error ? null : (data ?? null))) return;
-    if (error) loadError = extractError(error, 'Failed to load profile');
+    if (error) loadError = extractError(error, m.profile_open_failed());
     loading = false;
   }
 
@@ -133,10 +134,10 @@
     // Another profile was opened meanwhile: nothing here is about it.
     if (!shown.isCurrent(visit)) return;
     if (error) {
-      toast.error('Failed to reset', { body: extractError(error) });
+      toast.error(m.profile_reset_failed(), { body: extractError(error) });
       return;
     }
-    toast.success('Reset to seed');
+    toast.success(m.profile_reset_done());
     // The workspace pickers read what a reset changes: a mode, a lock.
     void profileLists.load(kind);
     await load();
@@ -155,15 +156,15 @@
 {:else if profile}
   <div class="mb-6 flex items-center justify-between gap-3">
     <div class="flex items-center gap-3">
-      <h1 class="text-2xl font-semibold text-(--text-primary)">{name}</h1>
+      <h1 class="text-xl font-semibold text-(--text-primary)">{name}</h1>
       {#if isDefault}
-        <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--accent)/10 text-(--accent)">Default</span>
+        <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--accent)/10 text-(--accent)">{m.common_default()}</span>
       {:else if info.standaloneOnly}
         <!-- Every profile of the kind is an independent copy: no mode to tell apart. -->
       {:else if standalone}
-        <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--bg-secondary) text-(--text-secondary)">Standalone</span>
+        <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--bg-secondary) text-(--text-secondary)">{m.profile_standalone()}</span>
       {:else}
-        <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--bg-secondary) text-(--text-secondary)">Layered</span>
+        <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--bg-secondary) text-(--text-secondary)">{m.profile_layered()}</span>
       {/if}
     </div>
     {#if canReset}
@@ -171,26 +172,26 @@
         onclick={() => (confirmReset = true)}
         disabled={resetting}
         class="px-3 py-1.5 text-xs rounded-lg border border-(--border) text-(--text-secondary) hover:text-(--text-primary) hover:border-(--accent) disabled:opacity-50"
-      >{resetting ? 'Resetting…' : 'Reset to seed'}</button>
+      >{resetting ? m.profile_resetting() : m.profile_reset_seed()}</button>
     {/if}
   </div>
   {#if info.standaloneOnly}
     <p class="text-sm text-(--text-secondary) mb-4">
       {isDefault
-        ? 'Applies to every workspace with no profile of its own, and to the Agent and Inline AI workspaces.'
-        : 'Applies to the workspaces it is assigned to. An edit to the Default does not reach it.'}
+        ? m.profile_reach_default()
+        : m.profile_reach_assigned()}
       {#if usedBy}<span class="block mt-1" data-testid="profile-reach" title={usedBy.join(', ')}>{usedBy.length === 0
-        ? 'No workspace uses it now.'
+        ? m.profile_reach_none()
         : usedBy.length === 1
-          ? `One workspace uses it: ${usedBy[0]}.`
-          : `${usedBy.length} workspaces use it: ${firstNames(usedBy)}. A change here reaches all of them.`}</span>{/if}
+          ? m.profile_reach_one({ name: usedBy[0] })
+          : m.profile_reach_other({ count: usedBy.length, names: firstNames(usedBy) })}</span>{/if}
     </p>
   {:else if isDefault}
-    <p class="text-sm text-(--text-secondary) mb-4">The shared defaults every Layered profile builds on.</p>
+    <p class="text-sm text-(--text-secondary) mb-4">{m.profile_about_default()}</p>
   {:else if standalone}
-    <p class="text-sm text-(--text-secondary) mb-4">Independent — ignores the Default.</p>
+    <p class="text-sm text-(--text-secondary) mb-4">{m.profile_about_standalone()}</p>
   {:else}
-    <p class="text-sm text-(--text-secondary) mb-4">Builds on the Default — edit only what's different.</p>
+    <p class="text-sm text-(--text-secondary) mb-4">{m.profile_about_layered()}</p>
   {/if}
 
   {#key bodyNonce}
@@ -200,15 +201,15 @@
 
 <ConfirmDialog
   open={confirmReset}
-  title="Reset to seed"
+  title={m.profile_reset_seed()}
   message={kind === 'skills_mcp'
-    ? 'Remove every approved skill and local MCP server from this profile, and put both modes back to Guided?'
+    ? m.profile_reset_skills()
     : info.standaloneOnly
-    ? 'Offer every client again, and put the sandbox back to a new profile\'s: only the Internet list attached, allowed (nothing, so the gateway only, if that list was deleted), no preset, and its other settings at their defaults?'
+    ? m.profile_reset_clients()
     : isDefault
-    ? `Restore this Default profile to the built-in defaults? Your changes to it will be lost.${kind === 'guardrail' ? ' Its locks are removed too.' : ''}`
-    : 'Restore this profile to a fresh copy of the built-in defaults? Its current content will be replaced.'}
-  confirmLabel="Reset"
+    ? (kind === 'guardrail' ? m.profile_reset_default_locks() : m.profile_reset_default())
+    : m.profile_reset_copy()}
+  confirmLabel={m.common_reset()}
   destructive
   onconfirm={doReset}
   oncancel={() => (confirmReset = false)}

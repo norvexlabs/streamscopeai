@@ -1,7 +1,7 @@
 //! The gateway's families (`streamscope_proxy_*`).
 
-use super::Category::*;
-use super::{BASE, Family, Kind, Label, Presence, STATUS_CLASSES, Samples, Service};
+use super::Component::*;
+use super::{BASE, Family, Kind, Label, Page, Presence, STATUS_CLASSES, Samples, Service};
 
 const P: Family = Family { service: Service::Proxy, ..BASE };
 
@@ -11,9 +11,8 @@ pub const PROXY_BUILD_INFO: Family = Family {
     name: "streamscope_proxy_build_info",
     help: "Build information (constant 1).",
     labels: &[Label { name: "version", values: &[] }],
-    category: RequestLifecycle,
+    component: Gateway,
     canonical: "Prometheus: <component>_build_info",
-    dashboard_omitted: None,
     ..P
 };
 /// The surfaces a request is served on (`outcome::Surface`): the model
@@ -57,8 +56,9 @@ pub const PROXY_REQUESTS_TOTAL: Family = Family {
     unit: "requests",
     help: "Requests received, by surface, counted on arrival; each is counted again once in request_outcomes_total when it ends, so the difference is the requests in flight.",
     labels: &[Label { name: "surface", values: &SURFACES }],
-    category: RequestLifecycle,
+    component: Gateway,
     canonical: "Envoy: downstream_rq_total",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_REQUEST_OUTCOMES_TOTAL: Family = Family {
@@ -72,45 +72,27 @@ pub const PROXY_REQUEST_OUTCOMES_TOTAL: Family = Family {
         Label { name: "origin", values: &OUTCOME_ORIGINS },
         Label { name: "reason", values: &OUTCOME_REASONS },
     ],
-    category: RequestLifecycle,
+    component: Gateway,
     canonical: "Envoy: downstream_rq_xx{envoy_response_code_class} + response flags",
     samples: Samples::OnUse,
-    ..P
-};
-pub const PROXY_HTTP_REQUESTS_TOTAL: Family = Family {
-    name: "streamscope_proxy_http_requests_total",
-    kind: Kind::Counter,
-    unit: "requests",
-    help: "Requests by client HTTP protocol.",
-    labels: &[Label { name: "proto", values: &["h2", "http/1.1"] }],
-    category: RequestLifecycle,
-    canonical: "Envoy: downstream_cx_http1_total / downstream_cx_http2_total",
     ..P
 };
 pub const PROXY_REQUEST_MEMORY_HELD_BYTES: Family = Family {
     name: "streamscope_proxy_request_memory_held_bytes",
     unit: "bytes",
     help: "Memory the model request bodies being handled hold together (each body times what its handling holds, estimated), out of the request memory budget.",
-    category: RequestLifecycle,
+    component: Gateway,
     canonical: "Envoy overload manager: overload.<resource>.pressure",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_REQUEST_MEMORY_LIMIT_BYTES: Family = Family {
     name: "streamscope_proxy_request_memory_limit_bytes",
     unit: "bytes",
     help: "The budget the model request bodies being handled share (REQUEST_MEMORY_MIB, else a share of the memory limit).",
-    category: RequestLifecycle,
+    component: Gateway,
     canonical: "Envoy overload manager: resource monitor max",
-    ..P
-};
-pub const PROXY_REQUEST_MEMORY_REFUSALS_TOTAL: Family = Family {
-    name: "streamscope_proxy_request_memory_refusals_total",
-    kind: Kind::Counter,
-    unit: "requests",
-    help: "Requests refused for memory: busy (other requests hold the rest of the budget; answered 429 with Retry-After), exceeded (the body alone needs more than the whole budget; answered 413).",
-    labels: &[Label { name: "reason", values: &["busy", "exceeded"] }],
-    category: RequestLifecycle,
-    canonical: "Envoy overload manager: overload.<action>.active (requests refused)",
+    page: Page::Debug,
     ..P
 };
 /// The vendor side channels a client's own sign-in reaches through the gateway
@@ -128,16 +110,18 @@ pub const PROXY_VENDOR_CHANNEL_REQUESTS_TOTAL: Family = Family {
         Label { name: "channel", values: &VENDOR_CHANNELS },
         Label { name: "outcome", values: &VENDOR_CHANNEL_OUTCOMES },
     ],
-    category: RequestLifecycle,
+    component: Gateway,
     canonical: "Envoy: cluster.<name>.upstream_rq_total, with RBAC's denied counts (rbac.denied)",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_ACTIVE_STREAMS: Family = Family {
     name: "streamscope_proxy_active_streams",
     unit: "streams",
     help: "Streaming responses currently in flight.",
-    category: RequestLifecycle,
+    component: Gateway,
     canonical: "Envoy: downstream_rq_active",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_OVERHEAD_SECONDS: Family = Family {
@@ -145,7 +129,7 @@ pub const PROXY_OVERHEAD_SECONDS: Family = Family {
     kind: Kind::Histogram,
     unit: "seconds",
     help: "Gateway processing overhead (auth + transforms + routing), excluding the upstream call and the guardrail classifier's.",
-    category: RequestLifecycle,
+    component: Gateway,
     canonical: "OTel GenAI: gen_ai.server.request.duration minus the upstream call",
     ..P
 };
@@ -158,7 +142,7 @@ pub const PROXY_GUARDRAIL_SCAN_SECONDS: Family = Family {
     unit: "seconds",
     help: "Time the prompt-injection classifier took to read a model request's new messages, by whether it read all it was sent. Only a profile in Enforce holds the request for it. Not part of proxy_overhead_seconds.",
     labels: &[Label { name: "outcome", values: &GUARDRAIL_SCAN_OUTCOMES }],
-    category: RequestLifecycle,
+    component: Tools,
     canonical: "gateway-specific",
     samples: Samples::OnUse,
     ..P
@@ -169,66 +153,172 @@ pub const PROXY_REQUEST_DURATION_SECONDS: Family = Family {
     unit: "seconds",
     help: "Request duration from its arrival at the gateway to the last byte the client was sent (a stream's end), by surface; observed with the request's outcome. A notification channel an MCP client holds open (a GET stream, subscriptions/listen) is counted in request_outcomes_total but not timed here.",
     labels: &[Label { name: "surface", values: &SURFACES }],
-    category: RequestLifecycle,
+    component: Gateway,
     canonical: "OTel GenAI: gen_ai.server.request.duration",
     samples: Samples::OnUse,
+    page: Page::Debug,
     ..P
 };
-/// The upstream provider a model or media request went to
-/// (`config::model_map::Provider`, spelled as configured; `other` for any
-/// provider that enum does not name).
+// ── Providers: the OpenTelemetry GenAI client metrics ───────────────────────
+//
+// To a provider the gateway is a client, so these are the `gen_ai.client.*`
+// metrics of the OpenTelemetry semantic conventions for generative AI
+// (repository semantic-conventions-genai, status Development), written the
+// Prometheus way: dots as underscores, the unit and `_total` in the name.
+// Two differences, both on purpose: no model or server address label (the
+// endpoint names no tenant data), and buckets above the advised 60 s (an agent
+// turn runs for minutes).
+
+/// `gen_ai.operation.name` of a call the inference metrics time: `chat` for
+/// every conversation, whatever its protocol; `generate_content` for the
+/// media a model makes or reads (images, audio, video, decisions).
+pub const INFERENCE_OPERATIONS: [&str; 2] = ["chat", "generate_content"];
+pub const EMBEDDINGS_OPERATIONS: [&str; 1] = ["embeddings"];
+/// `gen_ai.provider.name` (`config::model_map::Provider`): the convention's
+/// value where it names the provider, our configuration's word where it does
+/// not, and `other` for a provider that enum does not name.
 pub const PROVIDERS: [&str; 16] = [
-    "open_ai",
+    "openai",
     "anthropic",
     "groq",
     "together",
     "fireworks",
-    "deep_seek",
+    "deepseek",
     "mistral",
-    "open_router",
+    "openrouter",
     "nvidia",
     "ollama",
     "vllm",
-    "azure_open_ai",
-    "aws_bedrock",
-    "google_vertex",
-    "google_gemini",
+    "azure.ai.openai",
+    "aws.bedrock",
+    "gcp.vertex_ai",
+    "gcp.gemini",
     "other",
 ];
-pub const PROXY_UPSTREAM_DURATION_SECONDS: Family = Family {
-    name: "streamscope_proxy_upstream_duration_seconds",
+/// `error.type` of a call that failed (`proxy::provider_call::CallError`): the
+/// status the provider answered, `timeout`, `connection_error` (no answer), or
+/// `_OTHER` (another status, an answer that broke off or could not be read).
+pub const PROVIDER_ERROR_TYPES: [&str; 17] = [
+    "400",
+    "401",
+    "402",
+    "403",
+    "404",
+    "408",
+    "413",
+    "422",
+    "429",
+    "500",
+    "502",
+    "503",
+    "504",
+    "529",
+    "timeout",
+    "connection_error",
+    "_OTHER",
+];
+pub const GEN_AI_INFERENCE_DURATION_SECONDS: Family = Family {
+    name: "gen_ai_client_inference_duration_seconds",
     kind: Kind::Histogram,
     unit: "seconds",
-    help: "Latency of finalized model and media requests measured from when the gateway starts forwarding, including any wait for upstream capacity, by provider.",
-    labels: &[Label { name: "provider", values: &PROVIDERS }],
-    category: RequestLifecycle,
-    canonical: "Envoy: upstream_rq_time",
+    help: "Time a provider took to answer one model call, from when the gateway sent it to the last byte, by operation and provider. Each target a request was sent to is one call, its retries there included, so a failure that a fallback hid is counted and one that a retry repaired is not; the wait for capacity before it is not timed. When the gateway searches or fetches for the model, each time it goes back to the model is one more call. A call that failed carries error_type: the provider's status, timeout, connection_error or _OTHER; one that succeeded has no such label. Not observed: an answer from the response cache, a call whose client left before its end, and a call the provider refused (401, 402, 403, 429) with the caller's own credential.",
+    labels: &[
+        Label { name: "gen_ai_operation_name", values: &INFERENCE_OPERATIONS },
+        Label { name: "gen_ai_provider_name", values: &PROVIDERS },
+        Label { name: "error_type", values: &PROVIDER_ERROR_TYPES },
+    ],
+    component: Providers,
+    canonical: "OTel GenAI: gen_ai.client.inference.duration",
     samples: Samples::OnUse,
     ..P
 };
-pub const PROXY_TIME_TO_FIRST_TOKEN_SECONDS: Family = Family {
-    name: "streamscope_proxy_time_to_first_token_seconds",
+pub const GEN_AI_EMBEDDINGS_DURATION_SECONDS: Family = Family {
+    name: "gen_ai_client_embeddings_duration_seconds",
     kind: Kind::Histogram,
     unit: "seconds",
-    help: "Time to the first token of a successful streamed answer a provider gave (not one served from the response cache), measured from when the gateway starts forwarding, including any wait for upstream capacity, by provider.",
-    labels: &[Label { name: "provider", values: &PROVIDERS }],
-    category: RequestLifecycle,
-    canonical: "OTel GenAI: gen_ai.server.time_to_first_token",
+    help: "Time a provider took to answer one embeddings call of a client, counted as gen_ai_client_inference_duration_seconds counts a model call.",
+    labels: &[
+        Label { name: "gen_ai_operation_name", values: &EMBEDDINGS_OPERATIONS },
+        Label { name: "gen_ai_provider_name", values: &PROVIDERS },
+        Label { name: "error_type", values: &PROVIDER_ERROR_TYPES },
+    ],
+    component: Providers,
+    canonical: "OTel GenAI: gen_ai.client.embeddings.duration",
     samples: Samples::OnUse,
     ..P
 };
-pub const TOKEN_TYPES: [&str; 5] = ["input", "output", "cache_read", "cache_write", "reasoning"];
-pub const PROXY_TOKENS_TOTAL: Family = Family {
-    name: "streamscope_proxy_tokens_total",
+pub const GEN_AI_TIME_TO_FIRST_CHUNK_SECONDS: Family = Family {
+    name: "gen_ai_client_inference_time_to_first_chunk_seconds",
+    kind: Kind::Histogram,
+    unit: "seconds",
+    help: "Time from when the gateway sent a streamed model call to the first piece of its answer, for the calls that succeeded, by operation and provider.",
+    labels: &[
+        Label { name: "gen_ai_operation_name", values: &INFERENCE_OPERATIONS },
+        Label { name: "gen_ai_provider_name", values: &PROVIDERS },
+    ],
+    component: Providers,
+    canonical: "OTel GenAI: gen_ai.client.inference.time_to_first_chunk",
+    samples: Samples::OnUse,
+    ..P
+};
+pub const GEN_AI_TIME_PER_OUTPUT_CHUNK_SECONDS: Family = Family {
+    name: "gen_ai_client_inference_time_per_output_chunk_seconds",
+    kind: Kind::Histogram,
+    unit: "seconds",
+    help: "Time between one piece of a streamed answer and the next, for each piece after the first of the calls that succeeded, by operation and provider: how fast a model writes.",
+    labels: &[
+        Label { name: "gen_ai_operation_name", values: &INFERENCE_OPERATIONS },
+        Label { name: "gen_ai_provider_name", values: &PROVIDERS },
+    ],
+    component: Providers,
+    canonical: "OTel GenAI: gen_ai.client.inference.time_per_output_chunk",
+    samples: Samples::OnUse,
+    ..P
+};
+/// `gen_ai.token.modality`: a provider's headline counts mix modalities, so
+/// the convention's word for one not told apart.
+pub const TOKEN_MODALITIES: [&str; 1] = ["unknown"];
+pub const GEN_AI_INPUT_TOKENS_TOTAL: Family = Family {
+    name: "gen_ai_client_inference_usage_input_tokens_total",
     kind: Kind::Counter,
     unit: "tokens",
-    help: "Tokens of finalized LLM requests as the providers counted them, by provider and type; answers served from the response cache are not counted. Whether a provider's input count includes its cached tokens is that provider's convention.",
+    help: "Input tokens the providers counted, those read from or written to a provider's own cache included, by operation and provider. An answer from the response cache adds none.",
     labels: &[
-        Label { name: "provider", values: &PROVIDERS },
-        Label { name: "token_type", values: &TOKEN_TYPES },
+        Label { name: "gen_ai_operation_name", values: &INFERENCE_OPERATIONS },
+        Label { name: "gen_ai_provider_name", values: &PROVIDERS },
+        Label { name: "gen_ai_token_modality", values: &TOKEN_MODALITIES },
     ],
-    category: RequestLifecycle,
-    canonical: "OTel GenAI: gen_ai.client.inference.usage.*_tokens",
+    component: Providers,
+    canonical: "OTel GenAI: gen_ai.client.inference.usage.input_tokens",
+    samples: Samples::OnUse,
+    ..P
+};
+pub const GEN_AI_OUTPUT_TOKENS_TOTAL: Family = Family {
+    name: "gen_ai_client_inference_usage_output_tokens_total",
+    kind: Kind::Counter,
+    unit: "tokens",
+    help: "Output tokens the providers counted, reasoning tokens included, by operation and provider. An answer from the response cache adds none.",
+    labels: &[
+        Label { name: "gen_ai_operation_name", values: &INFERENCE_OPERATIONS },
+        Label { name: "gen_ai_provider_name", values: &PROVIDERS },
+        Label { name: "gen_ai_token_modality", values: &TOKEN_MODALITIES },
+    ],
+    component: Providers,
+    canonical: "OTel GenAI: gen_ai.client.inference.usage.output_tokens",
+    samples: Samples::OnUse,
+    ..P
+};
+pub const BREAKER_STATES: [&str; 2] = ["open", "half_open"];
+pub const PROXY_UPSTREAM_BREAKERS: Family = Family {
+    name: "streamscope_proxy_upstream_breakers",
+    unit: "targets",
+    help: "Provider endpoints this replica holds out of rotation and tried within the last ten minutes, by provider and breaker state: open (cooling down), half_open (one trial request in flight). A provider with none has no series.",
+    labels: &[
+        Label { name: "gen_ai_provider_name", values: &PROVIDERS },
+        Label { name: "state", values: &BREAKER_STATES },
+    ],
+    component: Providers,
+    canonical: "Envoy: cluster.outlier_detection.ejections_active",
     samples: Samples::OnUse,
     ..P
 };
@@ -240,8 +330,9 @@ pub const PROXY_DISPATCH_HELD_TOTAL: Family = Family {
     kind: Kind::Counter,
     unit: "requests",
     help: "Requests held for upstream capacity since this replica started.",
-    category: DispatchGate,
+    component: Capacity,
     canonical: "Envoy: upstream_rq_pending_total",
+    page: Page::Debug,
     ..P
 };
 /// The refusal reasons, in the audit's `gate_refusal` spelling
@@ -254,7 +345,7 @@ pub const PROXY_DISPATCH_REFUSED_TOTAL: Family = Family {
     unit: "requests",
     help: "Requests the dispatch gate refused, by reason: shed (a sheddable class on a saturated pool), queue_timeout (held to its deadline), gateway_saturated (this replica holds as many as it may), shutting_down, superseded (replaced by the same request sent again).",
     labels: &[Label { name: "reason", values: &DISPATCH_REFUSAL_REASONS }],
-    category: DispatchGate,
+    component: Capacity,
     canonical: "Envoy: upstream_rq_pending_overflow",
     ..P
 };
@@ -263,24 +354,27 @@ pub const PROXY_DISPATCH_OVER_LIMIT_TOTAL: Family = Family {
     kind: Kind::Counter,
     unit: "requests",
     help: "Requests over their caller's rate limit that the gate sent on spare capacity (the workspace's setting), since this replica started. Those it does not send are rate-limit refusals, and neither their refusals nor their waits are in the other dispatch figures.",
-    category: DispatchGate,
+    component: Capacity,
     canonical: "none (a soft rate limit served from spare capacity)",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_DISPATCH_QUEUE_DEPTH: Family = Family {
     name: "streamscope_proxy_dispatch_queue_depth",
     unit: "requests",
     help: "Requests waiting for capacity right now.",
-    category: DispatchGate,
+    component: Capacity,
     canonical: "vLLM: vllm:num_requests_waiting",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_DISPATCH_IN_FLIGHT: Family = Family {
     name: "streamscope_proxy_dispatch_in_flight",
     unit: "requests",
     help: "Requests this replica currently has in flight at capacity-limited endpoints.",
-    category: DispatchGate,
+    component: Capacity,
     canonical: "Envoy: upstream_rq_active",
+    page: Page::Debug,
     ..P
 };
 /// How a request the dispatch gate decided on left it.
@@ -291,8 +385,30 @@ pub const PROXY_DISPATCH_WAIT_SECONDS: Family = Family {
     unit: "seconds",
     help: "Time a request to a capacity-limited endpoint spent at the dispatch gate, observed once when the gate decided, by outcome: dispatched (sent upstream; 0 when a slot was free on arrival) or refused (any refusal reason, dispatch_refused_total says which; 0 when refused on arrival). A held request whose client left before the gate decided is not observed.",
     labels: &[Label { name: "outcome", values: &DISPATCH_WAIT_OUTCOMES }],
-    category: DispatchGate,
+    component: Capacity,
     canonical: "vLLM: vllm:request_queue_time_seconds",
+    ..P
+};
+
+/// The limits that protect one gateway replica's memory
+/// (`stats::LimitsReached`).
+pub const LIMITS: [&str; 7] = [
+    "request_memory",
+    "request_too_large",
+    "web_fetch_memory",
+    "mcp_sessions",
+    "run_code",
+    "conversations",
+    "audit_queue",
+];
+pub const PROXY_LIMIT_REACHED_TOTAL: Family = Family {
+    name: "streamscope_proxy_limit_reached_total",
+    kind: Kind::Counter,
+    unit: "events",
+    help: "Times this replica met one of the limits that protect its memory, by limit: request_memory (the requests in progress hold the whole budget; the new one is answered 429), request_too_large (one request needs more than the whole budget; answered 413), web_fetch_memory (a web fetch refused), mcp_sessions (a new MCP session or its state not kept), run_code (a program found no place, or was stopped because the programs held all the memory they may), conversations (a user's recent turns forgotten, so the next turn starts a new session), audit_queue (a request waited for room for its audit record).",
+    labels: &[Label { name: "limit", values: &LIMITS }],
+    component: Capacity,
+    canonical: "Envoy: overload manager, envoy.overload_actions.*.active",
     ..P
 };
 
@@ -305,16 +421,18 @@ pub const PROXY_ENGINE_READS_TOTAL: Family = Family {
     unit: "reads",
     help: "Reads of an engine's own metrics, by result: answered (a reading), not_engine (a document carrying none of the load gauges), failed (no answer, refused, or unreadable).",
     labels: &[Label { name: "result", values: &ENGINE_READ_RESULTS }],
-    category: EngineReadings,
+    component: Providers,
     canonical: "Prometheus: up / scrape_samples_scraped",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_ENGINE_QUIET_ENDPOINTS: Family = Family {
     name: "streamscope_proxy_engine_quiet_endpoints",
     unit: "endpoints",
     help: "Endpoints this replica reads whose last reading is too old to act on: a waiting-queue bound there is not being applied.",
-    category: EngineReadings,
+    component: Providers,
     canonical: "Prometheus: count(up == 0)",
+    page: Page::Debug,
     ..P
 };
 
@@ -337,8 +455,9 @@ pub const PROXY_ADAPTIVE_WINDOWS: Family = Family {
     unit: "windows",
     help: "Learned in-flight limits this replica runs, by the state of each: starting, steady, probing (growing), memory_bound, at_ceiling, latency_bound (token latency above target), engine_queueing, backing_off (preemption or full KV cache), no_reading.",
     labels: &[Label { name: "state", values: &ADAPTIVE_STATES }],
-    category: AdaptiveConcurrency,
+    component: Capacity,
     canonical: "Envoy adaptive concurrency: gradient_controller.concurrency_limit",
+    page: Page::Debug,
     ..P
 };
 pub const ADAPTIVE_DECISIONS: [&str; 5] = ["grew", "stepped_down", "cut_preemption", "cut_kv_full", "idle_restart"];
@@ -348,22 +467,14 @@ pub const PROXY_ADAPTIVE_DECISIONS_TOTAL: Family = Family {
     unit: "decisions",
     help: "Changes the learned in-flight limits made since the process started, summed over this replica's windows: grew, stepped_down (token latency above target), cut_preemption, cut_kv_full, idle_restart (a window unused for 30 s back to its initial size — no cut). A window that is removed keeps its counts in the total.",
     labels: &[Label { name: "decision", values: &ADAPTIVE_DECISIONS }],
-    category: AdaptiveConcurrency,
+    component: Capacity,
     canonical: "Envoy adaptive concurrency: gradient_controller.rq_blocked",
+    page: Page::Debug,
     ..P
 };
 
 // ── Upstream health ─────────────────────────────────────────────────────────
 
-pub const PROXY_UPSTREAM_BREAKERS: Family = Family {
-    name: "streamscope_proxy_upstream_breakers",
-    unit: "targets",
-    help: "Upstream targets this replica holds out of rotation and tried within the last ten minutes, by breaker state: open (cooling down), half_open (one trial request in flight).",
-    labels: &[Label { name: "state", values: &["open", "half_open"] }],
-    category: UpstreamHealth,
-    canonical: "Envoy outlier detection: ejections_active",
-    ..P
-};
 pub const BREAKER_TRANSITIONS: [&str; 3] = ["opened", "closed", "trial_failed"];
 pub const PROXY_UPSTREAM_BREAKER_TRANSITIONS_TOTAL: Family = Family {
     name: "streamscope_proxy_upstream_breaker_transitions_total",
@@ -371,8 +482,9 @@ pub const PROXY_UPSTREAM_BREAKER_TRANSITIONS_TOTAL: Family = Family {
     unit: "transitions",
     help: "Breaker transitions: opened (a target taken out of rotation), closed (back in rotation), trial_failed (a trial after the cooldown failed and the breaker opened again).",
     labels: &[Label { name: "transition", values: &BREAKER_TRANSITIONS }],
-    category: UpstreamHealth,
+    component: Providers,
     canonical: "Envoy outlier detection: ejections_enforced_total",
+    page: Page::Debug,
     ..P
 };
 
@@ -382,49 +494,27 @@ pub const PROXY_CACHE_ENTRIES: Family = Family {
     name: "streamscope_proxy_cache_entries",
     unit: "entries",
     help: "Responses currently held in the in-memory response cache.",
-    category: ResponseCache,
+    component: Gateway,
     canonical: "Varnish: n_object",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_CACHE_BYTES: Family = Family {
     name: "streamscope_proxy_cache_bytes",
     unit: "bytes",
     help: "Bytes those cached responses account for.",
-    category: ResponseCache,
+    component: Gateway,
     canonical: "Varnish: SMA.s0.g_bytes",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_CACHE_MAX_BYTES: Family = Family {
     name: "streamscope_proxy_cache_max_bytes",
     unit: "bytes",
     help: "Global byte ceiling the cache enforces: RESPONSE_CACHE_MAX_MB, or by default a share of the replica's memory limit.",
-    category: ResponseCache,
+    component: Gateway,
     canonical: "Varnish: SMA.s0.g_space + g_bytes",
-    ..P
-};
-pub const PROXY_CACHE_SEMANTIC_VECTORS: Family = Family {
-    name: "streamscope_proxy_cache_semantic_vectors",
-    unit: "vectors",
-    help: "Prompt vectors indexed for semantic matching. Exceeding cache_entries proves vectors are outliving their entries; a smaller leak hides inside the exact-mode entries, which carry no vector.",
-    category: ResponseCache,
-    canonical: "none (semantic index size)",
-    ..P
-};
-pub const PROXY_CACHE_SEMANTIC_BUCKETS: Family = Family {
-    name: "streamscope_proxy_cache_semantic_buckets",
-    unit: "buckets",
-    help: "Distinct prefix buckets holding those vectors.",
-    category: ResponseCache,
-    canonical: "none (semantic index size)",
-    ..P
-};
-pub const PROXY_CACHE_STORES_TOTAL: Family = Family {
-    name: "streamscope_proxy_cache_stores_total",
-    kind: Kind::Counter,
-    unit: "entries",
-    help: "Responses admitted to the cache.",
-    category: ResponseCache,
-    canonical: "Varnish: cache_miss → n_object insert",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_CACHE_EVICTIONS_TOTAL: Family = Family {
@@ -432,17 +522,9 @@ pub const PROXY_CACHE_EVICTIONS_TOTAL: Family = Family {
     kind: Kind::Counter,
     unit: "entries",
     help: "Entries dropped to make room for a new one — the cache is undersized for its traffic when this rises against flat cache_entries.",
-    category: ResponseCache,
+    component: Gateway,
     canonical: "Varnish: n_lru_nuked",
-    ..P
-};
-pub const PROXY_CACHE_EXPIRED_TOTAL: Family = Family {
-    name: "streamscope_proxy_cache_expired_total",
-    kind: Kind::Counter,
-    unit: "entries",
-    help: "Entries dropped for reaching their TTL.",
-    category: ResponseCache,
-    canonical: "Varnish: n_expired",
+    page: Page::Debug,
     ..P
 };
 /// `CacheOutcome`'s spellings.
@@ -453,8 +535,9 @@ pub const PROXY_CACHE_LOOKUPS_TOTAL: Family = Family {
     unit: "requests",
     help: "Finalized LLM requests under a cache policy, by what the cache did: hit (served from the cache), observe_hit (matched, not served under observe), miss, bypass (the client opted out).",
     labels: &[Label { name: "outcome", values: &CACHE_OUTCOMES }],
-    category: ResponseCache,
+    component: Gateway,
     canonical: "Varnish: cache_hit / cache_miss",
+    page: Page::Debug,
     ..P
 };
 
@@ -464,33 +547,27 @@ pub const PROXY_SESSION_DETECTOR_HELD_BYTES: Family = Family {
     name: "streamscope_proxy_session_detector_held_bytes",
     unit: "bytes",
     help: "Bytes the session detector's recorded turns hold (capped by SESSION_DETECTOR_MAX_MB, or a share of the memory limit).",
-    category: SessionDetector,
+    component: Gateway,
     canonical: "none (bounded in-memory map size)",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_SESSION_DETECTOR_TURNS: Family = Family {
     name: "streamscope_proxy_session_detector_turns",
     unit: "turns",
     help: "Turns the session detector holds, across every user.",
-    category: SessionDetector,
+    component: Gateway,
     canonical: "none (bounded in-memory map size)",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_SESSION_DETECTOR_USERS: Family = Family {
     name: "streamscope_proxy_session_detector_users",
     unit: "users",
     help: "User-and-key pairs the session detector holds turns for.",
-    category: SessionDetector,
+    component: Gateway,
     canonical: "none (bounded in-memory map size)",
-    ..P
-};
-pub const PROXY_SESSION_DETECTOR_EVICTED_USERS_TOTAL: Family = Family {
-    name: "streamscope_proxy_session_detector_evicted_users_total",
-    kind: Kind::Counter,
-    unit: "users",
-    help: "User-and-key pairs whose recorded turns were evicted at the session detector's limit: their next turn starts a new session.",
-    category: SessionDetector,
-    canonical: "Caffeine: cache_evictions_total",
+    page: Page::Debug,
     ..P
 };
 
@@ -501,45 +578,50 @@ pub const PROXY_USAGE_COUNTERS: Family = Family {
     unit: "counters",
     help: "Fleet usage counters this gateway holds, by map: its own cumulatives, what admin-api last answered for them, and the fleet totals it received.",
     labels: &[Label { name: "map", values: &["cumulative", "reported", "authoritative"] }],
-    category: UsageCounters,
+    component: Gateway,
     canonical: "none (bounded in-memory map size)",
+    page: Page::Debug,
     ..P
 };
 
 // ── Audit pipeline ──────────────────────────────────────────────────────────
 
-pub const PROXY_AUDIT_HELD_REQUESTS_TOTAL: Family = Family {
-    name: "streamscope_proxy_audit_held_requests_total",
-    kind: Kind::Counter,
-    unit: "requests",
-    help: "Requests held before admission until the audit pipeline had room for their record (AUDIT_FAIL_MODE=closed).",
-    category: AuditPipeline,
-    canonical: "Vector: buffer back-pressure (component_sent_events_total stalls)",
-    ..P
-};
-pub const PROXY_AUDIT_DROPPED_RECORDS_TOTAL: Family = Family {
-    name: "streamscope_proxy_audit_dropped_records_total",
+/// Why an audit record never reached the control plane.
+pub const AUDIT_LOST_CAUSES: [&str; 2] = ["queue_full", "buffer_full"];
+pub const PROXY_AUDIT_RECORDS_LOST_TOTAL: Family = Family {
+    name: "streamscope_proxy_audit_records_lost_total",
     kind: Kind::Counter,
     unit: "records",
-    help: "Audit records dropped because their channel was full: a request's under AUDIT_FAIL_MODE=open, an upstream MCP event's in either mode.",
-    category: AuditPipeline,
-    canonical: "Vector: component_discarded_events_total",
+    help: "Audit records lost for good, by cause: queue_full (no room in the in-memory queue: a request's record under AUDIT_FAIL_MODE=open, an upstream MCP event's in either mode), buffer_full (the on-disk buffer was at its ceiling and its oldest records were removed).",
+    labels: &[Label { name: "cause", values: &AUDIT_LOST_CAUSES }],
+    component: Audit,
+    canonical: "OTel Collector: otelcol_exporter_enqueue_failed_log_records",
+    ..P
+};
+pub const PROXY_OUTBOX_OLDEST_RECORD_AGE_SECONDS: Family = Family {
+    name: "streamscope_proxy_outbox_oldest_record_age_seconds",
+    unit: "seconds",
+    help: "Age of the oldest audit record this gateway has not yet handed to the control plane; 0 when none waits.",
+    component: Audit,
+    canonical: "Prometheus remote write: prometheus_remote_storage_highest_timestamp_in_seconds minus ..._queue_highest_sent_timestamp_seconds",
+    samples: Samples::WhenRead,
     ..P
 };
 pub const PROXY_PENDING_AUDIT_RECORDS: Family = Family {
     name: "streamscope_proxy_pending_audit_records",
     unit: "records",
     help: "Audit records buffered locally, not yet flushed to the control plane.",
-    category: AuditPipeline,
+    component: Audit,
     canonical: "Vector: buffer_events",
     samples: Samples::WhenRead,
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_OUTBOX_BYTES: Family = Family {
     name: "streamscope_proxy_outbox_bytes",
     unit: "bytes",
     help: "Bytes the on-disk audit buffer holds (records and the content they carry).",
-    category: AuditPipeline,
+    component: Audit,
     canonical: "Vector: buffer_byte_size",
     samples: Samples::WhenRead,
     ..P
@@ -548,17 +630,8 @@ pub const PROXY_OUTBOX_MAX_BYTES: Family = Family {
     name: "streamscope_proxy_outbox_max_bytes",
     unit: "bytes",
     help: "The on-disk audit buffer's ceiling (EDGE_OUTBOX_MAX_MB; 0 for none): past it the oldest records are evicted.",
-    category: AuditPipeline,
+    component: Audit,
     canonical: "Vector: buffer_max_byte_size",
-    ..P
-};
-pub const PROXY_OUTBOX_EVICTED_RECORDS_TOTAL: Family = Family {
-    name: "streamscope_proxy_outbox_evicted_records_total",
-    kind: Kind::Counter,
-    unit: "records",
-    help: "Audit records evicted from the on-disk buffer at its ceiling: they never reach the control plane.",
-    category: AuditPipeline,
-    canonical: "Vector: buffer_discarded_events_total",
     ..P
 };
 pub const PROXY_OUTBOX_SHIPPED_RECORDS_TOTAL: Family = Family {
@@ -566,17 +639,9 @@ pub const PROXY_OUTBOX_SHIPPED_RECORDS_TOTAL: Family = Family {
     kind: Kind::Counter,
     unit: "records",
     help: "Audit records admin-api answered for (stored, or refused for their data) and removed from the outbox.",
-    category: AuditPipeline,
+    component: Audit,
     canonical: "Vector: component_sent_events_total",
-    ..P
-};
-pub const PROXY_CONTENT_BODIES_SHIPPED_TOTAL: Family = Family {
-    name: "streamscope_proxy_content_bodies_shipped_total",
-    kind: Kind::Counter,
-    unit: "bodies",
-    help: "Content bodies (messages, tool sets, system prompts, media) sent to admin-api, every attempt counted.",
-    category: AuditPipeline,
-    canonical: "Vector: component_sent_events_total",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_CONTENT_SHIPPED_BYTES_TOTAL: Family = Family {
@@ -584,16 +649,18 @@ pub const PROXY_CONTENT_SHIPPED_BYTES_TOTAL: Family = Family {
     kind: Kind::Counter,
     unit: "bytes",
     help: "Bytes of the content bodies sent to admin-api as they travel (inside an ingest request, or a media file sent up by itself), every attempt counted.",
-    category: AuditPipeline,
+    component: Audit,
     canonical: "Vector: component_sent_event_bytes_total",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_KNOWN_BODIES: Family = Family {
     name: "streamscope_proxy_known_bodies",
     unit: "bodies",
     help: "Conversation messages and tool sets this gateway knows the content store holds: named by key in an audit record, not carried again.",
-    category: AuditPipeline,
+    component: Audit,
     canonical: "none (deduplication index size)",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_KNOWN_BODY_LOOKUPS_TOTAL: Family = Family {
@@ -602,17 +669,9 @@ pub const PROXY_KNOWN_BODY_LOOKUPS_TOTAL: Family = Family {
     unit: "lookups",
     help: "Captured history messages and tool sets looked up among the known bodies, by result.",
     labels: &[Label { name: "result", values: &["hit", "miss"] }],
-    category: AuditPipeline,
+    component: Audit,
     canonical: "Varnish: cache_hit / cache_miss",
-    ..P
-};
-pub const PROXY_KNOWN_BODIES_REMOVED_TOTAL: Family = Family {
-    name: "streamscope_proxy_known_bodies_removed_total",
-    kind: Kind::Counter,
-    unit: "bodies",
-    help: "Known bodies removed because the outbox or admin-api no longer holds them.",
-    category: AuditPipeline,
-    canonical: "Varnish: n_expired",
+    page: Page::Debug,
     ..P
 };
 
@@ -622,7 +681,7 @@ pub const PROXY_CONFIG_SYNCED_TIMESTAMP_SECONDS: Family = Family {
     name: "streamscope_proxy_config_synced_timestamp_seconds",
     unit: "seconds",
     help: "Unix time of the last config sync answer that left this gateway nothing more to receive; 0 from its start until the first.",
-    category: ConfigSync,
+    component: Audit,
     canonical: "Prometheus: prometheus_config_last_reload_success_timestamp_seconds",
     ..P
 };
@@ -631,15 +690,16 @@ pub const PROXY_CONFIG_REFUSED_BODIES_TOTAL: Family = Family {
     kind: Kind::Counter,
     unit: "bodies",
     help: "Configuration bodies the control plane sent that this gateway refused because they did not parse: the configuration they carry is not applied here.",
-    category: ConfigSync,
+    component: Audit,
     canonical: "Envoy xDS: update_rejected",
     ..P
 };
 pub const PROXY_CONFIG_RESTART_PENDING: Family = Family {
     name: "streamscope_proxy_config_restart_pending",
     help: "1 when the central setting overrides this gateway last received differ from those it loaded at start, so they take effect only on its next restart; 0 otherwise, and until it first receives them.",
-    category: ConfigSync,
+    component: Audit,
     canonical: "Prometheus: prometheus_config_last_reload_successful (inverted: a configuration not in force)",
+    page: Page::Debug,
     ..P
 };
 
@@ -649,50 +709,36 @@ pub const PROXY_MCP_SESSIONS: Family = Family {
     name: "streamscope_proxy_mcp_sessions",
     unit: "sessions",
     help: "MCP client sessions this gateway holds.",
-    category: McpGateway,
+    component: Tools,
     canonical: "OTel MCP: mcp.server.session.duration (count of open sessions)",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_MCP_UPSTREAM_SESSIONS: Family = Family {
     name: "streamscope_proxy_mcp_upstream_sessions",
     unit: "sessions",
     help: "Upstream MCP session ids held for client sessions, one per upstream a session reached.",
-    category: McpGateway,
+    component: Tools,
     canonical: "OTel MCP: mcp.client.session.duration (count of open sessions)",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_MCP_UPSTREAM_HANDSHAKES: Family = Family {
     name: "streamscope_proxy_mcp_upstream_handshakes",
     unit: "connections",
     help: "Upstream MCP connections the gateway opened on its own behalf, one per user, upstream and protocol era.",
-    category: McpGateway,
+    component: Tools,
     canonical: "Envoy: upstream_cx_active",
-    ..P
-};
-pub const PROXY_MCP_UPSTREAM_ERAS: Family = Family {
-    name: "streamscope_proxy_mcp_upstream_eras",
-    unit: "upstreams",
-    help: "MCP upstreams whose protocol era is known, per tenant.",
-    category: McpGateway,
-    canonical: "none (bounded in-memory map size)",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_MCP_UPSTREAM_LISTENERS: Family = Family {
     name: "streamscope_proxy_mcp_upstream_listeners",
     unit: "streams",
     help: "Long-lived upstream MCP notification streams this gateway holds open.",
-    category: McpGateway,
+    component: Tools,
     canonical: "Envoy: upstream_rq_active (long-lived streams)",
-    ..P
-};
-pub const PROXY_MCP_SESSION_CAP_DROPS_TOTAL: Family = Family {
-    name: "streamscope_proxy_mcp_session_cap_drops_total",
-    kind: Kind::Counter,
-    unit: "entries",
-    help: "New entries an MCP session map refused at its cap (MCP_SESSION_MAX_ENTRIES), by map.",
-    labels: &[Label { name: "map", values: &["sessions", "log_levels", "upstream_eras", "upstream_handshakes"] }],
-    category: McpGateway,
-    canonical: "Envoy: upstream_rq_pending_overflow",
+    page: Page::Debug,
     ..P
 };
 /// The MCP methods the gateway answers (`outcome::McpMethod`); every
@@ -712,21 +758,20 @@ pub const MCP_METHODS: [&str; 13] = [
     "notifications/*",
     "other",
 ];
-/// How an MCP operation ended (`outcome::McpErrorType`): none, a JSON-RPC
-/// error, a tool's own reported failure, an upstream failure, an upstream
-/// timeout, a refusal by the gateway, or the client went away.
-pub const MCP_ERROR_TYPES: [&str; 7] =
-    ["none", "jsonrpc_error", "tool_error", "upstream", "timeout", "refused", "cancelled"];
-pub const PROXY_MCP_OPERATION_DURATION_SECONDS: Family = Family {
-    name: "streamscope_proxy_mcp_operation_duration_seconds",
+/// `error.type` of an MCP operation that failed (`outcome::McpErrorType`): a
+/// JSON-RPC error, a tool's own reported failure, an upstream failure, an
+/// upstream timeout, a refusal by the gateway, or the client went away.
+pub const MCP_ERROR_TYPES: [&str; 6] = ["jsonrpc_error", "tool_error", "upstream", "timeout", "refused", "cancelled"];
+pub const MCP_SERVER_OPERATION_DURATION_SECONDS: Family = Family {
+    name: "mcp_server_operation_duration_seconds",
     kind: Kind::Histogram,
     unit: "seconds",
-    help: "MCP requests that answered a method, each observed once when it ended: from its arrival to its final answer (a streamed answer's end), by method and how it ended (read from the request's outcome). A notification channel held open is not timed.",
+    help: "MCP requests that answered a method, each observed once when it ended: from its arrival to its final answer (a streamed answer's end), by method. One that failed carries error_type: jsonrpc_error, tool_error (the tool reported its own failure), upstream, timeout, refused (by the gateway) or cancelled (the client left); one that succeeded has no such label. A notification channel held open is not timed.",
     labels: &[
-        Label { name: "mcp_method", values: &MCP_METHODS },
+        Label { name: "mcp_method_name", values: &MCP_METHODS },
         Label { name: "error_type", values: &MCP_ERROR_TYPES },
     ],
-    category: McpGateway,
+    component: Tools,
     canonical: "OTel MCP: mcp.server.operation.duration",
     samples: Samples::OnUse,
     ..P
@@ -740,8 +785,9 @@ pub const PROXY_MCP_LISTENER_RECONNECTS_TOTAL: Family = Family {
     unit: "connections",
     help: "Connections of the upstream MCP notification streams this gateway holds that ended, by what the listener made of it: ended (the stream closed cleanly), failed (refused, unreachable or broken) and egress_refused (the upstream's address is not on the egress list) are retried after a backoff; settled_unsupported (the upstream offers no stream) is not retried.",
     labels: &[Label { name: "result", values: &MCP_LISTENER_RESULTS }],
-    category: McpGateway,
+    component: Tools,
     canonical: "Envoy: upstream_cx_destroy / upstream_cx_connect_fail",
+    page: Page::Debug,
     ..P
 };
 
@@ -757,33 +803,18 @@ pub const PROXY_MCP_PROGRAMS_TOTAL: Family = Family {
     unit: "programs",
     help: "Programs that models sent to run_code, by how they ended: ok; program_error (the program raised or does not compile); limit (too much work, memory or running time); timeout (45 s, its tools included); busy (no place came free: nothing ran); unavailable (the sandbox failed); restarting (the gateway stopped); client_left; memory (stopped: programs held all the memory they may).",
     labels: &[Label { name: "result", values: &MCP_PROGRAM_RESULTS }],
-    category: McpGateway,
+    component: Tools,
     canonical: "OTel MCP: mcp.server.operation.duration (count)",
-    ..P
-};
-pub const PROXY_MCP_PROGRAM_CALLS_TOTAL: Family = Family {
-    name: "streamscope_proxy_mcp_program_calls_total",
-    kind: Kind::Counter,
-    unit: "calls",
-    help: "Tool calls that programs of run_code made. Each is also an MCP request with an audit record of its own.",
-    category: McpGateway,
-    canonical: "OTel MCP: mcp.client.operation.duration (count)",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_MCP_PROGRAMS_RUNNING: Family = Family {
     name: "streamscope_proxy_mcp_programs_running",
     unit: "programs",
     help: "Programs of run_code this gateway holds now, those waiting for a tool included.",
-    category: McpGateway,
+    component: Tools,
     canonical: "Envoy: upstream_rq_active",
-    ..P
-};
-pub const PROXY_MCP_PROGRAM_PLACES: Family = Family {
-    name: "streamscope_proxy_mcp_program_places",
-    unit: "programs",
-    help: "Programs of run_code this gateway can hold at once: 128 for each GiB of its memory limit by default, 0 when it has too little memory and offers none.",
-    category: McpGateway,
-    canonical: "Envoy circuit breakers: remaining_rq (limit)",
+    page: Page::Debug,
     ..P
 };
 
@@ -791,16 +822,18 @@ pub const PROXY_MCP_PROGRAM_MEMORY_HELD_BYTES: Family = Family {
     name: "streamscope_proxy_mcp_program_memory_held_bytes",
     unit: "bytes",
     help: "Memory the programs of run_code hold together (estimated), out of their own budget.",
-    category: McpGateway,
+    component: Tools,
     canonical: "Envoy overload manager: envoy.resource_monitors.fixed_heap (used)",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_MCP_PROGRAM_MEMORY_LIMIT_BYTES: Family = Family {
     name: "streamscope_proxy_mcp_program_memory_limit_bytes",
     unit: "bytes",
     help: "The budget the programs of run_code share (MCP_PROGRAM_MEMORY_MB, else 20% of the memory limit), 0 when this gateway offers none.",
-    category: McpGateway,
+    component: Tools,
     canonical: "Envoy overload manager: envoy.resource_monitors.fixed_heap (max_heap_size_bytes)",
+    page: Page::Debug,
     ..P
 };
 
@@ -810,34 +843,18 @@ pub const PROXY_WEB_FETCH_MEMORY_HELD_BYTES: Family = Family {
     name: "streamscope_proxy_web_fetch_memory_held_bytes",
     unit: "bytes",
     help: "Memory the built-in web fetches in flight hold together (their bodies and extraction, estimated), out of the budget.",
-    category: WebTools,
+    component: Tools,
     canonical: "Envoy overload manager: overload.<resource>.pressure",
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_WEB_FETCH_MEMORY_LIMIT_BYTES: Family = Family {
     name: "streamscope_proxy_web_fetch_memory_limit_bytes",
     unit: "bytes",
     help: "The budget the built-in web fetches share (WEB_FETCH_MEMORY_MIB).",
-    category: WebTools,
+    component: Tools,
     canonical: "Envoy overload manager: resource monitor max",
-    ..P
-};
-pub const PROXY_WEB_FETCH_MEMORY_REFUSALS_TOTAL: Family = Family {
-    name: "streamscope_proxy_web_fetch_memory_refusals_total",
-    kind: Kind::Counter,
-    unit: "fetches",
-    help: "Web fetches refused for memory: busy (other fetches hold the rest of the budget), exceeded (the page alone needs more than the whole budget).",
-    labels: &[Label { name: "reason", values: &["busy", "exceeded"] }],
-    category: WebTools,
-    canonical: "Envoy overload manager: overload.<action>.active (requests refused)",
-    ..P
-};
-pub const PROXY_WEB_EXTRACTIONS_QUEUED: Family = Family {
-    name: "streamscope_proxy_web_extractions_queued",
-    unit: "pages",
-    help: "Fetched pages waiting for a text-extraction thread.",
-    category: WebTools,
-    canonical: "Tokio: blocking_queue_depth",
+    page: Page::Debug,
     ..P
 };
 /// The built-in web operations (`web_audit.operation`).
@@ -875,8 +892,9 @@ pub const PROXY_WEB_OPERATIONS_TOTAL: Family = Family {
         Label { name: "operation", values: &WEB_OPERATIONS },
         Label { name: "result", values: &WEB_OPERATION_RESULTS },
     ],
-    category: WebTools,
+    component: Tools,
     canonical: "OTel: http.client.request.duration{error.type} (count)",
+    page: Page::Debug,
     ..P
 };
 
@@ -886,7 +904,7 @@ pub const PROXY_PROCESS_START_TIME_SECONDS: Family = Family {
     name: "process_start_time_seconds",
     unit: "seconds",
     help: "Start time of the process since the Unix epoch, in seconds.",
-    category: Process,
+    component: Resources,
     canonical: "Prometheus process collector: process_start_time_seconds",
     ..P
 };
@@ -895,7 +913,7 @@ pub const PROXY_CPU_SECONDS_TOTAL: Family = Family {
     kind: Kind::Counter,
     unit: "seconds",
     help: "Cumulative cgroup CPU time.",
-    category: Process,
+    component: Resources,
     canonical: "cAdvisor: container_cpu_usage_seconds_total",
     presence: Presence::Cgroup,
     ..P
@@ -904,7 +922,7 @@ pub const PROXY_MEMORY_WORKING_SET_BYTES: Family = Family {
     name: "streamscope_proxy_memory_working_set_bytes",
     unit: "bytes",
     help: "Cgroup memory working set.",
-    category: Process,
+    component: Resources,
     canonical: "cAdvisor: container_memory_working_set_bytes",
     presence: Presence::Cgroup,
     ..P
@@ -913,7 +931,7 @@ pub const PROXY_MEMORY_LIMIT_BYTES: Family = Family {
     name: "streamscope_proxy_memory_limit_bytes",
     unit: "bytes",
     help: "Cgroup memory limit (memory.max).",
-    category: Process,
+    component: Resources,
     canonical: "cAdvisor: container_spec_memory_limit_bytes",
     presence: Presence::Cgroup,
     ..P
@@ -922,20 +940,20 @@ pub const PROXY_PROCESS_RSS_BYTES: Family = Family {
     name: "streamscope_proxy_process_rss_bytes",
     unit: "bytes",
     help: "The process's resident set now.",
-    category: Process,
+    component: Resources,
     canonical: "Prometheus process collector: process_resident_memory_bytes",
     presence: Presence::Feature("alloc-stats"),
-    dashboard_omitted: Some("benchmark builds only; release images never render it"),
+    page: Page::Debug,
     ..P
 };
 pub const PROXY_PROCESS_PEAK_RSS_BYTES: Family = Family {
     name: "streamscope_proxy_process_peak_rss_bytes",
     unit: "bytes",
     help: "The largest resident set the process has had.",
-    category: Process,
+    component: Resources,
     canonical: "Linux: VmHWM",
     presence: Presence::Feature("alloc-stats"),
-    dashboard_omitted: Some("benchmark builds only; release images never render it"),
+    page: Page::Debug,
     ..P
 };
 
@@ -944,77 +962,65 @@ pub const PROXY_FAMILIES: &[Family] = &[
     PROXY_BUILD_INFO,
     PROXY_REQUESTS_TOTAL,
     PROXY_REQUEST_OUTCOMES_TOTAL,
-    PROXY_HTTP_REQUESTS_TOTAL,
     PROXY_REQUEST_MEMORY_HELD_BYTES,
     PROXY_REQUEST_MEMORY_LIMIT_BYTES,
-    PROXY_REQUEST_MEMORY_REFUSALS_TOTAL,
     PROXY_VENDOR_CHANNEL_REQUESTS_TOTAL,
     PROXY_ACTIVE_STREAMS,
     PROXY_OVERHEAD_SECONDS,
     PROXY_GUARDRAIL_SCAN_SECONDS,
     PROXY_REQUEST_DURATION_SECONDS,
-    PROXY_UPSTREAM_DURATION_SECONDS,
-    PROXY_TIME_TO_FIRST_TOKEN_SECONDS,
-    PROXY_TOKENS_TOTAL,
+    GEN_AI_INFERENCE_DURATION_SECONDS,
+    GEN_AI_EMBEDDINGS_DURATION_SECONDS,
+    GEN_AI_TIME_TO_FIRST_CHUNK_SECONDS,
+    GEN_AI_TIME_PER_OUTPUT_CHUNK_SECONDS,
+    GEN_AI_INPUT_TOKENS_TOTAL,
+    GEN_AI_OUTPUT_TOKENS_TOTAL,
+    PROXY_UPSTREAM_BREAKERS,
     PROXY_DISPATCH_HELD_TOTAL,
     PROXY_DISPATCH_REFUSED_TOTAL,
     PROXY_DISPATCH_OVER_LIMIT_TOTAL,
     PROXY_DISPATCH_QUEUE_DEPTH,
     PROXY_DISPATCH_IN_FLIGHT,
     PROXY_DISPATCH_WAIT_SECONDS,
+    PROXY_LIMIT_REACHED_TOTAL,
     PROXY_ENGINE_READS_TOTAL,
     PROXY_ENGINE_QUIET_ENDPOINTS,
     PROXY_ADAPTIVE_WINDOWS,
     PROXY_ADAPTIVE_DECISIONS_TOTAL,
-    PROXY_UPSTREAM_BREAKERS,
     PROXY_UPSTREAM_BREAKER_TRANSITIONS_TOTAL,
     PROXY_CACHE_ENTRIES,
     PROXY_CACHE_BYTES,
     PROXY_CACHE_MAX_BYTES,
-    PROXY_CACHE_SEMANTIC_VECTORS,
-    PROXY_CACHE_SEMANTIC_BUCKETS,
-    PROXY_CACHE_STORES_TOTAL,
     PROXY_CACHE_EVICTIONS_TOTAL,
-    PROXY_CACHE_EXPIRED_TOTAL,
     PROXY_CACHE_LOOKUPS_TOTAL,
     PROXY_SESSION_DETECTOR_HELD_BYTES,
     PROXY_SESSION_DETECTOR_TURNS,
     PROXY_SESSION_DETECTOR_USERS,
-    PROXY_SESSION_DETECTOR_EVICTED_USERS_TOTAL,
     PROXY_USAGE_COUNTERS,
-    PROXY_AUDIT_HELD_REQUESTS_TOTAL,
-    PROXY_AUDIT_DROPPED_RECORDS_TOTAL,
+    PROXY_AUDIT_RECORDS_LOST_TOTAL,
+    PROXY_OUTBOX_OLDEST_RECORD_AGE_SECONDS,
     PROXY_PENDING_AUDIT_RECORDS,
     PROXY_OUTBOX_BYTES,
     PROXY_OUTBOX_MAX_BYTES,
-    PROXY_OUTBOX_EVICTED_RECORDS_TOTAL,
     PROXY_OUTBOX_SHIPPED_RECORDS_TOTAL,
-    PROXY_CONTENT_BODIES_SHIPPED_TOTAL,
     PROXY_CONTENT_SHIPPED_BYTES_TOTAL,
     PROXY_KNOWN_BODIES,
     PROXY_KNOWN_BODY_LOOKUPS_TOTAL,
-    PROXY_KNOWN_BODIES_REMOVED_TOTAL,
     PROXY_CONFIG_SYNCED_TIMESTAMP_SECONDS,
     PROXY_CONFIG_REFUSED_BODIES_TOTAL,
     PROXY_CONFIG_RESTART_PENDING,
     PROXY_MCP_SESSIONS,
     PROXY_MCP_UPSTREAM_SESSIONS,
     PROXY_MCP_UPSTREAM_HANDSHAKES,
-    PROXY_MCP_UPSTREAM_ERAS,
     PROXY_MCP_UPSTREAM_LISTENERS,
-    PROXY_MCP_SESSION_CAP_DROPS_TOTAL,
-    PROXY_MCP_OPERATION_DURATION_SECONDS,
+    MCP_SERVER_OPERATION_DURATION_SECONDS,
     PROXY_MCP_LISTENER_RECONNECTS_TOTAL,
     PROXY_MCP_PROGRAMS_TOTAL,
-    PROXY_MCP_PROGRAM_CALLS_TOTAL,
     PROXY_MCP_PROGRAMS_RUNNING,
-    PROXY_MCP_PROGRAM_PLACES,
     PROXY_MCP_PROGRAM_MEMORY_HELD_BYTES,
     PROXY_MCP_PROGRAM_MEMORY_LIMIT_BYTES,
     PROXY_WEB_FETCH_MEMORY_HELD_BYTES,
     PROXY_WEB_FETCH_MEMORY_LIMIT_BYTES,
-    PROXY_WEB_FETCH_MEMORY_REFUSALS_TOTAL,
-    PROXY_WEB_EXTRACTIONS_QUEUED,
     PROXY_WEB_OPERATIONS_TOTAL,
     PROXY_PROCESS_START_TIME_SECONDS,
     PROXY_CPU_SECONDS_TOTAL,

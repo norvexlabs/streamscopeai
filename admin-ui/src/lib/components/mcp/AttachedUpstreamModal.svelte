@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
@@ -119,7 +121,7 @@
   }
 
   function endpointSlug(id: string): string {
-    return virtualServers.find((v) => v.id === id)?.slug ?? '(unknown)';
+    return virtualServers.find((v) => v.id === id)?.slug ?? m.mcp_unknown();
   }
 
   async function save() {
@@ -172,25 +174,25 @@
 </script>
 
 {#if open}
-  <Modal {open} title={editing ? 'Edit attached upstream' : 'Attach upstream'} {onclose}>
+  <Modal {open} title={editing ? m.mcp_route_edit_title() : m.mcp_route_new_title()} {onclose}>
     <FormError message={formError} class="mb-3" />
 
     <div class="space-y-4">
       <!-- Endpoint is always locked — create flow inherits it from the
            expanded card, edit flow cannot change it (immutable column). -->
       <div>
-        <p class="text-xs text-(--text-secondary) uppercase tracking-wider">Endpoint</p>
+        <p class="text-xs text-(--text-secondary) uppercase tracking-wider">{m.mcp_endpoint()}</p>
         <p class="text-sm text-(--text-primary) font-mono mt-1">/mcp/{endpointSlug(form.virtual_server_id)}</p>
       </div>
 
       {#if editing}
         <div>
-          <p class="text-xs text-(--text-secondary) uppercase tracking-wider">Upstream (locked)</p>
+          <p class="text-xs text-(--text-secondary) uppercase tracking-wider">{m.mcp_route_upstream_locked()}</p>
           <p class="text-sm text-(--text-primary) font-mono mt-1">{upstreamName(form.upstream_server_id)}</p>
         </div>
       {:else}
         <label class="block">
-          <span class="text-sm font-medium text-(--text-primary)">Upstream</span>
+          <span class="text-sm font-medium text-(--text-primary)">{m.mcp_upstream()}</span>
           <SelectInput class="mt-1" bind:value={form.upstream_server_id}>
             {#each upstreams as u (u.id)}
               <option value={u.id}>{u.name}</option>
@@ -200,40 +202,38 @@
       {/if}
 
       <label class="block">
-        <span class="text-sm font-medium text-(--text-primary)">Namespace prefix</span>
+        <span class="text-sm font-medium text-(--text-primary)">{m.mcp_route_prefix()}</span>
         <TextInput
           mono
           class="mt-1"
-          placeholder="(empty = first attached, no namespacing)"
+          placeholder={m.mcp_route_prefix_placeholder()}
           bind:value={form.prefix} />
         <span class="text-xs text-(--text-secondary)"
-          >If non-empty: up to 16 lowercase letters, digits and single underscores, starting with a
-          letter and not ending in an underscore. Tools/prompts surface as
-          <code>&lt;prefix&gt;__&lt;name&gt;</code>.</span>
+          ><RichText text={m.mcp_route_prefix_help()} codeClass="" /></span>
       </label>
 
       <!-- Tools filter — primary filter, always visible -->
       <fieldset class="border border-(--border) rounded-lg p-3">
-        <legend class="px-1 text-sm font-medium text-(--text-primary)">Tools filter</legend>
+        <legend class="px-1 text-sm font-medium text-(--text-primary)">{m.mcp_route_tools()}</legend>
         <div class="space-y-2">
           <label class="flex items-center gap-2 text-sm text-(--text-primary)">
             <input type="radio" bind:group={form.tools.mode} name="tools-mode" value="none" />
-            <span>No filter (all tools surface)</span>
+            <span>{m.mcp_route_tools_none()}</span>
           </label>
           <label class="flex items-center gap-2 text-sm text-(--text-primary)">
             <input type="radio" bind:group={form.tools.mode} name="tools-mode" value="allow" />
-            <span>Allow only</span>
+            <span>{m.mcp_route_allow()}</span>
           </label>
           <label class="flex items-center gap-2 text-sm text-(--text-primary)">
             <input type="radio" bind:group={form.tools.mode} name="tools-mode" value="deny" />
-            <span>Deny only</span>
+            <span>{m.mcp_route_deny()}</span>
           </label>
           {#if form.tools.mode !== 'none'}
             <TextInput
               mono
               placeholder="create_issue, list_pulls, …"
               bind:value={form.tools.list} />
-            <span class="block text-xs text-(--text-secondary)">Comma- or space-separated tool names. Empty list = no filter.</span>
+            <span class="block text-xs text-(--text-secondary)">{m.mcp_route_tools_help()}</span>
           {/if}
         </div>
       </fieldset>
@@ -246,61 +246,61 @@
           onclick={() => (advancedOpen = !advancedOpen)}>
           <span>
             <span class="text-(--text-secondary)">{advancedOpen ? '▾' : '▸'}</span>
-            Advanced filters (resources, prompts — rarely used)
+            {m.mcp_route_advanced()}
           </span>
           {#if (form.resources.mode !== 'none' || form.prompts.mode !== 'none') && !advancedOpen}
-            <span class="text-xs text-(--accent)">configured</span>
+            <span class="text-xs text-(--accent)">{m.mcp_route_configured()}</span>
           {/if}
         </button>
         {#if advancedOpen}
           <div class="px-3 pb-3 pt-1 space-y-3">
             <!-- Resources -->
             <fieldset class="border border-(--border) rounded-lg p-3">
-              <legend class="px-1 text-sm font-medium text-(--text-primary)">Resources filter</legend>
+              <legend class="px-1 text-sm font-medium text-(--text-primary)">{m.mcp_route_resources()}</legend>
               <div class="space-y-2">
                 <label class="flex items-center gap-2 text-sm text-(--text-primary)">
                   <input type="radio" bind:group={form.resources.mode} name="res-mode" value="none" />
-                  <span>No filter</span>
+                  <span>{m.mcp_route_none()}</span>
                 </label>
                 <label class="flex items-center gap-2 text-sm text-(--text-primary)">
                   <input type="radio" bind:group={form.resources.mode} name="res-mode" value="allow" />
-                  <span>Allow only</span>
+                  <span>{m.mcp_route_allow()}</span>
                 </label>
                 <label class="flex items-center gap-2 text-sm text-(--text-primary)">
                   <input type="radio" bind:group={form.resources.mode} name="res-mode" value="deny" />
-                  <span>Deny only</span>
+                  <span>{m.mcp_route_deny()}</span>
                 </label>
                 {#if form.resources.mode !== 'none'}
                   <TextInput
                     mono
                     placeholder="resource://repo/main, …"
                     bind:value={form.resources.list} />
-                  <span class="block text-xs text-(--text-secondary)">Comma- or space-separated resource URIs.</span>
+                  <span class="block text-xs text-(--text-secondary)">{m.mcp_route_resources_help()}</span>
                 {/if}
               </div>
             </fieldset>
             <!-- Prompts -->
             <fieldset class="border border-(--border) rounded-lg p-3">
-              <legend class="px-1 text-sm font-medium text-(--text-primary)">Prompts filter</legend>
+              <legend class="px-1 text-sm font-medium text-(--text-primary)">{m.mcp_route_prompts()}</legend>
               <div class="space-y-2">
                 <label class="flex items-center gap-2 text-sm text-(--text-primary)">
                   <input type="radio" bind:group={form.prompts.mode} name="prompt-mode" value="none" />
-                  <span>No filter</span>
+                  <span>{m.mcp_route_none()}</span>
                 </label>
                 <label class="flex items-center gap-2 text-sm text-(--text-primary)">
                   <input type="radio" bind:group={form.prompts.mode} name="prompt-mode" value="allow" />
-                  <span>Allow only</span>
+                  <span>{m.mcp_route_allow()}</span>
                 </label>
                 <label class="flex items-center gap-2 text-sm text-(--text-primary)">
                   <input type="radio" bind:group={form.prompts.mode} name="prompt-mode" value="deny" />
-                  <span>Deny only</span>
+                  <span>{m.mcp_route_deny()}</span>
                 </label>
                 {#if form.prompts.mode !== 'none'}
                   <TextInput
                     mono
                     placeholder="summarise_pr, …"
                     bind:value={form.prompts.list} />
-                  <span class="block text-xs text-(--text-secondary)">Comma- or space-separated prompt ids.</span>
+                  <span class="block text-xs text-(--text-secondary)">{m.mcp_route_prompts_help()}</span>
                 {/if}
               </div>
             </fieldset>
@@ -310,7 +310,7 @@
 
       <label class="flex items-center gap-2">
         <input type="checkbox" bind:checked={form.enabled} />
-        <span class="text-sm">Enabled</span>
+        <span class="text-sm">{m.common_enabled()}</span>
       </label>
     </div>
 
@@ -318,11 +318,11 @@
       <button
         type="button"
         class="px-3 py-1 rounded-lg border border-(--border) text-sm text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors"
-        onclick={onclose}>Cancel</button>
+        onclick={onclose}>{m.common_cancel()}</button>
       <button
         type="button"
         class="btn-primary px-3 py-1"
-        onclick={save}>Save</button>
+        onclick={save}>{m.common_save()}</button>
     </div>
   </Modal>
 {/if}

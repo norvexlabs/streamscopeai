@@ -12,6 +12,8 @@
   import { mintedKeySnippet } from '#lib/keySnippets.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import { toast } from '#lib/toast.svelte.js';
+  import { formatNumber } from '#lib/formatters.js';
+  import { m } from '#lib/paraglide/messages.js';
 
   interface SaListItem {
     id: string;
@@ -91,7 +93,7 @@
 
   async function handleUserUpdate(id: string, data: { email?: string; display_name?: string }) {
     const { error: err } = await adminApi.PATCH('/api/v1/admin/users/{id}', { params: { path: { id } }, body: data });
-    if (err) throw new Error(extractError(err, 'Failed to update user'));
+    if (err) throw new Error(extractError(err, m.keys_page_err_user()));
     await reloadOwners();
   }
 
@@ -104,7 +106,7 @@
           params: { path: { id: key.user_id, key_id: key.id } },
         })
       : await adminApi.POST('/api/v1/admin/keys/{id}/actions/revoke', { params: { path: { id: key.id } } });
-    if (err) { toast.error(extractError(err, 'Failed to revoke key')); return; }
+    if (err) { toast.error(extractError(err, m.portal_keys_err_revoke())); return; }
     await reloadKeys();
   }
 
@@ -133,7 +135,7 @@
       '/api/v1/admin/service-accounts/{id}/keys/{key_id}/actions/rotate',
       { params: { path: { id: key.user_id, key_id: key.id } } },
     );
-    if (err) { toast.error(extractError(err, 'Failed to rotate key')); return; }
+    if (err) { toast.error(extractError(err, m.keys_page_err_rotate())); return; }
     if (data) {
       rotated = {
         key: data.key,
@@ -157,8 +159,8 @@
   <!-- Header -->
   <div class="flex items-center justify-between mb-6">
     <div>
-      <h1 class="text-2xl font-semibold text-(--text-primary)">Keys</h1>
-      <p class="text-sm text-(--text-secondary) mt-1">{owners.length} owners, {keys.length} keys — every gateway and automation key in one place</p>
+      <h1 class="text-xl font-semibold text-(--text-primary)">{m.common_keys()}</h1>
+      <p class="text-sm text-(--text-secondary) mt-1">{m.keys_page_subtitle({ owners: formatNumber(owners.length), keys: formatNumber(keys.length) })}</p>
     </div>
   </div>
 
@@ -178,6 +180,6 @@
   open={!!rotated}
   keyValue={rotated?.key ?? null}
   snippet={rotatedSnippet}
-  title="Key rotated — save the new key now"
+  title={m.keys_page_rotated()}
   onclose={() => (rotated = null)}
 />

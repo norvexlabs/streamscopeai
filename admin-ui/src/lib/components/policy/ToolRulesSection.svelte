@@ -1,14 +1,17 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import { toast } from '#lib/toast.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
   import { adminApi } from '#lib/api-client.js';
-  import { extractError, fetchAllPages } from '#lib/api-helpers.js';
-  import { formatTimeAgo } from '#lib/formatters.js';
+  import { extractError, fetchAllPages, restoredText } from '#lib/api-helpers.js';
+  import { formatNumber, formatTimeAgo } from '#lib/formatters.js';
   import { CONFIG_USAGE_WINDOW_DAYS } from '#lib/constants.js';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import { thref } from '#lib/tenant.js';
+  import { RISKS, RULE_ACTIONS, riskLabel } from '#lib/toolRuleWords.js';
   import RuleEditModal from '#lib/components/RuleEditModal.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
@@ -113,7 +116,7 @@
   }
 
   function handleRuleSaved(_saved: ToolRule) {
-    flash(editingRule ? 'Rule updated.' : 'Rule created.');
+    flash(editingRule ? m.tool_rule_updated() : m.tool_rule_created());
     void loadToolRules();
   }
 
@@ -144,10 +147,10 @@
       },
     });
     if (err) {
-      rulesError = extractError(err, 'Failed to customize rule');
+      rulesError = extractError(err, m.tool_rule_customize_failed());
       return;
     }
-    flash('Customized for this profile.');
+    flash(m.tool_rule_customized());
     await loadToolRules();
     const fork = toolRules.find((r) => r.forked_from === shared.id && r.profile_id === viewSel);
     if (fork) openEditRule(fork);
@@ -160,7 +163,7 @@
       body: { enabled: next },
     });
     if (err) {
-      rulesError = extractError(err, 'Failed to toggle rule');
+      rulesError = extractError(err, m.tool_rule_toggle_failed());
       return;
     }
     await loadToolRules();
@@ -176,7 +179,7 @@
       body: { position: target },
     });
     if (err) {
-      rulesError = extractError(err, 'Failed to reorder');
+      rulesError = extractError(err, m.tool_rule_reorder_failed());
       return;
     }
     await loadToolRules();
@@ -188,12 +191,12 @@
       params: { path: { id: deletingRule.id } },
     });
     if (err) {
-      rulesError = extractError(err, 'Failed to delete');
+      rulesError = extractError(err, m.common_delete_failed());
       deletingRule = null;
       return;
     }
     deletingRule = null;
-    flash('Rule deleted.');
+    flash(m.tool_rule_deleted());
     await loadToolRules();
   }
 
@@ -203,10 +206,10 @@
     resetRunning = false;
     resetModalOpen = false;
     if (err) {
-      rulesError = extractError(err, 'Reset failed');
+      rulesError = extractError(err, m.tool_rule_reset_failed());
       return;
     }
-    flash(data?.message ?? 'Builtins restored.');
+    flash(restoredText(data) ?? m.tool_rule_builtins_restored());
     await loadToolRules();
   }
 
@@ -230,7 +233,7 @@
       framework: 'unknown',
       version: '',
       title: id,
-      summary: 'No details available for this framework id.',
+      summary: m.tool_rule_framework_unknown(),
       tool_risk_hints: [],
     };
   }
@@ -326,7 +329,7 @@
 {#if rulesLoading && toolRules.length === 0}
   <div class="flex items-center gap-3 py-12 justify-center text-(--text-secondary)">
     <div class="w-5 h-5 border-2 border-(--accent) border-t-transparent rounded-full animate-spin"></div>
-    Loading tool rules…
+    {m.tool_rule_loading()}
   </div>
 {:else}
   <div class="card p-3 mb-4">
@@ -334,51 +337,43 @@
       <button onclick={openCreateRule}
         class="px-3 py-1.5 bg-(--accent) text-(--accent-fg) rounded-lg text-sm font-medium hover:bg-(--accent-hover) transition-colors flex items-center gap-1">
         <Icon name="plus" size="sm" color="var(--accent-fg)" />
-        Add Rule
+        {m.tool_rule_add()}
       </button>
-      <input type="search" bind:value={filterQ} aria-label="Search the rules" placeholder="Search id, title, conditions…"
+      <input type="search" bind:value={filterQ} aria-label={m.tool_rule_search()} placeholder={m.tool_rule_search_placeholder()}
         class="flex-1 min-w-50 max-w-md px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-sm focus:outline-hidden focus:border-(--accent)" />
       <SelectInput bind:value={filterRiskLevel} fluid={false}>
-        <option value="">All risks</option>
-        <option value="safe">Safe</option>
-        <option value="caution">Caution</option>
-        <option value="danger">Danger</option>
-        <option value="unknown">Unknown</option>
+        <option value="">{m.tool_rule_all_risks()}</option>
+        {#each RISKS as r (r.value)}<option value={r.value}>{r.label}</option>{/each}
       </SelectInput>
       <SelectInput bind:value={filterAction} fluid={false}>
-        <option value="">All actions</option>
-        <option value="classify">Classify only</option>
-        <option value="ask">Ask</option>
-        <option value="block">Block</option>
-        <option value="replace">Replace</option>
-        <option value="substitute">Substitute</option>
-        <option value="intercept_only">Intercept only</option>
+        <option value="">{m.tool_rule_all_actions()}</option>
+        {#each Object.entries(RULE_ACTIONS) as [value, label] (value)}<option {value}>{label}</option>{/each}
       </SelectInput>
       <SelectInput bind:value={filterSource} fluid={false}>
-        <option value="all">All sources</option>
-        <option value="builtin">Builtin</option>
-        <option value="custom">Custom</option>
+        <option value="all">{m.tool_rule_all_sources()}</option>
+        <option value="builtin">{m.tool_rule_builtin()}</option>
+        <option value="custom">{m.tool_rule_custom()}</option>
       </SelectInput>
       <SelectInput bind:value={filterEnabled} fluid={false}>
-        <option value="all">All states</option>
-        <option value="enabled">Enabled</option>
-        <option value="disabled">Disabled</option>
+        <option value="all">{m.tool_rule_all_states()}</option>
+        <option value="enabled">{m.tool_rule_state_enabled()}</option>
+        <option value="disabled">{m.tool_rule_state_disabled()}</option>
       </SelectInput>
       <button onclick={() => resetModalOpen = true}
         class="ml-auto px-3 py-1.5 text-xs border border-(--border) text-(--text-secondary) hover:text-(--text-primary) hover:border-(--error)/40 rounded-lg transition-colors">
-        Reset builtins…
+        {m.tool_rule_reset_button()}
       </button>
     </div>
     <p class="text-[10px] text-(--text-secondary) mt-2">
       {#if layered}
-        This profile builds on the Default — inherited rows are read-only; use <strong>Customize here</strong> to override one for this profile. First match wins — order matters.
+        <RichText text={m.tool_rule_order_layered()} />
       {:else}
-        This profile's own rules. First match wins — order matters.
+        {m.tool_rule_order_own()}
       {/if}
       {#if filteredRules.length !== toolRules.length}
-        Showing <strong>{filteredRules.length}</strong> of <strong>{toolRules.length}</strong>.
+        <RichText text={m.tool_rule_showing({ shown: filteredRules.length, total: toolRules.length })} />
       {:else}
-        <strong>{toolRules.length}</strong> rule{toolRules.length === 1 ? '' : 's'}.
+        <RichText text={toolRules.length === 1 ? m.tool_rule_count_one() : m.tool_rule_count_other({ count: toolRules.length })} />
       {/if}
     </p>
   </div>
@@ -391,9 +386,9 @@
   <div class="space-y-2">
     {#if filteredRules.length === 0}
       <div class="card py-12 text-center">
-        <p class="text-(--text-secondary)">No rules match your filters.</p>
+        <p class="text-(--text-secondary)">{m.tool_rule_none_match()}</p>
         {#if toolRules.length === 0}
-          <p class="text-sm text-(--text-secondary) mt-1">Click "Add Rule" to create one, or "Reset builtins…" to restore the shipped rule library.</p>
+          <p class="text-sm text-(--text-secondary) mt-1">{m.tool_rule_none_hint()}</p>
         {/if}
       </div>
     {:else}
@@ -409,39 +404,39 @@
             const valStr = Array.isArray(v) ? v.join(',') : String(v ?? '');
             return `${c.target} ${c.op} ${valStr}`;
           })
-          .join(' AND '))}
+          .reduce((first, next) => (first ? m.tool_rule_and({ first, next }) : next), ''))}
         <div id="rule-{rule.id}"
           class="card p-3 scroll-mt-24 {isEnabled ? '' : 'opacity-60'}">
           <div class="flex items-center gap-3">
             <span class="text-xs text-(--text-secondary) w-6 text-right shrink-0 font-mono">{rulePos + 1}</span>
             <div class="flex-1 min-w-0">
               <div class="flex items-center gap-2 flex-wrap">
-                <span class="font-medium text-sm text-(--text-primary)">{rule.title || '(untitled)'}</span>
+                <span class="font-medium text-sm text-(--text-primary)">{rule.title || m.tool_rule_untitled()}</span>
                 <span class="text-[10px] font-mono px-1.5 py-0.5 rounded-sm bg-(--bg-primary) text-(--text-secondary) border border-(--border)">{rule.id}</span>
                 <span class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold uppercase border"
-                  style="color: {riskColor(rule.risk)}; border-color: color-mix(in srgb, {riskColor(rule.risk)} 19%, transparent); background: {riskBg(rule.risk)}">{rule.risk}</span>
+                  style="color: {riskColor(rule.risk)}; border-color: color-mix(in srgb, {riskColor(rule.risk)} 19%, transparent); background: {riskBg(rule.risk)}">{riskLabel(rule.risk)}</span>
                 {#if rule.action?.kind === 'block' && observing}
-                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--error) border border-(--error)/30" title="Observing: recorded as Would block, not applied">block · observed</span>
+                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--error) border border-(--error)/30" title={m.tool_rule_observed_block_hint()}>{m.tool_rule_chip_block_observed()}</span>
                 {:else if rule.action?.kind === 'block'}
-                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--error) bg-(--error-bg) border border-(--error)/30">block</span>
+                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--error) bg-(--error-bg) border border-(--error)/30">{m.tool_rule_chip_block()}</span>
                 {:else if rule.action?.kind === 'ask'}
                   <TagBadge color="amber" class="uppercase"
-                    title={observing ? 'Observing: recorded as Would ask user, nobody is asked' : 'The user approves the call in their own client before it runs'}>{observing ? 'ask · observed' : 'ask'}</TagBadge>
+                    title={observing ? m.tool_rule_observed_ask_hint() : m.tool_rule_ask_hint()}>{observing ? m.tool_rule_chip_ask_observed() : m.tool_rule_chip_ask()}</TagBadge>
                 {:else if rule.action?.kind === 'replace' && observing}
-                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--tag-violet-text) border border-(--tag-violet-mark)/30" title="Observing: recorded as Would change, the call keeps its arguments">replace · observed</span>
+                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--tag-violet-text) border border-(--tag-violet-mark)/30" title={m.tool_rule_observed_replace_hint()}>{m.tool_rule_chip_replace_observed()}</span>
                 {:else if rule.action?.kind === 'replace'}
-                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--tag-violet-text) bg-(--tag-violet-bg)">replace</span>
+                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--tag-violet-text) bg-(--tag-violet-bg)">{m.tool_rule_chip_replace()}</span>
                 {:else if rule.action?.kind === 'substitute'}
-                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--tag-teal-text) bg-(--tag-teal-bg)">substitute</span>
+                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--tag-teal-text) bg-(--tag-teal-bg)">{m.tool_rule_chip_substitute()}</span>
                 {:else if rule.action?.kind === 'intercept_only'}
-                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--tag-blue-text) bg-(--tag-blue-bg)">intercept</span>
+                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase text-(--tag-blue-text) bg-(--tag-blue-bg)">{m.tool_rule_chip_intercept()}</span>
                 {/if}
                 <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium uppercase text-(--text-secondary) bg-(--bg-elevated) border border-(--border)">{rule.phase}/{rule.scope}</span>
                 {#if rule.model_filter}
-                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--text-secondary) bg-(--bg-elevated) border border-(--border)">model:{rule.model_filter}</span>
+                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--text-secondary) bg-(--bg-elevated) border border-(--border)">{m.tool_rule_model_chip({ filter: rule.model_filter })}</span>
                 {/if}
                 {#if rule.app_filter}
-                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--text-secondary) bg-(--bg-elevated) border border-(--border)">app:{rule.app_filter}</span>
+                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--text-secondary) bg-(--bg-elevated) border border-(--border)">{m.tool_rule_app_chip({ filter: rule.app_filter })}</span>
                 {/if}
                 {#if rule.mcp_server_filter}
                   <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--text-secondary) bg-(--bg-elevated) border border-(--border)">mcp:{rule.mcp_server_filter}</span>
@@ -450,20 +445,20 @@
                   <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--text-secondary) bg-(--bg-elevated) border border-(--border)">a2a:{rule.a2a_agent_filter}</span>
                 {/if}
                 {#if rule.outside_sandbox_only}
-                  <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--text-secondary) bg-(--bg-elevated) border border-(--border)" title="Acts only on requests from outside the sandbox"><Icon name="sandboxOff" size="xs" />outside the sandbox</span>
+                  <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--text-secondary) bg-(--bg-elevated) border border-(--border)" title={m.tool_rule_outside_hint()}><Icon name="sandboxOff" size="xs" />{m.tool_rule_chip_outside()}</span>
                 {/if}
                 {#if rule.is_builtin}
-                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--tag-blue-text) bg-(--tag-blue-bg)">builtin</span>
+                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--tag-blue-text) bg-(--tag-blue-bg)">{m.tool_rule_chip_builtin()}</span>
                 {/if}
                 {#if isFork}
-                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--tag-amber-text) bg-(--tag-amber-bg)">customized here</span>
+                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--tag-amber-text) bg-(--tag-amber-bg)">{m.tool_rule_chip_customized()}</span>
                 {:else if isInherited}
-                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--tag-teal-text) bg-(--tag-teal-bg)">inherited</span>
+                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--tag-teal-text) bg-(--tag-teal-bg)">{m.tool_rule_chip_inherited()}</span>
                 {:else}
-                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--tag-indigo-text) bg-(--tag-indigo-bg)">this profile</span>
+                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--tag-indigo-text) bg-(--tag-indigo-bg)">{m.tool_rule_chip_own()}</span>
                 {/if}
                 {#if !isEnabled}
-                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--text-secondary) bg-(--bg-elevated) border border-(--border)">disabled</span>
+                  <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--text-secondary) bg-(--bg-elevated) border border-(--border)">{m.tool_rule_chip_disabled()}</span>
                 {/if}
                 {#if rule.framework_refs && rule.framework_refs.length > 0}
                   {#each rule.framework_refs as ref}
@@ -471,17 +466,17 @@
                   {/each}
                 {/if}
               </div>
-              <div class="text-[11px] font-mono text-(--text-secondary) mt-0.5 truncate">{matchSummary || '(catch-all)'}</div>
+              <div class="text-[11px] font-mono text-(--text-secondary) mt-0.5 truncate">{matchSummary || m.tool_rule_catch_all()}</div>
               {#if rule.description}
                 <div class="text-[11px] text-(--text-secondary) mt-0.5 line-clamp-2">{rule.description}</div>
               {/if}
               <div class="text-[10px] text-(--text-secondary) mt-0.5">
                 {#if rule.call_count_window > 0}
-                  · {rule.call_count_window.toLocaleString()} call{rule.call_count_window !== 1 ? 's' : ''}
-                  · {rule.tool_count_window.toLocaleString()} tool{rule.tool_count_window !== 1 ? 's' : ''}
+                  {rule.call_count_window === 1 ? m.tool_rule_calls_one() : m.tool_rule_calls_other({ count: formatNumber(rule.call_count_window) })}
+                  · {rule.tool_count_window === 1 ? m.tool_rule_tools_one() : m.tool_rule_tools_other({ count: formatNumber(rule.tool_count_window) })}
                   {#if rule.last_seen}· {formatTimeAgo(rule.last_seen)}{/if}
                 {:else}
-                  · no activity ·
+                  {m.tool_rule_no_activity()}
                 {/if}
               </div>
             </div>
@@ -491,28 +486,28 @@
                      to diverge for this profile only. -->
                 <button onclick={() => customizeHere(rule)}
                   class="px-2 py-1 text-[11px] rounded-sm border border-(--border) text-(--accent) hover:bg-(--bg-elevated) hover:border-(--accent) transition-colors">
-                  Customize here →
+                  {m.tool_rule_customize()}
                 </button>
               {:else}
-                <button onclick={() => toggleEnabled(rule)} aria-label={isEnabled ? 'Disable' : 'Enable'}
+                <button onclick={() => toggleEnabled(rule)} aria-label={isEnabled ? m.common_disable() : m.common_enable()}
                   class="px-2 py-1 text-[10px] uppercase tracking-wider rounded-sm border border-(--border) hover:border-(--accent) text-(--text-secondary) hover:text-(--text-primary) transition-colors">
-                  {isEnabled ? 'On' : 'Off'}
+                  {isEnabled ? m.common_on() : m.common_off()}
                 </button>
-                <button onclick={() => moveRule(rule, -1)} disabled={rulePos === 0} aria-label="Move up"
+                <button onclick={() => moveRule(rule, -1)} disabled={rulePos === 0} aria-label={m.tool_rule_move_up()}
                   class="p-1 rounded-sm hover:bg-(--bg-elevated) text-(--text-secondary) hover:text-(--text-primary) disabled:opacity-30 disabled:cursor-not-allowed transition-colors">
                   <Icon name="chevronUp" size="sm" tone="neutral" />
                 </button>
-                <button onclick={() => moveRule(rule, 1)} disabled={rulePos === toolRules.length - 1} aria-label="Move down"
+                <button onclick={() => moveRule(rule, 1)} disabled={rulePos === toolRules.length - 1} aria-label={m.tool_rule_move_down()}
                   class="p-1 rounded-sm hover:bg-(--bg-elevated) text-(--text-secondary) hover:text-(--text-primary) disabled:opacity-30 disabled:cursor-not-allowed transition-colors">
                   <Icon name="chevronDown" size="sm" tone="neutral" />
                 </button>
-                <button onclick={() => openEditRule(rule)} aria-label="Edit"
-                  title="Edit"
+                <button onclick={() => openEditRule(rule)} aria-label={m.common_edit()}
+                  title={m.common_edit()}
                   class="p-1 rounded-sm hover:bg-(--bg-elevated) text-(--text-secondary) hover:text-(--accent) transition-colors">
                   <Icon name="pencil" size="sm" tone="neutral" />
                 </button>
-                <button onclick={() => deletingRule = rule} aria-label={isFork ? 'Revert to shared' : 'Delete'}
-                  title={isFork ? 'Revert to shared' : 'Delete'}
+                <button onclick={() => deletingRule = rule} aria-label={isFork ? m.tool_rule_revert() : m.common_delete()}
+                  title={isFork ? m.tool_rule_revert() : m.common_delete()}
                   class="p-1 rounded-sm hover:bg-(--error-bg) text-(--text-secondary) hover:text-(--error) transition-colors">
                   <Icon name="trash" size="sm" tone="error" />
                 </button>
@@ -534,22 +529,22 @@
   onsaved={handleRuleSaved}
 />
 
-<Modal open={resetModalOpen} title="Reset builtins" onclose={() => resetModalOpen = false}>
+<Modal open={resetModalOpen} title={m.tool_rule_reset_title()} onclose={() => resetModalOpen = false}>
   <div class="py-2 space-y-3 text-sm">
-    <p>Restore every builtin rule from the shipped seed and clear the <em>deleted builtins</em> list for this tenant.</p>
+    <p><RichText text={m.tool_rule_reset_body()} /></p>
     <ul class="list-disc pl-5 text-(--text-secondary) space-y-1 text-xs">
-      <li>Custom rules (created by you) are preserved.</li>
-      <li>Any edits you've made to a builtin rule will be overwritten with the shipped version.</li>
-      <li>Any builtin rules you previously deleted will reappear.</li>
+      <li>{m.tool_rule_reset_keeps()}</li>
+      <li>{m.tool_rule_reset_overwrites()}</li>
+      <li>{m.tool_rule_reset_returns()}</li>
     </ul>
   </div>
   {#snippet footer()}
     <div class="flex items-center justify-end gap-2">
       <button type="button" onclick={() => resetModalOpen = false}
-        class="px-4 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors">Cancel</button>
+        class="px-4 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors">{m.common_cancel()}</button>
       <button type="button" onclick={runReset} disabled={resetRunning}
         class="px-4 py-2 bg-(--error)/90 text-(--error-fg) text-sm rounded-lg hover:bg-(--error) disabled:opacity-50 transition-colors">
-        {resetRunning ? 'Resetting…' : 'Reset builtins'}
+        {resetRunning ? m.profile_resetting() : m.tool_rule_reset_title()}
       </button>
     </div>
   {/snippet}
@@ -567,7 +562,7 @@
       <p class="text-(--text-secondary) leading-relaxed">{selectedFramework.summary}</p>
       {#if selectedFramework.tool_risk_hints && selectedFramework.tool_risk_hints.length > 0}
         <div>
-          <div class="text-[10px] uppercase tracking-wider text-(--text-secondary) font-medium mb-1">Tool-risk hints</div>
+          <div class="text-[10px] uppercase tracking-wider text-(--text-secondary) font-medium mb-1">{m.tool_rule_risk_hints()}</div>
           <ul class="list-disc pl-5 text-xs text-(--text-secondary) space-y-1">
             {#each selectedFramework.tool_risk_hints as hint}
               <li>{hint}</li>
@@ -579,21 +574,21 @@
   </div>
 </Modal>
 
-<Modal open={!!deletingRule} title="Delete rule" onclose={() => deletingRule = null}>
+<Modal open={!!deletingRule} title={m.tool_rule_delete_title()} onclose={() => deletingRule = null}>
   <div class="py-2 space-y-3 text-sm">
-    <p>Delete <strong>{deletingRule?.title || deletingRule?.id || '(untitled)'}</strong>?</p>
+    <p>{m.tool_rule_delete_ask()} <strong>{deletingRule?.title || deletingRule?.id || m.tool_rule_untitled()}</strong></p>
     {#if deletingRule?.is_builtin}
       <div class="p-3 rounded-lg bg-(--warning-bg) text-(--warning) text-xs">
-        This is a builtin rule. Deleting it marks it as removed so startup sync won't resurrect it — you can always restore via "Reset builtins".
+        {m.tool_rule_delete_builtin()}
       </div>
     {/if}
   </div>
   {#snippet footer()}
     <div class="flex items-center justify-end gap-2">
       <button type="button" onclick={() => deletingRule = null}
-        class="px-4 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors">Cancel</button>
+        class="px-4 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors">{m.common_cancel()}</button>
       <button type="button" onclick={confirmDelete}
-        class="px-4 py-2 bg-(--error)/90 text-(--error-fg) text-sm rounded-lg hover:bg-(--error) transition-colors">Delete</button>
+        class="px-4 py-2 bg-(--error)/90 text-(--error-fg) text-sm rounded-lg hover:bg-(--error) transition-colors">{m.common_delete()}</button>
     </div>
   {/snippet}
 </Modal>

@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import Callout from '#lib/components/Callout.svelte';
+  import RichText from '#lib/components/RichText.svelte';
   import Tabs from '#lib/components/Tabs.svelte';
   import Modal from '#lib/components/Modal.svelte';
   import Icon from '#lib/components/Icon.svelte';
@@ -45,9 +47,9 @@
   let createdInvite = $state<CreatedInvite | null>(null);
 
   const tabs = [
-    { id: 'overview', label: 'Overview' },
-    { id: 'invites', label: 'Invites' },
-    { id: 'admins', label: 'Admins' },
+    { id: 'overview', label: m.common_overview() },
+    { id: 'invites', label: m.tenants_invites() },
+    { id: 'admins', label: m.tenants_admins() },
   ];
 
   $effect(() => {
@@ -80,10 +82,10 @@
       body: { is_active: !wasActive },
     });
     if (err) {
-      error = extractError(err, 'Failed to update tenant');
+      error = extractError(err, m.tenants_update_failed());
     } else {
       await loadTenant();
-      success = wasActive ? 'Tenant suspended' : 'Tenant activated';
+      success = wasActive ? m.tenants_now_suspended() : m.tenants_now_active();
     }
   }
 
@@ -99,7 +101,7 @@
       },
     });
     if (err || !data) {
-      error = extractError(err, 'Failed to create invite');
+      error = extractError(err, m.tenants_invite_create_failed());
     } else {
       createdInvite = data;
       inviteEmail = '';
@@ -108,9 +110,11 @@
   }
 
   async function revokeInvite(id: string) {
-    await adminApi.DELETE('/api/v1/admin/tenants/{slug}/invites/{id}', {
+    error = '';
+    const { error: err } = await adminApi.DELETE('/api/v1/admin/tenants/{slug}/invites/{id}', {
       params: { path: { slug, id } },
     });
+    if (err) error = extractError(err, m.tenants_invite_revoke_failed());
     await loadInvites();
   }
 
@@ -122,7 +126,7 @@
       params: { path: { slug } },
     });
     if (err) {
-      error = extractError(err, 'Failed to delete tenant');
+      error = extractError(err, m.tenants_delete_failed());
       destroying = false;
     } else {
       window.location.href = thref(tenantSlug, '/admin/tenants');
@@ -149,13 +153,13 @@
 
 <div class="space-y-6">
   <div class="flex items-center gap-3">
-    <a href={thref(tenantSlug, '/admin/tenants')} class="text-(--text-secondary) hover:text-(--text-primary)" aria-label="Back to tenants">
+    <a href={thref(tenantSlug, '/admin/tenants')} class="text-(--text-secondary) hover:text-(--text-primary)" aria-label={m.tenants_back()}>
       <Icon name="chevronLeft" tone="neutral" />
     </a>
-    <h1 class="text-2xl font-bold text-(--text-primary)">{tenant?.name || slug}</h1>
+    <h1 class="text-xl font-bold text-(--text-primary)">{tenant?.name || slug}</h1>
     {#if tenant}
       <span class="px-2 py-0.5 rounded-sm text-xs font-medium {tenant.is_active ? 'bg-(--success-bg) text-(--success)' : 'bg-(--error-bg) text-(--error)'}">
-        {tenant.is_active ? 'Active' : 'Suspended'}
+        {tenant.is_active ? m.common_active() : m.tenants_suspended()}
       </span>
     {/if}
   </div>
@@ -173,19 +177,19 @@
     <div class="card p-6 space-y-4">
       <div class="grid grid-cols-2 gap-4">
         <div>
-          <p class="text-xs text-(--text-secondary) mb-1">Name</p>
+          <p class="text-xs text-(--text-secondary) mb-1">{m.common_name()}</p>
           <p class="text-sm text-(--text-primary) font-medium">{tenant.name}</p>
         </div>
         <div>
-          <p class="text-xs text-(--text-secondary) mb-1">Slug</p>
+          <p class="text-xs text-(--text-secondary) mb-1">{m.tenants_slug()}</p>
           <p class="text-sm text-(--text-primary) font-mono">{tenant.slug}</p>
         </div>
         <div>
-          <p class="text-xs text-(--text-secondary) mb-1">Admins</p>
+          <p class="text-xs text-(--text-secondary) mb-1">{m.tenants_admins()}</p>
           <p class="text-sm text-(--text-primary)">{tenant.admin_count}</p>
         </div>
         <div>
-          <p class="text-xs text-(--text-secondary) mb-1">Created</p>
+          <p class="text-xs text-(--text-secondary) mb-1">{m.common_created()}</p>
           <p class="text-sm text-(--text-primary)">{formatDateTime(tenant.created_at)}</p>
         </div>
       </div>
@@ -195,11 +199,11 @@
           <button onclick={toggleActive}
             class="px-4 py-2 rounded-lg border text-sm font-medium transition-colors
                    {tenant.is_active ? 'border-(--error)/30 text-(--error) hover:bg-(--error-bg)' : 'border-(--success)/30 text-(--success) hover:bg-(--success-bg)'}">
-            {tenant.is_active ? 'Suspend Tenant' : 'Activate Tenant'}
+            {tenant.is_active ? m.tenants_suspend() : m.tenants_activate()}
           </button>
-          <button onclick={() => showDestroy = true}
+          <button onclick={() => { showDestroy = true; error = ''; }}
             class="px-4 py-2 rounded-lg border border-(--error)/30 text-(--error) hover:bg-(--error-bg) text-sm font-medium transition-colors">
-            Destroy Tenant
+            {m.tenants_destroy()}
           </button>
         </div>
       {/if}
@@ -209,9 +213,9 @@
   {#if activeTab === 'invites'}
     <div class="space-y-4">
       <div class="flex justify-end">
-        <button onclick={() => { showInvite = true; createdInvite = null; }}
+        <button onclick={() => { showInvite = true; createdInvite = null; error = ''; }}
           class="btn-primary">
-          + Create Invite
+          {m.tenants_invite_plus()}
         </button>
       </div>
 
@@ -219,21 +223,21 @@
         <table class="w-full">
           <thead>
             <tr class="border-b border-(--border)">
-              <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">Role</th>
-              <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">Email</th>
-              <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">Status</th>
-              <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">Expires</th>
+              <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">{m.tenants_role()}</th>
+              <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">{m.common_email()}</th>
+              <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">{m.common_status()}</th>
+              <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">{m.common_expires()}</th>
               <th class="text-right px-4 py-3"></th>
             </tr>
           </thead>
           <tbody>
             {#each invites as invite}
               <tr class="border-b border-(--border) last:border-0">
-                <td class="px-4 py-3 text-sm text-(--text-primary)">{invite.role}</td>
+                <td class="px-4 py-3 text-sm text-(--text-primary)">{invite.role === 'admin' ? m.tenants_role_admin() : invite.role === 'read_only' ? m.tenants_role_read_only() : invite.role}</td>
                 <td class="px-4 py-3 text-sm text-(--text-secondary)">{invite.email || '--'}</td>
                 <td class="px-4 py-3">
                   <span class="px-2 py-0.5 rounded-sm text-xs font-medium {invite.used ? 'bg-(--bg-elevated) text-(--text-secondary)' : 'bg-(--tag-blue-bg) text-(--tag-blue-text)'}">
-                    {invite.used ? 'Used' : 'Active'}
+                    {invite.used ? m.tenants_invite_used() : m.tenants_invite_active()}
                   </span>
                 </td>
                 <td class="px-4 py-3 text-sm text-(--text-secondary)">
@@ -242,14 +246,14 @@
                 <td class="px-4 py-3 text-right">
                   {#if !invite.used}
                     <button onclick={() => revokeInvite(invite.id)}
-                      class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm">Revoke</button>
+                      class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm">{m.common_revoke()}</button>
                   {/if}
                 </td>
               </tr>
             {/each}
             {#if invites.length === 0}
               <tr>
-                <td colspan="5" class="px-4 py-8 text-center text-sm text-(--text-secondary)">No invites</td>
+                <td colspan="5" class="px-4 py-8 text-center text-sm text-(--text-secondary)">{m.tenants_no_invites()}</td>
               </tr>
             {/if}
           </tbody>
@@ -258,26 +262,27 @@
     </div>
 
     {#if showInvite}
-      <Modal open={showInvite} title={createdInvite ? 'Invite Created' : 'Create Invite'} onclose={dismissInvite}>
+      <Modal open={showInvite} title={createdInvite ? m.tenants_invite_created() : m.tenants_invite_create()} onclose={dismissInvite}>
         {#if createdInvite}
           <div class="space-y-4">
-            <FormError severity="warning" message="Save this link now — you won't see it again." />
+            <FormError severity="warning" message={m.tenants_invite_once()} />
             <div class="p-3 bg-(--bg-primary) rounded-lg font-mono text-sm text-(--text-primary) break-all">
               {createdInvite.invite_url}
             </div>
-            <p class="text-xs text-(--text-secondary)">Expires: {formatDateTime(createdInvite.expires_at)}</p>
+            <p class="text-xs text-(--text-secondary)">{m.tenants_invite_expires({ when: formatDateTime(createdInvite.expires_at) })}</p>
             <div class="flex gap-2">
               <button onclick={copyInviteLink} class="btn-primary flex-1">
-                {inviteCopied ? 'Copied!' : 'Copy Link'}
+                {inviteCopied ? m.tenants_copied() : m.tenants_copy_link()}
               </button>
-              <button onclick={dismissInvite} class="px-4 py-2 rounded-lg border border-(--border) text-(--text-secondary) text-sm">Done</button>
+              <button onclick={dismissInvite} class="px-4 py-2 rounded-lg border border-(--border) text-(--text-secondary) text-sm">{m.common_done()}</button>
             </div>
           </div>
         {:else}
           <div class="space-y-4">
+            <FormError message={error} />
             <div>
               <label for="invite-email" class="block text-sm font-medium text-(--text-secondary) mb-1.5">
-                Email (optional — restrict to this email)
+                {m.tenants_invite_email()}
               </label>
               <input id="invite-email" type="email" bind:value={inviteEmail}
                 class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border)
@@ -285,18 +290,18 @@
                        focus:outline-hidden focus:border-(--accent)" />
             </div>
             <div>
-              <label for="invite-expiry" class="block text-sm font-medium text-(--text-secondary) mb-1.5">Expires in</label>
+              <label for="invite-expiry" class="block text-sm font-medium text-(--text-secondary) mb-1.5">{m.tenants_invite_expiry()}</label>
               <SelectInput id="invite-expiry" bind:value={inviteExpiry}>
-                <option value={24}>24 hours</option>
-                <option value={72}>3 days</option>
-                <option value={168}>7 days</option>
+                <option value={24}>{m.tenants_hours_24()}</option>
+                <option value={72}>{m.tenants_days_3()}</option>
+                <option value={168}>{m.tenants_days_7()}</option>
               </SelectInput>
             </div>
             <div>
-              <label for="invite-role" class="block text-sm font-medium text-(--text-secondary) mb-1.5">Role</label>
+              <label for="invite-role" class="block text-sm font-medium text-(--text-secondary) mb-1.5">{m.tenants_role()}</label>
               <SelectInput id="invite-role" bind:value={inviteRole}>
-                <option value="admin">Admin — full management access</option>
-                <option value="read_only">Read-only — view only, no changes</option>
+                <option value="admin">{m.tenants_role_admin_option()}</option>
+                <option value="read_only">{m.tenants_role_read_only_option()}</option>
               </SelectInput>
             </div>
             {#if slug !== 'system'}
@@ -304,19 +309,19 @@
                 <label class="flex items-center gap-2 cursor-pointer">
                   <input type="checkbox" bind:checked={inviteEmergency}
                     class="w-4 h-4 rounded-sm border-(--border) accent-(--accent)" />
-                  <span class="text-sm font-medium text-(--text-secondary)">Emergency</span>
+                  <span class="text-sm font-medium text-(--text-secondary)">{m.tenants_emergency()}</span>
                 </label>
                 {#if inviteEmergency}
-                  <FormError severity="warning" class="mt-2" message="This will temporarily reset tenant auth to password mode. OIDC configuration is preserved. The invited admin can switch back to OIDC after login." />
+                  <FormError severity="warning" class="mt-2" message={m.tenants_emergency_help()} />
                 {/if}
               </div>
             {/if}
             <div class="flex justify-end gap-3 pt-2">
               <button onclick={dismissInvite}
                 class="px-4 py-2 rounded-lg border border-(--border) text-(--text-secondary) text-sm
-                       hover:bg-(--bg-elevated) transition-colors">Cancel</button>
+                       hover:bg-(--bg-elevated) transition-colors">{m.common_cancel()}</button>
               <button onclick={createInvite}
-                class="btn-primary">Create</button>
+                class="btn-primary">{m.common_create()}</button>
             </div>
           </div>
         {/if}
@@ -329,9 +334,9 @@
       <table class="w-full">
         <thead>
           <tr class="border-b border-(--border)">
-            <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">Email</th>
-            <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">Status</th>
-            <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">Last Login</th>
+            <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">{m.common_email()}</th>
+            <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">{m.common_status()}</th>
+            <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">{m.tenants_last_login()}</th>
           </tr>
         </thead>
         <tbody>
@@ -340,17 +345,17 @@
               <td class="px-4 py-3 text-sm text-(--text-primary) font-medium">{admin.email}</td>
               <td class="px-4 py-3">
                 <span class="px-2 py-0.5 rounded-sm text-xs font-medium {admin.is_active ? 'bg-(--success-bg) text-(--success)' : 'bg-(--error-bg) text-(--error)'}">
-                  {admin.is_active ? 'Active' : 'Disabled'}
+                  {admin.is_active ? m.common_active() : m.common_disabled()}
                 </span>
               </td>
               <td class="px-4 py-3 text-sm text-(--text-secondary)">
-                {admin.last_login ? formatDateTime(admin.last_login) : 'Never'}
+                {admin.last_login ? formatDateTime(admin.last_login) : m.common_never()}
               </td>
             </tr>
           {/each}
           {#if admins.length === 0}
             <tr>
-              <td colspan="4" class="px-4 py-8 text-center text-sm text-(--text-secondary)">No admin accounts</td>
+              <td colspan="3" class="px-4 py-8 text-center text-sm text-(--text-secondary)">{m.tenants_no_admins()}</td>
             </tr>
           {/if}
         </tbody>
@@ -360,12 +365,13 @@
 </div>
 
 {#if showDestroy}
-  <Modal open={showDestroy} title="Destroy Tenant" onclose={() => { showDestroy = false; destroyConfirmSlug = ''; }}>
+  <Modal open={showDestroy} title={m.tenants_destroy()} onclose={() => { showDestroy = false; destroyConfirmSlug = ''; }}>
     <div class="space-y-4">
-      <FormError message={'This action is irreversible.\nAll tenant data will be permanently deleted: users, keys, sessions, audit records, transforms, experts, and configuration.'} />
+      <FormError message={m.tenants_destroy_warning()} />
+      <FormError message={error} />
       <div>
         <label for="destroy-confirm-slug" class="block text-sm font-medium text-(--text-secondary) mb-1.5">
-          Type <code class="text-(--accent) font-mono">{slug}</code> to confirm
+          <RichText text={m.tenants_destroy_confirm({ slug })} codeClass="text-(--accent) font-mono" />
         </label>
         <input id="destroy-confirm-slug" bind:value={destroyConfirmSlug}
           placeholder={slug}
@@ -375,12 +381,12 @@
       <div class="flex justify-end gap-3 pt-2">
         <button onclick={() => { showDestroy = false; destroyConfirmSlug = ''; }}
           class="px-4 py-2 rounded-lg border border-(--border) text-(--text-secondary) text-sm
-                 hover:bg-(--bg-elevated) transition-colors">Cancel</button>
+                 hover:bg-(--bg-elevated) transition-colors">{m.common_cancel()}</button>
         <button onclick={destroyTenant}
           disabled={destroying || destroyConfirmSlug !== slug}
           class="px-4 py-2 rounded-lg bg-(--error) text-(--error-fg) text-sm font-medium
                  disabled:opacity-50 hover:bg-(--error)/85 transition-colors">
-          {destroying ? 'Destroying…' : 'Destroy Tenant'}
+          {destroying ? m.tenants_destroying() : m.tenants_destroy()}
         </button>
       </div>
     </div>

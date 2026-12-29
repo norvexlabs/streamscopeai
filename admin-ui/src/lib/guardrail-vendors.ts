@@ -3,6 +3,7 @@
 // the form.
 
 import type { components } from '#lib/generated/api-types.js';
+import { m } from '#lib/paraglide/messages.js';
 
 export type ClassifierProtocol = components['schemas']['ClassifierProtocol'];
 
@@ -18,29 +19,33 @@ export interface VendorInfo {
 
 export const VENDORS: Partial<Record<ClassifierProtocol, VendorInfo>> = {
   lakera_guard: {
+    // i18n-ok: product name
     label: 'Lakera Guard',
     urlPlaceholder: 'https://api.lakera.ai/v2/guard',
-    urlHelp: 'The guard URL, ending in /v2/guard (regional hosts such as eu.api.lakera.ai work too).',
+    get urlHelp() { return m.guardrail_vendor_lakera_url_help(); },
     credential: 'api_key',
     project: true,
   },
   azure_prompt_shields: {
+    // i18n-ok: product name
     label: 'Azure AI Content Safety — Prompt Shields',
     urlPlaceholder: 'https://<resource>.cognitiveservices.azure.com',
-    urlHelp: 'The Content Safety resource endpoint, without a path.',
+    get urlHelp() { return m.guardrail_vendor_azure_url_help(); },
     credential: 'api_key',
   },
   google_model_armor: {
+    // i18n-ok: product name
     label: 'Google Cloud Model Armor',
     urlPlaceholder:
       'https://modelarmor.<location>.rep.googleapis.com/v1/projects/<project>/locations/<location>/templates/<template>:sanitizeUserPrompt',
-    urlHelp: "The template's regional sanitize URL, ending in :sanitizeUserPrompt.",
+    get urlHelp() { return m.guardrail_vendor_google_url_help(); },
     credential: 'service_account',
   },
   aws_bedrock_guardrails: {
+    // i18n-ok: product name
     label: 'AWS Bedrock Guardrails',
     urlPlaceholder: 'https://bedrock-runtime.<region>.amazonaws.com/guardrail/<id>/version/<version>/apply',
-    urlHelp: "The guardrail's apply URL, with its ID (not its ARN) and version.",
+    get urlHelp() { return m.guardrail_vendor_aws_url_help(); },
     credential: 'api_key',
   },
 };

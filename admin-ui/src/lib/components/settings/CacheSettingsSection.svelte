@@ -1,10 +1,12 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
   import Callout from '#lib/components/Callout.svelte';
   import Icon from '#lib/components/Icon.svelte';
+  import RichText from '#lib/components/RichText.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import Modal from '#lib/components/Modal.svelte';
   import FormModal from '#lib/components/forms/FormModal.svelte';
@@ -16,6 +18,7 @@
   import StoredForm from '#lib/components/forms/StoredForm.svelte';
   import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
   import { useDraft } from '#lib/draft.svelte.js';
+  import { formatCount } from '#lib/formatters.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
   import { outOfRange } from '#lib/numberRange.js';
   import { onMount } from 'svelte';
@@ -59,8 +62,8 @@
         tone: 'warning' as const,
         text:
           mode === 'observe'
-            ? 'No embedding model is configured, so this preset cannot measure what matching by meaning would add — only what word-for-word already serves. Set one under Embedding Model below.'
-            : 'No embedding model is configured, so this preset can only serve word-for-word matches. Set one under Embedding Model below.',
+            ? m.settings_cache_no_model_observe()
+            : m.settings_cache_no_model_semantic(),
       };
     }
     if (!probeResult || probeResult.alias !== savedEmbeddingAlias) return null;
@@ -68,12 +71,12 @@
       ? {
           icon: 'checkCircle' as const,
           tone: 'success' as const,
-          text: `Matching by meaning is ready via ${savedEmbeddingAlias}.`,
+          text: m.settings_cache_ready({ alias: savedEmbeddingAlias }),
         }
       : {
           icon: 'triangleAlert' as const,
           tone: 'error' as const,
-          text: `${savedEmbeddingAlias} did not check out, so this preset falls back to word-for-word matches.`,
+          text: m.settings_cache_not_ready({ alias: savedEmbeddingAlias }),
         };
   }
 
@@ -133,7 +136,7 @@
     );
     probing = false;
     if (err) {
-      toast.error('Could not check this alias', {
+      toast.error(m.settings_cache_probe_failed(), {
         body: extractError(err),
         code: extractErrorCode(err) ?? undefined,
       });
@@ -149,7 +152,7 @@
     presetsLoading = true;
     const { data, error: err } = await adminApi.GET('/api/v1/admin/cache-presets', {});
     if (err) {
-      toast.error('Failed to load cache presets', { body: extractError(err) });
+      toast.error(m.settings_cache_presets_failed(), { body: extractError(err) });
     } else {
       presets = data?.items ?? [];
     }
@@ -173,7 +176,7 @@
     });
     saving = false;
     if (err) {
-      toast.error('Failed to save', {
+      toast.error(m.common_save_failed(), {
         body: extractError(err),
         code: extractErrorCode(err) ?? undefined,
       });
@@ -182,7 +185,7 @@
     const now = data ? read(data) : stored;
     draft.savedChanges(sent, now);
     savedEmbeddingAlias = now.embeddingAlias;
-    toast.success('Response-cache settings saved');
+    toast.success(m.settings_cache_saved());
   }
 
   function closePreset() {
@@ -216,7 +219,7 @@
 
   async function savePreset() {
     if (!presetName.trim()) {
-      presetError = 'Name is required.';
+      presetError = m.settings_name_required();
       return;
     }
     savingPreset = true;
@@ -236,11 +239,11 @@
       : await adminApi.POST('/api/v1/admin/cache-presets', { body });
     savingPreset = false;
     if (err) {
-      presetError = extractError(err, 'Failed to save cache preset');
+      presetError = extractError(err, m.settings_cache_preset_save_failed());
       return;
     }
     closePreset();
-    toast.success(editingPresetId ? 'Cache preset updated' : 'Cache preset created');
+    toast.success(editingPresetId ? m.settings_cache_preset_updated() : m.settings_cache_preset_created());
     await loadPresets();
   }
 
@@ -252,41 +255,41 @@
     });
     deleting = false;
     if (err) {
-      toast.error(extractError(err, 'Failed to delete cache preset'));
+      toast.error(extractError(err, m.settings_cache_preset_delete_failed()));
       return;
     }
     deleteTarget = null;
-    toast.success('Cache preset deleted');
+    toast.success(m.settings_cache_preset_deleted());
     await loadPresets();
   }
 
   async function flushTenantCache() {
-    const { data, error: err } = await adminApi.POST(
+    const { error: err } = await adminApi.POST(
       '/api/v1/admin/maintenance/flush-response-cache',
       {},
     );
     if (err) {
-      toast.error(extractError(err, 'Failed to flush cached responses'));
+      toast.error(extractError(err, m.settings_cache_flush_failed()));
       return;
     }
-    toast.success(data?.message ?? 'Cached responses dropped');
+    toast.success(m.settings_cache_flushed());
   }
 
   const MODE_LABEL: Record<string, string> = {
-    exact: 'Exact',
-    semantic: 'Semantic',
-    observe: 'Observe',
+    exact: m.settings_cache_mode_exact(),
+    semantic: m.settings_cache_mode_semantic(),
+    observe: m.common_observe(),
   };
   const SCOPE_LABEL: Record<string, string> = {
-    workspace: 'Workspace',
-    user: 'User',
-    tenant: 'Tenant-wide',
+    workspace: m.common_workspace(),
+    user: m.common_user(),
+    tenant: m.settings_cache_scope_tenant(),
   };
 
   function ttlLabel(seconds: number): string {
-    if (seconds < 60) return `${seconds}s`;
-    if (seconds < 3600) return `${Math.round(seconds / 60)}m`;
-    return `${(seconds / 3600).toFixed(seconds % 3600 === 0 ? 0 : 1)}h`;
+    if (seconds < 60) return m.settings_ttl_s({ n: seconds });
+    if (seconds < 3600) return m.settings_ttl_m({ n: Math.round(seconds / 60) });
+    return m.settings_ttl_h({ n: formatCount(Math.round(seconds / 360) / 10) });
   }
 
   onMount(() => {
@@ -299,18 +302,13 @@
 <section class="space-y-4 max-w-4xl">
   <!-- Overview -->
   <div class="card p-5">
-    <h3 class="text-sm font-semibold text-(--text-primary)">Response Cache</h3>
+    <h3 class="text-sm font-semibold text-(--text-primary)">{m.settings_tab_cache()}</h3>
     <p class="text-xs text-(--text-secondary) mt-1">
-      Serve a repeated request from a stored answer instead of calling the provider again — cutting
-      spend and latency on identical prompts. A cache hit is a normal audited turn: it appears in the
-      audit log with a <strong>Cached</strong> badge showing what it saved, and it still counts
-      toward request rate limits.
+      <RichText text={m.settings_cache_intro()} />
     </p>
     <p class="text-xs text-(--text-secondary) mt-2">
-      Caching is off everywhere until you attach a preset to an alias. Define a preset below, then
-      pick it in the alias editor under <span class="text-(--text-primary)">Gateways → LLM</span>.
-      The recommended path is to start a preset in <strong>Observe</strong>, watch the audit log for
-      Cache&nbsp;Observed badges, then switch it to Exact once the match rate looks right.
+      <RichText text={m.settings_cache_intro_start()} strongClass="font-normal text-(--text-primary)" />
+      <RichText text={m.settings_cache_intro_path()} />
     </p>
   </div>
 
@@ -318,16 +316,16 @@
   <div class="card p-5 space-y-3">
     <div class="flex items-center justify-between">
       <div>
-        <h3 class="text-sm font-semibold text-(--text-primary)">Cache Presets</h3>
+        <h3 class="text-sm font-semibold text-(--text-primary)">{m.settings_cache_presets()}</h3>
         <p class="text-xs text-(--text-secondary) mt-0.5">
-          Named policies aliases point at. Change one here and every alias using it follows.
+          {m.settings_cache_presets_help()}
         </p>
       </div>
       <button
         onclick={openCreate}
         class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) text-sm font-medium rounded-lg transition-colors"
       >
-        New Preset
+        {m.settings_cache_new()}
       </button>
     </div>
 
@@ -335,19 +333,19 @@
       <div class="w-32 h-4 bg-(--bg-primary) rounded-sm animate-pulse"></div>
     {:else if presets.length === 0}
       <p class="text-xs text-(--text-secondary) px-3 py-4 text-center">
-        No cache presets yet. Create one, then attach it to an alias to start caching.
+        {m.settings_cache_no_presets()}
       </p>
     {:else}
       <div class="overflow-x-auto">
         <table class="w-full text-sm">
           <thead>
             <tr class="border-b border-(--border)">
-              <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Name</th>
-              <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Mode</th>
+              <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_name()}</th>
+              <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_mode()}</th>
               <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">TTL</th>
-              <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Shared With</th>
-              <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Aliases</th>
-              <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Actions</th>
+              <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.settings_cache_shared_with_col()}</th>
+              <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.settings_cache_aliases()}</th>
+              <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_actions()}</th>
             </tr>
           </thead>
           <tbody>
@@ -369,15 +367,15 @@
                 <td class="px-3 py-2 text-(--text-secondary)">
                   {SCOPE_LABEL[p.share_scope] ?? p.share_scope}
                   {#if p.share_scope === 'tenant'}
-                    <span title="Answers computed for one workspace can be served to another in this tenant.">
+                    <span title={m.settings_cache_tenant_tip()}>
                       <Icon name="triangleAlert" size="xs" tone="warning" />
                     </span>
                   {/if}
                 </td>
                 <td class="px-3 py-2 text-right font-mono text-(--text-secondary)">{p.route_count}</td>
                 <td class="px-3 py-2 text-right whitespace-nowrap">
-                  <button onclick={() => openEdit(p)} class="text-xs text-(--accent) hover:underline">Edit</button>
-                  <button onclick={() => (deleteTarget = p)} class="ml-3 text-xs text-(--error) hover:underline">Delete</button>
+                  <button onclick={() => openEdit(p)} class="text-xs text-(--accent) hover:underline">{m.common_edit()}</button>
+                  <button onclick={() => (deleteTarget = p)} class="ml-3 text-xs text-(--error) hover:underline">{m.common_delete()}</button>
                 </td>
               </tr>
             {/each}
@@ -390,56 +388,55 @@
   <!-- Tenant-wide settings -->
   <StoredForm {loading} error={loadError} onretry={loadSettings}>
     <div class="card p-5 space-y-4">
-      <h3 class="text-sm font-semibold text-(--text-primary)">Tenant Settings</h3>
+      <h3 class="text-sm font-semibold text-(--text-primary)">{m.settings_cache_tenant()}</h3>
       <ToggleSetting
-        label="Response Cache Enabled"
-        description="Master switch. Turn it off to stop serving stored answers on every alias at once, without editing each preset."
+        label={m.settings_cache_enabled()}
+        description={m.settings_cache_enabled_help()}
         bind:value={draft.value.enabled}
       />
       <FormField
-        label="Maximum cached response (KB)"
+        label={m.settings_cache_max()}
         for="cache-max-entry"
-        help="Responses larger than this are served normally but never stored — a single huge answer would otherwise crowd out many small ones. The audit row records why it was skipped."
+        help={m.settings_cache_max_help()}
         error={sizeError}
       >
         <NumberInput id="cache-max-entry" bind:value={draft.value.maxEntryKb} min={1} max={8192} />
       </FormField>
       <FormField
-        label="Embedding Alias"
+        label={m.settings_cache_alias()}
         for="cache-embedding-alias"
-        help="The model a Semantic preset uses to compare prompts by meaning. Enter one of your own embedding aliases — the same name a client would send as the model. Leave it empty and Semantic presets still serve word-for-word matches; each request then records that similarity matching was unavailable."
+        help={m.settings_cache_alias_help()}
       >
         <div class="flex items-center gap-2">
           <TextInput
             id="cache-embedding-alias"
             bind:value={draft.value.embeddingAlias}
-            suggestions={aliasOptions.map((o) => ({ value: o.alias, label: o.verified ? 'known embedding model' : undefined }))}
-            placeholder="e.g. text-embedding-3-small"
+            suggestions={aliasOptions.map((o) => ({ value: o.alias, label: o.verified ? m.settings_cache_known_model() : undefined }))}
+            placeholder={m.settings_cache_alias_example()}
           />
           <button
             onclick={probeAlias}
             disabled={probing || !draft.value.embeddingAlias.trim()}
             class="shrink-0 px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) text-(--text-primary) text-sm font-medium rounded-lg transition-colors disabled:opacity-50"
           >
-            {probing ? 'Checking…' : 'Check'}
+            {probing ? m.settings_checking() : m.settings_check()}
           </button>
         </div>
       </FormField>
       {#if probeResult}
         <Callout
           severity={probeResult.ok ? 'success' : 'error'}
-          title={probeResult.ok ? 'Ready for similarity matching' : 'Not usable for similarity matching'}
+          title={probeResult.ok ? m.settings_cache_ok_title() : m.settings_cache_ko_title()}
         >
           {#if probeResult.targets.length === 0}
             <p class="text-sm">
-              No enabled route serves <span class="font-mono">{probeResult.alias}</span>. Add a route
-              for it under Gateways, or pick an alias from the list.
+              {m.settings_cache_no_route({ alias: probeResult.alias })}
             </p>
           {:else}
             <p class="text-sm">
               {probeResult.ok
-                ? 'This alias can produce embeddings on every target the cache may use.'
-                : 'This alias cannot be used for similarity matching yet.'}
+                ? m.settings_cache_ok_body()
+                : m.settings_cache_ko_body()}
             </p>
             <ul class="mt-2 space-y-1">
               {#each probeResult.targets as t, i (i)}
@@ -450,7 +447,7 @@
                     <span class="text-(--text-secondary)">· {t.server}</span>
                     {#if t.ok}
                       <span class="text-(--text-secondary)">
-                        · {t.dimensions} dimensions · {t.elapsed_ms} ms
+                        · {m.settings_cache_dimensions({ count: t.dimensions ?? 0 })} · {t.elapsed_ms} ms
                       </span>
                     {:else if t.message}
                       <span class="block text-(--text-secondary)">{t.message}</span>
@@ -466,20 +463,20 @@
         </Callout>
       {/if}
       <FormField
-        label="Embedding time limit (ms)"
+        label={m.settings_cache_time()}
         for="cache-embedding-timeout"
-        help="How long the gateway waits for the comparison model before giving up and answering from the provider instead. A cache must never be the slowest part of a request."
+        help={m.settings_cache_time_help()}
         error={timeoutError}
       >
         <NumberInput id="cache-embedding-timeout" bind:value={draft.value.embeddingTimeoutMs} min={50} max={15000} step={50} />
       </FormField>
-      <SaveRow {draft} {saving} onsave={saveSettings} problem={sizeError || timeoutError ? 'Correct the value marked above.' : null}>
+      <SaveRow {draft} {saving} onsave={saveSettings} problem={sizeError || timeoutError ? m.common_correct_marked() : null}>
         <button
           type="button"
           onclick={flushTenantCache}
           class="px-4 py-2 bg-(--bg-primary) border border-(--border) hover:border-(--accent) text-(--text-primary) text-sm font-medium rounded-lg transition-colors"
         >
-          Flush All Cached Responses
+          {m.settings_cache_flush()}
         </button>
       </SaveRow>
     </div>
@@ -488,32 +485,32 @@
 
 <FormModal
   open={showPresetForm}
-  title={editingPresetId ? 'Edit Cache Preset' : 'New Cache Preset'}
+  title={editingPresetId ? m.settings_cache_edit_title() : m.settings_cache_new_title()}
   form={presetForm}
   saving={savingPreset}
   error={presetError}
-  saveLabel="Save Preset"
+  saveLabel={m.settings_cache_save()}
   onclose={closePreset}
   onsave={savePreset}
 >
-  <FormField label="Name" for="cache-preset-name">
-    <TextInput id="cache-preset-name" bind:value={presetName} oninput={presetForm.markDirty} placeholder="Exact 1h" />
+  <FormField label={m.common_name()} for="cache-preset-name">
+    <TextInput id="cache-preset-name" bind:value={presetName} oninput={presetForm.markDirty} placeholder={m.settings_cache_name_example()} />
   </FormField>
 
   <FormField
-    label="Mode"
+    label={m.common_mode()}
     for="cache-preset-mode"
-    help="Observe is the safe starting point: requests still go to the provider, but the audit log shows which ones would have been served from cache. With an embedding alias configured it also scores reworded questions, so one Observe run tells you what Exact alone would serve and how much more Semantic would add."
+    help={m.settings_cache_mode_help()}
   >
     <SelectInput id="cache-preset-mode" bind:value={presetMode} onchange={presetForm.markDirty}>
-      <option value="observe">Observe — record would-be hits, never serve</option>
-      <option value="exact">Exact — serve identical requests</option>
-      <option value="semantic">Semantic — serve similar requests</option>
+      <option value="observe">{m.settings_cache_opt_observe()}</option>
+      <option value="exact">{m.settings_cache_opt_exact()}</option>
+      <option value="semantic">{m.settings_cache_opt_semantic()}</option>
     </SelectInput>
   </FormField>
 
   <div class="grid grid-cols-2 gap-4">
-    <FormField label="Lifetime (seconds)" for="cache-preset-ttl" help={`How long a stored answer stays servable. Currently ${ttlLabel(presetTtl)}.`}>
+    <FormField label={m.settings_cache_lifetime()} for="cache-preset-ttl" help={m.settings_cache_lifetime_help({ ttl: ttlLabel(presetTtl) })}>
       <NumberInput id="cache-preset-ttl" bind:value={presetTtl} oninput={presetForm.markDirty} min={1} max={2592000} />
     </FormField>
     <!-- Observe scores reworded questions too — that is what makes it the
@@ -521,61 +518,57 @@
          well, not only on Semantic. -->
     {#if presetMode === 'semantic' || presetMode === 'observe'}
       <FormField
-        label="Similarity threshold"
+        label={m.settings_cache_threshold()}
         for="cache-preset-threshold"
-        help="How close a reworded question must be to reuse an answer. Start high and lower it only while watching answer quality."
+        help={m.settings_cache_threshold_help()}
       >
         <NumberInput id="cache-preset-threshold" bind:value={presetThreshold} oninput={presetForm.markDirty} min={0.01} max={1} step={0.01} />
       </FormField>
     {/if}
   </div>
 
-  <FormField label="Shared with" for="cache-preset-scope">
+  <FormField label={m.settings_cache_shared_with()} for="cache-preset-scope">
     <SelectInput id="cache-preset-scope" bind:value={presetScope} onchange={presetForm.markDirty}>
-      <option value="workspace">Workspace — reused within the workspace that produced it</option>
-      <option value="user">User — reused only by the same person</option>
-      <option value="tenant">Tenant-wide — reused across every workspace</option>
+      <option value="workspace">{m.settings_cache_share_workspace()}</option>
+      <option value="user">{m.settings_cache_share_user()}</option>
+      <option value="tenant">{m.settings_cache_share_tenant()}</option>
     </SelectInput>
   </FormField>
 
   {#if presetScope === 'tenant'}
-    <Callout severity="warning" title="Answers cross workspace boundaries">
-      A stored answer can contain content from the prompt that produced it. Tenant-wide sharing
-      means one workspace's answer can be served to another. Choose this only where the aliases
-      carry no workspace-private context.
+    <Callout severity="warning" title={m.settings_cache_cross_title()}>
+      {m.settings_cache_cross_body()}
     </Callout>
   {/if}
 </FormModal>
 
 <Modal
   open={deleteTarget !== null}
-  title="Delete cache preset"
+  title={m.settings_cache_delete_title()}
   onclose={() => (deleteTarget = null)}
   maxWidth="max-w-md"
 >
   {#if deleteTarget}
     <p class="text-sm text-(--text-primary)">
-      Delete <strong>{deleteTarget.name}</strong>?
+      {m.settings_delete_named({ name: deleteTarget.name })}
     </p>
     {#if deleteTarget.route_count > 0}
       <p class="text-sm text-(--text-secondary) mt-2 mb-4">
-        {deleteTarget.route_count}
-        {deleteTarget.route_count === 1 ? 'alias stops' : 'aliases stop'} caching and go back to
-        calling the provider on every request. Nothing else changes, and no traffic is interrupted.
+        {deleteTarget.route_count === 1 ? m.settings_cache_delete_one() : m.settings_cache_delete_other({ count: deleteTarget.route_count })}
       </p>
     {:else}
-      <p class="text-sm text-(--text-secondary) mt-2 mb-4">No alias is using it.</p>
+      <p class="text-sm text-(--text-secondary) mt-2 mb-4">{m.settings_cache_delete_unused()}</p>
     {/if}
   {/if}
   <div class="flex justify-end gap-3">
     <button
       onclick={() => (deleteTarget = null)}
       class="px-4 py-2 text-sm rounded-lg border border-(--border) text-(--text-secondary) hover:bg-(--bg-elevated) hover:text-(--text-primary) transition-colors"
-    >Cancel</button>
+    >{m.common_cancel()}</button>
     <button
       onclick={confirmDelete}
       disabled={deleting}
       class="px-4 py-2 text-sm rounded-lg bg-(--error) text-(--error-fg) hover:bg-(--error)/85 disabled:opacity-50"
-    >{deleting ? 'Deleting…' : 'Delete'}</button>
+    >{deleting ? m.common_deleting() : m.common_delete()}</button>
   </div>
 </Modal>

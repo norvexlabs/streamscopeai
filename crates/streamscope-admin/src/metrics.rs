@@ -11,14 +11,14 @@ use std::time::{Duration, Instant};
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use streamscope_core::metrics::catalog::{self, INGEST_SHARE_OUTCOMES, STATUS_CLASSES};
+use streamscope_core::metrics::catalog::{self, INGEST_SHARE_OUTCOMES, Page, STATUS_CLASSES};
 use streamscope_core::metrics::{PromBuf, metrics_response};
 use streamscope_edge_api::ingest::ShareOutcome;
 
 use crate::AdminState;
 use crate::agent::metrics::{AGENT_CALLS, Backlog};
 use crate::db::PoolName;
-use crate::leader::{ACQUISITION_RESULTS, Holder, LEADER_METRICS, LeaderMetrics, WorkerLock};
+use crate::leader::{WORKER_METRICS, WorkerLock, WorkerMetrics};
 use crate::middleware::audit_common::Trail;
 use crate::middleware::auth_attempts::{AuthAttempts, AuthMethod, AuthResult};
 
@@ -213,26 +213,19 @@ pub struct AdminMetrics {
     ingest_shares: [AtomicU64; 4],
     ingest_duration: DurationHistogram,
     pub auth_attempts: AuthAttempts,
-    /// The last scrape read of the fleet and the held locks, and when (see
-    /// [`AdminMetrics::scrape_read`]).
-    scrape_read: tokio::sync::Mutex<Option<(Instant, ScrapeRead)>>,
+    /// The last read of the gateway fleet's (live, synced) counts, and when
+    /// (see [`AdminMetrics::fleet`]).
+    fleet: tokio::sync::Mutex<Option<(Instant, Option<Fleet>)>>,
     /// The last read of the agent's backlog, and when (see
     /// [`AdminMetrics::agent_backlog`]).
     agent_backlog: tokio::sync::Mutex<Option<(Instant, Option<Backlog>)>>,
 }
 
-/// What one scrape read of the database found: the gateway fleet's (live,
-/// synced) counts, and of the worker locks this process held at the read, the
-/// ones the database no longer held for their run (`(lock, acquisition)`) —
-/// each `None` when its read produced nothing.
-#[derive(Debug, Clone, Default, PartialEq)]
-struct ScrapeRead {
-    fleet: Option<(u64, u64)>,
-    lost: Option<Vec<(WorkerLock, u64)>>,
-}
+/// Gateways: live, and those of them that hold the current configuration.
+type Fleet = (u64, u64);
 
-/// How long one scrape read of the fleet and the locks answers scrapes.
-const SCRAPE_READ_MAX_AGE: Duration = Duration::from_secs(5);
+/// How long one read of the fleet answers scrapes.
+const FLEET_MAX_AGE: Duration = Duration::from_secs(5);
 
 /// How long one read of the agent's backlog answers scrapes: one read of
 /// every organisation (the `agent_backlog` lookup), of a figure that moves at
@@ -251,7 +244,7 @@ impl Default for AdminMetrics {
             ingest_shares: std::array::from_fn(|_| AtomicU64::new(0)),
             ingest_duration: DurationHistogram::default(),
             auth_attempts: AuthAttempts::default(),
-            scrape_read: tokio::sync::Mutex::new(None),
+            fleet: tokio::sync::Mutex::new(None),
             agent_backlog: tokio::sync::Mutex::new(None),
         }
     }
@@ -275,14 +268,6 @@ async fn bounded<T, E: std::fmt::Display>(
             None
         }
     }
-}
-
-/// Whether the `held` gauge reads 1 for `lock`: a run of this process holds
-/// it, and the last scrape read did not find the database had freed that
-/// run's lock. A check that could not be read, or that ran before this run
-/// took the lock, proves nothing against it.
-fn held_now(lock: WorkerLock, holder: Option<Holder>, lost: &[(WorkerLock, u64)]) -> bool {
-    holder.is_some_and(|h| !lost.contains(&(lock, h.generation)))
 }
 
 /// A share outcome's index in [`INGEST_SHARE_OUTCOMES`] — the outcome's wire
@@ -314,48 +299,35 @@ impl AdminMetrics {
         }
     }
 
-    /// The gateway fleet's (live, synced) counts and the worker locks the
-    /// database freed under a live run, read at most once per
-    /// [`SCRAPE_READ_MAX_AGE`] whatever the scrape rate: a scrape within that
-    /// age of the last read takes its answer, concurrent scrapes share one
-    /// read, and a read that failed (or found the config cache unbuilt) is
-    /// remembered as "no figure" for the same age — so no figure is served
-    /// older than the age, and a failing database is asked once per age, not
-    /// once per scrape. The two reads run side by side, each given at most
-    /// `limit` (an expired one is a read with no figure), on
-    /// [`crate::db::Db::unmetered`]: the scrape's own acquires are not a
-    /// request's wait or timeout. The locks asked about are those `leader`
-    /// records as held at the read.
-    async fn scrape_read(&self, db: &crate::db::Db, limit: Duration, leader: &LeaderMetrics) -> ScrapeRead {
-        let mut cached = self.scrape_read.lock().await;
-        if let Some((read_at, read)) = cached.as_ref()
-            && read_at.elapsed() < SCRAPE_READ_MAX_AGE
+    /// The gateway fleet's (live, synced) counts, read at most once per
+    /// [`FLEET_MAX_AGE`] whatever the scrape rate: a scrape within that age of
+    /// the last read takes its answer, concurrent scrapes share one read, and a
+    /// read that failed (or found the config cache unbuilt) is remembered as
+    /// "no figure" for the same age — so no figure is served older than the
+    /// age, and a failing database is asked once per age, not once per scrape.
+    /// The read is given at most `limit`, on [`crate::db::Db::unmetered`]: the
+    /// scrape's own acquires are not a request's wait or timeout.
+    async fn fleet(&self, db: &crate::db::Db, limit: Duration) -> Option<Fleet> {
+        let mut cached = self.fleet.lock().await;
+        if let Some((read_at, fleet)) = *cached
+            && read_at.elapsed() < FLEET_MAX_AGE
         {
-            return read.clone();
+            return fleet;
         }
-        let unmetered = db.unmetered();
-        let held = leader.holders();
-        let (fleet, lost) = tokio::join!(
-            bounded("edge instances", limit, crate::edge_v2::status::fleet_counts(&unmetered)),
-            bounded("held worker locks", limit, crate::leader::locks_lost(&unmetered, &held)),
-        );
-        // `bounded` logged a failed read; a read that answered with no figure
-        // found the config cache unbuilt.
-        let fleet = match fleet {
-            Some(None) => {
-                tracing::debug!("metrics: edge instances not counted — the config cache is not built");
-                None
-            }
-            read => read.flatten(),
-        };
-        let read = ScrapeRead { fleet, lost };
-        *cached = Some((Instant::now(), read.clone()));
-        read
+        // `bounded` logs a failed read; one that answered with no figure found
+        // the config cache unbuilt.
+        let fleet = bounded("edge instances", limit, crate::edge_v2::status::fleet_counts(&db.unmetered())).await;
+        if fleet == Some(None) {
+            tracing::debug!("metrics: edge instances not counted — the config cache is not built");
+        }
+        let fleet = fleet.flatten();
+        *cached = Some((Instant::now(), fleet));
+        fleet
     }
 
     /// The agent's backlog ([`crate::agent::metrics::backlog`]), read at most
     /// once per [`AGENT_BACKLOG_MAX_AGE`], on the same terms as
-    /// [`AdminMetrics::scrape_read`]: concurrent scrapes share one read, a
+    /// [`AdminMetrics::fleet`]: concurrent scrapes share one read, a
     /// failed or expired read is remembered as no figure for the age.
     async fn agent_backlog(&self, db: &crate::db::Db, limit: Duration) -> Option<Backlog> {
         let mut cached = self.agent_backlog.lock().await;
@@ -442,47 +414,58 @@ fn render_process(buf: &mut PromBuf) {
     }
 }
 
-/// Each worker's chosen wait, for the workers whose loop has chosen one.
-fn render_worker_intervals(buf: &mut PromBuf, leader: &LeaderMetrics) {
-    use catalog::ADMIN_WORKER_INTERVAL_SECONDS;
+/// When each worker last did its work, and the wait each loop last chose, for
+/// the workers whose loop has chosen one. A worker with no success yet reads
+/// the process start `started`.
+fn render_workers(buf: &mut PromBuf, workers: &WorkerMetrics, started: f64) {
+    use catalog::{ADMIN_WORKER_INTERVAL_SECONDS, ADMIN_WORKER_LAST_SUCCESS_TIMESTAMP_SECONDS};
+    buf.family(&ADMIN_WORKER_LAST_SUCCESS_TIMESTAMP_SECONDS);
+    for lock in WorkerLock::ALL {
+        let at = workers.last_success(lock).map_or(started, |at| at as f64);
+        buf.sample_f64(ADMIN_WORKER_LAST_SUCCESS_TIMESTAMP_SECONDS.name, &[("worker", lock.name())], at);
+    }
     buf.family(&ADMIN_WORKER_INTERVAL_SECONDS);
     for lock in WorkerLock::ALL {
-        if let Some(secs) = leader.interval_secs(lock) {
-            buf.sample_u64(ADMIN_WORKER_INTERVAL_SECONDS.name, &[("lock", lock.name())], secs);
+        if let Some(secs) = workers.interval_secs(lock) {
+            buf.sample_u64(ADMIN_WORKER_INTERVAL_SECONDS.name, &[("worker", lock.name())], secs);
         }
     }
 }
 
-/// Prometheus exposition for the dedicated `METRICS_PORT` listener of a
-/// degraded boot: only what needs neither the database nor the running
-/// service (`the_degraded_exposition_matches_the_catalog`).
-pub async fn degraded_metrics_handler() -> Response {
-    let mut buf = PromBuf::new();
+/// One page of the `METRICS_PORT` exposition of a degraded boot: only what
+/// needs neither the database nor the running service
+/// (`the_degraded_exposition_matches_the_catalog`).
+pub fn degraded_page(page: Page) -> Response {
+    let mut buf = PromBuf::for_page(page);
     render_boot(&mut buf, true);
     render_process(&mut buf);
     metrics_response(buf.finish()).into_response()
 }
 
-/// Prometheus exposition for the dedicated `METRICS_PORT` listener.
-pub async fn metrics_handler(State(state): State<Arc<AdminState>>) -> Response {
+/// One page of the `METRICS_PORT` exposition: everything is written, and the
+/// buffer keeps what the catalog puts on `page`. Only the debug page reads the
+/// database: the key page answers, and tells what is wrong, without it.
+pub async fn page(state: &AdminState, page: Page) -> Response {
     use catalog::{
         ADMIN_AGENT_BACKLOG_OLDEST_SECONDS, ADMIN_AGENT_BACKLOG_SESSIONS, ADMIN_AGENT_CALLS_TOTAL,
         ADMIN_AUTH_ATTEMPTS_TOTAL, ADMIN_DB_POOL_CONNECTIONS, ADMIN_DB_POOL_IDLE_CONNECTIONS,
         ADMIN_DB_POOL_MAX_CONNECTIONS, ADMIN_EDGE_INGEST_DURATION_SECONDS, ADMIN_EDGE_INGEST_SHARES_TOTAL,
         ADMIN_EDGE_INSTANCES, ADMIN_HTTP_REQUEST_DURATION_SECONDS, ADMIN_HTTP_RESPONSES_TOTAL,
-        ADMIN_LEADER_ACQUISITIONS_TOTAL, ADMIN_LEADER_HELD, ADMIN_LEADER_LAST_RELEASE_TIMESTAMP_SECONDS,
         ADMIN_EXPORT_DELIVERIES_TOTAL, ADMIN_NOTIFICATIONS_DISPATCHED_TOTAL, AGENT_CALL_RESULTS, NOTIFICATION_RESULTS,
     };
     let metrics = &state.metrics;
-    let mut buf = PromBuf::new();
+    let mut buf = PromBuf::for_page(page);
 
     // Read from the database, each at most once per its age and within the
     // scrape's bound. A figure that was not read is left out — never a 0
     // standing for "unknown".
-    let (read, backlog) = tokio::join!(
-        metrics.scrape_read(&state.db, SCRAPE_READ_LIMIT, &LEADER_METRICS),
-        metrics.agent_backlog(&state.db, SCRAPE_READ_LIMIT),
-    );
+    let (fleet, backlog) = match page {
+        Page::Key => (None, None),
+        Page::Debug => tokio::join!(
+            metrics.fleet(&state.db, SCRAPE_READ_LIMIT),
+            metrics.agent_backlog(&state.db, SCRAPE_READ_LIMIT),
+        ),
+    };
 
     render_boot(&mut buf, DEGRADED.load(Ordering::Relaxed));
 
@@ -527,32 +510,12 @@ pub async fn metrics_handler(State(state): State<Arc<AdminState>>) -> Response {
     metrics.ingest_duration.render(&mut buf, &ADMIN_EDGE_INGEST_DURATION_SECONDS);
 
     buf.family(&ADMIN_EDGE_INSTANCES);
-    if let Some((live, synced)) = read.fleet {
+    if let Some((live, synced)) = fleet {
         buf.sample_u64(ADMIN_EDGE_INSTANCES.name, &[("state", "live")], live);
         buf.sample_u64(ADMIN_EDGE_INSTANCES.name, &[("state", "synced")], synced);
     }
 
-    buf.family(&ADMIN_LEADER_HELD);
-    let lost = read.lost.as_deref().unwrap_or_default();
-    for lock in WorkerLock::ALL {
-        let held = held_now(lock, LEADER_METRICS.holder(lock), lost);
-        buf.sample_u64(ADMIN_LEADER_HELD.name, &[("lock", lock.name())], u64::from(held));
-    }
-    buf.family(&ADMIN_LEADER_ACQUISITIONS_TOTAL);
-    for lock in WorkerLock::ALL {
-        for (result, n) in ACQUISITION_RESULTS.iter().zip(LEADER_METRICS.acquisitions(lock)) {
-            buf.sample_u64(ADMIN_LEADER_ACQUISITIONS_TOTAL.name, &[("lock", lock.name()), ("result", result)], n);
-        }
-    }
-    buf.family(&ADMIN_LEADER_LAST_RELEASE_TIMESTAMP_SECONDS);
-    for lock in WorkerLock::ALL {
-        buf.sample_u64(
-            ADMIN_LEADER_LAST_RELEASE_TIMESTAMP_SECONDS.name,
-            &[("lock", lock.name())],
-            LEADER_METRICS.last_release(lock),
-        );
-    }
-    render_worker_intervals(&mut buf, &LEADER_METRICS);
+    render_workers(&mut buf, &WORKER_METRICS, *PROCESS_START_SECS);
 
     buf.family(&ADMIN_AGENT_CALLS_TOTAL);
     for (result, n) in AGENT_CALL_RESULTS.iter().zip(AGENT_CALLS.counts()) {
@@ -584,6 +547,14 @@ pub async fn metrics_handler(State(state): State<Arc<AdminState>>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `text`, one part of `page`, holds nothing the catalog does not declare.
+    #[track_caller]
+    fn assert_catalogued(page: Page, text: &str) {
+        let problems = catalog::exposition_problems_on(catalog::Service::Admin, page, text, &[], catalog::Boot::Normal);
+        let foreign: Vec<&String> = problems.iter().filter(|p| !p.ends_with("is catalogued but not rendered")).collect();
+        assert!(foreign.is_empty(), "{foreign:?}");
+    }
 
     fn loads<const N: usize>(h: &Histogram<N>) -> Vec<u64> {
         h.buckets.iter().chain([&h.overflow]).map(|c| c.load(Ordering::Relaxed)).collect()
@@ -697,9 +668,11 @@ mod tests {
         let timeouts: Vec<u64> = w.timeouts.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         assert_eq!(timeouts, vec![0, 1], "only the global pool timed out");
 
-        let mut buf = PromBuf::new();
-        w.render(&mut buf);
-        let text = buf.finish();
+        let render = |mut buf: PromBuf| {
+            w.render(&mut buf);
+            buf.finish()
+        };
+        let text = render(PromBuf::new());
         let name = catalog::ADMIN_DB_POOL_ACQUIRE_SECONDS.name;
         for line in [
             format!("{name}_bucket{{pool=\"tenant\",le=\"0.0005\"}} 1"),
@@ -715,47 +688,40 @@ mod tests {
         ] {
             assert!(text.lines().any(|l| l == line), "missing {line:?} in\n{text}");
         }
-        let problems = catalog::exposition_problems_on(catalog::Service::Admin, &text, &[], catalog::Boot::Normal);
-        let foreign: Vec<&String> = problems.iter().filter(|p| !p.ends_with("is catalogued but not rendered")).collect();
-        assert!(foreign.is_empty(), "{foreign:?}");
+        for page in [Page::Key, Page::Debug] {
+            assert_catalogued(page, &render(PromBuf::for_page(page)));
+        }
     }
 
-    /// Scrapes within the age of a scrape read take its answer without asking
+    /// Scrapes within the age of a fleet read take its answer without asking
     /// the database again — a failed read included, remembered as no figure;
-    /// each read is cut at its limit; and the scrape's own acquires feed no
+    /// the read is cut at its limit; and the scrape's own acquires feed no
     /// wait or timeout figure. The dead pool answers each acquire in 250 ms,
-    /// so a read that asks takes that long and one that does not, none. A
-    /// lock is held, so the lock check asks too: it fails, and proves nothing
-    /// against the run.
+    /// so a read that asks takes that long and one that does not, none.
     #[tokio::test]
-    async fn a_scrape_read_answers_scrapes_for_its_age() {
-        static LEADER: LeaderMetrics = LeaderMetrics::new();
-        let _run = crate::leader::holding_for_test(&LEADER, WorkerLock::Retention, 7);
+    async fn a_fleet_read_answers_scrapes_for_its_age() {
         let db = crate::db::Db::unreachable_for_test();
         let m = AdminMetrics::new();
         let timed = |limit: Duration| {
             let (m, db) = (&m, &db);
             async move {
                 let start = Instant::now();
-                let read = m.scrape_read(db, limit, &LEADER).await;
-                (read, start.elapsed())
+                let fleet = m.fleet(db, limit).await;
+                (fleet, start.elapsed())
             }
         };
         let asked = Duration::from_millis(200);
-        let (read, took) = timed(Duration::from_secs(1)).await;
-        assert_eq!(read, ScrapeRead::default(), "a dead pool gives no figure");
+        let (fleet, took) = timed(Duration::from_secs(1)).await;
+        assert_eq!(fleet, None, "a dead pool gives no figure");
         assert!(took >= asked, "the first scrape asked the database ({took:?})");
-        assert!(took < 2 * asked, "the two reads ran one after the other ({took:?})");
-        let lost = read.lost.as_deref().unwrap_or_default();
-        assert!(held_now(WorkerLock::Retention, LEADER.holder(WorkerLock::Retention), lost), "an unread check dropped the run");
-        let (read, took) = timed(Duration::from_secs(1)).await;
-        assert_eq!(read, ScrapeRead::default());
+        let (fleet, took) = timed(Duration::from_secs(1)).await;
+        assert_eq!(fleet, None);
         assert!(took < asked, "a scrape within the age asked again ({took:?})");
 
         let age = |m: &AdminMetrics| {
-            let mut cached = m.scrape_read.try_lock().expect("no scrape holds the read");
+            let mut cached = m.fleet.try_lock().expect("no scrape holds the read");
             if let Some((read_at, _)) = cached.as_mut() {
-                *read_at = read_at.checked_sub(SCRAPE_READ_MAX_AGE).expect("a monotonic clock past its age");
+                *read_at = read_at.checked_sub(FLEET_MAX_AGE).expect("a monotonic clock past its age");
             }
         };
         age(&m);
@@ -764,8 +730,8 @@ mod tests {
 
         // A read cut at its limit gives no figure, at the limit.
         age(&m);
-        let (read, took) = timed(Duration::from_millis(20)).await;
-        assert_eq!(read, ScrapeRead::default());
+        let (fleet, took) = timed(Duration::from_millis(20)).await;
+        assert_eq!(fleet, None);
         assert!(took < asked, "the limit did not cut the read ({took:?})");
 
         let counted: Vec<u64> = PoolName::ALL.iter().map(|p| db.pool_waits().timeouts(*p)).collect();
@@ -802,39 +768,35 @@ mod tests {
         assert!(took >= asked, "an aged read is not refreshed ({took:?})");
     }
 
-    /// A worker's wait renders once its loop has chosen one, the last choice
-    /// winning; a worker with none is left out.
+    /// A worker reads the process start until it did its work once, a failed
+    /// run leaving it there; its wait renders once its loop has chosen one, the
+    /// last choice winning.
     #[test]
-    fn a_worker_interval_renders_once_chosen() {
-        static LEADER: LeaderMetrics = LeaderMetrics::new();
-        LEADER.set_interval(WorkerLock::Agent, Duration::from_secs(3600));
-        LEADER.set_interval(WorkerLock::Agent, Duration::from_secs(21_600));
-        LEADER.set_interval(WorkerLock::Retention, Duration::from_millis(10));
-        let mut buf = PromBuf::new();
-        render_worker_intervals(&mut buf, &LEADER);
+    fn a_worker_renders_its_last_success_and_its_wait() {
+        static WORKERS: WorkerMetrics = WorkerMetrics::new();
+        WORKERS.ended(WorkerLock::Agent, true, 1_700_000_600);
+        WORKERS.ended(WorkerLock::Agent, false, 1_700_000_900);
+        WORKERS.ended(WorkerLock::Retention, false, 1_700_000_900);
+        WORKERS.set_interval(WorkerLock::Agent, Duration::from_secs(3600));
+        WORKERS.set_interval(WorkerLock::Agent, Duration::from_secs(21_600));
+        WORKERS.set_interval(WorkerLock::Retention, Duration::from_millis(10));
+        let mut buf = PromBuf::for_page(Page::Key);
+        render_workers(&mut buf, &WORKERS, 1_700_000_000.0);
         let text = buf.finish();
+        let success = catalog::ADMIN_WORKER_LAST_SUCCESS_TIMESTAMP_SECONDS.name;
+        for line in [
+            format!("{success}{{worker=\"agent\"}} 1700000600"),
+            format!("{success}{{worker=\"retention\"}} 1700000000"),
+        ] {
+            assert!(text.lines().any(|l| l == line), "missing {line:?} in\n{text}");
+        }
         let name = catalog::ADMIN_WORKER_INTERVAL_SECONDS.name;
-        let samples: Vec<String> = text.lines().filter(|l| l.starts_with(name)).map(str::to_string).collect();
+        let waits: Vec<String> = text.lines().filter(|l| l.starts_with(name)).map(str::to_string).collect();
         assert_eq!(
-            samples,
-            vec![format!("{name}{{lock=\"retention\"}} 1"), format!("{name}{{lock=\"agent\"}} 21600")],
+            waits,
+            vec![format!("{name}{{worker=\"retention\"}} 1"), format!("{name}{{worker=\"agent\"}} 21600")],
             "{text}"
         );
-        let problems = catalog::exposition_problems_on(catalog::Service::Admin, &text, &[], catalog::Boot::Normal);
-        let foreign: Vec<&String> = problems.iter().filter(|p| !p.ends_with("is catalogued but not rendered")).collect();
-        assert!(foreign.is_empty(), "{foreign:?}");
-    }
-
-    /// The gauge is 1 only for a run whose lock the last read did not find
-    /// freed: a freed lock of an earlier run, or of another lock, leaves it.
-    #[test]
-    fn a_lock_reads_held_until_the_database_is_seen_to_have_freed_it() {
-        let lock = WorkerLock::Agent;
-        let run = Holder { generation: 5, pid: 9 };
-        assert!(!held_now(lock, None, &[]), "no run holds it");
-        assert!(held_now(lock, Some(run), &[]), "nothing found freed");
-        assert!(!held_now(lock, Some(run), &[(lock, 5)]), "its session died");
-        assert!(held_now(lock, Some(run), &[(lock, 4)]), "an earlier run's freed lock is not this run's");
-        assert!(held_now(lock, Some(run), &[(WorkerLock::Alerts, 5)]), "another lock's");
+        assert_catalogued(Page::Key, &text);
     }
 }

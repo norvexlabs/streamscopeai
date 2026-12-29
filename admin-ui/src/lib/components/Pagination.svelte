@@ -11,6 +11,7 @@
 	 */
 	import type { Pagination } from '#lib/hooks.svelte.js';
 	import ScanCutNotice from './ScanCutNotice.svelte';
+	import { formatNumber } from '#lib/formatters.js';
 	import { m } from '#lib/paraglide/messages.js';
 
 	interface Props {
@@ -68,7 +69,7 @@
 		<p class="text-sm text-(--text-secondary)">
 			{#if state.total != null}
 				{m.pagination_page_of({ page: state.page, count: state.pageCount ?? 1 })}
-				&middot; {m.pagination_total({ total: state.total.toLocaleString() })}
+				&middot; {m.pagination_total({ total: formatNumber(state.total) })}
 				{#if itemsShown != null}&middot; {m.pagination_showing({ count: itemsShown })}{/if}
 			{:else}
 				{m.pagination_page({ page: state.page })}

@@ -7,6 +7,7 @@
   // workspace (nothing to choose). Mirrors the `<PeriodSelector>` chrome.
   import { consoleScope } from '#lib/scope.svelte.js';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   // Default workspace first, Agent and Inline AI workspaces last, others by
   // name in between.
@@ -28,15 +29,15 @@
 
 {#if consoleScope.workspaceCount > 1}
   <div class="flex items-center gap-2">
-    <span data-scope-caption class="text-xs text-(--text-secondary) uppercase tracking-wider">Workspace</span>
+    <span data-scope-caption class="text-xs text-(--text-secondary) uppercase tracking-wider">{m.common_workspace()}</span>
     <SelectInput
       bind:value={consoleScope.workspace}
-      aria-label="Workspace scope"
+      aria-label={m.workspace_scope_label()}
       fluid={false}
     >
-      <option value="all">All except agent</option>
+      <option value="all">{m.workspace_all_but_agent()}</option>
       {#each sorted as w (w.id)}
-        <option value={w.id}>{w.name}{w.role === 'agent' ? ' (Agent)' : w.role === 'inline' ? ' (Inline AI)' : w.role === 'default' && w.name.toLowerCase() !== 'default' ? ' (Default)' : ''}</option>
+        <option value={w.id}>{w.name}{w.role === 'agent' ? ' (Agent)' : w.role === 'inline' ? ' (Inline AI)' : w.role === 'default' && w.name.toLowerCase() !== 'default' ? ` (${m.common_default()})` : ''}</option>
       {/each}
     </SelectInput>
   </div>

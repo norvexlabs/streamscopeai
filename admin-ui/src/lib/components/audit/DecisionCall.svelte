@@ -3,6 +3,7 @@
   // question with how likely the model found each answer.
   import type { DomainMediaCall } from '#lib/api-types.js';
   import { askedDecision, type Likelihood } from '#lib/decision.js';
+  import { formatDecimal, formatPercent } from '#lib/formatters.js';
   import { m } from '#lib/paraglide/messages.js';
   import CopyButton from '#lib/components/CopyButton.svelte';
   import Meter from '#lib/components/Meter.svelte';
@@ -12,7 +13,7 @@
   const asked = $derived(askedDecision(call));
 
   const named = (a: Likelihood['answer']): string => ('yes' in a ? (a.yes ? m.decision_yes() : m.decision_no()) : a.words);
-  const percent = (p: number): string => `${(p * 100).toFixed(p > 0 && p < 0.1 ? 1 : 0)} %`;
+  const percent = (p: number): string => formatPercent(p * 100, p > 0 && p < 0.1 ? 1 : 0);
 </script>
 
 {#if asked && (asked.text !== null || asked.questions.length > 0)}
@@ -37,7 +38,7 @@
               </div>
               <div class="min-w-0 space-y-1.5 text-xs">
                 {#if q.score !== null}
-                  <p class="text-(--text-secondary)">{m.decision_score()} <span class="font-mono text-(--text-primary)">{q.score.toFixed(2)}</span></p>
+                  <p class="text-(--text-secondary)">{m.decision_score()} <span class="font-mono text-(--text-primary)">{formatDecimal(q.score, 2)}</span></p>
                 {/if}
                 {#each q.likelihoods as l (named(l.answer))}
                   <div>

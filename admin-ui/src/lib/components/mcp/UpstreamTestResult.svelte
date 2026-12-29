@@ -2,6 +2,7 @@
   /** What one upstream Test returned: a one-line verdict, who acts next and
    *  where (with the editor, when the fix is the upstream's own settings),
    *  then the tools, prompts and resources the upstream lists. */
+  import { m } from '#lib/paraglide/messages.js';
   import Icon from '#lib/components/Icon.svelte';
   import { upstreamTestSummary, type UpstreamTestResult } from '#lib/mcp/upstreamTest.js';
 
@@ -30,18 +31,18 @@
         type="button"
         data-testid="upstream-test-fix"
         class="shrink-0 self-center rounded-sm border border-current px-2 py-0.5 font-medium hover:opacity-80"
-        onclick={onedit}>Open settings</button>
+        onclick={onedit}>{m.mcp_test_open_settings()}</button>
     {/if}
   </div>
   {#if result.builtin_status}
     <p class="text-xs text-(--text-secondary)">
-      Search backend: {result.builtin_status.has_backend ? 'configured' : 'none (web_fetch only)'} ·
-      credential: {result.builtin_status.has_credential ? 'stored' : 'none'}
+      {result.builtin_status.has_backend ? m.mcp_test_backend_set() : m.mcp_test_backend_none()} ·
+      {result.builtin_status.has_credential ? m.mcp_test_credential_set() : m.mcp_test_credential_none()}
     </p>
   {/if}
   {#if result.tools.length > 0}
     <div>
-      <div class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1">Tools ({result.tools.length})</div>
+      <div class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1">{m.mcp_tools_count({ count: result.tools.length })}</div>
       <div class="flex flex-wrap gap-1">
         {#each result.tools as t, i (i)}
           <code title={t.description ?? ''} class="text-xs font-mono px-1.5 py-0.5 rounded-sm bg-(--bg-primary) text-(--text-primary) border border-(--border)">{t.name}</code>
@@ -51,7 +52,7 @@
   {/if}
   {#if result.prompts.length > 0}
     <div>
-      <div class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1">Prompts ({result.prompts.length})</div>
+      <div class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1">{m.mcp_prompts_count({ count: result.prompts.length })}</div>
       <div class="flex flex-wrap gap-1">
         {#each result.prompts as p, i (i)}
           <code title={p.description ?? ''} class="text-xs font-mono px-1.5 py-0.5 rounded-sm bg-(--bg-primary) text-(--text-primary) border border-(--border)">{p.name}</code>
@@ -61,7 +62,7 @@
   {/if}
   {#if result.resources.length > 0}
     <div>
-      <div class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1">Resources ({result.resources.length})</div>
+      <div class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1">{m.mcp_resources_count({ count: result.resources.length })}</div>
       <ul class="text-xs space-y-0.5">
         {#each result.resources as res, i (i)}
           <li class="text-(--text-secondary)">

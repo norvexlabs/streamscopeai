@@ -1,6 +1,6 @@
 <script lang="ts">
   import { adminApi } from '#lib/api-client.js';
-  import { extractError, extractErrorCode } from '#lib/api-helpers.js';
+  import { extractError, extractErrorCode, restoredText } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
   import Skeleton from '#lib/components/Skeleton.svelte';
@@ -11,6 +11,8 @@
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import { API_FORMATS } from '#lib/constants.js';
   import type { components } from '#lib/generated/api-types.js';
+  import RichText from '#lib/components/RichText.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   type ClientProfile = components['schemas']['ClientProfile'];
   type ClientProfileTemplate = components['schemas']['ClientProfileTemplate'];
@@ -32,9 +34,9 @@
   const MCP_AUTH_MODES: McpAuthMode[] = ['static', 'spec_oauth'];
   const KEY_DELIVERY: KeyDelivery[] = ['config', 'environment'];
   const LOCAL_MCP: { value: LocalMcpForm; label: string }[] = [
-    { value: 'none', label: 'Not written' },
-    { value: 'config', label: 'Written by this template' },
-    { value: 'project', label: "Written only in a project's own file" },
+    { value: 'none', label: m.client_tpl_local_none() },
+    { value: 'config', label: m.client_tpl_local_config() },
+    { value: 'project', label: m.client_tpl_local_project() },
   ];
 
   /** Set a template's local-MCP form. "Not written" is the field's absence,
@@ -47,10 +49,10 @@
   }
 
   const MCP_DISABLED: { value: McpDisabledForm; label: string }[] = [
-    { value: 'none', label: 'Not written (an Off server is written on)' },
-    { value: 'member', label: "A member of the server's entry" },
-    { value: 'list', label: 'A list the server is named in' },
-    { value: 'project', label: "Only in a project's own file" },
+    { value: 'none', label: m.client_tpl_off_none() },
+    { value: 'member', label: m.client_tpl_off_member() },
+    { value: 'list', label: m.client_tpl_off_list() },
+    { value: 'project', label: m.client_tpl_off_project() },
   ];
 
   /** Set a template's off form. "Not written" is the field's absence, as for
@@ -99,7 +101,7 @@
     loading = false;
     loaded = true;
     if (err) {
-      toast.error('Failed to load profiles', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
+      toast.error(m.client_prof_err_load(), { body: extractError(err), code: extractErrorCode(err) ?? undefined });
       return;
     }
     profiles = data?.items ?? [];
@@ -111,7 +113,7 @@
     if (placeholders.length > 0) return;
     const { data, error: err } = await adminApi.GET('/api/v1/admin/client-profiles/placeholders', {});
     if (err) {
-      toast.error('Failed to load placeholders', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
+      toast.error(m.client_prof_err_placeholders(), { body: extractError(err), code: extractErrorCode(err) ?? undefined });
       return;
     }
     placeholders = data?.placeholders ?? [];
@@ -209,19 +211,19 @@
   }
 
   function draftError(): string | null {
-    if (!draft.label.trim()) return 'Label is required';
-    if (!showAdd && !draftOriginalId) return 'Edit target missing';
+    if (!draft.label.trim()) return m.client_prof_need_label();
+    if (!showAdd && !draftOriginalId) return m.client_prof_no_target();
     if (showAdd) {
-      if (!draft.id.trim()) return 'Id is required';
-      if (!ID_PATTERN.test(draft.id)) return 'Id must match ^[a-z0-9_-]+$';
+      if (!draft.id.trim()) return m.client_prof_need_id();
+      if (!ID_PATTERN.test(draft.id)) return m.client_prof_bad_id({ pattern: '^[a-z0-9_-]+$' });
     }
-    if (draft.templates.length === 0) return 'At least one template is required';
+    if (draft.templates.length === 0) return m.client_prof_need_template();
     for (const [i, t] of draft.templates.entries()) {
-      if (!t.title.trim()) return `Template ${i + 1}: title is required`;
-      if (!t.body.trim()) return `Template ${i + 1}: body is required`;
+      if (!t.title.trim()) return m.client_tpl_need_title({ n: i + 1 });
+      if (!t.body.trim()) return m.client_tpl_need_body({ n: i + 1 });
       for (const [j, c] of (t.companions ?? []).entries()) {
-        if (!c.title.trim()) return `Template ${i + 1} companion ${j + 1}: title is required`;
-        if (!c.body.trim()) return `Template ${i + 1} companion ${j + 1}: body is required`;
+        if (!c.title.trim()) return m.client_tpl_companion_need_title({ n: i + 1, companion: j + 1 });
+        if (!c.body.trim()) return m.client_tpl_companion_need_body({ n: i + 1, companion: j + 1 });
       }
     }
     return null;
@@ -240,7 +242,7 @@
     previewing = false;
     if (apiErr) {
       preview = null;
-      toast.error('Preview failed', { body: extractError(apiErr), code: extractErrorCode(apiErr) ?? undefined });
+      toast.error(m.client_prof_err_preview(), { body: extractError(apiErr), code: extractErrorCode(apiErr) ?? undefined });
       return;
     }
     preview = data ?? null;
@@ -257,11 +259,11 @@
       const { data, error: err } = await adminApi.POST('/api/v1/admin/client-profiles', { body: draft });
       saving = false;
       if (err) {
-        toast.error('Save failed', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
+        toast.error(m.client_prof_err_save(), { body: extractError(err), code: extractErrorCode(err) ?? undefined });
         return;
       }
       if (data) {
-        toast.success(`Created ${data.label}`);
+        toast.success(m.client_prof_created({ name: data.label }));
         showAdd = false;
         form.markClean();
         await load();
@@ -275,11 +277,11 @@
       });
       saving = false;
       if (err) {
-        toast.error('Save failed', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
+        toast.error(m.client_prof_err_save(), { body: extractError(err), code: extractErrorCode(err) ?? undefined });
         return;
       }
       if (data) {
-        toast.success(`Saved ${data.label}`);
+        toast.success(m.client_prof_saved({ name: data.label }));
         editingId = null;
         form.markClean();
         await load();
@@ -292,11 +294,11 @@
       params: { path: { id: p.id } },
     });
     if (err) {
-      toast.error('Reset failed', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
+      toast.error(m.client_prof_err_reset(), { body: extractError(err), code: extractErrorCode(err) ?? undefined });
       return;
     }
     if (data) {
-      toast.success(`Reset ${data.label} to builtin`);
+      toast.success(m.client_prof_reset({ name: data.label }));
       await load();
     }
   }
@@ -309,10 +311,10 @@
     resetRunning = false;
     resetModalOpen = false;
     if (err) {
-      toast.error('Reset failed', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
+      toast.error(m.client_prof_err_reset(), { body: extractError(err), code: extractErrorCode(err) ?? undefined });
       return;
     }
-    toast.success(data?.message ?? 'Built-ins restored.');
+    toast.success(m.client_prof_restored(), restoredText(data));
     await load();
   }
 
@@ -328,11 +330,11 @@
       params: { path: { id: p.id } },
     });
     if (err) {
-      toast.error('Delete failed', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
+      toast.error(m.client_prof_err_delete(), { body: extractError(err), code: extractErrorCode(err) ?? undefined });
       return;
     }
     profiles = profiles.filter((q) => q.id !== p.id);
-    toast.success(`Deleted ${p.label}`);
+    toast.success(m.client_prof_deleted({ name: p.label }));
   }
 
   const builtinCount = $derived(profiles.filter((p) => p.builtin).length);
@@ -347,25 +349,25 @@
 <div class="flex flex-wrap items-center gap-2 mb-4">
   <div class="text-xs text-(--text-secondary)">
     {#if !loading}
-      {builtinCount} builtin · {editedCount} customised
+      {m.client_prof_counts({ builtin: builtinCount, edited: editedCount })}
     {/if}
   </div>
   <SelectInput bind:value={filterSource} fluid={false}>
-    <option value="all">All sources</option>
-    <option value="builtin">Built-in</option>
-    <option value="custom">Customised</option>
+    <option value="all">{m.client_prof_filter_all()}</option>
+    <option value="builtin">{m.common_built_in()}</option>
+    <option value="custom">{m.client_prof_filter_custom()}</option>
   </SelectInput>
   <button
     onclick={() => (resetModalOpen = true)}
     class="ml-auto px-3 py-1.5 text-xs border border-(--border) text-(--text-secondary) hover:text-(--text-primary) hover:border-(--error)/40 rounded-lg transition-colors"
   >
-    Reset built-ins…
+    {m.client_prof_reset_button()}
   </button>
   <button
     onclick={() => (showAdd ? cancelAdd() : openAdd())}
     class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors"
   >
-    {showAdd ? 'Cancel' : '+ Add Profile'}
+    {showAdd ? m.common_cancel() : m.client_prof_add()}
   </button>
 </div>
 
@@ -382,8 +384,8 @@
     </div>
   {:else if visible.length === 0 && !showAdd}
     <EmptyState
-      title="No client profiles yet"
-      body="Add your first profile so it appears in the portal quickstart picker."
+      title={m.client_prof_empty()}
+      body={m.client_prof_empty_body()}
     />
   {:else}
     <div class="divide-y divide-(--border)">
@@ -402,18 +404,18 @@
                 <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--bg-primary) text-(--text-secondary) border border-(--border)">MCP</span>
               {/if}
               {#if p.builtin}
-                <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--bg-primary) text-(--text-secondary) border border-(--border)">built-in</span>
+                <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--bg-primary) text-(--text-secondary) border border-(--border)">{m.client_prof_badge_builtin()}</span>
               {:else}
-                <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--info-bg) text-(--info-text) border border-(--info-border)">edited</span>
+                <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--info-bg) text-(--info-text) border border-(--info-border)">{m.client_prof_badge_edited()}</span>
               {/if}
-              <span class="text-xs text-(--text-tertiary)">{p.templates.length} template{p.templates.length === 1 ? '' : 's'}</span>
+              <span class="text-xs text-(--text-tertiary)">{p.templates.length === 1 ? m.client_prof_templates_one() : m.client_prof_templates_other({ count: p.templates.length })}</span>
             </div>
             <div class="flex items-center gap-3 shrink-0">
-              <button onclick={() => openEdit(p)} class="text-xs text-(--accent) hover:underline">Edit</button>
-              {#if !p.builtin}
-                <button onclick={() => reset(p)} class="text-xs text-(--text-secondary) hover:text-(--text-primary) hover:underline" title="Restore the builtin version from disk">Reset</button>
+              <button onclick={() => openEdit(p)} class="text-xs text-(--accent) hover:underline">{m.common_edit()}</button>
+              {#if p.seeded && !p.builtin}
+                <button onclick={() => reset(p)} class="text-xs text-(--text-secondary) hover:text-(--text-primary) hover:underline" title={m.client_prof_reset_hint()}>{m.common_reset()}</button>
               {/if}
-              <button onclick={() => askDelete(p)} class="text-xs text-(--error) hover:underline">Delete</button>
+              <button onclick={() => askDelete(p)} class="text-xs text-(--error) hover:underline">{m.common_delete()}</button>
             </div>
           </div>
         {/if}
@@ -425,24 +427,24 @@
 {#snippet draftForm(isEdit: boolean)}
   <div class="px-4 py-4 bg-(--bg-primary)/30 {isEdit ? '' : 'border border-(--border) rounded-lg mb-4'}">
     <div class="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4">
-      <label class="block text-xs text-(--text-secondary)">Id {isEdit ? '(read-only)' : ''}
+      <label class="block text-xs text-(--text-secondary)">{isEdit ? m.client_prof_id_read_only() : m.client_prof_id()}
         <input
           bind:value={draft.id}
           oninput={form.markDirty}
-          readonly={isEdit}
-          placeholder="claude-code"
+                    readonly={isEdit}
+          placeholder={/* i18n-ok: an example id */ 'claude-code'}
           class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm font-mono {isEdit ? 'opacity-60' : ''}"
         />
       </label>
-      <label class="block text-xs text-(--text-secondary)">Label
+      <label class="block text-xs text-(--text-secondary)">{m.client_prof_label()}
         <input
-          bind:value={draft.label}
+                    bind:value={draft.label}
           oninput={form.markDirty}
-          placeholder="Claude Code"
+                    placeholder={/* i18n-ok: a product name */ 'Claude Code'}
           class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm"
         />
       </label>
-      <label class="block text-xs text-(--text-secondary) md:col-span-2">Homepage
+      <label class="block text-xs text-(--text-secondary) md:col-span-2">{m.client_prof_homepage()}
         <input
           bind:value={draft.homepage}
           oninput={form.markDirty}
@@ -450,61 +452,61 @@
           class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm"
         />
       </label>
-      <label class="block text-xs text-(--text-secondary) md:col-span-2">Launch command (optional)
+      <label class="block text-xs text-(--text-secondary) md:col-span-2">{m.client_prof_launch()}
         <input
           bind:value={draft.launch_command}
           oninput={form.markDirty}
-          placeholder="goose"
+                    placeholder={/* i18n-ok: a command */ 'goose'}
           class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm font-mono"
         />
-        <span class="block mt-1 opacity-70">What the CLI tells the user to run once provisioned. Leave blank for a GUI client — they are told to restart it instead.</span>
+        <span class="block mt-1 opacity-70">{m.client_prof_launch_help()}</span>
       </label>
       <label class="inline-flex items-center gap-2 text-xs text-(--text-secondary)">
         <input type="checkbox" bind:checked={draft.supports_llm} onchange={form.markDirty} class="rounded-sm border-(--border) bg-(--bg-primary) text-(--accent) focus:ring-(--accent)" />
-        Supports LLM
+        {m.client_prof_supports_llm()}
       </label>
       <label class="inline-flex items-center gap-2 text-xs text-(--text-secondary)">
         <input type="checkbox" bind:checked={draft.supports_mcp} onchange={form.markDirty} class="rounded-sm border-(--border) bg-(--bg-primary) text-(--accent) focus:ring-(--accent)" />
-        Supports MCP
+        {m.client_prof_supports_mcp()}
       </label>
     </div>
 
     <div class="flex items-center justify-between mb-2">
-      <span class="text-xs font-semibold text-(--text-primary) uppercase tracking-wider">Templates ({draft.templates.length})</span>
-      <button onclick={addTemplate} class="text-xs text-(--accent) hover:underline">+ Add template</button>
+      <span class="text-xs font-semibold text-(--text-primary) uppercase tracking-wider">{m.client_prof_templates_heading({ count: draft.templates.length })}</span>
+      <button onclick={addTemplate} class="text-xs text-(--accent) hover:underline">{m.client_prof_add_template()}</button>
     </div>
 
     <div class="space-y-3">
       {#each draft.templates as t, i (i)}
         <div class="rounded-lg border border-(--border) bg-(--bg-secondary) p-3 space-y-2">
           <div class="flex items-center justify-between">
-            <span class="text-xs text-(--text-tertiary)">Template {i + 1}</span>
+            <span class="text-xs text-(--text-tertiary)">{m.client_tpl_number({ n: i + 1 })}</span>
             {#if draft.templates.length > 1}
-              <button onclick={() => removeTemplate(i)} class="text-xs text-(--error) hover:underline">Remove</button>
+              <button onclick={() => removeTemplate(i)} class="text-xs text-(--error) hover:underline">{m.common_remove()}</button>
             {/if}
           </div>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
-            <label class="block text-xs text-(--text-secondary)">Title
-              <input bind:value={t.title} oninput={form.markDirty} placeholder="Stable" class="w-full mt-1 px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
+            <label class="block text-xs text-(--text-secondary)">{m.client_tpl_title()}
+              <input bind:value={t.title} oninput={form.markDirty} placeholder={m.client_tpl_title_example()} class="w-full mt-1 px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
             </label>
-            <label class="block text-xs text-(--text-secondary)">Kind
+            <label class="block text-xs text-(--text-secondary)">{m.client_tpl_kind()}
               <SelectInput bind:value={t.kind} onchange={form.markDirty} class="mt-1">
                 {#each KINDS as k}
                   <option value={k}>{k}</option>
                 {/each}
               </SelectInput>
             </label>
-            <label class="block text-xs text-(--text-secondary)">Format
+            <label class="block text-xs text-(--text-secondary)">{m.client_tpl_format()}
               <SelectInput bind:value={t.format} onchange={form.markDirty} class="mt-1">
                 {#each FORMATS as f}
                   <option value={f}>{f}</option>
                 {/each}
               </SelectInput>
             </label>
-            <label class="block text-xs text-(--text-secondary)">Filename (optional)
+            <label class="block text-xs text-(--text-secondary)">{m.client_tpl_filename()}
               <input bind:value={t.filename} oninput={form.markDirty} placeholder=".opencode.json" class="w-full mt-1 px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm font-mono" />
             </label>
-            <label class="block text-xs text-(--text-secondary)">Protocol (optional)
+            <label class="block text-xs text-(--text-secondary)">{m.client_tpl_protocol()}
               <SelectInput bind:value={t.protocol} onchange={form.markDirty} class="mt-1">
                 <option value={null}>—</option>
                 {#each API_FORMATS as p}
@@ -512,36 +514,36 @@
                 {/each}
               </SelectInput>
             </label>
-            <label class="block text-xs text-(--text-secondary)">Route tag (optional)
-              <input bind:value={t.route_tag} oninput={form.markDirty} placeholder="claude-code" class="w-full mt-1 px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
+            <label class="block text-xs text-(--text-secondary)">{m.client_tpl_route_tag()}
+              <input bind:value={t.route_tag} oninput={form.markDirty} placeholder={/* i18n-ok: an example tag */ 'claude-code'} class="w-full mt-1 px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
             </label>
-            <label class="block text-xs text-(--text-secondary)">Project-local filename (optional)
+            <label class="block text-xs text-(--text-secondary)">{m.client_tpl_project_filename()}
               <input bind:value={t.project_filename} oninput={form.markDirty} placeholder=".claude/settings.json" class="w-full mt-1 px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm font-mono" />
             </label>
             {#if t.kind === 'mcp' || t.kind === 'combined'}
-              <label class="block text-xs text-(--text-secondary)">MCP auth mode
+              <label class="block text-xs text-(--text-secondary)">{m.client_tpl_mcp_auth()}
                 <SelectInput bind:value={t.mcp_auth_mode} onchange={form.markDirty} class="mt-1">
-                  {#each MCP_AUTH_MODES as m}
-                    <option value={m}>{m}</option>
+                    {#each MCP_AUTH_MODES as mode}
+                    <option value={mode}>{mode}</option>
                   {/each}
                 </SelectInput>
               </label>
             {/if}
             {#if t.kind !== 'mcp'}
-              <label class="block text-xs text-(--text-secondary)">Key delivery
+              <label class="block text-xs text-(--text-secondary)">{m.client_tpl_key_delivery()}
                 <SelectInput bind:value={t.key_delivery} onchange={form.markDirty} class="mt-1">
                   {#each KEY_DELIVERY as k}
                     <option value={k}>{k}</option>
                   {/each}
                 </SelectInput>
                 <span class="block mt-1 opacity-70">
-                  <strong>config</strong> — the key must appear in this template or one of its companions (a template with no file name may instead rely on an LLM-bearing sibling).
-                  <strong>environment</strong> — the tool reads it from a shell variable and loads no file we can write; the portal shows the key itself instead.
+                  <RichText text={m.client_tpl_key_delivery_config()} />
+                  <RichText text={m.client_tpl_key_delivery_env()} />
                 </span>
               </label>
             {/if}
             {#if t.kind === 'mcp' || t.kind === 'combined'}
-              <label class="block text-xs text-(--text-secondary)">Local MCP servers
+              <label class="block text-xs text-(--text-secondary)">{m.client_tpl_local()}
                 <SelectInput
                   value={t.local_mcp ?? 'none'}
                   onchange={(e) => setLocalMcp(t, e.currentTarget.value)}
@@ -552,19 +554,16 @@
                   {/each}
                 </SelectInput>
                 <span class="block mt-1 opacity-70">
-                  A template that writes one branches on <code>{'{{#if local}}'}</code> inside
-                  <code>{'{{#each mcp_servers}}'}</code>. Local items come after the gateway ones; each
-                  carries <code>local</code> (true), <code>slug</code>, <code>name</code>,
-                  <code>command</code>, <code>args</code> (each <code>{'{{value}}'}</code>) and
-                  <code>env</code> (each <code>{'{{name}}'}</code> / <code>{'{{value}}'}</code>).
-                  In a YAML template write the command, each argument and each value with
-                  <code>{'{{quoted value}}'}</code>, so <code>8080</code> or <code>true</code> stays text.
+                  <RichText
+                    text={m.client_tpl_local_help({ if_local: '{{#if local}}', each_server: '{{#each mcp_servers}}', value: '{{value}}', name: '{{name}}', quoted: '{{quoted value}}' })}
+                    codeClass=""
+                  />
                   {#if (t.local_mcp ?? 'none') === 'none'}
-                    A template with "Not written" is rendered with no local item.
+                    {m.client_tpl_local_none_help()}
                   {/if}
                 </span>
               </label>
-              <label class="block text-xs text-(--text-secondary)">MCP servers turned off
+              <label class="block text-xs text-(--text-secondary)">{m.client_tpl_off()}
                 <SelectInput
                   value={t.mcp_disabled ?? 'none'}
                   onchange={(e) => setMcpDisabled(t, e.currentTarget.value)}
@@ -575,10 +574,7 @@
                   {/each}
                 </SelectInput>
                 <span class="block mt-1 opacity-70">
-                  Each <code>{'{{#each mcp_servers}}'}</code> item carries <code>enabled</code>; a
-                  template that writes a server off branches on <code>{'{{#unless enabled}}'}</code>
-                  and declares where the state goes. Saving refuses a template whose declaration and
-                  body disagree.
+                  <RichText text={m.client_tpl_off_help({ each_server: '{{#each mcp_servers}}', unless: '{{#unless enabled}}' })} codeClass="" />
                 </span>
               </label>
             {/if}
@@ -591,45 +587,37 @@
               data-testid="template-usable-as-tool"
               class="mt-0.5 rounded-sm border-(--border) bg-(--bg-primary) text-(--accent) focus:ring-(--accent)" />
             <span>
-              Usable as a tool by the workspace's other clients
+              {m.client_tpl_as_tool()}
               <span class="block mt-1 opacity-70">
-                When on, a developer running another client in the sandbox (<code>ssai run</code>) lets its
-                agent run this one as a tool: the sandbox gives the agent this client's provisioned config,
-                so the gateway key in it is readable by that agent.
+                <RichText text={m.client_tpl_as_tool_help()} codeClass="" />
               </span>
             </span>
           </label>
-          <label class="block text-xs text-(--text-secondary)">Instructions (rendered above the snippet)
+          <label class="block text-xs text-(--text-secondary)">{m.client_tpl_instructions()}
             <textarea bind:value={t.instructions} oninput={form.markDirty} rows="2" class="w-full mt-1 px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm"></textarea>
           </label>
-          <label class="block text-xs text-(--text-secondary)">Body
+          <label class="block text-xs text-(--text-secondary)">{m.client_tpl_body()}
             <textarea bind:value={t.body} oninput={form.markDirty} rows="8" spellcheck="false" class="w-full mt-1 px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm font-mono"></textarea>
           </label>
 
           <div class="flex items-center justify-between pt-1">
-            <span class="text-xs text-(--text-secondary)">Companion files ({(t.companions ?? []).length})</span>
-            <button onclick={() => addCompanion(i)} class="text-xs text-(--accent) hover:underline">+ Add companion</button>
+            <span class="text-xs text-(--text-secondary)">{m.client_tpl_companions({ count: (t.companions ?? []).length })}</span>
+            <button onclick={() => addCompanion(i)} class="text-xs text-(--accent) hover:underline">{m.client_tpl_add_companion()}</button>
           </div>
           <p class="text-[10px] text-(--text-tertiary)">
-            Part of the config the template's own file cannot carry — a secrets file, an auto-loaded
-            <code>.env</code>, the file a tool reads its MCP servers from — or, with no path at all, a step
-            the user runs (a command adding the tool's MCP servers), shown and never written. It is part of
-            the config, not an extra: without it the user gets a config with the key or the servers nowhere
-            in it. In a project a file goes to its project path, relative to the project root, or else to its
-            <code>~/</code> path under the project root; one with only a project path exists only in a
-            project. A JSON, YAML or TOML file, or a step, that renders empty is left out.
+            <RichText text={m.client_tpl_companions_help()} codeClass="" />
           </p>
           {#each t.companions ?? [] as c, j (j)}
             <div class="rounded-lg border border-(--border) bg-(--bg-primary) p-3 space-y-2">
               <div class="flex items-center justify-between">
-                <span class="text-xs text-(--text-tertiary)">Companion {j + 1}</span>
-                <button onclick={() => removeCompanion(i, j)} class="text-xs text-(--error) hover:underline">Remove</button>
+                <span class="text-xs text-(--text-tertiary)">{m.client_tpl_companion_number({ n: j + 1 })}</span>
+                <button onclick={() => removeCompanion(i, j)} class="text-xs text-(--error) hover:underline">{m.common_remove()}</button>
               </div>
               <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
-                <label class="block text-xs text-(--text-secondary)">Path (optional)
+                <label class="block text-xs text-(--text-secondary)">{m.client_tpl_path()}
                   <input bind:value={() => c.path ?? '', (v) => (c.path = v || null)} oninput={form.markDirty} placeholder="~/.config/tool/secrets.yaml" class="w-full mt-1 px-3 py-1.5 bg-(--bg-secondary) border border-(--border) rounded-lg text-(--text-primary) text-sm font-mono" />
                 </label>
-                <label class="block text-xs text-(--text-secondary)">Project path (optional)
+                <label class="block text-xs text-(--text-secondary)">{m.client_tpl_project_path()}
                   <input
                     bind:value={() => c.project_path ?? '', (v) => (c.project_path = v || null)}
                     oninput={form.markDirty}
@@ -637,25 +625,24 @@
                     class="w-full mt-1 px-3 py-1.5 bg-(--bg-secondary) border border-(--border) rounded-lg text-(--text-primary) text-sm font-mono"
                   />
                 </label>
-                <label class="block text-xs text-(--text-secondary)">Format
+                <label class="block text-xs text-(--text-secondary)">{m.client_tpl_format()}
                   <SelectInput bind:value={c.format} onchange={form.markDirty} class="mt-1">
                     {#each FORMATS as f}
                       <option value={f}>{f}</option>
                     {/each}
                   </SelectInput>
                 </label>
-                <label class="block text-xs text-(--text-secondary) md:col-span-2">Title
-                  <input bind:value={c.title} oninput={form.markDirty} placeholder="Goose · secrets.yaml" class="w-full mt-1 px-3 py-1.5 bg-(--bg-secondary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
+                <label class="block text-xs text-(--text-secondary) md:col-span-2">{m.client_tpl_title()}
+                  <input bind:value={c.title} oninput={form.markDirty} placeholder={/* i18n-ok: a product name and a file */ 'Goose · secrets.yaml'} class="w-full mt-1 px-3 py-1.5 bg-(--bg-secondary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
                 </label>
               </div>
-              <label class="block text-xs text-(--text-secondary)">Instructions
+              <label class="block text-xs text-(--text-secondary)">{m.client_tpl_companion_instructions()}
                 <textarea bind:value={c.instructions} oninput={form.markDirty} rows="2" class="w-full mt-1 px-3 py-1.5 bg-(--bg-secondary) border border-(--border) rounded-lg text-(--text-primary) text-sm"></textarea>
               </label>
-              <label class="block text-xs text-(--text-secondary)">Body
+              <label class="block text-xs text-(--text-secondary)">{m.client_tpl_body()}
                 <textarea bind:value={c.body} oninput={form.markDirty} rows="4" spellcheck="false" class="w-full mt-1 px-3 py-1.5 bg-(--bg-secondary) border border-(--border) rounded-lg text-(--text-primary) text-sm font-mono"></textarea>
                 <span class="block mt-1 opacity-70">
-                  Splice values into bare positions — <code>{'KEY: {{api_key}}'}</code> in YAML, not
-                  <code>{'KEY: "{{api_key}}"'}</code>. The renderer quotes and escapes for the declared format.
+                  <RichText text={m.client_tpl_splice_help({ bare: 'KEY: {{api_key}}', quoted: 'KEY: "{{api_key}}"' })} codeClass="" />
                 </span>
               </label>
             </div>
@@ -666,10 +653,11 @@
 
     <div class="mt-4 rounded-lg border border-(--border) bg-(--bg-secondary)">
       <button
+                aria-expanded={showPlaceholders}
         onclick={() => (showPlaceholders = !showPlaceholders)}
         class="w-full flex items-center justify-between px-3 py-2 text-xs text-(--text-secondary) hover:text-(--text-primary)"
       >
-        <span>Available placeholders ({placeholders.length})</span>
+        <span>{m.client_prof_placeholders({ count: placeholders.length })}</span>
         <span>{showPlaceholders ? '−' : '+'}</span>
       </button>
       {#if showPlaceholders}
@@ -690,7 +678,7 @@
 
     {#if preview}
       <div class="mt-4 space-y-3">
-        <span class="block text-xs font-semibold text-(--text-primary) uppercase tracking-wider">Preview</span>
+        <span class="block text-xs font-semibold text-(--text-primary) uppercase tracking-wider">{m.client_prof_preview()}</span>
         {#each preview.templates as pt, pi (pi)}
           <div class="rounded-lg border border-(--border) bg-(--bg-secondary) p-3 space-y-2">
             <div class="text-xs text-(--text-secondary)">
@@ -712,31 +700,31 @@
       <button
         onclick={() => (isEdit ? cancelEdit() : cancelAdd())}
         class="px-4 py-1.5 bg-(--bg-secondary) border border-(--border) rounded-lg text-(--text-primary) text-xs font-medium"
-      >Cancel</button>
+      >{m.common_cancel()}</button>
       <button
         onclick={runPreview}
         disabled={previewing}
         class="px-4 py-1.5 bg-(--bg-secondary) border border-(--border) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50"
-        title="Render the draft against the same placeholders save-time validation uses"
-      >{previewing ? 'Rendering…' : 'Preview'}</button>
+        title={m.client_prof_preview_hint()}
+      >{previewing ? m.client_prof_rendering() : m.client_prof_preview()}</button>
       <button
         onclick={save}
         disabled={saving}
         class="px-4 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50"
-      >{saving ? 'Saving…' : isEdit ? 'Save' : 'Create'}</button>
+      >{saving ? m.common_saving() : isEdit ? m.common_save() : m.common_create()}</button>
     </div>
   </div>
 {/snippet}
 
 <ConfirmDialog
   open={confirmDelete.open}
-  title="Delete profile?"
+  title={m.client_prof_delete_title()}
   message={confirmDelete.profile
     ? confirmDelete.profile.builtin
-      ? `Delete "${confirmDelete.profile.label}"? It is a built-in, so it is hidden rather than destroyed and startup sync will not bring it back. "Reset built-ins" restores it.`
-      : `Delete "${confirmDelete.profile.label}"? This profile was created here, so it is removed permanently.`
+      ? m.client_prof_delete_builtin({ name: confirmDelete.profile.label })
+      : m.client_prof_delete_custom({ name: confirmDelete.profile.label })
     : ''}
-  confirmLabel="Delete"
+  confirmLabel={m.common_delete()}
   destructive
   onconfirm={performDelete}
   oncancel={() => (confirmDelete = { open: false, profile: null })}
@@ -744,31 +732,31 @@
 
 <ConfirmDialog
   open={form.confirmOpen}
-  title="Discard changes?"
-  message="You have unsaved edits to this profile. Discard them?"
-  confirmLabel="Discard"
-  cancelLabel="Keep editing"
+  title={m.common_discard_title()}
+  message={m.client_prof_discard_body()}
+  confirmLabel={m.common_discard()}
+  cancelLabel={m.common_keep_editing()}
   destructive
   onconfirm={form.acceptDiscard}
   oncancel={form.rejectDiscard}
 />
 
-<Modal open={resetModalOpen} title="Reset built-ins" onclose={() => (resetModalOpen = false)}>
+<Modal open={resetModalOpen} title={m.client_prof_reset_title()} onclose={() => (resetModalOpen = false)}>
   <div class="py-2 space-y-3 text-sm">
-    <p>Restore every built-in client profile from the shipped seed.</p>
+    <p>{m.client_prof_reset_intro()}</p>
     <ul class="list-disc pl-5 text-(--text-secondary) space-y-1 text-xs">
-      <li>Profiles you created here are preserved — unless one uses the same name as a built-in, which the shipped version replaces.</li>
-      <li>Any edits you have made to a built-in profile will be overwritten with the shipped version.</li>
-      <li>Any built-in profiles you previously deleted will reappear — this is the only way to bring one back.</li>
+      <li>{m.client_prof_reset_kept()}</li>
+      <li>{m.client_prof_reset_edits()}</li>
+      <li>{m.client_prof_reset_deleted()}</li>
     </ul>
   </div>
   {#snippet footer()}
     <div class="flex items-center justify-end gap-2">
       <button type="button" onclick={() => (resetModalOpen = false)}
-        class="px-4 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors">Cancel</button>
+        class="px-4 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors">{m.common_cancel()}</button>
       <button type="button" onclick={runReset} disabled={resetRunning}
         class="px-4 py-2 bg-(--error)/90 text-(--error-fg) text-sm rounded-lg hover:bg-(--error) disabled:opacity-50 transition-colors">
-        {resetRunning ? 'Resetting…' : 'Reset built-ins'}
+        {resetRunning ? m.client_prof_resetting() : m.client_prof_reset_title()}
       </button>
     </div>
   {/snippet}

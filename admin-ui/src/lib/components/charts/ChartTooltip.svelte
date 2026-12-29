@@ -1,6 +1,7 @@
 <script lang="ts">
   // One bucket in figures: its time, then every series by name. A stack reads
   // from the top down, as it is drawn.
+  import { m } from '#lib/paraglide/messages.js';
   import { reading, type ChartRow, type ChartSeries } from '#lib/chartSeries.js';
 
   let {
@@ -30,7 +31,7 @@
   data-chart-tooltip
 >
   <p class="text-[11px] text-(--text-secondary) mb-1.5 whitespace-nowrap">
-    {formatX(row.timestamp)}{#if partial}<span class="text-(--text-tertiary)"> · so far</span>{/if}
+    {formatX(row.timestamp)}{#if partial}<span class="text-(--text-tertiary)">{` · ${m.chart_so_far()}`}</span>{/if}
   </p>
   {#each lines as s (s.key)}
     {const v = $derived(reading(row, s.key))}

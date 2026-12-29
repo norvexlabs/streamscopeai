@@ -13,7 +13,7 @@
   import { portalApi } from '#lib/portal-client.js';
   import { isSelfScoped, portalWorkspace, sessionHref, workspaceQuery } from '#lib/selfScoped.js';
   import { pageHidden } from '#lib/portalPages.svelte.js';
-  import { formatTokens, formatBytes, formatPrice, formatCount, formatDuration, appName } from '#lib/formatters.js';
+  import { formatTokens, formatBytes, formatPrice, formatCount, formatDuration, formatNumber, localMark, withUnit, appName } from '#lib/formatters.js';
   import { rateUnitLabel } from '#lib/rates.js';
   import { type InjectionBlock } from '#lib/diff-utils.js';
   import ExportRequestButton from '#lib/components/export/ExportRequestButton.svelte';
@@ -81,6 +81,14 @@
     row.qos_class_id ? (qosClassNames?.get(row.qos_class_id) ?? null) : null,
   );
 
+  /** What named the client of a request; a way this console does not know keeps its code. */
+  const DETECTED_BY = new Map<string, () => string>([
+    ['header', () => 'X-App-Id'],
+    ['referer', () => 'Referer'],
+    ['user_agent', m.audit_detail_user_agent],
+    ['system_prompt', m.audit_detail_diff_title_system_prompt],
+  ]);
+
   // Why a limit refused the request, from the typed bucket — never the prose.
   const REFUSED_BY: Record<LimitBucket, () => string> = {
     organisation: m.audit_detail_limit_organisation,
@@ -138,7 +146,7 @@
   const converted = $derived(row.source_currency !== row.cost_currency);
   // Six significant digits, trailing zeros trimmed — enough to reproduce the
   // conversion by hand without printing a float's full binary tail.
-  const fxRateLabel = $derived(String(Number(row.fx_rate.toPrecision(6))));
+  const fxRateLabel = $derived(localMark(String(Number(row.fx_rate.toPrecision(6)))));
 
   const badgesShown = $derived(detailBadges(row, { listed: !!found, turn: row.kind === 'llm' }));
 
@@ -246,7 +254,7 @@
       </DetailField>
     {/if}
     {#if row.detection_method}
-      <DetailField label={m.audit_detail_detection()} value={row.detection_method} />
+      <DetailField label={m.audit_detail_detection()} value={DETECTED_BY.get(row.detection_method)?.() ?? row.detection_method} />
     {/if}
     <!-- Forwarded end-client identity (Inline AI traffic): the gateway-relayed end
          user takes the identity slot with the internal (inline-AI) account it
@@ -299,7 +307,7 @@
           <DetailField label={m.audit_detail_file_type()} value={req_blob.media_type} />
         {/if}
         {#if mcall.output_units}
-          <DetailField label={m.audit_detail_output_units()} value={String(mcall.output_units)} />
+          <DetailField label={m.audit_detail_output_units()} value={formatNumber(mcall.output_units)} />
         {/if}
       </div>
 
@@ -463,7 +471,7 @@
         class="inline-flex items-center gap-1.5 px-3 py-1.5 border border-(--accent) rounded-lg text-xs font-medium text-(--accent) hover:bg-(--accent)/10 transition-colors"
         onclick={(e) => e.stopPropagation()}
       >
-        {row.kind === 'decision' && row.askers.some((a) => a.by === 'expert') ? 'Session of the expert agent' : m.audit_detail_view_session()}
+        {row.kind === 'decision' && row.askers.some((a) => a.by === 'expert') ? m.audit_detail_expert_session() : m.audit_detail_view_session()}
       </a>
   </div>
   {/if}
@@ -584,6 +592,7 @@
                 {const isModified = $derived(vMode === 'effective' && (sysBlocks.length > 0 || !!injectedSP))}
                 <div class="rounded-lg px-3 py-2 border-l-2" style="background: {isModified ? 'var(--tag-teal-bg)' : 'var(--tag-violet-bg)'}; border-color: {tagMarkColor(isModified ? 'teal' : 'violet')}">
                   <div class="flex items-center gap-2">
+                    <!-- i18n-ok: the role on the wire -->
                     <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: {isModified ? 'var(--tag-teal-text)' : 'var(--tag-violet-text)'}">system</span>
                     {#if isModified}
                       <span class="px-1.5 py-0.5 text-[9px] font-semibold rounded-sm bg-(--tag-teal-bg) text-(--tag-teal-text) border border-(--success-border)">{m.audit_detail_modified()}</span>
@@ -662,6 +671,7 @@
               {:else if ev.type === 'media'}
                 <div class="rounded-lg px-3 py-2 border-l-2" style="background: var(--tag-violet-bg); border-color: {tagMarkColor('violet')}">
                   <div class="flex items-center gap-2">
+                    <!-- i18n-ok: the block's type on the wire -->
                     <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tag-violet-text)">{ev.content_type ?? 'media'}</span>
                     <span class="text-[10px] text-(--text-secondary)">{ev.role}</span>
                     {#if ev.media_type}
@@ -685,7 +695,7 @@
                 {const tcLabel = $derived(ev.kind === 'policy_modified' ? m.audit_detail_tools_changed_policy() : m.audit_detail_tools_changed_turns())}
                 <div class="rounded-lg px-3 py-2 border-l-2 border-(--accent) bg-(--accent)/10">
                   <div class="flex items-center gap-2">
-                    <span class="text-[10px] font-semibold uppercase tracking-wider text-(--accent)">tools changed</span>
+                    <span class="text-[10px] font-semibold uppercase tracking-wider text-(--accent)">{m.audit_detail_tools_changed()}</span>
                     <span class="text-xs text-(--text-primary)">{tcLabel}</span>
                   </div>
                   {#if ev.previous_hash || ev.current_hash}
@@ -761,7 +771,7 @@
                         <p class="text-(--text-secondary)">{m.audit_detail_status_label()} <span class="text-(--text-primary)">{mcall.job.status}</span></p>
                       </div>
                     {:else if mcat === 'embedding'}
-                      <p class="text-xs text-(--success) mt-1">{m.audit_detail_embedding_vectors({ count: mcall?.output_units ?? 1 })}</p>
+                      <p class="text-xs text-(--success) mt-1">{(mcall?.output_units ?? 1) === 1 ? m.count_vectors_one() : m.count_vectors_other({ count: formatNumber(mcall?.output_units) })}</p>
                     {:else if !moutput}
                       <p class="text-[10px] text-(--text-secondary) mt-1 italic">{m.audit_detail_processing()}</p>
                     {/if}
@@ -779,7 +789,7 @@
           <!-- Response (only if not already in events) -->
           {#if trace.response_content && !responseInEvents(trace) && !trace.media_meta}
             <div class="rounded-lg px-3 py-2 border-l-2" style="background: var(--tag-teal-bg); border-color: {tagMarkColor('teal')}">
-              <span class="text-[10px] font-semibold uppercase tracking-wider text-(--tag-teal-text)">response</span>
+              <span class="text-[10px] font-semibold uppercase tracking-wider text-(--tag-teal-text)">{m.audit_detail_response()}</span>
               <pre class="text-xs font-mono text-(--text-primary) whitespace-pre-wrap mt-1">{trace.response_content}</pre>
             </div>
           {/if}
@@ -796,7 +806,7 @@
                   <span class="text-[10px] font-mono text-(--text-secondary)">{mm.model_used}</span>
                 {/if}
                 {#if mm.provider}
-                  <span class="text-[10px] text-(--text-secondary)">via {mm.provider}</span>
+                  <span class="text-[10px] text-(--text-secondary)">{m.audit_detail_via({ provider: mm.provider })}</span>
                 {/if}
               </div>
               <div class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
@@ -805,7 +815,7 @@
                 {#if mm_req_blob?.size_bytes}<div class="text-(--text-secondary)">{m.audit_detail_file_size()}</div><div class="font-mono text-(--text-primary)">{formatBytes(mm_req_blob.size_bytes)}</div>{/if}
                 {#if mm_call?.output_units}<div class="text-(--text-secondary)">{m.audit_detail_output_units()}</div><div class="font-mono text-(--text-primary)">{mm_call.output_units}</div>{/if}
                 {#if mm.spend?.amount}<div class="text-(--text-secondary)">{m.audit_detail_cost()}</div><div class="font-mono text-(--text-primary)">{formatPrice(mm.spend.amount, mm.spend.currency)}</div>{/if}
-                {#if mm.latency_ms}<div class="text-(--text-secondary)">{m.audit_detail_latency()}</div><div class="font-mono text-(--text-primary)">{mm.latency_ms}ms</div>{/if}
+                {#if mm.latency_ms}<div class="text-(--text-secondary)">{m.audit_detail_latency()}</div><div class="font-mono text-(--text-primary)">{withUnit(mm.latency_ms, 'ms')}</div>{/if}
               </div>
               {#if mm_call?.params && Object.keys(mm_call.params).length > 0}
                 <div>

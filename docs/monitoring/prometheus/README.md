@@ -1,26 +1,23 @@
 # Prometheus rules
 
-`rules.yaml` holds recording rules and alerts for the metrics the gateway and the admin API publish
-on their metrics listener. Every alert has a `severity` (`critical` pages, `warning` opens a ticket)
-and a `runbook_url`: a section of the Operator Guide (§ E, *Monitoring — Prometheus metrics*).
+`rules.yaml` has the alerts for the gateway and the admin API, and the recording rules they need.
 
-- **Objectives** (`streamscope-slo-recording`, `streamscope-slo`): the gateway's own server errors
-  (at most 0.1 % of the requests it ends: `request_outcomes_total{origin="gateway",class="5xx"}`)
-  and its overhead (99 % of requests at most 65.5 ms in the gateway). Each is watched by the
-  multi-window, multi-burn-rate alerts of the SRE workbook: 14.4× over 1 h and 5 min, 6× over 6 h
-  and 30 min (critical), 1× over 3 days and 6 h (warning).
-- **Gateway** (`streamscope-gateway`) and **control plane** (`streamscope-control-plane`):
-  symptoms — audit records lost, the audit buffer near its ceiling or not draining, stale
-  configuration, open breakers, capacity refusals, quiet engines, full MCP session maps, web fetches
-  refused for memory, a degraded admin API, server errors, database connection waits, audit shares
-  refused, gateways behind on configuration, a stalled background worker, memory near the limit,
-  restarts, and services absent from the scrape.
-- **PostgreSQL** (`streamscope-postgres-cloudnativepg`, `streamscope-postgres-exporter`): read the
-  metrics of CloudNativePG's exporter (`cnpg_*`) or the community `postgres_exporter` (`pg_*`);
-  each group stays silent without its exporter.
+Each alert has:
 
-The expressions group by `job` and `instance` and assume each service is scraped as a job of its
-own, every replica as its own target.
+- a `severity`: `critical` means "act now", `warning` means "look today";
+- a `runbook_url`: the section of the Operator Guide that says what to check and what to do;
+- a `panel`: the title of the dashboard panel that shows the problem, if there is one.
+
+| Group | What it watches |
+|---|---|
+| `streamscope-slo` | the gateway's own errors (at most 0.1 % of requests) and the delay it adds (99 % of requests at most 65.5 ms). An alert fires when the errors come too fast for this objective: over one hour, six hours or three days |
+| `streamscope-gateway` | providers that fail, capacity, limits, lost or late audit records, configuration, the guardrail |
+| `streamscope-control-plane` | the admin API, its database connections, refused audit records, background jobs, notifications, exports, sign-ins |
+| `streamscope-processes` | memory near its limit, restarts, a service that does not answer |
+| `streamscope-postgres-cloudnativepg`, `streamscope-postgres-exporter` | PostgreSQL, from the metrics of CloudNativePG (`cnpg_*`) or of `postgres_exporter` (`pg_*`). A group is silent when you do not have its exporter |
+
+An alert on a share of requests (for example "10 % of the calls failed") also needs at least 5
+failures. One failed request at night does not wake anybody.
 
 ## Load the rules
 
@@ -30,33 +27,32 @@ rule_files:
   - /etc/prometheus/streamscope/rules.yaml
 ```
 
-On Kubernetes with the Prometheus Operator, the chart renders the same rules as a `PrometheusRule`
-(`metrics.prometheusRule.enabled: true`, with the labels your Prometheus selects rules by in
-`metrics.prometheusRule.labels`).
+Scrape each service as a job of its own, and each replica as a target of its own.
 
-The objectives are fixed in the file; to change one, copy it and edit the expressions. A background
-worker is held to the wait its own loop reports (`streamscope_admin_worker_interval_seconds`), so a
-changed setting needs no edit.
+On Kubernetes with the Prometheus Operator, the chart renders the same rules as a `PrometheusRule`:
+set `metrics.prometheusRule.enabled: true`, and in `metrics.prometheusRule.labels` the labels that
+your Prometheus selects rules by.
+
+To change a limit, copy the file and edit the copy.
 
 ## Test the rules
 
-`tests.yaml` holds `promtool` unit tests: each alert fires on one input and stays silent on
-another. Run them with the Prometheus image's own `promtool`:
+In `tests.yaml`, each alert fires on one input and stays silent on another:
 
 ```sh
 docker run --rm -v "$PWD":/w -w /w --entrypoint promtool prom/prometheus:v3.16.0 check rules rules.yaml
 docker run --rm -v "$PWD":/w -w /w --entrypoint promtool prom/prometheus:v3.16.0 test rules tests.yaml
 ```
 
-## Regenerating
+## Change the rules
 
-`rules.yaml` is generated from the metric catalog (`../metrics.json`); do not edit it by hand. From
-the repository root:
+Do not edit `rules.yaml`. The limits that an alert shares with a tile of the dashboard are in
+[`../panels.py`](../panels.py); the alerts are in `generate.py`. From the repository root:
 
 ```sh
-python3 -I docs/monitoring/prometheus/generate.py          # rewrite rules.yaml and the chart's copy
-python3 -I docs/monitoring/prometheus/generate.py --check  # exit 1 if either is out of date
+python3 -I docs/monitoring/prometheus/generate.py          # write rules.yaml and the chart's copy
+python3 -I docs/monitoring/prometheus/generate.py --check  # exit 1 if one is out of date
 ```
 
-The generator refuses an expression that reads a series, a label or a label value the catalog does
-not declare, and a runbook link to no section of the Operator Guide.
+The generator refuses an expression that reads a metric, a label or a label value that the
+[metric catalog](../metrics.json) does not have, and a runbook that the Operator Guide does not have.

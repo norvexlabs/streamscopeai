@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { callLink, drillLink } from '#lib/drillLinks.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
-  import { formatCount, formatDuration } from '#lib/formatters.js';
+  import { formatCount, formatDecimal, formatDuration, formatPercent } from '#lib/formatters.js';
   import { consoleScope, currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { latencyCard, reliabilityCard } from '#lib/cardPresets.js';
   import { periodChange, type PeriodChange } from '#lib/periodChange.js';
@@ -141,33 +142,35 @@
     change?: PeriodChange | null;
   }>>([
     {
-      label: 'Calls',
-      period: `${consoleScope.periodDays}d`,
+      label: m.common_calls(),
+      period: m.period_days({ days: consoleScope.periodDays }),
       value: summary ? formatCount(summary.calls) : '–',
       subtitle: summary && summary.calls > 0
-        ? `${formatCount(summary.unique_users)} ${summary.unique_users === 1 ? 'user' : 'users'}`
+        ? summary.unique_users === 1
+          ? m.mcp_dash_users_one()
+          : m.mcp_dash_users_other({ count: formatCount(summary.unique_users) })
         : undefined,
       change: periodChange(summary?.calls, before?.calls),
       icon: 'requests',
       trendValue: summary?.calls,
     },
     {
-      label: 'Sessions',
-      period: `${consoleScope.periodDays}d`,
+      label: m.common_sessions(),
+      period: m.period_days({ days: consoleScope.periodDays }),
       value: summary ? formatCount(summary.sessions) : '–',
       subtitle: summary && summary.sessions > 0
-        ? `${(summary.calls / summary.sessions).toFixed(1)} calls/session avg`
+        ? m.mcp_dash_calls_per_session({ count: formatDecimal(summary.calls / summary.sessions, 1) })
         : undefined,
       change: periodChange(summary?.sessions, before?.sessions),
       icon: 'document',
       trendValue: summary?.sessions,
     },
     {
-      label: 'Tool calls',
-      period: `${consoleScope.periodDays}d`,
+      label: m.mcp_dash_tool_calls(),
+      period: m.period_days({ days: consoleScope.periodDays }),
       value: summary ? formatCount(summary.tool_calls) : '–',
       subtitle: summary && summary.calls > 0
-        ? `${((summary.tool_calls / summary.calls) * 100).toFixed(0)}% of calls`
+        ? m.mcp_dash_share_of_calls({ share: formatPercent((summary.tool_calls / summary.calls) * 100, 0) })
         : undefined,
       change: periodChange(summary?.tool_calls, before?.tool_calls),
       icon: 'wrench',
@@ -190,10 +193,10 @@
       previous: before && { requests: before.calls, errors: before.errors },
     }),
     {
-      label: 'Active sign-ins',
-      period: 'now',
+      label: m.mcp_dash_sign_ins(),
+      period: m.mcp_dash_now(),
       value: summary ? formatCount(summary.live_sign_ins) : '–',
-      subtitle: 'MCP sign-ins, all workspaces',
+      subtitle: m.mcp_dash_sign_ins_help(),
       icon: 'lock',
       trendValue: summary?.live_sign_ins,
     },
@@ -212,14 +215,14 @@
   );
 
   const CALL_SERIES: ChartSeries[] = [
-    { key: 'call_count', label: 'Calls', color: 'var(--chart-1)', mark: 'column' },
+    { key: 'call_count', label: m.common_calls(), color: 'var(--chart-1)', mark: 'column' },
   ];
   const LATENCY_SERIES: ChartSeries[] = [
     // The colour says whose time it is, the dash which percentile.
-    { key: 'gw_p95', label: 'Gateway P95', color: 'var(--chart-1)' },
-    { key: 'gw_p50', label: 'Gateway P50', color: 'var(--chart-1)', dashArray: '4 3' },
-    { key: 'up_p95', label: 'Upstream P95', color: 'var(--chart-8)' },
-    { key: 'up_p50', label: 'Upstream P50', color: 'var(--chart-8)', dashArray: '4 3' },
+    { key: 'gw_p95', label: m.mcp_dash_gw_p95(), color: 'var(--chart-1)' },
+    { key: 'gw_p50', label: m.mcp_dash_gw_p50(), color: 'var(--chart-1)', dashArray: '4 3' },
+    { key: 'up_p95', label: m.mcp_dash_up_p95(), color: 'var(--chart-8)' },
+    { key: 'up_p50', label: m.mcp_dash_up_p50(), color: 'var(--chart-8)', dashArray: '4 3' },
   ];
 </script>
 
@@ -227,16 +230,16 @@
 
 <!-- 6 metric cards via the shared MetricCard — same chrome, same trend chip,
      same sticky-loaded skeleton as every other dashboard. -->
-<MetricGrid class="mb-6">
+<MetricGrid class="mb-4">
   {#each metricCards as card (card.label)}
     <MetricCard {...card} {loading} />
   {/each}
 </MetricGrid>
 
 <!-- 2 timeseries charts -->
-<div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+<div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
   <TimeSeriesChart
-    title="Calls"
+    title={m.common_calls()}
     {loading}
     empty={summary != null && summary.calls === 0}
     rows={chartRows}
@@ -246,7 +249,7 @@
     bucketSecs={timeseries?.bucket_secs}
   />
   <TimeSeriesChart
-    title="Latency: gateway and upstream"
+    title={m.mcp_dash_latency()}
     {loading}
     empty={summary != null && summary.calls === 0}
     rows={chartRows}
@@ -260,9 +263,9 @@
 <!-- Who and what: one order for every list, errors on every row. -->
 <RankedLists sortOptions={CALL_SORTS} {sortBy} onSort={sortLists}>
   <BreakdownPanel
-    title="Top Tools"
+    title={m.mcp_dash_top_tools()}
     {loading}
-    emptyMessage="No tool calls in this period"
+    emptyMessage={m.mcp_dash_no_tools()}
     items={topTools?.items ?? []}
     period={consoleScope.periodDays}
     getKey={(item) => item.user_id ?? item.key}
@@ -276,11 +279,11 @@
     })}
   />
   <BreakdownPanel
-    title="Top Upstreams"
-    action="Configure"
+    title={m.mcp_dash_top_upstreams()}
+    action={m.mcp_upstreams_configure()}
     actionHref="/gateways/mcp?tab=upstream-servers"
     {loading}
-    emptyMessage="No upstream traffic"
+    emptyMessage={m.mcp_dash_no_upstreams()}
     items={topUpstreams?.items ?? []}
     period={consoleScope.periodDays}
     getKey={(item) => item.user_id ?? item.key}
@@ -294,11 +297,11 @@
     })}
   />
   <BreakdownPanel
-    title="Top Users"
-    action="Manage"
+    title={m.mcp_dash_top_users()}
+    action={m.portal_home_action_manage()}
     actionHref="/users"
     {loading}
-    emptyMessage="No user traffic"
+    emptyMessage={m.mcp_dash_no_users()}
     items={topUsers?.items ?? []}
     period={consoleScope.periodDays}
     getKey={(item) => item.user_id ?? item.key}
@@ -312,11 +315,11 @@
     })}
   />
   <BreakdownPanel
-    title="Top Endpoints"
-    action="Configure"
+    title={m.mcp_dash_top_endpoints()}
+    action={m.mcp_upstreams_configure()}
     actionHref="/gateways/mcp?tab=endpoints"
     {loading}
-    emptyMessage="No endpoint traffic"
+    emptyMessage={m.mcp_dash_no_endpoints()}
     items={topEndpoints?.items ?? []}
     period={consoleScope.periodDays}
     getKey={(item) => item.user_id ?? item.key}
@@ -330,9 +333,9 @@
     })}
   />
   <BreakdownPanel
-    title="Top Apps"
+    title={m.mcp_dash_top_apps()}
     {loading}
-    emptyMessage="No apps recorded"
+    emptyMessage={m.mcp_dash_no_apps()}
     items={topApps?.items ?? []}
     period={consoleScope.periodDays}
     getKey={(item) => item.user_id ?? item.key}
@@ -346,11 +349,11 @@
     })}
   />
   <BreakdownPanel
-    title="Methods"
-    action="View"
+    title={m.mcp_dash_methods()}
+    action={m.mcp_dash_view()}
     actionHref={drillLink(methodDist?.drill_down)}
     {loading}
-    emptyMessage="No traffic"
+    emptyMessage={m.mcp_dash_no_traffic()}
     items={methodDist?.items ?? []}
     period={consoleScope.periodDays}
     getKey={(item) => item.user_id ?? item.key}
@@ -364,9 +367,9 @@
     })}
   />
   <BreakdownPanel
-    title="Top Resources"
+    title={m.mcp_dash_top_resources()}
     {loading}
-    emptyMessage="No resources/read calls"
+    emptyMessage={m.mcp_dash_no_resources()}
     items={topResources?.items ?? []}
     period={consoleScope.periodDays}
     getKey={(item) => item.user_id ?? item.key}
@@ -380,9 +383,9 @@
     })}
   />
   <BreakdownPanel
-    title="Top Prompts"
+    title={m.mcp_dash_top_prompts()}
     {loading}
-    emptyMessage="No prompts/get calls"
+    emptyMessage={m.mcp_dash_no_prompts()}
     items={topPrompts?.items ?? []}
     period={consoleScope.periodDays}
     getKey={(item) => item.user_id ?? item.key}
@@ -396,20 +399,20 @@
     })}
   />
   <BreakdownPanel
-    title="Errors by Method"
-    subtitle="With the commonest error code of each"
+    title={m.mcp_dash_errors()}
+    subtitle={m.mcp_dash_errors_help()}
     {loading}
-    emptyMessage="No errors in this period"
+    emptyMessage={m.mcp_dash_no_errors()}
     items={errorsByMethod?.items ?? []}
     period={consoleScope.periodDays}
     getKey={(item) => item.method}
     getValue={(item) => item.error_count}
     getRow={(item) => ({
       label: item.method,
-      value: `${formatCount(item.error_count)} ${item.error_count === 1 ? 'error' : 'errors'}`,
+      value: item.error_count === 1 ? m.mcp_dash_errors_one() : m.mcp_dash_errors_other({ count: formatCount(item.error_count) }),
       valueColor: 'var(--error)',
       href: drillLink(item.drill_down),
-      meta: [{ text: item.top_error_code ? `code ${item.top_error_code}` : '' }],
+      meta: [{ text: item.top_error_code ? m.mcp_dash_error_code({ code: item.top_error_code }) : '' }],
       mono: true,
       barColor: 'var(--error)',
     })}

@@ -1,34 +1,29 @@
 <script lang="ts">
-  // The one layout for a row of dashboard stat cards (<MetricCard>,
-  // <AttentionCard>, <ProtocolCard>). Cards keep a fixed minimum width so
-  // their fixed typography never wraps; the set takes one row when it fits
-  // and otherwise the fewest balanced rows (`metricGridColumns`). Until the
-  // container is measured (SSR, first frame) a CSS auto-fill track stands in
-  // (empty tracks kept, like the MIN_TRACKS floor).
-  // Every row takes the tallest card's height, so a wrapped set stays uniform.
-  // A container too narrow for two regular cards side by side (a phone) turns
-  // compact: denser chrome and a smaller minimum, so two cards still share a
-  // row — and never more than two, so narrowing the screen never adds columns.
+  // The one layout for a set of dashboard figures (<MetricCard>, <ProtocolCard>):
+  // one card, a cell for each. Cells keep a minimum width so their fixed
+  // typography fits; the set takes one row when it fits and otherwise the fewest
+  // balanced rows (`metricGridColumns`). Until the container is measured (SSR,
+  // first frame) a CSS auto-fill track stands in. Every row takes the tallest
+  // cell's height. A container too narrow for two regular cells side by side (a
+  // phone) turns compact: smaller type and a smaller minimum, so two cells still
+  // share a row, and never more than two.
   import type { Snippet } from 'svelte';
   import { metricGridColumns } from '#lib/metricGrid.js';
   import { provideStatCompact } from '#lib/components/dashboard/statCard.js';
 
   let {
+    /** The tracks of a set whose cells are not equal, where it is wide enough;
+     *  elsewhere two a row, and a last one without a neighbour takes its row. */
+    columns,
     children,
     class: klass = '',
     ...rest
-  }: { children: Snippet; class?: string; [attr: `data-${string}`]: string } = $props();
+  }: { columns?: string; children: Snippet; class?: string; [attr: `data-${string}`]: string } = $props();
 
-  // Keep in sync with the card chrome in <StatCard>: the narrowest card
-  // that holds an 11-char value at text-2xl, and a ~20-char label (~15 beside
-  // a period badge).
-  const MIN_CARD_PX = 240;
-  const GAP_PX = 16;
-  // The same for the compact chrome (p-4, 28px icon tile, text-xl value).
+  // The narrowest cell that holds an 11-character value and a label of about 20.
+  const MIN_CARD_PX = 196;
   const COMPACT_MIN_CARD_PX = 150;
-  const COMPACT_GAP_PX = 12;
-  // A set of fewer than four cards stays quarter-width tiles, not a banner.
-  const MIN_TRACKS = 4;
+  const UNEVEN_MIN_PX = 4 * MIN_CARD_PX;
 
   let el = $state<HTMLDivElement | undefined>();
   let width = $state(0);
@@ -47,21 +42,20 @@
     return () => observer.disconnect();
   });
 
-  const compact = $derived(width > 0 && width < 2 * MIN_CARD_PX + GAP_PX);
+  const compact = $derived(width > 0 && width < 2 * MIN_CARD_PX);
   provideStatCompact(() => compact);
   const minPx = $derived(compact ? COMPACT_MIN_CARD_PX : MIN_CARD_PX);
-  const gapPx = $derived(compact ? COMPACT_GAP_PX : GAP_PX);
-  const cols = $derived(metricGridColumns(count, width, minPx, gapPx, MIN_TRACKS, compact ? 2 : Infinity));
+  const cols = $derived(metricGridColumns(count, width, minPx, compact ? 2 : Infinity));
+  const uneven = $derived(!!columns && width > 0 && width < UNEVEN_MIN_PX);
   const template = $derived(
-    cols > 0 ? `repeat(${cols}, minmax(0, 1fr))` : `repeat(auto-fill, minmax(min(${MIN_CARD_PX}px, 100%), 1fr))`,
+    uneven ? 'repeat(2, minmax(0, 1fr))' : columns ? columns : cols > 0 ? `repeat(${cols}, minmax(0, 1fr))` : `repeat(auto-fill, minmax(min(${MIN_CARD_PX}px, 100%), 1fr))`,
   );
 </script>
 
 <div
   bind:this={el}
   bind:clientWidth={width}
-  class="grid {klass}"
-  style:gap="{gapPx}px"
+  class="card overflow-hidden grid {uneven ? '[&>:last-child:nth-child(odd)]:col-span-full' : ''} {klass}"
   style:grid-template-columns={template}
   style:grid-auto-rows="1fr"
   data-metric-grid

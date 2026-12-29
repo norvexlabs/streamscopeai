@@ -14,6 +14,7 @@
     PortalKey,
   } from '#lib/api-types.js';
   import { untrack } from 'svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import { onRefresh } from '#lib/hooks.svelte.js';
   import { portalApi } from '#lib/portal-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
@@ -426,7 +427,7 @@
 </script>
 
 <div class="space-y-1 mb-6">
-  <h1 class="text-2xl font-bold text-(--text-primary)">{msg.portal_team_title()}</h1>
+  <h1 class="text-xl font-bold text-(--text-primary)">{msg.portal_team_title()}</h1>
   <p class="text-sm text-(--text-secondary)">
     {#if activeMembership}
       <span class="text-(--text-primary) font-medium">{activeMembership.name}</span> — {msg.portal_team_role_line({ role: activeMembership.role === 'manager' ? msg.portal_team_role_manager() : msg.portal_team_role_member() })}
@@ -555,7 +556,7 @@
                     {/if}
                   </div>
                   {#if keysLoading}
-                    <div class="py-4 text-center text-xs text-(--text-secondary)">{msg.portal_team_loading()}</div>
+                    <div class="p-4"><Skeleton variant="text" count={2} /></div>
                   {:else if memberKeys.length === 0}
                     <div class="py-4 text-center text-xs text-(--text-secondary)">{msg.portal_team_no_keys_yet()}</div>
                   {:else}

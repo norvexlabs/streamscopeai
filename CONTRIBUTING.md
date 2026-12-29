@@ -176,12 +176,14 @@ maintainers write the changelog entry and set the version when they release.
   label values and the metric of a well-known product it is modelled on — and rendered from that
   entry. No label names a tenant, user, key, model or server. Counters and histograms are cumulative
   from the process start.
-- A new or changed family regenerates `docs/monitoring/metrics.json`, then the Kibana dashboards
-  and alerting rules, the Prometheus rules, the Grafana dashboards and the Zabbix templates (each
-  folder of `docs/monitoring/` has its `generate.py`), and appears on the Kibana, Grafana and
-  Zabbix dashboards or says why not; the workspace tests fail otherwise. A state that needs a person gets
-  an alert, with a `promtool` test that fires and one that stays silent (`prometheus/tests.yaml`),
-  and a runbook section in the Operator Guide.
+- A family is served at `/metrics` only when an alert or the dashboard reads it. Any other is on
+  `/metrics/debug`, where its name may change.
+- The dashboard is one page that says what needs attention. Its panels are defined once, in
+  `docs/monitoring/panels.py`; a new or changed family or panel regenerates
+  `docs/monitoring/metrics.json`, then the Prometheus, Grafana, Kibana and Zabbix files (each folder
+  of `docs/monitoring/` has its `generate.py`). The workspace tests fail otherwise.
+- A state that needs a person gets an alert that names its panel, with a `promtool` test that fires
+  and one that stays silent (`prometheus/tests.yaml`), and a runbook section in the Operator Guide.
 
 **Rust**
 - Edition 2024. No `unwrap()`/`expect()` unless provably infallible; typed errors.
@@ -199,7 +201,9 @@ maintainers write the changelog entry and set the version when they release.
   annotated (`let x: T = $state(…)`). Icons come from the icon registry; colours from the design tokens.
 - Shared components, never a hand-made copy: errors, switches, dialogs, loading and empty states each have one. What a check found is always the one badge `SignalBadge`.
   A form shows no field until its stored values are read, and has its own Save; only a lone switch saves at once.
-- Portal text is translated (`admin-ui/messages/en.json` and `fr.json`, identical key sets).
+- Every text of the console and the portal is in English and in French, in the same change
+  (`admin-ui/messages/en.json` and `fr.json`), never written in a page. A word that is technical and
+  common in the domain (token, prompt, sandbox…) is not translated: `admin-ui/i18n/glossary.json` lists them.
 - Logic in `src/lib` that decides a path, an ordering, a currency or a state comes with a unit test
   beside it.
 

@@ -350,7 +350,7 @@ impl AuditSort {
             return Ok(());
         }
         if search_text(search).is_some() {
-            return Err(ApiError::bad_request("a sort by figure cannot be combined with a search term")
+            return Err(ApiError::bad_request("a search cannot be sorted by latency, cost or tokens: remove the search text, or sort by newest")
                 .code(super::ApiErrorCode::SortUnsupportedWithSearch));
         }
         let kind = kind.unwrap_or_default();
@@ -362,7 +362,7 @@ impl AuditSort {
         if served {
             super::check_figure_window(window.0, window.1)
         } else {
-            Err(ApiError::bad_request("this sort needs a kind that records its figure: latency any one kind, cost and tokens `llm`, `decision` or `model`")
+            Err(ApiError::bad_request("choose a kind for this sort: any one kind to sort by latency; `llm`, `decision` or `model` to sort by cost or tokens")
                 .code(super::ApiErrorCode::SortUnsupportedForKind))
         }
     }
@@ -1800,7 +1800,7 @@ pub async fn get_trace_impl(
     .await
     .map_err(|e| {
         tracing::error!("get_trace error envelope query: {e}");
-        ApiError::internal("Failed to read audit error envelope")
+        ApiError::internal("Failed to read the error of the audit record")
     })?
     .unwrap_or((None, None, None, None, None));
 
@@ -1918,7 +1918,7 @@ async fn error_fallback_trace(
     .await
     .map_err(|e| {
         tracing::error!("error_fallback_trace query: {e}");
-        ApiError::internal("Failed to read audit error fallback")
+        ApiError::internal("Failed to read the error of the audit record")
     })?;
 
     let Some((timestamp, status_code, error_category, error_detail, model_used, provider)) = row else {
@@ -2106,7 +2106,7 @@ impl SessionLinkage {
     /// the search lookup does not state.
     pub fn check_with_search(linked: Option<Self>, search: Option<&str>) -> Result<(), ApiError> {
         if matches!(linked, Some(Self::TopLevel | Self::ByRun)) && search_text(search).is_some() {
-            return Err(ApiError::bad_request("linked=top_level and linked=by_run cannot be combined with a search term")
+            return Err(ApiError::bad_request("linked=top_level and linked=by_run cannot be used with a search text: remove one of the two")
                 .code(super::ApiErrorCode::TopLevelUnsupportedWithSearch));
         }
         Ok(())
@@ -2142,7 +2142,7 @@ impl SessionSort {
         let ranked = !matches!(sort.unwrap_or_default(), Self::Newest | Self::Oldest);
         if ranked && search_text(search).is_some() {
             return Err(ApiError::bad_request(
-                "only sort=newest or sort=oldest can be combined with a search term; filter instead",
+                "a search can be sorted only by newest or oldest: choose one of them, or use a filter",
             )
             .code(super::ApiErrorCode::SortUnsupportedWithSearch));
         }

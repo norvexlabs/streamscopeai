@@ -217,6 +217,9 @@ struct GroupRun {
     alerts: Vec<usize>,
     total_sessions: i64,
     done: bool,
+    /// The database failed a step of this cycle: the worker's own failure, which
+    /// a refusal or an outage of the judge model is not (those are the calls').
+    database_failed: bool,
     /// True once a turn observed the end of the backlog (empty fetch or a
     /// short batch). The end-of-cycle jump to where the scan looked is gated on it: a
     /// group retired early (transient hold, no-progress guard) has NOT scanned
@@ -245,6 +248,14 @@ struct GroupRun {
 }
 
 impl GroupRun {
+    /// The position stays where it was, and the cycle is not a success. `true`:
+    /// no restart superseded it.
+    fn position_not_stored(&mut self, e: &sqlx::Error) -> bool {
+        tracing::error!(profile = %self.profile_name, "agent expert position not stored: {e}");
+        self.database_failed = true;
+        true
+    }
+
     /// Group scan cursor: the oldest member cursor (`None` = a member has
     /// never processed anything, so the scan starts from the beginning).
     fn scan_cursor(&self) -> Option<Pos> {
@@ -441,6 +452,7 @@ async fn run_session_group_turn(
                         run.held[p] = true;
                     }
                     any_transient = true;
+                    run.database_failed |= is_database_failure(&e);
                     tracing::error!(
                         session_id = %session.session_id,
                         "session analysis failed (transient), will retry next cycle: {e}"
@@ -471,7 +483,8 @@ async fn run_session_group_turn(
                 covered,
                 nw,
             )
-            .await;
+            .await
+            .unwrap_or_else(|e| run.position_not_stored(&e));
         }
     }
 
@@ -732,6 +745,7 @@ async fn run_cluster_group_turn(
                 }
             }
             Err(e) => {
+                run.database_failed |= is_database_failure(&e);
                 tracing::error!(
                     key_id = %key_id,
                     app_id,
@@ -779,7 +793,8 @@ async fn run_cluster_group_turn(
                 covered,
                 target,
             )
-            .await;
+            .await
+            .unwrap_or_else(|e| run.position_not_stored(&e));
         }
     }
 
@@ -817,10 +832,10 @@ async fn finalize_group_run(
     pool: &crate::db::Db,
     tenant_id: uuid::Uuid,
     experts: &[ExpertWithProgress],
-    run: &GroupRun,
+    run: &mut GroupRun,
 ) {
-    for (p, &ei) in run.member_idx.iter().enumerate() {
-        let ewp = &experts[ei];
+    for p in 0..run.member_idx.len() {
+        let ewp = &experts[run.member_idx[p]];
 
         // Advance to where the last scan passed, past everything it found. Gated on
         // BOTH: the member wasn't held, AND the group actually drained its
@@ -835,7 +850,8 @@ async fn finalize_group_run(
             update_expert_profile_watermark(
                 pool, tenant_id, run.profile_id, ewp.id, run.generations[p], run.kinds[p], 0, to,
             )
-            .await;
+            .await
+            .unwrap_or_else(|e| run.position_not_stored(&e));
         }
 
         tracing::info!(
@@ -1074,7 +1090,7 @@ pub async fn run_analysis_cycle(
         key: &config.api_key,
         app_id: &config.app_id,
     };
-    session_questions::run(pool, tenant_id, cooldown, &gateway, askers).await;
+    let questions_ran = session_questions::run(pool, tenant_id, cooldown, &gateway, askers).await;
 
     for input in &mut inputs {
         let key = (profiles[input.profile_idx].id, experts[input.expert_idx].id);
@@ -1162,6 +1178,7 @@ pub async fn run_analysis_cycle(
             total_sessions: 0,
             done: room.is_none(),
             drained: false,
+            database_failed: false,
             deterministic_skips: 0,
             deterministic_sample: None,
             model_unavailable: None,
@@ -1173,7 +1190,7 @@ pub async fn run_analysis_cycle(
     }
 
     if runs.is_empty() {
-        return Ok(());
+        return worked(questions_ran, &runs);
     }
 
     tracing::info!(
@@ -1223,6 +1240,7 @@ pub async fn run_analysis_cycle(
                     .map(|&i| experts[i].expert.axis.as_str())
                     .collect();
                 tracing::error!(axes = ?axes, "group turn failed: {e}");
+                run.database_failed = true;
                 run.held.fill(true);
                 run.done = true;
             }
@@ -1236,7 +1254,7 @@ pub async fn run_analysis_cycle(
     }
 
     // Per-group end-of-cycle bookkeeping: watermark jumps.
-    for run in &runs {
+    for run in &mut runs {
         finalize_group_run(pool, tenant_id, &experts, run).await;
     }
 
@@ -1295,6 +1313,15 @@ pub async fn run_analysis_cycle(
         .await;
     }
 
+    worked(questions_ran, &runs)
+}
+
+/// Whether the cycle's own steps all worked: an error when the database failed one.
+fn worked(questions_ran: bool, runs: &[GroupRun]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        questions_ran && !runs.iter().any(|r| r.database_failed),
+        "the database failed a step of it (logged above)"
+    );
     Ok(())
 }
 
@@ -2087,7 +2114,7 @@ async fn load_experts_with_progress(
 ///
 /// Invariant: the write applies only while `generation` is still the row's, so
 /// a cycle already running can never undo an admin's restart. Returns `false`
-/// when a restart superseded it; a database failure is logged and is not one.
+/// when a restart superseded it.
 #[expect(clippy::too_many_arguments)]
 async fn update_expert_profile_watermark(
     pool: &crate::db::Db,
@@ -2098,13 +2125,11 @@ async fn update_expert_profile_watermark(
     kind: CursorKind,
     sessions: i64,
     watermark: Pos,
-) -> bool {
+) -> Result<bool, sqlx::Error> {
     if expert_id.is_nil() {
-        return true;
+        return Ok(true);
     }
-    let Ok(mut db) = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await else {
-        return true;
-    };
+    let mut db = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await?;
     let written = if kind == CursorKind::BothCluster {
         // The row exists: its cluster position was seeded on it.
         sqlx::query(
@@ -2154,14 +2179,9 @@ async fn update_expert_profile_watermark(
         .bind(watermark.key.session_id)
         .execute(db.conn())
         .await
-    };
-    match written {
-        Ok(done) if done.rows_affected() == 0 => return false,
-        Ok(_) => {}
-        Err(e) => {
-            tracing::error!("agent expert profile watermark update failed: {e}");
-            return true;
-        }
+    }?;
+    if written.rows_affected() == 0 {
+        return Ok(false);
     }
     if let Err(e) = sqlx::query(
         "UPDATE agent_experts SET \
@@ -2178,7 +2198,7 @@ async fn update_expert_profile_watermark(
     {
         tracing::error!("agent expert watermark refresh failed: {e}");
     }
-    true
+    Ok(true)
 }
 
 /// `(model alias, tool-schema fingerprint)` pairs whose upstream rejected a
@@ -2462,6 +2482,11 @@ fn judge_model<'a>(
 /// the session and advances; otherwise the failure is transient (hold + retry).
 pub(crate) fn is_deterministic_failure(err: &anyhow::Error) -> bool {
     err.chain().any(|c| c.is::<DeterministicFailure>())
+}
+
+/// True when the error chain carries one of the database's own.
+fn is_database_failure(err: &anyhow::Error) -> bool {
+    err.chain().any(|c| c.is::<sqlx::Error>())
 }
 
 /// True when the error chain carries a deterministic proxy `400` — the one
@@ -3657,6 +3682,7 @@ mod tests {
             session_cooldown_mins: 0,
             run_window: None,
             last_cycle_at: None,
+            last_cycle_failed: false,
         }
     }
 
@@ -3910,6 +3936,13 @@ mod tests {
         assert!(!proxy_status_is_deterministic(StatusCode::REQUEST_TIMEOUT));
         assert!(!proxy_status_is_deterministic(StatusCode::TOO_EARLY));
         assert!(!proxy_status_is_deterministic(StatusCode::INTERNAL_SERVER_ERROR));
+    }
+
+    #[test]
+    fn only_a_database_error_is_the_workers_own_failure() {
+        let database = anyhow::Error::new(sqlx::Error::PoolTimedOut).context("reading a session");
+        assert!(is_database_failure(&database));
+        assert!(!is_database_failure(&anyhow::anyhow!("the LLM answered 503")));
     }
 
     #[test]

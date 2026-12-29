@@ -21,6 +21,8 @@
   import { buildKeyBudget } from '#lib/keyBudget.js';
   import { mintedKeySnippet } from '#lib/keySnippets.js';
   import { presetToExpiresAt, type ExpiryPreset } from '#lib/keyExpiry.js';
+  import RichText from '#lib/components/RichText.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   let {
     open,
@@ -96,7 +98,7 @@
   async function mintKey() {
     if (!serviceAccountId || !keyName.trim()) return;
     if (keyType === 'gateway' && !gwWorkspaceId) {
-      mintError = 'Select a workspace for the gateway key.';
+      mintError = m.mint_need_workspace();
       return;
     }
     minting = true;
@@ -115,7 +117,7 @@
       },
     });
     if (error) {
-      mintError = extractError(error, 'Failed to mint key');
+      mintError = extractError(error, m.mint_failed());
     } else if (data) {
       revealed = {
         key: data.key,
@@ -143,68 +145,67 @@
     if (isSystemTenant) {
       return [{
         value: 'super_admin',
-        label: 'Operator (super-admin)',
-        description: 'Cross-tenant control plane — the only scope minted in the system tenant.',
+        label: m.mint_operator(),
+        description: m.mint_operator_system(),
       }];
     }
     const opts: ScopeOption[] = [
-      { value: 'read_only', label: 'Read-only', description: 'View everything; mutations are refused.' },
-      { value: 'admin', label: 'Admin', description: 'Manage everything in this tenant.' },
+      { value: 'read_only', label: m.common_read_only(), description: m.accounts_read_only_help() },
+      { value: 'admin', label: m.accounts_admin(), description: m.accounts_admin_help() },
     ];
     if (canOperator) {
       opts.push({
         value: 'super_admin',
-        label: 'Operator (super-admin)',
-        description: 'Cross-tenant control plane (system tenant only).',
+        label: m.mint_operator(),
+        description: m.mint_operator_help(),
       });
     }
     return opts;
   });
 </script>
 
-<Modal {open} title={`Add key${serviceAccountName ? ` — ${serviceAccountName}` : ''}`} onclose={onClose} maxWidth="max-w-md">
+<Modal {open} title={serviceAccountName ? m.mint_title_for({ name: serviceAccountName }) : m.mint_title()} onclose={onClose} maxWidth="max-w-md">
   <div class="space-y-4">
     {#if isSystemTenant}
       <p class="text-xs text-(--text-secondary)">
-        The system tenant mints only <strong>Operator (super-admin)</strong> automation keys —
-        cross-tenant control-plane credentials. No gateway keys exist here.
+        <RichText text={m.mint_system_intro()} />
       </p>
     {:else}
       <div>
-        <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1.5 block">Key Type</span>
+        <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1.5 block">{m.mint_key_type()}</span>
         <div class="flex items-center gap-1">
-          <button onclick={() => { keyType = 'admin'; }}
+          <button aria-pressed={keyType === 'admin'} onclick={() => { keyType = 'admin'; }}
             class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {keyType === 'admin' ? 'bg-(--accent) text-(--accent-fg) border border-(--accent)' : 'bg-(--bg-primary) text-(--text-secondary) border border-(--border) hover:text-(--text-primary)'}"
-          >Admin automation (ak-)</button>
-          <button onclick={() => { keyType = 'gateway'; }}
+          >{m.mint_type_admin()}</button>
+          <button aria-pressed={keyType === 'gateway'} onclick={() => { keyType = 'gateway'; }}
             class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {keyType === 'gateway' ? 'bg-(--accent) text-(--accent-fg) border border-(--accent)' : 'bg-(--bg-primary) text-(--text-secondary) border border-(--border) hover:text-(--text-primary)'}"
-          >Gateway (sk-)</button>
+          >{m.mint_type_gateway()}</button>
         </div>
       </div>
     {/if}
 
-    <FormField label="Key Name *">
-      <TextInput bind:value={keyName} placeholder="ci-deploy" />
+    <FormField label={m.mint_key_name()}>
+      <TextInput bind:value={keyName} placeholder={/* i18n-ok: an example name */ 'ci-deploy'} />
     </FormField>
 
     {#if keyType === 'admin'}
-      <ScopePicker label="Scope" options={scopeOptions} bind:value={adminScope} />
+      <ScopePicker label={m.mint_scope()} options={scopeOptions} bind:value={adminScope} />
     {:else}
-      <FormField label="Workspace *" help="Gateway keys bind to a workspace — its provider/MCP allowlist + budget govern the key. The account joins the workspace automatically.">
+      <FormField label={m.mint_workspace()} help={m.mint_workspace_help()}>
         <SelectInput bind:value={gwWorkspaceId}>
-          <option value="" disabled>-- Select workspace --</option>
+          <option value="" disabled>{m.portal_comp_select_workspace()}</option>
           {#each workspaces as w}
             <option value={w.id}>{w.name}</option>
           {/each}
         </SelectInput>
       </FormField>
       <div>
-        <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1.5 block">Gateway Type</span>
+        <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1.5 block">{m.mint_gateway_type()}</span>
         <div class="flex items-center gap-1">
-          <button onclick={() => { forwardAuth = false; }}
+          <button aria-pressed={!forwardAuth} onclick={() => { forwardAuth = false; }}
             class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {!forwardAuth ? 'bg-(--accent) text-(--accent-fg) border border-(--accent)' : 'bg-(--bg-primary) text-(--text-secondary) border border-(--border) hover:text-(--text-primary)'}"
-          >Standard (sk-)</button>
-          <button onclick={() => { forwardAuth = true; }}
+          >{m.mint_standard()}</button>
+          <button aria-pressed={forwardAuth} onclick={() => { forwardAuth = true; }}
             class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {forwardAuth ? 'bg-(--warning) text-(--warning-fg) border border-(--warning)' : 'bg-(--bg-primary) text-(--text-secondary) border border-(--border) hover:text-(--text-primary)'}"
           >BYOK (vk-)</button>
         </div>
@@ -217,9 +218,9 @@
     <FormError message={mintError} />
 
     <div class="flex items-center justify-end gap-2">
-      <button onclick={onClose} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) transition-colors">Cancel</button>
+      <button onclick={onClose} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) transition-colors">{m.common_cancel()}</button>
       <button onclick={mintKey} disabled={minting || !keyName.trim()} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) transition-opacity disabled:opacity-50">
-        {minting ? 'Creating…' : 'Create Key'}
+        {minting ? m.common_creating() : m.mint_create()}
       </button>
     </div>
   </div>

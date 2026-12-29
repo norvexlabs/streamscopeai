@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import Switch from '#lib/components/forms/Switch.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
@@ -60,17 +62,22 @@
   }
   // Filter chip generator for a route's three filters.
   type FilterShape = components['schemas']['McpRouteFilterShape'] | null | undefined;
-  function summarizeFilter(label: string, f: FilterShape): string | null {
+  type FilterText = (counts: { count: number }) => string;
+  function summarizeFilter(allow: FilterText, deny: FilterText, f: FilterShape): string | null {
     if (!f) return null;
-    if (f.allow && f.allow.length > 0) return `${label} allow ${f.allow.length}`;
-    if (f.deny && f.deny.length > 0) return `${label} deny ${f.deny.length}`;
+    if (f.allow && f.allow.length > 0) return allow({ count: f.allow.length });
+    if (f.deny && f.deny.length > 0) return deny({ count: f.deny.length });
     return null;
+  }
+  /** The headers clients send, each marked as code for `<RichText>`. */
+  function headerList(v: VirtualServerRow): string {
+    return v.client_headers.map((h) => `\`${h}\``).join(', ');
   }
   function filterChips(r: VirtualRouteRow): string[] {
     const chips: string[] = [];
-    const t = summarizeFilter('tools', r.tools_filter);
-    const re = summarizeFilter('res', r.resources_filter);
-    const p = summarizeFilter('prompts', r.prompts_filter);
+    const t = summarizeFilter(m.mcp_filter_tools_allow, m.mcp_filter_tools_deny, r.tools_filter);
+    const re = summarizeFilter(m.mcp_filter_resources_allow, m.mcp_filter_resources_deny, r.resources_filter);
+    const p = summarizeFilter(m.mcp_filter_prompts_allow, m.mcp_filter_prompts_deny, r.prompts_filter);
     if (t) chips.push(t);
     if (re) chips.push(re);
     if (p) chips.push(p);
@@ -82,15 +89,15 @@
   <!-- Header -->
   <div class="flex items-center justify-between px-6 py-4 border-b border-(--border)">
     <div>
-      <h3 class="text-lg font-semibold text-(--text-primary)">Endpoints</h3>
+      <h3 class="text-lg font-semibold text-(--text-primary)">{m.mcp_endpoints()}</h3>
       <p class="text-sm text-(--text-secondary) mt-1">
-        Operator-defined endpoints exposed at <code class="bg-(--bg-primary) px-1 py-0.5 rounded-sm text-xs">/mcp/&lt;slug&gt;</code>. Click an endpoint to manage attached upstreams.
+        <RichText text={m.mcp_endpoints_help()} codeClass="bg-(--bg-primary) px-1 py-0.5 rounded-sm text-xs" />
       </p>
     </div>
     <button
       type="button"
       class="btn-primary ml-4 shrink-0"
-      onclick={onOpenNew}>+ New Endpoint</button>
+      onclick={onOpenNew}>{m.mcp_endpoints_new()}</button>
   </div>
 
   <FormError message={virtualServersError} class="m-4" />
@@ -99,15 +106,14 @@
     <div class="px-6 py-4"><Skeleton /></div>
   {:else if virtualServers.length === 0}
     <div class="px-6 py-12 text-center">
-      <h4 class="text-base font-medium text-(--text-primary) mb-2">No endpoints yet</h4>
+      <h4 class="text-base font-medium text-(--text-primary) mb-2">{m.mcp_endpoints_empty()}</h4>
       <p class="text-sm text-(--text-secondary) max-w-md mx-auto mb-4">
-        Create an endpoint to expose your MCP gateway at <code class="bg-(--bg-primary) px-1 py-0.5 rounded-sm text-xs">/mcp/&lt;slug&gt;</code>.
-        You'll then attach one or more upstream MCP servers to it.
+        <RichText text={m.mcp_endpoints_empty_help()} codeClass="bg-(--bg-primary) px-1 py-0.5 rounded-sm text-xs" />
       </p>
       <button
         type="button"
         class="btn-primary"
-        onclick={onOpenNew}>+ New Endpoint</button>
+        onclick={onOpenNew}>{m.mcp_endpoints_new()}</button>
     </div>
   {:else}
     <div class="divide-y divide-(--border)">
@@ -121,7 +127,7 @@
               <button
                 type="button"
                 class="text-(--text-secondary) hover:text-(--text-primary)"
-                aria-label="Toggle expand"
+                aria-label={m.mcp_toggle_details()}
                 aria-expanded={isExpanded}
                 onclick={() => toggleExpand(v.id)}>
                 <span class="inline-flex transition-transform {isExpanded ? 'rotate-90' : ''}"><Icon name="chevronRight" size="sm" tone="neutral" /></span>
@@ -131,31 +137,31 @@
                 class="text-left min-w-0 flex-1"
                 onclick={() => toggleExpand(v.id)}>
                 <p class="font-mono text-sm text-(--text-primary)">/mcp/{v.slug}</p>
-                <p class="text-xs text-(--text-secondary) truncate">{v.name}{#if v.description} · {v.description}{/if}</p>
+                <p class="text-xs text-(--text-secondary) truncate">{v.name}{#if v.description}{' · '}{v.description}{/if}</p>
               </button>
               <!-- Pills -->
               <div class="flex items-center gap-2 shrink-0">
                 {#if v.oauth_enabled}
-                  <span class="inline-block px-1.5 py-0.5 text-[10px] rounded-sm font-medium bg-(--info-bg) text-(--info-text)" title="Spec OAuth 2.1 enabled (RFC 9728/8707)">OAuth 2.1</span>
+                  <span class="inline-block px-1.5 py-0.5 text-[10px] rounded-sm font-medium bg-(--info-bg) text-(--info-text)" title={m.mcp_endpoints_oauth_title()}>OAuth 2.1</span>
                 {/if}
                 {#if v.sampling_intercept_enabled}
-                  <span class="inline-block px-1.5 py-0.5 text-[10px] rounded-sm font-medium bg-(--info-bg) text-(--info-text)" title="sampling/createMessage answered via the gateway LLM pipeline (auth, budgets, audit, transforms)">sampling intercept</span>
+                  <span class="inline-block px-1.5 py-0.5 text-[10px] rounded-sm font-medium bg-(--info-bg) text-(--info-text)" title={m.mcp_endpoints_sampling_title()}>{m.mcp_endpoints_sampling()}</span>
                 {/if}
                 {#if v.fwd_mount}
                   <span
                     data-testid="vs-fwd-mount"
                     class="inline-block px-1.5 py-0.5 text-[10px] rounded-sm font-medium bg-(--warning-bg) text-(--warning-text)"
-                    title="A client sends its own Authorization header to an upstream, so it connects to /fwd/<gateway-key>/mcp/{v.slug} with its gateway key in the path"
-                  >/fwd mount</span>
+                    title={m.mcp_endpoints_fwd_title({ slug: v.slug })}
+                  >{m.mcp_endpoints_fwd()}</span>
                 {/if}
                 {#if v.client_headers.length > 0}
                   <span
                     data-testid="vs-client-headers"
                     class="inline-block px-1.5 py-0.5 text-[10px] rounded-sm font-mono bg-(--bg-primary) border border-(--border) text-(--text-secondary)"
-                    title="Headers the client sends on every request; each goes only to the upstream that declares it"
-                  >client: {v.client_headers.join(', ')}</span>
+                    title={m.mcp_endpoints_client_title()}
+                  >{m.mcp_client_headers({ names: v.client_headers.join(', ') })}</span>
                 {/if}
-                <span class="text-xs text-(--text-secondary) font-mono">{vsRoutes.length} upstream{vsRoutes.length === 1 ? '' : 's'}</span>
+                <span class="text-xs text-(--text-secondary) font-mono">{vsRoutes.length === 1 ? m.mcp_endpoints_upstreams_one() : m.mcp_endpoints_upstreams_other({ count: vsRoutes.length })}</span>
               </div>
             </div>
             <div class="flex items-center gap-3 shrink-0 ml-4">
@@ -163,12 +169,12 @@
               <Switch
                 size="sm"
                 checked={v.enabled}
-                label="Enable /mcp/{v.slug}"
-                title="{v.enabled ? 'Disable' : 'Enable'} endpoint"
+                label={m.mcp_enable_name({ name: `/mcp/${v.slug}` })}
+                title={v.enabled ? m.mcp_endpoints_disable() : m.mcp_endpoints_enable()}
                 save={(next) => onToggleEnabled(v, next)}
               />
-              <button type="button" class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium" onclick={() => onOpenEdit(v)}>Edit</button>
-              <button type="button" class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm font-medium" onclick={() => onDelete(v)}>Delete</button>
+              <button type="button" class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium" onclick={() => onOpenEdit(v)}>{m.common_edit()}</button>
+              <button type="button" class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm font-medium" onclick={() => onDelete(v)}>{m.common_delete()}</button>
             </div>
           </div>
 
@@ -177,34 +183,29 @@
             <div class="mt-4 ml-7 bg-(--bg-primary) rounded-lg p-4">
               <p class="mb-3 text-xs text-(--text-secondary)" data-testid="vs-workspaces">
                 {#if v.workspaces.length > 0}
-                  Granted to: {v.workspaces.map((w) => `${w.name} (${w.mode === 'search' ? 'search and call' : 'all tools'})`).join(', ')}.
-                  Change it on the workspace's Access tab.
+                  {m.mcp_endpoints_granted({ workspaces: v.workspaces.map((w) => `${w.name} (${w.mode === 'search' ? m.mcp_mode_search() : m.mcp_mode_all_tools()})`).join(', ') })}
                 {:else}
-                  Granted to no workspace
+                  {m.mcp_endpoints_granted_none()}
                 {/if}
               </p>
               {#if v.client_headers.length > 0}
                 <p class="mb-3 text-xs text-(--text-secondary)" data-testid="vs-client-note">
-                  Clients send
-                  {#each v.client_headers as h, hi}<code class="font-mono text-(--text-primary)">{h}</code>{hi < v.client_headers.length - 1 ? ', ' : ''}{/each}
-                  on every request and connect to
                   {#if v.fwd_mount}
-                    <code class="font-mono text-(--text-primary)">/fwd/&lt;gateway-key&gt;/mcp/{v.slug}</code> — their own
-                    <code class="font-mono">Authorization</code> header goes to the upstream, so the gateway key rides the path.
-                  {:else}
-                    <code class="font-mono text-(--text-primary)">/mcp/{v.slug}</code> with their gateway key.
-                  {/if}
+                      <RichText text={m.mcp_endpoints_clients_fwd({ headers: headerList(v), slug: v.slug })} codeClass="font-mono text-(--text-primary)" />
+                    {:else}
+                      <RichText text={m.mcp_endpoints_clients({ headers: headerList(v), slug: v.slug })} codeClass="font-mono text-(--text-primary)" />
+                    {/if}
                 </p>
               {/if}
               <div class="flex items-center justify-between mb-3">
-                <p class="text-xs font-medium text-(--text-secondary) uppercase tracking-wider">Attached upstreams ({vsRoutes.length})</p>
+                <p class="text-xs font-medium text-(--text-secondary) uppercase tracking-wider">{m.mcp_endpoints_attached({ count: vsRoutes.length })}</p>
                 <button
                   type="button"
                   class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium"
-                  onclick={() => onAttachUpstream(v.id)}>+ Attach</button>
+                  onclick={() => onAttachUpstream(v.id)}>{m.mcp_endpoints_attach()}</button>
               </div>
               {#if vsRoutes.length === 0}
-                <p class="text-xs text-(--text-secondary) py-3">No upstreams attached. Click <strong>+ Attach</strong> to bind one.</p>
+                <p class="text-xs text-(--text-secondary) py-3"><RichText text={m.mcp_endpoints_none_attached()} /></p>
               {:else}
                 <table class="w-full text-sm">
                   <tbody>
@@ -224,7 +225,7 @@
                             <span class="inline-block px-1.5 py-0.5 mr-1 text-[10px] rounded-sm bg-(--bg-card) border border-(--border) text-(--text-secondary)">{chip}</span>
                           {/each}
                           {#if filterChips(r).length === 0}
-                            <span class="text-[10px] text-(--text-secondary)">no filters</span>
+                            <span class="text-[10px] text-(--text-secondary)">{m.mcp_endpoints_no_filters()}</span>
                           {/if}
                         </td>
                         <td class="px-2 py-2 text-right">
@@ -233,7 +234,7 @@
                               <Switch
                                 size="sm"
                                 checked={r.enabled}
-                                label="Enable {upstreamName(r.upstream_server_id)} on /mcp/{v.slug}"
+                                label={m.mcp_endpoints_enable_route({ name: upstreamName(r.upstream_server_id), path: `/mcp/${v.slug}` })}
                                 save={(next) => onToggleRouteEnabled(r, next)}
                               />
                             </span>
@@ -241,8 +242,8 @@
                               type="button"
                               onclick={() => onMoveRoute(r, -1)}
                               disabled={idx === 0}
-                              aria-label="Move up"
-                              title="Move up"
+                              aria-label={m.mcp_endpoints_move_up()}
+                              title={m.mcp_endpoints_move_up()}
                               class="p-1 rounded-sm hover:bg-(--bg-elevated) text-(--text-secondary) hover:text-(--text-primary) disabled:opacity-30 disabled:cursor-not-allowed transition-colors">
                               <Icon name="chevronUp" size="sm" tone="neutral" />
                             </button>
@@ -250,13 +251,13 @@
                               type="button"
                               onclick={() => onMoveRoute(r, 1)}
                               disabled={idx === vsRoutes.length - 1}
-                              aria-label="Move down"
-                              title="Move down"
+                              aria-label={m.mcp_endpoints_move_down()}
+                              title={m.mcp_endpoints_move_down()}
                               class="p-1 rounded-sm hover:bg-(--bg-elevated) text-(--text-secondary) hover:text-(--text-primary) disabled:opacity-30 disabled:cursor-not-allowed transition-colors">
                               <Icon name="chevronDown" size="sm" tone="neutral" />
                             </button>
-                            <button type="button" class="text-xs text-(--accent) hover:text-(--accent-hover) ml-1" onclick={() => onEditRoute(r)}>Edit</button>
-                            <button type="button" class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm" onclick={() => onDetachRoute(r)}>Detach</button>
+                            <button type="button" class="text-xs text-(--accent) hover:text-(--accent-hover) ml-1" onclick={() => onEditRoute(r)}>{m.common_edit()}</button>
+                            <button type="button" class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm" onclick={() => onDetachRoute(r)}>{m.mcp_endpoints_detach()}</button>
                           </div>
                         </td>
                       </tr>

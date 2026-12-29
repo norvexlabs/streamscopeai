@@ -2,6 +2,7 @@
   // Skills & local MCP: per workspace, what a developer's AI client may run
   // with on their machine; the skills and the servers to choose from; what is
   // blocked for all.
+  import { m } from '#lib/paraglide/messages.js';
   import { useTabState } from '#lib/hooks.svelte.js';
   import TabbedPage from '#lib/components/page/TabbedPage.svelte';
   import ProfilesManager from '#lib/components/policy/ProfilesManager.svelte';
@@ -10,10 +11,10 @@
   import McpLibraryTab from '#lib/components/skills/McpLibraryTab.svelte';
 
   const TABS = [
-    { id: 'profiles', label: 'Profiles' },
-    { id: 'library', label: 'Skill library' },
-    { id: 'mcp', label: 'MCP library' },
-    { id: 'blocked', label: 'Blocked' },
+    { id: 'profiles', label: m.skills_tab_profiles() },
+    { id: 'library', label: m.skills_tab_library() },
+    { id: 'mcp', label: m.skills_tab_mcp() },
+    { id: 'blocked', label: m.skills_tab_blocked() },
   ] as const;
   type TabId = (typeof TABS)[number]['id'];
   const tab = useTabState<TabId>(TABS.map((t) => t.id), 'profiles');
@@ -24,20 +25,20 @@
 </script>
 
 <TabbedPage
-  title="Skills & local MCP"
-  subtitle="Per workspace: the skills and the local MCP servers a developer's AI client may run with. Checked when it starts with ssai run."
+  title={m.nav_admin_skills_mcp()}
+  subtitle={m.skills_page_help()}
   tabs={[...TABS]}
   activeTab={tab.current}
   onTabChange={(next) => (tab.current = next)}
 >
   {#snippet actions()}
     {#if tab.current === 'library'}
-      <button type="button" onclick={() => library?.openAdd()} class="btn-primary">+ Add skill</button>
+      <button type="button" onclick={() => library?.openAdd()} class="btn-primary">{m.skills_page_add_skill()}</button>
     {:else if tab.current === 'mcp'}
-      <button type="button" onclick={() => servers?.openImport()} class="px-4 py-2 border border-(--border) text-(--text-secondary) hover:bg-(--bg-primary) rounded-lg text-sm font-medium">Import server.json</button>
-      <button type="button" onclick={() => servers?.openAdd()} class="btn-primary">+ Add server</button>
+      <button type="button" onclick={() => servers?.openImport()} class="px-4 py-2 border border-(--border) text-(--text-secondary) hover:bg-(--bg-primary) rounded-lg text-sm font-medium">{m.skills_page_import()}</button>
+      <button type="button" onclick={() => servers?.openAdd()} class="btn-primary">{m.skills_page_add_server()}</button>
     {:else if tab.current === 'blocked'}
-      <button type="button" onclick={() => blocked?.openAdd()} class="btn-primary">+ Add block</button>
+      <button type="button" onclick={() => blocked?.openAdd()} class="btn-primary">{m.skills_page_add_block()}</button>
     {/if}
   {/snippet}
   {#snippet children(active)}

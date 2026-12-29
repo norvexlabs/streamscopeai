@@ -1,6 +1,7 @@
 <script lang="ts">
   /** What the detectors of the guardrail found while requests passed. Every number
    *  counts requests, and opens them in the Audit Log. */
+  import { m } from '#lib/paraglide/messages.js';
   import { page } from '$app/state';
   import { adminApi } from '#lib/api-client.js';
   import { causeText, type DetectorResult } from '#lib/detectorResults.js';
@@ -33,12 +34,12 @@
   let failure = $state('');
 
   const CARDS = [
-    { key: 'found', label: 'Problems', icon: 'bell', tone: 'warning', color: 'var(--warning-text)' },
-    { key: 'blocked', label: 'Blocked', icon: 'shield', tone: 'error', color: 'var(--error)' },
-    { key: 'not_checked', label: 'Could not check', icon: 'info', tone: 'neutral', color: 'var(--text-primary)' },
+    { key: 'found', label: m.dash_guard_problems(), icon: 'bell', tone: 'warning', color: 'var(--warning-text)' },
+    { key: 'blocked', label: m.common_blocked(), icon: 'shield', tone: 'error', color: 'var(--error)' },
+    { key: 'not_checked', label: m.common_could_not_check(), icon: 'info', tone: 'neutral', color: 'var(--text-primary)' },
   ] as const;
   const COLUMNS: DataColumn[] = [
-    { key: 'detector', label: 'Detector' },
+    { key: 'detector', label: m.dash_guard_detector() },
     ...CARDS.map(({ key, label }) => ({ key, label, numeric: true })),
   ];
 
@@ -66,8 +67,8 @@
   usePeriodicLoad(load);
 </script>
 
-<DashboardScaffold error={failure} title="Guardrail" subtitle="What the detectors found while requests passed">
-  <MetricGrid class="mb-8">
+<DashboardScaffold error={failure} title={m.common_guardrail()} subtitle={m.dash_guard_subtitle()}>
+  <MetricGrid class="mb-4">
     {#if !summary && !failure}
       {#each CARDS as card (card.key)}<MetricCard loading label="" value="" icon="info" />{/each}
     {:else}
@@ -76,7 +77,7 @@
         <MetricCard
           {label}
           value={count === undefined ? '--' : formatCount(count)}
-          subtitle={count === 1 ? 'request' : 'requests'}
+          subtitle={count === 1 ? m.dash_guard_request() : m.dash_guard_requests()}
           {icon}
           iconTone={tone}
           valueColor={count ? color : 'var(--text-primary)'}
@@ -87,18 +88,18 @@
     {/if}
   </MetricGrid>
 
-  <div class="mb-6">
+  <div class="mb-4">
     <Panel
       flush
-      title="Requests with a problem"
-      subtitle="The most serious first"
-      action={more ? 'View all requests' : undefined}
+      title={m.dash_guard_found()}
+      subtitle={m.dash_worst_first()}
+      action={more ? m.dash_guard_view_all() : undefined}
       actionHref={auditHref({ detector_result: 'flagged', ...dashboardScopeParams(consoleScope.period, consoleScope.workspace) }) /* drilldown-ok: the panel's own list, no figure; the cards link theirs */}
       {loading}
       empty={!loading && latest.length === 0}
     >
       {#snippet emptySlot()}
-        <EmptyState compact title="The detectors found nothing in this period" body="A text or a tool call shows here when a detector finds something in it." />
+        <EmptyState compact title={m.dash_guard_none()} body={m.dash_guard_none_body()} />
       {/snippet}
       <div class="divide-y divide-(--border)">
         {#each latest as result (`${result.request_id}:${result.detector_id}:${result.place}:${result.item}`)}<FoundResult {result} />{/each}
@@ -108,15 +109,15 @@
 
   <Panel
     flush
-    title="Detectors"
-    subtitle="In how many requests each found a problem, stopped it, or could not check. A request in which two detectors found a problem counts once above."
-    action="Profiles"
+    title={m.dash_guard_detectors()}
+    subtitle={m.dash_guard_detectors_sub()}
+    action={m.common_profiles()}
     actionHref="/guardrail"
     {loading}
     empty={!loading && (summary?.detectors.length ?? 0) === 0}
   >
     {#snippet emptySlot()}
-      <EmptyState compact title="No detector read anything in this period" body="Add a detector to a text in a guardrail profile." />
+      <EmptyState compact title={m.dash_guard_unread()} body={m.dash_guard_unread_body()} />
     {/snippet}
     <DataTable columns={COLUMNS} items={summary?.detectors ?? []} getKey={(d: Row) => d.detector_id}>
       {#snippet cell(d: Row, column: string)}
@@ -124,14 +125,14 @@
           <p class="font-medium wrap-anywhere">{d.detector}</p>
           <p class="text-xs text-(--text-secondary)">{KIND_NAME[d.detector_kind]}</p>
           {#if d.causes.length > 0}
-            <p class="text-xs text-(--text-secondary)">Could not check: {d.causes.map((c) => `${causeText(c.cause)} (${formatCount(c.requests)})`).join(', ')}.</p>
+            <p class="text-xs text-(--text-secondary)">{m.dash_guard_causes({ causes: d.causes.map((c) => `${causeText(c.cause)} (${formatCount(c.requests)})`).join(', ') })}</p>
           {/if}
         {:else}
           {const key = $derived(column as Figure)}
           {#if d[key] === 0}
             0
           {:else}
-            <a href={thref(slug, drillHref(d[`${key}_drill_down`]))} aria-label={`${d.detector}, ${column.replace('_', ' ')}: ${formatCount(d[key])}`} class="text-(--accent) hover:underline">{formatCount(d[key])}</a>
+            <a href={thref(slug, drillHref(d[`${key}_drill_down`]))} aria-label={m.dash_guard_cell({ detector: d.detector, figure: COLUMNS.find((c) => c.key === column)?.label ?? '', count: formatCount(d[key]) })} class="text-(--accent) hover:underline">{formatCount(d[key])}</a>
           {/if}
         {/if}
       {/snippet}

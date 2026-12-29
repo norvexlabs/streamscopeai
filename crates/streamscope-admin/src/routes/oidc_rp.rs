@@ -532,7 +532,7 @@ fn login_address(
     match normalized {
         Some(one) if crate::routes::address_domain(&one).is_some() => Ok(one),
         _ => Err(ApiError::bad_request(format!(
-            "the identity provider released no single email address in the `{email_claim}` claim — cannot sign in"
+            "you cannot sign in: the identity provider did not send exactly one email address in the `{email_claim}` claim. Ask your administrator"
         ))
         .code(ApiErrorCode::OidcEmailClaimMissing)),
     }

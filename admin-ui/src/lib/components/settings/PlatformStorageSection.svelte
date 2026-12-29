@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Skeleton from '#lib/components/Skeleton.svelte';
+  import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import { formatBytes, formatCount } from '#lib/formatters.js';
@@ -14,20 +16,20 @@
 
   // Every table the statistics name, in words.
   const TABLE_LABELS: Record<string, string> = {
-    gateway_audit: 'Requests',
-    llm_audit: 'Model requests',
-    mcp_audit: 'MCP calls',
-    a2a_audit: 'Agent calls',
-    web_audit: 'Web calls',
-    conversation_turns: 'Conversation turns',
-    conversation_messages: 'Messages',
-    turn_history_chunks: 'Conversation histories',
-    system_prompts: 'System prompts',
-    conversation_session_messages: 'Session message index',
-    tool_definitions: 'Tool definitions',
-    sessions: 'Sessions',
-    expert_results: 'Detector results',
-    audit_media_blobs: 'Images, audio and files',
+    gateway_audit: m.common_requests(),
+    llm_audit: m.settings_table_llm(),
+    mcp_audit: m.settings_table_mcp(),
+    a2a_audit: m.settings_table_a2a(),
+    web_audit: m.settings_table_web(),
+    conversation_turns: m.settings_table_turns(),
+    conversation_messages: m.settings_audit_messages(),
+    turn_history_chunks: m.settings_table_history(),
+    system_prompts: m.settings_table_prompts(),
+    conversation_session_messages: m.settings_table_index(),
+    tool_definitions: m.settings_audit_tools(),
+    sessions: m.common_sessions(),
+    expert_results: m.settings_table_results(),
+    audit_media_blobs: m.settings_audit_media(),
   };
   const tablesBySize = $derived([...(platform?.tables ?? [])].sort((a, b) => b.size_bytes - a.size_bytes));
 
@@ -36,7 +38,7 @@
     loadError = '';
     const { data, error: err } = await adminApi.GET('/api/v1/admin/settings/db-stats');
     if (err) {
-      loadError = extractError(err, 'Failed to load the database statistics');
+      loadError = extractError(err, m.settings_storage_failed());
     } else {
       platform = data?.platform ?? null;
     }
@@ -49,26 +51,26 @@
 <div class="card p-6">
   <div class="flex items-center justify-between mb-4">
     <div>
-      <p class="font-medium text-(--text-primary)">Database storage</p>
-      <p class="text-xs text-(--text-secondary) mt-0.5">The whole database, every organisation together</p>
+      <p class="font-medium text-(--text-primary)">{m.settings_storage_title()}</p>
+      <p class="text-xs text-(--text-secondary) mt-0.5">{m.settings_storage_help()}</p>
     </div>
     <button
       onclick={load}
       disabled={loading}
       class="px-3 py-1.5 border border-(--border) rounded-lg text-xs text-(--text-secondary) hover:text-(--text-primary) transition-colors disabled:opacity-50"
-    >{loading ? 'Loading…' : 'Refresh'}</button>
+    >{loading ? m.common_loading() : m.settings_refresh()}</button>
   </div>
   {#if platform}
     <h4 class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider mb-1">
-      Whole database, every organisation: {formatBytes(platform.total_db_size_bytes)}
+      {m.settings_storage_total({ size: formatBytes(platform.total_db_size_bytes) })}
     </h4>
-    <p class="text-xs text-(--text-secondary) mb-2">Largest first. Row counts are the database's own estimates.</p>
+    <p class="text-xs text-(--text-secondary) mb-2">{m.settings_storage_order()}</p>
     <div class="rounded-lg border border-(--border) overflow-hidden">
       <DataTable
         columns={[
-          { key: 'name', label: 'Data' },
-          { key: 'size', label: 'Size', numeric: true },
-          { key: 'rows', label: 'Rows (estimate)', numeric: true },
+          { key: 'name', label: m.settings_storage_data() },
+          { key: 'size', label: m.settings_storage_size(), numeric: true },
+          { key: 'rows', label: m.settings_storage_rows(), numeric: true },
         ]}
         items={tablesBySize}
         getKey={(t) => t.name}
@@ -81,8 +83,8 @@
       </DataTable>
     </div>
   {:else if loading}
-    <p class="text-sm text-(--text-secondary)">Loading stats…</p>
+    <Skeleton />
   {:else}
-    <p class="text-sm text-(--text-secondary)">{loadError || 'Failed to load stats'}</p>
+    <p class="text-sm text-(--text-secondary)">{loadError || m.settings_stats_failed()}</p>
   {/if}
 </div>

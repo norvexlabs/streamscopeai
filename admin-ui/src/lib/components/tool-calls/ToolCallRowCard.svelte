@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   // Unified row-card for the /tool-calls list. One shape across every kind —
   // header strip (chevron, optional kind chip, time, user, latency, status)
   // on top, a kind-specific body line below. Mirrors AuditRowCard, but the
@@ -9,9 +10,11 @@
 
   import { formatErrorCategory } from '#lib/failures.js';
   import type { ToolCallRow } from '#lib/api-types.js';
-  import { formatDuration, formatDateTime } from '#lib/formatters.js';
+  import { formatDuration, formatDateTime, formatNumber } from '#lib/formatters.js';
   import TagBadge from '#lib/components/TagBadge.svelte';
   import { auditKindColor, auditKindLabel, type AuditKind } from '#lib/colormaps/audit_kinds.js';
+
+  import { riskLabel } from '#lib/toolRuleWords.js';
 
   const NIL_UUID = '00000000-0000-0000-0000-000000000000';
 
@@ -39,19 +42,19 @@
   function outcomeStyle(o: string): OutcomeStyle {
     switch (o) {
       case 'ok':
-        return { label: 'ok', bg: 'var(--success-bg)', fg: 'var(--success)', border: 'var(--success-border)' };
+        return { label: m.tool_call_ok(), bg: 'var(--success-bg)', fg: 'var(--success)', border: 'var(--success-border)' };
       case 'blocked_request':
-        return { label: 'blocked (req)', bg: 'var(--error-bg)', fg: 'var(--error)', border: 'var(--error-border)' };
+        return { label: m.tool_call_blocked_request(), bg: 'var(--error-bg)', fg: 'var(--error)', border: 'var(--error-border)' };
       case 'blocked_response':
-        return { label: 'blocked (resp)', bg: 'var(--error-bg)', fg: 'var(--error)', border: 'var(--error-border)' };
+        return { label: m.tool_call_blocked_response(), bg: 'var(--error-bg)', fg: 'var(--error)', border: 'var(--error-border)' };
       case 'not_applied_response':
-        return { label: 'would block', bg: 'var(--warning-bg)', fg: 'var(--warning)', border: 'var(--warning-border)' };
+        return { label: m.tool_call_would_block(), bg: 'var(--warning-bg)', fg: 'var(--warning)', border: 'var(--warning-border)' };
       case 'redacted':
-        return { label: 'redacted', bg: 'var(--warning-bg)', fg: 'var(--warning)', border: 'var(--warning-border)' };
+        return { label: m.tool_call_redacted(), bg: 'var(--warning-bg)', fg: 'var(--warning)', border: 'var(--warning-border)' };
       case 'redaction_not_applied':
-        return { label: 'would redact', bg: 'var(--warning-bg)', fg: 'var(--warning)', border: 'var(--warning-border)' };
+        return { label: m.tool_call_would_redact(), bg: 'var(--warning-bg)', fg: 'var(--warning)', border: 'var(--warning-border)' };
       case 'args_modified':
-        return { label: 'args modified', bg: 'var(--tag-teal-bg)', fg: 'var(--tag-teal-text)', border: 'var(--tag-teal-bg)' };
+        return { label: m.tool_call_args_modified(), bg: 'var(--tag-teal-bg)', fg: 'var(--tag-teal-text)', border: 'var(--tag-teal-bg)' };
       default:
         return { label: o, bg: 'var(--bg-elevated)', fg: 'var(--text-secondary)', border: 'var(--border)' };
     }
@@ -68,11 +71,11 @@
   }
 
   // MCP method → vocabulary label + accent.
-  function methodKind(m: string): { label: string; color: string } {
-    if (m === 'tools/call') return { label: 'tool', color: 'var(--accent)' };
-    if (m === 'resources/read') return { label: 'resource', color: 'var(--tag-violet-text)' };
-    if (m === 'prompts/get') return { label: 'prompt', color: 'var(--tag-teal-text)' };
-    return { label: m, color: 'var(--text-secondary)' };
+  function methodKind(method: string): { label: string; color: string } {
+    if (method === 'tools/call') return { label: m.tool_call_method_tool(), color: 'var(--accent)' };
+    if (method === 'resources/read') return { label: m.tool_call_method_resource(), color: 'var(--tag-violet-text)' };
+    if (method === 'prompts/get') return { label: m.tool_call_method_prompt(), color: 'var(--tag-teal-text)' };
+    return { label: method, color: 'var(--text-secondary)' };
   }
 </script>
 
@@ -141,7 +144,7 @@
             class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold uppercase"
             style="color: {fg}; background: color-mix(in srgb, {fg} 10%, transparent)"
             title={row.risk_title || ''}
-          >{row.risk_level}</span>
+          >{riskLabel(row.risk_level)}</span>
         {/if}
       </div>
     {:else if row.kind === 'mcp'}
@@ -198,7 +201,7 @@
       {/if}
       {#if row.operation === 'search' && (row.result_count ?? 0) > 0}
         <span>&middot;</span>
-        <span class="font-mono">{row.result_count} hits</span>
+        <span class="font-mono">{row.result_count === 1 ? m.tool_call_hits_one() : m.tool_call_hits_other({ count: formatNumber(row.result_count ?? 0) })}</span>
       {/if}
     {/if}
   </div>

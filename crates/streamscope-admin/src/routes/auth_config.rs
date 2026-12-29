@@ -479,8 +479,8 @@ pub(crate) async fn update_auth_config(
             && e.as_database_error().and_then(|d| d.constraint()) == Some("chk_oidc_email_claim_needs_opt_in")
         {
             return ApiError::bad_request(
-                "an email claim other than 'email' needs oidc_allow_unverified_email — \
-                 the provider states no verification for any other claim",
+                "to use an email claim other than 'email', turn on oidc_allow_unverified_email: \
+                 the provider does not say if an address in another claim is verified",
             )
             .code(ApiErrorCode::ValidationFailed);
         }
@@ -588,8 +588,9 @@ pub(crate) async fn test_oidc_config(
         let (_url, host, addrs) = resolve.map_err(|e| match e {
             streamscope_mcp_auth::SsrfError::InternalAddress => {
                 ApiError::bad_request(
-                    "OIDC issuer resolves to a private/internal address the platform's oidc egress \
-                     list does not list — refused for SSRF safety",
+                    "the OIDC issuer has a private address that is not on the platform's oidc \
+                     egress list. A platform administrator can add it under Settings → Egress \
+                     (SYSTEM)",
                 )
                 .code(ApiErrorCode::OidcIssuerSsrfBlocked)
             }
@@ -598,7 +599,7 @@ pub(crate) async fn test_oidc_config(
                 ApiError::bad_gateway("OIDC issuer DNS lookup failed")
             }
             streamscope_mcp_auth::SsrfError::NoAddresses => {
-                ApiError::bad_gateway("OIDC issuer host has no addresses")
+                ApiError::bad_gateway("no address was found for the host of the OIDC issuer URL: check the URL")
             }
             streamscope_mcp_auth::SsrfError::UrlParse(_)
             | streamscope_mcp_auth::SsrfError::PlainHttp
@@ -639,11 +640,11 @@ pub(crate) async fn test_oidc_config(
         .await
         .map_err(|e| {
             tracing::warn!("OIDC discovery body read failed: {e}");
-            ApiError::bad_gateway("invalid discovery response")
+            ApiError::bad_gateway("the identity provider's discovery document is not valid")
         })?;
     let config: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
         tracing::warn!("OIDC discovery JSON parse failed: {e}");
-        ApiError::bad_gateway("invalid discovery response")
+        ApiError::bad_gateway("the identity provider's discovery document is not valid")
     })?;
 
     Ok(Json(OidcTestResponse {

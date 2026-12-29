@@ -44,6 +44,7 @@
   // period alone. Nothing here knows what the figure is; the page passes rows and
   // series.
   import { useLoadView } from '#lib/loadView.svelte.js';
+  import { m } from '#lib/paraglide/messages.js';
   import ChartCard from './ChartCard.svelte';
   import ChartTable from './ChartTable.svelte';
   import TimeSeriesPlot from './TimeSeriesPlot.svelte';
@@ -142,8 +143,8 @@
   const seriesOf = (rows: ChartRow[], list: ChartSeries[]) =>
     list.filter((s) => !s.tooltipOnly || rows.some((r) => reading(r, s.key) != null));
   const panes = $derived([
-    ...(recent ? [{ pane: recent, fallback: 'No reading lately', live: true }] : []),
-    { pane: history, fallback: 'No data for this period', live: false },
+    ...(recent ? [{ pane: recent, fallback: m.chart_recent_empty(), live: true }] : []),
+    { pane: history, fallback: m.chart_empty(), live: false },
   ]);
   // The period's plots after a period change: another view's figures, never
   // shown for this one's, while the last minutes stay.
@@ -155,7 +156,7 @@
 
 <ChartCard
   {title}
-  aside={recent?.note && recent.error ? `${recent.note} · stale` : recent?.note}
+  aside={recent?.note && recent.error ? `${recent.note} · ${m.chart_stale()}` : recent?.note}
   loading={(recent?.loading ?? true) && (history.loading ?? false)}
   legend={drawn}
   references={keyReferences}
@@ -194,7 +195,7 @@
                   <span class="truncate" title={p.pane.label}>{p.pane.label}</span>
                   {#if p.pane.error && !empty}
                     <!-- The last figures stay drawn: say they are no longer current. -->
-                    <span class="text-(--warning-text) whitespace-nowrap" title={p.pane.error} data-pane-stale>stale</span>
+                    <span class="text-(--warning-text) whitespace-nowrap" title={p.pane.error} data-pane-stale>{m.chart_stale()}</span>
                   {/if}
                 </p>
               {/if}
@@ -213,7 +214,7 @@
                     <div class="w-full h-full bg-(--bg-primary) rounded-sm animate-pulse"></div>
                   {:else if empty && p.pane.error}
                     <div class="w-full h-full flex items-center justify-center" data-pane-error>
-                      <p class="text-xs text-(--warning-text) text-center">Could not load: {p.pane.error}</p>
+                      <p class="text-xs text-(--warning-text) text-center">{m.chart_load_error({ error: p.pane.error })}</p>
                     </div>
                   {:else if empty}
                     <div class="w-full h-full flex items-center justify-center" data-pane-empty>
@@ -250,7 +251,7 @@
         class="self-start mt-1 text-xs font-medium text-(--accent) hover:underline"
         aria-expanded={showAll}
         onclick={() => (showAll = !showAll)}
-      >{showAll ? 'Show fewer' : `Show all ${plots.length}`}</button>
+      >{showAll ? m.chart_show_fewer() : m.chart_show_all({ count: plots.length })}</button>
     {/if}
   </div>
 </ChartCard>

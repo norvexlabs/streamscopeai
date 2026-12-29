@@ -9,6 +9,7 @@
 
 import type { components } from './generated/api-types';
 import type { IconName, Tone } from './icons';
+import { m } from './paraglide/messages.js';
 
 /** A deployment setting as the gateways run it: equal ends when they agree. */
 export interface FleetMs {
@@ -54,9 +55,6 @@ export function formatWaitRange(w: { low_ms: number; high_ms: number }, fmt: (ms
   return w.low_ms === w.high_ms ? fmt(w.low_ms) : `${fmt(w.low_ms)}–${fmt(w.high_ms)}`;
 }
 
-function plural(n: number, one: string, many: string): string {
-  return `${n} ${n === 1 ? one : many}`;
-}
 
 /**
  * What is assigned this class explicitly, in words. The default class also
@@ -70,10 +68,14 @@ export function assignmentSummary(c: {
   is_default: boolean;
 }): string[] {
   const parts: string[] = [];
-  if (c.workspace_count > 0) parts.push(plural(c.workspace_count, 'workspace', 'workspaces'));
-  if (c.key_count > 0) parts.push(plural(c.key_count, 'key', 'keys'));
-  if (c.route_target_count > 0) parts.push(plural(c.route_target_count, 'route target', 'route targets'));
-  if (c.is_default) parts.push(parts.length > 0 ? 'and everything without a class' : 'everything without a class');
+  if (c.workspace_count > 0) {
+    parts.push(c.workspace_count === 1 ? m.llm_qos_workspaces_one() : m.llm_qos_workspaces_other({ count: c.workspace_count }));
+  }
+  if (c.key_count > 0) parts.push(c.key_count === 1 ? m.llm_qos_keys_one() : m.llm_qos_keys_other({ count: c.key_count }));
+  if (c.route_target_count > 0) {
+    parts.push(c.route_target_count === 1 ? m.llm_qos_targets_one() : m.llm_qos_targets_other({ count: c.route_target_count }));
+  }
+  if (c.is_default) parts.push(parts.length > 0 ? m.llm_qos_and_unclassed() : m.llm_qos_unclassed());
   return parts;
 }
 
@@ -143,12 +145,12 @@ export function fieldsForMode(
       const scheduling_dialect = gateway.engine_priority ? 'vllm_priority' : 'none';
       if (gateway.adaptive) {
         if (gateway.endpoint_queue_bounds) {
-          return { error: 'A learned limit replaces the engine queue bound: clear it on every endpoint first.' };
+          return { error: m.llm_qos_err_clear_queue_bounds() };
         }
         return { scheduling_dialect, max_in_flight: gateway.max_in_flight, waiting_threshold: null, adaptive_concurrency: true };
       }
       if (gateway.max_in_flight == null && gateway.waiting_threshold == null && !gateway.endpoint_bounds) {
-        return { error: 'Set the requests in flight per engine, the engine queue allowed, or both.' };
+        return { error: m.llm_qos_err_bound_needed() };
       }
       return {
         scheduling_dialect,
@@ -166,16 +168,16 @@ export type AdaptiveLiveState = components['schemas']['AdaptiveState'];
 
 /** How each state of a learned limit is shown. */
 export const ADAPTIVE_STATE: Record<AdaptiveLiveState, { label: string; icon: IconName; tone: Tone; detail: string }> = {
-  unknown: { label: 'Unknown', icon: 'info', tone: 'neutral', detail: 'A newer gateway reported a state this console does not know.' },
-  starting: { label: 'Starting', icon: 'info', tone: 'neutral', detail: 'Waiting for a second engine reading to compare with the first.' },
-  steady: { label: 'Steady', icon: 'checkCircle', tone: 'success', detail: 'Nothing pressed against the limit, or nothing said to change it.' },
-  probing: { label: 'Probing', icon: 'trendingUp', tone: 'info', detail: "Requests are held at the limit and the engine has memory to spare: the limit grows one step per engine round trip (its average time to first token), so each step's effect shows in the cache before the next." },
-  backing_off: { label: 'Backing off', icon: 'arrowDown', tone: 'warning', detail: 'The engine preempted, or its KV cache reached its 97 % ceiling: the limit was cut to half of what was in flight (never below one).' },
-  memory_bound: { label: 'Memory target reached', icon: 'memory', tone: 'info', detail: "Requests are held at the limit because the engine's memory is committed to its 90 % target: each running request is counted at the size requests reach by their end (their prompt and answer), not at what it holds so far, and one more would take the cache past the target. The limit holds where it is. More requests fit once running ones finish; more memory (a larger GPU) raises what fits." },
-  at_ceiling: { label: 'At ceiling', icon: 'info', tone: 'info', detail: 'Requests are held at the ceiling set on the QoS tab while the engine has KV cache to spare: raise the ceiling to let the limit grow.' },
-  latency_bound: { label: 'Token latency target', icon: 'clock', tone: 'info', detail: "The engine's inter-token latency is above its target — by default three times the engine's own time per token at low load, or the figure set on the QoS tab: the limit does not grow, and steps down while the latency stays above it. A higher target, or none, trades faster tokens for more work." },
-  engine_queueing: { label: 'Engine is queueing', icon: 'triangleAlert', tone: 'warning', detail: "The engine keeps requests waiting although its KV cache has room. Its per-step token budget, whole-prompt admission or --max-num-seqs is the limit; the gateway holds its limit where it is. For a vLLM server, the QoS tab lists the engine settings that decide this." },
-  no_reading: { label: 'Engine not heard', icon: 'blocked', tone: 'error', detail: "A gateway replica has no fresh engine reading, or one without the KV-cache gauge: it keeps the last learned limit (within the ceiling), else the ceiling, until the engine answers with it again." },
+  unknown: { get label() { return m.llm_qos_adaptive_unknown(); }, icon: 'info', tone: 'neutral', get detail() { return m.llm_qos_adaptive_unknown_detail(); } },
+  starting: { get label() { return m.llm_qos_adaptive_starting(); }, icon: 'info', tone: 'neutral', get detail() { return m.llm_qos_adaptive_starting_detail(); } },
+  steady: { get label() { return m.llm_qos_adaptive_steady(); }, icon: 'checkCircle', tone: 'success', get detail() { return m.llm_qos_adaptive_steady_detail(); } },
+  probing: { get label() { return m.llm_qos_adaptive_probing(); }, icon: 'trendingUp', tone: 'info', get detail() { return m.llm_qos_adaptive_probing_detail(); } },
+  backing_off: { get label() { return m.llm_qos_adaptive_backing_off(); }, icon: 'arrowDown', tone: 'warning', get detail() { return m.llm_qos_adaptive_backing_off_detail(); } },
+  memory_bound: { get label() { return m.llm_qos_adaptive_memory_bound(); }, icon: 'memory', tone: 'info', get detail() { return m.llm_qos_adaptive_memory_bound_detail(); } },
+  at_ceiling: { get label() { return m.llm_qos_adaptive_at_ceiling(); }, icon: 'info', tone: 'info', get detail() { return m.llm_qos_adaptive_at_ceiling_detail(); } },
+  latency_bound: { get label() { return m.llm_qos_adaptive_latency_bound(); }, icon: 'clock', tone: 'info', get detail() { return m.llm_qos_adaptive_latency_bound_detail(); } },
+  engine_queueing: { get label() { return m.llm_qos_adaptive_engine_queueing(); }, icon: 'triangleAlert', tone: 'warning', get detail() { return m.llm_qos_adaptive_engine_queueing_detail(); } },
+  no_reading: { get label() { return m.llm_qos_engine_not_heard(); }, icon: 'blocked', tone: 'error', get detail() { return m.llm_qos_adaptive_no_reading_detail(); } },
 };
 
 // ── What the scheduler is doing now ──────────────────────────────────────────
@@ -220,10 +222,10 @@ export const SCHEDULER_STATE: Record<
   SchedulerState,
   { label: string; icon: IconName; tone: Tone; detail: string }
 > = {
-  unknown: { label: 'No report', icon: 'info', tone: 'neutral', detail: 'No gateway reports on this server: it is not gated and its engines are not read.' },
-  ungated: { label: 'Not gated', icon: 'info', tone: 'neutral', detail: 'The gateway holds nothing for this server: every request goes straight to the engine, whose own queue is shown below. Choose Gateway-managed on its QoS tab to have priority decide.' },
-  idle: { label: 'Idle', icon: 'checkCircle', tone: 'success', detail: 'Nothing is waiting at the gateway: every request goes straight out, and classes decide nothing.' },
-  engaged: { label: 'Queuing', icon: 'clock', tone: 'info', detail: 'Requests are waiting for capacity: they go out most important class first, and fairly within a class.' },
-  shedding: { label: 'Refusing', icon: 'blocked', tone: 'error', detail: 'Requests were refused for capacity this hour: a class that is refused right away, or a wait that ran out.' },
-  degraded: { label: 'Engine not heard', icon: 'triangleAlert', tone: 'warning', detail: "A gateway replica has stopped reading an engine's metrics: its queue bound or learned limit is not applied there." },
+  unknown: { get label() { return m.llm_qos_sched_unknown(); }, icon: 'info', tone: 'neutral', get detail() { return m.llm_qos_sched_unknown_detail(); } },
+  ungated: { get label() { return m.llm_qos_sched_ungated(); }, icon: 'info', tone: 'neutral', get detail() { return m.llm_qos_sched_ungated_detail(); } },
+  idle: { get label() { return m.llm_qos_sched_idle(); }, icon: 'checkCircle', tone: 'success', get detail() { return m.llm_qos_sched_idle_detail(); } },
+  engaged: { get label() { return m.llm_qos_sched_engaged(); }, icon: 'clock', tone: 'info', get detail() { return m.llm_qos_sched_engaged_detail(); } },
+  shedding: { get label() { return m.llm_qos_sched_shedding(); }, icon: 'blocked', tone: 'error', get detail() { return m.llm_qos_sched_shedding_detail(); } },
+  degraded: { get label() { return m.llm_qos_engine_not_heard(); }, icon: 'triangleAlert', tone: 'warning', get detail() { return m.llm_qos_sched_degraded_detail(); } },
 };

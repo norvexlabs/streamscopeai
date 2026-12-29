@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import type { components } from '#lib/generated/api-types.js';
   import SystemRowBadge from '#lib/components/SystemRowBadge.svelte';
   import Icon from '#lib/components/Icon.svelte';
@@ -8,6 +10,7 @@
   import { FILLER_HELP, FILLER_NAME, inputRoster } from '#lib/mcp/fillers.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
+  import { withUnit } from '#lib/formatters.js';
   import FormError from '#lib/components/forms/FormError.svelte';
   import Switch from '#lib/components/forms/Switch.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
@@ -68,7 +71,7 @@
     const { data, error } = await adminApi.POST('/api/v1/admin/mcp/upstream-servers/{id}/actions/test', {
       params: { path: { id: u.id } },
     });
-    if (error || !data) testErrors = { ...testErrors, [u.id]: extractError(error, 'The test could not run.') };
+    if (error || !data) testErrors = { ...testErrors, [u.id]: extractError(error, m.mcp_upstream_test_failed()) };
     else testResults = { ...testResults, [u.id]: data };
     testing = { ...testing, [u.id]: false };
   }
@@ -106,7 +109,7 @@
   }
 
   function authLabel(u: UpstreamRow): string {
-    return u.auth_mode === 'per_user_oauth' ? 'per-user OAuth' : 'headers';
+    return u.auth_mode === 'per_user_oauth' ? m.mcp_upstreams_auth_oauth() : m.mcp_upstreams_auth_headers();
   }
 </script>
 
@@ -114,15 +117,15 @@
   <!-- Header -->
   <div class="flex items-center justify-between px-6 py-4 border-b border-(--border)">
     <div>
-      <h3 class="text-lg font-semibold text-(--text-primary)">Upstream MCP Servers</h3>
+      <h3 class="text-lg font-semibold text-(--text-primary)">{m.mcp_upstreams_title()}</h3>
       <p class="text-sm text-(--text-secondary) mt-1">
-        Real MCP servers we proxy to. Each carries its own URL, auth mode, and capability surface.
+        {m.mcp_upstreams_help()}
       </p>
     </div>
     <button
       type="button"
       class="btn-primary ml-4 shrink-0"
-      onclick={onOpenNew}>+ New Upstream</button>
+      onclick={onOpenNew}>{m.mcp_upstreams_new()}</button>
   </div>
 
   <FormError message={upstreamsError} class="m-4" />
@@ -131,14 +134,14 @@
     <div class="px-6 py-4"><Skeleton /></div>
   {:else if upstreams.length === 0}
     <div class="px-6 py-12 text-center">
-      <h4 class="text-base font-medium text-(--text-primary) mb-2">No upstreams configured</h4>
+      <h4 class="text-base font-medium text-(--text-primary) mb-2">{m.mcp_upstreams_empty()}</h4>
       <p class="text-sm text-(--text-secondary) max-w-md mx-auto mb-4">
-        Register a real MCP server (URL + auth mode) so you can attach it to one of your endpoints.
+        {m.mcp_upstreams_empty_help()}
       </p>
       <button
         type="button"
         class="btn-primary"
-        onclick={onOpenNew}>+ New Upstream</button>
+        onclick={onOpenNew}>{m.mcp_upstreams_new()}</button>
     </div>
   {:else}
     <div class="divide-y divide-(--border)">
@@ -154,7 +157,7 @@
               <button
                 type="button"
                 class="text-(--text-secondary) hover:text-(--text-primary)"
-                aria-label="Toggle expand"
+                aria-label={m.mcp_toggle_details()}
                 aria-expanded={isExpanded}
                 onclick={() => toggleExpand(u.id)}>
                 <span class="inline-flex transition-transform {isExpanded ? 'rotate-90' : ''}"><Icon name="chevronRight" size="sm" tone="neutral" /></span>
@@ -165,7 +168,7 @@
                 <p class="text-sm text-(--text-primary) font-medium flex items-center gap-2">
                   {u.name}
                   {#if isBuiltIn}
-                    <SystemRowBadge title="System upstream — managed by the gateway. Configure via the Web tab." />
+                    <SystemRowBadge title={m.mcp_upstreams_system()} />
                   {/if}
                 </p>
                 <p class="text-xs text-(--text-secondary) truncate font-mono">{u.upstream_url}</p>
@@ -179,21 +182,21 @@
                       ? 'bg-(--info-bg) text-(--info-text)'
                       : 'bg-(--bg-primary) border border-(--border) text-(--text-secondary)'}"
                   title={summary.missing.length > 0
-                    ? `Missing administrator value: ${summary.missing.join(', ')} — every call fails until it is set`
+                    ? m.mcp_upstreams_missing_title({ names: summary.missing.join(', ') })
                     : oauthBad
-                      ? 'OAuth client incomplete — set the Client ID and Secret (Edit) before granting this endpoint or connecting from the portal'
+                      ? m.mcp_upstreams_oauth_incomplete_title()
                       : ''}
                 >
                   {authLabel(u)}{#if oauthBad || summary.missing.length > 0} ⚠{/if}
                 </span>
                 {#if summary.user > 0}
-                  <span class="inline-block px-1.5 py-0.5 text-[10px] rounded-sm bg-(--tag-violet-bg) text-(--tag-violet-text)" title="Inputs each user fills in the portal">user inputs: {summary.user}</span>
+                  <span class="inline-block px-1.5 py-0.5 text-[10px] rounded-sm bg-(--tag-violet-bg) text-(--tag-violet-text)" title={m.mcp_upstreams_user_inputs_title()}>{m.mcp_upstreams_user_inputs({ count: summary.user })}</span>
                 {/if}
                 {#if summary.client.length > 0}
-                  <span class="inline-block px-1.5 py-0.5 text-[10px] rounded-sm font-mono bg-(--bg-primary) border border-(--border) text-(--text-secondary)" title="Headers the client sends on every request">client: {summary.client.join(', ')}</span>
+                  <span class="inline-block px-1.5 py-0.5 text-[10px] rounded-sm font-mono bg-(--bg-primary) border border-(--border) text-(--text-secondary)" title={m.mcp_upstreams_client_title()}>{m.mcp_client_headers({ names: summary.client.join(', ') })}</span>
                 {/if}
                 {#if usingVses.length > 0}
-                  <span class="text-[10px] text-(--text-secondary)">used by:</span>
+                  <span class="text-[10px] text-(--text-secondary)">{m.mcp_upstreams_used_by()}</span>
                   {#each usingVses.slice(0, 3) as vs}
                     <a
                       href={thref(slug, '/gateways/mcp?tab=endpoints')}
@@ -213,15 +216,15 @@
                   data-testid="upstream-test"
                   class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) disabled:opacity-50"
                   disabled={testing[u.id] === true}
-                  title="Call the upstream with the administrator's values and list what it serves"
+                  title={m.mcp_upstreams_test_title()}
                   onclick={() => void runTest(u)}
-                >{testing[u.id] ? 'Testing…' : 'Test'}</button>
+                >{testing[u.id] ? m.common_testing() : m.common_test()}</button>
               {/if}
               <Switch
                 size="sm"
                 checked={u.enabled}
-                label="Enable {u.name}"
-                title="{u.enabled ? 'Disable' : 'Enable'} upstream"
+                label={m.mcp_enable_name({ name: u.name })}
+                title={u.enabled ? m.mcp_upstreams_disable() : m.mcp_upstreams_enable()}
                 save={(next) => onToggleEnabled(u, next)}
               />
               <button
@@ -229,25 +232,25 @@
                 class="text-xs font-medium {isBuiltIn ? 'text-(--text-secondary) opacity-50 cursor-not-allowed' : 'text-(--accent) hover:text-(--accent-hover)'}"
                 disabled={isBuiltIn}
                 aria-disabled={isBuiltIn}
-                title={isBuiltIn ? 'System upstream — manage via the Web tab' : 'Edit upstream'}
+                title={isBuiltIn ? m.mcp_upstreams_system_manage() : m.mcp_upstreams_edit()}
                 onclick={() => { if (!isBuiltIn) onOpenEdit(u); }}
-              >Edit</button>
+              >{m.common_edit()}</button>
               <button
                 type="button"
                 class="text-xs font-medium {isBuiltIn ? 'text-(--text-secondary) opacity-50 cursor-not-allowed' : 'text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm'}"
                 disabled={isBuiltIn}
                 aria-disabled={isBuiltIn}
-                title={isBuiltIn ? 'System upstream — cannot be deleted' : 'Delete upstream'}
+                title={isBuiltIn ? m.mcp_upstreams_system_no_delete() : m.mcp_upstreams_delete()}
                 onclick={() => { if (!isBuiltIn) onDelete(u); }}
-              >Delete</button>
+              >{m.common_delete()}</button>
             </div>
           </div>
 
           {#if summary.missing.length > 0}
             <div class="mt-2 ml-7 flex items-center gap-2 text-xs text-(--warning-text)" data-testid="upstream-missing-admin">
-              <span>Administrator value not set: <code class="font-mono">{summary.missing.join(', ')}</code> — calls fail until set.</span>
+              <span><RichText text={m.mcp_upstreams_not_set({ names: summary.missing.join(', ') })} /></span>
               {#if !isBuiltIn}
-                <button type="button" class="font-medium text-(--accent) hover:text-(--accent-hover) underline" onclick={() => onOpenEdit(u)}>Set it</button>
+                <button type="button" class="font-medium text-(--accent) hover:text-(--accent-hover) underline" onclick={() => onOpenEdit(u)}>{m.mcp_upstreams_set_it()}</button>
               {/if}
             </div>
           {/if}
@@ -262,19 +265,19 @@
             <div class="mt-4 ml-7 bg-(--bg-primary) rounded-lg p-4 space-y-2">
               <div class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
                 <div>
-                  <span class="text-(--text-secondary)">Transport:</span>
+                  <span class="text-(--text-secondary)">{m.mcp_upstreams_transport()}</span>
                   <span class="text-(--text-primary) font-mono ml-1">{u.transport}</span>
                 </div>
                 <div>
-                  <span class="text-(--text-secondary)">Connect timeout:</span>
-                  <span class="text-(--text-primary) font-mono ml-1">{u.connect_timeout_ms}ms</span>
+                  <span class="text-(--text-secondary)">{m.mcp_upstreams_connect_timeout()}</span>
+                  <span class="text-(--text-primary) font-mono ml-1">{withUnit(u.connect_timeout_ms, 'ms')}</span>
                 </div>
                 <div>
-                  <span class="text-(--text-secondary)">Request timeout:</span>
-                  <span class="text-(--text-primary) font-mono ml-1">{u.request_timeout_ms}ms</span>
+                  <span class="text-(--text-secondary)">{m.mcp_upstreams_request_timeout()}</span>
+                  <span class="text-(--text-primary) font-mono ml-1">{withUnit(u.request_timeout_ms, 'ms')}</span>
                 </div>
                 <div>
-                  <span class="text-(--text-secondary)">Cred version:</span>
+                  <span class="text-(--text-secondary)">{m.mcp_upstreams_cred_version()}</span>
                   <span class="text-(--text-primary) font-mono ml-1">{u.cred_version}</span>
                 </div>
               </div>
@@ -283,22 +286,20 @@
               {/if}
               {#if u.auth_mode === 'per_user_oauth'}
                 <div class="pt-2 border-t border-(--border)">
-                  <p class="text-[10px] text-(--text-secondary) uppercase tracking-wider">Per-user OAuth</p>
+                  <p class="text-[10px] text-(--text-secondary) uppercase tracking-wider">{m.mcp_sign_in_oauth()}</p>
                   <p class="text-xs text-(--text-secondary) mt-1">
-                    Each user connects individually via the portal with their own account; the
-                    Client ID/Secret is the single OAuth-App credential the gateway registers once
-                    with the provider. Issuer:
+                    {m.mcp_upstreams_oauth_help()}
                     <code class="font-mono">{u.oauth_issuer_url ?? '--'}</code>
                   </p>
                   {#if oauthBad}
                     <div class="mt-2 flex items-center gap-2 text-xs text-(--warning-text)">
-                      <span>⚠ OAuth client incomplete — set the Client ID and Secret before granting this endpoint to a workspace or connecting from the portal.</span>
+                      <span>{m.mcp_upstreams_oauth_incomplete()}</span>
                       {#if !isBuiltIn}
                         <button
                           type="button"
                           class="font-medium text-(--accent) hover:text-(--accent-hover) underline"
                           onclick={() => onOpenEdit(u)}
-                        >Configure</button>
+                        >{m.mcp_upstreams_configure()}</button>
                       {/if}
                     </div>
                   {/if}
@@ -306,7 +307,7 @@
               {/if}
               {#if u.remote.headers && u.remote.headers.length > 0}
                 <div class="pt-2 border-t border-(--border)">
-                  <p class="text-[10px] text-(--text-secondary) uppercase tracking-wider">Headers</p>
+                  <p class="text-[10px] text-(--text-secondary) uppercase tracking-wider">{m.common_headers()}</p>
                   <ul class="mt-1 space-y-0.5 text-xs">
                     {#each inputRoster(u.remote, u.inputs, u.secret_input_ids) as r (r.id)}
                       <li class="flex items-center gap-2 flex-wrap" data-testid="upstream-input" data-input-id={r.id} data-state={r.state}>
@@ -316,22 +317,22 @@
                           {#if r.value !== null}
                             <code class="font-mono text-(--text-secondary)">· {r.value}</code>
                           {:else}
-                            <span class="text-(--success-text)">· set</span>
+                            <span class="text-(--success-text)">{m.mcp_input_set()}</span>
                           {/if}
                         {:else if r.state === 'missing'}
-                          <span class="text-(--warning-text)">· not set — calls fail until set</span>
+                          <span class="text-(--warning-text)">{m.mcp_input_missing()}</span>
                         {:else if r.state === 'unset'}
-                          <span class="text-(--text-secondary)">· not set (optional)</span>
+                          <span class="text-(--text-secondary)">{m.mcp_input_unset()}</span>
                         {:else if r.filler === 'user'}
-                          <span class="text-(--text-secondary)">· in the portal's MCP Sign-ins page</span>
+                          <span class="text-(--text-secondary)">{m.mcp_input_user()}</span>
                         {:else if r.filler === 'client'}
-                          <span class="text-(--text-secondary)">· on each request</span>
+                          <span class="text-(--text-secondary)">{m.mcp_input_client()}</span>
                         {/if}
                       </li>
                     {/each}
                   </ul>
                   {#if summary.admin === 0 && summary.user === 0 && summary.client.length === 0}
-                    <p class="text-xs text-(--text-secondary) mt-1">Fixed headers only.</p>
+                    <p class="text-xs text-(--text-secondary) mt-1">{m.mcp_upstreams_fixed_only()}</p>
                   {/if}
                 </div>
               {/if}

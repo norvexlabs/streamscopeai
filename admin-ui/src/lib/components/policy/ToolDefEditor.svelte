@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import type { components } from '#lib/generated/api-types.js';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
 
@@ -55,7 +56,7 @@
     if (hydrated === null) {
       properties = [];
       rawMode = true;
-      modeBanner = 'This schema has nested structure or unsupported types — staying in raw JSON mode.';
+      modeBanner = m.tool_def_raw_only();
     } else {
       properties = hydrated;
       rawMode = false;
@@ -216,7 +217,7 @@
       }
       const hydrated = tryHydrateProperties(parsed);
       if (hydrated === null) {
-        modeBanner = 'This schema has nested structure or unsupported types — staying in raw JSON mode.';
+        modeBanner = m.tool_def_raw_only();
         return;
       }
       properties = hydrated;
@@ -235,7 +236,7 @@
 <div class="border border-(--border) rounded-lg p-3 space-y-3 bg-(--bg-primary)/30">
   <div class="grid grid-cols-3 gap-3">
     <div class="col-span-1">
-      <label for="td-name" class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1">Tool name</label>
+      <label for="td-name" class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1">{m.tool_def_name()}</label>
       <input
         id="td-name"
         type="text"
@@ -246,13 +247,13 @@
       />
     </div>
     <div class="col-span-2">
-      <label for="td-desc" class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1">Description</label>
+      <label for="td-desc" class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1">{m.common_description()}</label>
       <input
         id="td-desc"
         type="text"
         bind:value={description}
         {disabled}
-        placeholder="What the model is told this tool does"
+        placeholder={m.tool_def_description_placeholder()}
         class="w-full px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-sm focus:outline-hidden focus:border-(--accent) disabled:opacity-50"
       />
     </div>
@@ -260,14 +261,14 @@
 
   <div>
     <div class="flex items-center justify-between mb-2">
-      <span class="text-xs uppercase tracking-wider text-(--text-secondary)">Parameters (JSON Schema)</span>
+      <span class="text-xs uppercase tracking-wider text-(--text-secondary)">{m.tool_def_parameters()}</span>
       <button
         type="button"
         onclick={toggleRawMode}
         {disabled}
         class="text-xs text-(--accent) hover:underline disabled:opacity-50"
       >
-        {rawMode ? 'Form mode' : 'Edit raw JSON…'}
+        {rawMode ? m.tool_def_form_mode() : m.tool_def_raw_mode()}
       </button>
     </div>
 
@@ -285,7 +286,7 @@
         class="w-full px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-xs font-mono whitespace-pre focus:outline-hidden focus:border-(--accent) disabled:opacity-50"
       ></textarea>
       <p class="text-[10px] mt-1 {rawError ? 'text-(--error)' : 'text-(--success)'}">
-        {#if rawError}✕ {rawError}{:else}✓ valid JSON{/if}
+        {#if rawError}✕ {rawError}{:else}✓ {m.tool_def_valid()}{/if}
       </p>
     {:else}
       <div class="space-y-2">
@@ -296,20 +297,23 @@
               value={row.name}
               oninput={(e) => setProp(row.id, 'name', (e.currentTarget as HTMLInputElement).value)}
               {disabled}
-              aria-label="Property name"
-              placeholder="property"
+              aria-label={m.tool_def_property_name()}
+              placeholder={m.tool_def_property_placeholder()}
               class="col-span-3 px-2 py-1 bg-(--bg-primary) border border-(--border) rounded-sm text-xs font-mono focus:outline-hidden focus:border-(--accent) disabled:opacity-50"
             />
             <SelectInput
               value={row.type}
               onchange={(e) => setProp(row.id, 'type', (e.currentTarget as HTMLSelectElement).value as PropType)}
               {disabled}
-              aria-label="Property type"
+              aria-label={m.tool_def_property_type()}
               class="col-span-2"
             >
               <option value="string">string</option>
+              <!-- i18n-ok: a JSON Schema type -->
               <option value="number">number</option>
+              <!-- i18n-ok: a JSON Schema type -->
               <option value="integer">integer</option>
+              <!-- i18n-ok: a JSON Schema type -->
               <option value="boolean">boolean</option>
               <option value="array<string>">array&lt;string&gt;</option>
             </SelectInput>
@@ -318,8 +322,8 @@
               value={row.description}
               oninput={(e) => setProp(row.id, 'description', (e.currentTarget as HTMLInputElement).value)}
               {disabled}
-              aria-label="Property description"
-              placeholder="description"
+              aria-label={m.tool_def_property_description()}
+              placeholder={m.tool_def_property_description_placeholder()}
               class="col-span-5 px-2 py-1 bg-(--bg-primary) border border-(--border) rounded-sm text-xs focus:outline-hidden focus:border-(--accent) disabled:opacity-50"
             />
             <label class="col-span-1 flex items-center gap-1 text-[11px] text-(--text-secondary) px-1">
@@ -330,13 +334,13 @@
                 {disabled}
                 class="w-3 h-3"
               />
-              req
+              {m.tool_def_required_short()}
             </label>
             <button
               type="button"
               onclick={() => removeProperty(row.id)}
               {disabled}
-              aria-label="Remove property"
+              aria-label={m.tool_def_property_remove()}
               class="col-span-1 p-1 text-(--text-secondary) hover:text-(--error) text-xs justify-self-end disabled:opacity-50"
             ><span aria-hidden="true">✕</span></button>
             {#if row.type === 'string'}
@@ -345,22 +349,22 @@
                 value={row.enumValues}
                 oninput={(e) => setProp(row.id, 'enumValues', (e.currentTarget as HTMLInputElement).value)}
                 {disabled}
-                aria-label="Property enum values (pipe-separated)"
-                placeholder="enum values (pipe-separated, optional)"
+                aria-label={m.tool_def_enum()}
+                placeholder={m.tool_def_enum_placeholder()}
                 class="col-span-12 px-2 py-1 bg-(--bg-primary) border border-(--border) rounded-sm text-xs font-mono focus:outline-hidden focus:border-(--accent) disabled:opacity-50"
               />
             {/if}
           </div>
         {/each}
         {#if properties.length === 0}
-          <p class="text-[10px] text-(--text-secondary) italic">No properties — this tool takes no arguments. Most useful tools declare at least one.</p>
+          <p class="text-[10px] text-(--text-secondary) italic">{m.tool_def_no_properties()}</p>
         {/if}
         <button
           type="button"
           onclick={addProperty}
           {disabled}
           class="text-xs text-(--accent) hover:underline disabled:opacity-50"
-        >+ Add property</button>
+        >{m.tool_def_property_add()}</button>
       </div>
     {/if}
   </div>

@@ -278,7 +278,7 @@ pub async fn create(
     let id = Uuid::new_v4();
     let handle = match req.handle.as_deref() {
         Some(h) if shipped_seed_keys().iter().any(|k| k == h) => {
-            return Err(ApiError::conflict(format!("the handle '{h}' is a seeded list's"), ApiErrorCode::DestinationListHandleTaken));
+            return Err(ApiError::conflict(format!("the handle '{h}' belongs to a built-in list: choose another one"), ApiErrorCode::DestinationListHandleTaken));
         }
         Some(h) if is_handle(h) => h.to_string(),
         Some(_) => return Err(bad_handle()),
@@ -544,7 +544,7 @@ pub async fn reset_all(mut db: TenantConn) -> Result<Json<ActionResponse>, ApiEr
     let seeds = SeedLoader::new().load_destination_lists();
     if seeds.is_empty() {
         tracing::error!("destination lists reset: no seeded lists on disk");
-        return Err(ApiError::internal("no seeded destination lists on disk"));
+        return Err(ApiError::internal("the built-in destination lists were not found on this server"));
     }
     let tenant_id = db.tenant_uuid();
     let keys: Vec<String> = seeds.iter().map(|s| s.key.clone()).collect();
@@ -724,7 +724,7 @@ pub(crate) async fn validate_attachments(
     unique.sort_unstable();
     unique.dedup();
     if unique.len() != attachments.len() {
-        return Err(ApiError::bad_request("a destination list is attached once, as allow or as block")
+        return Err(ApiError::bad_request("attach a destination list only once: to allow or to block")
             .code(ApiErrorCode::ValidationFailed));
     }
     let live: Vec<Uuid> =

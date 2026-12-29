@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   // Session export: the profiles that decide what each workspace sends, the
   // destinations it is sent to, and what was sent.
   import { getTabFromUrl } from '#lib/tabs.js';
@@ -13,11 +14,11 @@
 </script>
 
 <Page
-  title="Session export"
-  subtitle="Send sessions to another product, to check their quality or look into a security finding. Any product that takes OpenTelemetry works, such as Phoenix or an OpenTelemetry Collector. Nothing is sent until a rule says so."
+  title={m.export_title()}
+  subtitle={m.export_subtitle()}
 >
   <Tabs
-    tabs={[{ id: 'profiles', label: 'Profiles' }, { id: 'destinations', label: 'Products' }, { id: 'deliveries', label: 'Deliveries' }]}
+    tabs={[{ id: 'profiles', label: m.common_profiles() }, { id: 'destinations', label: m.export_tab_products() }, { id: 'deliveries', label: m.export_tab_deliveries() }]}
     {active}
     onchange={(t) => { active = t as typeof active; }}
     class="mb-6"

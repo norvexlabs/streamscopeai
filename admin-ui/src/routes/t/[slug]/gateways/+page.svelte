@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { fetchAllPages } from '#lib/api-helpers.js';
   import { onMount } from 'svelte';
@@ -96,40 +97,40 @@
   // a tile here — one missing is a type error, not a hub that omits it.
   const content: Record<GatewayHref, TileContent> = $derived({
     '/gateways/llm': {
-      title: 'LLM Gateway',
-      tagline: 'One endpoint, every model.',
+      title: m.gateways_llm_title(),
+      tagline: m.gateways_llm_tagline(),
       blurb:
-        'Your apps call /v1/… with a Streamscope key; we route to OpenAI, Anthropic, and Gemini and translate protocols on the fly. Budgets, audit, and request/response transforms apply centrally.',
+        m.gateways_llm_blurb(),
       stats: [
-        { label: 'Downstream providers', value: fmt(llmProviders) },
-        { label: 'Upstream servers', value: fmt(llmServers) },
-        { label: 'Upstream models', value: fmt(llmModels) },
-        { label: 'Pass-through on', value: fmt(llmPassthroughOn) },
+        { label: m.gateways_downstream_providers(), value: fmt(llmProviders) },
+        { label: m.gateways_upstream_servers(), value: fmt(llmServers) },
+        { label: m.gateways_upstream_models(), value: fmt(llmModels) },
+        { label: m.gateways_passthrough_on(), value: fmt(llmPassthroughOn) },
       ],
     },
     '/gateways/mcp': {
-      title: 'MCP Gateway',
-      tagline: 'One URL, every tool server.',
+      title: m.gateways_mcp_title(),
+      tagline: m.gateways_mcp_tagline(),
       blurb:
-        'Agents connect to /mcp/<slug>; we hold the upstream credentials (shared headers, values or an OAuth sign-in per user, or headers the client sends), enforce tool & resource policy, and audit every call. Built-in web search included.',
+        m.gateways_mcp_blurb(),
       stats: [
-        { label: 'Upstream tool servers', value: fmt(mcpUpstreams) },
-        { label: 'Endpoints', value: fmt(mcpEndpoints) },
-        { label: 'OAuth clients', value: fmt(mcpOauthClients) },
+        { label: m.gateways_tool_servers(), value: fmt(mcpUpstreams) },
+        { label: m.gateways_endpoints(), value: fmt(mcpEndpoints) },
+        { label: m.gateways_oauth_clients(), value: fmt(mcpOauthClients) },
         {
-          label: 'Web search',
-          value: webSearchEnabled === null ? '—' : webSearchEnabled ? 'Enabled' : 'Disabled',
+          label: m.gateways_web_search(),
+          value: webSearchEnabled === null ? '—' : webSearchEnabled ? m.gateways_web_search_on() : m.gateways_web_search_off(),
         },
       ],
     },
     '/gateways/a2a': {
-      title: 'A2A Gateway',
-      tagline: 'One mount, every remote agent.',
+      title: m.gateways_a2a_title(),
+      tagline: m.gateways_a2a_tagline(),
       blurb:
-        'Clients delegate whole tasks to /a2a/<slug>; we fetch and screen each remote agent’s card, hold its credential, enforce workspace access and policy, and audit every call.',
+        m.gateways_a2a_blurb(),
       stats: [
-        { label: 'Remote agents', value: fmt(a2aAgents) },
-        { label: 'Enabled', value: fmt(a2aEnabled) },
+        { label: m.gateways_remote_agents(), value: fmt(a2aAgents) },
+        { label: m.gateways_agents_enabled(), value: fmt(a2aEnabled) },
       ],
     },
   });
@@ -139,10 +140,9 @@
 
 <div class="max-w-5xl mx-auto py-12 px-6"><!-- page-container-ok: deliberate centered landing/hub, not a standard content page -->
   <header class="mb-8">
-    <h1 class="text-2xl font-semibold text-(--text-primary) mb-2">Gateways</h1>
+    <h1 class="text-xl font-semibold text-(--text-primary) mb-2">{m.gateways_title()}</h1>
     <p class="text-sm text-(--text-secondary) max-w-2xl">
-      The policy and routing boundaries Streamscope puts in front of your AI traffic.
-      Each gateway is independently configured.
+      {m.gateways_intro()}
     </p>
   </header>
 

@@ -4,6 +4,8 @@
  */
 
 import { adminApi } from './api-client';
+import { extractError } from './server-errors';
+import { m } from './paraglide/messages.js';
 import { settingsPatchBody } from './settings-patch';
 import type { components } from './generated/api-types';
 
@@ -35,27 +37,7 @@ export function extractSettings(data: TenantSettings | undefined | null): Partia
   return (data ?? {}) as Partial<TenantSettings>;
 }
 
-/** Extract error message from an openapi-fetch or HTTP error response.
- *
- * Handles multiple shapes defensively:
- *   - `{ error: { message: "..." } }` — admin-api ApiErrorResponse
- *   - `{ error: "..." }`              — string-valued error
- *   - `{ message: "..." }`            — raw ApiErrorBody
- *   - plain string                    — fallthrough
- */
-export function extractError(err: unknown, fallback = 'Unknown error'): string {
-  if (typeof err === 'string' && err.trim()) return err;
-  if (err && typeof err === 'object') {
-    const e = err as { error?: unknown; message?: string };
-    if (typeof e.error === 'object' && e.error && 'message' in e.error) {
-      const msg = (e.error as { message?: string }).message;
-      if (msg) return msg;
-    }
-    if (typeof e.error === 'string' && e.error.trim()) return e.error;
-    if (typeof e.message === 'string' && e.message.trim()) return e.message;
-  }
-  return fallback;
-}
+export { extractError } from './server-errors';
 
 /** Extract the optional `code` discriminator from an admin-api error envelope.
  * Returns null when absent. Used to switch UI behavior on specific error
@@ -119,7 +101,7 @@ export async function fetchAllPages<T>(
   let offset = 0;
   while (all.length < 200_000) {
     const { data, error } = await fetchPage(offset, pageSize);
-    if (error) throw new Error(extractError(error, 'Failed to fetch page'));
+    if (error) throw new Error(extractError(error, m.api_err_page()));
     const items = data?.items ?? [];
     all.push(...items);
     if (!data?.has_more || items.length === 0) break;
@@ -134,11 +116,43 @@ export async function fetchAllPages<T>(
 type ActionImpact = components['schemas']['ActionImpact'];
 
 /** How many downstream routes a delete left pointing at nothing. */
-export function orphanedRoutes(data: { impact?: ActionImpact | null } | undefined | null): number {
+function orphanedRoutes(data: { impact?: ActionImpact | null } | undefined | null): number {
   return data?.impact?.orphaned_routes ?? 0;
+}
+
+/** The routes a delete left without a model, in words; nothing when it left none. */
+export function orphanedRoutesText(data: { impact?: ActionImpact | null } | undefined | null): string | undefined {
+  const count = orphanedRoutes(data);
+  if (count === 0) return undefined;
+  return m.llm_routes_orphaned_body({ count, providers: (data?.impact?.downstreams ?? []).join(', ') });
 }
 
 /** How many keys a member removal revoked. */
 export function keysRevoked(data: { impact?: ActionImpact | null } | undefined | null): number {
   return data?.impact?.keys_revoked ?? 0;
+}
+
+/** The keys an action revoked, in words; nothing when it revoked none. */
+export function revokedKeysText(data: { impact?: ActionImpact | null } | undefined | null): string | undefined {
+  const count = keysRevoked(data);
+  if (count === 0) return undefined;
+  return count === 1 ? m.impact_keys_one() : m.impact_keys_other({ count });
+}
+
+/** What a server delete left behind, in words: the routes without a model, then
+ *  the keys revoked. `orphaned` says whether a person has something to repair. */
+export function serverDeleteText(data: { impact?: ActionImpact | null } | undefined | null): { orphaned: boolean; text: string | undefined } {
+  const orphaned = orphanedRoutesText(data);
+  const parts = [orphaned, revokedKeysText(data)].filter((part) => part !== undefined);
+  return { orphaned: orphaned !== undefined, text: parts.length ? parts.join(' ') : undefined };
+}
+
+/** What a reset to the built-ins did, in words; nothing when the answer has no count. */
+export function restoredText(data: { impact?: ActionImpact | null } | undefined | null): string | undefined {
+  const restored = data?.impact?.builtins_restored ?? data?.impact?.items_restored;
+  if (restored == null) return undefined;
+  const kept = data?.impact?.custom_preserved ?? 0;
+  const parts = [restored === 1 ? m.impact_restored_one() : m.impact_restored_other({ count: restored })];
+  if (kept > 0) parts.push(kept === 1 ? m.impact_custom_kept_one() : m.impact_custom_kept_other({ count: kept }));
+  return parts.join(' · ');
 }

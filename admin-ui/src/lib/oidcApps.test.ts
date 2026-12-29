@@ -7,6 +7,7 @@ import {
   draftProblem,
   emptyDraft,
   fixLink,
+  problemText,
   gatewayOrigin,
   librechatEnv,
   librechatYaml,
@@ -69,8 +70,8 @@ describe('the form', () => {
   });
 
   it('keeps back only an app for people while no address is accepted', () => {
-    expect(draftProblem(draft(), 'accept the address first')).toBe('Accept the address first.');
-    expect(draftProblem(draft({ mode: 'app', service_account_user_id: 's1' }), 'accept the address first')).toBeNull();
+    expect(draftProblem(draft(), 'Accept the address first.')).toBe('Accept the address first.');
+    expect(draftProblem(draft({ mode: 'app', service_account_user_id: 's1' }), 'Accept the address first.')).toBeNull();
   });
 
   it('creates a workspace named after the app unless told otherwise', () => {
@@ -175,5 +176,12 @@ describe('the application settings', () => {
     expect(gatewayOrigin('https://ai.example.com:8443/v1/')).toBe('https://ai.example.com:8443');
     expect(mcpUrl('https://ai.example.com/v1', 'docs')).toBe('https://ai.example.com/mcp/docs');
     expect(yamlString('a\\b"c')).toBe('"a\\\\b\\"c"');
+  });
+});
+
+describe('problemText', () => {
+  it('says what to do about each problem in a sentence', () => {
+    expect(problemText('sign_in_not_oidc')).toContain('Set up single sign-on first.');
+    expect(problemText('service_account_missing')).toMatch(/Choose one\.$/);
   });
 });

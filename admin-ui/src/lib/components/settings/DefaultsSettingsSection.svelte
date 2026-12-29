@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractSettings, extractError, extractErrorCode, extractInheritedDefaults, updateSettings } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import SaveRow from '#lib/components/forms/SaveRow.svelte';
@@ -25,7 +27,7 @@
   const URL_RE = /^https?:\/\/[^/?#@:\s][^/?#@\s]*$/;
   function validateUrl(value: string): string {
     if (!value) return '';
-    if (!URL_RE.test(value)) return 'Must be http(s)://host[:port], no path or trailing slash.';
+    if (!URL_RE.test(value)) return m.settings_url_invalid();
     return '';
   }
 
@@ -61,14 +63,14 @@
       ...('api' in changes && { api_public_url: stored.api || null }),
     }, ['proxy_public_url', 'admin_public_url', 'api_public_url']);
     if (err) {
-      toast.error('Failed to save public URLs', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
+      toast.error(m.settings_url_save_failed(), { body: extractError(err), code: extractErrorCode(err) ?? undefined });
     } else if (data) {
       draft.savedChanges(sent, read(extractSettings(data)));
       const inh = extractInheritedDefaults(data);
       inheritedProxyUrl = inh.proxy_public_url ?? null;
       inheritedAdminUrl = inh.admin_public_url ?? null;
       inheritedApiUrl = inh.api_public_url ?? null;
-      toast.success('Public URLs saved');
+      toast.success(m.settings_url_saved());
     }
     saving = false;
   }
@@ -78,91 +80,90 @@
 
 <div class="space-y-4">
   <div>
-    <h3 class="text-lg font-semibold text-(--text-primary)">Public URLs</h3>
+    <h3 class="text-lg font-semibold text-(--text-primary)">{m.settings_url_title()}</h3>
     <p class="text-sm text-(--text-secondary) mt-1">
       {#if isSystemTenant}
-        Platform defaults for every tenant. Customer tenants may override these on their own Defaults tab.
-        Unset values cause dependent surfaces (Quickstart, MCP OAuth, CORS, invite links) to fail closed for any tenant that doesn't override.
+        {m.settings_url_intro_system()}
       {:else}
-        Per-tenant overrides layered over the platform defaults. Leave a field empty to inherit the default set on the system tenant.
+        {m.settings_url_intro_tenant()}
       {/if}
     </p>
   </div>
 
   <StoredForm {loading} error={loadError} onretry={loadConfig}>
   <div class="card p-5 space-y-4">
-    <FormField label="Proxy URL" for="proxy-public-url" error={proxyUrlError}>
+    <FormField label={m.settings_url_proxy()} for="proxy-public-url" error={proxyUrlError}>
       <TextInput
         id="proxy-public-url"
         bind:value={draft.value.proxy}
         type="url"
-        placeholder={inheritedProxyUrl ? `e.g. ${inheritedProxyUrl}` : 'https://gw.example.com'}
+        placeholder={inheritedProxyUrl ? m.settings_url_example({ url: inheritedProxyUrl }) : 'https://gw.example.com'}
         mono
       />
       {#snippet help()}
       {#if isSystemTenant}
         {#if !draft.value.proxy}
-          <span class="text-xs text-(--warning)">Platform default unset — Quickstart, MCP OAuth, and MCP CORS fail closed for any tenant without its own override.</span>
+          <span class="text-xs text-(--warning)">{m.settings_url_proxy_unset()}</span>
         {:else}
-          <span class="text-xs">Platform default — applies to every tenant without its own override.</span>
+          <span class="text-xs">{m.settings_url_applies()}</span>
         {/if}
       {:else if inheritedProxyUrl && !draft.value.proxy}
         <span class="text-xs">
-          Inheriting <code class="font-mono text-(--text-primary)">{inheritedProxyUrl}</code> from the platform default.
+          <RichText text={m.settings_url_inheriting({ url: inheritedProxyUrl })} codeClass="font-mono text-(--text-primary)" />
         </span>
       {:else if !inheritedProxyUrl && !draft.value.proxy}
-        <span class="text-xs text-(--warning)">No platform default set — Quickstart, MCP OAuth, and CORS will fail closed for this tenant.</span>
+        <span class="text-xs text-(--warning)">{m.settings_url_proxy_none()}</span>
       {/if}
       {/snippet}
     </FormField>
 
-    <FormField label="Admin / Portal URL" for="admin-public-url" error={adminUrlError}>
+    <FormField label={m.settings_url_admin()} for="admin-public-url" error={adminUrlError}>
       <TextInput
         id="admin-public-url"
         bind:value={draft.value.admin}
         type="url"
-        placeholder={inheritedAdminUrl ? `e.g. ${inheritedAdminUrl}` : 'https://admin.example.com'}
+        placeholder={inheritedAdminUrl ? m.settings_url_example({ url: inheritedAdminUrl }) : 'https://admin.example.com'}
         mono
       />
       {#snippet help()}
       {#if isSystemTenant}
         {#if !draft.value.admin}
-          <span class="text-xs text-(--warning)">Platform default unset — login links, invite emails, and admin/portal CORS fail closed for any tenant without its own override.</span>
+          <span class="text-xs text-(--warning)">{m.settings_url_admin_unset()}</span>
         {:else}
-          <span class="text-xs">Platform default — applies to every tenant without its own override.</span>
+          <span class="text-xs">{m.settings_url_applies()}</span>
         {/if}
       {:else if inheritedAdminUrl && !draft.value.admin}
         <span class="text-xs">
-          Inheriting <code class="font-mono text-(--text-primary)">{inheritedAdminUrl}</code> from the platform default.
+          <RichText text={m.settings_url_inheriting({ url: inheritedAdminUrl })} codeClass="font-mono text-(--text-primary)" />
         </span>
       {:else if !inheritedAdminUrl && !draft.value.admin}
-        <span class="text-xs text-(--warning)">No platform default set — login links, invite emails, and admin CORS will fail closed for this tenant.</span>
+        <span class="text-xs text-(--warning)">{m.settings_url_admin_none()}</span>
       {/if}
       {/snippet}
     </FormField>
 
-    <FormField label="Admin-API URL" for="api-public-url" error={apiUrlError}>
-      {#snippet hint()}<span class="normal-case tracking-normal">(public FQDN for scripts / CLIs)</span>{/snippet}
+    <FormField label={m.settings_url_api()} for="api-public-url" error={apiUrlError}>
+      {#snippet hint()}<span class="normal-case tracking-normal">{m.settings_url_api_hint()}</span>{/snippet}
       <TextInput
         id="api-public-url"
         bind:value={draft.value.api}
         type="url"
-        placeholder={inheritedApiUrl ? `e.g. ${inheritedApiUrl}` : 'https://api.example.com'}
+        placeholder={inheritedApiUrl ? m.settings_url_example({ url: inheritedApiUrl }) : 'https://api.example.com'}
         mono
       />
       {#snippet help()}
       {#if isSystemTenant}
         {#if !draft.value.api}
-          <span class="text-xs">The FQDN external scripts and CLIs use to reach the admin-API. Caddy already serves it; set this so operators can copy the canonical URL.</span>
+          <span class="text-xs">{m.settings_url_api_unset()}</span>
         {:else}
-          <span class="text-xs">Platform default — the FQDN external scripts use to reach the admin-API.</span>
+          <span class="text-xs">{m.settings_url_api_applies()}</span>
         {/if}
       {:else if inheritedApiUrl && !draft.value.api}
         <span class="text-xs">
-          Inheriting <code class="font-mono text-(--text-primary)">{inheritedApiUrl}</code> from the platform default.
+          <RichText text={m.settings_url_inheriting({ url: inheritedApiUrl })} codeClass="font-mono text-(--text-primary)" />
         </span>
       {:else if !inheritedApiUrl && !draft.value.api}
-        <span class="text-xs">Not configured. Set on the system tenant to advertise the script-callable admin-API URL.</span>
+        <span class="text-xs">{m.settings_url_api_none()}</span>
       {/if}
       {/snippet}
     </FormField>
@@ -171,7 +172,7 @@
       {draft}
       {saving}
       onsave={handleSave}
-      problem={proxyUrlError || adminUrlError || apiUrlError ? 'Correct the address marked above.' : null}
+      problem={proxyUrlError || adminUrlError || apiUrlError ? m.settings_url_correct() : null}
     />
   </div>
   </StoredForm>

@@ -9,14 +9,15 @@
 
 <script lang="ts">
   import TagBadge, { type TagColor } from '#lib/components/TagBadge.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   let { source }: { source: FieldSource } = $props();
 
   const META: Record<FieldSource, { color: TagColor; label: string; title: string }> = {
-    user: { color: 'violet', label: 'You', title: 'Set by you — pinned, so catalog/provider sync will not overwrite it' },
-    synced: { color: 'blue', label: 'Synced', title: 'Discovered from the upstream provider' },
-    catalog: { color: 'teal', label: 'Catalog', title: 'Inherited from the model catalog' },
-    default: { color: 'neutral', label: 'Default', title: 'Built-in default' },
+    user: { color: 'violet', label: m.source_user(), title: m.source_user_hint() },
+    synced: { color: 'blue', label: m.source_synced(), title: m.source_synced_hint() },
+    catalog: { color: 'teal', label: m.source_catalog(), title: m.source_catalog_hint() },
+    default: { color: 'neutral', label: m.common_default(), title: m.source_default_hint() },
   };
 </script>
 

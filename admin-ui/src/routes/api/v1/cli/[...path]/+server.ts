@@ -41,7 +41,7 @@ export const GET: RequestHandler = async ({ url, request }) => {
   const upstream = `${ADMIN_API_URL}${path}${url.search}`;
   const deadline = new AbortController();
   const timer = setTimeout(
-    () => deadline.abort(new DOMException('headers timeout', 'TimeoutError')),
+    () => deadline.abort(new DOMException('headers timeout', 'TimeoutError')), // i18n-ok: read by the code, not shown
     HEADERS_TIMEOUT_MS,
   );
   let res: Response;

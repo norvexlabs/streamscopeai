@@ -590,11 +590,11 @@ pub async fn connect_init(
     })?;
 
     if !row.enabled {
-        return Err(ApiError::bad_request("upstream is disabled")
+        return Err(ApiError::bad_request("this server is turned off: ask your administrator")
             .code(ApiErrorCode::McpUpstreamServerNotFound));
     }
     if row.auth_mode != "per_user_oauth" {
-        return Err(ApiError::bad_request("upstream is not per_user_oauth")
+        return Err(ApiError::bad_request("you do not need to sign in to this server")
             .code(ApiErrorCode::McpUpstreamNotPerUserOauth));
     }
     // The OAuth client is set by an administrator on the upstream; a portal
@@ -770,9 +770,9 @@ pub async fn oauth_callback(
     // grants nothing. Never logged: the whole value is a single-use credential.
     let oauth_state = q
         .state
-        .ok_or_else(|| ApiError::bad_request("missing state").code(ApiErrorCode::ValidationFailed))?;
+        .ok_or_else(|| ApiError::bad_request("the sign-in did not finish (no `state` in the answer): start it again from your MCP connections").code(ApiErrorCode::ValidationFailed))?;
     let invalid = || {
-        ApiError::bad_request("invalid state").code(ApiErrorCode::McpPendingAuthorizationInvalid)
+        ApiError::bad_request("this sign-in is not valid any more: start it again from your MCP connections").code(ApiErrorCode::McpPendingAuthorizationInvalid)
     };
     let (tenant_prefix, _) = oauth_state.split_once('.').ok_or_else(invalid)?;
     let tenant_id = Uuid::parse_str(tenant_prefix).map_err(|_| invalid())?;
@@ -805,7 +805,7 @@ pub async fn oauth_callback(
     }
     let code = q
         .code
-        .ok_or_else(|| ApiError::bad_request("missing code").code(ApiErrorCode::ValidationFailed))?;
+        .ok_or_else(|| ApiError::bad_request("the sign-in did not finish (no `code` in the answer): start it again from your MCP connections").code(ApiErrorCode::ValidationFailed))?;
     let mut answer = format!("state={}&code={}", urlencode(&oauth_state), urlencode(&code));
     if let Some(iss) = q.iss {
         answer.push_str(&format!("&iss={}", urlencode(&iss)));
@@ -898,7 +898,7 @@ pub async fn complete_connection(
         ApiError::internal("failed to load upstream")
     })?
     .ok_or_else(|| {
-        ApiError::bad_request("upstream is no longer available")
+        ApiError::bad_request("this server is not available any more")
             .code(ApiErrorCode::McpUpstreamServerNotFound)
     })?;
 
@@ -940,7 +940,7 @@ pub async fn complete_connection(
                     "complete connection: authorization response iss does not match the recorded issuer; refusing to redeem"
                 );
                 return Err(ApiError::bad_request(
-                    "the authorization server's identity did not match the one configured for this connection",
+                    "the answer comes from another authorization server than the one set for this connection: ask your administrator to check its settings",
                 )
                 .code(ApiErrorCode::McpPendingAuthorizationInvalid));
             }
@@ -952,14 +952,14 @@ pub async fn complete_connection(
         .oauth_token_url
         .as_deref()
         .ok_or_else(|| {
-            ApiError::bad_request("oauth_token_url not configured")
+            ApiError::bad_request("This server isn't fully set up yet — ask your administrator to set its oauth_token_url.")
                 .code(ApiErrorCode::McpUpstreamOauthClientIncomplete)
         })?;
     let client_id = upstream
         .oauth_client_id
         .as_deref()
         .ok_or_else(|| {
-            ApiError::bad_request("oauth_client_id not configured")
+            ApiError::bad_request("This server isn't fully set up yet — ask your administrator to set its oauth_client_id.")
                 .code(ApiErrorCode::McpUpstreamOauthClientIncomplete)
         })?;
     let client_secret = match upstream.encrypted_oauth_client_secret.as_deref() {
@@ -1106,7 +1106,7 @@ fn build_authorize_url(
 ) -> Result<String, ApiError> {
     let mut parsed = url::Url::parse(auth_url).map_err(|e| {
         tracing::error!("connect_init: unparsable oauth_authorization_url: {e}");
-        ApiError::bad_request("upstream oauth_authorization_url is not a valid URL")
+        ApiError::bad_request("the oauth_authorization_url of this server is not a valid URL: ask your administrator to correct it")
             .code(ApiErrorCode::ValidationFailed)
     })?;
     {
@@ -1180,7 +1180,7 @@ async fn exchange_code_for_tokens(
     // deliver the code + client_secret to an internal target.
     let egress = super::mcp::MCP_EGRESS;
     streamscope_mcp_auth::ssrf::check_url_for(token_url, egress)
-        .map_err(|e| format!("token_url refused by SSRF guard: {e}"))?;
+        .map_err(|e| format!("the gateway cannot use the token URL: {e}"))?;
 
     let client = oauth_client::upstream_token_client(client_id, client_secret, token_url)?;
     // Built per call rather than process-cached: this runs once per user per
@@ -1274,7 +1274,7 @@ pub async fn revoke_connection(
             ApiError::internal("internal error")
         })?;
         if !reachable {
-            return Err(ApiError::not_found("no credential to revoke", ApiErrorCode::McpUserCredentialNotFound));
+            return Err(ApiError::not_found("you have no connection to this server", ApiErrorCode::McpUserCredentialNotFound));
         }
     }
 
@@ -1355,7 +1355,7 @@ pub async fn revoke_connection(
     tx.commit().await.map_err(fail)?;
 
     if creds + inputs == 0 {
-        return Err(ApiError::not_found("no credential to revoke", ApiErrorCode::McpUserCredentialNotFound));
+        return Err(ApiError::not_found("you have no connection to this server", ApiErrorCode::McpUserCredentialNotFound));
     }
     Ok(Json(ActionResponse::ok().with_message("Connection disconnected.")))
 }

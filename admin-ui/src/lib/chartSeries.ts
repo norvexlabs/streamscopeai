@@ -3,6 +3,7 @@
  * to do with the drawing: which series stack, which buckets get a tick, where
  * the labels of the reference lines go, what a bucket says in words.
  */
+import { m } from '#lib/paraglide/messages.js';
 
 /** One series of a time-series chart. */
 export type ChartSeries = {
@@ -194,7 +195,7 @@ export function foldSmallest(
   return {
     series: [
       ...series.filter((s) => kept.has(s.key)),
-      { key: '__other', label: `Other (${rest.length})`, color: 'var(--text-tertiary)', mark: 'column' },
+      { key: '__other', label: m.chart_other({ count: rest.length }), color: 'var(--text-tertiary)', mark: 'column' },
     ],
     rows: rows.map((r) => {
       const values = rest.map((s) => reading(r, s.key)).filter((v): v is number => v != null);
@@ -251,17 +252,17 @@ export function describeRow(
 ): string {
   const values = series.map((s) => {
     const v = reading(row, s.key);
-    return `${s.label} ${v == null ? 'no reading' : formatY(v)}`;
+    return `${s.label} ${v == null ? m.chart_no_reading() : formatY(v)}`;
   });
-  return `${formatX(row.timestamp)}: ${values.join(', ')}`;
+  return m.chart_bucket_spoken({ time: formatX(row.timestamp), values: values.join(', ') });
 }
 
 /** A sparkline's points: all of them for the area, then the line in two parts —
  *  the settled buckets, and the last segment while its bucket is filling. */
 export function sparkPoints(
-  values: ReadonlyArray<number>,
+  values: ReadonlyArray<number | null>,
   partialLast: boolean,
-): Record<'all' | 'settled' | 'filling', { i: number; v: number }[]> {
+): Record<'all' | 'settled' | 'filling', { i: number; v: number | null }[]> {
   const all = values.map((v, i) => ({ i, v }));
   const split = partialLast && all.length >= 2;
   return { all, settled: split ? all.slice(0, -1) : all, filling: split ? all.slice(-2) : [] };

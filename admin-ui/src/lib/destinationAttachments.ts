@@ -3,6 +3,7 @@
  * the Web tool) attaches, each once, as `allow` or `block` — what the
  * attachments editor shows and sends back whole.
  */
+import { m } from '#lib/paraglide/messages.js';
 import type { components } from '#lib/generated/api-types.js';
 
 export type DestinationMode = components['schemas']['DestinationMode'];
@@ -17,11 +18,12 @@ export type ListUse = components['schemas']['DestinationListUse'];
  * `profileNames` (not read yet) is left unnamed rather than shown by its id.
  */
 export function useLabel(use: ListUse, profileNames: ReadonlyMap<string, string>): string {
-  if (use.consumer === 'web') return `Web ${use.mode}`;
+  const used = (what: string) => (use.mode === 'allow' ? m.destination_use_allow({ what }) : m.destination_use_block({ what }));
+  if (use.consumer === 'web') return used(m.destination_use_web());
   const profile = use.profile_id ? profileNames.get(use.profile_id) : undefined;
   const where = [profile, use.consumer === 'preset' ? use.preset : undefined].filter(Boolean).join(' / ');
-  const what = use.consumer === 'preset' ? 'Preset' : 'Sandbox';
-  return where ? `${what} ${use.mode} · ${where}` : `${what} ${use.mode}`;
+  const what = used(use.consumer === 'preset' ? m.destination_use_preset() : 'Sandbox');
+  return where ? `${what} · ${where}` : what;
 }
 
 /** Attach `listId` in `mode`; a list already attached takes the new mode. */

@@ -1,4 +1,5 @@
 import { redirect } from '@sveltejs/kit';
+import { m } from '#lib/paraglide/messages.js';
 import type { RequestHandler } from './$types';
 import { beginLogin } from '#lib/server/oidc-client.js';
 import { cookiesAreSecure } from '#lib/server/cookie-security.js';
@@ -32,7 +33,7 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
   });
 
   if (begun === 'unavailable') {
-    return new Response('Sign-in is temporarily unavailable — try again in a moment', {
+    return new Response(m.oidc_err_unavailable(), {
       status: 503,
       headers: { 'Retry-After': '5' },
     });
@@ -42,7 +43,7 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
     redirect(303, `${loginPath('admin', encodeURIComponent(tenantSlug))}?error=address_refused`);
   }
   if (!begun) {
-    return new Response('OIDC not configured for this tenant', { status: 501 });
+    return new Response(m.oidc_err_not_configured(), { status: 501 });
   }
 
   // Freshly written per login and deleted in the callback, so each flow carries

@@ -208,6 +208,8 @@ pub struct TransformState {
     pub started_at: std::time::Instant,
     pub first_token_at: Option<std::time::Instant>,
     pub event_count: u64,
+    /// The times between the pieces of the answer as the provider wrote it.
+    pub chunks: crate::proxy::provider_call::ChunkTimes,
     /// Accumulated response text from streaming TextDelta events.
     pub accumulated_text: String,
     /// A whole answer's other choices or candidates, each named by where it
@@ -315,6 +317,9 @@ pub struct TransformState {
     pub stream_timed_out: bool,
     /// HTTP status code from upstream (for non-streaming error paths).
     pub upstream_status_code: Option<u16>,
+    /// The error status the provider itself answered with, or named inside its
+    /// answer; `upstream_status_code` is what the row and the client are told.
+    pub provider_error_status: Option<u16>,
 }
 
 impl TransformState {
@@ -327,6 +332,7 @@ impl TransformState {
             started_at: std::time::Instant::now(),
             first_token_at: None,
             event_count: 0,
+            chunks: Default::default(),
             accumulated_text: String::new(),
             accumulated_reasoning: String::new(),
             accumulated_tool_calls: Vec::new(),
@@ -360,6 +366,7 @@ impl TransformState {
             refused: None,
             stream_timed_out: false,
             upstream_status_code: None,
+            provider_error_status: None,
         }
     }
 
@@ -510,6 +517,23 @@ impl TransformState {
     /// Record that arguments of tool call `call` were withheld (once).
     pub fn record_arguments_withheld(&mut self, call: usize) {
         self.record_injection_block(Self::arguments_withheld(call));
+    }
+
+    /// A frame of the provider's stream was read into `events`: a piece of the
+    /// answer when it carries any of its text, reasoning or tool calls.
+    pub fn frame_arrived(&mut self, events: &[DomainEvent]) {
+        let piece = events.iter().any(|e| {
+            matches!(
+                e,
+                DomainEvent::TextDelta(_)
+                    | DomainEvent::RefusalDelta(_)
+                    | DomainEvent::ReasoningDelta(_)
+                    | DomainEvent::ToolCallDelta { .. }
+            )
+        });
+        if piece {
+            self.chunks.arrived();
+        }
     }
 
     /// Process a domain event — accumulate usage and timing info.
@@ -673,6 +697,14 @@ impl TransformState {
         }
     }
 
+    /// The provider's stream carried an error in this frame. The first status
+    /// a round names is kept: the frame that closes the stream (`response.failed`) often
+    /// says less than the error before it.
+    pub fn provider_failed(&mut self, frame: &str, code: Option<&str>) {
+        self.provider_error_status =
+            self.provider_error_status.or_else(|| crate::error::envelope::stream_error_status(frame, code));
+    }
+
     /// Count the characters the model wrote in this event, whatever becomes of
     /// them: the record's texts stop at their caps, and a charge must not.
     fn count_output(&mut self, event: &DomainEvent) {
@@ -688,8 +720,10 @@ impl TransformState {
     /// rounds before the next one. Until that one is sent, no provider works on
     /// the request.
     pub fn round_ended(&mut self) {
+        self.chunks.round_ended();
         self.usage = Usage::default();
         self.output_chars = 0;
+        self.provider_error_status = None;
         self.left_between_attempts = true;
     }
 
@@ -891,6 +925,20 @@ mod tests {
     /// The response scan reads each cited source's quote apart, named by its
     /// place — where the whole-answer mask reaches it — and no quote that is
     /// absent or blank.
+    #[test]
+    fn a_closing_frame_that_says_less_keeps_the_status_named_before_it() {
+        let mut state = TransformState::new(ApiVersion::Responses);
+        state.provider_failed("{}", None);
+        assert_eq!(state.provider_error_status, None);
+        state.provider_failed("{}", Some("rate_limit_exceeded"));
+        state.provider_failed(r#"{"type":"response.failed","response":{"error":null}}"#, None);
+        assert_eq!(state.provider_error_status, Some(429));
+        // The next round is an answer of its own.
+        state.round_ended();
+        state.provider_failed("{}", Some("UNAVAILABLE"));
+        assert_eq!(state.provider_error_status, Some(503));
+    }
+
     #[test]
     fn the_response_scan_reads_each_cited_sources_quote() {
         let mut state = TransformState::new(crate::api::sse::ApiVersion::AnthropicMessages);

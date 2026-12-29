@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import Modal from './Modal.svelte';
   import Icon from './Icon.svelte';
 
@@ -9,7 +10,7 @@
     affectedKeys = 0,
     affectedUsers = 0,
     affectedSessions = 0,
-    confirmLabel = 'Delete',
+    confirmLabel = m.common_delete(),
     onconfirm,
     oncancel,
   }: {
@@ -39,33 +40,33 @@
       {#if affectedKeys > 0}
         <div class="flex items-center gap-2 text-sm">
           <Icon name="key" size="sm" tone="error" />
-          <span class="text-(--error) font-medium">{affectedKeys} key{affectedKeys !== 1 ? 's' : ''} revoked</span>
+          <span class="text-(--error) font-medium">{affectedKeys === 1 ? m.impact_keys_one() : m.impact_keys_other({ count: affectedKeys })}</span>
         </div>
       {/if}
       {#if affectedSessions > 0}
         <div class="flex items-center gap-2 text-sm">
           <Icon name="lock" size="sm" tone="error" />
           <span class="text-(--error) font-medium"
-            >{affectedSessions} connected client{affectedSessions !== 1 ? 's' : ''} disconnected</span
+            >{affectedSessions === 1 ? m.impact_clients_one() : m.impact_clients_other({ count: affectedSessions })}</span
           >
         </div>
       {/if}
       {#if affectedUsers > 0}
         <div class="flex items-center gap-2 text-sm">
           <Icon name="user" size="sm" tone="error" />
-          <span class="text-(--error) font-medium">{affectedUsers} user{affectedUsers !== 1 ? 's' : ''}</span>
+          <span class="text-(--error) font-medium">{affectedUsers === 1 ? m.impact_users_one() : m.impact_users_other({ count: affectedUsers })}</span>
         </div>
       {/if}
     </div>
   {:else}
-    <p class="text-sm text-(--text-tertiary) mb-4 italic">No keys or connected clients will be affected.</p>
+    <p class="text-sm text-(--text-tertiary) mb-4 italic">{m.impact_none()}</p>
   {/if}
 
   <div class="flex justify-end gap-3">
     <button
       onclick={oncancel}
       class="px-4 py-2 text-sm rounded-lg border border-(--border) text-(--text-secondary) hover:bg-(--bg-elevated) hover:text-(--text-primary) transition-colors"
-    >Cancel</button>
+    >{m.common_cancel()}</button>
     <button
       onclick={onconfirm}
       class="px-4 py-2 text-sm rounded-lg bg-(--error) text-(--error-fg) hover:bg-(--error)/85"

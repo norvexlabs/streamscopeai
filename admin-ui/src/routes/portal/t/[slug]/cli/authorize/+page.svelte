@@ -6,6 +6,7 @@
    * client-side state, no JS required.
    */
   import FormError from '#lib/components/forms/FormError.svelte';
+  import RichText from '#lib/components/RichText.svelte';
   import ConsentShell from '#lib/components/portal/ConsentShell.svelte';
   import ConsentError from '#lib/components/portal/ConsentError.svelte';
   import { m } from '#lib/paraglide/messages.js';
@@ -23,7 +24,7 @@
     {:else if data.preview && data.consent}
       <div class="space-y-4">
         <p class="text-sm text-(--text-primary) leading-snug">
-          {m.portal_cli_authorize_intro_the()} <span class="font-semibold">ssai</span> {m.portal_cli_authorize_intro_cli()}<!-- i18n-ok: CLI command name -->
+          <RichText text={m.portal_cli_authorize_intro_tool()} strongClass="font-semibold" />
           {#if data.preview.device_name}
             {m.portal_cli_authorize_intro_on()} <span class="font-semibold">{data.preview.device_name}</span>
           {/if}
@@ -87,8 +88,7 @@
         </form>
 
         <p class="text-xs text-(--text-secondary) text-center">
-          {m.portal_cli_authorize_footer_before()} <code class="font-mono">ssai logout</code>
-          {m.portal_cli_authorize_footer_after()}
+          <RichText text={m.portal_cli_authorize_footer()} />
         </p>
       </div>
     {/if}

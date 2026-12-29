@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import type { components } from '#lib/generated/api-types.js';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
 
@@ -41,8 +42,8 @@
 
   let modeHelp = $derived.by(() => {
     if (handlerType === 'web_executor') {
-      if (mode === 'search') return 'query → ranked web results (gateway-side search, URL-filtered, audited).';
-      if (mode === 'fetch') return 'URL → fetched content (SSRF-guarded, content-capped, audited).';
+      if (mode === 'search') return m.tool_intercept_search_help();
+      if (mode === 'fetch') return m.tool_intercept_fetch_help();
     }
     return '';
   });
@@ -51,7 +52,7 @@
 <div class="border border-(--border) rounded-lg p-3 space-y-3 bg-(--bg-primary)/30">
   <div class="grid grid-cols-2 gap-3">
     <div>
-      <label for="ik-type" class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1">Handler</label>
+      <label for="ik-type" class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1">{m.tool_intercept_handler()}</label>
       <SelectInput
         id="ik-type"
         bind:value={handlerType}
@@ -60,10 +61,10 @@
       >
         <option value="web_executor">web_executor</option>
       </SelectInput>
-      <p class="text-[10px] text-(--text-secondary) mt-1">In-proxy handler the tool call routes to. New handler types need backend code.</p>
+      <p class="text-[10px] text-(--text-secondary) mt-1">{m.tool_intercept_handler_help()}</p>
     </div>
     <div>
-      <label for="ik-mode" class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1">Mode</label>
+      <label for="ik-mode" class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1">{m.common_mode()}</label>
       <SelectInput
         id="ik-mode"
         bind:value={mode}

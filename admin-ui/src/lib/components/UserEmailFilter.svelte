@@ -10,6 +10,6 @@
   }
 </script>
 
-<FilterField label={m.browse_filter_user()} class="min-w-35">
+<FilterField label={m.browse_filter_user()} class="w-36">
   <TextInput bind:value onkeydown={handleKeydown} placeholder={m.browse_filter_user_placeholder()} />
 </FilterField>

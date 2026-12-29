@@ -7,6 +7,7 @@
   import { formatDateTime } from '#lib/formatters.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
   import { toast } from '#lib/toast.svelte.js';
+  import { m } from '#lib/paraglide/messages.js';
   import FormField from '#lib/components/forms/FormField.svelte';
   import FormModal from '#lib/components/forms/FormModal.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
@@ -41,7 +42,7 @@
       return;
     }
     form.markClean();
-    toast.success(next ? `Session flagged as ${levelWord(next.level).toLowerCase()}` : 'Flag removed');
+    toast.success(next ? m.session_flag_done({ level: levelWord(next.level).toLowerCase() }) : m.session_flag_removed());
     onclose();
     await onsaved();
   }
@@ -49,28 +50,28 @@
 
 <FormModal
   open
-  title={flag ? 'Change the flag' : 'Flag this session'}
+  title={flag ? m.session_flag_change() : m.session_flag_title()}
   {form}
   {saving}
   {error}
-  saveLabel={flag ? 'Save' : 'Flag'}
+  saveLabel={flag ? m.common_save() : m.session_flag_action()}
   maxWidth="max-w-md"
   {onclose}
   onsave={() => send({ level, note: note.trim() || null })}
 >
-  <FormField label="Level" for="flag-level" help="The session shows this level, or a higher one that a check found.">
+  <FormField label={m.session_flag_level()} for="flag-level" help={m.session_flag_level_help()}>
     <SelectInput id="flag-level" bind:value={level} onchange={form.markDirty}>
       <option value="major">{levelWord('major')}</option>
       <option value="minor">{levelWord('minor')}</option>
     </SelectInput>
   </FormField>
-  <FormField label="Note" for="flag-note" help="Optional. Only administrators read it.">
-    <TextInput id="flag-note" bind:value={note} oninput={form.markDirty} maxlength={500} placeholder="Why it needs a look" />
+  <FormField label={m.session_flag_note()} for="flag-note" help={m.session_flag_note_help()}>
+    <TextInput id="flag-note" bind:value={note} oninput={form.markDirty} maxlength={500} placeholder={m.session_flag_note_placeholder()} />
   </FormField>
   {#if flag}
     <p class="text-xs text-(--text-secondary)">
-      Flagged{flag.by ? ` by ${flag.by}` : ''} on {formatDateTime(flag.at)}.
-      <button type="button" class="text-(--accent) hover:underline" disabled={saving} onclick={() => send(null)}>Remove the flag</button>
+      {flag.by ? m.session_flag_by({ who: flag.by, date: formatDateTime(flag.at) }) : m.session_flag_on({ date: formatDateTime(flag.at) })}
+      <button type="button" class="text-(--accent) hover:underline" disabled={saving} onclick={() => send(null)}>{m.session_flag_remove()}</button>
     </p>
   {/if}
 </FormModal>

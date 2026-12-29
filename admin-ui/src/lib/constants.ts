@@ -7,7 +7,7 @@ import { m } from '#lib/paraglide/messages.js';
 
 export const API_FORMATS = [
   { value: 'chat_completions', label: 'Chat Completions' },
-  { value: 'responses', label: 'Responses' },
+  { value: 'responses', label: 'Responses' }, // i18n-ok: the protocol's name
   { value: 'anthropic_messages', label: 'Anthropic Messages' },
   { value: 'google_gemini', label: 'Gemini' },
 ];
@@ -17,18 +17,18 @@ export const API_FORMATS = [
 export const DECISION_FORMAT = 'systemone';
 
 /** What an upstream server, or one model of it, speaks. */
-export const UPSTREAM_FORMATS = [...API_FORMATS, { value: DECISION_FORMAT, label: 'Decision model (System One)' }];
+export const UPSTREAM_FORMATS = [...API_FORMATS, { value: DECISION_FORMAT, get label() { return m.format_decision_model(); } }];
 
 /** How the gateway carries a request to an upstream server — the URL shape and
  *  the header its credential rides in. Orthogonal to the protocol above: the
  *  transport decides addressing, `API_FORMATS` decides the body. */
 export const UPSTREAM_TRANSPORTS = [
-  { value: 'default', label: 'Standard (bearer token)' },
-  { value: 'azure_openai', label: 'Azure OpenAI — API key' },
+  { value: 'default', get label() { return m.transport_standard(); } },
+  { value: 'azure_openai', get label() { return m.transport_azure_key(); } },
   { value: 'azure_openai_entra', label: 'Azure OpenAI — Microsoft Entra ID' },
-  { value: 'aws_bedrock', label: 'Amazon Bedrock — API key' },
-  { value: 'google_vertex', label: 'Google Vertex AI — service account' },
-  { value: 'chatgpt_codex', label: 'ChatGPT sign-in (BYOK only)' },
+  { value: 'aws_bedrock', get label() { return m.transport_bedrock(); } },
+  { value: 'google_vertex', get label() { return m.transport_vertex(); } },
+  { value: 'chatgpt_codex', get label() { return m.transport_chatgpt(); } },
 ];
 
 // Labels are message functions: the browse views render on the portal too.
@@ -60,18 +60,18 @@ export const A2A_TASK_STATES = [
 ];
 
 export const EXPERT_COLORS = [
-  { value: '#6366f1', label: 'Indigo' },
-  { value: '#ec4899', label: 'Pink' },
-  { value: '#14b8a6', label: 'Teal' },
-  { value: '#f97316', label: 'Orange' },
-  { value: '#8b5cf6', label: 'Violet' },
-  { value: '#06b6d4', label: 'Cyan' },
-  { value: '#f43f5e', label: 'Rose' },
-  { value: '#10b981', label: 'Emerald' },
-  { value: '#eab308', label: 'Yellow' },
-  { value: '#3b82f6', label: 'Blue' },
-  { value: '#a855f7', label: 'Purple' },
-  { value: '#ef4444', label: 'Red' }
+  { value: '#6366f1', get label() { return m.color_indigo(); } },
+  { value: '#ec4899', get label() { return m.color_pink(); } },
+  { value: '#14b8a6', get label() { return m.color_teal(); } },
+  { value: '#f97316', get label() { return m.color_orange(); } },
+  { value: '#8b5cf6', get label() { return m.color_violet(); } },
+  { value: '#06b6d4', get label() { return m.color_cyan(); } },
+  { value: '#f43f5e', get label() { return m.color_rose(); } },
+  { value: '#10b981', get label() { return m.color_emerald(); } },
+  { value: '#eab308', get label() { return m.color_yellow(); } },
+  { value: '#3b82f6', get label() { return m.color_blue(); } },
+  { value: '#a855f7', get label() { return m.color_purple(); } },
+  { value: '#ef4444', get label() { return m.color_red(); } }
 ];
 
 // Fixed lookback for the incidental usage stats on config/management pages

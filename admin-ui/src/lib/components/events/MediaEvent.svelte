@@ -39,11 +39,11 @@
 
 {#if event.context}
   <!-- What the client set beside a document for the model to read. -->
-  <p class="text-xs text-(--text-secondary) mb-1 whitespace-pre-wrap"><span class="font-medium">{m.conv_document_context()}:</span> {event.context}</p>
+  <p class="text-xs text-(--text-secondary) mb-1 whitespace-pre-wrap"><span class="font-medium">{m.conv_document_context()}</span> {event.context}</p>
 {/if}
 {#if event.detail}
   <!-- The detail the client asked the model to read the file at. -->
-  <p class="text-xs text-(--text-secondary) mb-1"><span class="font-medium">{m.conv_file_detail()}:</span> {event.detail}</p>
+  <p class="text-xs text-(--text-secondary) mb-1"><span class="font-medium">{m.conv_file_detail()}</span> {event.detail}</p>
 {/if}
 {#if event.content_type === 'image' && event.data && SAFE_IMAGE_TYPES.has(event.media_type)}
   <img src="data:{event.media_type};base64,{event.data}" alt={event.title ?? m.conv_image_attachment()} class={media} />

@@ -347,14 +347,14 @@ pub(crate) fn validate_outbound_urls(
             return Err(match (e, egress) {
                 (streamscope_mcp_auth::SsrfError::InternalAddress, Egress::Surface(surface)) => {
                     ApiError::bad_request(format!(
-                        "{label}: this address is internal and the platform's {} egress list does \
-                         not open it (no list opens the cloud metadata endpoint) — a platform \
-                         administrator lists a private address under Settings → Egress (SYSTEM).",
+                        "{label}: this address is private and is not on the platform's {} egress \
+                         list. A platform administrator can add it under Settings → Egress \
+                         (SYSTEM). The cloud metadata address is never allowed.",
                         surface.as_str()
                     ))
                     .code(ApiErrorCode::EgressRefused)
                 }
-                (e, _) => ApiError::bad_request(format!("{label} rejected by SSRF guard: {e}")),
+                (e, _) => ApiError::bad_request(format!("{label}: the gateway cannot use this address: {e}")),
             });
         }
     }
@@ -576,9 +576,9 @@ pub(crate) async fn ensure_endpoint_oauth_grantable(
         );
         if !missing.is_empty() {
             return Err(ApiError::bad_request(format!(
-                "MCP server \"{name}\" uses per_user_oauth but its OAuth client is incomplete \
-                 (missing: {}); set the OAuth client ID and secret on the upstream before \
-                 granting this endpoint to a workspace",
+                "the OAuth client of the MCP server \"{name}\" is not complete (missing: {}). Set \
+                 the OAuth client ID and secret on the upstream, then give this endpoint to the \
+                 workspace",
                 missing.join(", ")
             ))
             .code(ApiErrorCode::McpUpstreamOauthClientIncomplete));
@@ -894,7 +894,7 @@ pub async fn update_mcp_upstream_server(
     // upstream PATCH must not let an operator repoint or rename them.
     if existing.built_in {
         return Err(ApiError::conflict(
-            "built-in upstream is gateway-managed; configure via the web admin endpoints",
+            "the gateway manages this built-in upstream, so it cannot be changed here: use the settings of the Web tool",
             ApiErrorCode::McpUpstreamServerBuiltInProtected,
         ));
     }
@@ -906,7 +906,7 @@ pub async fn update_mcp_upstream_server(
         && new_mode != existing.auth_mode
     {
         return Err(ApiError::bad_request(
-            "auth_mode is locked post-create; delete and recreate the upstream to change it",
+            "auth_mode cannot change after the upstream is created: delete the upstream and create it again",
         )
         .code(ApiErrorCode::McpUpstreamAuthModeLocked));
     }
@@ -988,10 +988,9 @@ pub async fn update_mcp_upstream_server(
                 || nonempty_str(body.oauth_client_secret.as_deref()).is_none())
         {
             return Err(ApiError::bad_request(
-                "changing oauth_issuer_url, oauth_token_url or oauth_revocation_url means changing authorization \
-                 server, and the registered client credentials belong to the previous one — \
-                 supply BOTH a new oauth_client_id and a new oauth_client_secret in the same \
-                 request (register the client with the new server first)",
+                "a new oauth_issuer_url, oauth_token_url or oauth_revocation_url is another \
+                 authorization server, which does not know the current client. Register a client \
+                 there, then send its oauth_client_id and oauth_client_secret with this change",
             )
             .code(ApiErrorCode::McpUpstreamOauthClientIncomplete));
         }
@@ -1321,7 +1320,7 @@ pub(crate) fn upstream_unusable(
 ) -> Result<HashMap<String, String>, String> {
     let admin = mcp_inputs::decrypt_values_with(encrypted_admin_inputs, log == Log::Warn);
     if admin.len() != encrypted_admin_inputs.len() {
-        return Err("a stored administrator value cannot be read; set it again".into());
+        return Err("a value set by an administrator cannot be read; set it again".into());
     }
     let oauth = mcp_inputs::is_oauth(auth_mode);
     if oauth && oauth_token_url.is_none_or(str::is_empty) {
@@ -1364,7 +1363,7 @@ fn admin_test_auth(
         }),
         Ok(auth) => Ok(auth),
         Err(hi::ResolveError::Missing(m)) if !m.admin.is_empty() => Err(TestBlocked::unavailable(format!(
-            "an administrator value is missing or no longer fits its declaration: {}",
+            "a value that an administrator sets is missing or not valid any more: {}",
             m.admin.join(", ")
         ))),
         Err(hi::ResolveError::Missing(m)) => {
@@ -1382,7 +1381,7 @@ fn admin_test_auth(
             if log == Log::Warn {
                 tracing::warn!("admin mcp test: headers unresolved: {e:?}");
             }
-            Err(TestBlocked::unavailable("the stored declaration does not validate"))
+            Err(TestBlocked::unavailable("the saved list of inputs is not valid"))
         }
     }
 }
@@ -1521,8 +1520,8 @@ pub async fn delete_mcp_upstream_server(
             // and would downgrade the typed 409 to a generic 500 outside `en`).
             if super::is_still_referenced(&e) {
                 ApiError::conflict(
-                    "upstream server is referenced by one or more virtual routes; \
-                     detach them from the owning endpoint first",
+                    "this upstream server is used by one or more MCP endpoints: remove it from \
+                     them first",
                     ApiErrorCode::McpUpstreamServerInUse,
                 )
             } else {
@@ -1544,7 +1543,7 @@ pub async fn delete_mcp_upstream_server(
                 })?;
         return Err(match built_in {
             Some(true) => ApiError::conflict(
-                "built-in upstream cannot be deleted; it is gateway-managed",
+                "this built-in upstream cannot be deleted: the gateway manages it",
                 ApiErrorCode::McpUpstreamServerBuiltInProtected,
             ),
             _ => ApiError::not_found("mcp upstream server not found", ApiErrorCode::McpUpstreamServerNotFound),
@@ -1644,7 +1643,7 @@ pub async fn list_mcp_upstream_connections(
         .is_some_and(|specs| specs.iter().any(|s| s.filler == Filler::User));
     if !oauth && !has_user_inputs {
         return Err(ApiError::bad_request(
-            "users do not connect to this upstream: it has neither per-user OAuth nor user-filled inputs",
+            "users do not connect to this upstream: it has no per-user OAuth and no value that a user fills in",
         )
         .code(ApiErrorCode::McpUpstreamNotPerUserOauth));
     }
@@ -1902,7 +1901,7 @@ fn validate_website_url(url: &str) -> Result<String, ApiError> {
     let trimmed = url.trim();
     if trimmed.len() > WEBSITE_URL_MAX_LEN {
         return Err(ApiError::bad_request(format!(
-            "website_url exceeds {WEBSITE_URL_MAX_LEN}-char limit"
+            "website_url is longer than {WEBSITE_URL_MAX_LEN} characters"
         ))
         .code(ApiErrorCode::ValidationFailed));
     }
@@ -1925,7 +1924,7 @@ fn validate_display_title(title: &str) -> Result<String, ApiError> {
     let trimmed = title.trim();
     if trimmed.len() > DISPLAY_TITLE_MAX_LEN {
         return Err(ApiError::bad_request(format!(
-            "display_title exceeds {DISPLAY_TITLE_MAX_LEN}-char limit"
+            "display_title is longer than {DISPLAY_TITLE_MAX_LEN} characters"
         ))
         .code(ApiErrorCode::ValidationFailed));
     }
@@ -2063,7 +2062,7 @@ pub async fn create_mcp_virtual_server(
 ) -> Result<(StatusCode, Json<McpVirtualServerRow>), ApiError> {
     if !is_valid_slug(&body.slug) {
         return Err(ApiError::bad_request(
-            "slug must match ^[a-z][a-z0-9-]{0,30}$ (lowercase, start with a letter, max 31 chars)",
+            "slug must be at most 31 lowercase letters, digits or '-', and must start with a letter",
         )
         .code(ApiErrorCode::McpVirtualServerSlugInvalid));
     }
@@ -2723,7 +2722,7 @@ pub async fn update_mcp_virtual_route(
     .await
     .map_err(|e| {
         if super::is_unique_violation(&e) {
-            ApiError::conflict("prefix collision on this virtual server", ApiErrorCode::McpRoutePrefixTaken)
+            ApiError::conflict("another route of this virtual server already has this prefix", ApiErrorCode::McpRoutePrefixTaken)
         } else {
             tracing::error!("update mcp_virtual_route: {e}");
             ApiError::internal("failed to update mcp virtual route")

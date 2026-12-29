@@ -777,6 +777,8 @@ pub struct SubstitutionForward {
     pub transport: crate::config::upstream_transport::UpstreamTransport,
     pub auth_override: Option<ForwardAuthContext>,
     pub upstream_model: String,
+    /// The request's calls to the provider: each round is one more.
+    pub calls: crate::proxy::provider_call::CallLog,
     /// Per-round retry count handed to `forward_with_retry`. Substitution
     /// rounds use a single retry — the agent loop has its own iteration cap
     /// and we don't want a retry storm to compound into upstream pressure.
@@ -948,7 +950,9 @@ impl SubstitutionForward {
         let gateway_headers: Vec<(&'static str, String)> = priority_header
             .map(|(name, value)| vec![(name, value.to_string())])
             .unwrap_or_default();
-        self.http_client
+        self.calls.sent_again();
+        let answer = self
+            .http_client
             .forward_with_retry_tracked(
                 crate::proxy::client::UpstreamEndpoint {
                     url: &self.url,
@@ -966,7 +970,11 @@ impl SubstitutionForward {
                 &gateway_headers,
                 in_flight,
             )
-            .await
+            .await;
+        if let Err(e) = &answer {
+            self.calls.failed(crate::proxy::provider_call::CallError::of_attempt(e, self.auth_override.is_some()));
+        }
+        answer
     }
 }
 
@@ -1439,10 +1447,17 @@ impl ResponsePipeline {
 
                                 // Parse upstream SSE into domain events
                                 let mut domain_events = stream_parser.parse(&event);
+                                local_state.frame_arrived(&domain_events);
                                 // An upstream's own error ends its stream: a
                                 // stall after it is the upstream's failure, not
                                 // the gateway's timeout.
-                                upstream_ended |= domain_events.iter().any(|e| matches!(e, DomainEvent::Error { .. }));
+                                if let Some(code) = domain_events.iter().find_map(|e| match e {
+                                    DomainEvent::Error { code, .. } => Some(code.as_deref()),
+                                    _ => None,
+                                }) {
+                                    upstream_ended = true;
+                                    local_state.provider_failed(&event.data, code);
+                                }
                                 answer_begun |= domain_events.iter().any(|e| !matches!(e, DomainEvent::Usage(_)));
                                 // The sources the answer cites, kept as each
                                 // frame is read — where the client is sent
@@ -2088,6 +2103,7 @@ impl ResponsePipeline {
             // counts make it into audit/billing.
             *cumulative_usage = sum_usage(cumulative_usage, &local_state.usage);
             local_state.round_ended();
+            self.meta.calls.answered();
 
             // Cap concurrent dispatch fan-out so a model emitting 20+
             // tool_uses in one round doesn't spawn 20+ simultaneous SearXNG
@@ -2687,6 +2703,7 @@ impl ResponsePipeline {
                         request_id = %request_id, round,
                         "agent loop: cancelled mid-flight (client disconnect)"
                     );
+                    self.meta.calls.abandoned();
                     if let Some(acc) = &mut accumulator {
                         acc.badges.add(crate::audit::badge::AuditBadge::WebSubstitutionCancelled);
                         push_dropped_pending_injection_blocks(acc, &pending, "cancelled");
@@ -2876,6 +2893,7 @@ impl ResponsePipeline {
             Err(e) => {
                 let err = AppError::Internal(format!("failed to read upstream body: {e}"));
                 // Path G: body read failure — create error audit record
+                self.meta.calls.failed(Some(crate::proxy::provider_call::CallError::OTHER));
                 let mut ts = TransformState::new_with_start(self.meta.api_version, self.meta.request_started_at);
                 ts.error_message = Some(e.to_string());
                 ts.upstream_status_code = Some(502);
@@ -3031,6 +3049,7 @@ impl ResponsePipeline {
                     extract_upstream_response(&response_json, self.upstream_api_version, &mut round_state);
                     self.meta.rounds_counted(sum_usage(&sub_cumulative_usage, &round_state.usage));
                     self.meta.dispatch.in_flight.idle();
+                    self.meta.calls.answered();
                 }
                 if self.upstream_api_version == ApiVersion::GoogleGemini
                     && self.client_api_version != ApiVersion::GoogleGemini
@@ -3701,6 +3720,7 @@ impl ResponsePipeline {
                             request_id = %request_id, round,
                             "non-streaming agent loop: cancelled mid-flight (client disconnect)"
                         );
+                        self.meta.calls.abandoned();
                         sub_badges.add(
                             crate::audit::badge::AuditBadge::WebSubstitutionCancelled,
                         );
@@ -3752,6 +3772,7 @@ impl ResponsePipeline {
                             request_id = %request_id, round, error = %e,
                             "non-streaming agent loop: next-round body read failed"
                         );
+                        self.meta.calls.failed(Some(crate::proxy::provider_call::CallError::OTHER));
                         sub_badges.add(
                             crate::audit::badge::AuditBadge::WebSubstitutionForwardFailed,
                         );
@@ -3945,6 +3966,7 @@ impl ResponsePipeline {
             let err = self.upstream_refusal(current_status.as_u16(), &body_bytes);
             let mut ts = TransformState::new_with_start(self.meta.api_version, self.meta.request_started_at);
             ts.upstream_status_code = Some(current_status.as_u16());
+            ts.provider_error_status = Some(current_status.as_u16());
             ts.finish_reason = Some(FinishReason::Error);
             ts.error_message = Some(err.audit_error_info().2);
             apply_sub_state(
@@ -5640,17 +5662,19 @@ pub async fn finalize_audit(
         }
     }
 
-    // /metrics: what the record counts — the latency from forward start too —
-    // one call per finalized request, the single chat-path completion point
-    // covering stream + non-stream. The record's error category is what the
+    // /metrics: what the record counts, and the calls to the provider that
+    // answered — the single chat-path completion point covering stream +
+    // non-stream. The record's error category is what the
     // request ended on: the request's outcome reports it, after a stream's
     // body has ended (this runs in the stream's audit task) or before a
     // buffered answer is returned.
-    let completion = crate::proxy::Completion {
-        forwarded: transform_state.pipeline_path != Some("analyze") && transform_state.refused.is_none(),
-        ..crate::proxy::Completion::of(&audit)
-    };
-    state.proxy_stats.record_completion(&completion);
+    state.proxy_stats.record_completion(&crate::proxy::Completion::of(
+        &audit,
+        meta.request_started_at,
+        &meta.calls,
+        transform_state.provider_error_status,
+        transform_state.chunks,
+    ));
     if let Some(outcome) = &meta.outcome {
         outcome.report(crate::proxy::outcome::Reason::of_llm_category(audit.error_category));
     }
@@ -5835,6 +5859,9 @@ fn carried_error_status(error: &serde_json::Value, answered: u16) -> u16 {
 fn record_refusal(ts: &mut TransformState, err: &AppError) {
     let (refused_with, _, detail) = err.audit_error_info();
     ts.upstream_status_code = Some(refused_with);
+    if let AppError::Upstream { status, .. } = err {
+        ts.provider_error_status = Some(*status);
+    }
     ts.finish_reason = Some(FinishReason::Error);
     ts.error_message = Some(detail);
 }
@@ -10018,6 +10045,50 @@ fn answer_size_bytes(content: Option<&str>, tool_calls: Option<&serde_json::Valu
 
 #[cfg(test)]
 mod tests {
+    fn forward_to(url: String) -> super::SubstitutionForward {
+        super::SubstitutionForward {
+            http_client: crate::proxy::client::UpstreamClient::new().unwrap(),
+            url,
+            api_key: "k".into(),
+            headers: axum::http::HeaderMap::new(),
+            api_version: crate::api::sse::ApiVersion::ChatCompletions,
+            chat_endpoint_path: None,
+            transport: crate::config::upstream_transport::UpstreamTransport::Default,
+            auth_override: None,
+            upstream_model: "m".into(),
+            calls: Default::default(),
+            max_retries: 1,
+            is_streaming: false,
+            preset: Default::default(),
+            accepts_reasoning: false,
+            client_knobs: Default::default(),
+            preset_blocks: Default::default(),
+            chat_dialect: Default::default(),
+            model_reasoning: crate::api::mistral::ModelReasoning { accepts: false, declared: false },
+            client_translated: false,
+            adapted: Default::default(),
+            scheduling_dialect: Default::default(),
+            qos_rank: None,
+        }
+    }
+
+    /// What the gateway goes back to the model with is one more call to the
+    /// provider, and one that fails is a failure of the provider.
+    #[tokio::test]
+    async fn a_substitution_round_is_a_call_of_its_own() {
+        use crate::proxy::provider_call::{CallEnd, CallError, Operation, Sent};
+        crate::test_egress::install();
+        // Bound, then closed: nothing answers there.
+        let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let fwd = forward_to(format!("http://{gone}"));
+        fwd.calls.sent(&Sent::after(std::time::Duration::ZERO, Operation::Chat, false));
+        fwd.calls.answered();
+        assert!(fwd.forward_tracked(bytes::Bytes::from_static(b"{}"), None).await.is_err());
+        let ended = fwd.calls.ended(None, None, std::time::Instant::now()).calls;
+        let ends: Vec<_> = ended.into_iter().map(|(end, _)| end).collect();
+        assert_eq!(ends, [CallEnd::Succeeded, CallEnd::Failed(CallError::CONNECTION)]);
+    }
+
     /// A substitution round goes out through the request's in-flight flag: a
     /// round refused with a `Retry-After` leaves no provider working on it
     /// while the retry waits, so a client gone then adds no estimate. While
@@ -10051,29 +10122,7 @@ mod tests {
                 held.push(sock);
             }
         });
-        let fwd = std::sync::Arc::new(super::SubstitutionForward {
-            http_client: crate::proxy::client::UpstreamClient::new().unwrap(),
-            url,
-            api_key: "k".into(),
-            headers: axum::http::HeaderMap::new(),
-            api_version: crate::api::sse::ApiVersion::ChatCompletions,
-            chat_endpoint_path: None,
-            transport: crate::config::upstream_transport::UpstreamTransport::Default,
-            auth_override: None,
-            upstream_model: "m".into(),
-            max_retries: 1,
-            is_streaming: false,
-            preset: Default::default(),
-            accepts_reasoning: false,
-            client_knobs: Default::default(),
-            preset_blocks: Default::default(),
-            chat_dialect: Default::default(),
-            model_reasoning: crate::api::mistral::ModelReasoning { accepts: false, declared: false },
-            client_translated: false,
-            adapted: Default::default(),
-            scheduling_dialect: Default::default(),
-            qos_rank: None,
-        });
+        let fwd = std::sync::Arc::new(forward_to(url));
         let flight = std::sync::Arc::new(crate::proxy::client::InFlight::default());
         let (f, fl) = (fwd.clone(), flight.clone());
         let round = tokio::spawn(async move { f.forward_tracked(bytes::Bytes::from_static(b"{}"), Some(&fl)).await.map(|_| ()) });

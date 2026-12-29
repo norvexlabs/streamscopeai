@@ -1,4 +1,6 @@
 import { fail, redirect } from '@sveltejs/kit';
+import { extractError, extractErrorCode } from '#lib/api-helpers.js';
+import { m } from '#lib/paraglide/messages.js';
 import type { Actions, PageServerLoad } from './$types';
 import { getTenantAuthInfo } from '#lib/server/tenant-auth.js';
 import { adminServer } from '#lib/admin-server-client.js';
@@ -22,7 +24,7 @@ export const actions: Actions = {
     const password = formData.get('password')?.toString() || '';
 
     if (!email || !password) {
-      return fail(400, { error: 'Email and password are required', email });
+      return fail(400, { error: m.account_err_email_password(), email });
     }
 
     try {
@@ -31,11 +33,8 @@ export const actions: Actions = {
       });
 
       if (error || !data) {
-        const err = error as { error?: { message?: string } | string } | undefined;
-        const message = typeof err?.error === 'string'
-          ? err.error
-          : err?.error?.message || 'Invalid credentials';
-        return fail(401, { error: message, email });
+        const refused = extractErrorCode(error) === 'invalid_credentials';
+        return fail(401, { error: refused ? m.error_invalid_credentials() : extractError(error, m.error_invalid_credentials()), email });
       }
 
       // Path-scoped to /t/<slug> so multiple tenants' sessions coexist in one
@@ -58,7 +57,7 @@ export const actions: Actions = {
       });
     } catch (e) {
       if (e && typeof e === 'object' && 'status' in e) throw e;
-      return fail(500, { error: 'Failed to connect to authentication service', email });
+      return fail(500, { error: m.account_err_unreachable(), email });
     }
 
     redirect(303, `/t/${params.slug}/`);

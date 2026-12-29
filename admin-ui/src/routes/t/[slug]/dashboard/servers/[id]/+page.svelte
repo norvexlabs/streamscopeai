@@ -5,6 +5,7 @@
   // the server and endpoint resources; the figures from
   // /analytics/servers/{id}; class names from the tenant's classes. All joined
   // by id — nothing here re-derives what those resources already say.
+  import { m } from '#lib/paraglide/messages.js';
   import { untrack } from 'svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
@@ -41,12 +42,25 @@
   type QosClass = components['schemas']['QosClass'];
 
   const REFUSAL_LABEL: Record<string, string> = {
-    shed: 'Shed (class not queued)',
-    queue_timeout: 'Waited past its deadline',
-    gateway_saturated: 'Gateway holding its maximum',
-    shutting_down: 'Gateway replica shutting down',
-    superseded: 'Sent again while waiting',
+    shed: m.dash_server_ref_shed(),
+    queue_timeout: m.dash_server_ref_timeout(),
+    gateway_saturated: m.dash_server_ref_saturated(),
+    shutting_down: m.dash_server_ref_shutdown(),
+    superseded: m.dash_server_ref_superseded(),
   };
+  /** How many were refused, and why, in a chip; a reason this console does not
+   *  know reads as its name. */
+  function refusalChip(reason: string, n: number): string {
+    const count = formatCount(n);
+    switch (reason) {
+      case 'shed':              return m.dash_server_chip_shed({ count });
+      case 'queue_timeout':     return m.dash_server_chip_timeout({ count });
+      case 'gateway_saturated': return m.dash_server_chip_saturated({ count });
+      case 'shutting_down':     return m.dash_server_chip_shutdown({ count });
+      case 'superseded':        return m.dash_server_chip_superseded({ count });
+      default:                  return `${count} ${reason.replace(/_/g, ' ')}`;
+    }
+  }
 
   let slug = $derived(params.slug);
   let serverId = $derived(params.id);
@@ -227,7 +241,7 @@
   const nowStale = $derived(recentError !== '' && recent != null);
   const gated = $derived(server?.gated ?? false);
   const className = (id: string | null | undefined) =>
-    id ? (classes.find((c) => c.id === id)?.name ?? 'Removed class') : 'No class';
+    id ? (classes.find((c) => c.id === id)?.name ?? m.dash_server_removed_class()) : m.dash_server_no_class();
   const endpointById = $derived(new Map(endpoints.map((e) => [e.id, e])));
   // An endpoint is named by its host (and port); its path joins in only when
   // two endpoints share a host — a legend of full URLs reads as noise.
@@ -266,21 +280,28 @@
     {
       // What was sent here and what its pool refused; a request that moved on to
       // another server counts at both.
-      label: 'Attempts',
-      period: `${consoleScope.periodDays}d`,
+      label: m.dash_attempts(),
+      period: m.period_days({ days: consoleScope.periodDays }),
       value: t ? formatCount(t.requests) : '--',
-      subtitle: t ? `${formatCount(sentOf(t))} sent · ${formatCount(t.refusals)} refused` : undefined,
-      subtitle2: t ? `${formatTokens(t.prompt_tokens)} tokens in · ${formatTokens(t.completion_tokens)} out` : undefined,
+      subtitle: t ? m.dash_server_sent_refused({ sent: formatCount(sentOf(t)), refused: formatCount(t.refusals) }) : undefined,
+      subtitle2: t ? m.dash_server_tokens({ input: formatTokens(t.prompt_tokens), output: formatTokens(t.completion_tokens) }) : undefined,
       icon: 'requests' as const,
       trendValue: t?.requests,
     },
     {
-      label: 'Failed',
-      period: `${consoleScope.periodDays}d`,
+      label: m.dash_failed(),
+      period: m.period_days({ days: consoleScope.periodDays }),
       // Of what was sent: a refusal is not a failure.
       value: t ? formatShare(t.errors, sentOf(t)) : '--',
       subtitle: t
-        ? `${formatCount(t.errors)} failed${t.failed_over > 0 ? ` (${formatCount(t.failed_over)} failed over)` : ''} · ${formatCount(t.refusals)} refused${t.passed_on > 0 ? ` (${formatCount(t.passed_on)} moved on)` : ''}`
+        ? [
+            t.failed_over > 0
+              ? m.dash_server_failed_over_n({ count: formatCount(t.errors), moved: formatCount(t.failed_over) })
+              : m.dash_server_failed_n({ count: formatCount(t.errors) }),
+            t.passed_on > 0
+              ? m.dash_server_refused_moved_n({ count: formatCount(t.refusals), moved: formatCount(t.passed_on) })
+              : m.dash_server_refused_n({ count: formatCount(t.refusals) }),
+          ].join(' · ')
         : undefined,
       icon: 'reliability' as const,
       valueColor: t && t.errors > 0 ? 'var(--error)' : undefined,
@@ -289,43 +310,50 @@
       trendValue: t?.errors,
     },
     {
-      label: 'Upstream latency P50',
-      period: `${consoleScope.periodDays}d`,
+      label: m.dash_server_latency_p50(),
+      period: m.period_days({ days: consoleScope.periodDays }),
       value: t?.latency_p50_ms != null ? formatDuration(t.latency_p50_ms) : '--',
       // `null` means no request succeeded — there is nothing to measure, which
       // is not a fast server.
       subtitle: `P95 ${t?.latency_p95_ms != null ? formatDuration(t.latency_p95_ms) : '--'} · P99 ${t?.latency_p99_ms != null ? formatDuration(t.latency_p99_ms) : '--'}`,
-      subtitle2: t?.ttft_p95_ms != null ? `TTFT P95 ${formatDuration(t.ttft_p95_ms)} · excludes the wait` : 'Excludes the wait for capacity',
+      subtitle2: t?.ttft_p95_ms != null ? m.dash_server_ttft_excl({ duration: formatDuration(t.ttft_p95_ms) }) : m.dash_server_excl_wait(),
       icon: 'clock' as const,
       // The chip sits beside the P50 figure, so it follows P50.
       trendValue: t?.latency_p50_ms ?? undefined,
     },
     {
-      label: 'Waited for capacity',
-      period: `${consoleScope.periodDays}d`,
+      label: m.dash_waited(),
+      period: m.period_days({ days: consoleScope.periodDays }),
       value: t ? formatShare(t.queued, sentOf(t)) : '--',
       subtitle: t?.queue_wait_p95_ms != null
         ? `P50 ${t.queue_wait_p50_ms != null ? formatDuration(t.queue_wait_p50_ms) : '--'} · P95 ${formatDuration(t.queue_wait_p95_ms)}`
-        : 'No request waited',
-      subtitle2: t ? `${formatCount(t.queued)} requests · ${formatCount(t.spilled)} moved replica${t.over_limit > 0 ? ` · ${formatCount(t.over_limit)} over limit` : ''}` : undefined,
+        : m.dash_server_none_waited(),
+      subtitle2: t ? [
+            m.dash_server_requests_n({ count: formatCount(t.queued) }),
+            m.dash_server_spilled_n({ count: formatCount(t.spilled) }),
+            ...(t.over_limit > 0 ? [m.dash_server_over_limit_n({ count: formatCount(t.over_limit) })] : []),
+          ].join(' · ') : undefined,
       icon: 'clock' as const,
       iconTone: 'warning' as const,
       trendValue: t?.queued,
     },
     {
-      label: 'In flight now',
+      label: m.dash_in_flight_now(),
       value: nowLive?.gated ? formatCount(nowLive.in_flight) : '--',
       subtitle: nowLive?.gated
-        ? `${nowLive.capacity != null ? `of ${formatCount(nowLive.capacity)} slots · ` : ''}${formatCount(nowLive.held)} held`
+        ? [
+            ...(nowLive.capacity != null ? [m.dash_fleet_of_slots({ count: formatCount(nowLive.capacity) })] : []),
+            m.dash_held({ count: formatCount(nowLive.held) }),
+          ].join(' · ')
         : nowLive
-          ? 'Not gated — engines read for the charts only'
+          ? m.dash_server_engines_only()
           : gated
-          ? 'No reading from a gateway lately'
-          : 'Not gated — no bound is set',
+          ? m.dash_server_no_gateway()
+          : m.dash_server_no_bound(),
       subtitle2: nowStale
-        ? 'Stale — the last update failed'
+        ? m.dash_server_stale()
         : nowLive
-          ? `${nowLive.replicas} gateway replica${nowLive.replicas === 1 ? '' : 's'} reporting`
+          ? (nowLive.replicas === 1 ? m.dash_server_replicas_one() : m.dash_server_replicas_other({ count: nowLive.replicas }))
           : undefined,
       icon: 'bolt' as const,
       valueColor: nowLive?.gated && nowLive.capacity != null && nowLive.in_flight >= nowLive.capacity ? 'var(--warning)' : undefined,
@@ -356,15 +384,15 @@
   // everything sent; one that waited is also one of the three, so it is a mark
   // across the column, not a part of it.
   const TRAFFIC_SERIES: ChartSeries[] = [
-    { key: 'errors', label: 'Failed', color: 'var(--error)', mark: 'column' },
-    { key: 'refusals', label: 'Refused', color: 'var(--warning-mark)', mark: 'column' },
-    { key: 'served', label: 'Served', color: 'var(--chart-1)', mark: 'column' },
-    { key: 'queued', label: 'Waited', color: 'var(--text-primary)', mark: 'tick' },
+    { key: 'errors', label: m.dash_failed(), color: 'var(--error)', mark: 'column' },
+    { key: 'refusals', label: m.dash_refused(), color: 'var(--warning-mark)', mark: 'column' },
+    { key: 'served', label: m.dash_server_served(), color: 'var(--chart-1)', mark: 'column' },
+    { key: 'queued', label: m.dash_server_waited(), color: 'var(--text-primary)', mark: 'tick' },
   ];
   const LATENCY_SERIES: ChartSeries[] = [
-    { key: 'latency', label: 'Latency P95', color: 'var(--chart-1)' },
+    { key: 'latency', label: m.dash_server_latency_p95(), color: 'var(--chart-1)' },
     { key: 'ttft', label: 'TTFT P95', color: 'var(--chart-3)' },
-    { key: 'wait', label: 'Wait P95', color: 'var(--chart-4)' },
+    { key: 'wait', label: m.dash_server_wait_p95(), color: 'var(--chart-4)' },
   ];
 
   // ── Load, one series per endpoint, at two time scales ────────────────
@@ -397,8 +425,8 @@
   // percentiles do not, and stay hourly.
   const countRows = (rows: ChartRow[], keys: string[]) => (hoursShown > 1 ? mergeHours(rows, hoursShown, ruleFor(keys, 'sum')) : rows);
   const trafficCounts = $derived(countRows(trafficRows, ['served', 'errors', 'refusals', 'queued']));
-  const countGrain = $derived(hoursShown > 1 ? `per ${hoursShown} hours` : undefined);
-  const percentileGrain = $derived(hoursShown > 1 ? 'hour by hour' : undefined);
+  const countGrain = $derived(hoursShown > 1 ? m.dash_server_per_hours({ count: hoursShown }) : undefined);
+  const percentileGrain = $derived(hoursShown > 1 ? m.dash_server_hour_by_hour() : undefined);
   type Gauges = components['schemas']['EndpointGaugeSeries'];
   type GaugeKey = 'in_flight' | 'engine_waiting' | 'engine_running' | 'engine_kv_usage';
   // In the server's own endpoint order, then any endpoint it no longer lists:
@@ -488,9 +516,9 @@
   };
   const limitLearned = $derived(allGauges.some((s) => s.learned_limit.some((v) => v != null)));
   const inFlightSeries = $derived<ChartSeries[]>([
-    { key: 'in_flight', label: 'In flight', color: FIGURE.served },
-    ...(limitLearned ? [{ key: 'limit', label: 'Learned limit', color: 'var(--text-primary)', width: 1.5, dashArray: '6 4', step: true }] : []),
-    { key: 'in_flight_mean', label: 'In flight · mean', color: FIGURE.served, tooltipOnly: true, of: 'in_flight' },
+    { key: 'in_flight', label: m.dash_in_flight(), color: FIGURE.served },
+    ...(limitLearned ? [{ key: 'limit', label: m.dash_server_learned_limit(), color: 'var(--text-primary)', width: 1.5, dashArray: '6 4', step: true }] : []),
+    { key: 'in_flight_mean', label: m.dash_server_mean_of({ name: m.dash_in_flight() }), color: FIGURE.served, tooltipOnly: true, of: 'in_flight' },
   ]);
   /** The fixed limit the gateway applies to an endpoint now, across the
    *  replicas reporting (the figure sums them) — its own, else the server's,
@@ -500,8 +528,13 @@
     const limit = limitOf(id);
     if (!now?.gated || now.adaptive || !limit) return [];
     const total = limit.perReplica * now.replicas;
-    const split = now.replicas > 1 ? ` (${formatCount(limit.perReplica)} × ${now.replicas} gateways)` : '';
-    return [{ value: total, name: 'Limit', label: `limit ${formatCount(total)}${split} · ${limit.source}`, color: 'var(--text-secondary)' }];
+    const figures = { total: formatCount(total), each: formatCount(limit.perReplica), replicas: now.replicas };
+    const own = limit.source === 'endpoint';
+    const label =
+      now.replicas > 1
+        ? own ? m.dash_server_limit_endpoint_split(figures) : m.dash_server_limit_server_split(figures)
+        : own ? m.dash_server_limit_endpoint(figures) : m.dash_server_limit_server(figures);
+    return [{ value: total, name: m.dash_server_limit(), label, color: 'var(--text-secondary)' }];
   }
   /** Where an engine queues — the most it ran while still keeping requests
    *  waiting, which is not a capacity — and the engine-queue bound it is held
@@ -511,10 +544,10 @@
     const bound = queueBoundOf(id);
     return [
       ...(queueing != null
-        ? [{ value: queueing, name: 'Queueing from', label: `queueing from ${formatCount(queueing)} running`, color: FIGURE.served }]
+        ? [{ value: queueing, name: m.dash_server_queueing_from(), label: m.dash_server_queueing_label({ count: formatCount(queueing) }), color: FIGURE.served }]
         : []),
       ...(bound
-        ? [{ value: bound.value, name: 'Queue bound', label: `queue bound ${formatCount(bound.value)} · ${bound.source}`, color: FIGURE.waiting }]
+        ? [{ value: bound.value, name: m.dash_server_queue_bound(), label: (bound.source === 'endpoint' ? m.dash_server_queue_endpoint : m.dash_server_queue_server)({ count: formatCount(bound.value) }), color: FIGURE.waiting }]
         : []),
     ];
   }
@@ -531,7 +564,7 @@
   };
   const inFlightNote = $derived(
     nowLive?.gated
-      ? `now ${formatCount(nowLive.in_flight)}${nowLive.capacity != null ? ` / ${formatCount(nowLive.capacity)}` : ''} · ${formatCount(nowLive.held)} held`
+      ? `${m.dash_server_now({ value: `${formatCount(nowLive.in_flight)}${nowLive.capacity != null ? ` / ${formatCount(nowLive.capacity)}` : ''}` })} · ${m.dash_held({ count: formatCount(nowLive.held) })}`
       : undefined,
   );
   const waitingNow = $derived(sumNow((e) => e.live?.engine?.waiting));
@@ -541,22 +574,25 @@
   );
   // What the KV share is a share of: each engine's cache in tokens, and its
   // data-parallel ranks where it has more than one.
-  const kvSizeNote = $derived.by(() => {
+  const kvNote = $derived.by(() => {
+    if (kvNow == null) return undefined;
+    const pct = formatKv(kvNow);
     const engines = liveEndpoints.flatMap((e) => (e.live?.engine ? [e.live.engine] : []));
     const caps = engines.map((e) => e.kv_capacity_tokens).filter((v): v is number => v != null);
-    if (!caps.length) return '';
+    if (!caps.length) return m.dash_server_now({ value: pct });
     const [lo, hi] = [Math.min(...caps), Math.max(...caps)];
     const size = lo === hi ? formatTokens(lo) : `${formatTokens(lo)}–${formatTokens(hi)}`;
     const ranks = Math.max(...engines.map((e) => e.ranks ?? 1));
-    return ` of ${size} tokens${engines.length > 1 ? ' per engine' : ''}${ranks > 1 ? ` · up to ${formatCount(ranks)} ranks` : ''}`;
+    const share = (engines.length > 1 ? m.dash_server_kv_now_each : m.dash_server_kv_now)({ pct, size });
+    return ranks > 1 ? `${share} · ${m.dash_server_ranks({ count: formatCount(ranks) })}` : share;
   });
   // Held now, per class.
   const heldNote = $derived.by(() => {
     const now = nowLive;
     if (!now) return undefined;
-    if (now.held === 0) return 'now 0 held';
+    if (now.held === 0) return m.dash_server_now({ value: m.dash_held({ count: formatCount(0) }) });
     const parts = now.held_by_class.filter((h) => h.held > 0).map((h) => `${className(h.qos_class_id)} ${formatCount(h.held)}`);
-    return `now ${parts.join(' · ')}`;
+    return m.dash_server_now({ value: parts.join(' · ') });
   });
   // The engine cards name only endpoints whose engine is read: one the gateway
   // only counts would sit in every legend reading "—", like an engine gone
@@ -569,10 +605,10 @@
     waiting_mean: { pick: (s) => s.engine_waiting_mean },
   };
   const ENGINE_SERIES: ChartSeries[] = [
-    { key: 'running', label: 'Running', color: FIGURE.served },
-    { key: 'waiting', label: 'Waiting', color: FIGURE.waiting },
-    { key: 'running_mean', label: 'Running · mean', color: FIGURE.served, tooltipOnly: true, of: 'running' },
-    { key: 'waiting_mean', label: 'Waiting · mean', color: FIGURE.waiting, tooltipOnly: true, of: 'waiting' },
+    { key: 'running', label: m.dash_server_running(), color: FIGURE.served },
+    { key: 'waiting', label: m.dash_server_waiting(), color: FIGURE.waiting },
+    { key: 'running_mean', label: m.dash_server_mean_of({ name: m.dash_server_running() }), color: FIGURE.served, tooltipOnly: true, of: 'running' },
+    { key: 'waiting_mean', label: m.dash_server_mean_of({ name: m.dash_server_waiting() }), color: FIGURE.waiting, tooltipOnly: true, of: 'waiting' },
   ];
   // Each card's rows, built when their own data changes — not on every
   // render: the period's rows do not move when the recent poll lands.
@@ -587,8 +623,8 @@
     kv_mean: { pick: (s) => s.engine_kv_usage_mean },
   };
   const KV_SERIES: ChartSeries[] = [
-    { key: 'kv', label: 'In use', color: FIGURE.served },
-    { key: 'kv_mean', label: 'In use · mean', color: FIGURE.served, tooltipOnly: true, of: 'kv' },
+    { key: 'kv', label: m.dash_server_in_use(), color: FIGURE.served },
+    { key: 'kv_mean', label: m.dash_server_mean_of({ name: m.dash_server_in_use() }), color: FIGURE.served, tooltipOnly: true, of: 'kv' },
   ];
   const kvRecent = $derived(figureRows('recent', KV));
   const kvHistory = $derived(figureRows('history', KV));
@@ -596,7 +632,7 @@
   // Rare events: columns, as a line would draw a slope between two of them.
   const preemptions = (s: LoadSeries) => s.engine_preemptions_per_min;
   const PREEMPTIONS: Figures = { preemptions: { pick: preemptions, rule: 'rate' } };
-  const PREEMPTION_SERIES: ChartSeries[] = [{ key: 'preemptions', label: 'Preemptions per minute', color: FIGURE.waiting, mark: 'column' }];
+  const PREEMPTION_SERIES: ChartSeries[] = [{ key: 'preemptions', label: m.dash_server_preemptions(), color: FIGURE.waiting, mark: 'column' }];
   const preemptionRecent = $derived(figureRows('recent', PREEMPTIONS));
   const preemptionHistory = $derived(figureRows('history', PREEMPTIONS));
   const preemptionPanels = $derived(panelsOf(engineDefs, preemptionRecent, preemptionHistory));
@@ -607,9 +643,9 @@
     computed: { pick: (s) => s.engine_computed_prompt_tokens_per_s, rule: 'rate' },
   };
   const TOKEN_SERIES: ChartSeries[] = [
-    { key: 'generated', label: 'Generated', color: FIGURE.served },
-    { key: 'prompt', label: 'Prompt served', color: FIGURE.prompt },
-    { key: 'computed', label: 'Prompt computed', color: FIGURE.computed },
+    { key: 'generated', label: m.dash_server_generated(), color: FIGURE.served },
+    { key: 'prompt', label: m.dash_server_prompt_served(), color: FIGURE.prompt },
+    { key: 'computed', label: m.dash_server_prompt_computed(), color: FIGURE.computed },
   ];
   const tokenRecent = $derived(figureRows('recent', TOKENS));
   const tokenHistory = $derived(figureRows('history', TOKENS));
@@ -621,8 +657,8 @@
     prompt: { pick: (s) => s.engine_finished_prompt_tokens_per_s, rule: 'rate' },
   };
   const FINISHED_SERIES: ChartSeries[] = [
-    { key: 'answer', label: 'Answer', color: FIGURE.served },
-    { key: 'prompt', label: 'Prompt', color: FIGURE.prompt },
+    { key: 'answer', label: m.dash_server_answer(), color: FIGURE.served },
+    { key: 'prompt', label: m.dash_server_prompt(), color: FIGURE.prompt },
   ];
   const finishedRecent = $derived(figureRows('recent', FINISHED));
   const finishedHistory = $derived(figureRows('history', FINISHED));
@@ -636,15 +672,15 @@
     itl: { pick: (s) => s.engine_itl_ms },
   };
   const INSIDE_SERIES: ChartSeries[] = [
-    { key: 'queue', label: 'In its queue', color: FIGURE.waiting },
-    { key: 'ttft', label: 'To first token', color: FIGURE.served },
-    { key: 'itl', label: 'Between tokens', color: 'var(--text-secondary)', tooltipOnly: true },
+    { key: 'queue', label: m.dash_server_in_queue(), color: FIGURE.waiting },
+    { key: 'ttft', label: m.dash_server_first_token(), color: FIGURE.served },
+    { key: 'itl', label: m.dash_server_between_tokens(), color: 'var(--text-secondary)', tooltipOnly: true },
   ];
   const insideRecent = $derived(figureRows('recent', INSIDE));
   const insideHistory = $derived(figureRows('history', INSIDE));
   const insidePanels = $derived(panelsOf(engineDefs, insideRecent, insideHistory));
   const PREFIX: Figures = { hit: { pick: (s) => s.engine_prefix_hit_rate } };
-  const PREFIX_SERIES: ChartSeries[] = [{ key: 'hit', label: 'Hit rate', color: FIGURE.served }];
+  const PREFIX_SERIES: ChartSeries[] = [{ key: 'hit', label: m.dash_server_hit_rate(), color: FIGURE.served }];
   const prefixRecent = $derived(figureRows('recent', PREFIX));
   const prefixHistory = $derived(figureRows('history', PREFIX));
   const prefixPanels = $derived(panelsOf(engineDefs, prefixRecent, prefixHistory));
@@ -661,8 +697,8 @@
   );
   const itlNote = $derived(
     itlTarget != null
-      ? `${itlAuto ? 'automatic target' : 'target'} ${formatDuration(itlTarget)}, held against the median drawn here; the mean, in the tooltip, counts the pauses for new prompts`
-      : 'automatic target learning (needs time between tokens at low load)',
+      ? (itlAuto ? m.dash_server_itl_note_auto : m.dash_server_itl_note)({ duration: formatDuration(itlTarget) })
+      : m.dash_server_itl_learning(),
   );
   // The median is drawn — what the target is held against; the mean, which
   // the pauses for new prompts inflate, rides the tooltip under its name.
@@ -671,8 +707,8 @@
     itl_mean: { pick: (s) => s.engine_itl_ms },
   };
   const ITL_SERIES: ChartSeries[] = [
-    { key: 'median', label: 'Median', color: FIGURE.served },
-    { key: 'itl_mean', label: 'Mean', color: FIGURE.served, tooltipOnly: true },
+    { key: 'median', label: m.dash_server_median(), color: FIGURE.served },
+    { key: 'itl_mean', label: m.dash_server_mean(), color: FIGURE.served, tooltipOnly: true },
   ];
   const itlRecent = $derived(figureRows('recent', ITL));
   const itlHistory = $derived(figureRows('history', ITL));
@@ -681,7 +717,7 @@
   const itlReferences = $derived<ChartReference[]>(
     itlTarget == null
       ? []
-      : [{ value: itlTarget, name: itlAuto ? 'Automatic target, slowest engine' : 'Target', label: `target ${formatDuration(itlTarget)}`, color: 'var(--warning-mark)' }],
+      : [{ value: itlTarget, name: itlAuto ? m.dash_server_target_auto() : m.dash_server_target(), label: m.dash_server_target_label({ duration: formatDuration(itlTarget) }), color: 'var(--warning-mark)' }],
   );
   const itlPanels = $derived(panelsOf(engineDefs, itlRecent, itlHistory, () => itlReferences));
   // What the learned limits did, summed over the server's endpoints and the
@@ -710,21 +746,21 @@
     periodRows(decisionRowsOf('history'), ruleFor(['grew', 'stepped_down', 'cut', 'cut_preemption', 'cut_kv_full', 'idle_restart'], 'sum')),
   );
   const decisionSeries: ChartSeries[] = [
-    { key: 'cut', label: 'Backed off', color: 'var(--error)', mark: 'column' },
-    { key: 'stepped_down', label: 'Stepped down · token latency above target', color: 'var(--warning-mark)', mark: 'column' },
-    { key: 'idle_restart', label: 'Restarted after idle', color: 'var(--text-tertiary)', mark: 'column' },
-    { key: 'grew', label: 'Raised', color: 'var(--success)', mark: 'column' },
-    { key: 'cut_preemption', label: 'Backed off · engine preempted', color: 'var(--error)', tooltipOnly: true },
-    { key: 'cut_kv_full', label: 'Backed off · KV cache full', color: 'var(--error)', tooltipOnly: true },
+    { key: 'cut', label: m.dash_server_backed_off(), color: 'var(--error)', mark: 'column' },
+    { key: 'stepped_down', label: m.dash_server_stepped_down(), color: 'var(--warning-mark)', mark: 'column' },
+    { key: 'idle_restart', label: m.dash_server_restarted(), color: 'var(--text-tertiary)', mark: 'column' },
+    { key: 'grew', label: m.dash_server_raised(), color: 'var(--success)', mark: 'column' },
+    { key: 'cut_preemption', label: m.dash_server_cut_preempted(), color: 'var(--error)', tooltipOnly: true },
+    { key: 'cut_kv_full', label: m.dash_server_cut_kv(), color: 'var(--error)', tooltipOnly: true },
   ];
   const decided = (s: LoadSeries) => s.adaptive_grew;
   const learnsLimit = $derived((server?.adaptive_concurrency ?? false) || eitherHas(decided));
   const growthLabel = $derived(
     itlTarget != null
-      ? `token latency target ${formatDuration(itlTarget)}`
+      ? m.dash_server_grow_target({ duration: formatDuration(itlTarget) })
       : itlAuto
-        ? 'grows while memory has room; latency target learning'
-        : 'grows while memory has room',
+        ? m.dash_server_grow_learning()
+        : m.dash_server_grow(),
   );
   // The hit rate now: the last minute that has one, any endpoint.
   const hitNow = $derived.by(() => {
@@ -745,13 +781,14 @@
   const engineRead = $derived(anyReading('engine_waiting'));
   // What a point of the period stands for: a gauge's highest reading in its
   // bucket, a count's sum, or a rate over the whole bucket.
-  const periodName = $derived(cropped ? `Last ${dash?.live_history_days} days` : 'Period');
-  const hourLabel = $derived(`${periodName} · ${hourly ? 'hourly' : 'daily'}`);
-  const grainLabel = $derived(hoursShown > 1 ? `${periodName} · ${hoursShown}-hour` : hourLabel);
-  const peakLabel = $derived(`${grainLabel} peak`);
-  const totalLabel = $derived(`${grainLabel} total`);
-  const meanLabel = $derived(`${grainLabel} mean`);
-  const recentLabel = $derived(recent ? `Last ${Math.round(recent.window_secs / 60)} min` : 'Last minutes');
+  const periodName = $derived(cropped ? m.dash_server_last_days({ count: dash?.live_history_days ?? 0 }) : m.dash_server_period());
+  const bucketName = $derived(hourly ? m.dash_server_hourly() : m.dash_server_daily());
+  const hourLabel = $derived(m.dash_server_grain({ period: periodName, grain: bucketName }));
+  const grain = $derived({ period: periodName, grain: hoursShown > 1 ? m.dash_server_n_hour({ count: hoursShown }) : bucketName });
+  const peakLabel = $derived(m.dash_server_grain_peak(grain));
+  const totalLabel = $derived(m.dash_server_grain_total(grain));
+  const meanLabel = $derived(m.dash_server_grain_mean(grain));
+  const recentLabel = $derived(recent ? m.dash_server_last_min({ count: Math.round(recent.window_secs / 60) }) : m.dash_server_last_minutes());
 
   const formatKv = (v: number) => formatShare(v, 1);
   // A gauge the engine does not publish is absent, never a zero.
@@ -816,7 +853,7 @@
   const classCounts = $derived(countRows(classRows((b) => b?.requests ?? 0), classSeries.map((c) => c.key)));
   // One plot per class, in the class's colour: a wait swings between zero and a
   // minute, and lines that all do cannot be followed in one plot.
-  const CLASS_WAIT_SERIES: ChartSeries[] = [{ key: 'wait', label: 'Wait P95', color: 'var(--chart-1)' }];
+  const CLASS_WAIT_SERIES: ChartSeries[] = [{ key: 'wait', label: m.dash_server_wait_p95(), color: 'var(--chart-1)' }];
   const classWaitPanels = $derived<LiveHistoryPanel[]>(
     classSeries.map((c, i) => ({
       label: c.label,
@@ -831,7 +868,7 @@
   const classHeldSeries = $derived<ChartSeries[]>([
     // Lines cross, so a class past the fourth colour is dashed too.
     ...classSeries.map((c, i) => ({ ...c, dashArray: seriesDash(classColorIndex(classOrder[i], i)) })),
-    ...classSeries.map((c) => ({ ...c, key: `${c.key}m`, label: `${c.label} · mean`, tooltipOnly: true, of: c.key })),
+    ...classSeries.map((c) => ({ ...c, key: `${c.key}m`, label: m.dash_server_mean_of({ name: c.label }), tooltipOnly: true, of: c.key })),
   ]);
   /** Held per class on `axis`: each class's peak and mean per bucket, 0 where
    *  it held nothing (a held count is the gateway's own, never unread). */
@@ -856,8 +893,8 @@
   // teaches nothing, and an ungated server never holds.
   // Past four, lines that cross no longer tell their classes apart by colour.
   const HELD_SERIES: ChartSeries[] = [
-    { key: 'held', label: 'Held', color: 'var(--chart-1)' },
-    { key: 'held_mean', label: 'Held · mean', color: 'var(--chart-1)', tooltipOnly: true },
+    { key: 'held', label: m.dash_server_held(), color: 'var(--chart-1)' },
+    { key: 'held_mean', label: m.dash_server_mean_of({ name: m.dash_server_held() }), color: 'var(--chart-1)', tooltipOnly: true },
   ];
   const heldPanels = $derived.by<LiveHistoryPanel[] | undefined>(() => {
     if (classSeries.length <= 4) return undefined;
@@ -871,8 +908,8 @@
 </script>
 
 <DashboardScaffold
-  title={server?.name ?? 'Server'}
-  subtitle={server ? `${server.provider} · ${endpoints.length} endpoint${endpoints.length === 1 ? '' : 's'} · latency excludes the wait for capacity` : undefined}
+  title={server?.name ?? m.dash_server()}
+  subtitle={server ? (endpoints.length === 1 ? m.dash_server_subtitle_one({ provider: server.provider }) : m.dash_server_subtitle_other({ provider: server.provider, count: endpoints.length })) : undefined}
 >
   {#snippet filters()}
     {#if server}
@@ -883,7 +920,7 @@
             label={schedState.label}
             icon={schedState.icon}
             tone={schedState.tone}
-            title={nowStale ? `${schedState.detail} (stale — the last update failed)` : schedState.detail}
+            title={nowStale ? m.dash_server_detail_stale({ detail: schedState.detail }) : schedState.detail}
           />
         </span>
       {/if}
@@ -891,25 +928,25 @@
       <a
         href={thref(slug, `/gateways/llm/servers/${serverId}`)}
         class="text-xs font-medium text-(--accent) hover:underline"
-      >Configure</a>
+      >{m.dash_llm_configure()}</a>
     {/if}
   {/snippet}
 
   {#if notFound}
-    <EmptyState title="Server not found" body="It may have been removed, or it belongs to another tenant." />
+    <EmptyState title={m.dash_server_not_found()} body={m.dash_server_not_found_body()} />
   {:else}
     <ReadError {error} />
 
-    <MetricGrid class="mb-6">
+    <MetricGrid class="mb-4">
       {#each cards as card (card.label)}
         <MetricCard {...card} {loading} />
       {/each}
     </MetricGrid>
 
     <!-- Traffic and latency -->
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
       <TimeSeriesChart
-        title="Requests"
+        title={m.common_requests()}
         subtitle={countGrain}
         unit="count"
         {loading}
@@ -919,7 +956,7 @@
         bucketSecs={countSecs}
       />
       <TimeSeriesChart
-        title="Latency"
+        title={m.common_latency()}
         subtitle={percentileGrain}
         {loading}
         rows={trafficRows}
@@ -937,22 +974,22 @@
     {#if observed}
       <!-- How many cards there are depends on what the engine publishes: a last one alone in its row takes the row.
            From three endpoints a card of several figures takes one by itself, and the others close up around it. -->
-      <div class={['grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6 grid-flow-dense', { 'lg:[&>*:last-child:nth-child(odd)]:col-span-2': gaugeEndpoints.length < 3 }]} data-load-charts>
+      <div class={['grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4 grid-flow-dense', { 'lg:[&>*:last-child:nth-child(odd)]:col-span-2': gaugeEndpoints.length < 3 }]} data-load-charts>
         {#if heldSeen}
           <LiveHistoryChart
-            title="Held at the gateway per class"
+            title={m.dash_server_held_class()}
             unit="count"
             series={heldPanels ? HELD_SERIES : classHeldSeries}
             panels={heldPanels}
             formatY={formatCount}
             {hourly}
             bucketHours={hoursShown}
-            recent={{ rows: recentClassHeldRows, label: recentLabel, loading: recentLoading, error: recentError, note: heldNote, emptyText: 'Nothing held lately' }}
-            history={{ rows: classHeldRows, label: peakLabel, loading, emptyText: 'Nothing held in this period' }}
+            recent={{ rows: recentClassHeldRows, label: recentLabel, loading: recentLoading, error: recentError, note: heldNote, emptyText: m.dash_server_nothing_held_lately() }}
+            history={{ rows: classHeldRows, label: peakLabel, loading, emptyText: m.dash_server_nothing_held() }}
           />
         {/if}
         <LiveHistoryChart
-          title="In flight per endpoint"
+          title={m.dash_server_in_flight_endpoint()}
           unit="count"
           series={inFlightSeries}
           formatY={formatCount}
@@ -964,32 +1001,32 @@
         />
         {#if engineRead}
           <LiveHistoryChart
-            title="Engine: running and waiting"
+            title={m.dash_server_engine()}
             unit="count"
             series={ENGINE_SERIES}
             formatY={formatCount}
             {hourly}
             bucketHours={hoursShown}
             panels={enginePanels}
-            recent={{ label: recentLabel, loading: recentLoading, error: recentError, note: runningNow != null ? `now ${formatCount(runningNow)} running · ${formatCount(waitingNow ?? 0)} waiting` : undefined }}
+            recent={{ label: recentLabel, loading: recentLoading, error: recentError, note: runningNow != null ? m.dash_server_engine_now({ running: formatCount(runningNow), waiting: formatCount(waitingNow ?? 0) }) : undefined }}
             history={{ label: peakLabel, loading }}
           />
           <LiveHistoryChart
-            title="KV cache per endpoint"
+            title={m.dash_server_kv()}
             series={KV_SERIES}
             formatY={formatKv}
             yFloor={1}
             {hourly}
             bucketHours={hoursShown}
             panels={kvPanels}
-            recent={{ label: recentLabel, loading: recentLoading, error: recentError, note: kvNow != null ? `now ${formatKv(kvNow)}${kvSizeNote}` : undefined }}
+            recent={{ label: recentLabel, loading: recentLoading, error: recentError, note: kvNote }}
             history={{ label: peakLabel, loading }}
           />
         {:else}
-          <Panel title="Inside each engine">
+          <Panel title={m.dash_server_inside_each()}>
             <EmptyState
-              title="Engine metrics are not read"
-              body="Turn on Read engine metrics on the server's QoS tab (on by default for vLLM), or set an engine queue bound."
+              title={m.dash_server_not_read()}
+              body={m.dash_server_not_read_body()}
             />
           </Panel>
         {/if}
@@ -997,33 +1034,33 @@
           <!-- What each replica's learned limit did, per minute and over the
                period: the in-flight card shows where it stood, this one why. -->
           <LiveHistoryChart
-            title="Learned limit: what it did"
+            title={m.dash_server_learned()}
             unit="count"
             series={decisionSeries}
             formatY={formatCount}
             ownScales
             {hourly}
             bucketHours={hoursShown}
-            recent={{ rows: decisionRecent, label: recentLabel, loading: recentLoading, error: recentError, note: growthLabel, emptyText: 'No change lately' }}
-            history={{ rows: decisionHistory, label: totalLabel, emptyText: 'No change in this period', loading }}
+            recent={{ rows: decisionRecent, label: recentLabel, loading: recentLoading, error: recentError, note: growthLabel, emptyText: m.dash_server_no_change_lately() }}
+            history={{ rows: decisionHistory, label: totalLabel, emptyText: m.dash_server_no_change(), loading }}
           />
         {/if}
         {#if engineCounters}
           {#if preemptionsSeen}
             <LiveHistoryChart
-              title="Preemptions per minute"
+              title={m.dash_server_preemptions()}
               series={PREEMPTION_SERIES}
               formatY={formatRate}
               ownScales
               {hourly}
               bucketHours={hoursShown}
               panels={preemptionPanels}
-              recent={{ label: recentLabel, loading: recentLoading, error: recentError, empty: !paneHas('recent', preemptions, true), emptyText: 'None lately' }}
-              history={{ label: meanLabel, loading, empty: !paneHas('history', preemptions, true), emptyText: 'None in this period' }}
+              recent={{ label: recentLabel, loading: recentLoading, error: recentError, empty: !paneHas('recent', preemptions, true), emptyText: m.dash_server_none_lately() }}
+              history={{ label: meanLabel, loading, empty: !paneHas('history', preemptions, true), emptyText: m.dash_server_none_period() }}
             />
           {/if}
           <LiveHistoryChart
-            title="Tokens per second"
+            title={m.dash_server_tps()}
             series={TOKEN_SERIES}
             formatY={formatRate}
             ownScales
@@ -1035,7 +1072,7 @@
           />
           {#if finishedPublished}
             <LiveHistoryChart
-              title="Tokens of finished requests per second"
+              title={m.dash_server_tps_finished()}
               series={FINISHED_SERIES}
               formatY={formatRate}
               ownScales
@@ -1047,7 +1084,7 @@
             />
           {/if}
           <LiveHistoryChart
-            title="Inside the engine (mean)"
+            title={m.dash_server_inside()}
             series={INSIDE_SERIES}
             formatY={formatDuration}
             unit="duration"
@@ -1058,7 +1095,7 @@
           />
           {#if learnsLimit && itlSetting != null && itlSetting.type !== 'off'}
             <LiveHistoryChart
-              title="Time between tokens (median)"
+              title={m.dash_server_itl()}
               series={ITL_SERIES}
               formatY={formatDuration}
               unit="duration"
@@ -1070,34 +1107,34 @@
           {/if}
           {#if prefixPublished}
             <LiveHistoryChart
-              title="Prefix cache hit rate"
+              title={m.dash_server_prefix()}
               series={PREFIX_SERIES}
               formatY={formatKv}
               yFloor={1}
               {hourly}
               panels={prefixPanels}
-              recent={{ label: recentLabel, loading: recentLoading, error: recentError, note: hitNow != null ? `now ${formatKv(hitNow)}` : undefined }}
+              recent={{ label: recentLabel, loading: recentLoading, error: recentError, note: hitNow != null ? m.dash_server_now({ value: formatKv(hitNow) }) : undefined }}
               history={{ label: hourLabel, loading }}
             />
           {/if}
         {/if}
       </div>
       {#if !heldSeen && gated}
-        <p class="text-xs text-(--text-tertiary) -mt-3 mb-2" data-nothing-held>Nothing was held at the gateway in this period.</p>
+        <p class="text-xs text-(--text-tertiary) -mt-3 mb-2" data-nothing-held>{m.dash_server_nothing_held_note()}</p>
       {/if}
       {#if !preemptionsSeen && engineCounters}
-        <p class="text-xs text-(--text-tertiary) {heldSeen || !gated ? '-mt-3' : ''} mb-2" data-no-preemptions>The engine preempted nothing in this period.</p>
+        <p class="text-xs text-(--text-tertiary) {heldSeen || !gated ? '-mt-3' : ''} mb-2" data-no-preemptions>{m.dash_server_no_preempt_note()}</p>
       {/if}
       {#if dash}
-        <p class="text-xs text-(--text-tertiary) mb-6">Live load history covers the last {dash.live_history_days} days.</p>
+        <p class="text-xs text-(--text-tertiary) mb-4">{m.dash_server_history_note({ count: dash.live_history_days })}</p>
       {/if}
     {/if}
 
     <!-- Endpoints -->
-    <div class="mb-6">
+    <div class="mb-4">
       <Panel
-        title="Endpoints"
-        subtitle="Replicas of this server: health now, traffic over the period, load now"
+        title={m.dash_server_endpoints()}
+        subtitle={m.dash_server_endpoints_sub()}
         flush
         {loading}
         empty={!loading && endpoints.length === 0 && (dash?.endpoints.length ?? 0) === 0}
@@ -1106,16 +1143,16 @@
           <table class="w-full text-sm" data-server-endpoints>
             <thead>
               <tr class="border-b border-(--border) text-xs text-(--text-secondary) uppercase tracking-wider">
-                <th class="px-5 py-2.5 text-left font-medium">Endpoint</th>
-                <th class="px-3 py-2.5 text-left font-medium">Status</th>
-                <th class="px-3 py-2.5 text-right font-medium">Share</th>
-                <th class="px-3 py-2.5 text-right font-medium">Failed</th>
-                <th class="px-3 py-2.5 text-right font-medium">P95 latency</th>
-                <th class="px-3 py-2.5 text-right font-medium">Moved here</th>
+                <th class="px-5 py-2.5 text-left font-medium">{m.dash_server_endpoint()}</th>
+                <th class="px-3 py-2.5 text-left font-medium">{m.common_status()}</th>
+                <th class="px-3 py-2.5 text-right font-medium">{m.dash_server_share()}</th>
+                <th class="px-3 py-2.5 text-right font-medium">{m.dash_failed()}</th>
+                <th class="px-3 py-2.5 text-right font-medium">{m.dash_p95_latency()}</th>
+                <th class="px-3 py-2.5 text-right font-medium">{m.dash_server_moved_here()}</th>
                 <th class="px-3 py-2.5 text-left font-medium w-44">
-                  In flight now{#if nowStale}<span class="ml-1 normal-case tracking-normal text-(--warning-text)" title={recentError} data-table-stale>· stale</span>{/if}
+                  {m.dash_in_flight_now()}{#if nowStale}<span class="ml-1 normal-case tracking-normal text-(--warning-text)" title={recentError} data-table-stale>· {m.chart_stale()}</span>{/if}
                 </th>
-                <th class="px-5 py-2.5 text-left font-medium">Engine now</th>
+                <th class="px-5 py-2.5 text-left font-medium">{m.dash_server_engine_col()}</th>
               </tr>
             </thead>
             <tbody>
@@ -1133,34 +1170,34 @@
                   <td class="px-3 py-3">
                     {#if now?.gated}
                       {const limit = $derived(limitOf(e.id))}
-                      <LimitMeter label="In flight" used={now.in_flight} cap={now.capacity} fmt={formatCount} />
+                      <LimitMeter label={m.dash_in_flight()} used={now.in_flight} cap={now.capacity} fmt={formatCount} />
                       {#if !now.adaptive && limit}
                         <!-- Whose limit this is: the endpoint's own wins over the server's. -->
                         <span class="block text-[10px] text-(--text-tertiary) mt-0.5" data-limit-source={limit.source}>
-                          {formatCount(limit.perReplica)} per gateway · {limit.source === 'endpoint' ? "endpoint's own" : 'server default'}
+                          {(limit.source === 'endpoint' ? m.dash_server_limit_own : m.dash_server_limit_default)({ count: formatCount(limit.perReplica) })}
                         </span>
                       {/if}
                       {#if now.adaptive}
                         {const learned = $derived(ADAPTIVE_STATE[now.adaptive.state])}
                         <div class="mt-1.5" data-adaptive-state={now.adaptive.state}>
                           <StatusChip {...learned} title={learned.detail} status={now.adaptive.state} />
-                          <span class="block text-[10px] text-(--text-tertiary) mt-0.5">Learned limit</span>
+                          <span class="block text-[10px] text-(--text-tertiary) mt-0.5">{m.dash_server_learned_limit()}</span>
                         </div>
                       {/if}
                     {:else}
-                      <span class="text-xs text-(--text-tertiary)">{gated && !now ? 'No reading' : 'Not gated'}</span>
+                      <span class="text-xs text-(--text-tertiary)">{gated && !now ? m.dash_no_reading() : m.dash_not_gated()}</span>
                     {/if}
                   </td>
                   <td class="px-5 py-3 text-xs">
                     {#if now?.engine}
-                      <span class="font-mono">{formatCount(now.engine.waiting)} waiting · {gauge(now.engine.running, formatCount)} running · KV {gauge(now.engine.kv_usage, formatKv)}</span>
+                      <span class="font-mono">{m.dash_server_engine_cell({ waiting: formatCount(now.engine.waiting), running: gauge(now.engine.running, formatCount), kv: gauge(now.engine.kv_usage, formatKv) })}</span>
                       {#if now.engine_silent_replicas > 0}
-                        <span class="block text-(--warning-text)" title={now.queue_bounded || now.adaptive ? 'These gateway replicas have stopped hearing from the engine and are not applying its queue bound or learned limit' : 'These gateway replicas have stopped hearing from the engine: its charts have a gap'}>Silent on {now.engine_silent_replicas} gateway replica{now.engine_silent_replicas === 1 ? '' : 's'}</span>
+                        <span class="block text-(--warning-text)" title={now.queue_bounded || now.adaptive ? m.dash_server_silent_bound_hint() : m.dash_server_silent_gap_hint()}>{now.engine_silent_replicas === 1 ? m.dash_server_silent_on_one() : m.dash_server_silent_on_other({ count: now.engine_silent_replicas })}</span>
                       {/if}
                     {:else if now?.engine_read}
-                      <span class="text-(--warning-text)" title={now.queue_bounded || now.adaptive ? "The gateway reads this engine's gauges and none arrived lately — its queue bound or learned limit is not being applied" : "The gateway reads this engine's metrics and none arrived lately — check that /metrics is reachable, or turn Read engine metrics off"}>Silent</span>
+                      <span class="text-(--warning-text)" title={now.queue_bounded || now.adaptive ? m.dash_server_silent_all_bound() : m.dash_server_silent_all()}>{m.dash_server_silent()}</span>
                     {:else}
-                      <span class="text-(--text-tertiary)">Not read</span>
+                      <span class="text-(--text-tertiary)">{m.dash_server_unread()}</span>
                     {/if}
                   </td>
                 </tr>
@@ -1169,7 +1206,7 @@
               {#each (dash?.endpoints ?? []).filter((x) => !endpointById.has(x.endpoint_id)) as a (a.endpoint_id)}
                 <tr class="border-b border-(--border) last:border-0 text-(--text-secondary)">
                   <td class="px-5 py-3 font-mono text-xs">{endpointLabel(a.endpoint_id, a.url)}</td>
-                  <td class="px-3 py-3 text-xs">Removed</td>
+                  <td class="px-3 py-3 text-xs">{m.dash_server_removed()}</td>
                   <td class="px-3 py-3 text-right font-mono tabular-nums">{t ? formatShare(a.traffic.requests, sentOf(t)) : '--'}</td>
                   <td class="px-3 py-3 text-right font-mono tabular-nums">{formatShare(a.traffic.errors, sentOf(a.traffic))}</td>
                   <td class="px-3 py-3 text-right font-mono tabular-nums">{a.traffic.latency_p95_ms != null ? formatDuration(a.traffic.latency_p95_ms) : '--'}</td>
@@ -1186,9 +1223,9 @@
 
     <!-- Per class, over the period -->
     {#if hasClasses && classSeries.length > 0}
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6" data-class-charts>
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4" data-class-charts>
         <TimeSeriesChart
-          title="Requests per class"
+          title={m.dash_server_class_requests()}
           subtitle={countGrain}
           unit="count"
           {loading}
@@ -1198,22 +1235,22 @@
           bucketSecs={countSecs}
         />
         <LiveHistoryChart
-          title="Wait P95 per class"
+          title={m.dash_server_class_wait()}
           series={CLASS_WAIT_SERIES}
           formatY={formatDuration}
           unit="duration"
           {hourly}
           panels={classWaitPanels}
-          history={{ label: `Period · ${hourly ? 'hourly' : 'daily'}`, loading, emptyText: 'No request in this period' }}
+          history={{ label: m.dash_server_grain({ period: m.dash_server_period(), grain: bucketName }), loading, emptyText: m.dash_server_no_request() }}
         />
       </div>
     {/if}
 
     <!-- Scheduling -->
-    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
       <BreakdownPanel
-        title="Priority classes"
-        subtitle="Requests per class · how many waited · refusals"
+        title={m.dash_server_classes()}
+        subtitle={m.dash_server_classes_sub()}
         {loading}
         items={dash?.classes ?? []}
         getKey={(c) => c.qos_class_id ?? 'none'}
@@ -1223,25 +1260,25 @@
           label: className(c.qos_class_id),
           value: formatCount(c.traffic.requests),
           meta: [
-            `${formatShare(c.traffic.queued, sentOf(c.traffic))} waited`,
-            c.traffic.queue_wait_p95_ms != null ? `P95 wait ${formatDuration(c.traffic.queue_wait_p95_ms)}` : null,
+            m.dash_server_pct_waited({ pct: formatShare(c.traffic.queued, sentOf(c.traffic)) }),
+            c.traffic.queue_wait_p95_ms != null ? m.dash_server_p95_wait({ duration: formatDuration(c.traffic.queue_wait_p95_ms) }) : null,
             c.refusals.length > 0
-              ? c.refusals.map((r) => `${formatCount(r.count)} ${r.reason.replace(/_/g, ' ')}`).join(', ')
+              ? c.refusals.map((r) => refusalChip(r.reason, r.count)).join(', ')
               : null,
           ].filter((text) => text != null).map((text) => ({ text })),
           barColor: 'var(--chart-2)',
         })}
       >
         {#snippet emptySlot()}
-          <EmptyState title="No traffic in this window" body="Nothing was sent to this server during the selected period." />
+          <EmptyState title={m.dash_server_no_traffic()} body={m.dash_server_no_traffic_body()} />
         {/snippet}
       </BreakdownPanel>
 
       <BreakdownPanel
-        title="Refusals"
+        title={m.dash_server_refusals()}
         subtitle={t && t.passed_on > 0
-          ? `Why this server's capacity ran out — ${formatCount(t.passed_on)} moved on to another target`
-          : "Why this server's capacity ran out"}
+          ? m.dash_server_refusals_sub_moved({ count: formatCount(t.passed_on) })
+          : m.dash_server_refusals_sub()}
         {loading}
         items={dash?.refusals ?? []}
         getKey={(r) => r.reason}
@@ -1256,13 +1293,13 @@
         })}
       >
         {#snippet emptySlot()}
-          <EmptyState title="Nothing refused" body="Every request sent to this server was given capacity." />
+          <EmptyState title={m.dash_server_none_refused()} body={m.dash_server_none_refused_body()} />
         {/snippet}
       </BreakdownPanel>
 
       <BreakdownPanel
-        title="Who waited most"
-        subtitle="Total time spent waiting for this server"
+        title={m.dash_server_waiters()}
+        subtitle={m.dash_server_waiters_sub()}
         {loading}
         items={dash?.top_waiters ?? []}
         getKey={(w) => w.user_id}
@@ -1272,7 +1309,7 @@
           label: w.label,
           value: formatDuration(w.wait_ms_total),
           meta: [
-            { text: `${formatCount(w.queued)} of ${formatCount(w.requests)} waited` },
+            { text: m.dash_server_waited_of({ count: formatCount(w.queued), total: formatCount(w.requests) }) },
             ...(w.queue_wait_p95_ms != null ? [{ text: `P95 ${formatDuration(w.queue_wait_p95_ms)}` }] : []),
           ],
           // No drill-down: a wait here before an attempt the request moved on
@@ -1282,7 +1319,7 @@
         })}
       >
         {#snippet emptySlot()}
-          <EmptyState title="Nobody waited" body="No request to this server waited for capacity in this window." />
+          <EmptyState title={m.dash_server_nobody()} body={m.dash_server_nobody_body()} />
         {/snippet}
       </BreakdownPanel>
     </div>

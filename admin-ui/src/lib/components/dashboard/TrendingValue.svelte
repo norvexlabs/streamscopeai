@@ -6,7 +6,8 @@
   // accent color (never the value color) so it pops against the digits
   // regardless of severity. Trend state is browser-local per tab.
   //
-  // The value row of <MetricCard> and <AttentionCard> (chrome: <StatCard>).
+  // The value of a <MetricCard> cell and the count of an <AttentionStrip> item.
+  import { m } from '#lib/paraglide/messages.js';
   import { untrack } from 'svelte';
   import { statValueClass, useStatCompact } from '#lib/components/dashboard/statCard.js';
   import { refreshCycle } from '#lib/refreshCycle.svelte.js';
@@ -69,7 +70,7 @@
   {#if trend}<span
       class="text-lg mr-2 align-middle"
       style="color: var(--accent)"
-      aria-label={trend === 'up' ? 'increasing' : 'decreasing'}
+      aria-label={trend === 'up' ? m.dash_trend_up() : m.dash_trend_down()}
     >{trend === 'up' ? '↑' : '↓'}</span
     >{/if}{value}
 </p>

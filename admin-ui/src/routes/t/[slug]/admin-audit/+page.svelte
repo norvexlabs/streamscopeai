@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { toast } from '#lib/toast.svelte.js';
   import { extractError } from '#lib/api-helpers.js';
   import { page } from '$app/state';
@@ -11,7 +12,8 @@
   let slug = $derived(params.slug);
   import type { components } from '#lib/generated/api-types.js';
   import { adminApi } from '#lib/api-client.js';
-  import { daysToDateRange, formatDateTime } from '#lib/formatters.js';
+  import { m } from '#lib/paraglide/messages.js';
+  import { daysToDateRange, formatDateTime, formatNumber } from '#lib/formatters.js';
   import EmptyState from '#lib/components/EmptyState.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import Pagination from '#lib/components/Pagination.svelte';
@@ -20,6 +22,8 @@
   import TagBadge from '#lib/components/TagBadge.svelte';
   import Copyable from '#lib/components/Copyable.svelte';
   import Tabs from '#lib/components/Tabs.svelte';
+  import Page from '#lib/components/page/Page.svelte';
+  import FilterBar from '#lib/components/filter/FilterBar.svelte';
   import FilterField from '#lib/components/filter/FilterField.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
@@ -30,6 +34,36 @@
   import { httpMethodTag } from '#lib/colormaps/http_methods.js';
   import { adminActionTag } from '#lib/colormaps/admin_actions.js';
   import { statusCodeColor } from '#lib/colormaps/status_codes.js';
+
+  /** The resources the filter offers. A row of another kind shows the kind itself. */
+  const RESOURCES: [string, () => string][] = [
+    ['users', m.common_users],
+    ['keys', m.common_keys],
+    ['admin_accounts', m.admin_audit_res_accounts],
+    ['servers', m.admin_audit_res_servers],
+    ['models', m.common_models],
+    ['catalog', m.admin_audit_res_catalog],
+    ['downstream_providers', m.admin_audit_res_downstream],
+    ['route_policies', m.admin_audit_res_routes],
+    ['mcp', () => 'MCP'],
+    ['skills', m.admin_audit_res_skills],
+    ['local_mcp_servers', m.admin_audit_res_local_mcp],
+    ['access_requests', m.admin_audit_res_access],
+    ['tool_rules', m.admin_audit_res_tool_rules],
+    ['tool_field_profiles', m.admin_audit_res_field_profiles],
+    ['transforms', m.common_transforms],
+    ['experts', m.common_experts],
+    ['detectors', m.admin_audit_res_detectors],
+    ['profiles', m.common_profiles],
+    ['workspaces', m.common_workspaces],
+    ['settings', m.common_settings],
+    ['export', m.admin_audit_res_export],
+    ['maintenance', m.admin_audit_res_maintenance],
+    ['tenants', m.admin_audit_res_tenants],
+    ['edge_nodes', m.admin_audit_res_edges],
+    ['changelog', m.admin_audit_res_changelog],
+  ];
+  const resourceLabel = (kind: string | null | undefined) => RESOURCES.find(([k]) => k === kind)?.[1]() ?? kind;
 
   type AdminAuditRow = components['schemas']['AdminAuditRow'];
   type GlobalAdminAuditRow = components['schemas']['GlobalAdminAuditRow'];
@@ -71,14 +105,14 @@
   const isSuperAdmin = !!page.data.user?.is_super_admin;
 
   const PLANES: Array<{ id: Plane; label: string }> = [
-    { id: 'admin', label: 'Admin' },
-    { id: 'portal', label: 'Portal' },
-    { id: 'security', label: 'Security' },
+    { id: 'admin', label: m.admin_audit_plane_admin() },
+    { id: 'portal', label: m.admin_audit_plane_portal() },
+    { id: 'security', label: m.admin_audit_plane_security() },
   ];
   const PLANE_BLURB: Record<Plane, string> = {
-    admin: 'Operator-action log — every mutating admin API call records who did what, when, and with which payload (secrets redacted).',
-    portal: 'End-user action log — portal key, MCP connection, and quickstart mutations, scoped to this tenant.',
-    security: 'Pre-auth security events for this tenant — login, account setup, OIDC exchange, invite acceptance, and MCP-OAuth attempts (success and failure).',
+    admin: m.admin_audit_blurb_admin(),
+    portal: m.admin_audit_blurb_portal(),
+    security: m.admin_audit_blurb_security(),
   };
 
   const initialTab = (page.url.searchParams.get('tab') as Plane) ?? 'admin';
@@ -90,9 +124,9 @@
   // a filter or page change shows the skeleton (`useRefreshView`).
   const view = useRefreshView(() => loading);
   let expandedId = $state<string | null>(null);
-  let pendingFocusRid: string | null = page.url.searchParams.get('request_id');
-  /** The focus the page's last own load used — what a refresh keeps. */
-  let focusedRid: string | null = null;
+  /** The one record a link opens, wherever it is: the list is narrowed to it until
+   *  the viewer asks for something else. A load they did not start keeps it. */
+  let focusedRid = $state<string | null>(page.url.searchParams.get('request_id'));
 
   // Email → id lookup for the admin-plane actor_email filter. Loaded once.
   let emailToId = $state<Map<string, string>>(new Map());
@@ -164,12 +198,7 @@
     const { start, end } = pv.kind === 'absolute'
       ? { start: pv.start, end: pv.end }
       : daysToDateRange(pv.days);
-    // Consumed by the page's own load; a refresh keeps the focus that load
-    // used, so a tick never swaps the focused row for the whole list.
-    const refreshing = view.refreshing;
-    const focusRid = (refreshing ? focusedRid : pendingFocusRid) ?? undefined;
-    if (!refreshing) focusedRid = pendingFocusRid;
-    pendingFocusRid = null;
+    const focusRid = untrack(() => focusedRid) ?? undefined;
     const action = filters.values.action || undefined;
 
     if (plane === 'admin') {
@@ -215,7 +244,7 @@
           params: { query: {
             tenant_slug: filters.values.tenant_slug || undefined,
             action,
-            ...workspaceIdsQuery(filters.values.workspace_ids, consoleScope.workspaces),
+            ...(focusRid && !filters.values.workspace_ids ? {} : workspaceIdsQuery(filters.values.workspace_ids, consoleScope.workspaces)),
             request_id: focusRid,
             start: focusRid ? undefined : start,
             end: focusRid ? undefined : end,
@@ -229,7 +258,7 @@
         const { data, error: err } = await adminApi.GET('/api/v1/admin/portal-audit', {
           params: { query: {
             action,
-            ...workspaceIdsQuery(filters.values.workspace_ids, consoleScope.workspaces),
+            ...(focusRid && !filters.values.workspace_ids ? {} : workspaceIdsQuery(filters.values.workspace_ids, consoleScope.workspaces)),
             request_id: focusRid,
             start: focusRid ? undefined : start,
             end: focusRid ? undefined : end,
@@ -294,9 +323,17 @@
     if (focusRid && rows.length > 0 && !view.refreshing) expandedId = focusRid;
   }
 
-  function switchPlane(next: string) {
-    plane = next as Plane;
+  /** The viewer asks for another list: neither the record a link opened nor the
+   *  row that was open belongs to it. */
+  function leaveOpened() {
+    focusedRid = null;
     expandedId = null;
+    filters.forget('request_id');
+  }
+
+  function switchPlane(next: string) {
+    leaveOpened();
+    plane = next as Plane;
     pager.reset();
     void loadRows();
   }
@@ -306,11 +343,15 @@
   }
 
   async function applyFilters() {
+    leaveOpened();
     pager.reset();
     await loadRows();
   }
 
+  const filtered = $derived((['tenant_slug', 'actor_email', 'actor_id', 'action', 'resource_kind', 'workspace_ids', 'succeeded'] as const).some((k) => !!filters.values[k]));
+
   async function clearFilters() {
+    leaveOpened();
     filters.clear();
     pager.reset();
     await loadRows();
@@ -326,27 +367,24 @@
   }
 </script>
 
-<div>
-  <div class="flex items-center justify-between mb-4">
-    <div>
-      <h1 class="text-2xl font-semibold text-(--text-primary)">Audit</h1>
-      <p class="text-sm text-(--text-secondary) mt-1">
-        {PLANE_BLURB[plane]}
-        {#if isSuperAdmin}<span class="text-(--accent)">Super-admin view: showing every tenant{#if plane === 'security'} (including events with no resolvable tenant){/if}.</span>{/if}
-      </p>
-    </div>
-  </div>
+<Page title={m.admin_audit_title()}>
+  {#snippet description()}
+    {PLANE_BLURB[plane]}
+    {#if isSuperAdmin}<span class="text-(--accent)">{plane === 'security' ? m.admin_audit_super_security() : m.admin_audit_super()}</span>{/if}
+  {/snippet}
 
-  <Tabs tabs={PLANES} active={plane} onchange={switchPlane} class="mb-4" />
+  <Tabs tabs={PLANES} active={plane} onchange={switchPlane} />
 
-  <!-- Filter bar -->
-  <div class="card p-3 mb-6">
-    <div class="flex flex-wrap items-end gap-3">
+  <FilterBar
+    active={focusedRid ? [{ keys: ['request_id'], label: m.admin_audit_request_id(), text: focusedRid }] : []}
+    onremove={applyFilters}
+    dirty={filtered}
+    onclear={clearFilters}>
       <div class="pb-px"><PeriodSelector selected={period.value} onchange={period.change} /></div>
       {#if isSuperAdmin}
-        <FilterField label="Tenant" class="min-w-40">
+        <FilterField label={m.admin_audit_tenant()} class="min-w-40">
           <SelectInput bind:value={filters.values.tenant_slug} onchange={applyFilters}>
-            <option value="">All tenants</option>
+            <option value="">{m.admin_audit_all_tenants()}</option>
             {#each tenants as t (t.slug)}
               <option value={t.slug}>{t.name}</option>
             {/each}
@@ -354,7 +392,7 @@
         </FilterField>
       {/if}
       {#if plane === 'admin'}
-        <FilterField label="Actor email" class="min-w-45">
+        <FilterField label={m.admin_audit_actor_email()} class="min-w-45">
           <TextInput
             bind:value={filters.values.actor_email}
             onkeydown={handleFilterKeydown}
@@ -362,70 +400,42 @@
           />
         </FilterField>
       {/if}
-      <FilterField label="Action" class="min-w-45">
+      <FilterField label={m.admin_audit_action()} class="min-w-45">
         <TextInput
           bind:value={filters.values.action}
           onkeydown={handleFilterKeydown}
-          placeholder={plane === 'security' ? 'e.g. auth.login' : plane === 'portal' ? 'e.g. portal_key.create' : 'e.g. users.create'}
+          placeholder={m.admin_audit_action_example({ action: plane === 'security' ? 'auth.login' : plane === 'portal' ? 'portal_key.create' : 'users.create' })}
           mono
         />
       </FilterField>
       {#if plane === 'admin'}
-        <FilterField label="Resource" class="min-w-40">
+        <FilterField label={m.admin_audit_resource()} class="min-w-40">
           <SelectInput bind:value={filters.values.resource_kind} onchange={applyFilters}>
-            <option value="">All</option>
-            <option value="users">Users</option>
-            <option value="keys">Keys</option>
-            <option value="admin_accounts">Admin accounts</option>
-            <option value="servers">Upstream servers</option>
-            <option value="models">Models</option>
-            <option value="catalog">Catalog</option>
-            <option value="downstream_providers">Downstream providers</option>
-            <option value="route_policies">Route policies</option>
-            <option value="mcp">MCP</option>
-            <option value="skills">Skills</option>
-            <option value="local_mcp_servers">Local MCP servers</option>
-            <option value="access_requests">Access requests</option>
-            <option value="tool_rules">Tool rules</option>
-            <option value="tool_field_profiles">Tool field profiles</option>
-            <option value="transforms">Transforms</option>
-            <option value="experts">Experts</option>
-            <option value="workspaces">Workspaces</option>
-            <option value="settings">Settings</option>
-            <option value="maintenance">Maintenance</option>
-            <option value="tenants">Tenants</option>
-            <option value="edge_nodes">Edge nodes</option>
-            <option value="changelog">Changelog</option>
+            <option value="">{m.admin_audit_res_all()}</option>
+            {#each RESOURCES as [kind, label] (kind)}<option value={kind}>{label()}</option>{/each}
           </SelectInput>
         </FilterField>
       {/if}
       {#if plane === 'portal'}
-        <FilterField label="Workspace ID" class="min-w-50">
+        <FilterField label={m.admin_audit_workspace_id()} class="min-w-50">
           <TextInput
             bind:value={filters.values.workspace_ids}
             onkeydown={handleFilterKeydown}
-            placeholder="workspace UUID"
+            placeholder={m.admin_audit_workspace_uuid()}
             mono
           />
         </FilterField>
       {/if}
       {#if plane === 'security'}
-        <FilterField label="Outcome" class="min-w-35">
+        <FilterField label={m.admin_audit_outcome()} class="min-w-35">
           <SelectInput bind:value={filters.values.succeeded} onchange={applyFilters}>
-            <option value="">All</option>
-            <option value="true">Success</option>
-            <option value="false">Failure</option>
+            <option value="">{m.admin_audit_outcome_all()}</option>
+            <option value="true">{m.admin_audit_success_option()}</option>
+            <option value="false">{m.admin_audit_failure_option()}</option>
           </SelectInput>
         </FilterField>
       {/if}
-      <button
-        onclick={clearFilters}
-        class="px-3 py-1.5 border border-(--border) rounded-lg text-(--text-secondary) text-sm hover:text-(--text-primary) transition-colors"
-      >
-        Clear
-      </button>
-    </div>
-  </div>
+  </FilterBar>
 
   {#if view.skeleton}
     <div class="card p-4">
@@ -451,7 +461,7 @@
               {formatDateTime(row.at)}
             </span>
             {#if isSuperAdmin && row.tenant_slug}
-              <TagBadge color="neutral" class="font-mono" title="Tenant">{row.tenant_slug}</TagBadge>
+              <TagBadge color="neutral" class="font-mono" title={m.admin_audit_tenant()}>{row.tenant_slug}</TagBadge>
             {/if}
             <TagBadge color={adminActionTag(row.action)} class="font-mono">{row.action}</TagBadge>
             <div class="flex-1 min-w-0">
@@ -460,7 +470,7 @@
                   {row.actor_identity ?? '--'}
                 </span>
               {:else if row.actor_kind === 'system'}
-                <span class="text-sm text-(--text-secondary)">Automatic</span>
+                <span class="text-sm text-(--text-secondary)">{m.admin_audit_automatic()}</span>
               {:else if row.actor_email}
                 <span class="text-sm text-(--text-primary) truncate block" title={row.actor_email}>
                   {row.actor_email}
@@ -473,7 +483,7 @@
             </div>
             {#if plane === 'security'}
               <TagBadge color={row.succeeded ? 'teal' : 'rose'} class="w-17.5 justify-center">
-                {row.succeeded ? 'success' : 'failure'}
+                {row.succeeded ? m.admin_audit_success() : m.admin_audit_failure()}
               </TagBadge>
             {/if}
             <span
@@ -489,59 +499,59 @@
           <div class="bg-(--bg-elevated) px-5 py-4 space-y-3 border-b border-(--border)">
             <div class="grid grid-cols-2 gap-x-6 gap-y-2 text-sm">
               <div>
-                <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Path</span>
+                <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">{m.admin_audit_path()}</span>
                 <div class="font-mono text-xs text-(--text-primary) break-all">{row.path}</div>
               </div>
               <div>
-                <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Route template</span>
+                <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">{m.admin_audit_route()}</span>
                 <div class="font-mono text-xs text-(--text-secondary)">{row.route_template ?? '--'}</div>
               </div>
               {#if plane !== 'security'}
                 <div>
-                  <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Resource</span>
+                  <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">{m.admin_audit_resource()}</span>
                   <div class="text-xs text-(--text-primary)">
-                    {row.resource_kind}{#if row.resource_id} · <span class="font-mono text-(--text-secondary)">{row.resource_id}</span>{/if}
+                    {resourceLabel(row.resource_kind)}{#if row.resource_id}{' · '}<span class="font-mono text-(--text-secondary)">{row.resource_id}</span>{/if}
                   </div>
                 </div>
               {/if}
               {#if plane === 'security'}
                 <div>
-                  <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Attempted identity</span>
+                  <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">{m.admin_audit_identity()}</span>
                   <div class="text-xs text-(--text-primary) break-all">{row.actor_identity ?? '--'}</div>
                 </div>
                 <div>
-                  <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Tenant slug (attempted)</span>
+                  <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">{m.admin_audit_slug()}</span>
                   <div class="font-mono text-xs text-(--text-secondary)">{row.tenant_slug ?? '--'}</div>
                 </div>
               {/if}
               {#if plane === 'portal' && row.workspace_id}
                 <div>
-                  <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Workspace</span>
+                  <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">{m.common_workspace()}</span>
                   <div class="font-mono text-xs text-(--text-secondary)"><Copyable value={row.workspace_id} /></div>
                 </div>
               {/if}
               {#if plane === 'portal' && row.target_user_id}
                 <div>
-                  <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Target user</span>
+                  <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">{m.admin_audit_target_user()}</span>
                   <div class="font-mono text-xs text-(--text-secondary)"><Copyable value={row.target_user_id} /></div>
                 </div>
               {/if}
               <div>
-                <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Actor IP</span>
+                <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">{m.admin_audit_ip()}</span>
                 <div class="font-mono text-xs text-(--text-secondary)">{row.actor_ip ?? '--'}</div>
               </div>
               <div>
-                <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Request ID</span>
+                <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">{m.admin_audit_request_id()}</span>
                 <div class="font-mono text-xs text-(--text-secondary)"><Copyable value={row.request_id} /></div>
               </div>
               <div>
-                <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Audit row ID</span>
+                <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">{m.admin_audit_row_id()}</span>
                 <div class="font-mono text-xs text-(--text-secondary)"><Copyable value={row.id} /></div>
               </div>
             </div>
             {#if row.response_error}
               <div>
-                <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Error response</span>
+                <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">{m.admin_audit_error()}</span>
                 <div class="mt-1 px-3 py-2 rounded-lg bg-(--error-bg) border border-(--error-border) text-xs text-(--error-text)">
                   {#if (row.response_error as { code?: string }).code}
                     <span class="font-mono font-medium">{(row.response_error as { code?: string }).code}</span>
@@ -553,9 +563,9 @@
               </div>
             {/if}
             <div>
-              <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Request body (redacted)</span>
+              <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">{m.admin_audit_body()}</span>
               {#if row.request_body == null}
-                <div class="text-xs text-(--text-tertiary) italic mt-1">empty / non-JSON</div>
+                <div class="text-xs text-(--text-tertiary) italic mt-1">{m.admin_audit_body_empty()}</div>
               {:else}
                 <RawJsonBlock value={row.request_body} />
               {/if}
@@ -563,22 +573,22 @@
             {#if isTruncated(row.change_diff)}
               {const bytes = $derived(truncatedBytes(row.change_diff))}
               <div>
-                <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Change diff</span>
+                <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">{m.admin_audit_diff()}</span>
                 <div class="text-xs text-(--text-tertiary) italic mt-1">
-                  too large to record{bytes === null ? '' : ` (${bytes} bytes)`}
+                  {bytes === null ? m.admin_audit_diff_large() : m.admin_audit_diff_large_bytes({ bytes: formatNumber(bytes) })}
                 </div>
               </div>
             {:else if row.change_diff}
               {const sides = $derived(diffSides(row.change_diff))}
               <div>
-                <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Change diff (before → after)</span>
+                <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">{m.admin_audit_diff_sides()}</span>
                 <div class="grid grid-cols-2 gap-3 mt-1">
                   <div>
-                    <div class="text-[10px] uppercase tracking-wider text-(--text-tertiary) mb-1">Before</div>
+                    <div class="text-[10px] uppercase tracking-wider text-(--text-tertiary) mb-1">{m.admin_audit_before()}</div>
                     <RawJsonBlock value={sides.before} />
                   </div>
                   <div>
-                    <div class="text-[10px] uppercase tracking-wider text-(--text-tertiary) mb-1">After</div>
+                    <div class="text-[10px] uppercase tracking-wider text-(--text-tertiary) mb-1">{m.admin_audit_after()}</div>
                     <RawJsonBlock value={sides.after} />
                   </div>
                 </div>
@@ -589,15 +599,15 @@
       {/each}
       {#if rows.length === 0}
         <EmptyState
-          title="No events match these filters"
-          body="Loosen the time window or clear the filter bar above. Only mutating verbs (POST / PUT / PATCH / DELETE) are recorded — GETs are not audited."
+          title={m.admin_audit_none()}
+          body={m.admin_audit_none_body()}
         >
           {#snippet action()}
             <button
               onclick={clearFilters}
               class="px-4 py-1.5 text-sm rounded-lg border border-(--border) text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors"
             >
-              Clear filters
+              {m.admin_audit_clear()}
             </button>
           {/snippet}
         </EmptyState>
@@ -605,4 +615,4 @@
     </div>
     <Pagination state={pager} onchange={loadRows} itemsShown={rows.length} />
   {/if}
-</div>
+</Page>

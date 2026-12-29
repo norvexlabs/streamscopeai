@@ -7,6 +7,7 @@
 // honest about what it would send.
 import type { components } from '#lib/generated/api-types.js';
 import type { IconName, Tone } from '#lib/icons.js';
+import { m } from '#lib/paraglide/messages.js';
 
 export type OidcApp = components['schemas']['OidcApp'];
 export type OidcAppSetup = components['schemas']['OidcAppSetup'];
@@ -17,7 +18,7 @@ type CreateBody = components['schemas']['CreateOidcAppRequest'];
 type UpdateBody = components['schemas']['UpdateOidcAppRequest'];
 type Mode = components['schemas']['AppMode'];
 
-export const PROVIDER_LABEL: Record<ProviderKind, string> = { adfs: 'AD FS', keycloak: 'Keycloak' };
+export const PROVIDER_LABEL: Record<ProviderKind, string> = { adfs: 'AD FS', keycloak: 'Keycloak' }; // i18n-ok: product names
 
 // ---------------------------------------------------------------------------
 // The form
@@ -75,11 +76,11 @@ export function draftOf(a: OidcApp): AppDraft {
  *  checks it can see, so Save is disabled with a reason instead of answering with
  *  a 400. `noPeople` is why no app for people can work yet, `null` when one can. */
 export function draftProblem(d: AppDraft, noPeople: string | null = null): string | null {
-  if (!d.name.trim()) return 'Enter a name.';
-  if (!d.client_id.trim()) return 'Enter the client id.';
-  if (d.workspace === 'existing' && !d.workspace_id) return 'Pick a workspace.';
-  if (d.mode === 'each_user' && noPeople) return sentence(noPeople);
-  if (d.mode === 'app' && !d.service_account_user_id) return 'Pick the service account the app acts as.';
+  if (!d.name.trim()) return m.oidc_apps_need_name();
+  if (!d.client_id.trim()) return m.oidc_apps_need_client_id();
+  if (d.workspace === 'existing' && !d.workspace_id) return m.oidc_apps_need_workspace();
+  if (d.mode === 'each_user' && noPeople) return noPeople;
+  if (d.mode === 'app' && !d.service_account_user_id) return m.oidc_apps_need_service_account();
   return null;
 }
 
@@ -121,23 +122,23 @@ export function patchBody(a: OidcApp, d: AppDraft): UpdateBody {
 export function saveErrorTitle(code: string | null): string {
   switch (code) {
     case 'proxy_public_url_unset':
-      return 'The gateway has no public address yet';
+      return m.oidc_apps_err_no_public_url();
     case 'idp_discovery_failed':
     case 'idp_keys_fetch_failed':
-      return 'Your identity provider could not be read';
+      return m.oidc_apps_err_idp_unreadable();
     case 'idp_issuer_not_sign_in':
-      return 'Set up single sign-on first';
+      return m.oidc_apps_err_no_sso();
     case 'idp_provider_unsupported':
-      return 'This identity provider is not supported yet';
+      return m.oidc_apps_err_idp_unsupported();
     case 'idp_service_account_required':
-      return 'Pick an active service account';
+      return m.oidc_apps_err_service_account();
     case 'idp_workspace_refused':
     case 'idp_sandbox_required':
-      return 'This workspace cannot take apps';
+      return m.oidc_apps_err_workspace_refused();
     case 'idp_account_claim_unvouched':
-      return 'Your sign-in settings do not accept the address yet';
+      return m.oidc_apps_err_address_unvouched();
     default:
-      return 'The app was not saved';
+      return m.oidc_apps_err_not_saved();
   }
 }
 
@@ -151,15 +152,31 @@ export function sentence(message: string): string {
 // What is missing, and where it is fixed
 // ---------------------------------------------------------------------------
 
+const PROBLEMS: Record<AppProblem, () => string> = {
+  sign_in_not_oidc: m.apps_gap_sign_in_not_oidc,
+  provider_unsupported: m.apps_gap_provider_unsupported,
+  proxy_url_unset: m.apps_gap_proxy_url_unset,
+  keys_not_read: m.apps_gap_keys_not_read,
+  account_claim_unvouched: m.apps_gap_account_claim_unvouched,
+  service_account_missing: m.apps_gap_service_account_missing,
+  workspace_refused: m.apps_gap_workspace_refused,
+  sandbox_required: m.apps_gap_sandbox_required,
+};
+
+/** What keeps an app from serving, and what to do about it. */
+export function problemText(problem: AppProblem): string {
+  return PROBLEMS[problem]();
+}
+
 /** The console page that settles a missing piece, relative to the tenant; `null`
  *  when it is settled elsewhere. */
 export function fixLink(problem: AppProblem): { href: string; label: string } | null {
   switch (problem) {
     case 'sign_in_not_oidc':
     case 'account_claim_unvouched':
-      return { href: '/auth?tab=settings', label: 'Open the sign-in settings' };
+      return { href: '/auth?tab=settings', label: m.oidc_apps_fix_sign_in() };
     case 'proxy_url_unset':
-      return { href: '/settings', label: 'Open Settings' };
+      return { href: '/settings', label: m.oidc_apps_fix_settings() };
     default:
       return null;
   }
@@ -178,9 +195,9 @@ export function appState(a: Pick<OidcApp, 'enabled' | 'blocked'>): AppState {
 
 /** How each state reads: an icon AND a word AND a tone. */
 export const APP_STATE: Record<AppState, { label: string; icon: IconName; tone: Tone }> = {
-  on: { label: 'On', icon: 'checkCircle', tone: 'success' },
-  blocked: { label: 'Not working', icon: 'triangleAlert', tone: 'warning' },
-  off: { label: 'Off', icon: 'errorCircle', tone: 'neutral' },
+  on: { get label() { return m.oidc_apps_state_on(); }, icon: 'checkCircle', tone: 'success' },
+  blocked: { get label() { return m.oidc_apps_state_blocked(); }, icon: 'triangleAlert', tone: 'warning' },
+  off: { get label() { return m.oidc_apps_state_off(); }, icon: 'errorCircle', tone: 'neutral' },
 };
 
 /** Who an app's requests are, for its row. `account` is the service account's
@@ -189,16 +206,19 @@ export function whoLabel(
   a: Pick<OidcApp, 'mode' | 'service_account_user_id' | 'add_people' | 'required_role'>,
   account: string | null,
 ): string {
-  if (a.mode === 'app') return a.service_account_user_id ? `The app, as ${account ?? 'a service account'}` : 'The app, without an account';
-  if (!a.add_people) return 'Members of the workspace';
-  return a.required_role ? `Everyone with the role ${a.required_role}` : 'Everyone your identity provider lets in';
+  if (a.mode === 'app') {
+    if (!a.service_account_user_id) return m.oidc_apps_who_no_account();
+    return account ? m.oidc_apps_who_as({ account }) : m.oidc_apps_who_as_unknown();
+  }
+  if (!a.add_people) return m.oidc_apps_who_members();
+  return a.required_role ? m.oidc_apps_who_role({ role: a.required_role }) : m.oidc_apps_who_everyone();
 }
 
 /** What a removal does when apps bring people back; `null` when none does. */
 export function comesBack(apps: readonly Pick<OidcApp, 'name' | 'mode' | 'add_people' | 'enabled'>[]): string | null {
   const names = apps.filter((a) => a.enabled && a.mode === 'each_user' && a.add_people).map((a) => a.name);
   if (names.length === 0) return null;
-  return `They come back the next time they use ${names.join(' or ')}, as long as your identity provider lets them in. To keep them out, disable the account.`;
+  return m.oidc_apps_comes_back({ apps: names.join(` ${m.oidc_apps_or()} `) });
 }
 
 // ---------------------------------------------------------------------------
@@ -259,23 +279,23 @@ export function librechatYaml(
     '  custom:',
     `    - name: ${yamlString(name)}`,
     '      # Not sent: the Authorization header below replaces it.',
-    '      apiKey: "unused"',
+    '      apiKey: "unused"', // i18n-ok: librechat.yaml
     `      baseURL: ${yamlString(setup.base_url)}`,
     '      headers:',
-    `        Authorization: ${auth}`,
+    `        Authorization: ${auth}`, // i18n-ok: librechat.yaml
     '      models:',
     `        default: [${aliases}]`,
-    '        fetch: false',
+    '        fetch: false', // i18n-ok: librechat.yaml
   ];
   if (mcpSlugs.length > 0) {
     lines.push('mcpServers:');
     for (const slug of mcpSlugs) {
       lines.push(
         `  ${yamlKey(slug)}:`,
-        '    type: streamable-http',
+        '    type: streamable-http', // i18n-ok: librechat.yaml
         `    url: ${yamlString(mcpUrl(setup.base_url, slug))}`,
         '    headers:',
-        `      Authorization: ${auth}`,
+        `      Authorization: ${auth}`, // i18n-ok: librechat.yaml
       );
     }
   }
@@ -287,11 +307,11 @@ export function librechatYaml(
 }
 
 /** How each check of a pasted token is named. */
-export const CHECK_LABEL: Record<TokenCheck['check'], string> = {
-  app: 'The app',
-  token: 'The token',
-  role: 'The role',
-  person: 'The person',
-  address: 'The address',
-  account: 'The account',
+export const CHECK_LABEL: Record<TokenCheck['check'], () => string> = {
+  app: m.oidc_apps_check_app,
+  token: m.oidc_apps_check_token,
+  role: m.oidc_apps_check_role,
+  person: m.oidc_apps_check_person,
+  address: m.oidc_apps_check_address,
+  account: m.oidc_apps_check_account,
 };

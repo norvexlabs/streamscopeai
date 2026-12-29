@@ -199,7 +199,7 @@ pub async fn bundle(
             .cloned()
             .ok_or_else(|| {
                 ApiError::bad_request(format!(
-                    "template_index {} out of range for '{}'",
+                    "there is no template {} for the client '{}'",
                     sel.template_index, sel.client_id
                 ))
                 .code(ApiErrorCode::ClientProfileNotCompatible)

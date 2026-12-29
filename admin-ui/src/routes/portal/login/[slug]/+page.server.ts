@@ -1,4 +1,5 @@
 import { fail, redirect } from '@sveltejs/kit';
+import { extractError, extractErrorCode } from '#lib/api-helpers.js';
 import { portalHomePath } from '#lib/home.js';
 import type { Actions, PageServerLoad } from './$types';
 import { getTenantAuthInfo } from '#lib/server/tenant-auth.js';
@@ -39,11 +40,11 @@ export const actions: Actions = {
       });
 
       if (error || !data) {
-        const err = error as { error?: { message?: string } | string } | undefined;
-        const message = typeof err?.error === 'string'
-          ? err.error
-          : err?.error?.message || m.portal_login_invalid_credentials();
-        return fail(401, { error: message, email });
+        const refused = extractErrorCode(error) === 'invalid_credentials';
+        return fail(401, {
+          error: refused ? m.portal_login_invalid_credentials() : extractError(error, m.portal_login_invalid_credentials()),
+          email,
+        });
       }
 
       // Path-scoped to /portal/t/<slug> so multiple tenants' portal sessions

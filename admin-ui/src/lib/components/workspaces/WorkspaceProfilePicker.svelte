@@ -7,6 +7,7 @@
   import type { ProfileLite } from '#lib/scope.svelte.js';
   import FormField from '#lib/components/forms/FormField.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   interface Props {
     /** Profile family this picker assigns (e.g. 'tools', 'guardrail'). */
@@ -60,26 +61,26 @@
     });
     saving = false;
     if (error) {
-      toast.error(`Failed to set ${label.toLowerCase()}`, { body: extractError(error) });
+      toast.error(m.ws_profile_set_failed({ kind: label }), { body: extractError(error) });
       return;
     }
-    toast.success(`${label} updated`);
+    toast.success(m.ws_profile_updated({ kind: label }));
     onchanged?.();
   }
 </script>
 
 <section class="space-y-2 max-w-xl">
   <h3 class="text-sm font-semibold text-(--text-primary)">{label}</h3>
-  <FormField label="Profile" help={help ?? `Which ${label.toLowerCase()} profile applies to this workspace's traffic.`}>
+  <FormField label={m.common_profile()} help={help ?? m.ws_profile_help({ kind: label.toLowerCase() })}>
     <SelectInput
       value={sel}
       disabled={saving}
       onchange={(e) => assign((e.currentTarget as HTMLSelectElement).value)}
     >
-      <option value="inherit">Default (tenant default){profiles.find((p) => p.is_default)?.observing ? ' — Observe' : ''}</option>
-      {#if allowOff}<option value="off" disabled={!!offRefused && sel !== 'off'}>{offRefused && sel === 'off' ? 'Off, except the locked detectors' : 'Off (no policy)'}</option>{/if}
+      <option value="inherit">{m.ws_profile_default()}{profiles.find((p) => p.is_default)?.observing ? ` — ${m.sandbox_req_observe()}` : ''}</option>
+      {#if allowOff}<option value="off" disabled={!!offRefused && sel !== 'off'}>{offRefused && sel === 'off' ? m.ws_profile_off_except_locked() : m.ws_profile_off()}</option>{/if}
       {#each profiles as p (p.id)}
-        {#if !p.is_default}<option value={p.id}>{p.name}{p.observing ? ' — Observe' : ''}</option>{/if}
+        {#if !p.is_default}<option value={p.id}>{p.name}{p.observing ? ` — ${m.sandbox_req_observe()}` : ''}</option>{/if}
       {/each}
     </SelectInput>
   </FormField>
@@ -88,6 +89,6 @@
     <a
       href={scopeHref(page.params.slug ?? '', page.url.pathname, manageHref(applied))}
       class="inline-block text-xs text-(--accent) hover:underline"
-    >{sel === 'inherit' ? 'Open the Default profile' : 'Open this profile'} →</a>
+    >{sel === 'inherit' ? m.ws_profile_open_default() : m.ws_profile_open()} →</a>
   {/if}
 </section>

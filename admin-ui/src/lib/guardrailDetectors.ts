@@ -3,10 +3,11 @@
  * decision model, or a classifier. What a form sends, who uses one, and why it
  * does not read. The server decides each again.
  */
+import { m } from '#lib/paraglide/messages.js';
 import type { components } from '#lib/generated/api-types.js';
 import { checkLabel } from './guardrailPolicy.js';
 import { VENDORS, credentialApplies, credentialBody, isVendor, type ClassifierProtocol } from './guardrail-vendors.js';
-import { blankQuestion, isLimit, LIMIT_RULE, MAX_NAME, questionBody, questionFormOf, questionProblem, typed, type QuestionForm } from './questions.js';
+import { blankQuestion, isLimit, limitRule, MAX_NAME, questionBody, questionFormOf, questionProblem, typed, type QuestionForm } from './questions.js';
 
 type Schemas = components['schemas'];
 export type Detector = Schemas['DetectorResponse'];
@@ -40,18 +41,18 @@ export type DetectorForm = {
 };
 
 const OWN_TYPES: Partial<Record<ClassifierProtocol, string>> = {
-	guardrail_check: 'Classifier extension',
-	openai_moderations: 'OpenAI moderations',
+	get guardrail_check() { return m.detector_type_extension(); },
+	get openai_moderations() { return m.detector_type_openai(); },
 };
 
 /** Every type a classifier can have, the self-hosted ones first. */
 export const TYPES: readonly { value: ClassifierProtocol; label: string }[] = [
 	...(Object.keys(OWN_TYPES) as ClassifierProtocol[]),
 	...(Object.keys(VENDORS) as ClassifierProtocol[]),
-].map((value) => ({ value, label: typeLabel(value) }));
+].map((value) => ({ value, get label() { return typeLabel(value); } }));
 
 export function typeLabel(protocol: ClassifierProtocol | null): string {
-	if (protocol === null) return 'Unknown type';
+	if (protocol === null) return m.detector_type_unknown();
 	return OWN_TYPES[protocol] ?? VENDORS[protocol]?.label ?? protocol;
 }
 
@@ -89,14 +90,19 @@ function keepsCredential(form: ClassifierForm, saved: Classifier): boolean {
 	return credentialApplies({ protocol: form.protocol, url: form.url }, { protocol: saved.protocol, url: saved.url });
 }
 
+/** Whether the stored credential is the one that is sent with what the form holds. */
+export function credentialIsSet(form: ClassifierForm, saved: Classifier | null): boolean {
+	return saved?.credential_state === 'set' && keepsCredential(form, saved);
+}
+
 /** What the form says of the credential, before it is saved. */
 export function credentialNote(form: ClassifierForm, saved: Classifier | null): string {
-	if (!saved || saved.credential_state === 'absent') return 'Not set';
-	if (!keepsCredential(form, saved)) return 'The stored one is for the saved type and address. Enter one for these';
+	if (!saved || saved.credential_state === 'absent') return m.detector_credential_not_set();
+	if (!keepsCredential(form, saved)) return m.detector_credential_moved();
 	switch (saved.credential_state) {
-		case 'set': return 'Set';
-		case 'other_endpoint': return 'Entered for another type or address, so it is not sent. Enter it again';
-		case 'unreadable': return 'Stored, but this server cannot decrypt it. Enter it again';
+		case 'set': return m.detector_credential_set();
+		case 'other_endpoint': return m.detector_credential_other_endpoint();
+		case 'unreadable': return m.detector_credential_unreadable();
 	}
 }
 
@@ -130,19 +136,19 @@ export function detectorBody(form: DetectorForm, saved: Detector | null): Body |
 }
 
 function classifierProblem(form: ClassifierForm, saved: Classifier | null): string | null {
-	if (!form.url.trim()) return 'Enter the address of the classifier';
-	if (form.protocol === '') return 'Choose the type: this version does not know the saved one';
-	if (!isVendor(form.protocol) && !isLimit(form.problemFrom)) return LIMIT_RULE;
+	if (!form.url.trim()) return m.detector_problem_url();
+	if (form.protocol === '') return m.detector_problem_type();
+	if (!isVendor(form.protocol) && !isLimit(form.problemFrom)) return limitRule();
 	const moved = saved !== null && saved.credential_state !== 'absent' && !keepsCredential(form, saved);
-	if (moved && classifierBody(form, saved)?.credential === undefined) return 'Enter the credential again: it stays with the type and address it was entered for';
+	if (moved && classifierBody(form, saved)?.credential === undefined) return m.detector_problem_credential();
 	return null;
 }
 
 /** Why the form cannot be saved, or `null`. */
 export function formProblem(form: DetectorForm, saved: Detector | null): string | null {
 	const name = form.name.trim();
-	if (!name) return 'Give the detector a name';
-	if ([...name].length > MAX_NAME) return 'The name is over 100 characters';
+	if (!name) return m.detector_problem_name();
+	if ([...name].length > MAX_NAME) return m.question_problem_name_long();
 	return form.kind === 'question' ? questionProblem(form.question) : classifierProblem(form.classifier, saved?.classifier ?? null);
 }
 
@@ -162,11 +168,11 @@ export function usedIn(detector: Pick<Detector, 'used_by'>): UsedIn[] {
 /** Why a detector reads nothing where it is used, or `null`. */
 export function whyNotReading(detector: Pick<Detector, 'classifier' | 'question'>): string | null {
 	const { classifier, question } = detector;
-	if (classifier?.unreadable) return 'Its saved settings cannot be read. Edit it and save it again.';
-	if (question && !question.answer) return 'Its saved answers cannot be read. Edit it and save it again.';
+	if (classifier?.unreadable) return m.detector_silent_settings();
+	if (question && !question.answer) return m.detector_silent_answers();
 	if (!question?.needs_model) return null;
-	if (!question.asks) return 'It needs a decision model. It reads nothing until then.';
+	if (!question.asks) return m.detector_silent_no_model();
 	return question.model
-		? 'Its model is not available: the Agent workspace has no access to it, or no route serves it.'
-		: 'The default decision model is not available.';
+		? m.detector_silent_model()
+		: m.detector_silent_default_model();
 }

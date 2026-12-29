@@ -467,7 +467,7 @@ pub async fn update_user(
         })?;
         if is_service {
             return Err(ApiError::bad_request(
-                "service accounts are enabled/disabled via the service-account lifecycle actions",
+                "a service account cannot be enabled or disabled here: use the list of service accounts",
             )
             .code(ApiErrorCode::ValidationFailed));
         }
@@ -579,7 +579,7 @@ pub async fn update_user(
             .await
             .map_err(|e| {
                 tracing::error!("cascade delete mcp_user_inputs on user disable: {e}");
-                ApiError::internal("failed to drop user MCP inputs")
+                ApiError::internal("failed to remove the user's MCP values")
             })?
             .rows_affected();
         if inputs > 0 {
@@ -594,7 +594,7 @@ pub async fn update_user(
         .await
         .map_err(|e| {
             tracing::error!("cascade delete mcp_user_credentials on user disable: {e}");
-            ApiError::internal("failed to drop user MCP credentials")
+            ApiError::internal("failed to remove the user's MCP sign-ins")
         })?
         .rows_affected();
 

@@ -14,6 +14,7 @@
   // only, so the trend chip survives periodic refreshes.
   import Meter from '#lib/components/Meter.svelte';
   import StatCard from '#lib/components/dashboard/StatCard.svelte';
+  import type { StatSpark } from '#lib/components/dashboard/statCard.js';
   import TrendingValue from '#lib/components/dashboard/TrendingValue.svelte';
   import type { IconName, Tone } from '#lib/icons.js';
   import type { PeriodChange } from '#lib/periodChange.js';
@@ -32,6 +33,7 @@
     trendValue,
     change,
     meter,
+    spark,
   }: {
     label: string;
     period?: string;
@@ -53,11 +55,13 @@
     /** Against the previous period of the same length; `null` when there is
      *  none to compare with. */
     change?: PeriodChange | null;
-    /** The value as a share of its limit, 0–100: drawn under it. */
+    /** The value as a share of its limit, 0–100: drawn beside it. */
     meter?: number;
+    spark?: StatSpark;
   } = $props();
-
 </script>
+
+{#snippet bar()}<Meter percent={meter ?? 0} color={valueColor === 'var(--text-primary)' ? undefined : valueColor} />{/snippet}
 
 <StatCard
   {label}
@@ -69,9 +73,8 @@
   {href}
   {loading}
   {change}
+  {spark}
+  aside={meter != null ? bar : undefined}
 >
   <TrendingValue {value} {trendValue} color={valueColor} />
-  {#if meter != null}
-    <div class="mt-2"><Meter percent={meter} color={valueColor === 'var(--text-primary)' ? undefined : valueColor} /></div>
-  {/if}
 </StatCard>

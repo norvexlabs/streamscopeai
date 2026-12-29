@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormModal from '#lib/components/forms/FormModal.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
@@ -119,19 +121,19 @@
 
   async function save() {
     if (!toolId.trim() || !toolPattern.trim() || !field.trim()) {
-      error = 'tool_id, tool_pattern and field are required';
+      error = m.field_profile_required();
       return;
     }
     if (scopeKind === 'app' && !appFilter.trim()) {
-      error = 'app_filter required when scope = app';
+      error = m.field_profile_app_required();
       return;
     }
     if (scopeKind === 'mcp' && !mcpServer.trim()) {
-      error = 'mcp_server required when scope = mcp';
+      error = m.field_profile_mcp_required();
       return;
     }
     if (scopeKind === 'server' && !serverType.trim()) {
-      error = 'server_type required when scope = server';
+      error = m.field_profile_server_required();
       return;
     }
     saving = true;
@@ -156,7 +158,7 @@
           body: baseBody,
         });
         if (err) {
-          error = extractError(err, 'Save failed');
+          error = extractError(err, m.field_profile_save_failed());
           return;
         }
         if (data) {
@@ -177,7 +179,7 @@
           },
         });
         if (err) {
-          error = extractError(err, 'Create failed');
+          error = extractError(err, m.field_profile_create_failed());
           return;
         }
         if (data) {
@@ -194,85 +196,84 @@
 
 <FormModal
   {open}
-  title={isEdit ? 'Edit field profile' : 'New field profile'}
+  title={isEdit ? m.field_profile_edit() : m.field_profile_new()}
   {form}
   {error}
   {saving}
-  saveLabel={isEdit ? 'Save changes' : 'Create profile'}
+  saveLabel={isEdit ? m.common_save_changes() : m.field_profile_create()}
   {onclose}
   onsave={save}
 >
-  <FormField label="Id" for="fp-id" help="[A-Za-z0-9._-], up to 96 chars. Cannot change after create.">
+  <FormField label={m.field_profile_id()} for="fp-id" help={m.field_profile_id_help()}>
     <TextInput id="fp-id" bind:value={idField} disabled={isEdit}
-      placeholder="auto-generated when blank (e.g. TFP-mytool-command)" />
+      placeholder={m.field_profile_id_placeholder()} />
   </FormField>
 
   <div class="grid grid-cols-2 gap-3">
-    <FormField label="Tool id" for="fp-tool-id" help="Canonical concept (free-form). Pick from taxonomy or invent your own.">
-      <TextInput id="fp-tool-id" suggestions={toolIds.map((t) => ({ value: t.id, label: t.description }))} bind:value={toolId} placeholder="e.g. shell_exec" mono />
+    <FormField label={m.field_profile_tool_id()} for="fp-tool-id" help={m.field_profile_tool_id_help()}>
+      <TextInput id="fp-tool-id" suggestions={toolIds.map((t) => ({ value: t.id, label: t.description }))} bind:value={toolId} placeholder={m.field_profile_eg_shell()} mono />
     </FormField>
-    <FormField label="Tool pattern" for="fp-pattern" help="Pipe-separated globs over wire tool names.">
-      <TextInput id="fp-pattern" bind:value={toolPattern} placeholder="e.g. Bash or run_*" mono />
+    <FormField label={m.field_profile_pattern()} for="fp-pattern" help={m.field_profile_pattern_help()}>
+      <TextInput id="fp-pattern" bind:value={toolPattern} placeholder={m.field_profile_eg_bash()} mono />
     </FormField>
   </div>
 
-  <FormField label="Scope">
+  <FormField label={m.tool_rule_scope()}>
     <div class="flex items-center gap-3 text-xs flex-wrap">
-      <label><input type="radio" bind:group={scopeKind} value="generic" /> Generic</label>
-      <label><input type="radio" bind:group={scopeKind} value="app" /> App-scoped</label>
-      <label><input type="radio" bind:group={scopeKind} value="mcp" /> MCP server</label>
-      <label><input type="radio" bind:group={scopeKind} value="server" /> Server-tool</label>
+      <label><input type="radio" bind:group={scopeKind} value="generic" /> {m.field_profile_scope_generic()}</label>
+      <label><input type="radio" bind:group={scopeKind} value="app" /> {m.field_profile_scope_app()}</label>
+      <label><input type="radio" bind:group={scopeKind} value="mcp" /> {m.field_profile_scope_mcp()}</label>
+      <label><input type="radio" bind:group={scopeKind} value="server" /> {m.field_profile_scope_server()}</label>
     </div>
     {#if scopeKind === 'app'}
-      <div class="mt-2"><TextInput bind:value={appFilter} placeholder="e.g. cursor-* | opencode | claude*" mono /></div>
-      <p class="text-[10px] text-(--text-secondary) mt-1">Pipe-separated glob over the request <code>app_id</code>.</p>
+      <div class="mt-2"><TextInput bind:value={appFilter} placeholder={m.field_profile_eg_app()} mono /></div>
+      <p class="text-[10px] text-(--text-secondary) mt-1"><RichText text={m.field_profile_app_help()} /></p>
     {/if}
     {#if scopeKind === 'mcp'}
-      <div class="mt-2"><TextInput bind:value={mcpServer} placeholder="e.g. filesystem | postgres | github" mono /></div>
-      <p class="text-[10px] text-(--text-secondary) mt-1">For a gateway virtual server's tool, the upstream server behind it; for a server the client runs itself, the <code>&lt;server&gt;</code> of <code>mcp__&lt;server&gt;__&lt;tool&gt;</code>.</p>
+      <div class="mt-2"><TextInput bind:value={mcpServer} placeholder={m.field_profile_eg_mcp()} mono /></div>
+      <p class="text-[10px] text-(--text-secondary) mt-1"><RichText text={m.field_profile_mcp_help()} /></p>
     {/if}
     {#if scopeKind === 'server'}
-      <div class="mt-2"><TextInput id="fp-server-type" suggestions={knownServerTypes.map((k) => ({ value: k.server_type, label: k.label }))} bind:value={serverType} placeholder="e.g. web_search_preview" mono /></div>
+      <div class="mt-2"><TextInput id="fp-server-type" suggestions={knownServerTypes.map((k) => ({ value: k.server_type, label: k.label }))} bind:value={serverType} placeholder={m.field_profile_eg_server()} mono /></div>
       <p class="text-[10px] text-(--text-secondary) mt-1">
-        Provider's wire tag for a native server-tool. Wins over MCP / App / Generic profiles for the same canonical <code>tool_id</code>.
-        Pick a known tag or type your own for a new provider.
+        <RichText text={m.field_profile_server_help()} />
       </p>
     {/if}
   </FormField>
 
   <div class="grid grid-cols-2 gap-3">
-    <FormField label="Canonical field" for="fp-field">
-      <TextInput id="fp-field" bind:value={field} placeholder="e.g. path or command" mono />
-      {#snippet help()}Used by rules: <code>arg.&lt;field&gt;</code>.{/snippet}
+    <FormField label={m.field_profile_canonical()} for="fp-field">
+      <TextInput id="fp-field" bind:value={field} placeholder={m.field_profile_eg_path()} mono />
+      {#snippet help()}<RichText text={m.field_profile_canonical_help()} />{/snippet}
     </FormField>
-    <FormField label="Wire field" for="fp-wire">
-      {#snippet hint()}<span class="text-[10px] normal-case opacity-60">(optional)</span>{/snippet}
-      <TextInput id="fp-wire" bind:value={wireField} placeholder="defaults to canonical" mono />
-      {#snippet help()}Set when the wire arg name differs (e.g. <code>target_file</code>).{/snippet}
+    <FormField label={m.field_profile_wire()} for="fp-wire">
+      {#snippet hint()}<span class="text-[10px] normal-case opacity-60">{m.common_optional_suffix()}</span>{/snippet}
+      <TextInput id="fp-wire" bind:value={wireField} placeholder={m.field_profile_wire_placeholder()} mono />
+      {#snippet help()}<RichText text={m.field_profile_wire_help()} />{/snippet}
     </FormField>
   </div>
 
   <div class="grid grid-cols-2 gap-3">
-    <FormField label="Normaliser" for="fp-norm">
+    <FormField label={m.field_profile_normaliser()} for="fp-norm">
       <SelectInput id="fp-norm" bind:value={normalizer}>
-        <option value="shell">shell — argv tokenise + recursive bash -c unwrap</option>
-        <option value="url">url — percent-decode, lowercase, IMDS host alias</option>
-        <option value="sql">sql — lowercase, comment-strip, whitespace-collapse</option>
-        <option value="path">path — lexical .. collapse, separator normalise</option>
-        <option value="patch">patch — the files a patch adds, deletes, updates or moves to</option>
-        <option value="raw">raw — identity (low-risk fields)</option>
+        <option value="shell">{m.field_profile_norm_shell()}</option>
+        <option value="url">{m.field_profile_norm_url()}</option>
+        <option value="sql">{m.field_profile_norm_sql()}</option>
+        <option value="path">{m.field_profile_norm_path()}</option>
+        <option value="patch">{m.field_profile_norm_patch()}</option>
+        <option value="raw">{m.field_profile_norm_raw()}</option>
       </SelectInput>
     </FormField>
-    <FormField label="Priority" for="fp-prio" help="Lower wins on overlapping match. Default 100.">
+    <FormField label={m.common_priority()} for="fp-prio" help={m.field_profile_priority_help()}>
       <NumberInput id="fp-prio" bind:value={priority} />
     </FormField>
   </div>
 
-  <FormField label="Source" for="fp-src" help="Provenance tag. Display-only — the engine doesn't read it.">
-    <TextInput id="fp-src" bind:value={source} placeholder="e.g. internal:my-mcp@1.0" />
+  <FormField label={m.field_profile_source()} for="fp-src" help={m.field_profile_source_help()}>
+    <TextInput id="fp-src" bind:value={source} placeholder={m.field_profile_eg_source()} />
   </FormField>
 
-  <FormField label="Description" for="fp-desc">
-    <TextInput id="fp-desc" bind:value={description} placeholder="Optional human-readable description" />
+  <FormField label={m.common_description()} for="fp-desc">
+    <TextInput id="fp-desc" bind:value={description} placeholder={m.field_profile_description_placeholder()} />
   </FormField>
 </FormModal>

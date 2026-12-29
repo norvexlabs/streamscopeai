@@ -1,5 +1,5 @@
 <script module lang="ts">
-  /** A single chip on the metrics line under a BreakdownRow's bar. */
+  /** A single chip on the line under a BreakdownRow's label. */
   export interface RowMeta {
     /** Chip text, e.g. "1.2M tok", "$4.10", "P95 290ms". */
     text: string;
@@ -20,11 +20,11 @@
   import Meter from '#lib/components/Meter.svelte';
   import Sparkline from '#lib/components/Sparkline.svelte';
   // Single row inside a Panel-based breakdown list:
-  //   - label (truncating, optional monospace)
+  //   - label (truncating; `mono`, a name of a server or a tool, a little stronger)
   //   - right-aligned value
   //   - optional secondary right-aligned line (e.g. P95 latency, bytes)
   //   - a bar against the list's top row
-  //   - optional rich metrics line of inline chips under the bar
+  //   - optional line of small figures under the label
   //
   // The whole row is clickable when `href` is set (drill-down to an audit/
   // tool-calls deep link). Stays a div otherwise so we don't accumulate
@@ -50,7 +50,7 @@
     href?: string;
     /** Hover tooltip on the row. */
     title?: string;
-    /** Render `label` in monospace (hosts, query strings, UUIDs). */
+    /** `label` is a machine's name (a host, a tool, an id): a little stronger. */
     mono?: boolean;
     /** Color of the bar segment. Defaults to --accent. Pass any CSS color
      *  / var(--…) string so callers can theme per-panel (e.g. cyan for
@@ -76,44 +76,26 @@
 </script>
 
 {#snippet body()}
-  <div class="flex items-start justify-between gap-2 mb-1">
-    <span
-      class="flex-1 min-w-0 text-sm text-(--text-primary) truncate {mono ? 'font-mono' : ''}"
-    >
-      {label}
-    </span>
-    {#if spark}<Sparkline {...spark} width={64} height={18} color={barColor} />{/if}
-    <div class="flex flex-col items-end shrink-0">
-      <span class="text-xs font-mono" style="color: {valueColor ?? 'var(--text-secondary)'}">{value}</span>
-      {#if sub}
-        <span class="text-[10px] text-(--text-tertiary) font-mono">{sub}</span>
+  <div class="flex items-center gap-3 min-w-0">
+    <div class="flex-1 min-w-0">
+      <p class="text-[13px] leading-5 text-(--text-primary) truncate {mono ? 'font-medium' : ''}">{label}</p>
+      {#if meta?.some((x) => x.text)}
+        <p class="flex flex-wrap gap-x-2.5 text-[11px] leading-4 tabular-nums">
+          {#each meta as part, i (i)}{#if part.text}<span style="color: {part.accent ?? 'var(--text-secondary)'}">{part.text}</span>{/if}{/each}
+        </p>
       {/if}
     </div>
-  </div>
-  <Meter {percent} color={barColor} />
-  {#if meta && meta.length}
-    <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-1">
-      {#each meta as m, i (i)}
-        {#if m.text}
-          <span
-            class="text-[10px] font-mono"
-            style="color: {m.accent ?? 'var(--text-secondary)'}">{m.text}</span>
-        {/if}
-      {/each}
+    {#if spark}<Sparkline {...spark} width={64} height={20} color={barColor} />{/if}
+    <div class="shrink-0 text-right">
+      <p class="text-[13px] leading-5 font-medium tabular-nums" style="color: {valueColor ?? 'var(--text-primary)'}">{value}</p>
+      {#if sub}<p class="text-[11px] leading-4 text-(--text-secondary) tabular-nums">{sub}</p>{/if}
     </div>
-  {/if}
+  </div>
+  <div class="mt-1"><Meter {percent} color={barColor} thin /></div>
 {/snippet}
 
 {#if href}
-  <a
-    href={scopedHref}
-    {title}
-    class="block rounded-lg p-1.5 -mx-1.5 hover:bg-(--bg-elevated) transition-colors"
-  >
-    {@render body()}
-  </a>
+  <a href={scopedHref} {title} class="block rounded-md px-2 py-1 hover:bg-(--bg-elevated) transition-colors">{@render body()}</a>
 {:else}
-  <div {title} class="p-1.5 -mx-1.5">
-    {@render body()}
-  </div>
+  <div {title} class="rounded-md px-2 py-1">{@render body()}</div>
 {/if}

@@ -16,7 +16,7 @@ import { fetchAllPages } from '#lib/api-helpers.js';
 import type { DetectorResult } from '#lib/detectorResults.js';
 import type { SessionAnswer } from '#lib/expertResults.js';
 import type { Finding } from '#lib/findings.js';
-import { PII_DETECTOR, PII_NAME } from '#lib/guardrailPolicy.js';
+import { PII_DETECTOR, piiName } from '#lib/guardrailPolicy.js';
 import { expertName } from '#lib/expertQuestions.js';
 import type { ExportLevel } from '#lib/sessionExport.js';
 import type { ActivityReach } from '#lib/deeplinks.js';
@@ -215,7 +215,7 @@ export const consolePlane: BrowsePlane = {
       a2aAgents: (agents.data?.items ?? []).map((a) => ({ id: a.slug, name: a.slug })),
       qosClassNames: new Map((qos.data?.items ?? []).map((c) => [c.id, c.name])),
       keys: (keys.data?.items ?? []).map((k) => ({ id: k.id, name: `${k.name || k.owner_email} (${k.key_prefix}…)` })),
-      detectors: [{ id: PII_DETECTOR, name: PII_NAME }, ...(detectors.data?.items ?? []).map((d) => ({ id: d.id, name: d.name }))],
+      detectors: [{ id: PII_DETECTOR, name: piiName() }, ...(detectors.data?.items ?? []).map((d) => ({ id: d.id, name: d.name }))],
     };
   },
   conversation: (id) =>

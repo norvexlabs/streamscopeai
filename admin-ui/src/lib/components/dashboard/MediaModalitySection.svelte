@@ -1,18 +1,21 @@
 <script lang="ts">
   import { useLoadView } from '#lib/loadView.svelte.js';
   import { adminApi } from '#lib/api-client.js';
-  import { page } from '$app/state';
-  import { thref } from '#lib/tenant.js';
   import { drillLink, type DrillDown } from '#lib/drillLinks.svelte.js';
 
-  let slug = $derived(page.params.slug ?? '');
   import { formatDuration, formatCount, formatSpend, type Spend } from '#lib/formatters.js';
   import { amountBeside, sumSpend } from '#lib/spend.js';
   import { accountingCurrency } from '#lib/currency.svelte.js';
   import { consoleScope, currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import { LatestRead, readFailure } from '#lib/latestRead.js';
+  import { m } from '#lib/paraglide/messages.js';
   import Icon from '#lib/components/Icon.svelte';
+  import Meter from '#lib/components/Meter.svelte';
+  import DataTable from '#lib/components/dashboard/DataTable.svelte';
+  import Panel from '#lib/components/dashboard/Panel.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
+  import EmptyState from '#lib/components/EmptyState.svelte';
   import BreakdownPanel from '#lib/components/dashboard/BreakdownPanel.svelte';
   import ReadError from '#lib/components/dashboard/ReadError.svelte';
   import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
@@ -56,7 +59,7 @@
   let totalRequests = $state(0);
 
 
-  // `accent` is a mark (the card's left rule); `text` colours the icon and the column header.
+  // `accent` is a mark (the bar of a kind); `text` colours its icon.
   const categoryColors: Record<string, { accent: string; text: string; bg: string; badge: string }> = {
     image:     { accent: tagMarkColor('violet'), text: 'var(--tag-violet-text)', bg: 'var(--tag-violet-bg)',  badge: 'bg-(--tag-violet-bg) text-(--tag-violet-text)' },
     audio:     { accent: 'var(--success)', text: 'var(--success-text)', bg: 'var(--success-bg)',  badge: 'bg-(--tag-teal-bg) text-(--tag-teal-text)' },
@@ -142,94 +145,112 @@
     return [...grouped.entries()].filter(([, dirs]) => dirs.length > 0);
   });
 
-  const period = $derived(`${consoleScope.periodDays}d`);
+  const period = $derived(m.period_days({ days: consoleScope.periodDays }));
+  const rows = $derived(categoryGroups.flatMap(([, dirs]) => dirs));
+  const most = $derived(Math.max(1, ...rows.map((d) => d.requests)));
   const leader = $derived(userStats.find((u) => u.spend)?.spend);
   /** The kinds of media a user's requests carried; one request can carry several. */
   const kinds = (u: MediaUserStat) =>
-    ([['image', u.image_requests], ['audio', u.audio_requests], ['embedding', u.embedding_requests], ['video', u.video_requests], ['document', u.document_requests]] as const)
+    ([
+      ['image', u.image_requests, m.dash_media_n_image, m.dash_media_n_images],
+      ['audio', u.audio_requests, m.dash_media_n_audio, m.dash_media_n_audio],
+      ['embedding', u.embedding_requests, m.dash_media_n_embedding, m.dash_media_n_embeddings],
+      ['video', u.video_requests, m.dash_media_n_video, m.dash_media_n_videos],
+      ['document', u.document_requests, m.dash_media_n_document, m.dash_media_n_documents],
+    ] as const)
       .filter(([, n]) => n > 0)
-      .map(([kind, n]) => ({ text: `${formatCount(n)} ${kind}`, accent: getColor(kind).text }));
+      .map(([kind, n, one, other]) => ({ text: (n === 1 ? one : other)({ count: formatCount(n) }), accent: getColor(kind).text }));
 
-  function capitalize(s: string): string {
-    return s.charAt(0).toUpperCase() + s.slice(1);
+  /** A kind of media in words; one this console does not know reads as its name. */
+  function categoryLabel(category: string): string {
+    switch (category) {
+      case 'image':     return m.dash_media_kind_image();
+      case 'audio':     return m.dash_media_kind_audio();
+      case 'embedding': return m.dash_media_kind_embedding();
+      case 'video':     return m.dash_media_kind_video();
+      case 'document':  return m.dash_media_kind_document();
+      case 'unknown':   return m.dash_media_kind_unknown();
+      default:          return category;
+    }
+  }
+
+  function directionLabel(direction: string): string {
+    switch (direction) {
+      case 'generation':    return m.dash_media_dir_generation();
+      case 'vision':        return m.dash_media_dir_vision();
+      case 'edit':          return m.dash_media_dir_edit();
+      case 'variation':     return m.dash_media_dir_variation();
+      case 'translation':   return m.dash_media_dir_translation();
+      case 'transcription': return m.dash_media_dir_transcription();
+      case 'speech':        return m.dash_media_dir_speech();
+      case 'encode':        return m.dash_media_dir_encode();
+      case 'input':         return m.dash_media_dir_input();
+      case 'output':        return m.dash_media_dir_output();
+      case 'unknown':       return m.dash_media_dir_unknown();
+      default:              return direction;
+    }
+  }
+
+  /** What goes in and what comes out, by kind and direction; a pair this
+   *  console does not know reads as the API's own label. */
+  function flowLabel(d: DirectionStat): string {
+    if (d.category === 'unknown') return m.dash_media_flow_unknown();
+    switch (`${d.category}:${d.direction}`) {
+      case 'image:generation':    return m.dash_media_flow_text_image();
+      case 'image:vision':        return m.dash_media_flow_image_text();
+      case 'image:edit':          return m.dash_media_flow_image_image();
+      case 'image:variation':     return m.dash_media_flow_image_variations();
+      case 'image:output':        return m.dash_media_flow_text_image_chat();
+      case 'audio:translation':   return m.dash_media_flow_audio_english();
+      case 'audio:speech':        return m.dash_media_flow_text_audio();
+      case 'audio:transcription':
+      case 'audio:input':         return m.dash_media_flow_audio_text();
+      case 'video:vision':        return m.dash_media_flow_video_text();
+      case 'video:generation':    return m.dash_media_flow_text_video();
+      case 'document:input':      return m.dash_media_flow_document_text();
+      case 'embedding:encode':    return m.dash_media_flow_text_vector();
+      default:                    return d.label;
+    }
   }
 </script>
 
-<section class="space-y-6">
+<section class="space-y-4">
   <ReadError {error} />
   <MetricGrid>
-    <MetricCard {loading} label="Media requests" {period} value={loaded ? formatCount(totalRequests) : '--'} icon="image" trendValue={loaded ? totalRequests : undefined} />
+    <MetricCard {loading} label={m.dash_media_requests()} {period} value={loaded ? formatCount(totalRequests) : '--'} icon="image" trendValue={loaded ? totalRequests : undefined} />
     <!-- A chat request's own media cannot be priced apart from its text, so the
          whole request is counted, and the card says so. -->
-    <MetricCard {loading} label="Cost" {period} value={loaded ? formatSpend(totalCost) : '--'} subtitle="a chat counts whole, its text included" icon="cost" trendValue={loaded ? totalCost?.amount : undefined} />
+    <MetricCard {loading} label={m.common_cost()} {period} value={loaded ? formatSpend(totalCost) : '--'} subtitle={m.dash_media_cost_note()} icon="cost" trendValue={loaded ? totalCost?.amount : undefined} />
   </MetricGrid>
 
   {#if view.skeleton}
-    <div class="flex items-center gap-3 py-12 justify-center text-(--text-secondary)">
-      <div class="w-5 h-5 border-2 border-(--accent) border-t-transparent rounded-full animate-spin"></div>
-      Loading media data…
-    </div>
+    <Panel title={m.dash_media_by_kind()} flush><div class="p-4"><Skeleton variant="row" count={6} /></div></Panel>
   {:else if !loaded}
     <!-- The banner above says why. -->
   {:else if totalRequests === 0}
-    <div class="card py-8 text-center">
-      <p class="text-sm text-(--text-secondary)">No media requests in this window</p>
-      <p class="text-xs text-(--text-secondary) mt-1">Media usage appears when endpoints are called or images are sent in chat</p>
-    </div>
+    <EmptyState title={m.dash_media_none_window()} body={m.dash_media_none_hint()} />
   {:else}
-    {#each categoryGroups as [category, dirs]}
-      {const color = $derived(getColor(category))}
-      <div>
-        <div class="flex items-center gap-2 mb-3">
-          <Icon name={categoryIcon(category)} color={color.text} />
-          <h3 class="text-sm font-semibold text-(--text-primary) uppercase tracking-wider">{capitalize(category)}</h3>
-        </div>
-        <div class="grid grid-cols-1 {dirs.length > 1 ? 'md:grid-cols-2' : ''} gap-4">
-          {#each dirs as dir}
-            {const link = $derived(drillLink(dir.drill_down))}
-            <a
-              href={link ? thref(slug, link) : undefined}
-              class="card block p-5 hover:bg-(--bg-elevated) hover:border-(--accent) transition-colors cursor-pointer"
-              style="border-left: 3px solid {color.accent}"
-            >
-              <div class="flex items-center justify-between mb-3">
-                <div>
-                  <span class="text-xs font-semibold text-(--text-primary) uppercase">{dir.direction}</span>
-                  <span class="text-xs text-(--text-secondary) ml-2">{dir.label}</span>
-                </div>
-              </div>
-              <div class="grid grid-cols-2 gap-x-6 gap-y-2">
-                <div>
-                  <div class="text-xl font-bold text-(--text-primary)">{formatCount(dir.requests)}</div>
-                  <div class="text-[10px] text-(--text-secondary) uppercase">requests</div>
-                </div>
-                <div>
-                  <div class="text-xl font-bold text-(--text-primary)">{formatSpend(dir.spend)}</div>
-                  <div class="text-[10px] text-(--text-secondary) uppercase">cost</div>
-                </div>
-                {#if dir.units > 0}
-                  <div>
-                    <div class="text-sm font-mono text-(--text-primary)">{formatCount(dir.units)}</div>
-                    <div class="text-[10px] text-(--text-secondary) uppercase">units</div>
-                  </div>
-                {/if}
-                {#if dir.p95_latency}
-                  <div>
-                    <div class="text-sm font-mono text-(--text-primary)">{formatDuration(dir.p95_latency)}</div>
-                    <div class="text-[10px] text-(--text-secondary) uppercase">P95 latency</div>
-                  </div>
-                {/if}
-              </div>
-            </a>
-          {/each}
-        </div>
-      </div>
-    {/each}
+    <Panel title={m.dash_media_by_kind()} flush>
+      <DataTable
+        columns={[{ key: 'kind', label: m.browse_filter_kind() }, { key: 'share', label: m.dash_media_share() }, { key: 'requests', label: m.common_requests(), numeric: true }, { key: 'units', label: m.dash_media_units_col(), numeric: true }, { key: 'cost', label: m.common_cost(), numeric: true }, { key: 'p95', label: m.dash_p95_latency(), numeric: true }]}
+        items={rows} getKey={(d) => `${d.category}/${d.direction}`} getHref={(d) => drillLink(d.drill_down)}>
+        {#snippet cell(d, column)}
+          {#if column === 'kind'}
+            <span class="inline-flex items-center gap-2.5"><Icon name={categoryIcon(d.category)} size="sm" color={getColor(d.category).text} /><span class="font-medium">{categoryLabel(d.category)}</span><span class="text-(--text-secondary)">{directionLabel(d.direction)}</span><span class="text-xs text-(--text-tertiary)">{flowLabel(d)}</span></span>
+          {:else if column === 'share'}
+            <div class="w-full min-w-24 max-w-64"><Meter percent={(d.requests / most) * 100} color={getColor(d.category).accent} track="var(--bg-elevated)" /></div>
+          {:else if column === 'requests'}<span class="font-medium text-(--text-primary)">{formatCount(d.requests)}</span>
+          {:else if column === 'units'}{d.units > 0 ? formatCount(d.units) : '--'}
+          {:else if column === 'cost'}<span class="font-medium text-(--text-primary)">{formatSpend(d.spend)}</span>
+          {:else}{d.p95_latency ? formatDuration(d.p95_latency) : '--'}{/if}
+        {/snippet}
+      </DataTable>
+    </Panel>
 
     <BreakdownPanel
-      title="Top Users by Cost"
+      title={m.dash_top_users_cost()}
       {loading}
-      emptyMessage="No media requests in this period"
+      emptyMessage={m.dash_media_none()}
       items={userStats}
       period={consoleScope.periodDays}
       getKey={(u) => u.user_id}
@@ -237,9 +258,9 @@
       getRow={(u) => ({
         label: u.user_email,
         value: formatSpend(u.spend),
-        meta: [{ text: `${formatCount(u.total_requests)} req` }, ...kinds(u)],
+        meta: [{ text: m.dash_req({ count: formatCount(u.total_requests) }) }, ...kinds(u)],
         href: drillLink(u.drill_down),
-        title: `Media requests of ${u.user_email}`,
+        title: m.dash_media_of({ user: u.user_email }),
         mono: true,
         barColor: 'var(--chart-2)',
       })}

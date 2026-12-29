@@ -284,21 +284,33 @@ async fn metrics_are_not_exposed_on_the_main_port() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
-/// The metrics listener's `/metrics` answer declares exactly the catalog's admin
-/// families — each with the catalog's type and help, every one the catalog says
+/// What a metrics listener answers at `path`.
+async fn metrics_text(router: axum::Router, path: &str) -> String {
+    let resp = router.oneshot(request("GET", path)).await.expect("router responds");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("read body");
+    String::from_utf8(bytes.to_vec()).expect("utf-8 exposition")
+}
+
+/// The metrics listener's two pages declare exactly the catalog's admin
+/// families, each on its own — each with the catalog's type and help, every one the catalog says
 /// is always rendered, and only declared label values — read from the router
 /// `bring_up` serves on `METRICS_PORT`, after a request through the main router
 /// has fed its figures. The pool is dead: the edge-instance family must still
 /// be declared, without a sample.
 #[tokio::test]
 async fn the_exposition_matches_the_catalog() {
-    use streamscope_core::metrics::catalog::{self, Service};
+    use streamscope_core::metrics::catalog::{self, Page, Service};
     let state = test_state(0);
     let resp = router(state.clone()).oneshot(request("GET", "/health")).await.expect("router responds");
     assert_eq!(resp.status(), StatusCode::OK);
+    let started = std::time::Instant::now();
+    let text = metrics_text(crate::metrics_router(state.clone()), "/metrics").await;
+    assert!(started.elapsed() < std::time::Duration::from_millis(200), "the key page waited for the dead database");
+    drop(text);
     state.metrics.record_ingest_outcomes(&[streamscope_edge_api::ingest::ShareOutcome::Committed]);
 
-    let resp = crate::metrics_router(state).oneshot(request("GET", "/metrics")).await.expect("router responds");
+    let resp = crate::metrics_router(state.clone()).oneshot(request("GET", "/metrics")).await.expect("router responds");
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
         resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
@@ -306,8 +318,11 @@ async fn the_exposition_matches_the_catalog() {
     );
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("read body");
     let text = String::from_utf8(bytes.to_vec()).expect("utf-8 exposition");
-    let problems = catalog::exposition_problems(Service::Admin, &text, &[]);
-    assert!(problems.is_empty(), "the exposition departs from the catalog:\n{}\n\n{text}", problems.join("\n"));
+    let debug = metrics_text(crate::metrics_router(state), "/metrics/debug").await;
+    for (page, text) in [(Page::Key, &text), (Page::Debug, &debug)] {
+        let problems = catalog::exposition_problems(Service::Admin, page, text, &[]);
+        assert!(problems.is_empty(), "the exposition departs from the catalog:\n{}\n\n{text}", problems.join("\n"));
+    }
     // The figures the request fed are there, so the families are not empty shells.
     let has = |line: &str| text.lines().any(|l| l == line);
     assert!(has("streamscope_admin_http_responses_total{class=\"2xx\"} 1"), "{text}");
@@ -315,8 +330,8 @@ async fn the_exposition_matches_the_catalog() {
     assert!(has("streamscope_admin_edge_ingest_shares_total{outcome=\"committed\"} 1"), "{text}");
     assert!(has("streamscope_admin_degraded 0"), "{text}");
     assert!(
-        !text.lines().any(|l| l.starts_with("streamscope_admin_edge_instances{")),
-        "an edge count the dead pool could not read is left out, never 0:\n{text}"
+        !debug.lines().any(|l| l.starts_with("streamscope_admin_edge_instances{")),
+        "an edge count the dead pool could not read is left out, never 0:\n{debug}"
     );
 }
 
@@ -345,13 +360,13 @@ async fn an_edge_route_is_counted_but_not_timed() {
 /// boot alone renders.
 #[tokio::test]
 async fn the_degraded_exposition_matches_the_catalog() {
-    use streamscope_core::metrics::catalog::{self, Boot, Service};
-    let resp = crate::degraded_metrics_router().oneshot(request("GET", "/metrics")).await.expect("router responds");
-    assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("read body");
-    let text = String::from_utf8(bytes.to_vec()).expect("utf-8 exposition");
-    let problems = catalog::exposition_problems_on(Service::Admin, &text, &[], Boot::Degraded);
-    assert!(problems.is_empty(), "the degraded exposition departs from the catalog:\n{}\n\n{text}", problems.join("\n"));
+    use streamscope_core::metrics::catalog::{self, Boot, Page, Service};
+    let text = metrics_text(crate::degraded_metrics_router(), "/metrics").await;
+    let debug = metrics_text(crate::degraded_metrics_router(), "/metrics/debug").await;
+    for (page, text) in [(Page::Key, &text), (Page::Debug, &debug)] {
+        let problems = catalog::exposition_problems_on(Service::Admin, page, text, &[], Boot::Degraded);
+        assert!(problems.is_empty(), "the degraded exposition departs from the catalog:\n{}\n\n{text}", problems.join("\n"));
+    }
     let has = |line: &str| text.lines().any(|l| l == line);
     assert!(has("streamscope_admin_degraded 1"), "{text}");
     assert!(has(&format!("streamscope_admin_build_info{{version=\"{}\"}} 1", streamscope_core::VERSION)), "{text}");

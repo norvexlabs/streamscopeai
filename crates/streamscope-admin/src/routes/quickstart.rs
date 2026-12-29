@@ -62,11 +62,29 @@ pub struct ClientProfileSummary {
     /// `true` iff this profile has at least one template the user can render
     /// given their accessible downstream providers / MCP virtual servers.
     pub compatible: bool,
-    /// User-actionable reason why `compatible = false`, naming the specific
-    /// gap (e.g. *no compatible LLM provider in your workspaces* or *no MCP
-    /// virtual servers your workspaces can reach*). `None` when `compatible`
-    /// is `true` — the UI shows this string as the disabled-card tooltip.
+    /// What the workspace lacks when `compatible` is `false`.
+    pub missing_access: Option<MissingAccess>,
+    /// The same in a sentence, with what to do about it.
     pub incompatibility_reason: Option<String>,
+}
+
+/// What a workspace has to be given before a client can be set up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingAccess {
+    Llm,
+    Mcp,
+    LlmAndMcp,
+}
+
+impl MissingAccess {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Llm => "This workspace has no LLM provider. Ask your administrator to give it one.",
+            Self::Mcp => "This workspace has no MCP server. Ask your administrator to give it one.",
+            Self::LlmAndMcp => "This workspace has no LLM provider and no MCP server. Ask your administrator to give it access.",
+        }
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -250,35 +268,27 @@ pub async fn list_clients(
         .into_iter()
         .map(|p| {
             let compatible = p.templates.iter().any(template_reachable);
-            // Build a reason that names the most-actionable gap. Prefer the
-            // strongest claim (both missing) and degrade to the specific one
-            // — keeps the disabled-card tooltip short while still telling
-            // the user what to ask their admin for.
+            // Both missing first, then the one that is: what to ask an administrator for.
             let needs_llm = p.templates.iter().any(|t| t.kind.needs_llm());
             let needs_mcp = p
                 .templates
                 .iter()
                 .any(|t| matches!(t.kind, TemplateKind::Mcp | TemplateKind::Combined));
-            let incompatibility_reason = if compatible {
+            let missing_access = if compatible {
                 None
             } else if needs_llm && needs_mcp && !has_llm_access && !has_mcp_access {
-                Some(
-                    "This workspace grants no LLM downstream provider and no MCP virtual server. Ask an admin to grant access on /admin/workspaces.".to_string(),
-                )
+                Some(MissingAccess::LlmAndMcp)
             } else if needs_llm && !has_llm_access {
-                Some(
-                    "This workspace grants no LLM downstream provider. Ask an admin to grant access on /admin/workspaces.".to_string(),
-                )
+                Some(MissingAccess::Llm)
             } else if needs_mcp && !has_mcp_access {
-                Some(
-                    "This workspace grants no MCP virtual server. Ask an admin to set one up at /admin/gateways/mcp and grant access on /admin/workspaces.".to_string(),
-                )
+                Some(MissingAccess::Mcp)
             } else {
                 None
             };
             ClientProfileSummary {
                 compatible,
-                incompatibility_reason,
+                missing_access,
+                incompatibility_reason: missing_access.map(|m| m.message().to_string()),
                 id: p.id,
                 label: p.label,
                 homepage: p.homepage,
@@ -1142,7 +1152,7 @@ pub async fn render_endpoint(
         .get(body.template_index)
         .cloned()
         .ok_or_else(|| {
-            ApiError::bad_request("template_index out of range")
+            ApiError::bad_request("this client has no template with this number (template_index)")
                 .code(ApiErrorCode::ClientProfileNotCompatible)
         })?;
 
@@ -1188,7 +1198,7 @@ pub async fn render_endpoint(
     let companions = companion_files(&template, &placeholders)
         .map_err(|e| {
             tracing::warn!(client = %body.client_id, "quickstart companion render failed: {e}");
-            ApiError::bad_request(format!("companion render failed: {e}"))
+            ApiError::bad_request(format!("one of the files of this setup could not be made from its template: {e}"))
                 .code(ApiErrorCode::ClientProfileTemplateInvalid)
         })?
         .into_iter()
@@ -1323,7 +1333,7 @@ pub(crate) async fn build_render_context(
     let mut key_id: Option<Uuid> = None;
     if needs_key {
         let key = key.ok_or_else(|| {
-            ApiError::bad_request("a key (mint or reuse) is required for this template")
+            ApiError::bad_request("this template needs a key: create one or reuse one")
                 .code(ApiErrorCode::ClientProfileNotCompatible)
         })?;
         let mint_fields = key.name.is_some() || key.name_prefix.is_some();
@@ -1332,7 +1342,7 @@ pub(crate) async fn build_render_context(
             || (key.external && (key.reuse_key_id.is_some() || mint_fields))
         {
             return Err(ApiError::bad_request(
-                "pick one key mode: mint (name or name_prefix), reuse_key_id, or external",
+                "choose only one key: a new one (name or name_prefix), an existing one (reuse_key_id), or external",
             )
             .code(ApiErrorCode::ValidationFailed));
         }
@@ -1341,7 +1351,7 @@ pub(crate) async fn build_render_context(
         // TTL would otherwise get a key that never expires).
         if key.expires_at.is_some() && (key.external || key.reuse_key_id.is_some()) {
             return Err(ApiError::bad_request(
-                "expires_at applies only when minting a fresh key",
+                "expires_at can be set only for a new key",
             )
             .code(ApiErrorCode::ValidationFailed));
         }
@@ -1446,7 +1456,7 @@ pub(crate) async fn build_render_context(
                 })?;
                 if !ok {
                     return Err(ApiError::bad_request(
-                        "the selected provider is not a BYOK downstream granted to this workspace",
+                        "the selected provider is not a BYOK provider that this workspace can use",
                     )
                     .code(ApiErrorCode::ClientProfileNotCompatible));
                 }
@@ -1505,7 +1515,7 @@ pub(crate) async fn build_render_context(
             .map_err(|e| {
                 if crate::routes::bound_passthrough_gone(&e) {
                     return ApiError::bad_request(
-                        "the selected provider is not a BYOK downstream granted to this workspace",
+                        "the selected provider is not a BYOK provider that this workspace can use",
                     )
                     .code(ApiErrorCode::ClientProfileNotCompatible);
                 }
@@ -1692,7 +1702,7 @@ pub(crate) async fn populate_template_placeholders(
         if is_byok {
             if !forward_auth {
                 return Err(ApiError::bad_request(
-                    "a BYOK downstream requires a BYOK key — provision in BYOK mode",
+                    "a BYOK provider needs a BYOK key: choose the BYOK mode",
                 )
                 .code(ApiErrorCode::ClientProfileNotCompatible));
             }
@@ -1779,7 +1789,7 @@ pub(crate) async fn populate_template_placeholders(
             // mint a gateway (`sk-`) key for this provider instead.
             if forward_auth {
                 return Err(ApiError::bad_request(
-                    "LLM BYOK requires a BYOK downstream — pick a BYOK provider, or use a gateway key for this provider",
+                    "a BYOK key needs a BYOK provider: choose one, or use a gateway key for this provider",
                 )
                 .code(ApiErrorCode::ClientProfileNotCompatible));
             }
@@ -1793,7 +1803,7 @@ pub(crate) async fn populate_template_placeholders(
             let routes = filter_routes_by_tag(all_routes, template.route_tag.as_deref());
             if routes.is_empty() {
                 return Err(
-                    ApiError::bad_request("no enabled routes under that provider")
+                    ApiError::bad_request("this provider has no enabled route: choose another provider")
                         .code(ApiErrorCode::ClientProfileNotCompatible),
                 );
             }
@@ -1983,17 +1993,18 @@ pub(crate) async fn populate_template_placeholders(
         let local_written = local_items > 0;
         if mcp_required && mcp_items.len() == local_items && project_only && !local_written {
             return Err(ApiError::bad_request(
-                "this setup writes a local MCP server only in a project's own config file, and nothing else \
-                 was selected for it: run `ssai provision` inside the project, or select a gateway MCP server",
+                "this client takes a local MCP server only in the config file of a project, and \
+                 you selected nothing else: run `ssai provision` in the project, or select a \
+                 gateway MCP server",
             )
             .code(ApiErrorCode::ClientProfileNotCompatible));
         }
         if mcp_required && mcp_items.len() == local_items && !local_written {
             return Err(ApiError::bad_request(
-                "none of the selected MCP servers can be written with this setup: a sign-in (OAuth) \
-                 template cannot reach one that reads the client's own Authorization header, a \
-                 pass-through key reaches only such a server, and a local server needs a template \
-                 with a form for it — pick another template or key",
+                "this setup works with none of the selected MCP servers: choose another template \
+                 or another key. A sign-in (OAuth) template does not work with a server that reads \
+                 the client's own Authorization header, a pass-through key works only with such a \
+                 server, and not every template can hold a local server",
             )
             .code(ApiErrorCode::ClientProfileNotCompatible));
         }
@@ -2082,7 +2093,7 @@ pub(crate) fn render_template_with(
 ) -> Result<(String, Option<String>), ApiError> {
     let body_rendered = render(&template.body, template.format, placeholders).map_err(|e| {
         tracing::warn!("quickstart render failed: {e}");
-        ApiError::bad_request(format!("template render failed: {e}"))
+        ApiError::bad_request(format!("the config could not be made from its template: {e}"))
             .code(ApiErrorCode::ClientProfileTemplateInvalid)
     })?;
     let instructions_rendered = template
@@ -2092,7 +2103,7 @@ pub(crate) fn render_template_with(
         .transpose()
         .map_err(|e| {
             tracing::warn!("quickstart instructions render failed: {e}");
-            ApiError::bad_request(format!("instructions render failed: {e}"))
+            ApiError::bad_request(format!("the instructions could not be made from their template: {e}"))
                 .code(ApiErrorCode::ClientProfileTemplateInvalid)
         })?;
     Ok((body_rendered, instructions_rendered))

@@ -1,7 +1,9 @@
 <script lang="ts">
   import type { PeriodValue } from '#lib/scope.svelte.js';
+  import { inFilterBar } from '#lib/components/filter/place.js';
   import Icon from '#lib/components/Icon.svelte';
   import DateInput from '#lib/components/forms/DateInput.svelte';
+  import { formatUtcMonthDay } from '#lib/formatters.js';
   import { m } from '#lib/paraglide/messages.js';
 
   const PRESET_DAYS = [1, 7, 30] as const;
@@ -14,6 +16,7 @@
     onchange: (v: PeriodValue) => void;
   } = $props();
 
+  const inBar = inFilterBar();
   let pickerOpen = $state(false);
   let pickerStart = $state('');
   let pickerEnd = $state('');
@@ -63,11 +66,8 @@
 
   function customLabel(): string {
     if (selected.kind !== 'absolute') return '';
-    const fmt = (iso: string) => {
-      const d = new Date(iso);
-      return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-    };
-    return `${fmt(selected.start)} – ${fmt(selected.end)}`;
+    // The picker's days are UTC days.
+    return `${formatUtcMonthDay(selected.start)} – ${formatUtcMonthDay(selected.end)}`;
   }
 
   function handleClickOutside(e: MouseEvent) {
@@ -87,7 +87,7 @@
 </script>
 
 <div class="relative flex items-center gap-1">
-  <span data-scope-caption class="text-xs text-(--text-secondary) uppercase tracking-wider mr-2">{m.period_label()}</span>
+  <span data-scope-caption class={inBar ? 'sr-only' : 'text-xs text-(--text-secondary) uppercase tracking-wider mr-2'}>{m.period_label()}</span>
   {#each PRESET_DAYS as d}
     <button
       type="button"

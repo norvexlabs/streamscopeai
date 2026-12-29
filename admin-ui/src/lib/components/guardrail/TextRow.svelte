@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   /** One text of a profile, and the detectors that read it: a button for each. */
   import { whyNotReading, type Detector } from '#lib/guardrailDetectors.js';
   import {
@@ -51,27 +52,27 @@
           class="inline-flex flex-wrap items-center gap-x-2 gap-y-1 px-2.5 py-1.5 rounded-lg border text-sm text-left text-(--text-primary) enabled:hover:border-(--accent) transition-colors
             {followed ? 'border-dashed border-(--border)' : 'border-(--border) bg-(--bg-elevated)'}"
         >
-          {#if locked}<span class="text-(--text-secondary)" title="Locked by the Default profile"><Icon name="lock" size="xs" /><span class="sr-only">Locked.</span></span>{/if}
+          {#if locked}<span class="text-(--text-secondary)" title={m.guardrail_locked_by_default()}><Icon name="lock" size="xs" /><span class="sr-only">{m.guardrail_locked()}</span></span>{/if}
           <span class="wrap-anywhere">{detectorName(view)}</span>
           <span class="px-1.5 py-0.5 rounded-sm text-[11px] font-medium {TONE[line.runs.mode]}">{MODE_NAME[line.runs.mode]}</span>
-          {#if on}<span class="text-xs text-(--text-secondary)">{LEVEL_NAME[line.runs.level]}{line.runs.notify ? ', notify' : ''}</span>{/if}
-          {#if followed}<span class="text-xs text-(--text-secondary)">from Default</span>{/if}
+          {#if on}<span class="text-xs text-(--text-secondary)">{line.runs.notify ? m.guardrail_level_notify({ level: LEVEL_NAME[line.runs.level] }) : LEVEL_NAME[line.runs.level]}</span>{/if}
+          {#if followed}<span class="text-xs text-(--text-secondary)">{m.guardrail_from_default()}</span>{/if}
         </button>
       {:else}
-        <span class="text-sm text-(--text-secondary)">Not checked</span>
+        <span class="text-sm text-(--text-secondary)">{m.guardrail_not_checked()}</span>
       {/each}
       {#if !readOnly}
         <button
           type="button"
           onclick={onadd}
           disabled={saving}
-          aria-label={`Add a detector to ${info.label}`}
+          aria-label={m.guardrail_add_to({ text: info.label })}
           class="px-2.5 py-1.5 rounded-lg border border-dashed border-(--border) text-sm text-(--accent) hover:border-(--accent) transition-colors"
-        >+ Add</button>
+        >{m.guardrail_add()}</button>
       {/if}
     </div>
     {#each lines.filter((l) => l.problem) as { view, problem } (view.kind)}
-      <p class="text-xs text-(--warning-text) mt-2" role="status" data-testid="line-problem">{detectorName(view)}: {problem}</p>
+      <p class="text-xs text-(--warning-text) mt-2" role="status" data-testid="line-problem">{m.guardrail_line_problem({ detector: detectorName(view), problem: problem ?? '' })}</p>
     {/each}
   </div>
 </div>

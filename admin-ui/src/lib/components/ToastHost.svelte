@@ -2,6 +2,7 @@
   import { toast, type Toast } from '#lib/toast.svelte.js';
   import Icon from '#lib/components/Icon.svelte';
   import type { IconName } from '#lib/icons.js';
+  import { m } from '#lib/paraglide/messages.js';
 
   function iconFor(kind: Toast['kind']): IconName {
     switch (kind) {
@@ -61,7 +62,7 @@
       <button
         onclick={() => toast.dismiss(t.id)}
         class="shrink-0 -mt-1 -mr-1 p-1 rounded-sm hover:bg-(--bg-elevated) transition-colors"
-        aria-label="Dismiss"
+        aria-label={m.toast_dismiss()}
       >
         <Icon name="close" size="sm" tone="neutral" />
       </button>

@@ -168,7 +168,7 @@ const RETENTION_STARTUP_DELAY: std::time::Duration = std::time::Duration::from_s
 /// client.
 pub(crate) fn handle_panic(_err: Box<dyn std::any::Any + Send + 'static>) -> Response {
     use axum::response::IntoResponse;
-    routes::ApiError::internal("request handler panicked")
+    routes::ApiError::internal("internal error")
         .code(routes::ApiErrorCode::InternalError)
         .into_response()
 }
@@ -1357,6 +1357,7 @@ async fn advance_cors_origins(
         routes::portal_mcp_test::PortalMcpBuiltinStatus,
         // Portal Quickstart types
         routes::quickstart::ClientProfileSummary,
+        routes::quickstart::MissingAccess,
         routes::quickstart::ListClientsResponse,
         routes::quickstart::PortalRoute,
         routes::quickstart::RenderRequest,
@@ -2356,7 +2357,7 @@ async fn bring_up() -> anyhow::Result<()> {
                     if let Some(leader_conn) =
                         leader::try_acquire_leader(&db, leader::WorkerLock::SeedSync).await
                     {
-                        tokio::select! {
+                        let finished = tokio::select! {
                             _ = async {
                                 seed_scripts::sync_all_tenants(&db).await;
                                 // Sequenced after the reconcile, not merely
@@ -2365,15 +2366,16 @@ async fn bring_up() -> anyhow::Result<()> {
                                 // backfills for a tenant that pre-dates it, and
                                 // provisioning has no later retry pass.
                                 agent::provision_agent_account(&db).await;
-                            } => {}
+                            } => true,
                             _ = token.cancelled() => {
                                 tracing::info!("seed sync interrupted by shutdown");
+                                false
                             }
-                        }
+                        };
                         // Released on BOTH paths — completion and shutdown — so
                         // the lock is freed at once, not when the pool resets the
                         // returned connection.
-                        leader::release_leader(leader_conn).await;
+                        leader::release_leader(leader_conn, finished).await;
                         return;
                     }
                     if waiting_since.elapsed() >= MAX_WAIT {
@@ -2440,17 +2442,26 @@ async fn bring_up() -> anyhow::Result<()> {
                 // Hold the connection for the entire purge cycle.
                 if let Some(leader_conn) = leader::try_acquire_leader(&pool, leader::WorkerLock::Retention).await {
                     tracing::info!("acquired retention leader lock");
+                    let mut succeeded = true;
 
                     if let Err(e) = retention::ensure_future_partitions(&pool).await {
                         tracing::error!("partition creation: {e}");
+                        succeeded = false;
                     }
                     if let Err(e) = retention::ensure_future_sse_event_partitions(&pool).await {
                         tracing::error!("hourly sse-event partition creation: {e}");
+                        succeeded = false;
                     }
 
                     match retention::run_purge(&pool).await {
-                        Ok(summary) => tracing::info!(?summary, "retention purge complete"),
-                        Err(e) => tracing::error!("retention purge failed: {e}"),
+                        Ok(summary) => {
+                            tracing::info!(?summary, "retention purge complete");
+                            succeeded &= summary.organisations_failed == 0 && summary.partitions_failed == 0;
+                        }
+                        Err(e) => {
+                            tracing::error!("retention purge failed: {e}");
+                            succeeded = false;
+                        }
                     }
 
                     // Drop hourly mcp_sse_events partitions older than the
@@ -2465,12 +2476,13 @@ async fn bring_up() -> anyhow::Result<()> {
                         retention::drop_old_sse_event_partitions(&pool, &sse_cutoff).await
                     {
                         tracing::error!("drop old sse-event partitions: {e}");
+                        succeeded = false;
                     }
 
-                    leader::release_leader(leader_conn).await;
+                    leader::release_leader(leader_conn, succeeded).await;
                 }
 
-                leader::LEADER_METRICS.set_interval(leader::WorkerLock::Retention, cycle_interval);
+                leader::WORKER_METRICS.set_interval(leader::WorkerLock::Retention, cycle_interval);
                 tokio::select! {
                     _ = token.cancelled() => {
                         tracing::info!("retention worker: shutdown signalled, exiting");
@@ -2513,6 +2525,7 @@ async fn bring_up() -> anyhow::Result<()> {
                     let res = crate::db::tenant::for_each_tenant(&pool, |mut db| {
                         let total = total_for_iter.clone();
                         async move {
+                            let mut last_error = None;
                             for sql in [
                                 "DELETE FROM mcp_pending_authorizations WHERE expires_at < NOW()",
                                 "DELETE FROM oauth_authorization_codes WHERE expires_at < NOW() - INTERVAL '1 hour'",
@@ -2528,16 +2541,21 @@ async fn bring_up() -> anyhow::Result<()> {
                                     }
                                     Err(e) => {
                                         tracing::error!(tenant_id = %db.tenant_uuid(), "oauth housekeeping sweeper: {e}");
+                                        last_error = Some(e);
                                     }
                                 }
                             }
-                            Ok(())
+                            last_error.map_or(Ok(()), |e| Err(e.into()))
                         }
                     })
                     .await;
-                    if let Err(e) = res {
-                        tracing::error!("oauth housekeeping sweeper iterate tenants: {e}");
-                    }
+                    let succeeded = match res {
+                        Ok(failed) => failed == 0,
+                        Err(e) => {
+                            tracing::error!("oauth housekeeping sweeper iterate tenants: {e}");
+                            false
+                        }
+                    };
                     let n = total.load(std::sync::atomic::Ordering::Relaxed);
                     if n > 0 {
                         tracing::info!(
@@ -2545,10 +2563,10 @@ async fn bring_up() -> anyhow::Result<()> {
                             "reaped expired OAuth rows (pending authorizations, codes, issued tokens)"
                         );
                     }
-                    leader::release_leader(leader_conn).await;
+                    leader::release_leader(leader_conn, succeeded).await;
                 }
                 let interval = std::time::Duration::from_secs(300);
-                leader::LEADER_METRICS.set_interval(leader::WorkerLock::McpOauthCleanup, interval);
+                leader::WORKER_METRICS.set_interval(leader::WorkerLock::McpOauthCleanup, interval);
                 tokio::select! {
                     _ = token.cancelled() => {
                         tracing::info!("oauth housekeeping sweeper: shutdown signalled, exiting");
@@ -2587,18 +2605,17 @@ async fn bring_up() -> anyhow::Result<()> {
                     let res = crate::db::tenant::for_each_tenant(&pool, move |db| {
                         let pool = sync_pool.clone();
                         async move {
-                            crate::routes::model_sync::run_tenant_autosync(&pool, db, interval_hours).await;
-                            Ok(())
+                            crate::routes::model_sync::run_tenant_autosync(&pool, db, interval_hours).await
                         }
                     })
                     .await;
-                    if let Err(e) = res {
+                    if let Err(e) = &res {
                         tracing::error!("model autosync worker iterate tenants: {e}");
                     }
-                    leader::release_leader(leader_conn).await;
+                    leader::release_leader(leader_conn, matches!(res, Ok(0))).await;
                 }
                 let interval = std::time::Duration::from_secs(900);
-                leader::LEADER_METRICS.set_interval(leader::WorkerLock::ModelAutosync, interval);
+                leader::WORKER_METRICS.set_interval(leader::WorkerLock::ModelAutosync, interval);
                 tokio::select! {
                     _ = token.cancelled() => {
                         tracing::info!("model autosync worker: shutdown signalled, exiting");
@@ -2636,13 +2653,14 @@ async fn bring_up() -> anyhow::Result<()> {
                 if let Some(leader_conn) =
                     leader::try_acquire_leader(&pool, leader::WorkerLock::IdpKeys).await
                 {
-                    if let Err(e) = crate::oidc::issuer_keys::refresh_all(&pool).await {
+                    let res = crate::oidc::issuer_keys::refresh_all(&pool).await;
+                    if let Err(e) = &res {
                         tracing::error!("idp key refresh worker iterate tenants: {e}");
                     }
-                    leader::release_leader(leader_conn).await;
+                    leader::release_leader(leader_conn, matches!(res, Ok(true))).await;
                 }
                 let interval = crate::oidc::issuer_keys::REFRESH_INTERVAL;
-                leader::LEADER_METRICS.set_interval(leader::WorkerLock::IdpKeys, interval);
+                leader::WORKER_METRICS.set_interval(leader::WorkerLock::IdpKeys, interval);
                 tokio::select! {
                     _ = token.cancelled() => {
                         tracing::info!("idp key refresh worker: shutdown signalled, exiting");
@@ -2674,12 +2692,12 @@ async fn bring_up() -> anyhow::Result<()> {
                 if let Some(leader_conn) =
                     leader::try_acquire_leader(&pool, leader::WorkerLock::UsageJanitor).await
                 {
-                    crate::usage_rollup::gc_elapsed_windows(&pool).await;
-                    leader::release_leader(leader_conn).await;
+                    let succeeded = crate::usage_rollup::gc_elapsed_windows(&pool).await;
+                    leader::release_leader(leader_conn, succeeded).await;
                 }
                 let interval =
                     std::time::Duration::from_secs(crate::settings::admin_settings().usage_janitor_interval_secs);
-                leader::LEADER_METRICS.set_interval(leader::WorkerLock::UsageJanitor, interval);
+                leader::WORKER_METRICS.set_interval(leader::WorkerLock::UsageJanitor, interval);
                 tokio::select! {
                     _ = token.cancelled() => {
                         tracing::info!("usage janitor worker: shutdown signalled, exiting");
@@ -2711,17 +2729,18 @@ async fn bring_up() -> anyhow::Result<()> {
                     && let Some(leader_conn) =
                         leader::try_acquire_leader(&pool, leader::WorkerLock::ApplianceUpgrade).await
                 {
-                    if let Err(e) = crate::routes::appliance::check_upgrade_and_notify(&pool).await {
+                    let res = crate::routes::appliance::check_upgrade_and_notify(&pool).await;
+                    if let Err(e) = &res {
                         tracing::warn!("appliance upgrade check failed: {e:?}");
                     }
-                    leader::release_leader(leader_conn).await;
+                    leader::release_leader(leader_conn, res.is_ok()).await;
                 }
                 let interval = std::time::Duration::from_secs(
                     crate::settings::admin_settings().appliance_upgrade_check_interval_secs,
                 );
                 // Off the appliance the worker never takes its lock: no cadence.
                 if crate::settings::admin_settings().is_appliance() {
-                    leader::LEADER_METRICS.set_interval(leader::WorkerLock::ApplianceUpgrade, interval);
+                    leader::WORKER_METRICS.set_interval(leader::WorkerLock::ApplianceUpgrade, interval);
                 }
                 tokio::select! {
                     _ = token.cancelled() => break,
@@ -3165,15 +3184,22 @@ fn build_app(state: Arc<AdminState>) -> Router {
     app
 }
 
-/// The dedicated metrics listener's router: `/metrics` alone.
+/// The dedicated metrics listener's router: the two metrics pages alone.
 fn metrics_router(state: Arc<AdminState>) -> Router {
-    Router::new().route("/metrics", get(metrics::metrics_handler)).with_state(state)
+    use streamscope_core::metrics::catalog::Page;
+    let page = |page: Page| get(move |axum::extract::State(state): axum::extract::State<Arc<AdminState>>| async move { metrics::page(&state, page).await });
+    Router::new()
+        .route(Page::Key.path(), page(Page::Key))
+        .route(Page::Debug.path(), page(Page::Debug))
+        .with_state(state)
 }
 
-/// A degraded boot's metrics listener router: `/metrics` alone, answered
+/// A degraded boot's metrics listener router: the same pages, answered
 /// without a database or an `AdminState`.
 fn degraded_metrics_router() -> Router {
-    Router::new().route("/metrics", get(metrics::degraded_metrics_handler))
+    use streamscope_core::metrics::catalog::Page;
+    let page = |page: Page| get(move || async move { metrics::degraded_page(page) });
+    Router::new().route(Page::Key.path(), page(Page::Key)).route(Page::Debug.path(), page(Page::Debug))
 }
 
 /// Wait for SIGINT (Ctrl+C) or SIGTERM, then return so graceful shutdown begins.
@@ -3230,7 +3256,7 @@ fn build_degraded_router(reason: &'static str) -> Router {
         ]);
 
     let degraded = move || async move {
-        ApiError::service_unavailable(format!("admin-api is in degraded mode: {reason}"))
+        ApiError::service_unavailable(format!("the admin service did not start correctly, so it cannot answer: {reason}"))
             .code(ApiErrorCode::MigrationFailed)
     };
 
@@ -3414,7 +3440,7 @@ async fn admin_auth(
         req.headers(),
     ) {
         count(middleware::AuthResult::RateLimited);
-        return Err(routes::ApiError::too_many_requests("automation key rate limit exceeded"));
+        return Err(routes::ApiError::too_many_requests("too many requests with this automation key: try again later"));
     }
     // A key the database could not be asked about is a 503, never a 401 —
     // automation that rotates or alerts on a 401 would treat a live key as
@@ -3465,7 +3491,7 @@ async fn super_admin_guard(req: Request, next: Next) -> Result<Response, routes:
         routes::ApiError::internal("internal error")
     })?;
     if ctx.tenant_id != db::tenant::TenantId::SYSTEM || !ctx.is_super_admin {
-        return Err(routes::ApiError::forbidden("platform super-admin only")
+        return Err(routes::ApiError::forbidden("only a super-admin of the platform can do this")
             .code(routes::ApiErrorCode::SuperAdminRequired));
     }
     Ok(next.run(req).await)

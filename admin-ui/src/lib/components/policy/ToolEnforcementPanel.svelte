@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
@@ -107,12 +108,12 @@
     saving = false;
     if (!shown.isCurrent(visit)) return;
     if (error) {
-      toast.error('Failed to change the mode', { body: extractError(error) });
+      toast.error(m.tool_policy_mode_failed(), { body: extractError(error) });
       // The select shows the saved mode, not the one that was refused.
       selected = choice;
       return;
     }
-    toast.success(next === 'observe' ? 'Observing — nothing is blocked, asked or rewritten' : 'Mode saved');
+    toast.success(next === 'observe' ? m.tool_policy_mode_observing() : m.tool_policy_mode_saved());
     // The workspace pickers mark an observing profile.
     void profileLists.load('tools');
     await load();
@@ -122,27 +123,32 @@
     thref(slug, auditHref({ badges: 'tool_block_not_applied,modified_not_applied,tool_asked', days: '7' }) /* drilldown-ok: a pointer to the week's not-applied rows, no figure */),
   );
   const where = $derived(
-    'in every workspace that uses this profile' + (profile?.is_default ? ' or a Layered profile following it.' : '.'),
+    profile?.is_default ? m.tool_policy_reach_layered() : m.guardrail_reach_profile(),
   );
-  const confirmMessage = $derived(
-    counts
-      ? `${counts.block} rule${counts.block === 1 ? '' : 's'} will start blocking calls, ${counts.ask} will start asking the user and ${counts.rewrite} will start rewriting calls, ${where}`
-      : `This profile's block, ask and rewrite rules will start acting (they could not be counted), ${where}`,
-  );
+  const confirmMessage = $derived.by(() => {
+    if (!counts) return m.tool_policy_confirm_unknown({ where });
+    const { block, ask, rewrite } = counts;
+    return block === 1 ? m.tool_policy_confirm_one({ ask, rewrite, where }) : m.tool_policy_confirm_other({ block, ask, rewrite, where });
+  });
+  const observingText = $derived.by(() => {
+    if (!counts) return m.tool_policy_observing();
+    const { block, ask, rewrite } = counts;
+    return block === 1 ? m.tool_policy_observing_one({ ask, rewrite }) : m.tool_policy_observing_other({ block, ask, rewrite });
+  });
   // What following the Default means now.
   const followLabel = $derived(
     shown.value?.defaultMode
-      ? `Default (${shown.value.defaultMode === 'enforce' ? 'Block' : 'Observe'})`
-      : 'Follow the Default',
+      ? m.tool_policy_default_mode({ mode: shown.value.defaultMode === 'enforce' ? m.guardrail_mode_block() : m.common_observe() })
+      : m.tool_policy_follow_default(),
   );
 </script>
 
 {#if profile}
   <div class="card p-4 mb-4">
     <label class="block max-w-md">
-      <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">Mode</span>
+      <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">{m.common_mode()}</span>
       <span class="block text-xs text-(--text-secondary) mt-0.5">
-        Observe records what block, ask and rewrite rules would do, without applying them. Switch to Block once you trust what they catch.
+        {m.tool_policy_mode_help()}
       </span>
       <SelectInput
         bind:value={selected}
@@ -153,15 +159,15 @@
         {#if canFollow}
           <option value="follow">{followLabel}</option>
         {/if}
-        <option value="enforce">Block — apply the block, ask and rewrite rules</option>
-        <option value="observe">Observe — record only, change nothing</option>
+        <option value="enforce">{m.tool_policy_option_block()}</option>
+        <option value="observe">{m.tool_policy_option_observe()}</option>
       </SelectInput>
     </label>
     {#if effective === 'observe'}
       <p class="text-xs mt-3 px-3 py-2 rounded-lg bg-(--warning-bg) text-(--warning) border border-(--warning-border)">
-        {#if counts}Observing — {counts.block} rule{counts.block === 1 ? '' : 's'} would block, {counts.ask} would ask and {counts.rewrite} would rewrite.{:else}Observing.{/if}
-        Nothing is blocked, asked or rewritten; each match is recorded as not applied.
-        <a href={caughtHref} class="underline ml-1">See every request recorded as not applied in the organisation in the last 7 days — this policy's and other checks' →</a>
+        {observingText}
+        {m.tool_policy_observing_note()}
+        <a href={caughtHref} class="underline ml-1">{m.tool_policy_observing_link()}</a>
       </p>
     {/if}
   </div>
@@ -169,9 +175,9 @@
 
 <ConfirmDialog
   open={confirmEnforce !== null}
-  title="Start blocking?"
+  title={m.guardrail_confirm_title()}
   message={confirmMessage}
-  confirmLabel="Start blocking"
+  confirmLabel={m.tool_policy_start_blocking()}
   destructive
   onconfirm={() => confirmEnforce && void save(confirmEnforce)}
   oncancel={() => {

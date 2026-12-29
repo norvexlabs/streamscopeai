@@ -233,7 +233,7 @@ pub async fn create_key(
     // The SYSTEM tenant runs no workloads: no gateway keys there, ever (its only
     // key shape is the Operator ak-, minted via /service-accounts).
     if db.tenant_id() == crate::db::tenant::TenantId::SYSTEM {
-        return Err(ApiError::bad_request("the SYSTEM tenant mints no gateway keys")
+        return Err(ApiError::bad_request("gateway keys cannot be created in the SYSTEM tenant")
             .code(ApiErrorCode::ValidationFailed));
     }
     let id = Uuid::new_v4();

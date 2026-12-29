@@ -1,4 +1,6 @@
 import { fail, redirect } from '@sveltejs/kit';
+import { extractError } from '#lib/server-errors.js';
+import { m } from '#lib/paraglide/messages.js';
 import type { Actions, PageServerLoad } from './$types';
 import { checkSetupNeeded } from '#lib/server/tenant-auth.js';
 import { cookiesAreSecure } from '#lib/server/cookie-security.js';
@@ -22,15 +24,15 @@ export const actions: Actions = {
     const confirm = formData.get('confirm')?.toString() || '';
 
     if (!email || !password) {
-      return fail(400, { error: 'Email and password are required', email });
+      return fail(400, { error: m.account_err_email_password(), email });
     }
 
     if (password !== confirm) {
-      return fail(400, { error: 'Passwords do not match', email });
+      return fail(400, { error: m.account_err_mismatch(), email });
     }
 
     if (password.length < 8) {
-      return fail(400, { error: 'Password must be at least 8 characters', email });
+      return fail(400, { error: m.account_err_short(), email });
     }
 
     try {
@@ -45,7 +47,7 @@ export const actions: Actions = {
         if (body.error?.code === 'setup_already_completed') {
           redirect(303, '/login/system');
         }
-        return fail(res.status, { error: body.error?.message || body.error || 'Setup failed', email });
+        return fail(res.status, { error: extractError(body, m.setup_err_failed()), email });
       }
 
       const { token } = await res.json();
@@ -68,7 +70,7 @@ export const actions: Actions = {
       });
     } catch (e) {
       if (e && typeof e === 'object' && 'status' in e) throw e;
-      return fail(500, { error: 'Failed to connect to authentication service', email });
+      return fail(500, { error: m.account_err_unreachable(), email });
     }
 
     redirect(303, '/t/system/');

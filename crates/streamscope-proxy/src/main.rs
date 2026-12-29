@@ -773,10 +773,6 @@ async fn buffered_audit_debug_handler(
     }))
 }
 
-/// Prometheus exposition for the dedicated `METRICS_PORT` listener. The
-/// synchronous counters render from `ProxyStats`; the outbox depth is
-/// async-only (SQLite count) and the cache series are owned by the cache
-/// itself, so both are appended here rather than inside `render_prometheus`.
 /// What the metrics listener reads from: every subsystem that owns series of
 /// its own.
 #[derive(Clone)]
@@ -789,13 +785,18 @@ struct MetricsState {
 
 /// The `METRICS_PORT` listener's router — never merged into [`build_app`].
 fn metrics_router(state: MetricsState) -> Router {
-    Router::new().route("/metrics", get(metrics_handler)).with_state(state)
+    use streamscope_core::metrics::catalog::Page;
+    let page = |page: Page| get(move |axum::extract::State(m): axum::extract::State<MetricsState>| metrics_page(m, page));
+    Router::new()
+        .route(Page::Key.path(), page(Page::Key))
+        .route(Page::Debug.path(), page(Page::Debug))
+        .with_state(state)
 }
 
-async fn metrics_handler(
-    axum::extract::State(m): axum::extract::State<MetricsState>,
-) -> axum::response::Response {
-    let mut buf = streamscope_core::metrics::PromBuf::new();
+/// One page of the exposition. Every subsystem writes all its series, and the
+/// buffer keeps those the catalog puts on `page`.
+async fn metrics_page(m: MetricsState, page: streamscope_core::metrics::catalog::Page) -> axum::response::Response {
+    let mut buf = streamscope_core::metrics::PromBuf::for_page(page);
     m.stats.render_prometheus(&mut buf);
     stats::render_cache_prometheus(&mut buf, &m.app.response_cache.stats());
     stats::render_gate_prometheus(&mut buf, &m.app.dispatch_gate.stats());
@@ -820,9 +821,8 @@ async fn metrics_handler(
             mcp_sessions: mcp.sessions as u64,
             mcp_upstream_sessions: mcp.upstream_sessions as u64,
             mcp_upstream_handshakes: mcp.upstream_handshakes as u64,
-            mcp_upstream_eras: mcp.upstream_eras as u64,
             mcp_upstream_listeners: m.mcp.listeners.len() as u64,
-            mcp_cap_drops: m.mcp.session_map.cap_drops().iter().map(|(map, n)| (map.label(), *n)).collect(),
+            mcp_cap_drops: m.mcp.session_map.cap_drops().iter().map(|(_, n)| n).sum(),
         },
     );
     #[cfg(feature = "alloc-stats")]
@@ -861,8 +861,8 @@ fn render_alloc_prometheus(buf: &mut streamscope_core::metrics::PromBuf) {
     stats::gauge(buf, &c::PROXY_PROCESS_PEAK_RSS_BYTES, peak_rss);
 }
 
-/// The audit outbox's series: what it holds against its cap and what the cap
-/// evicted. A figure the store cannot read is left out, never rendered as a 0
+/// The audit outbox's series: what it holds against its cap, how old the oldest
+/// of it is, and the records lost before or in it. A figure the store cannot read is left out, never rendered as a 0
 /// it did not read.
 async fn render_outbox_prometheus(buf: &mut streamscope_core::metrics::PromBuf, outbox: &outbox_v2::OutboxV2) {
     use streamscope_core::metrics::catalog as c;
@@ -876,9 +876,14 @@ async fn render_outbox_prometheus(buf: &mut streamscope_core::metrics::PromBuf, 
         Ok(n) => buf.sample_u64(c::PROXY_OUTBOX_BYTES.name, &[], n),
         Err(e) => tracing::debug!("metrics: outbox size failed: {e}"),
     }
+    buf.family(&c::PROXY_OUTBOX_OLDEST_RECORD_AGE_SECONDS);
+    match outbox.oldest_age_secs().await {
+        Ok(n) => buf.sample_u64(c::PROXY_OUTBOX_OLDEST_RECORD_AGE_SECONDS.name, &[], n),
+        Err(e) => tracing::debug!("metrics: outbox age failed: {e}"),
+    }
     stats::gauge(buf, &c::PROXY_OUTBOX_MAX_BYTES, proxy_settings().edge_outbox_max_mb.saturating_mul(1024 * 1024));
-    buf.family(&c::PROXY_OUTBOX_EVICTED_RECORDS_TOTAL);
-    buf.sample_u64(c::PROXY_OUTBOX_EVICTED_RECORDS_TOTAL.name, &[], outbox.evicted_total());
+    let lost = [streamscope_core::audit::dropped_records(), outbox.evicted_total()];
+    stats::labelled_values(buf, &c::PROXY_AUDIT_RECORDS_LOST_TOTAL, "cause", &c::AUDIT_LOST_CAUSES, &lost);
 }
 
 /// Allocator endpoint: GET /debug/alloc → the resident set (now and peak);

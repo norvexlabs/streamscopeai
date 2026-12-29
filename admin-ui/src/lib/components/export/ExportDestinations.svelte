@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   /** The products an organisation sends its sessions to. */
   import FormError from '#lib/components/forms/FormError.svelte';
   import { onMount } from 'svelte';
@@ -56,7 +57,7 @@
   async function save() {
     const parsed = parseHeaders(draft.headers);
     if ('bad' in parsed) {
-      formError = `“${parsed.bad}” is not a header: write Name: value`;
+      formError = m.export_bad_header({ line: parsed.bad });
       return;
     }
     // Nothing typed keeps the stored headers, unless they are to go.
@@ -75,7 +76,7 @@
     }
     form.markClean();
     editing.open = false;
-    toast.success('Product saved');
+    toast.success(m.export_product_saved());
     await load();
   }
 
@@ -86,8 +87,13 @@
       ? await adminApi.POST('/api/v1/admin/export/destinations/{id}/actions/test', { params })
       : await adminApi.POST('/api/v1/admin/export/destinations/{id}/actions/retry-failed', { params });
     busy = null;
-    if (error) toast.error(what === 'test' ? `${d.name} did not take the test` : 'Failed to retry', { body: extractError(error) });
-    else toast.success(what === 'test' ? `${d.name} answered` : (data?.message ?? 'Waiting again'));
+    if (error) toast.error(what === 'test' ? m.export_test_refused({ name: d.name }) : m.export_retry_failed_error(), { body: extractError(error) });
+    else if (what === 'test') toast.success(m.export_test_answered({ name: d.name }));
+    else {
+      const count = data?.impact?.deliveries_retried ?? 0;
+      if (count === 0) toast.info(m.export_waiting_again_none());
+      else toast.success(count === 1 ? m.export_waiting_again_one() : m.export_waiting_again_other({ count }));
+    }
     await load();
   }
 
@@ -96,14 +102,14 @@
     confirmDelete = null;
     if (!d) return;
     const { error } = await adminApi.DELETE('/api/v1/admin/export/destinations/{id}', { params: { path: { id: d.id } } });
-    if (error) toast.error('Failed to delete', { body: extractError(error) });
-    else toast.success(`Deleted ${d.name}`);
+    if (error) toast.error(m.common_delete_failed(), { body: extractError(error) });
+    else toast.success(m.export_deleted_named({ name: d.name }));
     await load();
   }
 </script>
 
 <div class="flex justify-end mb-4">
-  <button onclick={() => open(null)} class="btn-primary px-3 py-1.5 text-xs">+ Add product</button>
+  <button onclick={() => open(null)} class="btn-primary px-3 py-1.5 text-xs">{m.export_add_product_plus()}</button>
 </div>
 
 <div class="rounded-lg border border-(--border) bg-(--bg-card) overflow-hidden">
@@ -112,7 +118,7 @@
   {:else if loadError}
     <FormError message={loadError} class="mx-4 my-3" />
   {:else if list.length === 0}
-    <EmptyState title="No product" body="Add the product your sessions should be sent to." />
+    <EmptyState title={m.export_products_empty()} body={m.export_products_empty_body()} />
   {:else}
     <div class="divide-y divide-(--border)">
       {#each list as d (d.id)}
@@ -120,21 +126,21 @@
           <div class="min-w-0">
             <div class="flex items-center gap-2">
               <span class="text-sm font-medium text-(--text-primary) truncate">{d.name}</span>
-              {#if !d.enabled}<span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--bg-primary) text-(--text-secondary) border border-(--border)">off</span>{/if}
-              {#if d.accepts_events}<span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--info-bg) text-(--info-text) border border-(--info-border)">security events</span>{/if}
+              {#if !d.enabled}<span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--bg-primary) text-(--text-secondary) border border-(--border)">{m.export_product_off()}</span>{/if}
+              {#if d.accepts_events}<span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--info-bg) text-(--info-text) border border-(--info-border)">{m.export_product_events()}</span>{/if}
             </div>
             <p class="text-xs text-(--text-secondary) font-mono truncate">{d.url}</p>
             {#if d.last_error}
               <p class="text-xs text-(--error)">{d.last_error} ({formatTimeAgo(d.last_error_at)})</p>
             {:else if d.last_success_at}
-              <p class="text-xs text-(--text-tertiary)">answered {formatTimeAgo(d.last_success_at)}</p>
+              <p class="text-xs text-(--text-tertiary)">{m.export_product_answered({ when: formatTimeAgo(d.last_success_at) })}</p>
             {/if}
           </div>
           <div class="flex items-center gap-3 shrink-0 text-xs">
-            <button onclick={() => act(d, 'test')} disabled={busy !== null} class="text-(--accent) hover:underline disabled:opacity-50">{busy === d.id ? 'Working…' : 'Test'}</button>
-            <button onclick={() => act(d, 'retry')} disabled={busy !== null} class="text-(--text-secondary) hover:text-(--text-primary) hover:underline disabled:opacity-50">Retry failed</button>
-            <button onclick={() => open(d)} class="text-(--accent) hover:underline">Edit</button>
-            <button onclick={() => (confirmDelete = d)} class="text-(--error) hover:underline">Delete</button>
+            <button onclick={() => act(d, 'test')} disabled={busy !== null} class="text-(--accent) hover:underline disabled:opacity-50">{busy === d.id ? m.export_working() : m.common_test()}</button>
+            <button onclick={() => act(d, 'retry')} disabled={busy !== null} class="text-(--text-secondary) hover:text-(--text-primary) hover:underline disabled:opacity-50">{m.export_retry_failed()}</button>
+            <button onclick={() => open(d)} class="text-(--accent) hover:underline">{m.common_edit()}</button>
+            <button onclick={() => (confirmDelete = d)} class="text-(--error) hover:underline">{m.common_delete()}</button>
           </div>
         </div>
       {/each}
@@ -144,46 +150,47 @@
 
 <FormModal
   open={editing.open}
-  title={editing.id ? 'Edit product' : 'New product'}
+  title={editing.id ? m.export_product_edit() : m.export_product_new()}
   {form}
   {saving}
   error={formError}
-  saveLabel={editing.id ? 'Save changes' : 'Add product'}
+  saveLabel={editing.id ? m.common_save_changes() : m.export_add_product()}
   saveDisabled={!draft.name.trim() || !draft.url.trim()}
-  saveDisabledHint="A product needs a name and an address"
+  saveDisabledHint={m.export_product_hint()}
   onclose={close}
   onsave={save}
 >
   <div class="space-y-4">
-    <FormField label="Name" for="export-name">
+    <FormField label={m.common_name()} for="export-name">
       <TextInput id="export-name" bind:value={draft.name} oninput={form.markDirty} placeholder="Phoenix" />
     </FormField>
-    <FormField label="Address" for="export-url" help="The OTLP address without /v1/traces. A private address must be allowed by the platform administrator under Settings → Egress → Session export.">
+    <FormField label={m.common_address()} for="export-url" help={m.export_address_help()}>
       <TextInput id="export-url" bind:value={draft.url} oninput={form.markDirty} mono placeholder="https://phoenix.example.com" />
     </FormField>
     <FormField
-      label="Headers"
+      label={m.common_headers()}
       for="export-headers"
       help={editing.stored.length > 0
-        ? `Stored: ${editing.stored.join(', ')}. The values are never shown. What you write here replaces them all; leave it empty to keep them.`
-        : 'One per line, usually an API key. Stored encrypted and never shown again.'}
+        ? m.export_headers_stored({ names: editing.stored.join(', ') })
+        : m.export_headers_help()}
     >
+      <!-- i18n-ok: an HTTP header -->
       <TextArea id="export-headers" bind:value={draft.headers} oninput={form.markDirty} mono rows={3} placeholder="Authorization: Bearer …" />
     </FormField>
     {#if editing.stored.length > 0 && !draft.headers.trim()}
-      <ToggleSetting label="Remove the stored headers" bind:value={draft.clear} onValueChange={form.markDirty} />
+      <ToggleSetting label={m.export_headers_remove()} bind:value={draft.clear} onValueChange={form.markDirty} />
     {/if}
-    <ToggleSetting label="Takes security events" description="An OpenTelemetry Collector does. Phoenix does not."
+    <ToggleSetting label={m.export_takes_events()} description={m.export_takes_events_help()}
       bind:value={draft.events} onValueChange={form.markDirty} />
-    <ToggleSetting label="On" description="Off: nothing is sent, and what is waiting is marked failed." bind:value={draft.enabled} onValueChange={form.markDirty} />
+    <ToggleSetting label={m.common_on()} description={m.export_on_help()} bind:value={draft.enabled} onValueChange={form.markDirty} />
   </div>
 </FormModal>
 
 <ConfirmDialog
   open={confirmDelete !== null}
-  title="Delete product"
-  message={confirmDelete ? `Delete “${confirmDelete.name}”? The rules that send to it go with it. What it already received stays there.` : ''}
-  confirmLabel="Delete"
+  title={m.export_product_delete()}
+  message={confirmDelete ? m.export_product_delete_body({ name: confirmDelete.name }) : ''}
+  confirmLabel={m.common_delete()}
   destructive
   onconfirm={remove}
   oncancel={() => (confirmDelete = null)}

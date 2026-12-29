@@ -5,6 +5,7 @@
 // (the preview action), never decided here.
 
 import type { components } from '#lib/generated/api-types.js';
+import { m } from '#lib/paraglide/messages.js';
 
 export type PresetParameter = components['schemas']['PresetParameter'];
 type FieldKind = components['schemas']['FieldKind'];
@@ -88,18 +89,18 @@ function parseValue(path: string, kind: FieldKind, text: string): { value: unkno
   switch (kind.type) {
     case 'number': {
       const n = Number(t);
-      return Number.isFinite(n) ? { value: n } : { error: `${path} must be a number` };
+      return Number.isFinite(n) ? { value: n } : { error: m.llm_preset_err_number({ field: path }) };
     }
     case 'integer': {
       const n = Number(t);
-      return Number.isInteger(n) ? { value: n } : { error: `${path} must be a whole number` };
+      return Number.isInteger(n) ? { value: n } : { error: m.llm_preset_err_integer({ field: path }) };
     }
     case 'boolean':
-      return t === 'true' ? { value: true } : t === 'false' ? { value: false } : { error: `${path} must be true or false` };
+      return t === 'true' ? { value: true } : t === 'false' ? { value: false } : { error: m.llm_preset_err_boolean({ field: path }) };
     case 'choice':
       return { value: t };
   }
-  return { error: `${path} has a kind this console does not know` };
+  return { error: m.llm_preset_err_kind({ field: path }) };
 }
 
 /**
@@ -116,7 +117,7 @@ export function settingsFromDraft(
   for (const p of params) {
     for (const f of p.fields) {
       if (getPath(extras, f.path) !== undefined) {
-        return { error: `${f.path} is a field of "${p.knob}": set it in its row, not in Advanced` };
+        return { error: m.llm_preset_err_twice({ field: f.path, knob: p.knob }) };
       }
       const text = values[f.path] ?? '';
       if (text.trim() === '') continue;

@@ -351,7 +351,7 @@ fn map_host_refusal(path: &str, status: StatusCode, body: &[u8]) -> ApiError {
             ApiError::bad_request(r).code(ApiErrorCode::ApplianceRequestInvalid)
         }),
         // Not a credential's refusal: no `auth_error` type.
-        StatusCode::FORBIDDEN => ("the appliance keeps this action for its operator, over SSH", |r| ApiError {
+        StatusCode::FORBIDDEN => ("only the operator of the appliance can do this, over SSH", |r| ApiError {
             status: StatusCode::FORBIDDEN,
             message: r,
             error_type: "invalid_request",

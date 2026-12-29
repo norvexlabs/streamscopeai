@@ -2,6 +2,7 @@
  * What the console says and does per profile kind — one entry per kind, so a
  * kind added to `ProfileListKind` without its entry does not compile.
  */
+import { m } from '#lib/paraglide/messages.js';
 import type { ProfileListKind } from '#lib/scope.svelte.js';
 
 export type ProfileKindInfo = {
@@ -9,9 +10,11 @@ export type ProfileKindInfo = {
 	root: string;
 	/** The feature's name in the console. */
 	label: string;
-	/** What one profile is called ("tool profile"). */
+	/** What one profile is called ("tool profile"), and several of them. */
 	noun: string;
-	/** What a profile gives a workspace of its own ("tool policy"). */
+	nouns: string;
+	/** What a profile gives a workspace of its own ("tool policy"). In French the
+	 *  text carries its possessive: the gender is the word's. */
 	distinct: string;
 	/** What a workspace turned Off runs ("no tool policy"); unused where the
 	 *  kind has no Off (`standaloneOnly`). */
@@ -25,7 +28,7 @@ export type ProfileKindInfo = {
 	/** The "blank" start; `null` where it reads by the mode chosen. */
 	blankOption: string | null;
 	/** What a profile's content count counts; `null` for a kind with none. */
-	count: { one: string; many: string; title: string } | null;
+	count: { text: (n: number) => string; title: string } | null;
 	/** A Layered profile's count is its own additions, on top of the Default. */
 	countsOwnAdditions: boolean;
 	/** Every profile is an independent copy: no Layered, no Blank, no Off —
@@ -33,102 +36,111 @@ export type ProfileKindInfo = {
 	standaloneOnly: boolean;
 };
 
+const items = (n: number) => (n === 1 ? m.profile_count_item_one() : m.profile_count_item_other({ count: n }));
+
 export const PROFILE_KINDS: Record<ProfileListKind, ProfileKindInfo> = {
 	tools: {
 		root: '/policy',
-		label: 'Tool policy',
-		noun: 'tool profile',
-		distinct: 'tool policy',
-		offRuns: 'no tool policy',
-		openHint: 'Open a profile to edit its rules.',
-		placeholder: 'Engineering-strict',
-		seedOption: 'Seed — built-in defaults',
+		get label() { return m.profile_tools_label(); },
+		get noun() { return m.profile_tools_noun(); },
+		get nouns() { return m.profile_tools_nouns(); },
+		get distinct() { return m.profile_tools_distinct(); },
+		get offRuns() { return m.profile_tools_off(); },
+		get openHint() { return m.profile_tools_open(); },
+		get placeholder() { return m.profile_tools_placeholder(); },
+		get seedOption() { return m.profile_seed_builtin(); },
 		blankOption: null,
-		count: { one: 'item', many: 'items', title: 'Items in this profile' },
+		count: { text: items, get title() { return m.profile_items_title(); } },
 		countsOwnAdditions: true,
 		standaloneOnly: false,
 	},
 	guardrail: {
 		root: '/guardrail',
-		label: 'Guardrail',
-		noun: 'guardrail profile',
-		distinct: 'set of detectors',
-		offRuns: 'no guardrail',
-		openHint: 'Open a profile to choose the detectors of each text. You make detectors under Definitions.',
-		placeholder: 'Strict',
-		seedOption: 'Seed — the built-in detectors',
-		blankOption: 'Blank — no choice of its own',
+		get label() { return m.profile_guardrail_label(); },
+		get noun() { return m.profile_guardrail_noun(); },
+		get nouns() { return m.profile_guardrail_nouns(); },
+		get distinct() { return m.profile_guardrail_distinct(); },
+		get offRuns() { return m.profile_guardrail_off(); },
+		get openHint() { return m.profile_guardrail_open(); },
+		get placeholder() { return m.profile_guardrail_placeholder(); },
+		get seedOption() { return m.profile_seed_guardrail(); },
+		get blankOption() { return m.profile_blank_guardrail(); },
 		count: null,
 		countsOwnAdditions: false,
 		standaloneOnly: false,
 	},
 	transform: {
 		root: '/transforms',
-		label: 'Transforms',
-		noun: 'transform profile',
-		distinct: 'set of transforms',
-		offRuns: 'no transforms',
-		openHint: 'Open a profile to edit its programs.',
-		placeholder: 'Redaction-heavy',
-		seedOption: 'Seed — built-in defaults',
+		get label() { return m.common_transforms(); },
+		get noun() { return m.profile_transform_noun(); },
+		get nouns() { return m.profile_transform_nouns(); },
+		get distinct() { return m.profile_transform_distinct(); },
+		get offRuns() { return m.profile_transform_off(); },
+		get openHint() { return m.profile_transform_open(); },
+		get placeholder() { return m.profile_transform_placeholder(); },
+		get seedOption() { return m.profile_seed_builtin(); },
 		blankOption: null,
-		count: { one: 'item', many: 'items', title: 'Items in this profile' },
+		count: { text: items, get title() { return m.profile_items_title(); } },
 		countsOwnAdditions: true,
 		standaloneOnly: false,
 	},
 	expert: {
 		root: '/experts',
-		label: 'Experts',
-		noun: 'expert profile',
-		distinct: 'set of experts',
-		offRuns: 'no expert',
-		openHint: 'Open a profile to choose its experts.',
-		placeholder: 'Security-only',
-		seedOption: 'Seed — all experts',
-		blankOption: 'Blank — no experts',
-		count: { one: 'expert', many: 'experts', title: 'Experts enabled on this profile' },
+		get label() { return m.common_experts(); },
+		get noun() { return m.profile_expert_noun(); },
+		get nouns() { return m.profile_expert_nouns(); },
+		get distinct() { return m.profile_expert_distinct(); },
+		get offRuns() { return m.profile_expert_off(); },
+		get openHint() { return m.profile_expert_open(); },
+		get placeholder() { return m.profile_expert_placeholder(); },
+		get seedOption() { return m.profile_seed_expert(); },
+		get blankOption() { return m.profile_blank_expert(); },
+		count: { text: (n) => (n === 1 ? m.profile_count_expert_one() : m.profile_count_expert_other({ count: n })), get title() { return m.profile_experts_title(); } },
 		countsOwnAdditions: false,
 		standaloneOnly: false,
 	},
 	client_access: {
 		root: '/client-access',
-		label: 'Portal & clients',
-		noun: 'Portal & clients profile',
-		distinct: 'set of clients and sandbox rules',
+		get label() { return m.profile_clients_label(); },
+		get noun() { return m.profile_clients_noun(); },
+		get nouns() { return m.profile_clients_nouns(); },
+		get distinct() { return m.profile_clients_distinct(); },
 		offRuns: '',
-		openHint: 'Open a profile to choose its clients, its sandbox and what it hides in the portal.',
-		placeholder: 'Finance',
-		seedOption: 'Every client, no sandbox destination',
+		get openHint() { return m.profile_clients_open(); },
+		get placeholder() { return m.profile_finance_placeholder(); },
+		get seedOption() { return m.profile_seed_clients(); },
 		blankOption: null,
-		count: { one: 'client', many: 'clients', title: 'Clients offered by this profile' },
+		count: { text: (n) => (n === 1 ? m.profile_count_client_one() : m.profile_count_client_other({ count: n })), get title() { return m.profile_clients_title(); } },
 		countsOwnAdditions: false,
 		standaloneOnly: true,
 	},
 	export: {
 		root: '/export',
-		label: 'Session export',
-		noun: 'export profile',
-		distinct: 'set of export rules',
-		offRuns: 'no export',
-		openHint: 'Open a profile to choose what it sends and where.',
-		placeholder: 'Quality triage',
-		seedOption: 'Seed — sends nothing',
-		blankOption: 'Blank — sends nothing',
-		count: { one: 'rule', many: 'rules', title: 'Rules of this profile' },
+		get label() { return m.profile_export_label(); },
+		get noun() { return m.profile_export_noun(); },
+		get nouns() { return m.profile_export_nouns(); },
+		get distinct() { return m.profile_export_distinct(); },
+		get offRuns() { return m.profile_export_off(); },
+		get openHint() { return m.profile_export_open(); },
+		get placeholder() { return m.profile_export_placeholder(); },
+		get seedOption() { return m.profile_seed_export(); },
+		get blankOption() { return m.profile_blank_export(); },
+		count: { text: (n) => (n === 1 ? m.profile_count_rule_one() : m.profile_count_rule_other({ count: n })), get title() { return m.profile_rules_title(); } },
 		countsOwnAdditions: true,
 		standaloneOnly: false,
 	},
 	skills_mcp: {
 		root: '/skills',
-		label: 'Skills & local MCP',
-		noun: 'skills & local MCP profile',
-		distinct: 'set of approved skills and local MCP servers',
+		get label() { return m.profile_skills_label(); },
+		get noun() { return m.profile_skills_noun(); },
+		get nouns() { return m.profile_skills_nouns(); },
+		get distinct() { return m.profile_skills_distinct(); },
 		offRuns: '',
-		openHint: 'Open a profile to choose what it approves, and what happens with the rest.',
-		placeholder: 'Finance',
-		seedOption: 'Nothing approved, both modes Guided',
+		get openHint() { return m.profile_skills_open(); },
+		get placeholder() { return m.profile_finance_placeholder(); },
+		get seedOption() { return m.profile_seed_skills(); },
 		blankOption: null,
-		count: { one: 'approved', many: 'approved', title: 'Skills and local MCP servers this profile approves' },
+		count: { text: (n) => (n === 1 ? m.profile_count_approved_one() : m.profile_count_approved_other({ count: n })), get title() { return m.profile_skills_title(); } },
 		countsOwnAdditions: false,
 		standaloneOnly: true,
 	},
@@ -142,7 +154,7 @@ export function profileCount(
 	if (!info.count) return null;
 	const n = profile.rule_count;
 	if (info.countsOwnAdditions && !profile.is_default && !profile.standalone) {
-		return { text: `+${n} of its own`, title: 'Its own items (on top of the Default)' };
+		return { text: m.profile_count_own({ count: n }), title: m.profile_count_own_title() };
 	}
-	return { text: `${n} ${n === 1 ? info.count.one : info.count.many}`, title: info.count.title };
+	return { text: info.count.text(n), title: info.count.title };
 }

@@ -24,8 +24,8 @@
   type Access = components['schemas']['PortalAccess'];
 
   let { ask, workspaceId, onclose, onsent }: {
-    /** What the form opens on; `null`: closed. */
-    ask: { kind: AskChoice } | null;
+    /** What the form opens on, and which one of that kind; `null`: closed. */
+    ask: { kind: AskChoice; name?: string } | null;
     workspaceId: string;
     onclose: () => void;
     onsent?: () => void;
@@ -83,14 +83,14 @@
       clear();
       reason = '';
       form.markClean();
-      if (opened) void read(ws);
+      if (opened) void read(ws, opened.name);
     });
   });
 
   // What can be picked, read at each opening. Where it cannot be read, the
   // name is typed.
   let reads = 0;
-  async function read(ws: string) {
+  async function read(ws: string, wanted?: string) {
     const mine = ++reads;
     access = null;
     reading = true;
@@ -98,6 +98,8 @@
     if (mine !== reads) return;
     reading = false;
     access = data ?? null;
+    const at = wanted === undefined ? -1 : list.findIndex((item) => item.name === wanted);
+    if (at >= 0) picked = String(at);
   }
 
   const listed = $derived(kind === 'model' || kind === 'mcp_server' || kind === 'client' ? LISTED[kind] : null);

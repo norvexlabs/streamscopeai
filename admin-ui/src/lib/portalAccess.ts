@@ -1,6 +1,6 @@
 /** What the portal says of an access request, in the reader's language. */
 import type { components } from '#lib/generated/api-types.js';
-import { formatAmount } from '#lib/formatters.js';
+import { formatAmount, formatNumber } from '#lib/formatters.js';
 import { m } from '#lib/paraglide/messages.js';
 
 type Content = components['schemas']['AccessRequestContent'];
@@ -30,7 +30,7 @@ export const isBudget = (metric: LimitMetric): boolean => metric === 'daily_budg
 
 /** An amount of `metric`: money for a budget, else a plain number. */
 export function limitAmount(metric: LimitMetric, amount: number, currency: string): string {
-  return isBudget(metric) ? formatAmount(amount, currency) : amount.toLocaleString();
+  return isBudget(metric) ? formatAmount(amount, currency) : formatNumber(amount);
 }
 
 /** What was asked for, on one line. */

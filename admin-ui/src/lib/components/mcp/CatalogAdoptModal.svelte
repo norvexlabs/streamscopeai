@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
@@ -144,15 +146,15 @@
     if (err) {
       error = extractError(
         err,
-        'Automatic registration failed — enter the Client ID and Secret manually.',
+        m.mcp_upstream_register_failed(),
       );
       return;
     }
     oauthClientId = data?.client_id ?? '';
     oauthClientSecret = data?.client_secret ?? '';
     registerMsg = data?.client_secret
-      ? 'Registered an OAuth client and filled the fields below.'
-      : 'Registered a public OAuth client (no secret) and filled the field below.';
+      ? m.mcp_adopt_registered()
+      : m.mcp_adopt_registered_public();
   }
 
   async function adopt() {
@@ -161,13 +163,12 @@
     const values = { ...plain, ...secretValues };
     const missing = missingAdminValues(inputs, fillers, (id) => (values[id] ?? '') !== '');
     if (missing.length > 0) {
-      error = `Enter a value for ${missing.join(', ')} — it is filled by the administrator and required.`;
+      error = m.mcp_value_missing({ names: missing.join(', ') });
       return;
     }
     if (oauthClientRequired && (!oauthClientId.trim() || !oauthClientSecret.trim())) {
       error =
-        'Granting this per-user-OAuth server to a workspace needs its OAuth client ID and secret. ' +
-        'Add them, or clear the workspace selection and configure the client first.';
+        m.mcp_adopt_client_required();
       return;
     }
     submitting = true;
@@ -196,7 +197,7 @@
     // When a per_user_oauth server was adopted without its client, send the
     // operator straight to the upstream's OAuth form to finish setup.
     const needsOauthConfig = isOauth && !(oauthClientId.trim() && oauthClientSecret.trim());
-    toast.success('Server adopted', `Endpoint /mcp/${data?.slug} is ready`);
+    toast.success(m.mcp_adopt_done(), m.mcp_adopt_done_body({ path: `/mcp/${data?.slug}` }));
     onadopted({
       slug: data?.slug ?? slug,
       upstreamId: data?.upstream_id ?? null,
@@ -208,28 +209,27 @@
 
 <Modal
   open={entry !== null}
-  title={`Adopt ${entry ? displayName(entry.server_json) : ''}`}
+  title={m.mcp_adopt_title({ name: entry ? displayName(entry.server_json) : '' })}
   onclose={onclose}
   maxWidth="max-w-xl"
 >
   {#if entry}
     <div class="space-y-4 text-sm">
       <p class="text-(--text-secondary)">
-        This creates an upstream server, an endpoint at <code class="text-(--text-primary)">/mcp/{slug || 'slug'}</code>,
-        and the route connecting them. You can edit everything afterward.
+        <RichText text={m.mcp_adopt_help({ slug: slug || 'slug' })} codeClass="text-(--text-primary)" />
       </p>
 
       <label class="block space-y-1">
-        <span class="block text-xs uppercase tracking-wide text-(--text-secondary)">Endpoint slug</span>
+        <span class="block text-xs uppercase tracking-wide text-(--text-secondary)">{m.mcp_adopt_slug()}</span>
         <TextInput bind:value={slug} mono spellcheck="false" />
       </label>
 
       {#if remotes.length > 1}
         <label class="block space-y-1">
-          <span class="block text-xs uppercase tracking-wide text-(--text-secondary)">Endpoint</span>
+          <span class="block text-xs uppercase tracking-wide text-(--text-secondary)">{m.mcp_endpoint()}</span>
           <SelectInput value={remoteIndex} onchange={(e) => pickRemote(Number(e.currentTarget.value))} data-testid="adopt-remote">
             {#each remotes as r, i (i)}
-              <option value={i}>{r.url} ({r.type === 'sse' ? 'HTTP+SSE' : 'Streamable HTTP'})</option>
+              <option value={i}>{r.url} ({r.type === 'sse' ? 'HTTP+SSE' : 'Streamable HTTP' /* i18n-ok: the name of a transport */})</option>
             {/each}
           </SelectInput>
         </label>
@@ -251,26 +251,26 @@
               {/if}
             </label>
           {/each}
-          <p class="text-xs text-(--text-secondary)">Requests go to <code class="font-mono break-all">{finishedUrl}</code></p>
+          <p class="text-xs text-(--text-secondary)">{m.mcp_requests_go_to()} <code class="font-mono break-all">{finishedUrl}</code></p>
         </div>
       {:else}
-        <p class="text-xs text-(--text-secondary)">Requests go to <code class="font-mono break-all">{finishedUrl}</code></p>
+        <p class="text-xs text-(--text-secondary)">{m.mcp_requests_go_to()} <code class="font-mono break-all">{finishedUrl}</code></p>
       {/if}
 
       <label class="block space-y-1">
-        <span class="block text-xs uppercase tracking-wide text-(--text-secondary)">User sign-in</span>
+        <span class="block text-xs uppercase tracking-wide text-(--text-secondary)">{m.mcp_sign_in()}</span>
         <SelectInput bind:value={authMode} data-testid="adopt-auth-mode">
-          <option value="headers">None (headers only)</option>
-          <option value="per_user_oauth">Per-user OAuth{hints ? ' (recommended for this server)' : ''}</option>
+          <option value="headers">{m.mcp_sign_in_none()}</option>
+          <option value="per_user_oauth">{hints ? m.mcp_adopt_oauth_recommended() : m.mcp_sign_in_oauth()}</option>
         </SelectInput>
         {#if isOauth && !hints}
-          <span class="text-xs text-(--text-secondary)">This entry carries no OAuth endpoints — the gateway discovers them from the server.</span>
+          <span class="text-xs text-(--text-secondary)">{m.mcp_adopt_no_hints()}</span>
         {/if}
       </label>
 
       {#if headers.length > 0}
         <div class="space-y-2 rounded-lg border border-(--border) p-3" data-testid="adopt-fillers">
-          <span class="block text-xs uppercase tracking-wide text-(--text-secondary)">Who fills each header</span>
+          <span class="block text-xs uppercase tracking-wide text-(--text-secondary)">{m.mcp_adopt_fillers()}</span>
           {#each headers as h (h.header)}
             {const d = $derived(inputs.find((x) => x.id === h.ids[0]))}
             <label class="block space-y-1">
@@ -292,12 +292,11 @@
             </label>
           {/each}
           <p class="text-xs text-(--text-secondary)">
-            Keep URLs and host names with the administrator: a value a user fills is sent wherever it points.
+            {m.mcp_adopt_fillers_help()}
           </p>
           {#if isOauth && authorizationDeclared}
             <p class="text-xs text-(--warning-text)" data-testid="oauth-authorization-conflict">
-              This endpoint declares an Authorization header, which per-user OAuth uses for each user's token —
-              choose "None (headers only)" or another endpoint.
+              {m.mcp_adopt_authorization()}
             </p>
           {/if}
         </div>
@@ -308,14 +307,11 @@
       {#if isOauth}
         <div class="space-y-3 rounded-lg border border-(--border) p-3">
           <p class="text-xs text-(--text-secondary)">
-            This server uses per-user OAuth. The Client ID/Secret is a single OAuth app you register
-            once with the provider — it identifies the gateway, not any user; each portal user then
-            links their own account.
+            {m.mcp_adopt_oauth_help()}
             {#if oauthClientRequired}
-              <span class="text-(--warning-text)">Required to grant the endpoint to a workspace.</span>
+              <span class="text-(--warning-text)">{m.mcp_adopt_client_needed()}</span>
             {:else}
-              Optional now — you can add it later on the upstream server (but the endpoint can't be
-              granted to a workspace until you do).
+              {m.mcp_adopt_client_later()}
             {/if}
           </p>
           <div class="flex items-center gap-2">
@@ -326,10 +322,10 @@
               onclick={registerClient}
               disabled={registering}
             >
-              {registering ? 'Registering…' : 'Register client automatically'}
+              {registering ? m.mcp_registering() : m.mcp_register_auto()}
             </button>
             <span class="text-xs text-(--text-secondary)">
-              For providers that support DCR. GitHub and others need a manual app.
+              {m.mcp_adopt_register_help()}
             </span>
           </div>
           {#if registerMsg}
@@ -347,13 +343,13 @@
             homepage={oauthHomepage} />
           <label class="block space-y-1">
             <span class="block text-xs uppercase tracking-wide text-(--text-secondary)">
-              OAuth client ID{#if oauthClientRequired} <span class="text-(--warning-text)">*</span>{/if}
+              {m.mcp_adopt_client_id()}{#if oauthClientRequired} <span class="text-(--warning-text)">*</span>{/if}
             </span>
             <TextInput bind:value={oauthClientId} autocomplete="off" />
           </label>
           <label class="block space-y-1">
             <span class="block text-xs uppercase tracking-wide text-(--text-secondary)">
-              OAuth client secret{#if oauthClientRequired} <span class="text-(--warning-text)">*</span>{/if}
+              {m.mcp_adopt_client_secret()}{#if oauthClientRequired} <span class="text-(--warning-text)">*</span>{/if}
             </span>
             <TextInput bind:value={oauthClientSecret} type="password" autocomplete="off" />
           </label>
@@ -362,7 +358,7 @@
 
       <WorkspaceGrantChecklist
         bind:selected={selectedWorkspaces}
-        note="Workspace members can use the endpoint once granted. Skip to grant later." />
+        note={m.mcp_adopt_grant_note()} />
 
       <FormError message={error} />
     </div>
@@ -375,7 +371,7 @@
       onclick={onclose}
       disabled={submitting}
     >
-      Cancel
+      {m.common_cancel()}
     </button>
     <button
       type="button"
@@ -384,7 +380,7 @@
       data-testid="adopt-submit"
       disabled={submitting}
     >
-      {submitting ? 'Adopting…' : 'Adopt server'}
+      {submitting ? m.mcp_adopting() : m.mcp_adopt_submit()}
     </button>
   {/snippet}
 </Modal>

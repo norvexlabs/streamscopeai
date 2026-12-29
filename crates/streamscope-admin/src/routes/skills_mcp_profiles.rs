@@ -220,7 +220,7 @@ pub async fn approved_files(
     .await
     .map_err(failed("failed to load the skill"))?;
     let (name, archive) =
-        found.ok_or_else(|| ApiError::not_found("your workspace approves no such skill", ApiErrorCode::SkillNotFound))?;
+        found.ok_or_else(|| ApiError::not_found("this skill is not approved in your workspace", ApiErrorCode::SkillNotFound))?;
     let archive = base64::engine::general_purpose::STANDARD.encode(archive);
     Ok(Json(ApprovedSkillFiles { name, hash: q.hash, archive }))
 }

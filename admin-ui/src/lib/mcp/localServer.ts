@@ -7,6 +7,7 @@
  * A local server runs on each developer's machine; the console only stores
  * the command line that client provisioning writes into their client config.
  */
+import { m } from '#lib/paraglide/messages.js';
 import type { components } from '../generated/api-types';
 
 export type LocalLaunch = components['schemas']['LocalLaunch'];
@@ -126,22 +127,22 @@ export function sameLaunch(a: LocalLaunch, b: LocalLaunch): boolean {
 /** Why a slug is refused, or null. An empty slug is the caller's to allow. */
 export function slugProblem(slug: string): string | null {
   if (SLUG_PATTERN.test(slug)) return null;
-  return 'The slug is 1 to 31 characters, starts with a letter, and holds only a–z, 0–9 and "-".';
+  return m.skills_launch_slug();
 }
 
 /** The first rule a command line breaks, or null. */
 export function launchProblem(launch: LocalLaunch): string | null {
-  if (launch.command === '') return 'Enter the command that starts the server.';
+  if (launch.command === '') return m.skills_launch_command();
   const env = launch.env ?? [];
-  if ((launch.args ?? []).length > MAX_ARGS) return `A command line holds at most ${MAX_ARGS} arguments.`;
-  if (env.length > MAX_ENV) return `A command line holds at most ${MAX_ENV} environment variables.`;
+  if ((launch.args ?? []).length > MAX_ARGS) return m.skills_launch_args({ max: MAX_ARGS });
+  if (env.length > MAX_ENV) return m.skills_launch_env({ max: MAX_ENV });
   const seen = new Set<string>();
   for (const e of env) {
-    if (e.name === '') return 'Every environment variable needs a name: name it or remove its row.';
+    if (e.name === '') return m.skills_launch_env_nameless();
     if (!ENV_NAME_PATTERN.test(e.name)) {
-      return `"${e.name}" is not an environment variable name: letters, digits and "_", not starting with a digit.`;
+      return m.skills_launch_env_name({ name: e.name });
     }
-    if (seen.has(e.name)) return `The environment variable ${e.name} is declared twice.`;
+    if (seen.has(e.name)) return m.skills_launch_env_twice({ name: e.name });
     seen.add(e.name);
   }
   return null;

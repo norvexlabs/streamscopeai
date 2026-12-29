@@ -1,113 +1,50 @@
 {
-  "categories": [
+  "components": [
     {
-      "description": "Model and media requests from arrival to the last byte: how many, how they ended, how long the gateway itself took, how long the provider took, the first token of a stream, and the tokens the providers counted.",
-      "id": "request_lifecycle",
-      "service": "proxy",
-      "title": "Request lifecycle"
+      "description": "Requests the gateway served, how they ended, and the time the gateway itself took.",
+      "id": "gateway",
+      "title": "Gateway"
     },
     {
-      "description": "Requests held while every endpoint that could serve them is busy, released by class and fairness, and how long they waited. A rising queue, longer waits or refusals mean the capacity in front of the models is the bottleneck.",
-      "id": "dispatch_gate",
-      "service": "proxy",
-      "title": "Dispatch gate"
+      "description": "The calls the gateway made to each provider: failures, response time, how fast answers start and are written, and the endpoints held out of rotation.",
+      "id": "providers",
+      "title": "Providers"
     },
     {
-      "description": "Each gateway reads the load an inference engine (vLLM) publishes about itself, so several gateways can share one engine. A quiet engine means its waiting-queue bound is not being applied.",
-      "id": "engine_readings",
-      "service": "proxy",
-      "title": "Engine readings"
+      "description": "Requests that wait for a free slot at a model, those refused for want of one, and the limits that protect the gateway's memory.",
+      "id": "capacity",
+      "title": "Capacity"
     },
     {
-      "description": "Endpoints whose in-flight limit is learned from the engine's memory and token latency: what each learned window is doing now, and the decisions it took.",
-      "id": "adaptive_concurrency",
-      "service": "proxy",
-      "title": "Adaptive concurrency"
+      "description": "Audit records on their way from the gateway to the control plane, and the configuration on its way back.",
+      "id": "audit",
+      "title": "Audit and configuration"
     },
     {
-      "description": "Each gateway takes an endpoint that stops answering out of rotation, then tries it again after a cooldown. Open breakers mean a provider or engine is down.",
-      "id": "upstream_health",
-      "service": "proxy",
-      "title": "Upstream health"
+      "description": "MCP requests by method and how they failed, and the guardrail checks that got no answer.",
+      "id": "tools",
+      "title": "Tools and guardrail"
     },
     {
-      "description": "Answers kept in memory and served again to identical (or, in semantic mode, equivalent) requests. Evictions rising against flat occupancy mean the cache is too small for its traffic.",
-      "id": "response_cache",
-      "service": "proxy",
-      "title": "Response cache"
+      "description": "The admin API behind the console, and the sign-in attempts it decided.",
+      "id": "control_plane",
+      "title": "Control plane"
     },
     {
-      "description": "The recent turns each gateway keeps to recognise which conversation a request continues. A user evicted at the limit starts a new session on their next turn.",
-      "id": "session_detector",
-      "service": "proxy",
-      "title": "Session tracking"
-    },
-    {
-      "description": "Budget and rate counters each gateway tracks and converges across the fleet through the control plane.",
-      "id": "usage_counters",
-      "service": "proxy",
-      "title": "Budget and rate counters"
-    },
-    {
-      "description": "Every request's audit record goes to an in-memory queue, then a buffer on the gateway's disk, then the control plane. Drops, evictions and a growing buffer mean audit records are at risk.",
-      "id": "audit_pipeline",
-      "service": "proxy",
-      "title": "Audit pipeline"
-    },
-    {
-      "description": "When the gateway last held everything the control plane had for it, the bodies it refused, and whether central settings wait for its restart. A stale value means revoked keys or removed providers may still be served.",
-      "id": "config_sync",
-      "service": "proxy",
-      "title": "Configuration sync"
-    },
-    {
-      "description": "MCP client sessions, the upstream connections behind them and the notification streams held open (and how their connections ended), with the entries refused at each map's limit.",
-      "id": "mcp_gateway",
-      "service": "proxy",
-      "title": "MCP gateway"
-    },
-    {
-      "description": "How each built-in web search and fetch ended, the memory the fetches may hold together, the fetches refused for want of it, and the pages waiting for text extraction.",
-      "id": "web_tools",
-      "service": "proxy",
-      "title": "Web tools"
-    },
-    {
-      "description": "CPU, memory against the container limit, and restarts of each process.",
-      "id": "process",
-      "service": "proxy",
-      "title": "Process resources"
-    },
-    {
-      "description": "Requests the admin API answered, by status class, and how long they took, and the sign-in attempts it decided, by method and result.",
-      "id": "admin_http",
-      "service": "admin",
-      "title": "Admin API traffic"
-    },
-    {
-      "description": "The admin API's PostgreSQL connection pools against their ceiling, and how long a request waits for a connection.",
+      "description": "The admin API's PostgreSQL connections, and the work it does in the background.",
       "id": "database",
-      "service": "admin",
-      "title": "Database"
+      "title": "Database and background jobs"
     },
     {
-      "description": "Audit shares the gateways sent and what became of them, and how many gateways are live and hold the current configuration.",
-      "id": "edge_fleet",
-      "service": "admin",
-      "title": "Gateway fleet"
-    },
-    {
-      "description": "Background work one admin replica runs at a time (retention, the agent, alerts, model sync, …): who runs each now and when it last released its lock after a run, the analysis agent's backlog and model calls, and the notifications dispatched.",
-      "id": "leader_workers",
-      "service": "admin",
-      "title": "Background workers"
+      "description": "CPU, memory against its limit, and restarts, of every process.",
+      "id": "resources",
+      "title": "Resources"
     }
   ],
   "families": [
     {
       "canonical": "Prometheus: <component>_build_info",
-      "category": "request_lifecycle",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "Build information (constant 1).",
       "labels": [
         {
@@ -116,6 +53,7 @@
         }
       ],
       "name": "streamscope_proxy_build_info",
+      "page": "key",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -124,8 +62,7 @@
     },
     {
       "canonical": "Envoy: downstream_rq_total",
-      "category": "request_lifecycle",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "Requests received, by surface, counted on arrival; each is counted again once in request_outcomes_total when it ends, so the difference is the requests in flight.",
       "labels": [
         {
@@ -139,6 +76,7 @@
         }
       ],
       "name": "streamscope_proxy_requests_total",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -147,8 +85,7 @@
     },
     {
       "canonical": "Envoy: downstream_rq_xx{envoy_response_code_class} + response flags",
-      "category": "request_lifecycle",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "Requests the gateway served, each counted once when it ended (a stream at its last byte), by surface, the HTTP status class the client got (other: the client left before any status), whose doing the end was (none: served; gateway: refused or failed in the gateway; upstream: the provider or server answered an error, timed out or could not be reached; client: a malformed request, or the client went away) and why. A JSON-RPC error rides a 2xx and is counted with its own origin and reason. A series appears on its first count, except the gateway's own 5xx (origin gateway, class 5xx, each of its reasons on each surface), present at 0 from start-up so a rate counts its first error.",
       "labels": [
         {
@@ -209,6 +146,7 @@
         }
       ],
       "name": "streamscope_proxy_request_outcomes_total",
+      "page": "key",
       "presence": "always",
       "samples": "on_use",
       "service": "proxy",
@@ -216,33 +154,12 @@
       "unit": "requests"
     },
     {
-      "canonical": "Envoy: downstream_cx_http1_total / downstream_cx_http2_total",
-      "category": "request_lifecycle",
-      "dashboard_omitted": null,
-      "help": "Requests by client HTTP protocol.",
-      "labels": [
-        {
-          "name": "proto",
-          "values": [
-            "h2",
-            "http/1.1"
-          ]
-        }
-      ],
-      "name": "streamscope_proxy_http_requests_total",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "counter",
-      "unit": "requests"
-    },
-    {
       "canonical": "Envoy overload manager: overload.<resource>.pressure",
-      "category": "request_lifecycle",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "Memory the model request bodies being handled hold together (each body times what its handling holds, estimated), out of the request memory budget.",
       "labels": [],
       "name": "streamscope_proxy_request_memory_held_bytes",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -251,11 +168,11 @@
     },
     {
       "canonical": "Envoy overload manager: resource monitor max",
-      "category": "request_lifecycle",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "The budget the model request bodies being handled share (REQUEST_MEMORY_MIB, else a share of the memory limit).",
       "labels": [],
       "name": "streamscope_proxy_request_memory_limit_bytes",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -263,30 +180,8 @@
       "unit": "bytes"
     },
     {
-      "canonical": "Envoy overload manager: overload.<action>.active (requests refused)",
-      "category": "request_lifecycle",
-      "dashboard_omitted": null,
-      "help": "Requests refused for memory: busy (other requests hold the rest of the budget; answered 429 with Retry-After), exceeded (the body alone needs more than the whole budget; answered 413).",
-      "labels": [
-        {
-          "name": "reason",
-          "values": [
-            "busy",
-            "exceeded"
-          ]
-        }
-      ],
-      "name": "streamscope_proxy_request_memory_refusals_total",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "counter",
-      "unit": "requests"
-    },
-    {
       "canonical": "Envoy: cluster.<name>.upstream_rq_total, with RBAC's denied counts (rbac.denied)",
-      "category": "request_lifecycle",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "Requests a client's own vendor sign-in sent to the vendor side channel instead of the vendor, by channel and outcome: forwarded (a listed call relayed to the vendor and answered), stubbed (answered by the gateway itself), refused (a call the gateway lists as refused, an unusable key or a malformed request; answered 403 or 400), unmatched (a call the gateway does not list; answered 403 — a client release calling its vendor for something new), upstream_error (the vendor failed or refused a relayed call).",
       "labels": [
         {
@@ -307,6 +202,7 @@
         }
       ],
       "name": "streamscope_proxy_vendor_channel_requests_total",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -315,11 +211,11 @@
     },
     {
       "canonical": "Envoy: downstream_rq_active",
-      "category": "request_lifecycle",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "Streaming responses currently in flight.",
       "labels": [],
       "name": "streamscope_proxy_active_streams",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -328,11 +224,11 @@
     },
     {
       "canonical": "OTel GenAI: gen_ai.server.request.duration minus the upstream call",
-      "category": "request_lifecycle",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "Gateway processing overhead (auth + transforms + routing), excluding the upstream call and the guardrail classifier's.",
       "labels": [],
       "name": "streamscope_proxy_overhead_seconds",
+      "page": "key",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -341,8 +237,7 @@
     },
     {
       "canonical": "gateway-specific",
-      "category": "request_lifecycle",
-      "dashboard_omitted": null,
+      "component": "tools",
       "help": "Time the prompt-injection classifier took to read a model request's new messages, by whether it read all it was sent. Only a profile in Enforce holds the request for it. Not part of proxy_overhead_seconds.",
       "labels": [
         {
@@ -354,6 +249,7 @@
         }
       ],
       "name": "streamscope_proxy_guardrail_scan_seconds",
+      "page": "key",
       "presence": "always",
       "samples": "on_use",
       "service": "proxy",
@@ -362,8 +258,7 @@
     },
     {
       "canonical": "OTel GenAI: gen_ai.server.request.duration",
-      "category": "request_lifecycle",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "Request duration from its arrival at the gateway to the last byte the client was sent (a stream's end), by surface; observed with the request's outcome. A notification channel an MCP client holds open (a GET stream, subscriptions/listen) is counted in request_outcomes_total but not timed here.",
       "labels": [
         {
@@ -377,6 +272,7 @@
         }
       ],
       "name": "streamscope_proxy_request_duration_seconds",
+      "page": "debug",
       "presence": "always",
       "samples": "on_use",
       "service": "proxy",
@@ -384,114 +280,258 @@
       "unit": "seconds"
     },
     {
-      "canonical": "Envoy: upstream_rq_time",
-      "category": "request_lifecycle",
-      "dashboard_omitted": null,
-      "help": "Latency of finalized model and media requests measured from when the gateway starts forwarding, including any wait for upstream capacity, by provider.",
+      "canonical": "OTel GenAI: gen_ai.client.inference.duration",
+      "component": "providers",
+      "help": "Time a provider took to answer one model call, from when the gateway sent it to the last byte, by operation and provider. Each target a request was sent to is one call, its retries there included, so a failure that a fallback hid is counted and one that a retry repaired is not; the wait for capacity before it is not timed. When the gateway searches or fetches for the model, each time it goes back to the model is one more call. A call that failed carries error_type: the provider's status, timeout, connection_error or _OTHER; one that succeeded has no such label. Not observed: an answer from the response cache, a call whose client left before its end, and a call the provider refused (401, 402, 403, 429) with the caller's own credential.",
       "labels": [
         {
-          "name": "provider",
+          "name": "gen_ai_operation_name",
           "values": [
-            "open_ai",
-            "anthropic",
-            "groq",
-            "together",
-            "fireworks",
-            "deep_seek",
-            "mistral",
-            "open_router",
-            "nvidia",
-            "ollama",
-            "vllm",
-            "azure_open_ai",
-            "aws_bedrock",
-            "google_vertex",
-            "google_gemini",
-            "other"
+            "chat",
+            "generate_content"
           ]
-        }
-      ],
-      "name": "streamscope_proxy_upstream_duration_seconds",
-      "presence": "always",
-      "samples": "on_use",
-      "service": "proxy",
-      "type": "histogram",
-      "unit": "seconds"
-    },
-    {
-      "canonical": "OTel GenAI: gen_ai.server.time_to_first_token",
-      "category": "request_lifecycle",
-      "dashboard_omitted": null,
-      "help": "Time to the first token of a successful streamed answer a provider gave (not one served from the response cache), measured from when the gateway starts forwarding, including any wait for upstream capacity, by provider.",
-      "labels": [
+        },
         {
-          "name": "provider",
+          "name": "gen_ai_provider_name",
           "values": [
-            "open_ai",
+            "openai",
             "anthropic",
             "groq",
             "together",
             "fireworks",
-            "deep_seek",
+            "deepseek",
             "mistral",
-            "open_router",
+            "openrouter",
             "nvidia",
             "ollama",
             "vllm",
-            "azure_open_ai",
-            "aws_bedrock",
-            "google_vertex",
-            "google_gemini",
-            "other"
-          ]
-        }
-      ],
-      "name": "streamscope_proxy_time_to_first_token_seconds",
-      "presence": "always",
-      "samples": "on_use",
-      "service": "proxy",
-      "type": "histogram",
-      "unit": "seconds"
-    },
-    {
-      "canonical": "OTel GenAI: gen_ai.client.inference.usage.*_tokens",
-      "category": "request_lifecycle",
-      "dashboard_omitted": null,
-      "help": "Tokens of finalized LLM requests as the providers counted them, by provider and type; answers served from the response cache are not counted. Whether a provider's input count includes its cached tokens is that provider's convention.",
-      "labels": [
-        {
-          "name": "provider",
-          "values": [
-            "open_ai",
-            "anthropic",
-            "groq",
-            "together",
-            "fireworks",
-            "deep_seek",
-            "mistral",
-            "open_router",
-            "nvidia",
-            "ollama",
-            "vllm",
-            "azure_open_ai",
-            "aws_bedrock",
-            "google_vertex",
-            "google_gemini",
+            "azure.ai.openai",
+            "aws.bedrock",
+            "gcp.vertex_ai",
+            "gcp.gemini",
             "other"
           ]
         },
         {
-          "name": "token_type",
+          "name": "error_type",
           "values": [
-            "input",
-            "output",
-            "cache_read",
-            "cache_write",
-            "reasoning"
+            "400",
+            "401",
+            "402",
+            "403",
+            "404",
+            "408",
+            "413",
+            "422",
+            "429",
+            "500",
+            "502",
+            "503",
+            "504",
+            "529",
+            "timeout",
+            "connection_error",
+            "_OTHER"
           ]
         }
       ],
-      "name": "streamscope_proxy_tokens_total",
+      "name": "gen_ai_client_inference_duration_seconds",
+      "page": "key",
+      "presence": "always",
+      "samples": "on_use",
+      "service": "proxy",
+      "type": "histogram",
+      "unit": "seconds"
+    },
+    {
+      "canonical": "OTel GenAI: gen_ai.client.embeddings.duration",
+      "component": "providers",
+      "help": "Time a provider took to answer one embeddings call of a client, counted as gen_ai_client_inference_duration_seconds counts a model call.",
+      "labels": [
+        {
+          "name": "gen_ai_operation_name",
+          "values": [
+            "embeddings"
+          ]
+        },
+        {
+          "name": "gen_ai_provider_name",
+          "values": [
+            "openai",
+            "anthropic",
+            "groq",
+            "together",
+            "fireworks",
+            "deepseek",
+            "mistral",
+            "openrouter",
+            "nvidia",
+            "ollama",
+            "vllm",
+            "azure.ai.openai",
+            "aws.bedrock",
+            "gcp.vertex_ai",
+            "gcp.gemini",
+            "other"
+          ]
+        },
+        {
+          "name": "error_type",
+          "values": [
+            "400",
+            "401",
+            "402",
+            "403",
+            "404",
+            "408",
+            "413",
+            "422",
+            "429",
+            "500",
+            "502",
+            "503",
+            "504",
+            "529",
+            "timeout",
+            "connection_error",
+            "_OTHER"
+          ]
+        }
+      ],
+      "name": "gen_ai_client_embeddings_duration_seconds",
+      "page": "key",
+      "presence": "always",
+      "samples": "on_use",
+      "service": "proxy",
+      "type": "histogram",
+      "unit": "seconds"
+    },
+    {
+      "canonical": "OTel GenAI: gen_ai.client.inference.time_to_first_chunk",
+      "component": "providers",
+      "help": "Time from when the gateway sent a streamed model call to the first piece of its answer, for the calls that succeeded, by operation and provider.",
+      "labels": [
+        {
+          "name": "gen_ai_operation_name",
+          "values": [
+            "chat",
+            "generate_content"
+          ]
+        },
+        {
+          "name": "gen_ai_provider_name",
+          "values": [
+            "openai",
+            "anthropic",
+            "groq",
+            "together",
+            "fireworks",
+            "deepseek",
+            "mistral",
+            "openrouter",
+            "nvidia",
+            "ollama",
+            "vllm",
+            "azure.ai.openai",
+            "aws.bedrock",
+            "gcp.vertex_ai",
+            "gcp.gemini",
+            "other"
+          ]
+        }
+      ],
+      "name": "gen_ai_client_inference_time_to_first_chunk_seconds",
+      "page": "key",
+      "presence": "always",
+      "samples": "on_use",
+      "service": "proxy",
+      "type": "histogram",
+      "unit": "seconds"
+    },
+    {
+      "canonical": "OTel GenAI: gen_ai.client.inference.time_per_output_chunk",
+      "component": "providers",
+      "help": "Time between one piece of a streamed answer and the next, for each piece after the first of the calls that succeeded, by operation and provider: how fast a model writes.",
+      "labels": [
+        {
+          "name": "gen_ai_operation_name",
+          "values": [
+            "chat",
+            "generate_content"
+          ]
+        },
+        {
+          "name": "gen_ai_provider_name",
+          "values": [
+            "openai",
+            "anthropic",
+            "groq",
+            "together",
+            "fireworks",
+            "deepseek",
+            "mistral",
+            "openrouter",
+            "nvidia",
+            "ollama",
+            "vllm",
+            "azure.ai.openai",
+            "aws.bedrock",
+            "gcp.vertex_ai",
+            "gcp.gemini",
+            "other"
+          ]
+        }
+      ],
+      "name": "gen_ai_client_inference_time_per_output_chunk_seconds",
+      "page": "key",
+      "presence": "always",
+      "samples": "on_use",
+      "service": "proxy",
+      "type": "histogram",
+      "unit": "seconds"
+    },
+    {
+      "canonical": "OTel GenAI: gen_ai.client.inference.usage.input_tokens",
+      "component": "providers",
+      "help": "Input tokens the providers counted, those read from or written to a provider's own cache included, by operation and provider. An answer from the response cache adds none.",
+      "labels": [
+        {
+          "name": "gen_ai_operation_name",
+          "values": [
+            "chat",
+            "generate_content"
+          ]
+        },
+        {
+          "name": "gen_ai_provider_name",
+          "values": [
+            "openai",
+            "anthropic",
+            "groq",
+            "together",
+            "fireworks",
+            "deepseek",
+            "mistral",
+            "openrouter",
+            "nvidia",
+            "ollama",
+            "vllm",
+            "azure.ai.openai",
+            "aws.bedrock",
+            "gcp.vertex_ai",
+            "gcp.gemini",
+            "other"
+          ]
+        },
+        {
+          "name": "gen_ai_token_modality",
+          "values": [
+            "unknown"
+          ]
+        }
+      ],
+      "name": "gen_ai_client_inference_usage_input_tokens_total",
+      "page": "key",
       "presence": "always",
       "samples": "on_use",
       "service": "proxy",
@@ -499,12 +539,102 @@
       "unit": "tokens"
     },
     {
+      "canonical": "OTel GenAI: gen_ai.client.inference.usage.output_tokens",
+      "component": "providers",
+      "help": "Output tokens the providers counted, reasoning tokens included, by operation and provider. An answer from the response cache adds none.",
+      "labels": [
+        {
+          "name": "gen_ai_operation_name",
+          "values": [
+            "chat",
+            "generate_content"
+          ]
+        },
+        {
+          "name": "gen_ai_provider_name",
+          "values": [
+            "openai",
+            "anthropic",
+            "groq",
+            "together",
+            "fireworks",
+            "deepseek",
+            "mistral",
+            "openrouter",
+            "nvidia",
+            "ollama",
+            "vllm",
+            "azure.ai.openai",
+            "aws.bedrock",
+            "gcp.vertex_ai",
+            "gcp.gemini",
+            "other"
+          ]
+        },
+        {
+          "name": "gen_ai_token_modality",
+          "values": [
+            "unknown"
+          ]
+        }
+      ],
+      "name": "gen_ai_client_inference_usage_output_tokens_total",
+      "page": "key",
+      "presence": "always",
+      "samples": "on_use",
+      "service": "proxy",
+      "type": "counter",
+      "unit": "tokens"
+    },
+    {
+      "canonical": "Envoy: cluster.outlier_detection.ejections_active",
+      "component": "providers",
+      "help": "Provider endpoints this replica holds out of rotation and tried within the last ten minutes, by provider and breaker state: open (cooling down), half_open (one trial request in flight). A provider with none has no series.",
+      "labels": [
+        {
+          "name": "gen_ai_provider_name",
+          "values": [
+            "openai",
+            "anthropic",
+            "groq",
+            "together",
+            "fireworks",
+            "deepseek",
+            "mistral",
+            "openrouter",
+            "nvidia",
+            "ollama",
+            "vllm",
+            "azure.ai.openai",
+            "aws.bedrock",
+            "gcp.vertex_ai",
+            "gcp.gemini",
+            "other"
+          ]
+        },
+        {
+          "name": "state",
+          "values": [
+            "open",
+            "half_open"
+          ]
+        }
+      ],
+      "name": "streamscope_proxy_upstream_breakers",
+      "page": "key",
+      "presence": "always",
+      "samples": "on_use",
+      "service": "proxy",
+      "type": "gauge",
+      "unit": "targets"
+    },
+    {
       "canonical": "Envoy: upstream_rq_pending_total",
-      "category": "dispatch_gate",
-      "dashboard_omitted": null,
+      "component": "capacity",
       "help": "Requests held for upstream capacity since this replica started.",
       "labels": [],
       "name": "streamscope_proxy_dispatch_held_total",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -513,8 +643,7 @@
     },
     {
       "canonical": "Envoy: upstream_rq_pending_overflow",
-      "category": "dispatch_gate",
-      "dashboard_omitted": null,
+      "component": "capacity",
       "help": "Requests the dispatch gate refused, by reason: shed (a sheddable class on a saturated pool), queue_timeout (held to its deadline), gateway_saturated (this replica holds as many as it may), shutting_down, superseded (replaced by the same request sent again).",
       "labels": [
         {
@@ -529,6 +658,7 @@
         }
       ],
       "name": "streamscope_proxy_dispatch_refused_total",
+      "page": "key",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -537,11 +667,11 @@
     },
     {
       "canonical": "none (a soft rate limit served from spare capacity)",
-      "category": "dispatch_gate",
-      "dashboard_omitted": null,
+      "component": "capacity",
       "help": "Requests over their caller's rate limit that the gate sent on spare capacity (the workspace's setting), since this replica started. Those it does not send are rate-limit refusals, and neither their refusals nor their waits are in the other dispatch figures.",
       "labels": [],
       "name": "streamscope_proxy_dispatch_over_limit_total",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -550,11 +680,11 @@
     },
     {
       "canonical": "vLLM: vllm:num_requests_waiting",
-      "category": "dispatch_gate",
-      "dashboard_omitted": null,
+      "component": "capacity",
       "help": "Requests waiting for capacity right now.",
       "labels": [],
       "name": "streamscope_proxy_dispatch_queue_depth",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -563,11 +693,11 @@
     },
     {
       "canonical": "Envoy: upstream_rq_active",
-      "category": "dispatch_gate",
-      "dashboard_omitted": null,
+      "component": "capacity",
       "help": "Requests this replica currently has in flight at capacity-limited endpoints.",
       "labels": [],
       "name": "streamscope_proxy_dispatch_in_flight",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -576,8 +706,7 @@
     },
     {
       "canonical": "vLLM: vllm:request_queue_time_seconds",
-      "category": "dispatch_gate",
-      "dashboard_omitted": null,
+      "component": "capacity",
       "help": "Time a request to a capacity-limited endpoint spent at the dispatch gate, observed once when the gate decided, by outcome: dispatched (sent upstream; 0 when a slot was free on arrival) or refused (any refusal reason, dispatch_refused_total says which; 0 when refused on arrival). A held request whose client left before the gate decided is not observed.",
       "labels": [
         {
@@ -589,6 +718,7 @@
         }
       ],
       "name": "streamscope_proxy_dispatch_wait_seconds",
+      "page": "key",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -596,9 +726,34 @@
       "unit": "seconds"
     },
     {
+      "canonical": "Envoy: overload manager, envoy.overload_actions.*.active",
+      "component": "capacity",
+      "help": "Times this replica met one of the limits that protect its memory, by limit: request_memory (the requests in progress hold the whole budget; the new one is answered 429), request_too_large (one request needs more than the whole budget; answered 413), web_fetch_memory (a web fetch refused), mcp_sessions (a new MCP session or its state not kept), run_code (a program found no place, or was stopped because the programs held all the memory they may), conversations (a user's recent turns forgotten, so the next turn starts a new session), audit_queue (a request waited for room for its audit record).",
+      "labels": [
+        {
+          "name": "limit",
+          "values": [
+            "request_memory",
+            "request_too_large",
+            "web_fetch_memory",
+            "mcp_sessions",
+            "run_code",
+            "conversations",
+            "audit_queue"
+          ]
+        }
+      ],
+      "name": "streamscope_proxy_limit_reached_total",
+      "page": "key",
+      "presence": "always",
+      "samples": "every",
+      "service": "proxy",
+      "type": "counter",
+      "unit": "events"
+    },
+    {
       "canonical": "Prometheus: up / scrape_samples_scraped",
-      "category": "engine_readings",
-      "dashboard_omitted": null,
+      "component": "providers",
       "help": "Reads of an engine's own metrics, by result: answered (a reading), not_engine (a document carrying none of the load gauges), failed (no answer, refused, or unreadable).",
       "labels": [
         {
@@ -611,6 +766,7 @@
         }
       ],
       "name": "streamscope_proxy_engine_reads_total",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -619,11 +775,11 @@
     },
     {
       "canonical": "Prometheus: count(up == 0)",
-      "category": "engine_readings",
-      "dashboard_omitted": null,
+      "component": "providers",
       "help": "Endpoints this replica reads whose last reading is too old to act on: a waiting-queue bound there is not being applied.",
       "labels": [],
       "name": "streamscope_proxy_engine_quiet_endpoints",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -632,8 +788,7 @@
     },
     {
       "canonical": "Envoy adaptive concurrency: gradient_controller.concurrency_limit",
-      "category": "adaptive_concurrency",
-      "dashboard_omitted": null,
+      "component": "capacity",
       "help": "Learned in-flight limits this replica runs, by the state of each: starting, steady, probing (growing), memory_bound, at_ceiling, latency_bound (token latency above target), engine_queueing, backing_off (preemption or full KV cache), no_reading.",
       "labels": [
         {
@@ -652,6 +807,7 @@
         }
       ],
       "name": "streamscope_proxy_adaptive_windows",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -660,8 +816,7 @@
     },
     {
       "canonical": "Envoy adaptive concurrency: gradient_controller.rq_blocked",
-      "category": "adaptive_concurrency",
-      "dashboard_omitted": null,
+      "component": "capacity",
       "help": "Changes the learned in-flight limits made since the process started, summed over this replica's windows: grew, stepped_down (token latency above target), cut_preemption, cut_kv_full, idle_restart (a window unused for 30 s back to its initial size — no cut). A window that is removed keeps its counts in the total.",
       "labels": [
         {
@@ -676,6 +831,7 @@
         }
       ],
       "name": "streamscope_proxy_adaptive_decisions_total",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -683,30 +839,8 @@
       "unit": "decisions"
     },
     {
-      "canonical": "Envoy outlier detection: ejections_active",
-      "category": "upstream_health",
-      "dashboard_omitted": null,
-      "help": "Upstream targets this replica holds out of rotation and tried within the last ten minutes, by breaker state: open (cooling down), half_open (one trial request in flight).",
-      "labels": [
-        {
-          "name": "state",
-          "values": [
-            "open",
-            "half_open"
-          ]
-        }
-      ],
-      "name": "streamscope_proxy_upstream_breakers",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "gauge",
-      "unit": "targets"
-    },
-    {
       "canonical": "Envoy outlier detection: ejections_enforced_total",
-      "category": "upstream_health",
-      "dashboard_omitted": null,
+      "component": "providers",
       "help": "Breaker transitions: opened (a target taken out of rotation), closed (back in rotation), trial_failed (a trial after the cooldown failed and the breaker opened again).",
       "labels": [
         {
@@ -719,6 +853,7 @@
         }
       ],
       "name": "streamscope_proxy_upstream_breaker_transitions_total",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -727,11 +862,11 @@
     },
     {
       "canonical": "Varnish: n_object",
-      "category": "response_cache",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "Responses currently held in the in-memory response cache.",
       "labels": [],
       "name": "streamscope_proxy_cache_entries",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -740,11 +875,11 @@
     },
     {
       "canonical": "Varnish: SMA.s0.g_bytes",
-      "category": "response_cache",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "Bytes those cached responses account for.",
       "labels": [],
       "name": "streamscope_proxy_cache_bytes",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -753,11 +888,11 @@
     },
     {
       "canonical": "Varnish: SMA.s0.g_space + g_bytes",
-      "category": "response_cache",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "Global byte ceiling the cache enforces: RESPONSE_CACHE_MAX_MB, or by default a share of the replica's memory limit.",
       "labels": [],
       "name": "streamscope_proxy_cache_max_bytes",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -765,64 +900,12 @@
       "unit": "bytes"
     },
     {
-      "canonical": "none (semantic index size)",
-      "category": "response_cache",
-      "dashboard_omitted": null,
-      "help": "Prompt vectors indexed for semantic matching. Exceeding cache_entries proves vectors are outliving their entries; a smaller leak hides inside the exact-mode entries, which carry no vector.",
-      "labels": [],
-      "name": "streamscope_proxy_cache_semantic_vectors",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "gauge",
-      "unit": "vectors"
-    },
-    {
-      "canonical": "none (semantic index size)",
-      "category": "response_cache",
-      "dashboard_omitted": null,
-      "help": "Distinct prefix buckets holding those vectors.",
-      "labels": [],
-      "name": "streamscope_proxy_cache_semantic_buckets",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "gauge",
-      "unit": "buckets"
-    },
-    {
-      "canonical": "Varnish: cache_miss → n_object insert",
-      "category": "response_cache",
-      "dashboard_omitted": null,
-      "help": "Responses admitted to the cache.",
-      "labels": [],
-      "name": "streamscope_proxy_cache_stores_total",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "counter",
-      "unit": "entries"
-    },
-    {
       "canonical": "Varnish: n_lru_nuked",
-      "category": "response_cache",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "Entries dropped to make room for a new one — the cache is undersized for its traffic when this rises against flat cache_entries.",
       "labels": [],
       "name": "streamscope_proxy_cache_evictions_total",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "counter",
-      "unit": "entries"
-    },
-    {
-      "canonical": "Varnish: n_expired",
-      "category": "response_cache",
-      "dashboard_omitted": null,
-      "help": "Entries dropped for reaching their TTL.",
-      "labels": [],
-      "name": "streamscope_proxy_cache_expired_total",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -831,8 +914,7 @@
     },
     {
       "canonical": "Varnish: cache_hit / cache_miss",
-      "category": "response_cache",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "Finalized LLM requests under a cache policy, by what the cache did: hit (served from the cache), observe_hit (matched, not served under observe), miss, bypass (the client opted out).",
       "labels": [
         {
@@ -846,6 +928,7 @@
         }
       ],
       "name": "streamscope_proxy_cache_lookups_total",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -854,11 +937,11 @@
     },
     {
       "canonical": "none (bounded in-memory map size)",
-      "category": "session_detector",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "Bytes the session detector's recorded turns hold (capped by SESSION_DETECTOR_MAX_MB, or a share of the memory limit).",
       "labels": [],
       "name": "streamscope_proxy_session_detector_held_bytes",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -867,11 +950,11 @@
     },
     {
       "canonical": "none (bounded in-memory map size)",
-      "category": "session_detector",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "Turns the session detector holds, across every user.",
       "labels": [],
       "name": "streamscope_proxy_session_detector_turns",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -880,11 +963,11 @@
     },
     {
       "canonical": "none (bounded in-memory map size)",
-      "category": "session_detector",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "User-and-key pairs the session detector holds turns for.",
       "labels": [],
       "name": "streamscope_proxy_session_detector_users",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -892,22 +975,8 @@
       "unit": "users"
     },
     {
-      "canonical": "Caffeine: cache_evictions_total",
-      "category": "session_detector",
-      "dashboard_omitted": null,
-      "help": "User-and-key pairs whose recorded turns were evicted at the session detector's limit: their next turn starts a new session.",
-      "labels": [],
-      "name": "streamscope_proxy_session_detector_evicted_users_total",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "counter",
-      "unit": "users"
-    },
-    {
       "canonical": "none (bounded in-memory map size)",
-      "category": "usage_counters",
-      "dashboard_omitted": null,
+      "component": "gateway",
       "help": "Fleet usage counters this gateway holds, by map: its own cumulatives, what admin-api last answered for them, and the fleet totals it received.",
       "labels": [
         {
@@ -920,6 +989,7 @@
         }
       ],
       "name": "streamscope_proxy_usage_counters",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -927,25 +997,20 @@
       "unit": "counters"
     },
     {
-      "canonical": "Vector: buffer back-pressure (component_sent_events_total stalls)",
-      "category": "audit_pipeline",
-      "dashboard_omitted": null,
-      "help": "Requests held before admission until the audit pipeline had room for their record (AUDIT_FAIL_MODE=closed).",
-      "labels": [],
-      "name": "streamscope_proxy_audit_held_requests_total",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "counter",
-      "unit": "requests"
-    },
-    {
-      "canonical": "Vector: component_discarded_events_total",
-      "category": "audit_pipeline",
-      "dashboard_omitted": null,
-      "help": "Audit records dropped because their channel was full: a request's under AUDIT_FAIL_MODE=open, an upstream MCP event's in either mode.",
-      "labels": [],
-      "name": "streamscope_proxy_audit_dropped_records_total",
+      "canonical": "OTel Collector: otelcol_exporter_enqueue_failed_log_records",
+      "component": "audit",
+      "help": "Audit records lost for good, by cause: queue_full (no room in the in-memory queue: a request's record under AUDIT_FAIL_MODE=open, an upstream MCP event's in either mode), buffer_full (the on-disk buffer was at its ceiling and its oldest records were removed).",
+      "labels": [
+        {
+          "name": "cause",
+          "values": [
+            "queue_full",
+            "buffer_full"
+          ]
+        }
+      ],
+      "name": "streamscope_proxy_audit_records_lost_total",
+      "page": "key",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -953,12 +1018,25 @@
       "unit": "records"
     },
     {
+      "canonical": "Prometheus remote write: prometheus_remote_storage_highest_timestamp_in_seconds minus ..._queue_highest_sent_timestamp_seconds",
+      "component": "audit",
+      "help": "Age of the oldest audit record this gateway has not yet handed to the control plane; 0 when none waits.",
+      "labels": [],
+      "name": "streamscope_proxy_outbox_oldest_record_age_seconds",
+      "page": "key",
+      "presence": "always",
+      "samples": "when_read",
+      "service": "proxy",
+      "type": "gauge",
+      "unit": "seconds"
+    },
+    {
       "canonical": "Vector: buffer_events",
-      "category": "audit_pipeline",
-      "dashboard_omitted": null,
+      "component": "audit",
       "help": "Audit records buffered locally, not yet flushed to the control plane.",
       "labels": [],
       "name": "streamscope_proxy_pending_audit_records",
+      "page": "debug",
       "presence": "always",
       "samples": "when_read",
       "service": "proxy",
@@ -967,11 +1045,11 @@
     },
     {
       "canonical": "Vector: buffer_byte_size",
-      "category": "audit_pipeline",
-      "dashboard_omitted": null,
+      "component": "audit",
       "help": "Bytes the on-disk audit buffer holds (records and the content they carry).",
       "labels": [],
       "name": "streamscope_proxy_outbox_bytes",
+      "page": "key",
       "presence": "always",
       "samples": "when_read",
       "service": "proxy",
@@ -980,11 +1058,11 @@
     },
     {
       "canonical": "Vector: buffer_max_byte_size",
-      "category": "audit_pipeline",
-      "dashboard_omitted": null,
+      "component": "audit",
       "help": "The on-disk audit buffer's ceiling (EDGE_OUTBOX_MAX_MB; 0 for none): past it the oldest records are evicted.",
       "labels": [],
       "name": "streamscope_proxy_outbox_max_bytes",
+      "page": "key",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -992,25 +1070,12 @@
       "unit": "bytes"
     },
     {
-      "canonical": "Vector: buffer_discarded_events_total",
-      "category": "audit_pipeline",
-      "dashboard_omitted": null,
-      "help": "Audit records evicted from the on-disk buffer at its ceiling: they never reach the control plane.",
-      "labels": [],
-      "name": "streamscope_proxy_outbox_evicted_records_total",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "counter",
-      "unit": "records"
-    },
-    {
       "canonical": "Vector: component_sent_events_total",
-      "category": "audit_pipeline",
-      "dashboard_omitted": null,
+      "component": "audit",
       "help": "Audit records admin-api answered for (stored, or refused for their data) and removed from the outbox.",
       "labels": [],
       "name": "streamscope_proxy_outbox_shipped_records_total",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1018,25 +1083,12 @@
       "unit": "records"
     },
     {
-      "canonical": "Vector: component_sent_events_total",
-      "category": "audit_pipeline",
-      "dashboard_omitted": null,
-      "help": "Content bodies (messages, tool sets, system prompts, media) sent to admin-api, every attempt counted.",
-      "labels": [],
-      "name": "streamscope_proxy_content_bodies_shipped_total",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "counter",
-      "unit": "bodies"
-    },
-    {
       "canonical": "Vector: component_sent_event_bytes_total",
-      "category": "audit_pipeline",
-      "dashboard_omitted": null,
+      "component": "audit",
       "help": "Bytes of the content bodies sent to admin-api as they travel (inside an ingest request, or a media file sent up by itself), every attempt counted.",
       "labels": [],
       "name": "streamscope_proxy_content_shipped_bytes_total",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1045,11 +1097,11 @@
     },
     {
       "canonical": "none (deduplication index size)",
-      "category": "audit_pipeline",
-      "dashboard_omitted": null,
+      "component": "audit",
       "help": "Conversation messages and tool sets this gateway knows the content store holds: named by key in an audit record, not carried again.",
       "labels": [],
       "name": "streamscope_proxy_known_bodies",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1058,8 +1110,7 @@
     },
     {
       "canonical": "Varnish: cache_hit / cache_miss",
-      "category": "audit_pipeline",
-      "dashboard_omitted": null,
+      "component": "audit",
       "help": "Captured history messages and tool sets looked up among the known bodies, by result.",
       "labels": [
         {
@@ -1071,6 +1122,7 @@
         }
       ],
       "name": "streamscope_proxy_known_body_lookups_total",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1078,25 +1130,12 @@
       "unit": "lookups"
     },
     {
-      "canonical": "Varnish: n_expired",
-      "category": "audit_pipeline",
-      "dashboard_omitted": null,
-      "help": "Known bodies removed because the outbox or admin-api no longer holds them.",
-      "labels": [],
-      "name": "streamscope_proxy_known_bodies_removed_total",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "counter",
-      "unit": "bodies"
-    },
-    {
       "canonical": "Prometheus: prometheus_config_last_reload_success_timestamp_seconds",
-      "category": "config_sync",
-      "dashboard_omitted": null,
+      "component": "audit",
       "help": "Unix time of the last config sync answer that left this gateway nothing more to receive; 0 from its start until the first.",
       "labels": [],
       "name": "streamscope_proxy_config_synced_timestamp_seconds",
+      "page": "key",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1105,11 +1144,11 @@
     },
     {
       "canonical": "Envoy xDS: update_rejected",
-      "category": "config_sync",
-      "dashboard_omitted": null,
+      "component": "audit",
       "help": "Configuration bodies the control plane sent that this gateway refused because they did not parse: the configuration they carry is not applied here.",
       "labels": [],
       "name": "streamscope_proxy_config_refused_bodies_total",
+      "page": "key",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1118,11 +1157,11 @@
     },
     {
       "canonical": "Prometheus: prometheus_config_last_reload_successful (inverted: a configuration not in force)",
-      "category": "config_sync",
-      "dashboard_omitted": null,
+      "component": "audit",
       "help": "1 when the central setting overrides this gateway last received differ from those it loaded at start, so they take effect only on its next restart; 0 otherwise, and until it first receives them.",
       "labels": [],
       "name": "streamscope_proxy_config_restart_pending",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1131,11 +1170,11 @@
     },
     {
       "canonical": "OTel MCP: mcp.server.session.duration (count of open sessions)",
-      "category": "mcp_gateway",
-      "dashboard_omitted": null,
+      "component": "tools",
       "help": "MCP client sessions this gateway holds.",
       "labels": [],
       "name": "streamscope_proxy_mcp_sessions",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1144,11 +1183,11 @@
     },
     {
       "canonical": "OTel MCP: mcp.client.session.duration (count of open sessions)",
-      "category": "mcp_gateway",
-      "dashboard_omitted": null,
+      "component": "tools",
       "help": "Upstream MCP session ids held for client sessions, one per upstream a session reached.",
       "labels": [],
       "name": "streamscope_proxy_mcp_upstream_sessions",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1157,11 +1196,11 @@
     },
     {
       "canonical": "Envoy: upstream_cx_active",
-      "category": "mcp_gateway",
-      "dashboard_omitted": null,
+      "component": "tools",
       "help": "Upstream MCP connections the gateway opened on its own behalf, one per user, upstream and protocol era.",
       "labels": [],
       "name": "streamscope_proxy_mcp_upstream_handshakes",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1169,25 +1208,12 @@
       "unit": "connections"
     },
     {
-      "canonical": "none (bounded in-memory map size)",
-      "category": "mcp_gateway",
-      "dashboard_omitted": null,
-      "help": "MCP upstreams whose protocol era is known, per tenant.",
-      "labels": [],
-      "name": "streamscope_proxy_mcp_upstream_eras",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "gauge",
-      "unit": "upstreams"
-    },
-    {
       "canonical": "Envoy: upstream_rq_active (long-lived streams)",
-      "category": "mcp_gateway",
-      "dashboard_omitted": null,
+      "component": "tools",
       "help": "Long-lived upstream MCP notification streams this gateway holds open.",
       "labels": [],
       "name": "streamscope_proxy_mcp_upstream_listeners",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1195,36 +1221,12 @@
       "unit": "streams"
     },
     {
-      "canonical": "Envoy: upstream_rq_pending_overflow",
-      "category": "mcp_gateway",
-      "dashboard_omitted": null,
-      "help": "New entries an MCP session map refused at its cap (MCP_SESSION_MAX_ENTRIES), by map.",
-      "labels": [
-        {
-          "name": "map",
-          "values": [
-            "sessions",
-            "log_levels",
-            "upstream_eras",
-            "upstream_handshakes"
-          ]
-        }
-      ],
-      "name": "streamscope_proxy_mcp_session_cap_drops_total",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "counter",
-      "unit": "entries"
-    },
-    {
       "canonical": "OTel MCP: mcp.server.operation.duration",
-      "category": "mcp_gateway",
-      "dashboard_omitted": null,
-      "help": "MCP requests that answered a method, each observed once when it ended: from its arrival to its final answer (a streamed answer's end), by method and how it ended (read from the request's outcome). A notification channel held open is not timed.",
+      "component": "tools",
+      "help": "MCP requests that answered a method, each observed once when it ended: from its arrival to its final answer (a streamed answer's end), by method. One that failed carries error_type: jsonrpc_error, tool_error (the tool reported its own failure), upstream, timeout, refused (by the gateway) or cancelled (the client left); one that succeeded has no such label. A notification channel held open is not timed.",
       "labels": [
         {
-          "name": "mcp_method",
+          "name": "mcp_method_name",
           "values": [
             "initialize",
             "tools/list",
@@ -1244,7 +1246,6 @@
         {
           "name": "error_type",
           "values": [
-            "none",
             "jsonrpc_error",
             "tool_error",
             "upstream",
@@ -1254,7 +1255,8 @@
           ]
         }
       ],
-      "name": "streamscope_proxy_mcp_operation_duration_seconds",
+      "name": "mcp_server_operation_duration_seconds",
+      "page": "key",
       "presence": "always",
       "samples": "on_use",
       "service": "proxy",
@@ -1263,8 +1265,7 @@
     },
     {
       "canonical": "Envoy: upstream_cx_destroy / upstream_cx_connect_fail",
-      "category": "mcp_gateway",
-      "dashboard_omitted": null,
+      "component": "tools",
       "help": "Connections of the upstream MCP notification streams this gateway holds that ended, by what the listener made of it: ended (the stream closed cleanly), failed (refused, unreachable or broken) and egress_refused (the upstream's address is not on the egress list) are retried after a backoff; settled_unsupported (the upstream offers no stream) is not retried.",
       "labels": [
         {
@@ -1278,6 +1279,7 @@
         }
       ],
       "name": "streamscope_proxy_mcp_listener_reconnects_total",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1286,8 +1288,7 @@
     },
     {
       "canonical": "OTel MCP: mcp.server.operation.duration (count)",
-      "category": "mcp_gateway",
-      "dashboard_omitted": null,
+      "component": "tools",
       "help": "Programs that models sent to run_code, by how they ended: ok; program_error (the program raised or does not compile); limit (too much work, memory or running time); timeout (45 s, its tools included); busy (no place came free: nothing ran); unavailable (the sandbox failed); restarting (the gateway stopped); client_left; memory (stopped: programs held all the memory they may).",
       "labels": [
         {
@@ -1306,45 +1307,20 @@
         }
       ],
       "name": "streamscope_proxy_mcp_programs_total",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
       "type": "counter",
       "unit": "programs"
-    },
-    {
-      "canonical": "OTel MCP: mcp.client.operation.duration (count)",
-      "category": "mcp_gateway",
-      "dashboard_omitted": null,
-      "help": "Tool calls that programs of run_code made. Each is also an MCP request with an audit record of its own.",
-      "labels": [],
-      "name": "streamscope_proxy_mcp_program_calls_total",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "counter",
-      "unit": "calls"
     },
     {
       "canonical": "Envoy: upstream_rq_active",
-      "category": "mcp_gateway",
-      "dashboard_omitted": null,
+      "component": "tools",
       "help": "Programs of run_code this gateway holds now, those waiting for a tool included.",
       "labels": [],
       "name": "streamscope_proxy_mcp_programs_running",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "gauge",
-      "unit": "programs"
-    },
-    {
-      "canonical": "Envoy circuit breakers: remaining_rq (limit)",
-      "category": "mcp_gateway",
-      "dashboard_omitted": null,
-      "help": "Programs of run_code this gateway can hold at once: 128 for each GiB of its memory limit by default, 0 when it has too little memory and offers none.",
-      "labels": [],
-      "name": "streamscope_proxy_mcp_program_places",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1353,11 +1329,11 @@
     },
     {
       "canonical": "Envoy overload manager: envoy.resource_monitors.fixed_heap (used)",
-      "category": "mcp_gateway",
-      "dashboard_omitted": null,
+      "component": "tools",
       "help": "Memory the programs of run_code hold together (estimated), out of their own budget.",
       "labels": [],
       "name": "streamscope_proxy_mcp_program_memory_held_bytes",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1366,11 +1342,11 @@
     },
     {
       "canonical": "Envoy overload manager: envoy.resource_monitors.fixed_heap (max_heap_size_bytes)",
-      "category": "mcp_gateway",
-      "dashboard_omitted": null,
+      "component": "tools",
       "help": "The budget the programs of run_code share (MCP_PROGRAM_MEMORY_MB, else 20% of the memory limit), 0 when this gateway offers none.",
       "labels": [],
       "name": "streamscope_proxy_mcp_program_memory_limit_bytes",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1379,11 +1355,11 @@
     },
     {
       "canonical": "Envoy overload manager: overload.<resource>.pressure",
-      "category": "web_tools",
-      "dashboard_omitted": null,
+      "component": "tools",
       "help": "Memory the built-in web fetches in flight hold together (their bodies and extraction, estimated), out of the budget.",
       "labels": [],
       "name": "streamscope_proxy_web_fetch_memory_held_bytes",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1392,11 +1368,11 @@
     },
     {
       "canonical": "Envoy overload manager: resource monitor max",
-      "category": "web_tools",
-      "dashboard_omitted": null,
+      "component": "tools",
       "help": "The budget the built-in web fetches share (WEB_FETCH_MEMORY_MIB).",
       "labels": [],
       "name": "streamscope_proxy_web_fetch_memory_limit_bytes",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1404,43 +1380,8 @@
       "unit": "bytes"
     },
     {
-      "canonical": "Envoy overload manager: overload.<action>.active (requests refused)",
-      "category": "web_tools",
-      "dashboard_omitted": null,
-      "help": "Web fetches refused for memory: busy (other fetches hold the rest of the budget), exceeded (the page alone needs more than the whole budget).",
-      "labels": [
-        {
-          "name": "reason",
-          "values": [
-            "busy",
-            "exceeded"
-          ]
-        }
-      ],
-      "name": "streamscope_proxy_web_fetch_memory_refusals_total",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "counter",
-      "unit": "fetches"
-    },
-    {
-      "canonical": "Tokio: blocking_queue_depth",
-      "category": "web_tools",
-      "dashboard_omitted": null,
-      "help": "Fetched pages waiting for a text-extraction thread.",
-      "labels": [],
-      "name": "streamscope_proxy_web_extractions_queued",
-      "presence": "always",
-      "samples": "every",
-      "service": "proxy",
-      "type": "gauge",
-      "unit": "pages"
-    },
-    {
       "canonical": "OTel: http.client.request.duration{error.type} (count)",
-      "category": "web_tools",
-      "dashboard_omitted": null,
+      "component": "tools",
       "help": "Built-in web searches and fetches this gateway ran (on the Web MCP server or for a model's web tool), each counted once with its audit record, by operation and result: ok, or the audit's error category (bot_challenge: a bot wall answered for the page; url_filter_denied or ssrf_refused: the address is not allowed; oversized or fetch_memory_exceeded: the page is too large; fetch_memory_busy: the fetch memory budget was held by other fetches; …).",
       "labels": [
         {
@@ -1477,6 +1418,7 @@
         }
       ],
       "name": "streamscope_proxy_web_operations_total",
+      "page": "debug",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1485,11 +1427,11 @@
     },
     {
       "canonical": "Prometheus process collector: process_start_time_seconds",
-      "category": "process",
-      "dashboard_omitted": null,
+      "component": "resources",
       "help": "Start time of the process since the Unix epoch, in seconds.",
       "labels": [],
       "name": "process_start_time_seconds",
+      "page": "key",
       "presence": "always",
       "samples": "every",
       "service": "proxy",
@@ -1498,11 +1440,11 @@
     },
     {
       "canonical": "cAdvisor: container_cpu_usage_seconds_total",
-      "category": "process",
-      "dashboard_omitted": null,
+      "component": "resources",
       "help": "Cumulative cgroup CPU time.",
       "labels": [],
       "name": "streamscope_proxy_cpu_seconds_total",
+      "page": "key",
       "presence": "cgroup",
       "samples": "every",
       "service": "proxy",
@@ -1511,11 +1453,11 @@
     },
     {
       "canonical": "cAdvisor: container_memory_working_set_bytes",
-      "category": "process",
-      "dashboard_omitted": null,
+      "component": "resources",
       "help": "Cgroup memory working set.",
       "labels": [],
       "name": "streamscope_proxy_memory_working_set_bytes",
+      "page": "key",
       "presence": "cgroup",
       "samples": "every",
       "service": "proxy",
@@ -1524,11 +1466,11 @@
     },
     {
       "canonical": "cAdvisor: container_spec_memory_limit_bytes",
-      "category": "process",
-      "dashboard_omitted": null,
+      "component": "resources",
       "help": "Cgroup memory limit (memory.max).",
       "labels": [],
       "name": "streamscope_proxy_memory_limit_bytes",
+      "page": "key",
       "presence": "cgroup",
       "samples": "every",
       "service": "proxy",
@@ -1537,11 +1479,11 @@
     },
     {
       "canonical": "Prometheus process collector: process_resident_memory_bytes",
-      "category": "process",
-      "dashboard_omitted": "benchmark builds only; release images never render it",
+      "component": "resources",
       "help": "The process's resident set now.",
       "labels": [],
       "name": "streamscope_proxy_process_rss_bytes",
+      "page": "debug",
       "presence": "feature:alloc-stats",
       "samples": "every",
       "service": "proxy",
@@ -1550,11 +1492,11 @@
     },
     {
       "canonical": "Linux: VmHWM",
-      "category": "process",
-      "dashboard_omitted": "benchmark builds only; release images never render it",
+      "component": "resources",
       "help": "The largest resident set the process has had.",
       "labels": [],
       "name": "streamscope_proxy_process_peak_rss_bytes",
+      "page": "debug",
       "presence": "feature:alloc-stats",
       "samples": "every",
       "service": "proxy",
@@ -1563,8 +1505,7 @@
     },
     {
       "canonical": "Prometheus: <component>_build_info",
-      "category": "admin_http",
-      "dashboard_omitted": null,
+      "component": "control_plane",
       "help": "Build information (constant 1).",
       "labels": [
         {
@@ -1573,6 +1514,7 @@
         }
       ],
       "name": "streamscope_admin_build_info",
+      "page": "key",
       "presence": "always",
       "samples": "every",
       "service": "admin",
@@ -1581,11 +1523,11 @@
     },
     {
       "canonical": "kube-state-metrics: kube_pod_status_ready (inverted: 1 = up but not serving)",
-      "category": "admin_http",
-      "dashboard_omitted": null,
+      "component": "control_plane",
       "help": "1 when this replica booted degraded (a start-up step such as a migration failed with the database reachable): it answers every API request 503 MIGRATION_FAILED and reports only its build, its process figures and this gauge. 0 on a normal boot.",
       "labels": [],
       "name": "streamscope_admin_degraded",
+      "page": "key",
       "presence": "always",
       "samples": "every",
       "service": "admin",
@@ -1594,8 +1536,7 @@
     },
     {
       "canonical": "OTel HTTP: http.server.request.duration count by http.response.status_code",
-      "category": "admin_http",
-      "dashboard_omitted": null,
+      "component": "control_plane",
       "help": "Responses served on the main API listener, by HTTP status class.",
       "labels": [
         {
@@ -1611,6 +1552,7 @@
         }
       ],
       "name": "streamscope_admin_http_responses_total",
+      "page": "key",
       "presence": "normal_boot",
       "samples": "every",
       "service": "admin",
@@ -1619,11 +1561,11 @@
     },
     {
       "canonical": "OTel HTTP: http.server.request.duration",
-      "category": "admin_http",
-      "dashboard_omitted": null,
+      "component": "control_plane",
       "help": "Time from a request's arrival on the main API listener to its response headers, for every route but the gateways' own protocol (configuration sync holds a quiet answer for seconds; ingest has its own histogram), whose responses are still counted by class.",
       "labels": [],
       "name": "streamscope_admin_http_request_duration_seconds",
+      "page": "key",
       "presence": "normal_boot",
       "samples": "every",
       "service": "admin",
@@ -1632,8 +1574,7 @@
     },
     {
       "canonical": "Keycloak: keycloak_logins / keycloak_failed_login_attempts",
-      "category": "admin_http",
-      "dashboard_omitted": null,
+      "component": "control_plane",
       "help": "Authentication attempts, by method and result: ok (the credential was accepted), refused (a wrong, unknown, revoked or expired credential, or a malformed request), rate_limited (refused by a per-address or per-account limit before it was checked) or error (the server could not check it: the database or the identity provider did not answer). An automation key counts every request that presents one; an OAuth device still waiting for its user is not an attempt. No label names who tried, from where, or for which organisation.",
       "labels": [
         {
@@ -1659,6 +1600,7 @@
         }
       ],
       "name": "streamscope_admin_auth_attempts_total",
+      "page": "key",
       "presence": "normal_boot",
       "samples": "every",
       "service": "admin",
@@ -1667,11 +1609,11 @@
     },
     {
       "canonical": "HikariCP: hikaricp_connections",
-      "category": "database",
-      "dashboard_omitted": null,
+      "component": "database",
       "help": "Open PostgreSQL connections, across the admin API's two pools (the tenant-scoped one and the global-role one).",
       "labels": [],
       "name": "streamscope_admin_db_pool_connections",
+      "page": "key",
       "presence": "normal_boot",
       "samples": "every",
       "service": "admin",
@@ -1680,11 +1622,11 @@
     },
     {
       "canonical": "HikariCP: hikaricp_connections_idle",
-      "category": "database",
-      "dashboard_omitted": null,
+      "component": "database",
       "help": "Idle PostgreSQL connections, across the admin API's two pools.",
       "labels": [],
       "name": "streamscope_admin_db_pool_idle_connections",
+      "page": "key",
       "presence": "normal_boot",
       "samples": "every",
       "service": "admin",
@@ -1693,11 +1635,11 @@
     },
     {
       "canonical": "HikariCP: hikaricp_connections_max",
-      "category": "database",
-      "dashboard_omitted": null,
+      "component": "database",
       "help": "The most connections the admin API's two PostgreSQL pools may open together.",
       "labels": [],
       "name": "streamscope_admin_db_pool_max_connections",
+      "page": "key",
       "presence": "normal_boot",
       "samples": "every",
       "service": "admin",
@@ -1706,8 +1648,7 @@
     },
     {
       "canonical": "HikariCP: hikaricp_connections_acquire_seconds",
-      "category": "database",
-      "dashboard_omitted": null,
+      "component": "database",
       "help": "Time to get a connection from a PostgreSQL pool, for each acquire that got one, by pool: tenant (tenant-scoped requests, the gateway ingest, maintenance work) or global (sign-in, gateway sync, platform tables).",
       "labels": [
         {
@@ -1719,6 +1660,7 @@
         }
       ],
       "name": "streamscope_admin_db_pool_acquire_seconds",
+      "page": "debug",
       "presence": "normal_boot",
       "samples": "every",
       "service": "admin",
@@ -1727,8 +1669,7 @@
     },
     {
       "canonical": "HikariCP: hikaricp_connections_timeout_total",
-      "category": "database",
-      "dashboard_omitted": null,
+      "component": "database",
       "help": "Acquires that got no connection within the pool's acquire timeout (every connection busy, or the database unreachable), by pool. The request that asked fails.",
       "labels": [
         {
@@ -1740,6 +1681,7 @@
         }
       ],
       "name": "streamscope_admin_db_pool_acquire_timeouts_total",
+      "page": "key",
       "presence": "normal_boot",
       "samples": "every",
       "service": "admin",
@@ -1748,8 +1690,7 @@
     },
     {
       "canonical": "Vector: component_discarded_events_total",
-      "category": "database",
-      "dashboard_omitted": null,
+      "component": "database",
       "help": "Audit rows of the console's own trails that were never stored, by trail (admin, portal, security): the database refused the row, did not take it for a minute, or too many security rows were waiting. The change or the sign-in attempt itself was answered.",
       "labels": [
         {
@@ -1762,6 +1703,7 @@
         }
       ],
       "name": "streamscope_admin_audit_rows_lost_total",
+      "page": "key",
       "presence": "normal_boot",
       "samples": "every",
       "service": "admin",
@@ -1770,8 +1712,7 @@
     },
     {
       "canonical": "Vector: component_received_events_total / component_errors_total",
-      "category": "edge_fleet",
-      "dashboard_omitted": null,
+      "component": "audit",
       "help": "Audit shares the gateways sent, by what became of each: committed, rejected (stored without rows the database refused for their data), tenant_deleted, retry (nothing written; the gateway sends it again).",
       "labels": [
         {
@@ -1785,6 +1726,7 @@
         }
       ],
       "name": "streamscope_admin_edge_ingest_shares_total",
+      "page": "key",
       "presence": "normal_boot",
       "samples": "every",
       "service": "admin",
@@ -1793,11 +1735,11 @@
     },
     {
       "canonical": "OTel HTTP: http.server.request.duration (ingest route)",
-      "category": "edge_fleet",
-      "dashboard_omitted": null,
+      "component": "audit",
       "help": "Time to answer one gateway ingest request (its shares, usage and events).",
       "labels": [],
       "name": "streamscope_admin_edge_ingest_duration_seconds",
+      "page": "debug",
       "presence": "normal_boot",
       "samples": "every",
       "service": "admin",
@@ -1806,8 +1748,7 @@
     },
     {
       "canonical": "Consul: consul_health_service_status (count passing)",
-      "category": "edge_fleet",
-      "dashboard_omitted": null,
+      "component": "audit",
       "help": "Gateway replicas, read from the database at scrape: live (synced recently), synced (live and holding the current configuration). Every admin replica reports the fleet: aggregate with max, never sum.",
       "labels": [
         {
@@ -1819,6 +1760,7 @@
         }
       ],
       "name": "streamscope_admin_edge_instances",
+      "page": "debug",
       "presence": "normal_boot",
       "samples": "when_read",
       "service": "admin",
@@ -1826,13 +1768,12 @@
       "unit": "instances"
     },
     {
-      "canonical": "client-go: leader_election_master_status",
-      "category": "leader_workers",
-      "dashboard_omitted": null,
-      "help": "1 only while this replica holds the worker's lock, which it takes for one run and releases before it sleeps: a healthy worker reads 0 most of the time. A run's lock is checked against the database at scrape (at most every few seconds): once the database no longer holds it for the connection that took it (that connection's session died mid-run), the gauge reads 0 though the run goes on; when the check cannot be read it follows the run. Read a worker's liveness from streamscope_admin_leader_acquisitions_total{result=\"won\"} and the age of streamscope_admin_leader_last_release_timestamp_seconds, not from this gauge.",
+      "canonical": "Prometheus batch jobs: <job>_last_success_timestamp_seconds",
+      "component": "database",
+      "help": "Unix time a background worker last finished a run that did its work; a run that failed or was cut short does not move it. One replica runs each worker at a time: take the max across replicas. Until its first success on this replica a worker reads the time the process started, so a start does not look like a failure.",
       "labels": [
         {
-          "name": "lock",
+          "name": "worker",
           "values": [
             "retention",
             "agent",
@@ -1847,73 +1788,8 @@
           ]
         }
       ],
-      "name": "streamscope_admin_leader_held",
-      "presence": "normal_boot",
-      "samples": "every",
-      "service": "admin",
-      "type": "gauge",
-      "unit": "1"
-    },
-    {
-      "canonical": "client-go: leader_election_slowpath_total",
-      "category": "leader_workers",
-      "dashboard_omitted": null,
-      "help": "Attempts to take a worker's lock, by result: won, held_elsewhere (another replica runs it), error (the database could not answer).",
-      "labels": [
-        {
-          "name": "lock",
-          "values": [
-            "retention",
-            "agent",
-            "mcp_oauth_cleanup",
-            "model_autosync",
-            "usage_janitor",
-            "alerts",
-            "appliance_upgrade",
-            "seed_sync",
-            "idp_keys",
-            "export"
-          ]
-        },
-        {
-          "name": "result",
-          "values": [
-            "won",
-            "held_elsewhere",
-            "error"
-          ]
-        }
-      ],
-      "name": "streamscope_admin_leader_acquisitions_total",
-      "presence": "normal_boot",
-      "samples": "every",
-      "service": "admin",
-      "type": "counter",
-      "unit": "attempts"
-    },
-    {
-      "canonical": "Kubernetes CronJob: kube_cronjob_status_last_successful_time",
-      "category": "leader_workers",
-      "dashboard_omitted": null,
-      "help": "Unix time this replica last released a worker's lock after a run, completed or not (a shutdown or a run whose steps failed release it too); 0 until it first has.",
-      "labels": [
-        {
-          "name": "lock",
-          "values": [
-            "retention",
-            "agent",
-            "mcp_oauth_cleanup",
-            "model_autosync",
-            "usage_janitor",
-            "alerts",
-            "appliance_upgrade",
-            "seed_sync",
-            "idp_keys",
-            "export"
-          ]
-        }
-      ],
-      "name": "streamscope_admin_leader_last_release_timestamp_seconds",
+      "name": "streamscope_admin_worker_last_success_timestamp_seconds",
+      "page": "key",
       "presence": "normal_boot",
       "samples": "every",
       "service": "admin",
@@ -1921,13 +1797,12 @@
       "unit": "seconds"
     },
     {
-      "canonical": "kube-state-metrics: kube_cronjob_spec_* (a schedule as a series); Prometheus: the scrape interval as a series",
-      "category": "leader_workers",
-      "dashboard_omitted": null,
-      "help": "The wait a background worker's loop last chose before its next attempt at its lock, as its settings (or, for the agent, the organisations' configured intervals) decide it: a worker whose streamscope_admin_leader_last_release_timestamp_seconds, taken as the max across replicas, is older than a few of these has stalled. Absent until the loop first chooses one on this replica, and for a worker with no cadence (the startup seed reconcile, and the appliance upgrade check off the VM appliance). Every replica runs each loop: aggregate with max.",
+      "canonical": "kube-state-metrics: kube_cronjob_next_schedule_time",
+      "component": "database",
+      "help": "The wait a background worker last chose before its next run, as its settings (or, for the agent, the organisations' configured intervals) decide it: a worker whose last success is older than three of these is failing. Absent until the worker first chooses one on this replica, and for a worker that runs only once (the startup seed reconcile) or not at all here (the appliance upgrade check off the VM appliance).",
       "labels": [
         {
-          "name": "lock",
+          "name": "worker",
           "values": [
             "retention",
             "agent",
@@ -1943,6 +1818,7 @@
         }
       ],
       "name": "streamscope_admin_worker_interval_seconds",
+      "page": "key",
       "presence": "normal_boot",
       "samples": "when_read",
       "service": "admin",
@@ -1951,8 +1827,7 @@
     },
     {
       "canonical": "OTel GenAI: gen_ai.client.operation.duration count by error.type",
-      "category": "leader_workers",
-      "dashboard_omitted": null,
+      "component": "database",
       "help": "Calls the analysis agent made to the LLM of the experts through the gateway, by result: ok, refused (the gateway answered a client error that a retry would repeat; the input is skipped), model_unavailable (the model is not served) or failed (a timeout, a refused key, or a server error left after the retries; the input is tried again next cycle). Counted by the replica that ran the call.",
       "labels": [
         {
@@ -1966,6 +1841,7 @@
         }
       ],
       "name": "streamscope_admin_agent_calls_total",
+      "page": "key",
       "presence": "normal_boot",
       "samples": "every",
       "service": "admin",
@@ -1974,11 +1850,11 @@
     },
     {
       "canonical": "Kafka: kafka_consumergroup_lag",
-      "category": "leader_workers",
-      "dashboard_omitted": null,
+      "component": "database",
       "help": "Sessions the analysis agent has yet to read, summed over the organisations the agent runs now (the agent on, its key set, inside its run window): each organisation's sessions whose latest turn landed after the position of its slowest expert in use (enabled, and in an expert profile that reaches a workspace), in any of its workspaces — an upper bound where profiles split the workspaces, since that expert reads only its profile's — those still in their cooldown included, counted up to 10000 per organisation. Read from the database at scrape (at most every 30 s) and left out when the read does not finish in time. Every admin replica reports it: aggregate with max, never sum.",
       "labels": [],
       "name": "streamscope_admin_agent_backlog_sessions",
+      "page": "debug",
       "presence": "normal_boot",
       "samples": "when_read",
       "service": "admin",
@@ -1987,11 +1863,11 @@
     },
     {
       "canonical": "Amazon SQS: ApproximateAgeOfOldestMessage",
-      "category": "leader_workers",
-      "dashboard_omitted": null,
+      "component": "database",
       "help": "Age of the oldest session activity the analysis agent has yet to read, across the organisations the agent runs now (the agent on, its key set, inside its run window); 0 when nothing waits. A session waits at least its organisation's cooldown and up to its interval by design, so read it against those settings. Read with streamscope_admin_agent_backlog_sessions, and left out with it.",
       "labels": [],
       "name": "streamscope_admin_agent_backlog_oldest_seconds",
+      "page": "debug",
       "presence": "normal_boot",
       "samples": "when_read",
       "service": "admin",
@@ -2000,8 +1876,7 @@
     },
     {
       "canonical": "Alertmanager: alertmanager_notifications_total / alertmanager_notifications_failed_total",
-      "category": "leader_workers",
-      "dashboard_omitted": null,
+      "component": "database",
       "help": "Notifications the alert dispatcher handed to their delivery channel, by result: delivered or failed. Counted by the replica that ran the dispatch.",
       "labels": [
         {
@@ -2013,6 +1888,7 @@
         }
       ],
       "name": "streamscope_admin_notifications_dispatched_total",
+      "page": "key",
       "presence": "normal_boot",
       "samples": "every",
       "service": "admin",
@@ -2021,8 +1897,7 @@
     },
     {
       "canonical": "OpenTelemetry Collector: otelcol_exporter_sent_spans / otelcol_exporter_send_failed_spans",
-      "category": "leader_workers",
-      "dashboard_omitted": null,
+      "component": "database",
       "help": "Attempts to send a session or a security event to a destination an organisation set, by result: sent, retried (the destination failed or could not be reached; tried again for 24 hours) or given_up (it failed for 24 hours, the destination refuses the data, or the session is over the export limit; an administrator can retry it). Counted by the replica that ran the send.",
       "labels": [
         {
@@ -2035,6 +1910,7 @@
         }
       ],
       "name": "streamscope_admin_export_deliveries_total",
+      "page": "key",
       "presence": "normal_boot",
       "samples": "every",
       "service": "admin",
@@ -2043,11 +1919,11 @@
     },
     {
       "canonical": "Prometheus process collector: process_start_time_seconds",
-      "category": "process",
-      "dashboard_omitted": null,
+      "component": "resources",
       "help": "Start time of the process since the Unix epoch, in seconds.",
       "labels": [],
       "name": "process_start_time_seconds",
+      "page": "key",
       "presence": "always",
       "samples": "every",
       "service": "admin",
@@ -2056,11 +1932,11 @@
     },
     {
       "canonical": "cAdvisor: container_cpu_usage_seconds_total",
-      "category": "process",
-      "dashboard_omitted": null,
+      "component": "resources",
       "help": "Cumulative cgroup CPU time.",
       "labels": [],
       "name": "streamscope_admin_cpu_seconds_total",
+      "page": "key",
       "presence": "cgroup",
       "samples": "every",
       "service": "admin",
@@ -2069,11 +1945,11 @@
     },
     {
       "canonical": "cAdvisor: container_memory_working_set_bytes",
-      "category": "process",
-      "dashboard_omitted": null,
+      "component": "resources",
       "help": "Cgroup memory working set.",
       "labels": [],
       "name": "streamscope_admin_memory_working_set_bytes",
+      "page": "key",
       "presence": "cgroup",
       "samples": "every",
       "service": "admin",
@@ -2082,11 +1958,11 @@
     },
     {
       "canonical": "cAdvisor: container_spec_memory_limit_bytes",
-      "category": "process",
-      "dashboard_omitted": null,
+      "component": "resources",
       "help": "Cgroup memory limit (memory.max).",
       "labels": [],
       "name": "streamscope_admin_memory_limit_bytes",
+      "page": "key",
       "presence": "cgroup",
       "samples": "every",
       "service": "admin",

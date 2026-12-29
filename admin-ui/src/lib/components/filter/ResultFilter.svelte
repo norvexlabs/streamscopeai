@@ -5,6 +5,7 @@
    *  figure of a dashboard, and has its own field while it is. */
   import FilterField from './FilterField.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   interface Props {
     by: 'detector' | 'expert';
@@ -17,7 +18,10 @@
   }
   let { by, values = $bindable(), readers, results, onchange }: Props = $props();
 
-  const LABEL = { detector: 'Detector', expert: 'Expert' } as const;
+  const TEXT = {
+    detector: { any: m.result_filter_any_detector, deleted: m.result_filter_deleted_detector, result: m.result_filter_detector_result },
+    expert: { any: m.result_filter_any_expert, deleted: m.result_filter_deleted_expert, result: m.result_filter_expert_result },
+  } as const;
   const ANY = '_any';
   const id = $derived(`${by}_id`);
   const result = $derived(`${by}_result`);
@@ -30,20 +34,20 @@
 </script>
 
 {#if readers.length > 0 || chosen}
-  <FilterField label="Found by" class="min-w-40">
+  <FilterField label={m.result_filter_found_by()} class="min-w-40">
     <SelectInput bind:value={() => chosen, choose} {onchange} data-testid={`filter-${by}`}>
-      <option value="">All</option>
-      <option value={ANY}>Any {by}</option>
+      <option value="">{m.browse_all()}</option>
+      <option value={ANY}>{TEXT[by].any()}</option>
       {#if values[id] && !readers.some((e) => e.id === values[id])}
-        <option value={values[id]}>A deleted {by}</option>
+        <option value={values[id]}>{TEXT[by].deleted()}</option>
       {/if}
       {#each readers as e (e.id)}<option value={e.id}>{e.name}</option>{/each}
     </SelectInput>
   </FilterField>
   {#if chosen && values[result] !== 'flagged'}
-    <FilterField label={`${LABEL[by]} result`} class="min-w-32.5">
+    <FilterField label={TEXT[by].result()} class="min-w-32.5">
       <SelectInput bind:value={values[result]} {onchange} data-testid={`filter-${by}-result`}>
-        <option value="">All</option>
+        <option value="">{m.browse_all()}</option>
         {#each Object.entries<string>(results) as [value, label] (value)}<option {value}>{label}</option>{/each}
       </SelectInput>
     </FilterField>

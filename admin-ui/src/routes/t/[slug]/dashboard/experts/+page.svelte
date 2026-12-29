@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { page } from '$app/state';
   import { adminApi } from '#lib/api-client.js';
   import { sessionsHref } from '#lib/deeplinks.js';
@@ -19,8 +20,10 @@
   import { sessionFigures, type ExpertFigures } from '#lib/expertResults.js';
   import { expertName } from '#lib/expertQuestions.js';
   import EmptyState from '#lib/components/EmptyState.svelte';
+  import RichText from '#lib/components/RichText.svelte';
   import Callout from '#lib/components/Callout.svelte';
   import FoundRow from '#lib/components/experts/FoundRow.svelte';
+  import { levelWord } from '#lib/findings.js';
   import IssueLevel from '#lib/components/findings/IssueLevel.svelte';
   import SessionLinkList from '#lib/components/SessionLinkList.svelte';
 
@@ -41,8 +44,8 @@
   /** A figure of the dashboard read; `--` without one. */
   const shown = (n: number | undefined) => (dashboard ? formatCount(n ?? 0) : '--');
   const BOXES = [
-    { key: 'major', label: 'Major', tone: 'error', color: 'var(--error)' },
-    { key: 'minor', label: 'Minor', tone: 'warning', color: 'var(--warning-text)' },
+    { key: 'major', label: levelWord('major'), tone: 'error', color: 'var(--error)' },
+    { key: 'minor', label: levelWord('minor'), tone: 'warning', color: 'var(--warning-text)' },
   ] as const;
   const metricCards = $derived(
     BOXES.map(({ key, label, tone, color }) => {
@@ -50,7 +53,7 @@
       return {
         label,
         value: shown(count),
-        subtitle: count === 1 ? 'session' : 'sessions',
+        subtitle: count === 1 ? m.dash_exp_session() : m.dash_exp_sessions(),
         icon: 'bell' as const,
         iconTone: tone,
         valueColor: count ? color : 'var(--text-primary)',
@@ -118,7 +121,7 @@
       crossIssuesHasMore = read.settle(issuesRes.data?.has_more, crossIssuesHasMore, false);
       dashboardError = readFailure([dashboardRes, foundRes, issuesRes], read.kept);
       scored = read.settle(scoredRes.data, scored, []);
-      scoredError = scoredRes.error ? `The figures could not be read: ${scoredRes.error}` : '';
+      scoredError = scoredRes.error ? m.dash_exp_read_failed({ error: scoredRes.error }) : '';
     } finally {
       loading = false;
     }
@@ -127,16 +130,16 @@
   usePeriodicLoad(loadData);
 </script>
 
-<DashboardScaffold error={dashboardError} title="Experts" subtitle="What the experts found in finished sessions">
+<DashboardScaffold error={dashboardError} title={m.common_experts()} subtitle={m.dash_exp_subtitle()}>
   {#if dashboard && !dashboard.agent.enabled}
-    <div class="mb-6">
-      <Callout severity="warning" title="No expert runs">
-        The agent is switched off. <a href={thref(slug, '/settings?tab=agents')} class="underline">Switch it on in Settings</a>.
+    <div class="mb-4">
+      <Callout severity="warning" title={m.dash_exp_off_title()}>
+        <RichText text={m.dash_exp_off()} links={{ settings: thref(slug, '/settings?tab=agents') }} linkClass="underline" />
       </Callout>
     </div>
   {/if}
 
-  <MetricGrid class="mb-8">
+  <MetricGrid class="mb-4">
     <!-- Placeholders until the first load only: a refresh keeps the real cards
          mounted, so they neither blink nor lose their trend baseline. -->
     {#if !dashboard && !dashboardError}
@@ -150,18 +153,18 @@
     {/if}
   </MetricGrid>
 
-  <div class="mb-6">
+  <div class="mb-4">
     <Panel
       flush
-      title="Sessions with findings"
-      subtitle="The most serious first"
-      action={foundMore ? 'View all sessions' : undefined}
+      title={m.dash_exp_found()}
+      subtitle={m.dash_worst_first()}
+      action={foundMore ? m.dash_exp_view_all() : undefined}
       actionHref={sessionsHref({ expert_found: 'any', ...dashboardScopeParams(consoleScope.period, consoleScope.workspace) }) /* drilldown-ok: the panel's own list, no figure; the cards link theirs */}
       {loading}
       empty={!loading && found.length === 0}
     >
       {#snippet emptySlot()}
-        <EmptyState compact title="The experts found nothing in this period" body="A finished session shows here when an expert finds something in it." />
+        <EmptyState compact title={m.dash_exp_found_none()} body={m.dash_exp_found_none_body()} />
       {/snippet}
       <div class="divide-y divide-(--border)">
         {#each found as item (item.session_id)}<FoundRow found={item} />{/each}
@@ -170,8 +173,8 @@
   </div>
 
   {#if crossIssues.length > 0}
-    <div class="mb-6">
-      <Panel flush title="Across sessions" subtitle={`Patterns that several sessions share${crossIssuesHasMore ? `: the first ${crossIssues.length}` : ''}`}>
+    <div class="mb-4">
+      <Panel flush title={m.dash_exp_across()} subtitle={crossIssuesHasMore ? m.dash_exp_across_sub_first({ count: crossIssues.length }) : m.dash_exp_across_sub()}>
         <div class="divide-y divide-(--border)">
           {#each crossIssues as issue (issue.id)}
             <div class="px-6 py-3 flex items-start gap-3">
@@ -179,7 +182,7 @@
               <div class="flex-1 min-w-0">
                 <p class="text-sm text-(--text-primary)">{issue.note}</p>
                 <div class="mt-1.5">
-                  <SessionLinkList sessionIds={issue.source_session_ids} label="Sessions:" />
+                  <SessionLinkList sessionIds={issue.source_session_ids} label={m.dash_exp_sessions_label()} />
                 </div>
               </div>
               <span class="shrink-0 text-xs text-(--text-secondary)">{formatTimeAgo(issue.created_at)}</span>
@@ -192,22 +195,22 @@
 
   <Panel
     flush
-    title="Experts that give a score"
-    subtitle="How many sessions each read, and how many had a problem. A number opens them."
-    action="Definitions"
+    title={m.dash_exp_scored()}
+    subtitle={m.dash_exp_scored_sub()}
+    action={m.dash_exp_definitions()}
     actionHref="/experts?tab=experts"
     {loading}
     error={scoredError}
     empty={!loading && running.length === 0}
   >
     {#snippet emptySlot()}
-      <EmptyState compact title="No expert that gives a score runs" body="Create one under Experts, Definitions, then choose it in a profile." />
+      <EmptyState compact title={m.dash_exp_scored_none()} body={m.dash_exp_scored_none_body()} />
     {/snippet}
     <ScoredExperts experts={running} />
   </Panel>
   {#if idle > 0}
     <p class="mt-3 text-xs text-(--text-secondary)">
-      {idle} more {idle === 1 ? 'expert runs' : 'experts run'} nowhere: <a href={thref(slug, '/experts?tab=experts')} class="text-(--accent) hover:underline">see them in Definitions</a>.
+      <RichText text={idle === 1 ? m.dash_exp_idle_one() : m.dash_exp_idle_other({ count: idle })} links={{ definitions: thref(slug, '/experts?tab=experts') }} />
     </p>
   {/if}
 </DashboardScaffold>

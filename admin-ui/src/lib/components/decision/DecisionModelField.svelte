@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   /** The choice of a default decision model, or how to get one, step by step. */
   import { page } from '$app/state';
   import { nothingToChoose, type AgentModels } from '#lib/expertModels.js';
@@ -26,19 +28,19 @@
 
 {#if none}
   <ol class="list-decimal pl-5 text-sm text-(--text-primary) space-y-1" data-testid="decision-model-steps">
-    <li><a href={thref(slug, '/gateways/llm?tab=upstream')} class="text-(--accent) hover:underline">Add a decision model</a> as a server, with the protocol “Decision model”.</li>
-    <li><a href={thref(slug, agent ? `/workspaces/${agent}?tab=access` : '/workspaces')} class="text-(--accent) hover:underline">Give the Agent workspace access</a> to it.</li>
-    <li>Come back and choose it here.</li>
+    <li><RichText text={m.decision_steps_add()} links={{ servers: thref(slug, '/gateways/llm?tab=upstream') }} /></li>
+    <li><RichText text={m.decision_steps_grant()} links={{ access: thref(slug, agent ? `/workspaces/${agent}?tab=access` : '/workspaces') }} /></li>
+    <li>{m.decision_steps_choose()}</li>
   </ol>
 {:else}
   <AgentModelSelect
     {id}
-    noun="decision model"
+    noun={/* i18n-ok: a code */ 'decision model'}
     bind:value
     models={models.decision}
     loaded={models.loaded}
     {disabled}
-    emptyLabel={stored ? 'None' : 'Choose a decision model'}
+    emptyLabel={stored ? m.common_none() : m.model_select_choose_decision()}
   />
   {#if !value}<FormError severity="warning" class="mt-2" message={warning} />{/if}
 {/if}

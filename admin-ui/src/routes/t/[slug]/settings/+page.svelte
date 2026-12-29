@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import TabbedPage from '#lib/components/page/TabbedPage.svelte';
   import { useTabState } from '#lib/hooks.svelte.js';
   import ProxySettingsSection from '#lib/components/settings/ProxySettingsSection.svelte';
@@ -27,18 +29,18 @@
   const isSystemTenant = page.data?.user?.tenant_slug === 'system';
 
   const TABS: { id: Tab; label: string; audience: Audience; superAdmin?: boolean }[] = [
-    { id: 'system',          label: 'System',          audience: 'system', superAdmin: true },
-    { id: 'egress',          label: 'Egress',          audience: 'system', superAdmin: true },
-    { id: 'storage',         label: 'Database',        audience: 'system', superAdmin: true },
-    { id: 'defaults',        label: 'Defaults',        audience: 'both' },
-    { id: 'budget',          label: 'Budget',          audience: 'tenant' },
-    { id: 'accounting',      label: 'Accounting',      audience: 'tenant' },
-    { id: 'proxy',           label: 'Proxy',           audience: 'tenant' },
-    { id: 'scripts',         label: 'Scripts',         audience: 'tenant' },
-    { id: 'audit-retention', label: 'Audit Retention', audience: 'tenant' },
-    { id: 'agents',          label: 'Agent',           audience: 'tenant' },
-    { id: 'cache',           label: 'Response Cache',  audience: 'tenant' },
-    { id: 'priority',        label: 'Priority',        audience: 'tenant' },
+    { id: 'system',          label: m.common_system(),          audience: 'system', superAdmin: true },
+    { id: 'egress',          label: m.settings_tab_egress(),          audience: 'system', superAdmin: true },
+    { id: 'storage',         label: m.settings_tab_database(),        audience: 'system', superAdmin: true },
+    { id: 'defaults',        label: m.settings_tab_defaults(),        audience: 'both' },
+    { id: 'budget',          label: m.settings_tab_budget(),          audience: 'tenant' },
+    { id: 'accounting',      label: m.settings_tab_accounting(),      audience: 'tenant' },
+    { id: 'proxy',           label: m.settings_tab_proxy(),           audience: 'tenant' },
+    { id: 'scripts',         label: m.settings_tab_scripts(),         audience: 'tenant' },
+    { id: 'audit-retention', label: m.settings_tab_audit_retention(), audience: 'tenant' },
+    { id: 'agents',          label: m.settings_tab_agent(),           audience: 'tenant' },
+    { id: 'cache',           label: m.settings_tab_cache(),  audience: 'tenant' },
+    { id: 'priority',        label: m.common_priority(),        audience: 'tenant' },
   ];
 
   const visibleTabs = TABS.filter((t) => {
@@ -66,27 +68,26 @@
     const { data } = await adminApi.GET('/api/v1/admin/settings');
     if (data) {
       const inh = extractInheritedDefaults(data);
-      const m: string[] = [];
-      if (!inh.proxy_public_url) m.push('proxy_public_url');
-      if (!inh.admin_public_url) m.push('admin_public_url');
-      missingKeys = m;
+      const missing: string[] = [];
+      if (!inh.proxy_public_url) missing.push('proxy_public_url');
+      if (!inh.admin_public_url) missing.push('admin_public_url');
+      missingKeys = missing;
     }
   });
 </script>
 
 {#if missingKeys.length > 0}
   <div class="mb-4 p-4 rounded-lg bg-(--warning-bg) border border-(--warning-border) text-(--warning) text-sm">
-    <p class="font-semibold mb-1">Public URL{missingKeys.length === 1 ? '' : 's'} not configured: <code class="font-mono">{missingKeys.join(', ')}</code></p>
+    <p class="font-semibold mb-1"><RichText text={missingKeys.length === 1 ? m.settings_public_url_missing_one({ keys: missingKeys[0] }) : m.settings_public_url_missing_other({ keys: missingKeys.join(', ') })} /></p>
     <p>
-      Quickstart snippets, MCP OAuth, login links, and CORS allowlists all read these values. Without them, dependent features fail closed for this tenant.
-      The platform operator sets defaults on the system tenant; tenant admins can override on the Defaults tab.
+      {m.settings_public_url_missing_body()}
     </p>
   </div>
 {/if}
 
 <TabbedPage
-  title="Settings"
-  subtitle={isSystemTenant ? 'Platform-tier settings — defaults inherited by every tenant.' : 'Tenant-scoped settings consolidated from across the admin UI.'}
+  title={m.common_settings()}
+  subtitle={isSystemTenant ? m.settings_subtitle_system() : m.settings_subtitle_tenant()}
   tabs={visibleTabs.map((t) => ({ id: t.id, label: t.label }))}
   activeTab={tab.current}
   onTabChange={(t: Tab) => (tab.current = t)}

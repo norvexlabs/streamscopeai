@@ -169,7 +169,7 @@ impl SyncError {
             SyncError::Discovery(e) => format!("discovery failed: {}", e.message),
             SyncError::Implausible { discovered, existing } => implausible_message(*discovered, *existing),
             SyncError::NameConflict { name } => format!(
-                "downstream name '{name}' is already in use by another downstream — refusing to mirror"
+                "downstream name '{name}' is already in use by another downstream provider"
             ),
             SyncError::Db(e) => format!("database error: {e}"),
         }
@@ -183,9 +183,9 @@ impl SyncError {
 /// of the server's endpoints is silent, and an empty answer's always).
 fn implausible_message(discovered: usize, existing: usize) -> String {
     if discovered == 0 {
-        format!("implausible discovery: provider listed no models vs {existing} configured — refusing to remove; check the server is up and sync again")
+        format!("the provider listed no models, but {existing} are configured, so nothing was removed. Check that the server is up, then sync again")
     } else {
-        format!("implausible discovery: provider returned {discovered} models vs {existing} configured — refusing to remove; once every endpoint of the server is up and answering, review the sync to accept the change")
+        format!("the provider listed only {discovered} models, but {existing} are configured, so nothing was removed. Check that every endpoint of the server answers, then review the sync to accept the change")
     }
 }
 
@@ -435,7 +435,7 @@ pub(crate) async fn discover_all(server: &SyncServer) -> Vec<EndpointAnswer> {
 pub(crate) fn nobody_answered(answers: &[EndpointAnswer]) -> Option<SyncError> {
     if answers.iter().all(|a| matches!(a.answer, Discovery::NotAsked)) {
         return Some(SyncError::Discovery(
-            crate::routes::ApiError::bad_request("server has no enabled endpoint to discover against")
+            crate::routes::ApiError::bad_request("the server has no enabled endpoint, so its models cannot be listed: turn one on first")
                 .code(crate::routes::ApiErrorCode::UpstreamUrlMissing),
         ));
     }
@@ -1027,9 +1027,11 @@ pub(crate) async fn run_sync(
 /// another's progress. On success the status row is updated; on
 /// failure the transaction is rolled back and a failure status is recorded
 /// OUTSIDE the rolled-back transaction (otherwise the record would vanish too).
-pub async fn run_tenant_autosync(pool: &Db, mut db: TenantConn, interval_hours: i64) {
+///
+/// An error is the database's: a server whose provider did not answer keeps
+/// its failure on its own row.
+pub async fn run_tenant_autosync(pool: &Db, mut db: TenantConn, interval_hours: i64) -> anyhow::Result<()> {
     let tenant = db.tenant_id();
-    let tenant_id = db.tenant_uuid();
     // A provider with no models-listing endpoint is excluded: discovery cannot
     // succeed, so selecting it would log a perpetual failure status no operator
     // can see or turn off, and the gateway UI hides the toggle for the same
@@ -1053,8 +1055,7 @@ pub async fn run_tenant_autosync(pool: &Db, mut db: TenantConn, interval_hours: 
     {
         Ok(rows) => rows,
         Err(e) => {
-            tracing::error!(tenant_id = %tenant_id, "autosync: list due servers: {e}");
-            return;
+            anyhow::bail!("autosync: list due servers: {e}");
         }
     };
 
@@ -1064,6 +1065,7 @@ pub async fn run_tenant_autosync(pool: &Db, mut db: TenantConn, interval_hours: 
     due.retain(|s| UpstreamTransport::from_str_relaxed(&s.transport).publishes_model_list());
     drop(db);
 
+    let mut database_failed = None;
     for DueServer { id: server_id, name, .. } in due {
         // Until the server has had a SUCCESSFUL autosync, every pass is add-only
         // so the reconciler never disables the operator's just-configured routes
@@ -1079,17 +1081,25 @@ pub async fn run_tenant_autosync(pool: &Db, mut db: TenantConn, interval_hours: 
             }
             Err(e) => {
                 let reason = e.reason();
+                // The database's failure is this worker's own: the server stays
+                // due, so the next pass meets it again instead of finding
+                // nothing to do and passing for a success.
+                let own = matches!(e, SyncError::Db(_));
                 // The failure status MUST be written outside the rolled-back tx.
                 match pool.tenant(tenant).await {
                     Ok(mut db) => {
-                        let _ = record_sync_failure(db.conn(), server_id, &reason, true).await;
+                        let _ = record_sync_failure(db.conn(), server_id, &reason, !own).await;
                     }
                     Err(e) => tracing::error!(%server_id, "sync failure-status write: {e}"),
                 }
                 tracing::warn!(server = %name, "autosync skipped: {reason}");
+                if own {
+                    database_failed = Some(reason);
+                }
             }
         }
     }
+    database_failed.map_or(Ok(()), |reason| Err(anyhow::anyhow!("autosync: {reason}")))
 }
 
 /// A server the autosync worker has selected to re-discover this pass.

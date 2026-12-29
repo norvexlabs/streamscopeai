@@ -19,6 +19,7 @@
   import Skeleton from '#lib/components/Skeleton.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   let workspaces = $state<WorkspaceSummary[]>([]);
   let loading = $state(true);
@@ -38,7 +39,7 @@
       params: { query: { offset: 0, limit: 200 } },
     });
     if (error) {
-      loadError = extractError(error, 'Failed to load workspaces');
+      loadError = extractError(error, m.mcp_grant_load_failed());
     } else {
       workspaces = data?.items ?? [];
     }
@@ -67,7 +68,7 @@
       },
     });
     if (error) {
-      createError = extractError(error, 'Failed to create workspace');
+      createError = extractError(error, m.ws_list_err_create());
     } else {
       showCreate = false;
       if (data?.id) {
@@ -81,15 +82,15 @@
 </script>
 
 <Page
-  title="Workspaces"
-  subtitle="A workspace bundles members, an allowlist of providers and MCP servers, a budget and rate ceiling, and per-workspace tool-rule overrides. Keys are minted inside a workspace and billed against it."
+  title={m.common_workspaces()}
+  subtitle={m.ws_list_subtitle()}
 >
   {#snippet actions()}
     <button
       onclick={openCreate}
       class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) rounded-lg text-sm font-medium transition-colors"
     >
-      + New Workspace
+      {m.ws_list_new()}
     </button>
   {/snippet}
 
@@ -104,7 +105,7 @@
       <Skeleton variant="row" />
     </div>
   {:else if workspaces.length === 0}
-    <EmptyState title="No workspaces" body="Create a workspace to organize access and budgets.">
+    <EmptyState title={m.ws_list_empty()} body={m.ws_list_empty_body()}>
       {#snippet icon()}<Icon name="building" size="lg" tone="neutral" />{/snippet}
     </EmptyState>
   {:else}
@@ -112,11 +113,11 @@
       <table class="w-full text-sm">
         <thead>
           <tr class="border-b border-(--border) bg-(--bg-primary)/30">
-            <th class="px-6 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider">Name</th>
-            <th class="px-6 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider">Tool Profile</th>
-            <th class="px-6 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider">Members</th>
-            <th class="px-6 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider">Providers</th>
-            <th class="px-6 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider">MCP Servers</th>
+            <th class="px-6 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider">{m.common_name()}</th>
+            <th class="px-6 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider">{m.ws_list_tool_profile()}</th>
+            <th class="px-6 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{m.ws_list_members()}</th>
+            <th class="px-6 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{m.common_providers()}</th>
+            <th class="px-6 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{m.ws_list_mcp()}</th>
           </tr>
         </thead>
         <tbody>
@@ -134,13 +135,13 @@
                   <Icon name="building" size="sm" tone="neutral" />
                   <a href={thref(slug, `/workspaces/${ws.id}`)} class="hover:underline">{ws.name}</a>
                   {#if ws.role === 'default'}
-                    <span class="px-1.5 py-0.5 text-[10px] font-medium rounded-full bg-(--accent)/10 text-(--accent) border border-(--accent)">Default</span>
+                    <span class="px-1.5 py-0.5 text-[10px] font-medium rounded-full bg-(--accent)/10 text-(--accent) border border-(--accent)">{m.common_default()}</span>
                   {/if}
                   {#if ws.role === 'agent'}
-                    <span class="px-1.5 py-0.5 text-[10px] font-medium rounded-full bg-(--accent)/10 text-(--accent) border border-(--accent)">Agent</span>
+                    <span class="px-1.5 py-0.5 text-[10px] font-medium rounded-full bg-(--accent)/10 text-(--accent) border border-(--accent)">{m.ws_list_agent()}</span>
                   {/if}
                   {#if ws.role === 'inline'}
-                    <span class="px-1.5 py-0.5 text-[10px] font-medium rounded-full bg-(--accent)/10 text-(--accent) border border-(--accent)">Inline AI</span>
+                    <span class="px-1.5 py-0.5 text-[10px] font-medium rounded-full bg-(--accent)/10 text-(--accent) border border-(--accent)">{/* i18n-ok: a product name */ 'Inline AI'}</span>
                   {/if}
                 </span>
               </td>
@@ -148,7 +149,7 @@
                 {#if toolsProfile}
                   <TagBadge color="teal">{toolsProfile.name}</TagBadge>
                 {:else}
-                  <span class="text-xs text-(--text-tertiary)">Default</span>
+                  <span class="text-xs text-(--text-tertiary)">{m.common_default()}</span>
                 {/if}
               </td>
               <td class="px-6 py-3 text-right font-mono tabular-nums text-(--text-secondary)">{ws.member_count}</td>
@@ -166,13 +167,13 @@
   {/if}
 </Page>
 
-<Modal open={showCreate} title="New Workspace" onclose={() => (showCreate = false)} maxWidth="max-w-md">
+<Modal open={showCreate} title={m.ws_list_new_title()} onclose={() => (showCreate = false)} maxWidth="max-w-md">
   <div class="space-y-4">
-    <FormField label="Name *">
-      <TextInput bind:value={newName} placeholder="Production" />
+    <FormField label={m.automation_name()}>
+      <TextInput bind:value={newName} placeholder={m.ws_list_name_example()} />
     </FormField>
-    <FormField label="Description">
-      <TextInput bind:value={newDescription} placeholder="Optional" />
+    <FormField label={m.common_description()}>
+      <TextInput bind:value={newDescription} placeholder={m.common_optional()} />
     </FormField>
     <FormError message={createError} />
     <div class="flex items-center justify-end gap-2">
@@ -180,14 +181,14 @@
         onclick={() => (showCreate = false)}
         class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) transition-colors"
       >
-        Cancel
+        {m.common_cancel()}
       </button>
       <button
         onclick={createWorkspace}
         disabled={creating || !newName.trim()}
         class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) transition-opacity disabled:opacity-50"
       >
-        {creating ? 'Creating…' : 'Create'}
+        {creating ? m.common_creating() : m.common_create()}
       </button>
     </div>
   </div>

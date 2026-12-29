@@ -1,5 +1,9 @@
 <script lang="ts">
   import { adminApi } from '#lib/api-client.js';
+  import { extractError } from '#lib/api-helpers.js';
+  import { m } from '#lib/paraglide/messages.js';
+  import { toast } from '#lib/toast.svelte.js';
+  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import type { UsersKeysDashboardResponse } from '#lib/api-types.js';
   import { consoleScope, currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
@@ -26,16 +30,31 @@
     loading = false;
   }
 
-  async function revokeDormantKey(keyId: string) {
+  let revoking = $state<{ id: string; name: string } | null>(null);
+  async function revokeDormantKey() {
+    if (!revoking) return;
+    const { id } = revoking;
+    revoking = null;
     const { error } = await adminApi.POST('/api/v1/admin/keys/{id}/actions/revoke', {
-      params: { path: { id: keyId } },
+      params: { path: { id } },
     });
-    if (!error) await loadDashboard();
+    if (error) toast.error(extractError(error, m.dash_users_revoke_failed()));
+    else await loadDashboard();
   }
 
   usePeriodicLoad(loadDashboard);
 </script>
 
-<DashboardScaffold {error} title="Users" subtitle="Who spends the most, and which keys are idle or about to expire">
-  <UsersDashboard {data} {loading} periodDays={consoleScope.periodDays} onRevokeDormantKey={revokeDormantKey} />
+<DashboardScaffold {error} title={m.common_users()} subtitle={m.dash_users_subtitle()}>
+  <UsersDashboard {data} {loading} periodDays={consoleScope.periodDays} onRevokeDormantKey={(id, name) => (revoking = { id, name })} />
 </DashboardScaffold>
+
+<ConfirmDialog
+  open={revoking !== null}
+  title={m.dash_users_revoke_title()}
+  message={m.dash_users_revoke_body({ key: revoking?.name ?? '' })}
+  confirmLabel={m.common_revoke()}
+  destructive
+  onconfirm={revokeDormantKey}
+  oncancel={() => (revoking = null)}
+/>

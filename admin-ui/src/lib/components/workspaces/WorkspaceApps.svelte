@@ -4,6 +4,7 @@
   import { thref } from '#lib/tenant.js';
   import { APP_STATE, appState, type OidcApp } from '#lib/oidcApps.js';
   import StatusChip from '#lib/components/StatusChip.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   let { apps }: { apps: readonly OidcApp[] } = $props();
   const slug = $derived(page.params.slug ?? '');
@@ -11,7 +12,7 @@
 
 <section class="space-y-2" data-testid="workspace-apps">
   <h3 class="text-sm font-semibold text-(--text-primary)">
-    Apps that use this workspace
+    {m.ws_apps_title()}
     <span class="ml-1 text-xs font-normal text-(--text-secondary)">{apps.length}</span>
   </h3>
   {#if apps.length > 0}
@@ -26,7 +27,7 @@
     </ul>
   {/if}
   <p class="text-xs text-(--text-secondary)">
-    Applications your people sign in to can use this workspace's models and MCP servers.
-    <a href={thref(slug, '/auth?tab=apps')} class="text-(--accent) hover:underline">Manage apps</a>
+    {m.ws_apps_intro()}
+    <a href={thref(slug, '/auth?tab=apps')} class="text-(--accent) hover:underline">{m.ws_apps_manage()}</a>
   </p>
 </section>

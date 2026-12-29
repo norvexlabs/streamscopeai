@@ -4,6 +4,7 @@
   // period. Health and configuration come from
   // the server resource; traffic, latency, refusals and live load from
   // /analytics/servers, joined by id. A row opens the server's own dashboard.
+  import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { fetchAllPages } from '#lib/api-helpers.js';
   import type { components } from '#lib/generated/api-types.js';
@@ -105,48 +106,48 @@
 
   const cards = $derived([
     {
-      label: 'Servers',
+      label: m.common_servers(),
       value: formatCount(servers.length),
-      subtitle: `${count('down')} down · ${count('degraded')} degraded`,
-      subtitle2: `${count('healthy')} healthy`,
+      subtitle: m.dash_fleet_down({ down: count('down'), degraded: count('degraded') }),
+      subtitle2: m.dash_fleet_healthy({ count: count('healthy') }),
       icon: 'edge' as const,
       valueColor: count('down') > 0 ? 'var(--error)' : count('degraded') > 0 ? 'var(--warning)' : undefined,
     },
     {
       // Attempts: a request that moved on from one server to another counts at
       // both, so this can exceed the requests the LLM page counts.
-      label: 'Attempts',
-      period: `${consoleScope.periodDays}d`,
+      label: m.dash_attempts(),
+      period: m.period_days({ days: consoleScope.periodDays }),
       value: fleet ? formatCount(totals.requests) : '--',
       // Of what was sent: a refusal is not a failure.
-      subtitle: fleet ? `${formatShare(totals.errors, sentOf(totals))} failed` : undefined,
+      subtitle: fleet ? m.dash_fleet_failed({ pct: formatShare(totals.errors, sentOf(totals)) }) : undefined,
       icon: 'requests' as const,
       trendValue: fleet ? totals.requests : undefined,
     },
     {
-      label: 'Refused for capacity',
-      period: `${consoleScope.periodDays}d`,
+      label: m.dash_fleet_refused(),
+      period: m.period_days({ days: consoleScope.periodDays }),
       value: fleet ? formatCount(totals.refusals) : '--',
       subtitle: !fleet ? undefined : totals.passedOn > 0
-        ? `${formatCount(totals.passedOn)} moved on to another target`
-        : `${formatShare(totals.refusals, totals.requests)} of attempts`,
+        ? m.dash_fleet_passed_on({ count: formatCount(totals.passedOn) })
+        : m.dash_fleet_of_attempts({ pct: formatShare(totals.refusals, totals.requests) }),
       icon: 'blocked' as const,
       valueColor: totals.refusals > 0 ? 'var(--warning)' : undefined,
       trendValue: fleet ? totals.refusals : undefined,
     },
     {
-      label: 'Waited for capacity',
-      period: `${consoleScope.periodDays}d`,
+      label: m.dash_waited(),
+      period: m.period_days({ days: consoleScope.periodDays }),
       value: fleet ? formatCount(totals.queued) : '--',
-      subtitle: fleet ? `${formatShare(totals.queued, sentOf(totals))} of requests sent` : undefined,
+      subtitle: fleet ? m.dash_fleet_of_sent({ pct: formatShare(totals.queued, sentOf(totals)) }) : undefined,
       icon: 'clock' as const,
       trendValue: fleet ? totals.queued : undefined,
     },
     {
-      label: 'In flight now',
+      label: m.dash_in_flight_now(),
       value: totals.live > 0 ? formatCount(totals.inFlight) : '--',
-      subtitle: totals.live > 0 ? `${formatCount(totals.held)} held at the gateway` : fleet ? 'No gated server reporting' : undefined,
-      subtitle2: totals.live > 0 && totals.capacity != null ? `of ${formatCount(totals.capacity)} slots` : undefined,
+      subtitle: totals.live > 0 ? m.dash_fleet_held_gateway({ count: formatCount(totals.held) }) : fleet ? m.dash_fleet_none_gated() : undefined,
+      subtitle2: totals.live > 0 && totals.capacity != null ? m.dash_fleet_of_slots({ count: formatCount(totals.capacity) }) : undefined,
       icon: 'bolt' as const,
     },
   ]);
@@ -154,37 +155,37 @@
 </script>
 
 <DashboardScaffold
-  title="Servers"
+  title={m.common_servers()}
   {error}
-  subtitle="Every LLM upstream server: whether it can serve now, its load, latency and scheduling"
+  subtitle={m.dash_fleet_subtitle()}
 >
-  <MetricGrid class="mb-6">
+  <MetricGrid class="mb-4">
     {#each cards as card (card.label)}
       <MetricCard {...card} loading={loading && fleet == null} />
     {/each}
   </MetricGrid>
 
   <Panel
-    title="Servers"
-    subtitle="Down and degraded first, then by traffic. A request that moved on to another server counts at both. Latency excludes the wait for capacity."
+    title={m.common_servers()}
+    subtitle={m.dash_fleet_panel_sub()}
     flush
     {loading}
     empty={!loading && rows.length === 0}
-    emptyMessage="No LLM upstream server is configured."
+    emptyMessage={m.dash_fleet_none()}
   >
     <div class="overflow-x-auto">
       <table class="w-full text-sm" data-server-fleet>
         <thead>
           <tr class="border-b border-(--border) text-xs text-(--text-secondary) uppercase tracking-wider">
-            <th class="px-5 py-2.5 text-left font-medium">Server</th>
-            <th class="px-3 py-2.5 text-left font-medium">Health</th>
-            <th class="px-3 py-2.5 text-right font-medium" title="Requests sent to this server or refused for want of capacity. One that moved on to another server counts at both.">Attempts</th>
-            <th class="px-3 py-2.5 text-right font-medium">Failed</th>
-            <th class="px-3 py-2.5 text-right font-medium">Refused</th>
-            <th class="px-3 py-2.5 text-right font-medium">P95 latency</th>
-            <th class="px-3 py-2.5 text-right font-medium">P95 TTFT</th>
-            <th class="px-3 py-2.5 text-right font-medium">P95 wait</th>
-            <th class="px-5 py-2.5 text-left font-medium w-48">Live</th>
+            <th class="px-5 py-2.5 text-left font-medium">{m.dash_server()}</th>
+            <th class="px-3 py-2.5 text-left font-medium">{m.dash_fleet_health()}</th>
+            <th class="px-3 py-2.5 text-right font-medium" title={m.dash_fleet_attempts_hint()}>{m.dash_attempts()}</th>
+            <th class="px-3 py-2.5 text-right font-medium">{m.dash_failed()}</th>
+            <th class="px-3 py-2.5 text-right font-medium">{m.dash_refused()}</th>
+            <th class="px-3 py-2.5 text-right font-medium">{m.dash_p95_latency()}</th>
+            <th class="px-3 py-2.5 text-right font-medium">{m.dash_p95_ttft()}</th>
+            <th class="px-3 py-2.5 text-right font-medium">{m.dash_p95_wait()}</th>
+            <th class="px-5 py-2.5 text-left font-medium w-48">{m.dash_fleet_live()}</th>
           </tr>
         </thead>
         <tbody>
@@ -206,36 +207,36 @@
               <td class="px-3 py-3 text-right">
                 <span class="inline-flex items-center gap-2 justify-end">
                   {#if s.entry}
-                    <Sparkline values={s.entry.buckets} {partialLast} title={`${s.name} requests`} />
+                    <Sparkline values={s.entry.buckets} {partialLast} title={m.dash_fleet_spark({ name: s.name })} />
                   {/if}
-                  <span class="font-mono tabular-nums">{formatCount(t?.requests ?? 0)}</span>
+                  <span class="tabular-nums">{formatCount(t?.requests ?? 0)}</span>
                 </span>
               </td>
-              <td class="px-3 py-3 text-right font-mono tabular-nums {t && t.errors > 0 ? 'text-(--error-text)' : 'text-(--text-secondary)'}"
-                  title={t && t.failed_over > 0 ? `${t.failed_over} of them failed over to another replica or target` : undefined}>
+              <td class="px-3 py-3 text-right tabular-nums {t && t.errors > 0 ? 'text-(--error-text)' : 'text-(--text-secondary)'}"
+                  title={t && t.failed_over > 0 ? m.dash_fleet_failed_over({ count: formatCount(t.failed_over) }) : undefined}>
                 {t ? formatShare(t.errors, sentOf(t)) : '--'}
               </td>
-              <td class="px-3 py-3 text-right font-mono tabular-nums {t && t.refusals > 0 ? 'text-(--warning-text)' : 'text-(--text-secondary)'}"
-                  title={t && t.passed_on > 0 ? `${t.passed_on} of them moved on to another target` : undefined}>
+              <td class="px-3 py-3 text-right tabular-nums {t && t.refusals > 0 ? 'text-(--warning-text)' : 'text-(--text-secondary)'}"
+                  title={t && t.passed_on > 0 ? m.dash_fleet_moved_on({ count: formatCount(t.passed_on) }) : undefined}>
                 {formatCount(t?.refusals ?? 0)}
               </td>
-              <td class="px-3 py-3 text-right font-mono tabular-nums">{t?.latency_p95_ms != null ? formatDuration(t.latency_p95_ms) : '--'}</td>
-              <td class="px-3 py-3 text-right font-mono tabular-nums">{t?.ttft_p95_ms != null ? formatDuration(t.ttft_p95_ms) : '--'}</td>
-              <td class="px-3 py-3 text-right font-mono tabular-nums">{t?.queue_wait_p95_ms != null ? formatDuration(t.queue_wait_p95_ms) : '--'}</td>
+              <td class="px-3 py-3 text-right tabular-nums">{t?.latency_p95_ms != null ? formatDuration(t.latency_p95_ms) : '--'}</td>
+              <td class="px-3 py-3 text-right tabular-nums">{t?.ttft_p95_ms != null ? formatDuration(t.ttft_p95_ms) : '--'}</td>
+              <td class="px-3 py-3 text-right tabular-nums">{t?.queue_wait_p95_ms != null ? formatDuration(t.queue_wait_p95_ms) : '--'}</td>
               <td class="px-5 py-3">
                 {#if s.entry?.live?.gated}
-                  <LimitMeter label="In flight" used={s.entry.live.in_flight} cap={s.entry.live.capacity} fmt={formatCount} />
+                  <LimitMeter label={m.dash_in_flight()} used={s.entry.live.in_flight} cap={s.entry.live.capacity} fmt={formatCount} />
                   {#if s.entry.live.held > 0 || s.entry.live.engines_silent > 0}
                     <p class="text-[10px] mt-0.5 text-(--warning-text)">
-                      {#if s.entry.live.held > 0}{formatCount(s.entry.live.held)} held{/if}
-                      {#if s.entry.live.held > 0 && s.entry.live.engines_silent > 0} · {/if}
-                      {#if s.entry.live.engines_silent > 0}{s.entry.live.engines_silent} engine{s.entry.live.engines_silent === 1 ? '' : 's'} silent{/if}
+                      {#if s.entry.live.held > 0}{m.dash_held({ count: formatCount(s.entry.live.held) })}{/if}
+                      {#if s.entry.live.held > 0 && s.entry.live.engines_silent > 0}{' · '}{/if}
+                      {#if s.entry.live.engines_silent > 0}{s.entry.live.engines_silent === 1 ? m.dash_fleet_silent_one() : m.dash_fleet_silent_other({ count: s.entry.live.engines_silent })}{/if}
                     </p>
                   {/if}
                 {:else if s.gated}
-                  <span class="text-xs text-(--text-secondary)" title="No connected gateway has reported this server's load">No reading</span>
+                  <span class="text-xs text-(--text-secondary)" title={m.dash_fleet_no_reading_hint()}>{m.dash_no_reading()}</span>
                 {:else}
-                  <span class="text-xs text-(--text-tertiary)" title="Neither an in-flight bound nor a queue bound is set, so the gateway keeps no count here">Not gated</span>
+                  <span class="text-xs text-(--text-tertiary)" title={m.dash_fleet_not_gated_hint()}>{m.dash_not_gated()}</span>
                 {/if}
               </td>
             </tr>

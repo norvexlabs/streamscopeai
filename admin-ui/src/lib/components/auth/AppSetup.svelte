@@ -15,7 +15,9 @@
   import FormError from '#lib/components/forms/FormError.svelte';
   import TextArea from '#lib/components/forms/TextArea.svelte';
   import type { components } from '#lib/generated/api-types.js';
-  import { CHECK_LABEL, sentence, librechatEnv, librechatYaml, mcpUrl, type OidcApp, type ProviderKind } from '#lib/oidcApps.js';
+  import { CHECK_LABEL, PROVIDER_LABEL, sentence, problemText, librechatEnv, librechatYaml, mcpUrl, type OidcApp, type ProviderKind } from '#lib/oidcApps.js';
+  import RichText from '#lib/components/RichText.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   let { app, provider }: { app: OidcApp; provider: ProviderKind | null } = $props();
 
@@ -67,95 +69,103 @@
     else report = data;
   }
 
+  function has(providers: number, mcp: number): string {
+    if (providers === 0) return m.app_setup_has_none();
+    return m.app_setup_has({
+      providers: providers === 1 ? m.app_setup_providers_one() : m.app_setup_providers_other({ count: providers }),
+      servers: mcp === 0 ? m.app_setup_servers_none() : mcp === 1 ? m.app_setup_servers_one() : m.app_setup_servers_other({ count: mcp }),
+    });
+  }
+
   const heading = 'text-sm font-semibold text-(--text-primary)';
   const strong = 'text-(--text-primary)';
 </script>
 
 <div class="space-y-6" data-testid="app-setup">
   {#if app.blocked}
-    <Callout severity="warning" title="This app does not work yet">{sentence(app.blocked.message)}</Callout>
+    <Callout severity="warning" title={m.app_setup_blocked()}>{problemText(app.blocked.problem)}</Callout>
   {/if}
 
   <section class="space-y-2">
-    <h4 class={heading}>1. Give the app its models and MCP servers</h4>
+    <h4 class={heading}>{m.app_setup_step1()}</h4>
     <p class="text-xs text-(--text-secondary)">
-      The app uses what its workspace, <a href={thref(slug, `/workspaces/${app.workspace_id}?tab=access`)} class="text-(--accent) hover:underline">{app.workspace_name}</a>, is granted.
+      {m.app_setup_uses_before()} <a href={thref(slug, `/workspaces/${app.workspace_id}?tab=access`)} class="text-(--accent) hover:underline">{app.workspace_name}</a>{m.app_setup_uses_after()}
       {#if workspace}
-        {workspace.providers.length === 0 ? 'It has no provider yet, so no model answers.' : `It has ${workspace.providers.length} provider${workspace.providers.length === 1 ? '' : 's'}`}{workspace.providers.length > 0 ? ` and ${servers.length} MCP server${servers.length === 1 ? '' : 's'}.` : ''}
+        {has(workspace.providers.length, servers.length)}
       {/if}
-      Everyone who can use the app can use all of them: the gateway does not know the groups the app makes.
+      {m.app_setup_everyone()}
     </p>
     <FormError message={workspaceError} />
   </section>
 
   <section class="space-y-2" data-testid="app-setup-provider">
-    <h4 class={heading}>2. On {provider === 'adfs' ? 'AD FS' : provider === 'keycloak' ? 'Keycloak' : 'your identity provider'}</h4>
+    <h4 class={heading}>{provider ? m.app_setup_step2({ provider: PROVIDER_LABEL[provider] }) : m.app_setup_step2_unknown()}</h4>
     <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
-      <dt class="text-(--text-secondary)">Audience</dt>
+      <dt class="text-(--text-secondary)">{m.app_setup_audience()}</dt>
       <dd class="min-w-0 break-all {strong}" data-testid="app-setup-audience">
-        {#if setup.audience}<Copyable value={setup.audience} />{:else}<span class="text-(--text-secondary)">set the Proxy URL first</span>{/if}
+        {#if setup.audience}<Copyable value={setup.audience} />{:else}<span class="text-(--text-secondary)">{m.app_setup_no_proxy_url()}</span>{/if}
       </dd>
     </dl>
     {#if provider === 'adfs'}
       <ul class="list-disc pl-5 text-xs text-(--text-secondary) space-y-1">
-        <li>Add a <strong class={strong}>Web API</strong> to the application group of the app. Its identifier is exactly the audience above.</li>
-        <li>Allow the app's client (<code class="font-mono">{app.client_id}</code>) to use it{#if people}, with the scopes <code class="font-mono">openid</code>, <code class="font-mono">profile</code> and <code class="font-mono">email</code>{/if}.</li>
+        <li><RichText text={m.app_setup_adfs_api()} strongClass={strong} /></li>
+        <li>{m.app_setup_adfs_allow()} (<code class="font-mono">{app.client_id}</code>) <RichText text={people ? m.app_setup_adfs_use_scopes() : m.app_setup_adfs_use()} /></li>
         {#if people}
-          <li>On the Web API, add a rule that passes <strong class={strong}>Primary SID</strong> through. It tells two people apart who had the same user name one after the other. Without it, nobody is let in.</li>
-          <li>Add a rule that sends the UPN (and the email address) of the person.</li>
+          <li><RichText text={m.app_setup_adfs_sid()} strongClass={strong} /></li>
+          <li>{m.app_setup_adfs_upn()}</li>
         {/if}
         {#if people}
-          <li>Add the same Primary SID rule to the sign-in of this console and the portal. Without it, people who already have an account here are refused in the app.</li>
+          <li>{m.app_setup_adfs_same_sid()}</li>
         {/if}
-        {#if app.required_role}<li>Add a rule that sends the role <code class="font-mono">{app.required_role}</code> in the <code class="font-mono">role</code> claim to those allowed in.</li>{/if}
+        {#if app.required_role}<li>{m.app_setup_adfs_role()} <code class="font-mono">{app.required_role}</code> <RichText text={m.app_setup_adfs_role_claim()} /></li>{/if}
       </ul>
     {:else if provider === 'keycloak'}
       <ul class="list-disc pl-5 text-xs text-(--text-secondary) space-y-1">
-        <li>In the app's client (<code class="font-mono">{app.client_id}</code>), open <strong class={strong}>Client scopes</strong>, its dedicated scope, and add the mapper <strong class={strong}>Audience</strong>. Put the audience above in <strong class={strong}>Included Custom Audience</strong> and keep <strong class={strong}>Add to access token</strong> on.</li>
-        <li>Leave <strong class={strong}>Always use lightweight access token</strong> off: such a token names no audience.</li>
+        <li>{m.app_setup_kc_client()} (<code class="font-mono">{app.client_id}</code>)<RichText text={m.app_setup_kc_audience()} strongClass={strong} /></li>
+        <li><RichText text={m.app_setup_kc_lightweight()} strongClass={strong} /></li>
         {#if people}
-          <li>Keep the client scope <code class="font-mono">basic</code>: it sends the identifier that names the person.</li>
-          <li>Each person has an email address marked <strong class={strong}>Email verified</strong>.</li>
+          <li><RichText text={m.app_setup_kc_basic()} /></li>
+          <li><RichText text={m.app_setup_kc_email()} strongClass={strong} /></li>
         {:else}
-          <li>In the client's settings, <strong class={strong}>Service accounts roles</strong> is on.</li>
+          <li><RichText text={m.app_setup_kc_service()} strongClass={strong} /></li>
         {/if}
-        {#if app.required_role}<li>Give the realm role <code class="font-mono">{app.required_role}</code> to those allowed in.</li>{/if}
+        {#if app.required_role}<li>{m.app_setup_kc_role()} <code class="font-mono">{app.required_role}</code> {m.app_setup_kc_role_to()}</li>{/if}
       </ul>
     {/if}
   </section>
 
   <section class="space-y-2" data-testid="app-setup-app">
-    <h4 class={heading}>3. In the app</h4>
+    <h4 class={heading}>{m.app_setup_step3()}</h4>
     <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
-      <dt class="text-(--text-secondary)">Base URL</dt>
+      <dt class="text-(--text-secondary)">{m.app_setup_base_url()}</dt>
       <dd class="min-w-0 break-all {strong}">
-        {#if setup.base_url}<Copyable value={setup.base_url} />{:else}<span class="text-(--text-secondary)">set the Proxy URL first</span>{/if}
+        {#if setup.base_url}<Copyable value={setup.base_url} />{:else}<span class="text-(--text-secondary)">{m.app_setup_no_proxy_url()}</span>{/if}
       </dd>
       {#if setup.scope && people}
-        <dt class="text-(--text-secondary)">Sign-in scope</dt>
+        <dt class="text-(--text-secondary)">{m.app_setup_scope()}</dt>
         <dd class="min-w-0 break-all {strong}"><Copyable value={setup.scope} /></dd>
       {/if}
-      <dt class="text-(--text-secondary)">API key</dt>
-      <dd class={strong}>{people ? "the signed-in person's access token" : "the app's own access token"}, as <code class="font-mono text-xs">Authorization: Bearer</code></dd>
+      <dt class="text-(--text-secondary)">{m.common_api_key()}</dt>
+      <dd class={strong}><RichText text={people ? m.app_setup_key_person() : m.app_setup_key_app()} codeClass="font-mono text-xs" /></dd>
       {#if setup.base_url}
         {#each servers as s (s.slug)}
-          <dt class="text-(--text-secondary)">MCP: {s.name}</dt>
+          <dt class="text-(--text-secondary)">{m.app_setup_mcp({ name: s.name })}</dt>
           <dd class="min-w-0 break-all {strong}"><Copyable value={mcpUrl(setup.base_url, s.slug)} /></dd>
         {/each}
       {/if}
     </dl>
     {#if !people}
       <p class="text-xs text-(--text-secondary)">
-        The app asks for a token for the audience above with its own client id and secret (the OAuth <code class="font-mono">client_credentials</code> grant), and for a new one before it ends.
+        <RichText text={m.app_setup_client_credentials()} />
       </p>
     {/if}
     {#if env && yaml}
       <details class="text-xs text-(--text-secondary)">
-        <summary class="cursor-pointer text-(--accent) hover:underline">Ready to paste for LibreChat</summary>
+        <summary class="cursor-pointer text-(--accent) hover:underline">{m.app_setup_librechat()}</summary>
         <div class="mt-2 space-y-2">
-          <p>LibreChat signs in with your identity provider already (<code class="font-mono">OPENID_ISSUER</code>, client id and secret). Add these lines to its <code class="font-mono">.env</code>:</p>
+          <p><RichText text={m.app_setup_librechat_env()} /></p>
           <CodeSnippet body={env} filename=".env" format="shell" />
-          <p>Add the rest to <code class="font-mono">librechat.yaml</code>, not in LibreChat's admin screens: it sends the person's token only for servers defined in the file. Replace <code class="font-mono">&lt;model alias&gt;</code> with the models of the workspace.</p>
+          <p><RichText text={m.app_setup_librechat_yaml()} /></p>
           <CodeSnippet body={yaml} filename="librechat.yaml" format="yaml" />
         </div>
       </details>
@@ -163,26 +173,26 @@
   </section>
 
   <section class="space-y-2" data-testid="app-setup-check">
-    <h4 class={heading}>4. Check it</h4>
+    <h4 class={heading}>{m.app_setup_step4()}</h4>
     <p class="text-xs text-(--text-secondary)">
-      Send one message in the app. If it is refused, paste the access token the app received: the gateway says which check fails. The token is not kept.
+      {m.app_setup_check_help()}
     </p>
-    <TextArea id="app-token" bind:value={token} rows={3} mono placeholder="eyJ…" />
+    <TextArea id="app-token" aria-label={m.app_setup_token_label()} bind:value={token} rows={3} mono placeholder="eyJ…" />
     <button
       onclick={check}
       disabled={checking || !token.trim()}
       class="px-3 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50"
       data-testid="app-token-check"
-    >{checking ? 'Checking…' : 'Check the token'}</button>
+    >{checking ? m.app_setup_checking() : m.app_setup_check()}</button>
     <FormError message={checkError} />
     {#if report}
       <div data-testid="app-token-report" data-ok={report.ok}>
-        <Callout severity={report.ok ? 'success' : 'error'} title={report.ok ? 'The gateway accepts this token' : 'The gateway refuses this token'} />
+        <Callout severity={report.ok ? 'success' : 'error'} title={report.ok ? m.app_setup_accepted() : m.app_setup_refused()} />
         <ul class="mt-2 space-y-1.5 text-sm">
           {#each report.checks as c (c.check)}
             <li class="flex items-start gap-2">
               <span class={c.ok ? 'text-(--success)' : 'text-(--error)'}><Icon name={c.ok ? 'checkCircle' : 'errorCircle'} size="sm" /></span>
-              <span class="min-w-0 wrap-break-word"><span class={strong}>{CHECK_LABEL[c.check]}:</span> <span class="text-(--text-secondary)">{sentence(c.detail)}</span></span>
+              <span class="min-w-0 wrap-break-word"><span class={strong}>{m.app_setup_check_name({ name: CHECK_LABEL[c.check]() })}</span> <span class="text-(--text-secondary)">{sentence(c.detail)}</span></span>
             </li>
           {/each}
         </ul>

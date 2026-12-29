@@ -323,11 +323,20 @@ fn the_label_vocabularies_are_the_catalogs() {
     assert_eq!(McpErrorType::ALL.map(McpErrorType::as_str), c::MCP_ERROR_TYPES);
     let origins: std::collections::BTreeSet<&str> = Reason::ALL.iter().map(|r| r.origin().as_str()).collect();
     assert_eq!(origins.len(), c::OUTCOME_ORIGINS.len());
-    // A provider is labelled with its configured spelling; anything the enum
-    // does not name is `other`.
-    use crate::config::model_map::Provider;
-    for raw in ["openai", "anthropic", "vllm", "google_gemini", "azure", "bedrock"] {
-        assert_eq!(ProviderLabel::of(raw).as_str(), Provider::from_str_relaxed(raw).to_string());
+    // A provider is labelled with the OpenTelemetry convention's value;
+    // anything the enum does not name is `other`.
+    for (raw, label) in [
+        ("openai", "openai"),
+        ("anthropic", "anthropic"),
+        ("vllm", "vllm"),
+        ("google_gemini", "gcp.gemini"),
+        ("google_vertex", "gcp.vertex_ai"),
+        ("azure", "azure.ai.openai"),
+        ("bedrock", "aws.bedrock"),
+        ("deepseek", "deepseek"),
+        ("mistral", "mistral"),
+    ] {
+        assert_eq!(ProviderLabel::of(raw).as_str(), label);
     }
     assert_eq!(ProviderLabel::of("xai").as_str(), "other");
     assert_eq!(McpMethod::of("notifications/initialized"), McpMethod::Notification);

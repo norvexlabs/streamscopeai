@@ -1,7 +1,10 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   // Settings → Agent: one form over several cards, behind one save bar.
   import { windowText } from '#lib/agentSettings.js';
   import { useSettingsForm } from '#lib/settingsForm.svelte.js';
+  import { localeTag } from '#lib/formatters.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import NumberInput from '#lib/components/forms/NumberInput.svelte';
   import SaveBar from '#lib/components/forms/SaveBar.svelte';
@@ -17,7 +20,7 @@
   const INTERVAL_SECS = { min: 60 };
   const COOLDOWN_MINS = { min: 0 };
 
-  const form = useSettingsForm('agent settings', {
+  const form = useSettingsForm(m.settings_agent_name(), {
     agent_enabled: false,
     agent_interval_secs: 3600,
     agent_session_cooldown_mins: 30,
@@ -34,7 +37,7 @@
   function localTime(utcHour: number): string {
     const d = new Date();
     d.setUTCHours(utcHour, 0, 0, 0);
-    return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+    return d.toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit' });
   }
 
   onMount(form.load);
@@ -42,10 +45,9 @@
 
 <section>
   <div class="mb-4">
-    <h3 class="text-lg font-semibold text-(--text-primary)">Agent settings</h3>
+    <h3 class="text-lg font-semibold text-(--text-primary)">{m.settings_agent_title()}</h3>
     <p class="text-xs text-(--text-secondary) mt-0.5">
-      The agent runs the experts: they read finished sessions, raise alerts and link sessions that belong together.
-      Its default models are in <a href={thref(page.params.slug ?? '', '/experts?tab=experts')} class="text-(--accent) hover:underline">Experts, under Definitions</a>.
+      <RichText text={m.settings_agent_intro()} links={{ experts: thref(page.params.slug ?? '', '/experts?tab=experts') }} />
     </p>
   </div>
 
@@ -53,35 +55,35 @@
     <div class="space-y-4">
       <div class="card p-5">
         <ToggleSetting
-          label="Enable the agent"
-          description="When it is off, no expert reads anything."
+          label={m.settings_agent_enable()}
+          description={m.settings_agent_enable_help()}
           bind:value={form.value.agent_enabled}
         />
       </div>
 
       <div class="card p-5 grid gap-5 md:grid-cols-2">
-        <FormField label="Analysis interval (seconds)" for="agent-interval" help="The time between two analyses." error={intervalError}>
+        <FormField label={m.settings_agent_interval()} for="agent-interval" help={m.settings_agent_interval_help()} error={intervalError}>
           <NumberInput id="agent-interval" bind:value={form.value.agent_interval_secs} min={INTERVAL_SECS.min} step={1} />
         </FormField>
-        <FormField label="Session cooldown (minutes)" for="agent-cooldown" help="How long a session must be idle before it is read. 0 reads it at once." error={cooldownError}>
+        <FormField label={m.settings_agent_cooldown()} for="agent-cooldown" help={m.settings_agent_cooldown_help()} error={cooldownError}>
           <NumberInput id="agent-cooldown" bind:value={form.value.agent_session_cooldown_mins} min={COOLDOWN_MINS.min} step={1} />
         </FormField>
       </div>
 
       <div class="card p-5">
         <ToggleSetting
-          label="Run only at certain hours"
-          description="Outside these hours the agent waits. Use it to keep your own LLM free during the working day."
+          label={m.settings_agent_window()}
+          description={m.settings_agent_window_help()}
           bind:value={form.value.agent_run_window_enabled}
         />
         {#if form.value.agent_run_window_enabled}
           <div class="mt-4 pt-4 border-t border-(--border) grid gap-5 sm:grid-cols-2">
-            <FormField label="Start hour (UTC)" for="agent-run-window-start">
+            <FormField label={m.settings_agent_window_start()} for="agent-run-window-start">
               <SelectInput id="agent-run-window-start" bind:value={form.value.agent_run_window_start_hour_utc}>
                 {#each HOURS as h (h)}<option value={h}>{String(h).padStart(2, '0')}:00</option>{/each}
               </SelectInput>
             </FormField>
-            <FormField label="End hour (UTC)" for="agent-run-window-end">
+            <FormField label={m.settings_agent_window_end()} for="agent-run-window-end">
               <SelectInput id="agent-run-window-end" bind:value={form.value.agent_run_window_end_hour_utc}>
                 {#each HOURS as h (h)}<option value={h}>{String(h).padStart(2, '0')}:00</option>{/each}
               </SelectInput>
@@ -89,14 +91,14 @@
           </div>
           <p class="text-xs mt-3 {runWindow.never ? 'text-(--warning)' : 'text-(--text-secondary)'}">
             {runWindow.text}
-            {#if !runWindow.never}In your time: {localTime(form.value.agent_run_window_start_hour_utc)} to {localTime(form.value.agent_run_window_end_hour_utc)}.{/if}
+            {#if !runWindow.never}{m.settings_agent_window_local({ start: localTime(form.value.agent_run_window_start_hour_utc), end: localTime(form.value.agent_run_window_end_hour_utc) })}{/if}
           </p>
         {/if}
       </div>
     </div>
 
     {#if form.draft.dirty}
-      <SaveBar saving={form.saving} problem={intervalError || cooldownError ? 'Correct the value marked above.' : null} data-testid="settings-save-bar" ondiscard={() => form.draft.discard()} onsave={form.save} />
+      <SaveBar saving={form.saving} problem={intervalError || cooldownError ? m.common_correct_marked() : null} data-testid="settings-save-bar" ondiscard={() => form.draft.discard()} onsave={form.save} />
     {/if}
   </StoredForm>
 </section>

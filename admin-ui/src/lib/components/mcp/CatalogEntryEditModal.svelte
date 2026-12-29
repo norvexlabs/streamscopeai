@@ -12,6 +12,8 @@
    * view. A document with packages may leave the endpoint empty, and is then
    * saved without `remotes`.
    */
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
@@ -245,12 +247,12 @@
       serverJson = parsed.doc;
     } else {
       if (form.name.trim() === '' || form.description.trim() === '') {
-        formError = 'Name and description are required.';
+        formError = m.mcp_entry_required();
         return;
       }
       if (!multiRemote && endpointEmpty && packageCount === 0) {
         formError =
-          'Enter the endpoint URL of a remote server, or declare a package in the server.json view for a server that runs on the developer\'s machine.';
+          m.mcp_entry_endpoint_required();
         return;
       }
       serverJson = buildDoc();
@@ -275,7 +277,7 @@
 {#if open}
   <Modal
     {open}
-    title={editing ? 'Edit catalog entry' : 'New catalog entry'}
+    title={editing ? m.mcp_entry_edit_title() : m.mcp_entry_new_title()}
     {onclose}
     onCloseRequest={dirty.confirmDiscard}
     maxWidth="max-w-3xl"
@@ -283,17 +285,16 @@
     <FormError message={formError} class="mb-3" data-testid="catalog-form-error" />
     {#if editing?.is_builtin}
       <div class="bg-(--bg-primary) border border-(--border) text-(--text-secondary) p-2 rounded-sm mb-3 text-sm">
-        Editing a built-in entry converts it to your own — it will no longer be overwritten when the
-        catalog is updated, and it returns to the shipped version only if you reset the catalog.
+        {m.mcp_entry_builtin_note()}
       </div>
     {/if}
     <div class="mb-3 flex items-center justify-between gap-2">
       {#key refused}
         <SegmentedControl
-          label="Editor view"
+          label={m.mcp_entry_view()}
           value={view}
           options={[
-            { value: 'form', label: 'Form' },
+            { value: 'form', label: m.mcp_entry_view_form() },
             { value: 'json', label: 'server.json' },
           ]}
           onchange={(v: View) => switchView(v)} />
@@ -301,7 +302,7 @@
       {#if editing}
         <label class="flex items-center gap-2 text-sm text-(--text-primary)">
           <input type="checkbox" bind:checked={form.enabled} class="accent-(--accent)" />
-          Enabled
+          {m.common_enabled()}
         </label>
       {/if}
     </div>
@@ -309,8 +310,7 @@
     {#if view === 'json'}
       <div class="space-y-2">
         <p class="text-xs text-(--text-secondary)">
-          A <code class="font-mono">server.json</code> document (MCP Registry schema 2025-12-11). Paste one to
-          import it. The gateway's own facts live under <code class="font-mono">_meta."ai.streamscope/catalog"</code>.
+          <RichText text={m.mcp_entry_json_help()} />
         </p>
         <TextArea mono rows={22} bind:value={jsonText} spellcheck="false" placeholder={'{\n  "name": "io.example/server",\n  …\n}'} data-testid="server-json" />
       </div>
@@ -318,41 +318,41 @@
       <div class="space-y-3">
         <div class="grid grid-cols-2 gap-3">
           <label class="block">
-            <span class="text-sm font-medium text-(--text-primary)">Name <span class="text-xs text-(--text-secondary) font-normal">(reverse-DNS, one /)</span></span>
+            <span class="text-sm font-medium text-(--text-primary)">{m.common_name()} <span class="text-xs text-(--text-secondary) font-normal">{m.mcp_entry_name_note()}</span></span>
             <TextInput mono bind:value={form.name} placeholder="io.github.example/weather" data-testid="catalog-name" />
           </label>
           <label class="block">
-            <span class="text-sm font-medium text-(--text-primary)">Title <span class="text-xs text-(--text-secondary) font-normal">(optional)</span></span>
-            <TextInput bind:value={form.title} placeholder="Weather" />
+            <span class="text-sm font-medium text-(--text-primary)">{m.mcp_entry_title()} <span class="text-xs text-(--text-secondary) font-normal">{m.common_optional_suffix()}</span></span>
+            <TextInput bind:value={form.title} placeholder={m.mcp_entry_title_placeholder()} />
           </label>
         </div>
         <label class="block">
-          <span class="text-sm font-medium text-(--text-primary)">Description <span class="text-xs text-(--text-secondary) font-normal">(up to 100 characters)</span></span>
+          <span class="text-sm font-medium text-(--text-primary)">{m.common_description()} <span class="text-xs text-(--text-secondary) font-normal">{m.mcp_entry_description_note()}</span></span>
           <TextArea bind:value={form.description} rows={2} maxlength={100} data-testid="catalog-description" />
         </label>
         <div class="grid grid-cols-3 gap-3">
           <label class="block">
-            <span class="text-sm font-medium text-(--text-primary)">Version</span>
+            <span class="text-sm font-medium text-(--text-primary)">{m.mcp_entry_version()}</span>
             <TextInput mono bind:value={form.version} />
           </label>
           <label class="block">
-            <span class="text-sm font-medium text-(--text-primary)">Category</span>
-            <TextInput bind:value={form.category} placeholder="Developer tools" />
+            <span class="text-sm font-medium text-(--text-primary)">{m.mcp_entry_category()}</span>
+            <TextInput bind:value={form.category} placeholder={m.mcp_entry_category_placeholder()} />
           </label>
           <label class="flex items-center gap-2 text-sm text-(--text-primary) pt-6">
             <input type="checkbox" bind:checked={form.featured} class="accent-(--accent)" />
-            Featured
+            {m.mcp_entry_featured()}
           </label>
         </div>
 
         {#if multiRemote}
           <div class="rounded-lg border border-(--border) p-3 text-xs text-(--text-secondary)">
-            This server declares {doc.remotes?.length} endpoints — edit them in the server.json view.
+            {m.mcp_entry_multi_remote({ count: doc.remotes?.length ?? 0 })}
           </div>
         {:else}
           <div class="space-y-3 rounded-lg border border-(--border) p-3">
             <div class="text-xs uppercase tracking-wide text-(--text-secondary)">
-              Endpoint{#if packageCount > 0} <span class="normal-case tracking-normal">(optional — this server declares a package)</span>{/if}
+              {m.mcp_endpoint()}{#if packageCount > 0} <span class="normal-case tracking-normal">{m.mcp_entry_endpoint_optional()}</span>{/if}
             </div>
             <div class="grid grid-cols-3 gap-3">
               <label class="col-span-2 block">
@@ -360,16 +360,16 @@
                 <TextInput mono placeholder="https://example.com/mcp" bind:value={form.remote_url} data-testid="catalog-remote-url" />
               </label>
               <label class="block">
-                <span class="text-sm font-medium text-(--text-primary)">Transport</span>
+                <span class="text-sm font-medium text-(--text-primary)">{m.common_transport()}</span>
                 <SelectInput bind:value={form.remote_type}>
-                  <option value="streamable-http">Streamable HTTP</option>
+                  <option value="streamable-http">{'Streamable HTTP' /* i18n-ok: the name of a transport */}</option>
                   <option value="sse">HTTP+SSE</option>
                 </SelectInput>
               </label>
             </div>
             {#if Object.keys(doc.remotes?.[0]?.variables ?? {}).length > 0}
               <p class="text-xs text-(--text-secondary)">
-                URL variables: {Object.keys(doc.remotes?.[0]?.variables ?? {}).join(', ')} — declared in the server.json view, filled at adopt.
+                {m.mcp_entry_url_vars({ names: Object.keys(doc.remotes?.[0]?.variables ?? {}).join(', ') })}
               </p>
             {/if}
             <RemoteHeadersEditor bind:rows withFillers={false} oauth={form.oauth} />
@@ -378,7 +378,7 @@
 
         {#if packageCount > 0}
           <div class="space-y-2 rounded-lg border border-(--border) p-3" data-testid="catalog-packages">
-            <div class="text-xs uppercase tracking-wide text-(--text-secondary)">Packages</div>
+            <div class="text-xs uppercase tracking-wide text-(--text-secondary)">{m.mcp_entry_packages()}</div>
             {#if savedPackages}
               <ul class="space-y-1 text-xs">
                 {#each savedPackages as pkg (pkg.index)}
@@ -391,12 +391,11 @@
               </ul>
             {:else}
               <p class="text-xs text-(--text-primary)">
-                {packageCount} package{packageCount === 1 ? '' : 's'} declared — listed here once the entry is saved.
+                {packageCount === 1 ? m.mcp_entry_packages_one() : m.mcp_entry_packages_other({ count: packageCount })}
               </p>
             {/if}
             <p class="text-xs text-(--text-secondary)">
-              A package runs on each developer's machine and is chosen under Skills & local MCP → MCP library.
-              Packages are written in the server.json view and kept as they are.
+              {m.mcp_entry_packages_help()}
             </p>
           </div>
         {/if}
@@ -404,45 +403,44 @@
         <div class="space-y-3 rounded-lg border border-(--border) p-3">
           <label class="flex items-center gap-2 text-sm text-(--text-primary)">
             <input type="checkbox" bind:checked={form.oauth} class="accent-(--accent)" data-testid="catalog-oauth" />
-            Users sign in with OAuth
+            {m.mcp_entry_oauth()}
           </label>
           {#if form.oauth}
             <p class="text-xs text-(--text-secondary)">
-              Endpoints for servers that publish no OAuth metadata. Leave them empty to discover them when
-              the server is adopted.
+              {m.mcp_entry_oauth_help()}
             </p>
             <label class="block">
-              <span class="text-sm font-medium text-(--text-primary)">Issuer URL</span>
+              <span class="text-sm font-medium text-(--text-primary)">{m.mcp_oauth_issuer_url()}</span>
               <TextInput mono bind:value={form.oauth_issuer_url} placeholder="https://auth.example.com" />
             </label>
             <div class="grid grid-cols-2 gap-3">
               <label class="block">
-                <span class="text-sm font-medium text-(--text-primary)">Authorization URL</span>
+                <span class="text-sm font-medium text-(--text-primary)">{m.mcp_oauth_authorization_url()}</span>
                 <TextInput mono bind:value={form.oauth_authorization_url} />
               </label>
               <label class="block">
-                <span class="text-sm font-medium text-(--text-primary)">Token URL</span>
+                <span class="text-sm font-medium text-(--text-primary)">{m.mcp_oauth_token_url()}</span>
                 <TextInput mono bind:value={form.oauth_token_url} />
               </label>
             </div>
             <label class="block">
-              <span class="text-sm font-medium text-(--text-primary)">Revocation URL <span class="text-xs text-(--text-secondary) font-normal">(optional)</span></span>
+              <span class="text-sm font-medium text-(--text-primary)">{m.mcp_oauth_revocation_url()} <span class="text-xs text-(--text-secondary) font-normal">{m.common_optional_suffix()}</span></span>
               <TextInput mono bind:value={form.oauth_revocation_url} />
             </label>
             <label class="block">
-              <span class="text-sm font-medium text-(--text-primary)">Default scopes <span class="text-xs text-(--text-secondary) font-normal">(comma or space separated)</span></span>
-              <TextInput bind:value={form.oauth_default_scopes_csv} placeholder="read, write" />
+              <span class="text-sm font-medium text-(--text-primary)">{m.mcp_entry_scopes()} <span class="text-xs text-(--text-secondary) font-normal">{m.mcp_entry_scopes_note()}</span></span>
+              <TextInput bind:value={form.oauth_default_scopes_csv} placeholder={'read, write' /* i18n-ok: example scopes */} />
             </label>
           {/if}
         </div>
 
         <div class="grid grid-cols-2 gap-3">
           <label class="block">
-            <span class="text-sm font-medium text-(--text-primary)">Website URL <span class="text-xs text-(--text-secondary) font-normal">(optional)</span></span>
+            <span class="text-sm font-medium text-(--text-primary)">{m.mcp_website_url()} <span class="text-xs text-(--text-secondary) font-normal">{m.common_optional_suffix()}</span></span>
             <TextInput mono bind:value={form.website_url} />
           </label>
           <label class="block">
-            <span class="text-sm font-medium text-(--text-primary)">Icon URL <span class="text-xs text-(--text-secondary) font-normal">(optional)</span></span>
+            <span class="text-sm font-medium text-(--text-primary)">{m.mcp_entry_icon_url()} <span class="text-xs text-(--text-secondary) font-normal">{m.common_optional_suffix()}</span></span>
             <TextInput mono bind:value={form.icon_url} />
           </label>
         </div>
@@ -455,7 +453,7 @@
         class="rounded-lg border border-(--border) px-3 py-2 text-sm text-(--text-secondary) hover:bg-(--bg-primary)"
         onclick={onclose}
       >
-        Cancel
+        {m.common_cancel()}
       </button>
       <button
         type="button"
@@ -463,7 +461,7 @@
         class="btn-primary px-3"
         onclick={save}
       >
-        {editing ? 'Save changes' : 'Create entry'}
+        {editing ? m.common_save_changes() : m.mcp_entry_create()}
       </button>
     {/snippet}
   </Modal>

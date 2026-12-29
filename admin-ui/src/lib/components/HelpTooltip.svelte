@@ -9,8 +9,9 @@
    * where there is no room. A browser without CSS anchors centres it.
    */
   import Icon from '#lib/components/Icon.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
-  let { body, ariaLabel = 'More info' }: { body: string; ariaLabel?: string } = $props();
+  let { body, ariaLabel = m.help_more_info() }: { body: string; ariaLabel?: string } = $props();
 
   const uid = $props.id();
   let open = $state(false);

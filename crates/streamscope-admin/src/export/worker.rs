@@ -6,7 +6,7 @@
 //! for a while, its rows with it; nobody else's wait for it.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,7 +56,7 @@ pub async fn run(pool: Db, token: tokio_util::sync::CancellationToken) {
         let interval = Duration::from_secs(crate::settings::admin_settings().export_interval_secs.max(1));
         // A busy cycle takes its budget: without it in the figure, one would read
         // as a stalled worker.
-        leader::LEADER_METRICS.set_interval(WorkerLock::Export, interval + CYCLE_BUDGET);
+        leader::WORKER_METRICS.set_interval(WorkerLock::Export, interval + CYCLE_BUDGET);
         tokio::select! {
             _ = token.cancelled() => {
                 tracing::info!("session export worker: shutdown signalled, exiting");
@@ -66,18 +66,22 @@ pub async fn run(pool: Db, token: tokio_util::sync::CancellationToken) {
         }
         let Some(lock) = leader::try_acquire_leader(&pool, WorkerLock::Export).await else { continue };
         // A send in flight at shutdown is sent again: its spans keep their ids.
-        tokio::select! {
-            _ = token.cancelled() => {}
-            _ = cycle(&pool) => {}
-        }
-        leader::release_leader(lock).await;
+        let succeeded = tokio::select! {
+            _ = token.cancelled() => false,
+            read = cycle(&pool) => read,
+        };
+        leader::release_leader(lock, succeeded).await;
     }
 }
 
 type Due = BTreeMap<(Uuid, Uuid), Vec<Delivery>>;
 
-async fn cycle(pool: &Db) {
+/// One pass over every organisation. Whether the worker's own steps all worked:
+/// what a destination refused is counted in [`DELIVERIES`].
+async fn cycle(pool: &Db) -> bool {
     let due: Arc<Mutex<Due>> = Arc::default();
+    let failed = AtomicBool::new(false);
+    let failed = &failed;
     let read = crate::db::tenant::for_each_tenant(pool, |mut db| {
         let due = due.clone();
         async move {
@@ -100,7 +104,8 @@ async fn cycle(pool: &Db) {
             // then drops the position, so a later rule starts from its own time.
             // What is already waiting is sent though reading on failed.
             if let Err(e) = discover(&mut db, tenant).await {
-                tracing::error!(tenant_id = %tenant, "session export: reading what landed failed: {e}");
+                tracing::error!(tenant_id = %tenant, "session export: reading what landed failed: {e:#}");
+                failed.store(true, Ordering::Relaxed);
             }
             queue::forget_old_events(db.conn()).await?;
             let (rows, given_up) = queue::due(db.conn(), ROWS).await?;
@@ -113,9 +118,10 @@ async fn cycle(pool: &Db) {
         }
     })
     .await;
-    if let Err(e) = read {
+    if let Err(e) = &read {
         tracing::error!("session export: iterate organisations: {e}");
     }
+    failed.fetch_or(!matches!(read, Ok(0)), Ordering::Relaxed);
     let due = std::mem::take(&mut *due.lock().unwrap_or_else(|e| e.into_inner()));
     let mut consoles: HashMap<Uuid, Console> = HashMap::new();
     for (tenant, _) in due.keys() {
@@ -150,6 +156,7 @@ async fn cycle(pool: &Db) {
                     Ok(false) => break,
                     Err(e) => {
                         tracing::error!(tenant_id = %tenant, %destination, session_id = %row.session_id, "session export: {e}");
+                        failed.store(true, Ordering::Relaxed);
                         break;
                     }
                 }
@@ -158,6 +165,7 @@ async fn cycle(pool: &Db) {
         .buffer_unordered(DESTINATIONS_AT_ONCE)
         .collect::<()>()
         .await;
+    !failed.load(Ordering::Relaxed)
 }
 
 async fn discover(db: &mut TenantConn, tenant: Uuid) -> anyhow::Result<()> {

@@ -144,7 +144,7 @@ async fn fetch_and_validate_card(card_url: &str) -> Result<FetchedCard, ApiError
         })?;
     if bytes.len() > MAX_CARD_BYTES {
         return Err(ApiError::bad_request(format!(
-            "agent card exceeds the {} KB cap",
+            "the agent card is larger than the limit of {} KB",
             MAX_CARD_BYTES / 1024
         ))
         .code(ApiErrorCode::A2aAgentCardInvalid));
@@ -158,8 +158,8 @@ async fn fetch_and_validate_card(card_url: &str) -> Result<FetchedCard, ApiError
     streamscope_core::pg_text::scrub_nul_json(&mut card);
     let iface = streamscope_core::a2a::card::extract_jsonrpc_interface(&card).ok_or_else(|| {
         ApiError::bad_request(
-            "agent card declares no JSONRPC protocol-version 1.0 interface \
-             (supportedInterfaces)",
+            "the agent card lists no JSONRPC interface with protocol version 1.0 \
+             (supportedInterfaces), which the gateway needs",
         )
         .code(ApiErrorCode::A2aAgentCardInvalid)
     })?;
@@ -247,8 +247,9 @@ async fn screen_card(mut db: TenantConn, pool: &Db, card: &serde_json::Value) ->
                 ),
                 GuardrailFailMode::Closed => {
                     return Err(ApiError::bad_request(
-                        "agent card could not be screened (guardrail classifier unavailable) \
-                         and the default guardrail profile fails closed",
+                        "the agent card was refused: the guardrail classifier did not answer, and \
+                         the default guardrail profile blocks what it cannot check. Try again \
+                         later",
                     )
                     .code(ApiErrorCode::A2aAgentCardRejected));
                 }
@@ -334,15 +335,14 @@ fn card_screen_decision(
             String::new()
         } else {
             format!(
-                "; {}{} could not be screened (the classifier was unavailable)",
+                "; {}{} could not be checked (the classifier did not answer)",
                 unavailable[..unavailable.len().min(MAX_NAMED)].join(", "),
                 overflow(unavailable.len())
             )
         };
         return Err(ApiError::bad_request(format!(
-            "agent card rejected: guardrail could not fully scan {shown}{} \
-             (the field is past the scan window cap or budget, the classifier ran out of \
-             time on the card, or the classifier could not read the field){also}",
+            "the agent card was refused: the guardrail could not check all of {shown}{} (the text \
+             is too long, or the classifier was too slow or could not read it){also}",
             overflow(unscanned.len())
         ))
         .code(ApiErrorCode::A2aAgentCardRejected));
@@ -378,7 +378,7 @@ fn validate_credential_shape(
         _ => {
             if credential.is_some_and(|c| !c.is_empty()) {
                 return Err(ApiError::bad_request(
-                    "credential is only meaningful with auth_mode service_account",
+                    "a credential is used only with auth_mode service_account: remove it, or change auth_mode",
                 )
                 .code(ApiErrorCode::A2aCredentialNotAllowed));
             }
@@ -397,7 +397,7 @@ fn map_insert_error(e: sqlx::Error, action: &str) -> ApiError {
     if constraint == "idx_a2a_agents_slug_global" || super::is_unique_violation(&e) {
         ApiError::conflict("an A2A agent with this slug already exists", ApiErrorCode::A2aAgentSlugTaken)
     } else if constraint == "chk_a2a_slug_format" {
-        ApiError::bad_request("slug must match ^[a-z0-9]([a-z0-9-]{0,48}[a-z0-9])?$")
+        ApiError::bad_request("slug must be at most 31 lowercase letters, digits or '-', start with a letter and end with a letter or a digit")
             .code(ApiErrorCode::A2aAgentSlugInvalid)
     } else {
         tracing::error!("{action} a2a_upstream_agents: {e}");
@@ -497,7 +497,7 @@ pub async fn create_a2a_agent(
     Json(body): Json<CreateA2aAgent>,
 ) -> Result<(StatusCode, Json<A2aAgentRow>), ApiError> {
     if !is_valid_slug(&body.slug) {
-        return Err(ApiError::bad_request("invalid slug").code(ApiErrorCode::A2aAgentSlugInvalid));
+        return Err(ApiError::bad_request("slug must be at most 31 lowercase letters, digits or '-', start with a letter and end with a letter or a digit").code(ApiErrorCode::A2aAgentSlugInvalid));
     }
     let auth_mode = body.auth_mode.as_deref().unwrap_or("no_auth");
     validate_auth_mode(auth_mode)?;
@@ -565,7 +565,7 @@ pub async fn update_a2a_agent(
     if let Some(slug) = &body.slug
         && !is_valid_slug(slug)
     {
-        return Err(ApiError::bad_request("invalid slug").code(ApiErrorCode::A2aAgentSlugInvalid));
+        return Err(ApiError::bad_request("slug must be at most 31 lowercase letters, digits or '-', start with a letter and end with a letter or a digit").code(ApiErrorCode::A2aAgentSlugInvalid));
     }
     let current = fetch_agent(&mut db, id).await?;
     let auth_mode = body.auth_mode.as_deref().unwrap_or(&current.auth_mode);
@@ -834,14 +834,14 @@ mod tests {
         let late = Round { results: vec![clean(true), clean(false)], failure: None, cut_short: vec![None, Some(GuardrailError::RoundBudget)] };
         let (results, cut) = card_round_outcome(late, &full).expect("no outage");
         let msg = format!("{:?}", card_screen_decision(&full, &results, &cut).unwrap_err());
-        assert!(msg.contains("/skills/0/description") && !msg.contains("unavailable"), "{msg}");
+        assert!(msg.contains("/skills/0/description") && !msg.contains("did not answer"), "{msg}");
         // No failure: decided on.
         let ok = Round { results: vec![clean(true)], failure: None, cut_short: vec![None] };
         assert!(card_round_outcome(ok, &full[..1]).is_ok());
         // The rejection names a slot a failure left unread as such, not as past the cap.
         let err = card_screen_decision(&full, &[clean(false), clean(false)], &[None, timeout()]).unwrap_err();
         let msg = format!("{err:?}");
-        assert!(msg.contains("/description") && msg.contains("/skills/0/description could not be screened"), "{msg}");
+        assert!(msg.contains("/description") && msg.contains("/skills/0/description could not be checked"), "{msg}");
     }
 
     #[test]

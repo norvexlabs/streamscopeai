@@ -991,6 +991,7 @@ mod tests {
             templates,
             vendor_traffic: Default::default(),
             builtin: false,
+            seeded: false,
         }
     }
 

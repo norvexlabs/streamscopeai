@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   /**
    * What a guardrail profile does with each text: the detectors that read it, over
    * one draft and one Save. The page reads where the profile stands (the Default, Standalone or
@@ -53,7 +54,7 @@
 
   async function policyOf(id: string): Promise<Policy> {
     const { data, error } = await adminApi.GET('/api/v1/admin/profiles/{id}/guardrail', { params: { path: { id } } });
-    if (error || !data) throw new Error(extractError(error, 'The profile could not be read'));
+    if (error || !data) throw new Error(extractError(error, m.guardrail_profile_unreadable()));
     return data;
   }
 
@@ -68,7 +69,7 @@
       ),
     ]);
     const me = profiles.find((p) => p.id === id);
-    if (!me) throw new Error('This profile no longer exists');
+    if (!me) throw new Error(m.guardrail_profile_gone());
     const place: Place = me.is_default ? 'default' : me.standalone ? 'standalone' : 'layered';
     const defaultId = profiles.find((p) => p.is_default)?.id ?? null;
     return { saved: { policy, place }, defaultId, ...listed };
@@ -113,7 +114,7 @@
     try {
       const { data, error } = await adminApi.PATCH('/api/v1/admin/profiles/{id}/guardrail', { params: { path: { id } }, body });
       if (error || !data) {
-        toast.error('Failed to save the profile', { body: extractError(error), code: extractErrorCode(error) ?? undefined });
+        toast.error(m.guardrail_profile_save_failed(), { body: extractError(error), code: extractErrorCode(error) ?? undefined });
         // The locks, or which profile is the Default, moved since the page was
         // read: show them, with the edits they still allow.
         const code = extractErrorCode(error);
@@ -125,7 +126,7 @@
         }
         return;
       }
-      toast.success('Profile saved');
+      toast.success(m.guardrail_profile_saved());
       // The workspace pickers refuse Off while the Default holds a lock.
       if (before.saved.place === 'default') void profileLists.load('guardrail');
       const saved: Saved = { policy: data, place: before.saved.place };
@@ -145,7 +146,7 @@
 </script>
 
 {#if loadError}
-  <EmptyState title="Profile not loaded" body="It could not be read. Reload the page to try again.">
+  <EmptyState title={m.guardrail_profile_not_loaded()} body={m.guardrail_profile_not_loaded_body()}>
     {#snippet action()}<p class="text-xs text-(--text-secondary)">{loadError}</p>{/snippet}
   </EmptyState>
 {:else if !content || !draft}
@@ -154,12 +155,12 @@
   {const saved = $derived(content.saved)}
   {const edited = $derived(draft)}
   {#if readOnly}
-    <p class="text-sm text-(--text-secondary) mb-4" data-testid="guardrail-read-only">Your account is read-only. You can see these settings but not change them.</p>
+    <p class="text-sm text-(--text-secondary) mb-4" data-testid="guardrail-read-only">{m.guardrail_read_only()}</p>
   {/if}
   {#if content.detectorsError}
-    <FormError class="mb-4" message={`The detectors could not be read: ${content.detectorsError}. Reload the page before you add one.`} />
+    <FormError class="mb-4" message={m.guardrail_detectors_unreadable({ error: content.detectorsError })} />
   {/if}
-  <p class="text-sm text-(--text-secondary) mb-3">{readOnly ? 'The detectors of each text. Click a detector to see its settings.' : 'For each text, choose its detectors. Click a detector to change it.'}</p>
+  <p class="text-sm text-(--text-secondary) mb-3">{readOnly ? m.guardrail_intro_read_only() : m.guardrail_intro()}</p>
   <div class="card divide-y divide-(--border)" data-testid="guardrail-texts">
     {#each TEXTS as text (text)}
       <TextRow {text} {saved} draft={edited} detectors={content.detectors} {readOnly} {saving} onopen={(view) => (opened = view)} onadd={() => (addingTo = text)} />
@@ -190,7 +191,7 @@
   {/if}
 
   {#if patch && !readOnly}
-    <SaveBar what={`Unsaved changes: ${changesText(patch)}`} {saving} {problem} ondiscard={() => (draft = draftOf(saved.policy))} onsave={askOrSave} data-testid="guardrail-save-bar" />
+    <SaveBar what={m.guardrail_unsaved({ what: changesText(patch) })} {saving} {problem} ondiscard={() => (draft = draftOf(saved.policy))} onsave={askOrSave} data-testid="guardrail-save-bar" />
   {/if}
 {/if}
 
@@ -198,16 +199,16 @@
   open={confirming !== null}
   title={confirming?.title}
   message={confirming?.message ?? ''}
-  confirmLabel="Save"
+  confirmLabel={m.common_save()}
   onconfirm={() => patch && void save(patch)}
   oncancel={() => (confirming = null)}
 />
 
 <ConfirmDialog
   open={form.confirmOpen}
-  title="Discard changes?"
-  message="This profile has changes that are not saved."
-  confirmLabel="Discard"
+  title={m.common_discard_title()}
+  message={m.guardrail_discard_body()}
+  confirmLabel={m.common_discard()}
   destructive
   onconfirm={form.acceptDiscard}
   oncancel={form.rejectDiscard}

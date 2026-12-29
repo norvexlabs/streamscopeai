@@ -2,6 +2,7 @@
   // What became of the period's failed requests. The one place a page states the
   // split, so its words, colours and order are the same on every dashboard.
   import type { components } from '#lib/generated/api-types.js';
+  import { m } from '#lib/paraglide/messages.js';
   import BreakdownPanel from './BreakdownPanel.svelte';
   import { FAILURE_CLASSES, failureColor, failureHint, failureLabel } from '#lib/failures.js';
   import { formatCount, formatShare } from '#lib/formatters.js';
@@ -30,10 +31,10 @@
 </script>
 
 <BreakdownPanel
-  title="What became of failed requests"
-  subtitle={saved > 0 ? `${formatCount(saved)} more did not fail: another server answered them` : undefined}
+  title={m.dash_fail_title()}
+  subtitle={saved > 0 ? m.dash_fail_saved({ count: formatCount(saved) }) : undefined}
   {loading}
-  emptyMessage="Nothing failed in this period"
+  emptyMessage={m.dash_nothing_failed()}
   items={shown}
   {period}
   getKey={(s) => s.class}

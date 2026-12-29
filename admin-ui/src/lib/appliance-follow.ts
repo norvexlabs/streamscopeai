@@ -12,6 +12,7 @@
  *
  * Pure and free of Svelte, so every notice is asserted directly.
  */
+import { m } from '#lib/paraglide/messages.js';
 import type { components } from '#lib/generated/api-types.js';
 
 export type ApplianceEvent = components['schemas']['ApplianceEvent'];
@@ -21,7 +22,7 @@ export type HostVersion = components['schemas']['HostVersion'];
 /** A release as the operator reads it; the revision only when it is not the first. */
 export function release(v: HostVersion | null | undefined): string {
 	if (!v) return '--';
-	return v.revision > 1 ? `${v.version} (revision ${v.revision})` : v.version;
+	return v.revision > 1 ? m.appliance_release_revision({ version: v.version, revision: v.revision }) : v.version;
 }
 
 /** Two releases are one when version and revision match; an absent one never matches. */
@@ -29,16 +30,16 @@ export function sameVersion(a: HostVersion | null | undefined, b: HostVersion | 
 	return !!a && !!b && a.version === b.version && a.revision === b.revision;
 }
 
-const JOB_NAMES: Record<string, string> = {
-	upgrade: 'The upgrade',
-	rollback: 'The rollback',
-	backup: 'The backup',
-	'backup-verify': 'The backup test',
+const JOB_NAMES: Record<string, () => string> = {
+	upgrade: m.appliance_job_upgrade,
+	rollback: m.appliance_job_rollback,
+	backup: m.appliance_job_backup,
+	'backup-verify': m.appliance_job_backup_verify,
 };
 
 /** A job's name in a sentence. */
 export function jobName(kind: string | null | undefined): string {
-	return JOB_NAMES[kind ?? ''] ?? `The ${kind || 'job'}`;
+	return JOB_NAMES[kind ?? '']?.() ?? (kind ? m.appliance_job_other({ kind }) : m.appliance_job_unnamed());
 }
 
 export interface Notice {
@@ -64,7 +65,7 @@ function noticeFor(e: ApplianceEvent): Notice | null {
 	switch (e.kind) {
 		case 'job.ended': {
 			const name = jobName(e.job_kind);
-			if (e.state === 'failed') return { tone: 'error', text: `${name} failed: ${e.error || 'no reason given'}` };
+			if (e.state === 'failed') return { tone: 'error', text: m.appliance_note_job_failed({ name, reason: e.error || m.appliance_no_reason_given() }) };
 			// An entry kept by its head only says nothing it cannot back.
 			if (e.state !== 'done') return null;
 			// The entry carries the reboot the job scheduled; a reboot that then
@@ -75,61 +76,71 @@ function noticeFor(e: ApplianceEvent): Notice | null {
 					return {
 						tone: 'success',
 						text: reboots
-							? 'Update written — the appliance is restarting to run it.'
-							: 'Update written — restart the appliance to run it.',
+							? m.appliance_note_update_restarting()
+							: m.appliance_note_update_written(),
 					};
 				case 'rollback':
 					return {
 						tone: 'success',
 						text: reboots
-							? 'Rollback written — the appliance is restarting into it.'
-							: 'Rollback written — restart the appliance to run it.',
+							? m.appliance_note_rollback_restarting()
+							: m.appliance_note_rollback_written(),
 					};
 				case 'backup-verify':
-					return { tone: 'success', text: e.result || `${e.target || 'The destination'} is reachable and writable.` };
+					return { tone: 'success', text: e.result || (e.target ? m.appliance_note_target_ok({ target: e.target }) : m.appliance_note_destination_ok()) };
 				default:
-					return { tone: 'success', text: `${name} finished.` };
+					return { tone: 'success', text: m.appliance_note_job_finished({ name }) };
 			}
 		}
-		case 'job.lost':
+		case 'job.lost': {
+			const name = e.job_kind ? jobName(e.job_kind) : m.appliance_job_any();
+			return { tone: 'error', text: e.reason ? m.appliance_note_job_lost_why({ name, reason: e.reason }) : m.appliance_note_job_lost({ name }) };
+		}
+		case 'reboot.cancelled': {
+			const action =
+				e.action === 'poweroff' ? m.appliance_action_poweroff() : e.action === 'reboot' ? m.appliance_action_reboot() : m.appliance_action_either();
 			return {
 				tone: 'error',
-				text: `${e.job_kind ? jobName(e.job_kind) : 'A job'} did not finish${e.reason ? `: ${e.reason}` : ''}.`,
+				text: e.reason ? m.appliance_note_boot_cancelled_why({ action, reason: e.reason }) : m.appliance_note_boot_cancelled({ action }),
 			};
-		case 'reboot.cancelled': {
-			const what = e.action === 'poweroff' ? 'power-off' : e.action === 'reboot' ? 'restart' : 'restart or power-off';
-			return { tone: 'error', text: `The scheduled ${what} did not happen${e.reason ? `: ${e.reason}` : ''}.` };
 		}
 		case 'boot.started':
 			return {
 				tone: 'success',
-				text: e.release
-					? `The appliance is back — running ${release(e.release)}${e.fallback ? ' (its fallback system)' : ''}.`
-					: 'The appliance is back.',
+				text: !e.release
+					? m.appliance_note_back()
+					: e.fallback
+						? m.appliance_note_back_fallback({ version: release(e.release) })
+						: m.appliance_note_back_running({ version: release(e.release) }),
 			};
 		case 'boot.judged': {
 			// Off trial the gate judges a boot nobody upgraded: nothing to tell; a
 			// verdict it does not know, nothing it can back.
 			if (!e.on_trial) return null;
-			const which = e.release ? release(e.release) : 'The new version';
+			const version = e.release ? release(e.release) : m.appliance_new_version();
 			const why = e.reason ? ` (${e.reason})` : '';
-			if (e.verdict === 'healthy') return { tone: 'success', text: `${which} passed its health check and is kept.` };
+			if (e.verdict === 'healthy') return { tone: 'success', text: m.appliance_note_healthy({ version }) };
 			if (e.verdict === 'went_back')
-				return { tone: 'error', text: `${which} did not come up healthy${why}: the appliance goes back to the previous version.` };
+				return {
+					tone: 'error',
+					text: e.reason ? m.appliance_note_went_back_why({ version, reason: e.reason }) : m.appliance_note_went_back({ version }),
+				};
 			if (e.verdict === 'kept_unhealthy')
 				return {
 					tone: 'warning',
-					text: `${which} did not come up healthy${why} and keeps running${e.kept ? `: ${e.kept}` : ''}.`,
+					text: e.kept ? m.appliance_note_kept_unhealthy_because({ version, why, kept: e.kept }) : m.appliance_note_kept_unhealthy({ version, why }),
 				};
 			return null;
 		}
 		case 'unreadable':
-			return { tone: 'warning', text: 'An entry of the appliance journal could not be read: see the appliance events.' };
-		case 'install.failed':
+			return { tone: 'warning', text: m.appliance_note_unreadable() };
+		case 'install.failed': {
+			const name = e.release ? m.appliance_install_of({ version: release(e.release) }) : m.appliance_the_install();
 			return {
 				tone: 'error',
-				text: `${e.release ? `The install of ${release(e.release)}` : 'The install'} failed${e.reason ? `: ${e.reason}` : ''}.`,
+				text: e.reason ? m.appliance_note_install_failed_why({ name, reason: e.reason }) : m.appliance_note_install_failed({ name }),
 			};
+		}
 		default:
 			return null;
 	}
@@ -407,7 +418,7 @@ export function follow(s: FollowState, input: FollowInput, now: number): FollowS
 			const boot = bootAfterStatus(bootOf(s), r.rebootPending);
 
 			if (r.events === null) {
-				return away({ kind: 'journal', reason: r.eventsError || 'the event journal cannot be read' }, 'probe', {
+				return away({ kind: 'journal', reason: r.eventsError || m.appliance_journal_unreadable() }, 'probe', {
 					...boot,
 					eventsFailures: 0,
 					afterEventsFailure: false,
@@ -440,7 +451,7 @@ export function follow(s: FollowState, input: FollowInput, now: number): FollowS
 			// The status reads its journal; the journal's own read failed.
 			const failures = s.eventsFailures + 1;
 			if (failures >= EVENTS_FAILURES_TOLD) {
-				return away({ kind: 'journal', reason: s.eventsReason || 'the event journal does not answer' }, 'poll', {
+				return away({ kind: 'journal', reason: s.eventsReason || m.appliance_journal_silent() }, 'poll', {
 					...boot,
 					eventsFailures: failures,
 					afterEventsFailure: false,

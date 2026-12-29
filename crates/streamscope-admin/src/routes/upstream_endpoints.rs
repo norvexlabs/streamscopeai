@@ -836,8 +836,8 @@ fn refuse_unless_replicable(facts: &ServerFacts) -> Result<(), ApiError> {
     }
     if transport != UpstreamTransport::Default {
         return Err(ApiError::bad_request(
-            "Only a server on the default transport can have several endpoints — \
-             a cloud transport addresses one deployment",
+            "Only a server on the default transport can have several endpoints: a cloud transport \
+             has one address",
         )
         .code(ApiErrorCode::EndpointsUnsupported));
     }
@@ -1424,10 +1424,10 @@ pub async fn relearn_server(
     Path(server_id): Path<Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
     server_facts(db.conn(), server_id).await?;
-    let mut tx = db.conn().begin().await.map_err(db_error("failed to stamp the server's engines"))?;
+    let mut tx = db.conn().begin().await.map_err(db_error("failed to make the gateway learn the server's engines again"))?;
     // The server row first, then its endpoints in primary order — the lock
     // order every endpoint writer takes (`lock_server`).
-    load_endpoints_for_update(&mut tx, server_id).await.map_err(db_error("failed to stamp the server's engines"))?;
+    load_endpoints_for_update(&mut tx, server_id).await.map_err(db_error("failed to make the gateway learn the server's engines again"))?;
     let stamped: Vec<(Uuid, Option<chrono::DateTime<chrono::Utc>>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
         "UPDATE upstream_server_endpoints SET engine_since = now() WHERE server_id = $1 \
          RETURNING id, old.engine_since, new.engine_since",
@@ -1435,8 +1435,8 @@ pub async fn relearn_server(
     .bind(server_id)
     .fetch_all(&mut *tx)
     .await
-    .map_err(db_error("failed to stamp the server's engines"))?;
-    tx.commit().await.map_err(db_error("failed to stamp the server's engines"))?;
+    .map_err(db_error("failed to make the gateway learn the server's engines again"))?;
+    tx.commit().await.map_err(db_error("failed to make the gateway learn the server's engines again"))?;
     audit_sink.set(
         serde_json::json!({ "engine_since": stamped.iter().map(|(id, before, _)| (id.to_string(), before)).collect::<BTreeMap<_, _>>() }),
         serde_json::json!({ "engine_since": stamped.iter().map(|(id, _, after)| (id.to_string(), after)).collect::<BTreeMap<_, _>>() }),
@@ -1719,7 +1719,7 @@ pub async fn probe_engine(
     let sign_in = transport.pass_through_only();
     let client = super::upstreams::upstream_probe_client().map_err(|e| {
         tracing::error!("build engine-probe client: {e}");
-        ApiError::bad_gateway("The gateway could not build an HTTPS client for the engine probe.")
+        ApiError::bad_gateway("The gateway could not prepare the HTTPS connection to read the engine. Try again.")
     })?;
     let timeout = streamscope_core::settings::core_settings().upstream_probe_timeout;
     let probes = futures::future::join_all(endpoints.into_iter().map(|(endpoint_id, url)| {

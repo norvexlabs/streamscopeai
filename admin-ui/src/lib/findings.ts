@@ -3,6 +3,8 @@
 
 import { expertTitle } from './colormaps/experts.js';
 import type { components } from './generated/api-types.js';
+import { FOUND } from './filter-values.js';
+import { formatDecimal } from './formatters.js';
 import { m } from './paraglide/messages.js';
 
 type Schemas = components['schemas'];
@@ -14,6 +16,17 @@ export type SessionFlag = Schemas['SessionFlag'];
 
 const LEVEL: Record<FindingLevel, () => string> = { major: m.finding_major, minor: m.finding_minor };
 export const levelWord = (level: FindingLevel): string => LEVEL[level]();
+
+type Found = (typeof FOUND)[number];
+const FOUND_WORDS: Record<Found, () => string> = {
+  any: m.finding_filter_any,
+  major: m.finding_major,
+  minor: m.finding_minor,
+  blocked: m.finding_blocked,
+  not_blocked: m.finding_filter_not_blocked,
+};
+/** A choice of the filter Found in words; both of its parts, as only a link asks. */
+export const foundWords = (found: string): string => found.split(',').map((part) => FOUND_WORDS[part as Found]()).join(', ');
 
 /** The one word of a badge. */
 export function signalWord(s: Signal): string {
@@ -79,15 +92,16 @@ const PLACE: Readonly<Record<string, () => string>> = {
 export function whereText(f: Finding): string {
   const place = f.place === null ? '' : Object.hasOwn(PLACE, f.place) ? PLACE[f.place]() : f.place;
   const whole = !place && f.request_id === null && f.by !== 'admin' ? m.finding_in_session() : place;
-  return [whole, f.tools.join(', ')].filter(Boolean).join(': ');
+  const tools = f.tools.join(', ');
+  return whole && tools ? m.text_with_names({ text: whole, names: tools }) : whole || tools;
 }
 
 /** The answer that is the problem, its score and its limit; empty where there is no
  *  score. A member is told no answer. */
 export function scoreText(f: Pick<Finding, 'answer' | 'score' | 'flag_from'>): string {
   if (f.score === null) return '';
-  const score = f.score.toFixed(2);
-  const said = f.flag_from === null ? m.finding_score({ score }) : m.finding_score_from({ score, from: f.flag_from.toFixed(2) });
+  const score = formatDecimal(f.score, 2);
+  const said = f.flag_from === null ? m.finding_score({ score }) : m.finding_score_from({ score, from: formatDecimal(f.flag_from, 2) });
   return f.answer === null ? said : `${f.answer} · ${said}`;
 }
 

@@ -2,6 +2,7 @@
  * An expert as the console edits it: the question it asks about each finished
  * session, or the prompt an LLM follows over it. The server decides each again.
  */
+import { m } from '#lib/paraglide/messages.js';
 import type { components } from '#lib/generated/api-types.js';
 import type { AgentExpert } from './api-types.js';
 import { expertTitle } from './colormaps/experts.js';
@@ -98,16 +99,16 @@ export function expertBody(form: ExpertForm) {
 /** Why the form cannot be saved, or `null`. */
 export function expertProblem(form: ExpertForm): string | null {
 	const name = storedName(form);
-	if (!name) return form.name.trim() ? 'The name needs a letter from a to z, or a digit' : 'Give the expert a name';
-	if ([...name].length > MAX_NAME) return 'The name is over 100 characters';
+	if (!name) return form.name.trim() ? m.expert_problem_name_letters() : m.expert_problem_name();
+	if ([...name].length > MAX_NAME) return m.question_problem_name_long();
 	if (form.gives === 'score') {
 		const { maxKb } = form;
 		const sized = maxKb !== undefined && maxKb >= KB.least && maxKb <= KB.most;
-		return questionProblem(form) ?? (sized ? null : 'The size is between 1 and 1,024 KB');
+		return questionProblem(form) ?? (sized ? null : m.expert_problem_size());
 	}
-	if (!form.prompt.trim()) return 'Write the prompt';
-	if (form.inputs.length === 0) return 'Choose at least one thing it is given';
-	return form.outputs.length === 0 ? 'Choose at least one thing it can propose' : null;
+	if (!form.prompt.trim()) return m.expert_problem_prompt();
+	if (form.inputs.length === 0) return m.expert_problem_inputs();
+	return form.outputs.length === 0 ? m.expert_problem_outputs() : null;
 }
 
 // ── Showing ──────────────────────────────────────────────────────────────

@@ -42,9 +42,9 @@ describe('endpointStatus', () => {
   });
 
   it('names the trial in the breaker tooltip only when there is one', () => {
-    expect(breakerTitle(down, '5m ago')).toBe('Out of rotation on 1 gateway(s) since 5m ago — connect refused');
-    expect(breakerTitle({ ...down, down_gateways: 3, trial_gateways: 1 }, 'x')).toContain('; 1 trying one request');
-    expect(breakerTitle({ ...down, trial_gateways: 1 }, 'x')).toContain('; every one trying one request');
+    expect(breakerTitle(down, '5m ago')).toBe('Out of rotation (5m ago) · gateways: 1 — connect refused');
+    expect(breakerTitle({ ...down, down_gateways: 3, trial_gateways: 1 }, 'x')).toContain('trying one request, whose answer can put it back: 1');
+    expect(breakerTitle({ ...down, trial_gateways: 1 }, 'x')).toContain('each is trying one request');
   });
 });
 
@@ -170,7 +170,7 @@ describe('serverHealthReason', () => {
   it('counts what degrades a server, and explains nothing on a healthy one', () => {
     expect(serverHealthReason({ health: 'degraded', endpoints_down: 1, engines_silent: 0 })).toMatch(/^1 endpoint out of rotation/);
     expect(serverHealthReason({ health: 'degraded', endpoints_down: 0, engines_silent: 2 })).toMatch(/^2 engines not answering/);
-    expect(serverHealthReason({ health: 'degraded', endpoints_down: 1, engines_silent: 1 })).toMatch(/rotation .*; 1 engine not answering/);
+    expect(serverHealthReason({ health: 'degraded', endpoints_down: 1, engines_silent: 1 })).toMatch(/rotation .* · 1 engine not answering/);
     expect(serverHealthReason({ health: 'healthy', endpoints_down: 0, engines_silent: 0 })).toBeNull();
   });
 });

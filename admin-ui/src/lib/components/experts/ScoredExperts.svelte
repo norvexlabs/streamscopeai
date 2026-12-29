@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   /** The experts that give a score, each with how many sessions it read and
    *  found a problem in. A figure opens them in the Sessions list. */
   import { page } from '$app/state';
@@ -14,10 +15,10 @@
 
   const slug = $derived(page.params.slug ?? '');
   const COLUMNS: DataColumn[] = [
-    { key: 'expert', label: 'Expert' },
-    { key: 'checked', label: 'Checked', numeric: true },
-    { key: 'flagged', label: 'Problems', numeric: true },
-    { key: 'not_checked', label: 'Could not check', numeric: true },
+    { key: 'expert', label: m.expert_column_expert() },
+    { key: 'checked', label: m.expert_column_checked(), numeric: true },
+    { key: 'flagged', label: m.expert_column_problems(), numeric: true },
+    { key: 'not_checked', label: m.expert_column_unchecked(), numeric: true },
   ];
 
   const scope = $derived(dashboardScopeParams(consoleScope.period, consoleScope.workspace));
@@ -39,14 +40,14 @@
       <p class="font-medium">{e.name}</p>
       {#if e.nowhere}
         <p class="text-xs text-(--text-secondary)">
-          Does not run anywhere yet.
-          <a href={thref(slug, '/experts?tab=profiles')} class="text-(--accent) hover:underline">Choose a profile</a>
+          {m.expert_nowhere()}
+          <a href={thref(slug, '/experts?tab=profiles')} class="text-(--accent) hover:underline">{m.expert_choose_profile()}</a>
         </p>
       {/if}
     {:else if countOf(e, column) === 0}
       {e.checked + e.not_checked === 0 ? '--' : '0'}
     {:else}
-      <a href={thref(slug, hrefOf(e, column))} aria-label={`${e.name}, ${COLUMNS.find((c) => c.key === column)?.label.toLowerCase()}: ${textOf(e, column)}`} class="text-(--accent) hover:underline">{textOf(e, column)}</a>
+      <a href={thref(slug, hrefOf(e, column))} aria-label={m.expert_figure({ name: e.name, column: COLUMNS.find((c) => c.key === column)?.label.toLowerCase() ?? column, figure: textOf(e, column) })} class="text-(--accent) hover:underline">{textOf(e, column)}</a>
     {/if}
   {/snippet}
 </DataTable>

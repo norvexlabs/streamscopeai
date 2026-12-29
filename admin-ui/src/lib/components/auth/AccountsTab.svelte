@@ -23,6 +23,7 @@
   import { toast } from '#lib/toast.svelte.js';
   import { comesBack, type OidcApp } from '#lib/oidcApps.js';
   import { page } from '$app/state';
+  import { m } from '#lib/paraglide/messages.js';
 
   let isSystemTenant = $derived(page.data?.user?.tenant_slug === 'system');
 
@@ -57,7 +58,7 @@
   let impactModal = $state<{
     open: boolean; title: string; message: string; affectedKeys: number; affectedUsers: number;
     affectedSessions: number; confirmLabel: string; onconfirm: () => void;
-  }>({ open: false, title: '', message: '', affectedKeys: 0, affectedUsers: 0, affectedSessions: 0, confirmLabel: 'Delete', onconfirm: () => {} });
+  }>({ open: false, title: '', message: '', affectedKeys: 0, affectedUsers: 0, affectedSessions: 0, confirmLabel: m.common_delete(), onconfirm: () => {} });
 
   async function loadAccounts() {
     accountsLoading = identities.length === 0;
@@ -98,7 +99,7 @@
       identities = [...byEmail.values()].sort((a, b) => a.email.localeCompare(b.email));
       loadError = '';
     } catch (e: unknown) {
-      loadError = e instanceof Error ? e.message : 'Failed to load accounts';
+      loadError = e instanceof Error ? e.message : m.accounts_err_load();
     } finally {
       accountsLoading = false;
     }
@@ -109,29 +110,29 @@
     const hasConsole = modalMode === 'edit' && !!editing?.console;
     const none: ScopeOption = {
       value: 'none',
-      label: 'No console access',
+      label: m.accounts_no_console(),
       description: hasConsole
-        ? 'Removes console access on Save — the console account is permanently deleted.'
-        : 'Cannot sign in to this admin console.',
+        ? m.accounts_no_console_removes()
+        : m.accounts_no_console_help(),
     };
     if (isSystemTenant) {
       return [none, {
         value: 'granted',
-        label: 'Super-admin',
-        description: 'System-tenant console accounts manage the whole platform.',
+        label: m.accounts_super_admin(),
+        description: m.accounts_super_admin_help(),
       }];
     }
     if (isOidc) {
       return [none, {
         value: 'granted',
-        label: 'Granted',
-        description: 'Links on first OIDC login; the role (Admin / Read-only) comes from IdP groups.',
+        label: m.accounts_granted(),
+        description: m.accounts_granted_help(),
       }];
     }
     return [
       none,
-      { value: 'read_only', label: 'Read-only', description: 'View everything; mutations are refused.' },
-      { value: 'admin', label: 'Admin', description: 'Manage everything in this tenant.' },
+      { value: 'read_only', label: m.common_read_only(), description: m.accounts_read_only_help() },
+      { value: 'admin', label: m.accounts_admin(), description: m.accounts_admin_help() },
     ];
   });
 
@@ -140,15 +141,15 @@
     return [
       {
         value: 'none',
-        label: 'No gateway access',
+        label: m.accounts_no_gateway(),
         description: hasGateway
-          ? 'Removes gateway access on Save — the user is deleted and all its keys are revoked.'
-          : 'No portal sign-in, no API keys.',
+          ? m.accounts_no_gateway_removes()
+          : m.accounts_no_gateway_help(),
       },
       {
         value: 'granted',
-        label: 'Gateway user',
-        description: 'Portal sign-in + API keys. Workspace membership and member/manager roles are managed on the workspace pages.',
+        label: m.accounts_gateway_user(),
+        description: m.accounts_gateway_user_help(),
       },
     ];
   });
@@ -191,11 +192,11 @@
    *  requests. Removals preview their impact in a confirm step first. */
   async function saveIdentity() {
     if (!formEmail.trim()) {
-      formError = 'Email is required.';
+      formError = m.accounts_need_email();
       return;
     }
     if (modalMode === 'add' && formConsole === 'none' && formGateway === 'none') {
-      formError = 'Pick at least one access level.';
+      formError = m.accounts_need_access();
       return;
     }
     const removeConsole = !!editing?.console && formConsole === 'none';
@@ -214,7 +215,7 @@
         params: { path: { id: editing!.gateway!.id }, query: { dry_run: true } },
       });
       if (dryErr) {
-        formError = extractError(dryErr, 'Failed to preview impact');
+        formError = extractError(dryErr, m.accounts_err_preview());
         formBusy = false;
         return;
       }
@@ -229,24 +230,25 @@
           await fetchAllPages<OidcApp>((offset, limit) => adminApi.GET('/api/v1/admin/oidc-apps', { params: { query: { offset, limit } } })),
         );
       } catch (e: unknown) {
-        formError = e instanceof Error ? e.message : 'Failed to preview impact';
+        formError = e instanceof Error ? e.message : m.accounts_err_preview();
         formBusy = false;
         return;
       }
     }
     formBusy = false;
-    const parts = [
-      removeConsole ? 'console access (the console account is permanently deleted)' : '',
-      removeGateway ? 'gateway access (the user is deleted and its keys are revoked)' : '',
-    ].filter(Boolean);
+    const { email } = editing!;
+    const removal =
+      removeConsole && removeGateway ? m.accounts_remove_both({ email })
+      : removeConsole ? m.accounts_remove_console({ email })
+      : m.accounts_remove_gateway({ email });
     impactModal = {
       open: true,
-      title: 'Remove access?',
-      message: `Saving removes ${parts.join(' and ')} for ${editing!.email}. This cannot be undone.${returning ? ` ${returning}` : ''}`,
+      title: m.accounts_remove_title(),
+      message: returning ? `${removal} ${returning}` : removal,
       affectedKeys: keys,
       affectedSessions: sessions,
       affectedUsers: removeGateway ? 1 : 0,
-      confirmLabel: 'Remove & Save',
+      confirmLabel: m.accounts_remove_confirm(),
       onconfirm: async () => {
         impactModal.open = false;
         await performSave(removeConsole, removeGateway);
@@ -288,13 +290,13 @@
             role: consoleRole,
           },
         });
-        if (err) throw new Error(extractError(err, 'Failed to grant console access'));
+        if (err) throw new Error(extractError(err, m.accounts_err_grant_console()));
       }
       if (!hasGateway && formGateway === 'granted') {
         const { error: err } = await adminApi.POST('/api/v1/admin/users', {
           body: { email, display_name: formDisplayName || undefined, password: passwordWithGrant },
         });
-        if (err) throw new Error(extractError(err, 'Failed to grant gateway access'));
+        if (err) throw new Error(extractError(err, m.accounts_err_grant_gateway()));
       }
 
       // Updates on existing capability rows (merged: one request per plane).
@@ -305,7 +307,7 @@
           params: { path: { id: editing!.gateway!.id } },
           body: { email: newEmail, display_name: nameChanged ? formDisplayName || null : undefined },
         });
-        if (err) throw new Error(extractError(err, 'Failed to save'));
+        if (err) throw new Error(extractError(err, m.common_save_failed()));
       }
       const roleChanged = hasConsole && !!consoleRole && consoleRole !== editing!.console!.role;
       if (consoleKept && (roleChanged || (!gatewayKept && (nameChanged || newEmail)))) {
@@ -317,7 +319,7 @@
             role: roleChanged ? consoleRole : undefined,
           },
         });
-        if (err) throw new Error(extractError(err, 'Failed to save'));
+        if (err) throw new Error(extractError(err, m.common_save_failed()));
       }
 
       // Removals last — the profile edits above never target a deleted row.
@@ -325,13 +327,13 @@
         const { error: err } = await adminApi.DELETE('/api/v1/admin/admin-accounts/{id}', {
           params: { path: { id: editing!.console!.id } },
         });
-        if (err) throw new Error(extractError(err, 'Failed to remove console access'));
+        if (err) throw new Error(extractError(err, m.accounts_err_remove_console()));
       }
       if (removeGateway) {
         const { error: err } = await adminApi.DELETE('/api/v1/admin/users/{id}', {
           params: { path: { id: editing!.gateway!.id } },
         });
-        if (err) throw new Error(extractError(err, 'Failed to remove gateway access'));
+        if (err) throw new Error(extractError(err, m.accounts_err_remove_gateway()));
       }
       if (passwordLast) {
         const { error: err } = gatewayKept
@@ -343,18 +345,18 @@
               params: { path: { id: editing!.console!.id } },
               body: { password: passwordLast },
             });
-        if (err) throw new Error(extractError(err, 'Failed to set the password'));
+        if (err) throw new Error(extractError(err, m.accounts_err_password()));
       }
 
       if (modalMode === 'add' && formGateway === 'granted' && !isSystemTenant) {
-        toast.success('Account created — add it to a workspace to enable key minting.');
+        toast.success(m.accounts_created());
       } else {
-        toast.success('Saved');
+        toast.success(m.common_saved());
       }
       closeModal();
       await loadAccounts();
     } catch (e: unknown) {
-      formError = e instanceof Error ? e.message : 'Failed to save';
+      formError = e instanceof Error ? e.message : m.common_save_failed();
       // A multi-step Save can fail midway (e.g. console deleted, gateway
       // delete failed). Refresh the editing snapshot from the server so a
       // retry recomputes grants/removals against what actually exists.
@@ -400,7 +402,7 @@
               params: { path: { id: identity.gateway!.id } },
               body: { is_active: !identity.gateway!.isActive },
             });
-      if (err) toast.error(extractError(err, 'Failed to update account'));
+      if (err) toast.error(extractError(err, m.accounts_err_update()));
       await loadAccounts();
     } finally {
       busyEmail = null;
@@ -417,7 +419,7 @@
         params: { path: { id: identity.gateway!.id } },
       });
       if (err) {
-        toast.error(extractError(err, 'Failed to sign the user out — the account is still disabled'));
+        toast.error(extractError(err, m.accounts_err_sign_out()));
         return;
       }
     }
@@ -433,12 +435,17 @@
       ? await adminApi.POST('/api/v1/admin/users/{id}/actions/unlink-sso', { params: { path: { id: identity.gateway.id } } })
       : await adminApi.POST('/api/v1/admin/admin-accounts/{id}/actions/unlink-sso', { params: { path: { id: identity.console!.id } } });
     if (err) {
-      toast.error(extractError(err, 'Failed to unlink the sign-in'));
+      toast.error(extractError(err, m.accounts_err_unlink()));
       return;
     }
-    toast.success(`The next sign-in as ${identity.email} links this account.`);
+    toast.success(m.accounts_unlinked({ email: identity.email }));
     await loadAccounts();
     if (editing) editing = identities.find((i) => i.email === identity.email) ?? editing;
+  }
+
+  function unlinkMessage({ email, console: admin, gateway }: Identity): string {
+    if (admin?.ssoLinked && gateway?.ssoLinked) return m.accounts_unlink_both({ email });
+    return admin?.ssoLinked ? m.accounts_unlink_console({ email }) : m.accounts_unlink_gateway({ email });
   }
 
   async function runConfirmedDisable() {
@@ -453,11 +460,11 @@
 <div class="max-w-4xl">
   <div class="flex items-center justify-between mb-4">
     <p class="text-xs text-(--text-secondary)">
-      {identities.length} {identities.length === 1 ? 'identity' : 'identities'} — console and gateway access per email
+      {identities.length === 1 ? m.accounts_count_one() : m.accounts_count_other({ count: identities.length })}
     </p>
     <button onclick={openAdd}
       class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-colors">
-      + Add
+            + {m.common_add()}
     </button>
   </div>
 
@@ -466,7 +473,7 @@
   {#if accountsLoading}
     <Skeleton variant="row" count={3} />
   {:else if identities.length === 0 && !loadError}
-    <EmptyState title="No accounts" body="Add an account to grant console or gateway access." />
+    <EmptyState title={m.accounts_empty()} body={m.accounts_empty_body()} />
   {:else}
     <div class="card divide-y divide-(--border) overflow-hidden">
       {#each identities as identity (identity.email)}
@@ -484,23 +491,23 @@
 
 <!-- Add / Edit modal — profile + access levels (incl. removal via "No access"); Disable/Enable live on the cards -->
 {#if modalMode}
-  <Modal open={true} title={modalMode === 'add' ? 'Add Account' : `Edit ${editing?.email}`} onclose={closeModal} onCloseRequest={dirty.confirmDiscard}>
+  <Modal open={true} title={modalMode === 'add' ? m.accounts_add_title() : m.accounts_edit_title({ email: editing?.email ?? '' })} onclose={closeModal} onCloseRequest={dirty.confirmDiscard}>
     <div class="space-y-4">
       <FormError message={formError} />
 
       <div>
-        <label for="acct-email" class="block text-sm font-medium text-(--text-secondary) mb-1.5">Email</label>
+        <label for="acct-email" class="block text-sm font-medium text-(--text-secondary) mb-1.5">{m.common_email()}</label>
         <input id="acct-email" type="email" bind:value={formEmail} oninput={dirty.markDirty} placeholder="jane@acme.com"
           class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border)
                  text-(--text-primary) text-sm focus:outline-hidden focus:border-(--accent)" />
         {#if modalMode === 'edit'}
-          <p class="text-xs text-(--text-secondary) mt-1">One address covers console and portal. Change it when the person's address changed.</p>
+          <p class="text-xs text-(--text-secondary) mt-1">{m.accounts_email_help()}</p>
         {/if}
       </div>
 
       <div>
-        <label for="acct-display-name" class="block text-sm font-medium text-(--text-secondary) mb-1.5">Display Name</label>
-        <input id="acct-display-name" type="text" bind:value={formDisplayName} oninput={dirty.markDirty} placeholder="Jane Smith"
+        <label for="acct-display-name" class="block text-sm font-medium text-(--text-secondary) mb-1.5">{m.common_display_name()}</label>
+        <input id="acct-display-name" type="text" bind:value={formDisplayName} oninput={dirty.markDirty} placeholder={m.accounts_name_placeholder()}
           class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border)
                  text-(--text-primary) text-sm focus:outline-hidden focus:border-(--accent)" />
       </div>
@@ -508,47 +515,47 @@
       {#if !isOidc}
         <div>
           <label for="acct-password" class="block text-sm font-medium text-(--text-secondary) mb-1.5">
-            {modalMode === 'add' ? 'Password' : 'New Password'}
+            {modalMode === 'add' ? m.accounts_password() : m.accounts_new_password()}
           </label>
           <input id="acct-password" type="password" bind:value={formPassword} oninput={dirty.markDirty}
-            placeholder={modalMode === 'add' ? '••••••••' : 'leave empty to keep current'}
+            placeholder={modalMode === 'add' ? '••••••••' : m.accounts_password_keep()}
             class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border)
                    text-(--text-primary) text-sm focus:outline-hidden focus:border-(--accent)" />
-          <p class="text-xs text-(--text-secondary) mt-1">One password covers console and portal sign-in — set it once, it applies to both automatically.</p>
+          <p class="text-xs text-(--text-secondary) mt-1">{m.accounts_password_help()}</p>
         </div>
       {:else}
-        <p class="text-xs text-(--text-secondary)">Password is managed by the identity provider in OIDC mode.</p>
+        <p class="text-xs text-(--text-secondary)">{m.accounts_password_oidc()}</p>
       {/if}
 
       <div oninput={dirty.markDirty}>
-        <ScopePicker label="Console access" options={consoleOptions} bind:value={formConsole} />
+        <ScopePicker label={m.accounts_console_access()} options={consoleOptions} bind:value={formConsole} />
       </div>
       {#if !isSystemTenant}
         <div oninput={dirty.markDirty}>
-          <ScopePicker label="Gateway access" options={gatewayOptions} bind:value={formGateway} />
+          <ScopePicker label={m.accounts_gateway_access()} options={gatewayOptions} bind:value={formGateway} />
         </div>
       {:else}
-        <p class="text-xs text-(--text-secondary)">The system tenant runs no gateway workloads — accounts here are console-only.</p>
+        <p class="text-xs text-(--text-secondary)">{m.accounts_system_only()}</p>
       {/if}
       <!-- In password mode too: an emergency invite leaves the organisation there, with the old links. -->
       {#if editing?.gateway?.ssoLinked || editing?.console?.ssoLinked}
         <div class="flex items-start justify-between gap-4">
           <p class="text-xs text-(--text-secondary)">
-            Single sign-on is linked to one person at your identity provider. Someone else given this address cannot use the account.
+            {m.accounts_sso_linked()}
           </p>
           <button type="button" onclick={() => (confirmUnlink = editing)}
             class="shrink-0 px-3 py-1.5 rounded-lg border border-(--border) text-(--text-secondary) text-xs hover:bg-(--bg-elevated) transition-colors">
-            Unlink
+            {m.accounts_unlink()}
           </button>
         </div>
       {/if}
 
       <div class="flex justify-end gap-3 pt-2">
         <button onclick={closeModal}
-          class="px-4 py-2 rounded-lg border border-(--border) text-(--text-secondary) text-sm hover:bg-(--bg-elevated) transition-colors">Cancel</button>
+          class="px-4 py-2 rounded-lg border border-(--border) text-(--text-secondary) text-sm hover:bg-(--bg-elevated) transition-colors">{m.common_cancel()}</button>
         <button onclick={saveIdentity} disabled={formBusy || !formEmail}
           class="px-4 py-2 rounded-lg bg-(--accent) text-(--accent-fg) text-sm font-medium hover:bg-(--accent-hover) transition-colors disabled:opacity-50">
-          {formBusy ? 'Saving…' : modalMode === 'add' ? 'Create' : 'Save'}
+          {formBusy ? m.common_saving() : modalMode === 'add' ? m.common_create() : m.common_save()}
         </button>
       </div>
     </div>
@@ -557,10 +564,10 @@
 
 <ConfirmDialog
   open={dirty.confirmOpen}
-  title="Discard changes?"
-  message="You have unsaved edits. Discard them?"
-  confirmLabel="Discard"
-  cancelLabel="Keep editing"
+  title={m.common_discard_title()}
+  message={m.common_discard_body()}
+  confirmLabel={m.common_discard()}
+  cancelLabel={m.common_keep_editing()}
   destructive
   onconfirm={dirty.acceptDiscard}
   oncancel={dirty.rejectDiscard}
@@ -568,13 +575,13 @@
 
 <ConfirmDialog
   open={confirmDisable !== null}
-  title={confirmDisable?.plane === 'gateway' ? 'Disable gateway access' : 'Disable console access'}
+  title={confirmDisable?.plane === 'gateway' ? m.accounts_disable_gateway() : m.accounts_disable_console()}
   message={confirmDisable
     ? confirmDisable.plane === 'gateway'
-      ? `Disable gateway access for ${confirmDisable.identity.email}? Their API keys stop authenticating and their sign-ins pause; both are kept, and enabling restores them.`
-      : `Disable console access for ${confirmDisable.identity.email}? They can no longer sign in to this console until re-enabled.`
+      ? m.accounts_disable_gateway_body({ email: confirmDisable.identity.email })
+      : m.accounts_disable_console_body({ email: confirmDisable.identity.email })
     : ''}
-  confirmLabel="Disable"
+  confirmLabel={m.common_disable()}
   destructive
   onconfirm={runConfirmedDisable}
   oncancel={() => (confirmDisable = null)}
@@ -582,24 +589,22 @@
 
 <ConfirmDialog
   open={confirmEnable !== null}
-  title="Enable gateway access"
+  title={m.accounts_enable_gateway()}
   message={confirmEnable
-    ? `Enable gateway access for ${confirmEnable.email}? Their API keys work again, and so do the portal, ssai and MCP sign-ins they had open.`
+    ? m.accounts_enable_gateway_body({ email: confirmEnable.email })
     : ''}
-  option="Sign them out everywhere first (for example after a lost computer)"
+  option={m.accounts_enable_sign_out()}
   bind:optionChecked={signOutOnEnable}
-  confirmLabel="Enable"
+  confirmLabel={m.common_enable()}
   onconfirm={runConfirmedEnable}
   oncancel={() => (confirmEnable = null)}
 />
 
 <ConfirmDialog
   open={confirmUnlink !== null}
-  title="Unlink sign-in"
-  message={confirmUnlink
-    ? `The next person who signs in as ${confirmUnlink.email} gets this account, with its ${confirmUnlink.console?.ssoLinked ? 'console access' : ''}${confirmUnlink.console?.ssoLinked && confirmUnlink.gateway?.ssoLinked ? ', ' : ''}${confirmUnlink.gateway?.ssoLinked ? 'keys, sessions and budget' : ''}. Everyone signed in to it now is signed out. Continue only if the address still belongs to the same person.`
-    : ''}
-  confirmLabel="Unlink"
+  title={m.accounts_unlink_title()}
+  message={confirmUnlink ? unlinkMessage(confirmUnlink) : ''}
+  confirmLabel={m.accounts_unlink()}
   destructive
   onconfirm={runConfirmedUnlink}
   oncancel={() => (confirmUnlink = null)}

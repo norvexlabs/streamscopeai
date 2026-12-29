@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::mcp_inputs;
 use super::mcp_local;
-use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery, TotalPage};
+use super::{ActionImpact, ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery, TotalPage};
 use crate::AdminState;
 use crate::db::tenant::{Scoped, TenantConn};
 use crate::routes::mcp::{encrypt_mcp_credential, is_valid_slug};
@@ -627,9 +627,8 @@ pub async fn adopt_mcp_catalog_entry(
         );
         if !missing.is_empty() {
             return Err(ApiError::bad_request(format!(
-                "this server uses per_user_oauth — provide the OAuth client ID and secret to \
-                 grant it to a workspace (missing: {}); or adopt without a workspace and \
-                 configure the client first",
+                "to give this server to a workspace, enter its OAuth client ID and secret \
+                 (missing: {}). Or adopt it without a workspace, and set the OAuth client later",
                 missing.join(", ")
             ))
             .code(ApiErrorCode::McpUpstreamOauthClientIncomplete));
@@ -793,7 +792,7 @@ async fn first_free_slug(conn: &mut Scoped, base: &str) -> Result<Option<String>
 /// A free slug for a new endpoint, from `base`.
 async fn unique_slug(db: &mut TenantConn, base: &str) -> Result<String, ApiError> {
     first_free_slug(db.conn(), base).await?.ok_or_else(|| {
-        ApiError::bad_request("could not derive a free slug — pass one explicitly")
+        ApiError::bad_request("no free slug was found for this server: enter a slug yourself")
             .code(ApiErrorCode::McpVirtualServerSlugTaken)
     })
 }
@@ -802,7 +801,7 @@ async fn unique_slug(db: &mut TenantConn, base: &str) -> Result<String, ApiError
 pub(super) async fn free_slug(conn: &mut Scoped, name: &str) -> Result<String, ApiError> {
     first_free_slug(conn, &slugify(name))
         .await?
-        .ok_or_else(|| mcp_local::slug_taken("could not derive a free slug for the local server: add it by hand first"))
+        .ok_or_else(|| mcp_local::slug_taken("no free slug was found for the local server: add it by hand first"))
 }
 
 /// Find a free upstream name from `base`, appending ` (2)`, ` (3)`, … on
@@ -824,7 +823,7 @@ async fn unique_upstream_name(db: &mut TenantConn, base: &str) -> Result<String,
             return Ok(candidate);
         }
     }
-    Err(ApiError::bad_request("could not derive a free upstream name")
+    Err(ApiError::bad_request("no free name was found for the upstream: too many upstreams have this name")
         .code(ApiErrorCode::McpCatalogAdoptFailed))
 }
 
@@ -992,7 +991,9 @@ pub async fn reset_mcp_catalog(
     })?;
 
     Ok(Json(
-        ActionResponse::ok().with_message(format!("Reseeded {reseeded} catalog entries")),
+        ActionResponse::ok()
+            .with_message(format!("Reseeded {reseeded} catalog entries"))
+            .with_impact(ActionImpact { items_restored: Some(reseeded as i64), ..ActionImpact::default() }),
     ))
 }
 

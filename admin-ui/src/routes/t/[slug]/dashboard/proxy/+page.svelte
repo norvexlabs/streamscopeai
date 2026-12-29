@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { ProxyDashboardData } from '#lib/api-types.js';
   import { drillLink } from '#lib/drillLinks.svelte.js';
+  import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { formatCount, formatShare, formatSpend, formatTokens } from '#lib/formatters.js';
   import { consoleScope, currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
@@ -19,9 +20,9 @@
   function protocolLabel(api_version: string): string {
     switch (api_version) {
       case 'chat_completions':
-        return 'Chat Completions';
+        return 'Chat Completions'; // i18n-ok: the protocol's name
       case 'responses':
-        return 'Responses';
+        return 'Responses'; // i18n-ok: the protocol's name
       case 'anthropic_messages':
         return 'Anthropic Messages';
       case 'google_gemini':
@@ -74,9 +75,9 @@
   usePeriodicLoad(loadDashboard);
 </script>
 
-<DashboardScaffold {error} title="Proxy" subtitle="Which protocols clients speak, what each costs, and what the gateway translates">
+<DashboardScaffold {error} title={m.dash_proxy_title()} subtitle={m.dash_proxy_subtitle()}>
   <!-- Per-protocol metric cards -->
-  <MetricGrid class="mb-8">
+  <MetricGrid class="mb-4">
     <!-- Placeholders on the first load only: a refresh keeps the real cards,
          so the grid never re-lays out around a different count. -->
     {#if loading && !data}
@@ -89,9 +90,9 @@
           label={protocolLabel(proto.api_version)}
           inbound={formatCount(proto.inbound_count)}
           outbound={formatCount(proto.outbound_count)}
-          period={`${consoleScope.periodDays}d`}
-          subtitle={`${formatSpend(proto.spend)} · ${formatTokens(proto.total_tokens)} tok`}
-          subtitle2={proto.inbound_count > 0 ? `${formatShare(proto.error_count, proto.inbound_count)} failed for good` : 'No requests'}
+          period={m.period_days({ days: consoleScope.periodDays })}
+          subtitle={`${formatSpend(proto.spend)} · ${m.dash_tok({ count: formatTokens(proto.total_tokens) })}`}
+          subtitle2={proto.inbound_count > 0 ? m.activity_failed_count({ count: formatShare(proto.error_count, proto.inbound_count) }) : m.dash_proxy_none()}
           icon={protocolIcon(proto.api_version)}
           iconTone={protocolTone(proto.api_version)}
           href={drillLink(proto.drill_down)}
@@ -102,10 +103,10 @@
 
   {#if data}
     {const translation = $derived(data.translation_stats)}
-    <div class="mb-6">
+    <div class="mb-4">
       <BreakdownPanel
-        title="Protocol Translation"
-        emptyMessage="No cross-protocol translations"
+        title={m.dash_proxy_translation()}
+        emptyMessage={m.dash_proxy_translation_none()}
         items={translation.pairs}
         period={consoleScope.periodDays}
         getKey={(pair) => `${pair.from_protocol}>${pair.to_protocol}`}
@@ -117,8 +118,8 @@
         })}
       >
         {#snippet headerExtra()}
-          <span class="text-xs text-(--text-secondary) font-mono">
-            {formatCount(translation.total_translated)} translated
+          <span class="text-xs text-(--text-secondary) tabular-nums">
+            {m.dash_proxy_translated({ count: formatCount(translation.total_translated) })}
           </span>
         {/snippet}
       </BreakdownPanel>

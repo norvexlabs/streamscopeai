@@ -20,7 +20,7 @@
   import type { Snippet } from 'svelte';
   import type { IconName, Tone } from '#lib/icons.js';
   import type { Spend } from '#lib/formatters.js';
-  import { formatSpend, formatTimeAgo, formatTokens } from '#lib/formatters.js';
+  import { formatNumber, formatSpend, formatTimeAgo, formatTokens } from '#lib/formatters.js';
   import { m } from '#lib/paraglide/messages.js';
   import { ABOVE_COVER, COVER, coverLink } from '#lib/coverLink.js';
   import ExploreLink from '#lib/components/activity/ExploreLink.svelte';
@@ -50,6 +50,7 @@
 
   let { icon, tone, title, href, expand, turns, tokens, tokensTitle, spend, at, explore, meta }: Props = $props();
 
+  // i18n-ok: class names
   const cover = `line-clamp-2 text-left @2xl:line-clamp-1 text-sm text-(--text-primary) ${COVER}`;
   const NONE = '–';
 </script>
@@ -83,7 +84,7 @@
     </div>
   </div>
   <div class="{ABOVE_COVER} flex shrink-0 items-center gap-3 text-sm tabular-nums text-(--text-primary)">
-    <span class={COL.turns}>{turns > 0 ? turns.toLocaleString() : NONE}</span>
+    <span class={COL.turns}>{turns > 0 ? formatNumber(turns) : NONE}</span>
     <span class={COL.tokens} title={tokensTitle}>{tokens > 0 ? formatTokens(tokens) : NONE}</span>
     {#if spend === undefined}
       <span class={COL.cost}></span>

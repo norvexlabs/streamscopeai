@@ -204,7 +204,7 @@ pub fn validate_slug(slug: &str) -> Result<(), String> {
         return Err("slug must be at least 2 characters".to_string());
     }
     if !SLUG_REGEX.is_match(slug) {
-        return Err("slug must be lowercase alphanumeric with hyphens, 2-50 chars".to_string());
+        return Err("slug must be 2 to 50 lowercase letters, digits or '-'".to_string());
     }
     if RESERVED_SLUGS.contains(&slug) {
         return Err(format!("slug '{slug}' is reserved"));
@@ -1328,7 +1328,7 @@ pub async fn update_admin_account(
         && other_active_admins(&mut tx, tenant_id, id).await? == 0
     {
         return Err(ApiError::bad_request(
-            "cannot demote or disable the last active admin",
+            "this is the last active admin, so it cannot be disabled or made read-only: add another admin first",
         )
         .code(ApiErrorCode::LastAdminAccount));
     }
@@ -1707,7 +1707,7 @@ pub async fn login(
 
     // Header mode disables password login.
     if matches!(auth_mode(), AuthMode::Header) {
-        return Err(ApiError::bad_request("password login disabled — use external authentication")
+        return Err(ApiError::bad_request("password sign-in is off: use the sign-in page of your organisation")
             .code(ApiErrorCode::PasswordLoginDisabled));
     }
 

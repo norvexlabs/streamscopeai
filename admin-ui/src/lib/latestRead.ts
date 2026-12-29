@@ -8,6 +8,7 @@
  *    would stand under a label they do not belong to, so nothing is shown.
  */
 import { extractError } from '#lib/api-helpers.js';
+import { m } from '#lib/paraglide/messages.js';
 
 /** Settles one figure: the new answer, else what is shown if it still answers
  *  the question, else `none`. */
@@ -36,7 +37,6 @@ export class LatestRead {
 export function readFailure(results: ReadonlyArray<{ error?: unknown } | null | undefined>, kept: boolean): string {
   const failed = results.find((r) => r?.error);
   if (!failed) return '';
-  return kept
-    ? `Some figures could not be refreshed, and any shown are from the last answer: ${extractError(failed.error)}`
-    : `Some figures could not be read: ${extractError(failed.error)}`;
+  const reason = extractError(failed.error);
+  return kept ? m.figures_not_refreshed({ reason }) : m.figures_not_read({ reason });
 }

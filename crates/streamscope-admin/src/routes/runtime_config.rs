@@ -146,7 +146,7 @@ fn validate_value(kind: SettingKind, value: &str) -> Result<(), String> {
                 Ok(())
             }
         }
-        SettingKind::Secret => Err("secrets cannot be set via this endpoint".to_string()),
+        SettingKind::Secret => Err("a secret cannot be set here".to_string()),
     }
 }
 
@@ -266,7 +266,7 @@ pub async fn patch_runtime_config(
     Json(body): Json<UpdateRuntimeConfigRequest>,
 ) -> Result<Json<RuntimeConfigResponse>, ApiError> {
     if body.overrides.is_empty() {
-        return Err(ApiError::bad_request("no overrides supplied"));
+        return Err(ApiError::bad_request("no setting was given to change"));
     }
 
     // Snapshot the effective runtime config before the write for the audit diff.
@@ -275,10 +275,10 @@ pub async fn patch_runtime_config(
     // Validate every token + value before applying any of them.
     for (token, value) in &body.overrides {
         let meta = streamscope_core::settings_catalog::lookup(token)
-            .ok_or_else(|| ApiError::bad_request(format!("unknown setting token: {token}")))?;
+            .ok_or_else(|| ApiError::bad_request(format!("there is no setting named {token}")))?;
         if !meta.overridable {
             return Err(ApiError::bad_request(format!(
-                "setting {token} cannot be centrally overridden"
+                "setting {token} cannot be changed here: set it in the environment of the service"
             )));
         }
         if let Some(v) = value {

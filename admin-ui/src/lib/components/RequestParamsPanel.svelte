@@ -9,6 +9,7 @@
   // `toolsHash` instead, read the first time the panel opens — a session never
   // carries one catalog per turn.
 
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import { isSelfScoped, portalWorkspace } from '#lib/selfScoped.js';
   import { fetchToolDefinition } from '#lib/toolDefinitions.js';
   import { m } from '#lib/paraglide/messages.js';
@@ -27,6 +28,11 @@
     toolsHash?: string | null;
     protocol?: ApiVersion;
   } = $props();
+
+  /** The members shown one per line, under the name each has in the record. */
+  const FIELDS = [
+    'model', 'stream', 'temperature', 'top_p', 'max_output_tokens', 'reasoning_effort', 'reasoning_budget_tokens', 'store',
+  ] as const;
 
   // Read at init: both read Svelte context, legal only here.
   const plane = { selfScoped: isSelfScoped(), workspaceId: portalWorkspace() };
@@ -140,7 +146,7 @@
       class="w-full flex items-center gap-2 px-4 py-2.5 text-left hover:bg-(--bg-elevated) transition-colors"
     >
       <span class="inline-block text-[10px] transition-transform text-(--text-secondary) {expanded ? 'rotate-90' : ''}">&#9654;</span>
-      <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">Request Params</span>
+      <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.request_params_title()}</span>
       {#if params.model}
         <span class="text-[10px] font-mono text-(--text-primary)">{params.model}</span>
       {/if}
@@ -153,14 +159,9 @@
       <div class="px-4 pb-3 text-sm text-(--text-primary) space-y-3">
         <!-- Sampling / generation params -->
         <dl class="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-xs">
-          {#if params.model}<dt class="font-mono text-(--text-secondary)">model</dt><dd class="font-mono break-all">{params.model}</dd>{/if}
-          {#if params.stream != null}<dt class="font-mono text-(--text-secondary)">stream</dt><dd class="font-mono">{params.stream}</dd>{/if}
-          {#if params.temperature != null}<dt class="font-mono text-(--text-secondary)">temperature</dt><dd class="font-mono">{params.temperature}</dd>{/if}
-          {#if params.top_p != null}<dt class="font-mono text-(--text-secondary)">top_p</dt><dd class="font-mono">{params.top_p}</dd>{/if}
-          {#if params.max_output_tokens != null}<dt class="font-mono text-(--text-secondary)">max_output_tokens</dt><dd class="font-mono">{params.max_output_tokens}</dd>{/if}
-          {#if params.reasoning_effort != null}<dt class="font-mono text-(--text-secondary)">reasoning_effort</dt><dd class="font-mono">{params.reasoning_effort}</dd>{/if}
-          {#if params.reasoning_budget_tokens != null}<dt class="font-mono text-(--text-secondary)">reasoning_budget_tokens</dt><dd class="font-mono">{params.reasoning_budget_tokens}</dd>{/if}
-          {#if params.store != null}<dt class="font-mono text-(--text-secondary)">store</dt><dd class="font-mono">{params.store}</dd>{/if}
+          {#each FIELDS as field (field)}
+            {#if params[field] != null && params[field] !== ''}<dt class="font-mono text-(--text-secondary)">{field}</dt><dd class="font-mono break-all">{params[field]}</dd>{/if}
+          {/each}
           {#if params.stop_sequences && params.stop_sequences.length > 0}
             <dt class="font-mono text-(--text-secondary)">stop_sequences</dt><dd class="font-mono break-all">{params.stop_sequences.join(', ')}</dd>
           {/if}
@@ -173,14 +174,16 @@
           <RawJsonBlock label="tool_choice" value={params.tool_choice} />
         {/if}
         {#if params.metadata}
+          <!-- i18n-ok: the member of the request -->
           <RawJsonBlock label="metadata" value={params.metadata} />
         {/if}
         {#if params.extra && Object.keys(params.extra).length > 0}
+          <!-- i18n-ok: the member of the record -->
           <RawJsonBlock label="extra" value={params.extra} />
         {/if}
 
         {#if lazyTools && toolsLoading}
-          <div class="text-[11px] text-(--text-secondary)">{m.event_tools_loading()}</div>
+          <Skeleton variant="text" count={2} />
         {:else if lazyTools && toolsError}
           <div class="text-[11px] text-(--error)">{m.event_tools_load_failed()}</div>
         {:else if lazyTools && read && !read.tools}
@@ -205,7 +208,7 @@
                         class="ml-auto text-[10px] text-(--accent) hover:underline inline-flex items-center gap-1"
                       >
                         <span class="inline-block text-[9px] transition-transform {expandedTools[i] ? 'rotate-90' : ''}">&#9654;</span>
-                        {paramList(tool).length} param{paramList(tool).length === 1 ? '' : 's'}
+                        {paramList(tool).length === 1 ? m.request_params_count_one() : m.request_params_count_other({ count: paramList(tool).length })}
                       </button>
                     {/if}
                   </div>
@@ -219,7 +222,7 @@
                           <span class="font-mono text-(--text-primary) font-medium">{p.name}</span>
                           <span class="font-mono text-(--text-secondary)">{p.type}</span>
                           {#if p.required}
-                            <span class="text-[9px] px-1 py-0.5 rounded-sm bg-(--error-bg) text-(--error) border border-(--error-border)">required</span>
+                            <span class="text-[9px] px-1 py-0.5 rounded-sm bg-(--error-bg) text-(--error) border border-(--error-border)">{m.request_params_required()}</span>
                           {/if}
                           {#if p.description}
                             <span class="text-(--text-secondary) flex-1 wrap-break-word">— {p.description}</span>

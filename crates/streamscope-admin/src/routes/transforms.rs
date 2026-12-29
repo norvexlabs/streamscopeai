@@ -160,7 +160,7 @@ pub(crate) fn validate_match_mode(
                 Ok(Some("span".to_string()))
             } else {
                 Err(ApiError::bad_request(
-                    "span match_mode requires a non-blank trigger_regex",
+                    "the span match_mode needs a trigger_regex: enter one, or choose another match_mode",
                 )
                 .code(ApiErrorCode::TransformSpanModeNeedsTrigger))
             }
@@ -769,7 +769,7 @@ pub async fn update_program(
                 Some("span".to_string())
             } else {
                 return Err(ApiError::bad_request(
-                    "span match_mode requires a non-blank trigger_regex",
+                    "the span match_mode needs a trigger_regex: enter one, or choose another match_mode",
                 )
                 .code(ApiErrorCode::TransformSpanModeNeedsTrigger));
             }
@@ -873,7 +873,7 @@ pub async fn update_program(
             ApiError::internal("internal error")
         })?;
         return Err(if exists {
-            ApiError::bad_request("a span program needs its trigger_regex; switch match_mode off span to clear it")
+            ApiError::bad_request("a program with the span match_mode needs its trigger_regex: change match_mode first, then clear it")
                 .code(ApiErrorCode::TransformSpanModeNeedsTrigger)
         } else {
             ApiError::not_found("program not found", ApiErrorCode::TransformNotFound)
@@ -1026,7 +1026,7 @@ pub async fn test_program(
         if span {
             match span_trigger {
                 Some(t) => engine.test_execute_span(&source, &t, ctx),
-                None => Err("span match_mode requires a non-blank trigger_regex".to_string()),
+                None => Err("the span match_mode needs a trigger_regex: enter one, or choose another match_mode".to_string()),
             }
         } else {
             engine.test_execute(&source, ctx)
@@ -1298,7 +1298,7 @@ pub async fn restore_prompt_snippet(
         .load_snippets()
         .into_iter()
         .find(|s| s.key == key)
-        .ok_or_else(|| ApiError::not_found("no shipped snippet with that key", ApiErrorCode::SnippetNotFound))?;
+        .ok_or_else(|| ApiError::not_found("there is no built-in snippet with this key", ApiErrorCode::SnippetNotFound))?;
     // Back to the shipped text and to the seed's care (`is_builtin = true`), so
     // the next release's text reaches it again. A hidden snippet stays hidden.
     let restored: Option<(String, String)> = sqlx::query_as(

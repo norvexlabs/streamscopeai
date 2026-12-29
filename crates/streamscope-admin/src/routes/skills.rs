@@ -48,7 +48,7 @@ fn not_found() -> ApiError {
 
 /// The refusal of an archive or a folder: its `Display` is the message.
 fn refused(e: &SkillError) -> ApiError {
-    ApiError::bad_request(format!("this is not taken as a skill: {e}")).code(ApiErrorCode::SkillInvalid)
+    ApiError::bad_request(format!("this is not a valid skill: {e}")).code(ApiErrorCode::SkillInvalid)
 }
 
 /// One content of a skill.

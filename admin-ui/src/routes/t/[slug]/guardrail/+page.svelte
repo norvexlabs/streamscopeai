@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   /** The guardrail: the profiles that say what is checked and where, and the
    *  detectors they choose from. */
   import { page } from '$app/state';
@@ -13,9 +14,9 @@
 </script>
 
 <TabbedPage
-  title="Guardrail"
-  subtitle="Checks texts and tool calls while a request passes. A profile says what is checked, and where. Each workspace uses one."
-  tabs={[{ id: 'profiles', label: 'Profiles' }, { id: 'definitions', label: 'Definitions' }]}
+  title={m.common_guardrail()}
+  subtitle={m.guardrail_subtitle()}
+  tabs={[{ id: 'profiles', label: m.common_profiles() }, { id: 'definitions', label: m.guardrail_tab_definitions() }]}
   activeTab={tab.current}
   onTabChange={(next: Tab) => (tab.current = next)}
 >

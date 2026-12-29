@@ -1,4 +1,5 @@
 /** What the console says of a skill, and what a profile's editor sends. */
+import { m } from '#lib/paraglide/messages.js';
 import type { components } from '#lib/generated/api-types.js';
 
 type Skill = components['schemas']['LibrarySkill'];
@@ -10,13 +11,13 @@ type Mode = components['schemas']['TrustMode'];
 
 /** Each fact of a file, in the order of how much a reader should care. */
 export const SKILL_FACTS: Record<Fact, { label: string; means: string }> = {
-	hooks: { label: 'Hooks', means: 'Its header sets commands the client runs by itself.' },
-	inline_command: { label: 'Inline command', means: 'It holds a command the client runs while it loads the text.' },
-	allowed_tools: { label: 'Allowed tools', means: 'Its header names tools the client then runs without asking.' },
-	hidden_characters: { label: 'Hidden characters', means: 'It holds characters a reader does not see.' },
-	binary: { label: 'Not text', means: 'It cannot be read here.' },
-	script: { label: 'Script', means: 'A program the agent can run.' },
-	link: { label: 'Link', means: 'It names an address on the network.' },
+	hooks: { get label() { return m.skills_fact_hooks(); }, get means() { return m.skills_fact_hooks_means(); } },
+	inline_command: { get label() { return m.skills_fact_inline(); }, get means() { return m.skills_fact_inline_means(); } },
+	allowed_tools: { get label() { return m.skills_fact_tools(); }, get means() { return m.skills_fact_tools_means(); } },
+	hidden_characters: { get label() { return m.skills_fact_hidden(); }, get means() { return m.skills_fact_hidden_means(); } },
+	binary: { get label() { return m.skills_fact_binary(); }, get means() { return m.skills_fact_binary_means(); } },
+	script: { get label() { return m.skills_fact_script(); }, get means() { return m.skills_fact_script_means(); } },
+	link: { get label() { return m.skills_fact_link(); }, get means() { return m.skills_fact_link_means(); } },
 };
 
 const FACT_ORDER = Object.keys(SKILL_FACTS) as Fact[];
@@ -27,14 +28,14 @@ export function orderedFacts(facts: readonly Fact[]): Fact[] {
 }
 
 export const TRUST_MODES: { id: Mode; label: string; means: string }[] = [
-	{ id: 'open', label: 'Open', means: 'Everything runs, except what you blocked.' },
-	{ id: 'guided', label: 'Guided', means: 'Everything runs, except what you blocked. ssai names what you did not approve, until the developer trusts it.' },
-	{ id: 'locked', label: 'Locked', means: 'Only what you approve here runs. Developers can ask you for more.' },
+	{ id: 'open', get label() { return m.skills_mode_open(); }, get means() { return m.skills_mode_open_means(); } },
+	{ id: 'guided', get label() { return m.skills_mode_guided(); }, get means() { return m.skills_mode_guided_means(); } },
+	{ id: 'locked', get label() { return m.skills_mode_locked(); }, get means() { return m.skills_mode_locked_means(); } },
 ];
 
 /** Where a skill comes from, in a few words. */
 export function sourceLabel(skill: { source: string }): string {
-	return skill.source || 'Sent as a file: its origin is not checked';
+	return skill.source || m.skills_source_file();
 }
 
 /** A version's name on the page: the commit it is of, else its hash. */

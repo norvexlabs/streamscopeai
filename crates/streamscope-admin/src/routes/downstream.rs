@@ -602,8 +602,8 @@ fn sign_in_route_refusal(
     if passthrough.is_some_and(|t| t.pass_through_only()) {
         return Some(
             ApiError::bad_request(
-                "This pass-through carries each member's own sign-in, which may only reach its \
-                 vendor — a model override would hand it to another server.",
+                "This pass-through sends each member's own sign-in, which must go only to its \
+                 vendor. A model override would send it to another server, so it is not allowed.",
             )
             .code(ApiErrorCode::SignInRouteRefused),
         );
@@ -611,8 +611,8 @@ fn sign_in_route_refusal(
     if target.is_some_and(|t| t.pass_through_only()) {
         return Some(
             ApiError::bad_request(
-                "This model is on a sign-in pass-through server, which carries only its own \
-                 members' sign-ins — no route can point at it.",
+                "This model is on a server that takes only each member's own sign-in, so no route \
+                 can use it. Choose another model.",
             )
             .code(ApiErrorCode::SignInRouteRefused),
         );
@@ -1857,8 +1857,8 @@ fn validate_default_for_tags(tags: &[String], default_for_tags: &[String]) -> Re
     }
     if let Some(orphan) = default_for_tags.iter().find(|t| !tags.contains(t)) {
         return Err(ApiError::bad_request(format!(
-            "default_for_tags entry {orphan:?} is not in this route's tag set \
-             (add it to Tags, or use \"*\" in Tags to offer this route to all clients)"
+            "the default tag {orphan:?} is not one of this route's tags: add it to Tags, or use \
+             \"*\" in Tags to offer this route to all clients"
         ))
         .code(ApiErrorCode::ValidationFailed));
     }

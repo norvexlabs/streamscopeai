@@ -33,6 +33,7 @@ pub mod media_measure;
 pub mod minted_token;
 pub mod outcome;
 pub mod pending_row;
+pub mod provider_call;
 pub mod response_cache;
 pub mod routing;
 pub mod session_detector;
@@ -154,11 +155,18 @@ pub trait ProxyStatsTrait: Send + Sync + 'static {
     /// Record how long the guardrail's classifier held a request, and whether
     /// it read all it was sent.
     fn record_guardrail_scan(&self, _took: std::time::Duration, _read: bool) {}
-    /// Record a finalized model or media request's latency from when the
-    /// gateway started forwarding, any hold for capacity included (see
-    /// `RequestMeta.request_started_at`), by the provider it went to. Called
-    /// once per finalized request (chat + media), from its audit record.
-    fn record_upstream_duration(&self, _provider: outcome::ProviderLabel, _total_ms: u64) {}
+    /// Record one call to a provider that ended ([`provider_call`]): once for
+    /// each target a model or media request was sent to.
+    fn record_provider_call(&self, _call: &provider_call::ProviderCall) {}
+    /// Count the `[input, output]` tokens a provider counted for one answer
+    /// that is not a conversation's (those are in its [`Completion`]).
+    fn record_provider_tokens(
+        &self,
+        _operation: provider_call::Operation,
+        _provider: outcome::ProviderLabel,
+        _tokens: [u64; 2],
+    ) {
+    }
     /// Count a request that arrived on `surface` ([`outcome::observe`]):
     /// once per request on every surface.
     fn record_arrival(&self, _surface: outcome::Surface) {}
@@ -181,46 +189,56 @@ pub trait ProxyStatsTrait: Send + Sync + 'static {
 
 /// The figures of one finalized LLM request the `/metrics` surface counts,
 /// read off its audit record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Completion {
-    pub status_code: u16,
-    pub stream: bool,
-    /// From when the gateway started forwarding to the first token (the
-    /// record's `latency_ttft_ms`).
-    pub ttft_ms: u64,
-    /// The provider's counts, in `catalog::PROXY_TOKENS_TOTAL`'s `token_type`
-    /// order: input, output, cache_read, cache_write, reasoning.
-    pub tokens: [u64; 5],
+    /// The provider's counts: input (what its own cache read or wrote
+    /// included) and output (reasoning included).
+    pub tokens: [u64; 2],
     pub cache_outcome: Option<response_cache::CacheOutcome>,
     /// The provider the request went to (the record's `provider`).
     pub provider: outcome::ProviderLabel,
-    /// The record's latency from forward start (`latency_total_ms`).
-    pub upstream_ms: u64,
-    /// The gateway forwarded the request itself. An out-of-band analysis
-    /// (`/v1/analyze`) records an exchange another gateway forwarded: its
-    /// tokens are still the provider's counts, its timings are not the
-    /// gateway's to report.
-    pub forwarded: bool,
+    /// The calls to it, but the attempts that failed before one answered (each
+    /// recorded where it failed). Empty when the gateway made none: a response
+    /// cache hit, a request refused before it was sent, or an out-of-band
+    /// analysis (`/v1/analyze`) of an exchange another gateway forwarded —
+    /// whose tokens are still the provider's counts.
+    pub calls: Vec<provider_call::ProviderCall>,
+    /// From when the first call was sent to the first piece of its answer, for a
+    /// streamed one.
+    pub first_chunk: Option<std::time::Duration>,
+    /// The times between the pieces of a streamed answer.
+    pub chunks: provider_call::ChunkTimes,
 }
 
 impl Completion {
-    /// The figures of a finalized record.
-    pub fn of(audit: &crate::audit::AuditRecord) -> Self {
+    /// The figures of a finalized record: `started_at` is the start of its
+    /// latencies, `calls` what the request sent, `answered_with` the error status
+    /// the provider named (the record's own may be the gateway's reading of an
+    /// answer that broke off), `chunks` what the stream timed.
+    pub fn of(
+        audit: &crate::audit::AuditRecord,
+        started_at: std::time::Instant,
+        calls: &provider_call::CallLog,
+        answered_with: Option<u16>,
+        chunks: provider_call::ChunkTimes,
+    ) -> Self {
+        let provider = outcome::ProviderLabel::of(&audit.provider);
+        let after = |ms: u64| started_at + std::time::Duration::from_millis(ms);
+        let ended = calls.ended(audit.error_category, answered_with, after(audit.latency_total_ms));
         Self {
-            status_code: audit.status_code.unwrap_or(0),
-            stream: audit.stream,
-            ttft_ms: audit.latency_ttft_ms,
-            tokens: [
-                u64::from(audit.prompt_tokens),
-                u64::from(audit.completion_tokens),
-                u64::from(audit.cache_read_tokens.unwrap_or(0)),
-                u64::from(audit.cache_creation_tokens.unwrap_or(0)),
-                u64::from(audit.reasoning_tokens.unwrap_or(0)),
-            ],
+            tokens: [u64::from(audit.prompt_tokens), u64::from(audit.completion_tokens)],
             cache_outcome: audit.cache_outcome,
-            provider: outcome::ProviderLabel::of(&audit.provider),
-            upstream_ms: audit.latency_total_ms,
-            forwarded: true,
+            provider,
+            calls: ended
+                .calls
+                .into_iter()
+                .map(|(end, took)| provider_call::ProviderCall { operation: provider_call::Operation::Chat, provider, end, took })
+                .collect(),
+            first_chunk: ended
+                .first_sent
+                .filter(|_| audit.stream && audit.latency_ttft_ms > 0)
+                .map(|sent| after(audit.latency_ttft_ms).saturating_duration_since(sent)),
+            chunks,
         }
     }
 
@@ -445,6 +463,8 @@ pub struct RequestMeta {
     /// When the gateway started forwarding: the start of both latencies, so
     /// any hold for capacity counts in them (and in `queue_wait_ms`).
     pub request_started_at: std::time::Instant,
+    /// The calls it makes to the provider that answers it, for the metrics.
+    pub calls: provider_call::CallLog,
     /// Estimated input tokens from request body size (~4 chars/token).
     pub estimated_input_tokens: u32,
     /// The input a provider is taken to have received, charged only when the
@@ -818,24 +838,29 @@ impl AttemptLog {
     }
 }
 
-/// Account for one forward attempt at `target` that failed with `error` after
-/// waiting `waited` for capacity: the breaker hears what it says about the
-/// replica, the row would name it as the upstream last attempted, and the
-/// attempt log holds it as the one under way. The ONE place a failed attempt
-/// is recorded, for every forward loop. True when another replica of the same
-/// route may still answer; false when the route's slot is settled.
+/// Account for one forward attempt at `target` that failed with `error`: the
+/// breaker hears what it says about the replica, the row would name it as the
+/// upstream last attempted, the attempt log holds it as the one under way, and
+/// the call `sent` is counted as the provider's failure when anything reached
+/// it. The ONE place a failed attempt is recorded, for every forward loop. True
+/// when another replica of the same route may still answer; false when the
+/// route's slot is settled.
 pub(crate) fn record_failed_attempt(
     state: &AppState,
     tenant_id: uuid::Uuid,
     target: &routing::UpstreamTarget,
     error: &AppError,
-    waited: std::time::Duration,
+    sent: provider_call::Sent,
     attempted: &mut AttemptedUpstream,
     attempts: &mut AttemptLog,
 ) -> bool {
+    if let Some(why) = provider_call::CallError::of_attempt(error, sent.callers_credential) {
+        let provider = outcome::ProviderLabel::of(&target.provider);
+        state.proxy_stats.record_provider_call(&sent.ended(provider, provider_call::CallEnd::Failed(why)));
+    }
     note_forward_outcome(state, tenant_id, target, Err(error));
     *attempted = AttemptedUpstream::failed_at(target, error);
-    attempts.failed(target, error, waited);
+    attempts.failed(target, error, sent.waited);
     routing::another_replica_may_answer(error)
 }
 
@@ -912,7 +937,9 @@ pub(crate) fn note_forward_outcome(
     }
     let transition = match signal {
         ReplicaSignal::Answered => state.circuit_breaker.record_reachable(&breaker_key),
-        ReplicaSignal::Unreachable => state.circuit_breaker.record_failure(&breaker_key),
+        ReplicaSignal::Unreachable => {
+            state.circuit_breaker.record_failure(&breaker_key, outcome::ProviderLabel::of(&target.provider))
+        }
         ReplicaSignal::NotReached => None,
     };
     if let Some(tr) = transition {
@@ -2244,6 +2271,7 @@ async fn proxy_request(
             // Joined from the body's holds once the attempts are over.
             request_memory: None,
             request_started_at,
+            calls: Default::default(),
             estimated_input_tokens,
             chargeable_input_tokens,
             recorded: false,
@@ -2648,7 +2676,8 @@ async fn proxy_request(
         // The attempt is sent: its row names it, should the client leave from
         // here on — the target and replica, what it waited, the attempts the
         // request moved on from before it.
-        row.sending();
+        let sent = provider_call::Sent::after(pool_wait, provider_call::Operation::Chat, auth_override.is_some());
+        row.sending(&sent);
         row.dispatch.upstream_api_version = Some(target.upstream_api_version);
         row.dispatch.spilled = err_ctx.spilled;
         row.dispatch.over_limit = err_ctx.over_limit_admitted;
@@ -2683,7 +2712,7 @@ async fn proxy_request(
                     ctx.user.tenant_id,
                     target,
                     &e,
-                    pool_wait,
+                    sent,
                     &mut err_ctx.attempted,
                     &mut err_ctx.attempts,
                 ) {
@@ -2881,6 +2910,7 @@ async fn proxy_request(
                 fwd_auth.clone()
             },
             upstream_model: actual_target.model.clone(),
+            calls: row.calls.clone(),
             max_retries: 1,
             is_streaming,
             preset: actual_target.preset.clone(),
@@ -4202,6 +4232,7 @@ pub(crate) mod tests {
             content: None,
             request_memory: None,
             request_started_at: std::time::Instant::now(),
+            calls: Default::default(),
             queue_wait_ms: 0,
             pool_wait_ms: 0,
             moved_on_from: Vec::new(),

@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
-  import { extractError, fetchAllPages } from '#lib/api-helpers.js';
+  import { extractError, fetchAllPages, restoredText } from '#lib/api-helpers.js';
   import type { components } from '#lib/generated/api-types.js';
   import CatalogCard from '#lib/components/CatalogCard.svelte';
   import Icon from '#lib/components/Icon.svelte';
@@ -23,6 +25,13 @@
   import { onMount } from 'svelte';
 
   type CatalogEntry = components['schemas']['McpCatalogEntry'];
+
+  /** What the last check of the server found; a value it does not know is shown as it is. */
+  function livenessLabel(liveness: string): string {
+    if (liveness === 'alive') return m.mcp_catalog_live_alive();
+    if (liveness === 'auth_required') return m.mcp_catalog_live_auth_required();
+    return liveness;
+  }
 
   // Adopting writes an upstream, an endpoint and a route, which the page holds
   // for its other tabs: it re-reads them. `configureOauth` names the upstream
@@ -48,9 +57,9 @@
   let editorJson = $state(false);
 
   const AUTH_LABELS: Record<AuthKind, { label: string; color: TagColor }> = {
-    none: { label: 'No auth', color: 'teal' },
-    key: { label: 'API key', color: 'blue' },
-    headers: { label: 'Headers', color: 'neutral' },
+    none: { label: m.mcp_auth_none(), color: 'teal' },
+    key: { label: m.common_api_key(), color: 'blue' },
+    headers: { label: m.common_headers(), color: 'neutral' },
     oauth: { label: 'OAuth', color: 'violet' },
   };
 
@@ -68,7 +77,7 @@
       entries = await fetchAllPages((offset, limit) =>
         adminApi.GET('/api/v1/admin/mcp/catalog', { params: { query: { runs: 'remote', offset, limit } } }));
     } catch (e) {
-      error = extractError(e, 'Failed to load catalog');
+      error = extractError(e, m.mcp_catalog_load_failed());
     } finally {
       loading = false;
     }
@@ -99,7 +108,7 @@
   async function onEntrySaved() {
     editorOpen = false;
     editing = null;
-    toast.success('Catalog entry saved', 'One without an address is under Skills & local MCP → MCP library');
+    toast.success(m.mcp_catalog_saved(), m.mcp_catalog_saved_body());
     await load();
   }
 
@@ -112,10 +121,10 @@
       params: { path: { id: entry.id } },
     });
     if (err) {
-      toast.error('Failed to remove entry', { body: extractError(err) });
+      toast.error(m.mcp_catalog_remove_failed(), { body: extractError(err) });
       return;
     }
-    toast.success('Removed from catalog', displayName(entry.server_json));
+    toast.success(m.mcp_catalog_removed(), displayName(entry.server_json));
     await load();
   }
 
@@ -123,10 +132,10 @@
     pendingReset = false;
     const { data, error: err } = await adminApi.POST('/api/v1/admin/mcp/catalog/actions/reset', {});
     if (err) {
-      toast.error('Failed to reset catalog', { body: extractError(err) });
+      toast.error(m.mcp_catalog_reset_failed(), { body: extractError(err) });
       return;
     }
-    toast.success('Catalog reset', data?.message ?? undefined);
+    toast.success(m.mcp_catalog_reset_done(), restoredText(data));
     await load();
   }
 
@@ -164,11 +173,9 @@
   <!-- Header -->
   <div class="flex items-center justify-between px-6 py-4 border-b border-(--border)">
     <div>
-      <h3 class="text-lg font-semibold text-(--text-primary)">Server Catalog</h3>
+      <h3 class="text-lg font-semibold text-(--text-primary)">{m.mcp_catalog_title()}</h3>
       <p class="text-sm text-(--text-secondary) mt-1">
-        Curated MCP servers at an address. Browse, review tools and auth needs, then adopt one to wire it into
-        your gateway in a single step. Servers that run on the developer's machine are in the
-        <a href={thref(page.params.slug ?? '', '/skills?tab=mcp')} class="text-(--accent) hover:underline">MCP library</a>.
+        <RichText text={m.mcp_catalog_help()} links={{ library: thref(page.params.slug ?? '', '/skills?tab=mcp') }} />
       </p>
     </div>
     <div class="ml-4 flex shrink-0 items-center gap-2">
@@ -177,7 +184,7 @@
         class="px-4 py-2 border border-(--border) text-(--text-secondary) hover:bg-(--bg-primary) rounded-lg text-sm font-medium"
         onclick={() => (pendingReset = true)}
       >
-        Reset catalog
+        {m.mcp_catalog_reset()}
       </button>
       <button
         type="button"
@@ -185,7 +192,7 @@
         class="px-4 py-2 border border-(--border) text-(--text-secondary) hover:bg-(--bg-primary) rounded-lg text-sm font-medium"
         onclick={() => openCreate(true)}
       >
-        Import server.json
+        {m.mcp_catalog_import()}
       </button>
       <button
         type="button"
@@ -193,7 +200,7 @@
         class="btn-primary"
         onclick={() => openCreate(false)}
       >
-        New entry
+        {m.mcp_catalog_new()}
       </button>
     </div>
   </div>
@@ -203,21 +210,21 @@
     <div class="min-w-[16rem] flex-1">
       <FilterInput
         bind:value={query}
-        placeholder="Search servers…"
-        matchInfo={`${filtered.length} of ${entries.length}`}
+        placeholder={m.mcp_catalog_search()}
+        matchInfo={m.mcp_catalog_matches({ shown: filtered.length, total: entries.length })}
       />
     </div>
     <SelectInput bind:value={category} fluid={false}>
-      <option value="">All categories</option>
+      <option value="">{m.mcp_catalog_all_categories()}</option>
       {#each categories as c}
         <option value={c}>{c}</option>
       {/each}
     </SelectInput>
     <SelectInput bind:value={authMode} fluid={false}>
-      <option value="">All auth modes</option>
-      <option value="none">No auth</option>
-      <option value="key">API key</option>
-      <option value="headers">Headers</option>
+      <option value="">{m.mcp_catalog_all_auth()}</option>
+      <option value="none">{m.mcp_auth_none()}</option>
+      <option value="key">{m.common_api_key()}</option>
+      <option value="headers">{m.common_headers()}</option>
       <option value="oauth">OAuth</option>
     </SelectInput>
   </div>
@@ -228,10 +235,10 @@
     <FormError message={error} class="m-4" />
   {:else if filtered.length === 0}
     <EmptyState
-      title={entries.length === 0 ? 'No catalog entries' : 'No servers match your filters'}
+      title={entries.length === 0 ? m.mcp_catalog_empty() : m.mcp_catalog_no_match()}
       body={entries.length === 0
-        ? 'The MCP server catalog has not been seeded for this tenant.'
-        : 'Try clearing the search or filters.'}
+        ? m.mcp_catalog_empty_help()
+        : m.mcp_catalog_no_match_help()}
     >
       {#snippet icon()}
         <Icon name="globe" size="lg" tone="neutral" />
@@ -254,8 +261,8 @@
         >
           {#snippet badges()}
             {#if entry.adopted_upstreams.length > 0}
-              <span data-testid="catalog-adopted" title="Adopted as {adoptedNames(entry)}">
-                <TagBadge color="indigo">Adopted</TagBadge>
+              <span data-testid="catalog-adopted" title={m.mcp_catalog_adopted_as({ names: adoptedNames(entry) })}>
+                <TagBadge color="indigo">{m.mcp_catalog_adopted()}</TagBadge>
               </span>
             {/if}
             {#if v.category}
@@ -263,7 +270,7 @@
             {/if}
             <TagBadge color={ab.color}>{ab.label}</TagBadge>
             {#if v.liveness}
-              <TagBadge color={v.liveness === 'alive' ? 'teal' : 'amber'}>{v.liveness}</TagBadge>
+              <TagBadge color={v.liveness === 'alive' ? 'teal' : 'amber'}>{livenessLabel(v.liveness)}</TagBadge>
             {/if}
             {#if v.toolCount}
               <span class="inline-flex items-center gap-1 text-xs text-(--text-secondary)">
@@ -279,7 +286,7 @@
 
 <Modal
   open={selected !== null}
-  title={selected ? displayName(selected.server_json) : 'Server'}
+  title={selected ? displayName(selected.server_json) : m.common_server()}
   onclose={() => (selected = null)}
   autoFocus="close-button"
   maxWidth="max-w-2xl"
@@ -291,15 +298,15 @@
       <div class="flex flex-wrap items-center gap-1.5">
         {#if v.category}<TagBadge color="cyan">{v.category}</TagBadge>{/if}
         <TagBadge color={ab.color}>{ab.label}</TagBadge>
-        {#if v.liveness}<TagBadge color={v.liveness === 'alive' ? 'teal' : 'amber'}>{v.liveness}</TagBadge>{/if}
+        {#if v.liveness}<TagBadge color={v.liveness === 'alive' ? 'teal' : 'amber'}>{livenessLabel(v.liveness)}</TagBadge>{/if}
         <code class="text-xs text-(--text-secondary)">{selected.server_json.name}@{selected.server_json.version}</code>
       </div>
 
       {#if selected.adopted_upstreams.length > 0}
         <p class="text-xs text-(--text-secondary)" data-testid="catalog-adopted-as">
-          Adopted as
+          {m.mcp_catalog_adopted_label()}
           <span class="font-mono text-(--text-primary)">{adoptedNames(selected)}</span>
-          (Upstream Servers tab).
+          {m.mcp_catalog_adopted_where()}
         </p>
       {/if}
       {#if v.warning}
@@ -313,7 +320,7 @@
         {const inputs = $derived(declaredInputs(r))}
         <div class="space-y-1">
           <div class="text-xs uppercase tracking-wide text-(--text-secondary)">
-            Endpoint{v.remotes.length > 1 ? ` ${ri + 1}` : ''} · {r.type === 'sse' ? 'HTTP+SSE' : 'Streamable HTTP'}
+            {m.mcp_endpoint()}{v.remotes.length > 1 ? ` ${ri + 1}` : ''} · {r.type === 'sse' ? 'HTTP+SSE' : 'Streamable HTTP' /* i18n-ok: the name of a transport */}
           </div>
           <code class="block break-all rounded-sm bg-(--bg-primary) px-2 py-1 text-xs text-(--text-primary)">{r.url}</code>
           {#if inputs.length > 0}
@@ -321,8 +328,8 @@
               {#each inputs as d (d.id)}
                 <li>
                   <code class="font-mono text-(--text-primary)">{d.id}</code>
-                  {#if d.isSecret}<span class="text-(--text-secondary)">· secret</span>{/if}
-                  {#if d.isRequired}<span class="text-(--text-secondary)">· required</span>{/if}
+                  {#if d.isSecret}<span class="text-(--text-secondary)">{m.mcp_catalog_input_secret()}</span>{/if}
+                  {#if d.isRequired}<span class="text-(--text-secondary)">{m.mcp_catalog_input_required()}</span>{/if}
                   {#if d.input.description}<span class="text-(--text-secondary)">— {d.input.description}</span>{/if}
                 </li>
               {/each}
@@ -333,14 +340,13 @@
 
       {#if selected.packages.length > 0}
         <p class="text-xs text-(--text-secondary)">
-          It can also run on the developer's machine: approve it in the
-          <a href={thref(page.params.slug ?? '', '/skills?tab=mcp')} class="text-(--accent) hover:underline">MCP library</a>.
+          <RichText text={m.mcp_catalog_local_too()} links={{ library: thref(page.params.slug ?? '', '/skills?tab=mcp') }} />
         </p>
       {/if}
 
       {#if v.scopes.length > 0}
         <div class="space-y-1">
-          <div class="text-xs uppercase tracking-wide text-(--text-secondary)">Default OAuth scopes</div>
+          <div class="text-xs uppercase tracking-wide text-(--text-secondary)">{m.mcp_catalog_scopes()}</div>
           <div class="flex flex-wrap gap-1">
             {#each v.scopes as scope}
               <code class="rounded-sm bg-(--bg-primary) px-1.5 py-0.5 text-xs text-(--text-secondary)">{scope}</code>
@@ -352,7 +358,7 @@
       {#if v.tools.length > 0}
         <div class="space-y-1">
           <div class="text-xs uppercase tracking-wide text-(--text-secondary)">
-            Tools ({v.tools.length})
+            {m.mcp_tools_count({ count: v.tools.length })}
           </div>
           <ul class="max-h-60 space-y-1 overflow-y-auto">
             {#each v.tools as tool}
@@ -377,7 +383,7 @@
       class="rounded-lg border border-(--border) px-3 py-2 text-sm text-(--error-text) hover:bg-(--error-bg)"
       onclick={() => (pendingDelete = selected)}
     >
-      Remove from catalog
+      {m.mcp_catalog_remove()}
     </button>
     <button
       type="button"
@@ -385,7 +391,7 @@
       data-testid="catalog-edit"
       onclick={() => selected && openEdit(selected)}
     >
-      Edit
+      {m.common_edit()}
     </button>
     <button
       type="button"
@@ -393,7 +399,7 @@
       data-testid="catalog-adopt"
       onclick={() => selected && openAdopt(selected)}
     >
-      Adopt
+      {m.mcp_catalog_adopt()}
     </button>
   {/snippet}
 </Modal>
@@ -421,11 +427,11 @@
 
 <ConfirmDialog
   open={pendingDelete !== null}
-  title="Remove from catalog"
+  title={m.mcp_catalog_remove()}
   message={pendingDelete
-    ? `Remove "${displayName(pendingDelete.server_json)}" from the catalog? This only removes the catalog listing — any servers you already adopted from it keep working. Built-in entries stay removed until you reset the catalog.`
+    ? m.mcp_catalog_remove_confirm({ name: displayName(pendingDelete.server_json) })
     : ''}
-  confirmLabel="Remove"
+  confirmLabel={m.common_remove()}
   destructive
   onconfirm={confirmDelete}
   oncancel={() => (pendingDelete = null)}
@@ -433,9 +439,9 @@
 
 <ConfirmDialog
   open={pendingReset}
-  title="Reset catalog"
-  message="Restore the built-in catalog to its shipped state? Removed built-in entries come back; your custom entries are deleted."
-  confirmLabel="Reset"
+  title={m.mcp_catalog_reset()}
+  message={m.mcp_catalog_reset_confirm()}
+  confirmLabel={m.common_reset()}
   destructive
   onconfirm={confirmReset}
   oncancel={() => (pendingReset = false)}

@@ -9,7 +9,7 @@
   // plain line: the head of that page, and a list whose requests do not open.
 
   import type { AuditLogRow } from '#lib/api-types.js';
-  import { formatDuration, formatTokens, formatCost, formatDateTime, formatFinishReason, finishReasonColor, formatTaskState } from '#lib/formatters.js';
+  import { formatDuration, formatNumber, formatTokens, formatCost, formatDateTime, formatFinishReason, finishReasonColor, formatTaskState, withUnit } from '#lib/formatters.js';
   import { errorCategoryColor, failureColor, failureHint, failureLabel, formatErrorCategory, refusalText } from '#lib/failures.js';
   import TagBadge from '#lib/components/TagBadge.svelte';
   import SandboxTag from '#lib/components/browse/SandboxTag.svelte';
@@ -72,6 +72,9 @@
    *  one that did not, and for one its own finding stopped: that badge says so,
    *  and the detail has the code. */
   const stopped = $derived(!!row.finding?.blocked && row.error_category === 'policy');
+  /** Where a question was asked: the place, then the tool. */
+  const askedAt = (place: string, tool: string | null | undefined): string =>
+    tool ? m.text_with_names({ text: place, names: tool }) : place;
   const causeText = $derived.by(() => {
     if (stopped) return '';
     const status = row.status_code != null && row.status_code >= 400 ? row.status_code : null;
@@ -134,7 +137,7 @@
       </div>
     {/if}
     <span class="text-right font-mono text-sm text-(--text-primary) whitespace-nowrap min-w-15">
-      {#if latencyMs == null}--{:else if latencyMs === 0}&lt;1ms{:else}{formatDuration(latencyMs)}{/if}
+      {#if latencyMs == null}--{:else if latencyMs === 0}{withUnit(withUnit('<', '1'), 'ms')}{:else}{formatDuration(latencyMs)}{/if}
     </span>
     <!-- Status pill — LLM uses finish_reason + optional error chip; MCP/Web collapses to one pill. -->
     {#if row.kind === 'llm'}
@@ -144,7 +147,7 @@
           style="color: {finishReasonColor(row.finish_reason)}; border-color: color-mix(in srgb, {finishReasonColor(row.finish_reason)} 19%, transparent); background-color: color-mix(in srgb, {finishReasonColor(row.finish_reason)} 6%, transparent)"
           title="{m.audit_row_raw_label()} {row.finish_reason}"
         >
-          {row.finish_reason_display || formatFinishReason(row.finish_reason)}
+          {formatFinishReason(row.finish_reason)}
         </span>
         {#if row.error_category && !stopped}
           {@render cause(row.failure_class ? failureColor(row.failure_class) : errorCategoryColor(row.error_category), row.error_detail)}
@@ -156,7 +159,7 @@
     {:else if causeText}
       {@render cause(row.error_category ? errorCategoryColor(row.error_category) : 'var(--error)', row.kind === 'web' || row.kind === 'decision' ? row.error_detail : row.error_message)}
     {:else if !stopped}
-      <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium border border-(--success) bg-(--success)/10 text-(--success)">ok</span>
+      <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium border border-(--success) bg-(--success)/10 text-(--success)">{m.audit_row_ok()}</span>
     {/if}
     {#if explore !== undefined}<ExploreLink href={explore} />{/if}
   </div>
@@ -167,7 +170,7 @@
         <span class="text-(--text-primary)">{said.name}</span>
         <TagBadge color={VERDICTS[said.result].color} class="text-[10px]">{VERDICTS[said.result].label}</TagBadge>
         {#if said.probability !== null}<span class="font-mono">{scoreText(said.answer, said.probability, said.flag_from)}</span>{/if}
-        <span>{[said.place === null ? 'Finished session' : checkLabel(said.place), said.tool].filter(Boolean).join(': ')}</span>
+        <span>{askedAt(said.place === null ? m.audit_row_finished_session() : checkLabel(said.place), said.tool)}</span>
         <span>&middot;</span>
       {/each}
     {/if}
@@ -180,7 +183,7 @@
         <span class="text-[9px] px-1 py-0.5 rounded-sm bg-(--accent)/10 text-(--accent) font-medium uppercase">sse</span>
       {/if}
       <span>&middot;</span>
-      <span class="font-mono">{formatTokens((row.prompt_tokens || 0) + (row.completion_tokens || 0))} tok ({formatTokens(row.prompt_tokens)}/{formatTokens(row.completion_tokens)})</span>
+      <span class="font-mono">{m.audit_row_tokens({ total: formatTokens((row.prompt_tokens || 0) + (row.completion_tokens || 0)), input: formatTokens(row.prompt_tokens), output: formatTokens(row.completion_tokens) })}</span>
       <!-- The row's own currency, not the tenant's current one: an audit row
            records what the ledger said when it was written. Left out where no
            price is known: the detail says so. -->
@@ -237,7 +240,7 @@
       {/if}
       {#if row.operation === 'search' && (row.result_count ?? 0) > 0}
         <span>&middot;</span>
-        <span class="font-mono">{row.result_count} {m.audit_row_hits()}</span>
+        <span class="font-mono">{row.result_count === 1 ? m.web_hits_one() : m.web_hits_other({ count: formatNumber(row.result_count) })}</span>
       {/if}
     {/if}
   </div>
@@ -247,6 +250,7 @@
   {@attach coverLink}
   class={['border-b border-(--border)', ABOVE_COVER, href && 'relative transition-colors hover:bg-(--bg-elevated)']}
   data-testid="audit-row"
+  data-request-id={row.request_id}
 >
   {@render line()}
 </div>

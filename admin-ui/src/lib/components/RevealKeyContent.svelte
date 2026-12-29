@@ -34,7 +34,7 @@
   <div class="flex justify-end"><CopyTextButton value={keyValue} label={m.key_reveal_copy()} size="lg" /></div>
   {#if byokUrl}
     <div class="bg-(--bg-primary) rounded-lg px-3 py-2">
-      <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider block mb-1">Base URL for client</span>
+      <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider block mb-1">{m.key_reveal_base_url()}</span>
       <div class="flex items-center gap-2">
         <code class="flex-1 text-xs font-mono text-(--accent) break-all">{byokUrl}</code>
         <CopyTextButton value={byokUrl} size="sm" />

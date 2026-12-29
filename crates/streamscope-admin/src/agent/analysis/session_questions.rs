@@ -156,6 +156,8 @@ struct Told {
     unread: Vec<String>,
     not_judged: usize,
     cause: Option<AnswerCause>,
+    /// The database failed a step: the worker's own failure, unlike the others.
+    database_failed: bool,
 }
 
 /// The model whose questions are asked, and through what.
@@ -170,8 +172,8 @@ struct Cycle<'a> {
 }
 
 /// Ask every question about every finished session it has not been asked about,
-/// the models beside each other.
-pub(super) async fn run(pool: &crate::db::Db, tenant_id: Uuid, cooldown: i64, gateway: &Gateway<'_>, askers: Vec<Asker<'_>>) {
+/// the models beside each other. `false` when the database failed a step.
+pub(super) async fn run(pool: &crate::db::Db, tenant_id: Uuid, cooldown: i64, gateway: &Gateway<'_>, askers: Vec<Asker<'_>>) -> bool {
     let mut by_model: BTreeMap<&str, Vec<Asker<'_>>> = BTreeMap::new();
     let mut without = Vec::new();
     for asker in askers {
@@ -186,9 +188,13 @@ pub(super) async fn run(pool: &crate::db::Db, tenant_id: Uuid, cooldown: i64, ga
     let until = Instant::now() + CYCLE_WITHIN;
     futures::future::join_all(by_model.into_iter().map(|(model, askers)| async move {
         let told = Cycle { pool, tenant_id, cooldown, gateway, model, until }.ask_all(askers).await;
+        let worked = !told.database_failed;
         tell(pool, tenant_id, model, notices(model, told)).await;
+        worked
     }))
-    .await;
+    .await
+    .into_iter()
+    .all(|worked| worked)
 }
 
 /// How an expert's turn ended.
@@ -249,7 +255,10 @@ impl Cycle<'_> {
                         told.held = Some(why);
                         return told;
                     }
-                    Err(e) => tracing::error!(axis, "session questions stopped, they go on in the next cycle: {e:#}"),
+                    Err(e) => {
+                        tracing::error!(axis, "session questions stopped, they go on in the next cycle: {e:#}");
+                        told.database_failed = true;
+                    }
                 }
             }
             turns = finished;
@@ -358,7 +367,7 @@ impl<'a> Turn<'a> {
                 stopped = Some(Step::Held(why));
             }
         }
-        if !advance(cycle.pool, cycle.tenant_id, &mut self.asker, pos, answered).await {
+        if !advance(cycle.pool, cycle.tenant_id, &mut self.asker, pos, answered).await? {
             return Ok(stopped.unwrap_or(Step::Done));
         }
         Ok(stopped.unwrap_or(Step::On))
@@ -416,7 +425,7 @@ impl<'a> Turn<'a> {
             // unread.
             if let Some(end) = self.ended {
                 if let Some(end) = end.filter(|end| self.asker.cursor.is_none_or(|at| *end > at)) {
-                    advance(cycle.pool, cycle.tenant_id, &mut self.asker, end, 0).await;
+                    advance(cycle.pool, cycle.tenant_id, &mut self.asker, end, 0).await?;
                 }
                 return Ok(None);
             }
@@ -492,7 +501,7 @@ impl<'a> Turn<'a> {
 
 /// Move the position; `false` when an administrator restarted the analysis
 /// meanwhile, which wins.
-async fn advance(pool: &crate::db::Db, tenant_id: Uuid, asker: &mut Asker<'_>, to: Pos, answered: i64) -> bool {
+async fn advance(pool: &crate::db::Db, tenant_id: Uuid, asker: &mut Asker<'_>, to: Pos, answered: i64) -> Result<bool, sqlx::Error> {
     asker.cursor = Some(to);
     update_expert_profile_watermark(
         pool, tenant_id, asker.profile.id, asker.expert_id, asker.generation, CursorKind::Sole, answered, to,
@@ -815,6 +824,8 @@ mod tests {
             unread: vec!["outcome".into()],
             not_judged: SKIPS_TOLD,
             cause: Some(AnswerCause::TooLong),
+            // The log and the worker's metric say it.
+            database_failed: true,
         };
         assert_eq!(names(all), ["held", "stopped", "behind", "unread", "not_judged"]);
     }

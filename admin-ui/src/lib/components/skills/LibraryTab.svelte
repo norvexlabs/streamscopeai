@@ -1,6 +1,7 @@
 <script lang="ts">
   // The skill library: what the organisation knows. Knowing approves nothing:
   // a skill is opened, read, then approved in a profile.
+  import { m } from '#lib/paraglide/messages.js';
   import { onMount } from 'svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode, fetchAllPages } from '#lib/api-helpers.js';
@@ -53,7 +54,7 @@
       const all = await fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/skills', { params: { query: { offset, limit } } }));
       if (read === reads) skills = all;
     } catch (e: unknown) {
-      if (read === reads) loadError = extractError(e, 'Failed to load the skills');
+      if (read === reads) loadError = extractError(e, m.skills_load_failed());
     } finally {
       if (read === reads) loading = false;
     }
@@ -103,7 +104,7 @@
           });
     saving = false;
     if (error || !data) {
-      addError = extractError(error, 'Failed to add the skill');
+      addError = extractError(error, m.skills_add_failed());
       return;
     }
     form.markClean();
@@ -119,32 +120,31 @@
     if (!skill) return;
     const { error } = await adminApi.DELETE('/api/v1/admin/skills/{id}', { params: { path: { id: skill.id } } });
     if (error) {
-      toast.error('Failed to remove the skill', { body: extractError(error), code: extractErrorCode(error) ?? undefined });
+      toast.error(m.skills_remove_failed(), { body: extractError(error), code: extractErrorCode(error) ?? undefined });
       return;
     }
-    toast.success(`${skill.name} removed`);
+    toast.success(m.skills_removed_toast({ name: skill.name }));
     await load();
   }
 </script>
 
 <p class="text-xs text-(--text-secondary) mb-4 max-w-3xl">
-  Popular skills from their official publishers, and the ones you add. None is approved in advance: open one, read what is
-  in it, then approve it in a profile. This page says what a skill holds, never that it is safe.
+  {m.skills_library_help()}
 </p>
 
 <div class="rounded-lg border border-(--border) bg-(--bg-card) overflow-hidden">
   <div class="flex flex-wrap items-center gap-3 px-6 py-4 border-b border-(--border)">
     <div class="min-w-[16rem] flex-1">
-      <FilterInput bind:value={query} placeholder="Search skills…" matchInfo={`${filtered.length} of ${skills.length}`} />
+      <FilterInput bind:value={query} placeholder={m.skills_search()} matchInfo={m.mcp_catalog_matches({ shown: filtered.length, total: skills.length })} />
     </div>
-    <SelectInput bind:value={publisher} fluid={false} aria-label="Publisher">
-      <option value="">All publishers</option>
+    <SelectInput bind:value={publisher} fluid={false} aria-label={m.skills_publisher()}>
+      <option value="">{m.skills_publisher_all()}</option>
       {#each publishers as p (p)}<option value={p}>{p}</option>{/each}
     </SelectInput>
-    <SelectInput bind:value={approval} fluid={false} aria-label="Approval">
-      <option value="">Approved or not</option>
-      <option value="approved">Approved in a profile</option>
-      <option value="none">Not approved</option>
+    <SelectInput bind:value={approval} fluid={false} aria-label={m.skills_approval()}>
+      <option value="">{m.skills_approval_any()}</option>
+      <option value="approved">{m.skills_approval_yes()}</option>
+      <option value="none">{m.skills_approval_no()}</option>
     </SelectInput>
   </div>
 
@@ -156,8 +156,8 @@
     </div>
   {:else if filtered.length === 0}
     <EmptyState
-      title={skills.length === 0 ? 'No skills yet' : 'No skill matches'}
-      body={skills.length === 0 ? 'Add one from GitHub or from a file.' : 'Try another word or clear the filters.'}
+      title={skills.length === 0 ? m.skills_none() : m.skills_no_match()}
+      body={skills.length === 0 ? m.skills_none_help() : m.skills_no_match_help()}
     />
   {:else}
     <div class="grid grid-cols-1 gap-3 p-6 sm:grid-cols-2 lg:grid-cols-3">
@@ -165,13 +165,13 @@
         <CatalogCard testid="skill-card" title={s.name} description={s.description} icon="book" onclick={() => open(s)}>
           {#snippet badges()}
             {#if s.approved_in.length > 0}
-              <span title="Approved in {s.approved_in.map((a) => a.profile_name).join(', ')}"><TagBadge color="indigo">Approved</TagBadge></span>
+              <span title={m.skills_approved_in({ names: s.approved_in.map((a) => a.profile_name).join(', ') })}><TagBadge color="indigo">{m.skills_approved()}</TagBadge></span>
             {/if}
-            <TagBadge color={s.publisher ? 'cyan' : 'neutral'}>{s.publisher || (s.source ? 'From GitHub' : 'Sent as a file')}</TagBadge>
+            <TagBadge color={s.publisher ? 'cyan' : 'neutral'}>{s.publisher || (s.source ? m.skills_from_github() : m.skills_from_file())}</TagBadge>
             {#if s.versions[0]?.has_scripts}
-              <span title="It holds programs the agent can run"><TagBadge color="orange">Scripts</TagBadge></span>
+              <span title={m.skills_scripts_help()}><TagBadge color="orange">{m.skills_scripts()}</TagBadge></span>
             {/if}
-            {#if s.warning}<span title={s.warning}><TagBadge color="amber">Read first</TagBadge></span>{/if}
+            {#if s.warning}<span title={s.warning}><TagBadge color="amber">{m.skills_read_first()}</TagBadge></span>{/if}
           {/snippet}
         </CatalogCard>
       {/each}
@@ -188,28 +188,28 @@
 
 <FormModal
   open={adding}
-  title="Add a skill"
+  title={m.skills_add_title()}
   {form}
   {saving}
   error={addError}
-  saveLabel="Add and review"
+  saveLabel={m.skills_add_submit()}
   saveDisabled={from === 'github' ? !url.trim() : !file}
-  saveDisabledHint={from === 'github' ? 'Give the address' : 'Choose the file'}
+  saveDisabledHint={from === 'github' ? m.skills_add_hint_url() : m.skills_add_hint_file()}
   onclose={() => (adding = false)}
   onsave={add}
 >
   <div class="space-y-4">
     <SegmentedControl
-      label="Where the skill comes from"
+      label={m.skills_add_from()}
       bind:value={from}
-      options={[{ value: 'github', label: 'GitHub' }, { value: 'file', label: 'ZIP file' }]}
+      options={[{ value: 'github', label: 'GitHub' /* i18n-ok: a product name */ }, { value: 'file', label: m.skills_add_zip() }]}
     />
     {#if from === 'github'}
-      <FormField label="Address of its folder" for="skill-url" help="Open the skill's folder on GitHub and copy the address. The version of today is taken; a later one is added the same way.">
+      <FormField label={m.skills_add_url()} for="skill-url" help={m.skills_add_url_help()}>
         <TextInput id="skill-url" bind:value={url} oninput={form.markDirty} mono placeholder="https://github.com/acme/skills/tree/main/skills/release-notes" />
       </FormField>
     {:else}
-      <FormField label="The folder as a ZIP" for="skill-file" help="Under 2 MB, with a SKILL.md. Nobody checks where a file comes from: read it with care.">
+      <FormField label={m.skills_add_file()} for="skill-file" help={m.skills_add_file_help()}>
         <input
           id="skill-file"
           type="file"
@@ -227,13 +227,15 @@
 
 <ConfirmDialog
   open={removing !== null}
-  title="Remove the skill"
+  title={m.skills_remove_title()}
   message={removing
-    ? `Remove "${removing.name}" from the library?` +
-      (removing.approved_in.length > 0 ? ` It leaves the profiles that approve it: ${removing.approved_in.map((a) => a.profile_name).join(', ')}.` : '') +
-      (removing.seeded ? ' It came with the product, and an update does not bring it back.' : '')
+    ? [
+        m.skills_remove_body({ name: removing.name }),
+        removing.approved_in.length > 0 ? m.skills_remove_profiles({ names: removing.approved_in.map((a) => a.profile_name).join(', ') }) : '',
+        removing.seeded ? m.skills_remove_seeded() : '',
+      ].filter(Boolean).join(' ')
     : ''}
-  confirmLabel="Remove"
+  confirmLabel={m.common_remove()}
   destructive
   onconfirm={remove}
   oncancel={() => (removing = null)}

@@ -16,18 +16,16 @@ use std::time::Instant;
 
 use streamscope_core::metrics::catalog as c;
 use streamscope_core::metrics::{
-    PromBuf, DISPATCH_WAIT_BOUNDS_US, OVERHEAD_BOUNDS_US, OVERHEAD_BUCKET_COUNT, REQUEST_DURATION_BOUNDS_US, TTFT_BOUNDS_US,
-    UPSTREAM_DURATION_BOUNDS_MS,
+    PromBuf, DISPATCH_WAIT_BOUNDS_US, OVERHEAD_BOUNDS_US, OVERHEAD_BUCKET_COUNT, REQUEST_DURATION_BOUNDS_US,
 };
 use streamscope_core::proxy::response_cache::CacheStats;
 use streamscope_core::proxy::outcome::{
     McpErrorType, McpMethod, Origin, ProviderLabel, Reason, RequestEnd, Surface,
 };
+use streamscope_core::proxy::provider_call::{CallEnd, CallError, ChunkTimes, Operation, ProviderCall};
 use streamscope_core::proxy::{Completion, ProxyStatsTrait};
 
-const UPSTREAM_BUCKET_COUNT: usize = UPSTREAM_DURATION_BOUNDS_MS.len() + 1;
 const REQUEST_BUCKET_COUNT: usize = REQUEST_DURATION_BOUNDS_US.len() + 1;
-const TTFT_BUCKET_COUNT: usize = TTFT_BOUNDS_US.len() + 1;
 
 /// Every `(surface, class, reason)` of the outcome counter; the origin is the
 /// reason's own (`Reason::origin`).
@@ -37,8 +35,44 @@ fn outcome_slot(surface: Surface, class: usize, reason: Reason) -> usize {
     (surface.index() * c::STATUS_CLASSES.len() + class) * Reason::ALL.len() + reason.index()
 }
 
-const MCP_SERIES: usize = McpMethod::ALL.len() * McpErrorType::ALL.len();
+/// How an operation ended, as a series index: 0 for a success, which has no
+/// `error_type` label, else the error's own index and one.
+const MCP_ENDS: usize = McpErrorType::ALL.len() + 1;
+const MCP_SERIES: usize = McpMethod::ALL.len() * MCP_ENDS;
+const CALL_ENDS: usize = CallError::COUNT + 1;
 
+/// `(operation, provider)` of the inference metrics.
+const INFERENCE_SERIES: usize = c::INFERENCE_OPERATIONS.len() * ProviderLabel::COUNT;
+
+/// The place of an operation among `catalog::INFERENCE_OPERATIONS`, `None` for
+/// embeddings, which have a metric of their own.
+const fn inference_index(operation: Operation) -> Option<usize> {
+    match operation {
+        Operation::Chat => Some(0),
+        Operation::GenerateContent => Some(1),
+        Operation::Embeddings => None,
+    }
+}
+
+/// The labels of an [`INFERENCE_SERIES`] index.
+fn inference_labels(series: usize) -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("gen_ai_operation_name", c::INFERENCE_OPERATIONS[series / ProviderLabel::COUNT]),
+        ("gen_ai_provider_name", c::PROVIDERS[series % ProviderLabel::COUNT]),
+    ]
+}
+
+/// `labels`, and the `error_type` of end `end` when it is not a success.
+fn with_error(
+    mut labels: Vec<(&'static str, &'static str)>,
+    errors: &'static [&'static str],
+    end: usize,
+) -> Vec<(&'static str, &'static str)> {
+    if let Some(error) = end.checked_sub(1).and_then(|i| errors.get(i)) {
+        labels.push(("error_type", error));
+    }
+    labels
+}
 
 /// Index of the bucket `v` falls in: first bound >= v, else the overflow slot.
 #[inline]
@@ -71,6 +105,16 @@ impl<const S: usize, const B: usize> SeriesHistograms<S, B> {
     fn record(&self, series: usize, bounds: &[u64], value: u64) {
         self.buckets[series][bucket_index(bounds, value)].fetch_add(1, Ordering::Relaxed);
         self.sums[series].fetch_add(value, Ordering::Relaxed);
+    }
+
+    /// Add what one stream timed for itself.
+    fn merge(&self, series: usize, times: &ChunkTimes) {
+        for (total, n) in self.buckets[series].iter().zip(times.counts) {
+            if n > 0 {
+                total.fetch_add(u64::from(n), Ordering::Relaxed);
+            }
+        }
+        self.sums[series].fetch_add(times.sum_us, Ordering::Relaxed);
     }
 
     /// The family's header, then each series that recorded anything, labelled
@@ -133,16 +177,22 @@ pub struct ProxyStats {
     request_duration: SeriesHistograms<{ Surface::ALL.len() }, REQUEST_BUCKET_COUNT>,
     /// By `c::GUARDRAIL_SCAN_OUTCOMES`.
     guardrail_scan: SeriesHistograms<{ c::GUARDRAIL_SCAN_OUTCOMES.len() }, REQUEST_BUCKET_COUNT>,
-    /// MCP operations, per `(McpMethod, McpErrorType)`, in µs against
+    /// MCP operations, per `(McpMethod, MCP_ENDS)`, in µs against
     /// `REQUEST_DURATION_BOUNDS_US`.
     mcp_operations: SeriesHistograms<MCP_SERIES, REQUEST_BUCKET_COUNT>,
-    /// Latency from forward start, per `ProviderLabel`, in ms against
-    /// `UPSTREAM_DURATION_BOUNDS_MS`.
-    upstream_duration: SeriesHistograms<{ ProviderLabel::COUNT }, UPSTREAM_BUCKET_COUNT>,
-    /// Content bodies sent to admin-api, and their bytes as they travel
+    /// Calls to providers per `(operation, provider, CALL_ENDS)`, in µs against
+    /// `REQUEST_DURATION_BOUNDS_US`, as every provider histogram here.
+    inference_duration: SeriesHistograms<{ INFERENCE_SERIES * CALL_ENDS }, REQUEST_BUCKET_COUNT>,
+    /// Per `(provider, CALL_ENDS)`.
+    embeddings_duration: SeriesHistograms<{ ProviderLabel::COUNT * CALL_ENDS }, REQUEST_BUCKET_COUNT>,
+    /// Of the streamed answers that succeeded, per [`INFERENCE_SERIES`].
+    first_chunk: SeriesHistograms<INFERENCE_SERIES, REQUEST_BUCKET_COUNT>,
+    output_chunk: SeriesHistograms<INFERENCE_SERIES, REQUEST_BUCKET_COUNT>,
+    /// Provider-counted `[input, output]` tokens per [`INFERENCE_SERIES`].
+    tokens: [[AtomicU64; 2]; INFERENCE_SERIES],
+    /// The bytes of the content bodies sent to admin-api, as they travel
     /// (`PendingShare::content_weight`, or a blob's decoded bytes sent up by
     /// itself): every attempt counts, a resend included.
-    content_bodies_shipped: AtomicU64,
     content_bytes_shipped: AtomicU64,
     /// Audit records admin-api answered for (stored, or refused for their
     /// data) and so removed from the outbox.
@@ -152,13 +202,6 @@ pub struct ProxyStats {
     config_synced_at: AtomicU64,
     /// Wall-clock Unix seconds the process started.
     started_unix: f64,
-    /// Time to the first token of successful streamed answers a provider
-    /// gave, cumulative per-bucket counts against `TTFT_BOUNDS_US` + overflow.
-    /// Per `ProviderLabel`.
-    ttft: SeriesHistograms<{ ProviderLabel::COUNT }, TTFT_BUCKET_COUNT>,
-    /// Provider-counted tokens per `ProviderLabel`, in `catalog::TOKEN_TYPES`
-    /// order.
-    tokens: [[AtomicU64; 5]; ProviderLabel::COUNT],
     /// Requests under a cache policy, by outcome, in `catalog::CACHE_OUTCOMES`
     /// order.
     cache_outcomes: [AtomicU64; 4],
@@ -209,16 +252,17 @@ impl ProxyStats {
             request_duration: SeriesHistograms::new(),
             guardrail_scan: SeriesHistograms::new(),
             mcp_operations: SeriesHistograms::new(),
-            upstream_duration: SeriesHistograms::new(),
-            content_bodies_shipped: AtomicU64::new(0),
+            inference_duration: SeriesHistograms::new(),
+            embeddings_duration: SeriesHistograms::new(),
+            first_chunk: SeriesHistograms::new(),
+            output_chunk: SeriesHistograms::new(),
+            tokens: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             content_bytes_shipped: AtomicU64::new(0),
             outbox_records_shipped: AtomicU64::new(0),
             config_synced_at: AtomicU64::new(0),
             started_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0.0, |d| d.as_secs_f64()),
-            ttft: SeriesHistograms::new(),
-            tokens: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             cache_outcomes: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -233,9 +277,8 @@ impl ProxyStats {
         self.config_synced_at.swap(now, Ordering::Relaxed) == 0
     }
 
-    /// Count content sent to admin-api: `(bodies, bytes)`.
-    pub fn record_content_shipped(&self, (bodies, bytes): (u64, u64)) {
-        self.content_bodies_shipped.fetch_add(bodies, Ordering::Relaxed);
+    /// Count the bytes of content sent to admin-api.
+    pub fn record_content_shipped(&self, bytes: u64) {
         self.content_bytes_shipped.fetch_add(bytes, Ordering::Relaxed);
     }
 
@@ -380,11 +423,6 @@ impl ProxyStats {
         labelled(buf, &c::PROXY_REQUESTS_TOTAL, "surface", &c::SURFACES, &self.arrivals);
         self.render_outcomes(buf);
 
-        buf.family(&c::PROXY_HTTP_REQUESTS_TOTAL);
-        for (proto, n) in [("h2", &self.http2_requests), ("http/1.1", &self.http11_requests)] {
-            buf.sample_u64(c::PROXY_HTTP_REQUESTS_TOTAL.name, &[("proto", proto)], n.load(Ordering::Relaxed));
-        }
-
         buf.family(&c::PROXY_ACTIVE_STREAMS);
         buf.sample_i64(c::PROXY_ACTIVE_STREAMS.name, &[], self.active_streams.load(Ordering::Relaxed));
 
@@ -402,29 +440,9 @@ impl ProxyStats {
         self.request_duration.render(buf, &c::PROXY_REQUEST_DURATION_SECONDS, &REQUEST_DURATION_BOUNDS_US, 1e6, |s| {
             vec![("surface", c::SURFACES[s])]
         });
-        self.upstream_duration.render(buf, &c::PROXY_UPSTREAM_DURATION_SECONDS, &UPSTREAM_DURATION_BOUNDS_MS, 1e3, |p| {
-            vec![("provider", c::PROVIDERS[p])]
-        });
-        self.ttft.render(buf, &c::PROXY_TIME_TO_FIRST_TOKEN_SECONDS, &TTFT_BOUNDS_US, 1e6, |p| {
-            vec![("provider", c::PROVIDERS[p])]
-        });
-
-        buf.family(&c::PROXY_TOKENS_TOTAL);
-        for (provider, counts) in c::PROVIDERS.iter().zip(&self.tokens) {
-            for (token_type, n) in c::TOKEN_TYPES.iter().zip(counts) {
-                let n = n.load(Ordering::Relaxed);
-                if n > 0 {
-                    buf.sample_u64(
-                        c::PROXY_TOKENS_TOTAL.name,
-                        &[("provider", provider), ("token_type", token_type)],
-                        n,
-                    );
-                }
-            }
-        }
+        self.render_providers(buf);
         labelled(buf, &c::PROXY_CACHE_LOOKUPS_TOTAL, "outcome", &c::CACHE_OUTCOMES, &self.cache_outcomes);
 
-        counter(buf, &c::PROXY_CONTENT_BODIES_SHIPPED_TOTAL, self.content_bodies_shipped.load(Ordering::Relaxed));
         counter(buf, &c::PROXY_CONTENT_SHIPPED_BYTES_TOTAL, self.content_bytes_shipped.load(Ordering::Relaxed));
         counter(buf, &c::PROXY_OUTBOX_SHIPPED_RECORDS_TOTAL, self.outbox_records_shipped.load(Ordering::Relaxed));
         gauge(buf, &c::PROXY_CONFIG_SYNCED_TIMESTAMP_SECONDS, self.config_synced_at.load(Ordering::Relaxed));
@@ -432,9 +450,8 @@ impl ProxyStats {
         counter(buf, &c::PROXY_CONFIG_REFUSED_BODIES_TOTAL, crate::sync_v2::refused_bodies());
         gauge(buf, &c::PROXY_CONFIG_RESTART_PENDING, u64::from(crate::config_snapshot::restart_pending()));
 
-        self.mcp_operations.render(buf, &c::PROXY_MCP_OPERATION_DURATION_SECONDS, &REQUEST_DURATION_BOUNDS_US, 1e6, |s| {
-            let (method, error_type) = (s / McpErrorType::ALL.len(), s % McpErrorType::ALL.len());
-            vec![("mcp_method", c::MCP_METHODS[method]), ("error_type", c::MCP_ERROR_TYPES[error_type])]
+        self.mcp_operations.render(buf, &c::MCP_SERVER_OPERATION_DURATION_SECONDS, &REQUEST_DURATION_BOUNDS_US, 1e6, |s| {
+            with_error(vec![("mcp_method_name", c::MCP_METHODS[s / MCP_ENDS])], &c::MCP_ERROR_TYPES, s % MCP_ENDS)
         });
 
         buf.family(&c::PROXY_PROCESS_START_TIME_SECONDS);
@@ -452,6 +469,33 @@ impl ProxyStats {
         }
         if let Some(bytes) = streamscope_core::cgroup::memory_limit_bytes() {
             gauge(buf, &c::PROXY_MEMORY_LIMIT_BYTES, bytes);
+        }
+    }
+
+    /// The OpenTelemetry GenAI client metrics.
+    fn render_providers(&self, buf: &mut PromBuf) {
+        self.inference_duration.render(buf, &c::GEN_AI_INFERENCE_DURATION_SECONDS, &REQUEST_DURATION_BOUNDS_US, 1e6, |s| {
+            with_error(inference_labels(s / CALL_ENDS), &c::PROVIDER_ERROR_TYPES, s % CALL_ENDS)
+        });
+        self.embeddings_duration.render(buf, &c::GEN_AI_EMBEDDINGS_DURATION_SECONDS, &REQUEST_DURATION_BOUNDS_US, 1e6, |s| {
+            let labels = vec![
+                ("gen_ai_operation_name", c::EMBEDDINGS_OPERATIONS[0]),
+                ("gen_ai_provider_name", c::PROVIDERS[s / CALL_ENDS]),
+            ];
+            with_error(labels, &c::PROVIDER_ERROR_TYPES, s % CALL_ENDS)
+        });
+        self.first_chunk.render(buf, &c::GEN_AI_TIME_TO_FIRST_CHUNK_SECONDS, &REQUEST_DURATION_BOUNDS_US, 1e6, inference_labels);
+        self.output_chunk.render(buf, &c::GEN_AI_TIME_PER_OUTPUT_CHUNK_SECONDS, &REQUEST_DURATION_BOUNDS_US, 1e6, inference_labels);
+        for (i, family) in [&c::GEN_AI_INPUT_TOKENS_TOTAL, &c::GEN_AI_OUTPUT_TOKENS_TOTAL].into_iter().enumerate() {
+            buf.family(family);
+            for (series, counts) in self.tokens.iter().enumerate() {
+                let n = counts[i].load(Ordering::Relaxed);
+                if n > 0 {
+                    let mut labels = inference_labels(series);
+                    labels.push(("gen_ai_token_modality", c::TOKEN_MODALITIES[0]));
+                    buf.sample_u64(family.name, &labels, n);
+                }
+            }
         }
     }
 
@@ -491,27 +535,54 @@ impl ProxyStats {
         {
             self.cache_outcomes[i].fetch_add(1, Ordering::Relaxed);
         }
-        // An answer served from the cache asked no provider: its tokens, its
-        // latency and its first token are not a provider's.
+        // An answer served from the cache asked no provider: its tokens are not
+        // a provider's.
         if completion.served_from_cache() {
             return;
         }
-        let provider = completion.provider.index();
-        for (total, n) in self.tokens[provider].iter().zip(completion.tokens) {
+        self.count_tokens(Operation::Chat, completion.provider, completion.tokens);
+        for call in &completion.calls {
+            self.count_call(call);
+        }
+        let Some(call) = completion.calls.first() else { return };
+        let Some(series) = inference_index(call.operation) else { return };
+        let series = series * ProviderLabel::COUNT + call.provider.index();
+        if call.end == CallEnd::Succeeded && let Some(first) = completion.first_chunk {
+            self.first_chunk.record(series, &REQUEST_DURATION_BOUNDS_US, micros(first));
+            self.output_chunk.merge(series, &completion.chunks);
+        }
+    }
+
+    fn count_tokens(&self, operation: Operation, provider: ProviderLabel, tokens: [u64; 2]) {
+        let Some(operation) = inference_index(operation) else { return };
+        for (total, n) in self.tokens[operation * ProviderLabel::COUNT + provider.index()].iter().zip(tokens) {
             if n > 0 {
                 total.fetch_add(n, Ordering::Relaxed);
             }
         }
-        // An exchange another gateway forwarded (`/v1/analyze`) reports the
-        // provider's counts, never timings this gateway did not take.
-        if !completion.forwarded {
-            return;
-        }
-        self.upstream_duration.record(provider, &UPSTREAM_DURATION_BOUNDS_MS, completion.upstream_ms);
-        if completion.stream && (200..300).contains(&completion.status_code) && completion.ttft_ms > 0 {
-            self.ttft.record(provider, &TTFT_BOUNDS_US, completion.ttft_ms.saturating_mul(1000));
+    }
+
+    /// Time one call to a provider under how it ended.
+    fn count_call(&self, call: &ProviderCall) {
+        let end = match call.end {
+            CallEnd::Succeeded => 0,
+            CallEnd::Failed(error) => error.index() + 1,
+            CallEnd::Unfinished => return,
+        };
+        let provider = call.provider.index();
+        let took = micros(call.took);
+        match inference_index(call.operation) {
+            Some(operation) => {
+                let series = (operation * ProviderLabel::COUNT + provider) * CALL_ENDS + end;
+                self.inference_duration.record(series, &REQUEST_DURATION_BOUNDS_US, took);
+            }
+            None => self.embeddings_duration.record(provider * CALL_ENDS + end, &REQUEST_DURATION_BOUNDS_US, took),
         }
     }
+}
+
+fn micros(took: std::time::Duration) -> u64 {
+    u64::try_from(took.as_micros()).unwrap_or(u64::MAX)
 }
 
 /// One unlabelled counter family with its value.
@@ -536,7 +607,7 @@ fn labelled(buf: &mut PromBuf, family: &c::Family, label: &str, values: &[&str],
 }
 
 /// One family with one label, a sample per value from plain numbers.
-fn labelled_values(buf: &mut PromBuf, family: &c::Family, label: &str, values: &[&str], counts: &[u64]) {
+pub(crate) fn labelled_values(buf: &mut PromBuf, family: &c::Family, label: &str, values: &[&str], counts: &[u64]) {
     buf.family(family);
     for (value, n) in values.iter().zip(counts) {
         buf.sample_u64(family.name, &[(label, value)], *n);
@@ -626,7 +697,14 @@ pub fn render_upstream_prometheus(buf: &mut PromBuf, g: &UpstreamGauges) {
     gauge(buf, &c::PROXY_ENGINE_QUIET_ENDPOINTS, g.engine_quiet_endpoints);
     labelled_values(buf, &c::PROXY_ADAPTIVE_WINDOWS, "state", &c::ADAPTIVE_STATES, &g.adaptive_windows);
     labelled_values(buf, &c::PROXY_ADAPTIVE_DECISIONS_TOTAL, "decision", &c::ADAPTIVE_DECISIONS, &g.adaptive_decisions);
-    labelled_values(buf, &c::PROXY_UPSTREAM_BREAKERS, "state", &["open", "half_open"], &[g.breakers.open, g.breakers.half_open]);
+    buf.family(&c::PROXY_UPSTREAM_BREAKERS);
+    for (provider, out) in c::PROVIDERS.iter().zip(&g.breakers.out) {
+        for (state, n) in c::BREAKER_STATES.iter().zip(out) {
+            if *n > 0 {
+                buf.sample_u64(c::PROXY_UPSTREAM_BREAKERS.name, &[("gen_ai_provider_name", provider), ("state", state)], *n);
+            }
+        }
+    }
     labelled_values(
         buf,
         &c::PROXY_UPSTREAM_BREAKER_TRANSITIONS_TOTAL,
@@ -641,19 +719,14 @@ pub fn render_request_memory_prometheus(buf: &mut PromBuf) {
     let memory = streamscope_core::proxy::request_memory::RequestMemory::global();
     gauge(buf, &c::PROXY_REQUEST_MEMORY_HELD_BYTES, memory.held_bytes());
     gauge(buf, &c::PROXY_REQUEST_MEMORY_LIMIT_BYTES, memory.limit_bytes());
-    let (busy, exceeded) = memory.refusals();
-    labelled_values(buf, &c::PROXY_REQUEST_MEMORY_REFUSALS_TOTAL, "reason", &["busy", "exceeded"], &[busy, exceeded]);
 }
 
-/// Append the built-in web tools' series: the fetch memory budget and the
-/// extraction queue.
+/// Append the built-in web tools' series: the fetch memory budget and what the
+/// operations came to.
 pub fn render_web_prometheus(buf: &mut PromBuf) {
     let memory = streamscope_core::web::fetch_memory::FetchMemory::global();
     gauge(buf, &c::PROXY_WEB_FETCH_MEMORY_HELD_BYTES, memory.held_bytes());
     gauge(buf, &c::PROXY_WEB_FETCH_MEMORY_LIMIT_BYTES, memory.limit_bytes());
-    let (busy, exceeded) = memory.refusals();
-    labelled_values(buf, &c::PROXY_WEB_FETCH_MEMORY_REFUSALS_TOTAL, "reason", &["busy", "exceeded"], &[busy, exceeded]);
-    gauge(buf, &c::PROXY_WEB_EXTRACTIONS_QUEUED, streamscope_core::web::fetch::extractions_queued());
     buf.family(&c::PROXY_WEB_OPERATIONS_TOTAL);
     for (operation, results) in c::WEB_OPERATIONS.iter().zip(streamscope_core::web::service::operation_counts()) {
         for (result, n) in c::WEB_OPERATION_RESULTS.iter().zip(results) {
@@ -669,19 +742,18 @@ pub struct StateGauges {
     pub detector_users: u64,
     /// CUMULATIVE users evicted at the detector's cap.
     pub detector_evicted_users: u64,
+    /// CUMULATIVE new entries the MCP session maps refused at their caps.
+    pub mcp_cap_drops: u64,
     /// The fleet usage counters held: `(cumulative, reported, authoritative)`.
     pub usage_counters: (u64, u64, u64),
     pub mcp_sessions: u64,
     pub mcp_upstream_sessions: u64,
     pub mcp_upstream_handshakes: u64,
-    pub mcp_upstream_eras: u64,
     pub mcp_upstream_listeners: u64,
-    /// CUMULATIVE new entries each MCP session map refused at its cap, by map.
-    pub mcp_cap_drops: Vec<(&'static str, u64)>,
 }
 
 /// Append the per-user state series: gauges of what each bounded map holds
-/// now, and the cumulative refusals and evictions at their caps.
+/// now, and how often each of the replica's own limits was met.
 pub fn render_state_prometheus(buf: &mut PromBuf, g: &StateGauges) {
     for (family, value) in [
         (&c::PROXY_SESSION_DETECTOR_HELD_BYTES, g.detector_held_bytes),
@@ -690,12 +762,10 @@ pub fn render_state_prometheus(buf: &mut PromBuf, g: &StateGauges) {
         (&c::PROXY_MCP_SESSIONS, g.mcp_sessions),
         (&c::PROXY_MCP_UPSTREAM_SESSIONS, g.mcp_upstream_sessions),
         (&c::PROXY_MCP_UPSTREAM_HANDSHAKES, g.mcp_upstream_handshakes),
-        (&c::PROXY_MCP_UPSTREAM_ERAS, g.mcp_upstream_eras),
         (&c::PROXY_MCP_UPSTREAM_LISTENERS, g.mcp_upstream_listeners),
     ] {
         gauge(buf, family, value);
     }
-    counter(buf, &c::PROXY_SESSION_DETECTOR_EVICTED_USERS_TOTAL, g.detector_evicted_users);
 
     let (cumulative, reported, authoritative) = g.usage_counters;
     labelled_values(
@@ -706,17 +776,11 @@ pub fn render_state_prometheus(buf: &mut PromBuf, g: &StateGauges) {
         &[cumulative, reported, authoritative],
     );
 
-    buf.family(&c::PROXY_MCP_SESSION_CAP_DROPS_TOTAL);
-    for &(map, value) in &g.mcp_cap_drops {
-        buf.sample_u64(c::PROXY_MCP_SESSION_CAP_DROPS_TOTAL.name, &[("map", map)], value);
-    }
-
     // The process-wide record of what the content store holds is read where
     // it lives, not carried through the gauges.
     let known = streamscope_core::proxy::known_bodies::stats();
     gauge(buf, &c::PROXY_KNOWN_BODIES, known.entries);
     labelled_values(buf, &c::PROXY_KNOWN_BODY_LOOKUPS_TOTAL, "result", &["hit", "miss"], &[known.hits, known.misses]);
-    counter(buf, &c::PROXY_KNOWN_BODIES_REMOVED_TOTAL, known.removed);
 
     labelled_values(
         buf,
@@ -728,14 +792,23 @@ pub fn render_state_prometheus(buf: &mut PromBuf, g: &StateGauges) {
 
     let programs = crate::mcp::run_code::counts();
     labelled_values(buf, &c::PROXY_MCP_PROGRAMS_TOTAL, "result", &c::MCP_PROGRAM_RESULTS, &programs.results);
-    counter(buf, &c::PROXY_MCP_PROGRAM_CALLS_TOTAL, programs.calls);
     gauge(buf, &c::PROXY_MCP_PROGRAMS_RUNNING, programs.running);
-    gauge(buf, &c::PROXY_MCP_PROGRAM_PLACES, programs.places);
     gauge(buf, &c::PROXY_MCP_PROGRAM_MEMORY_HELD_BYTES, programs.memory_held);
     gauge(buf, &c::PROXY_MCP_PROGRAM_MEMORY_LIMIT_BYTES, programs.memory_limit);
 
-    counter(buf, &c::PROXY_AUDIT_HELD_REQUESTS_TOTAL, crate::audit_room::held_total());
-    counter(buf, &c::PROXY_AUDIT_DROPPED_RECORDS_TOTAL, streamscope_core::audit::dropped_records());
+    let (busy, exceeded) = streamscope_core::proxy::request_memory::RequestMemory::global().refusals();
+    let (fetch_busy, fetch_exceeded) = streamscope_core::web::fetch_memory::FetchMemory::global().refusals();
+    // In `catalog::LIMITS` order.
+    let limits = [
+        busy,
+        exceeded,
+        fetch_busy + fetch_exceeded,
+        g.mcp_cap_drops,
+        programs.limited(),
+        g.detector_evicted_users,
+        crate::audit_room::held_total(),
+    ];
+    labelled_values(buf, &c::PROXY_LIMIT_REACHED_TOTAL, "limit", &c::LIMITS, &limits);
 }
 
 /// Append the response-cache series. Separate from
@@ -746,14 +819,10 @@ pub fn render_cache_prometheus(buf: &mut PromBuf, cache: &CacheStats) {
         (&c::PROXY_CACHE_ENTRIES, cache.entries),
         (&c::PROXY_CACHE_BYTES, cache.bytes),
         (&c::PROXY_CACHE_MAX_BYTES, cache.max_bytes),
-        (&c::PROXY_CACHE_SEMANTIC_VECTORS, cache.semantic_vectors),
-        (&c::PROXY_CACHE_SEMANTIC_BUCKETS, cache.semantic_buckets),
     ] {
         gauge(buf, family, value);
     }
-    counter(buf, &c::PROXY_CACHE_STORES_TOTAL, cache.stores_total);
     counter(buf, &c::PROXY_CACHE_EVICTIONS_TOTAL, cache.evictions_total);
-    counter(buf, &c::PROXY_CACHE_EXPIRED_TOTAL, cache.expired_total);
 }
 
 /// Per-bucket counts (`counts.len() == bounds.len() + 1`, last slot =
@@ -804,16 +873,19 @@ impl ProxyStatsTrait for ProxyStats {
     fn record_overhead_us(&self, us: u64) { self.record_overhead_us(us); }
     #[inline]
     fn record_guardrail_scan(&self, took: std::time::Duration, read: bool) {
-        let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
-        self.guardrail_scan.record(usize::from(!read), &REQUEST_DURATION_BOUNDS_US, us);
+        self.guardrail_scan.record(usize::from(!read), &REQUEST_DURATION_BOUNDS_US, micros(took));
     }
     #[inline]
     fn record_completion(&self, completion: &Completion) {
         self.count_completion(completion);
     }
     #[inline]
-    fn record_upstream_duration(&self, provider: ProviderLabel, total_ms: u64) {
-        self.upstream_duration.record(provider.index(), &UPSTREAM_DURATION_BOUNDS_MS, total_ms);
+    fn record_provider_call(&self, call: &ProviderCall) {
+        self.count_call(call);
+    }
+    #[inline]
+    fn record_provider_tokens(&self, operation: Operation, provider: ProviderLabel, tokens: [u64; 2]) {
+        self.count_tokens(operation, provider, tokens);
     }
     #[inline]
     fn record_request_end(&self, end: &RequestEnd) {
@@ -824,10 +896,10 @@ impl ProxyStatsTrait for ProxyStats {
         if !end.timed {
             return;
         }
-        let us = u64::try_from(end.duration.as_micros()).unwrap_or(u64::MAX);
+        let us = micros(end.duration);
         self.request_duration.record(end.surface.index(), &REQUEST_DURATION_BOUNDS_US, us);
         if let Some(method) = end.mcp_method {
-            let series = method.index() * McpErrorType::ALL.len() + McpErrorType::of(end.reason).index();
+            let series = method.index() * MCP_ENDS + McpErrorType::of(end.reason).map_or(0, |e| e.index() + 1);
             self.mcp_operations.record(series, &REQUEST_DURATION_BOUNDS_US, us);
         }
     }
@@ -899,8 +971,6 @@ mod tests {
         assert_eq!(bucket_index(&OVERHEAD_BOUNDS_US, 257), 1);
         assert_eq!(bucket_index(&OVERHEAD_BOUNDS_US, 262144), 10);
         assert_eq!(bucket_index(&OVERHEAD_BOUNDS_US, 262145), 11);
-        assert_eq!(bucket_index(&UPSTREAM_DURATION_BOUNDS_MS, 300000), 11);
-        assert_eq!(bucket_index(&UPSTREAM_DURATION_BOUNDS_MS, 300001), 12);
     }
 
     #[test]
@@ -924,7 +994,6 @@ mod tests {
     fn render_emits_cumulative_buckets_and_classes() {
         let stats = ProxyStats::new();
         stats.record_overhead_us(300); // bucket 1 (256, 512]
-        stats.record_upstream_duration(ProviderLabel::of("openai"), 75);
         let mut buf = PromBuf::new();
         stats.render_prometheus(&mut buf);
         let out = buf.finish();
@@ -933,39 +1002,44 @@ mod tests {
         assert!(out.contains("streamscope_proxy_overhead_seconds_bucket{le=\"0.000512\"} 1\n"));
         assert!(out.contains("streamscope_proxy_overhead_seconds_bucket{le=\"+Inf\"} 1\n"));
         assert!(out.contains("streamscope_proxy_overhead_seconds_count 1\n"));
-        let upstream = "streamscope_proxy_upstream_duration_seconds";
-        assert!(out.contains(&format!("{upstream}_bucket{{provider=\"open_ai\",le=\"0.05\"}} 0\n")), "{out}");
-        assert!(out.contains(&format!("{upstream}_bucket{{provider=\"open_ai\",le=\"0.1\"}} 1\n")), "{out}");
-        assert!(out.contains(&format!("{upstream}_count{{provider=\"open_ai\"}} 1\n")), "{out}");
-        // A provider that recorded nothing has no series.
-        assert!(!out.contains("provider=\"anthropic\""), "{out}");
         assert!(out
             .contains(&format!("streamscope_proxy_build_info{{version=\"{}\"}} 1\n", streamscope_core::VERSION)));
     }
 
     #[test]
-    fn render_emits_the_content_shipped_counters_cumulatively() {
+    fn the_content_shipped_counter_is_cumulative() {
         let stats = ProxyStats::new();
-        stats.record_content_shipped((2, 300));
-        stats.record_content_shipped((1, 50));
-        let mut buf = PromBuf::new();
-        stats.render_prometheus(&mut buf);
-        let text = buf.finish();
-        assert!(text.contains("# TYPE streamscope_proxy_content_bodies_shipped_total counter"), "{text}");
-        assert!(text.lines().any(|l| l == "streamscope_proxy_content_bodies_shipped_total 3"), "{text}");
+        stats.record_content_shipped(300);
+        stats.record_content_shipped(50);
+        let text = rendered(&stats);
         assert!(text.lines().any(|l| l == "streamscope_proxy_content_shipped_bytes_total 350"), "{text}");
     }
 
-    fn completion(stream: bool, status_code: u16, ttft_ms: u64, outcome: Option<CacheOutcome>) -> Completion {
+    fn call(operation: Operation, provider: &str, end: CallEnd, ms: u64) -> ProviderCall {
+        ProviderCall { operation, provider: ProviderLabel::of(provider), end, took: std::time::Duration::from_millis(ms) }
+    }
+
+    /// A streamed answer of 75 ms whose first piece came after 30.
+    fn completion(end: CallEnd, outcome: Option<CacheOutcome>) -> Completion {
+        let mut chunks = ChunkTimes::default();
+        chunks.counts[1] = 3;
+        chunks.sum_us = 45_000;
         Completion {
-            status_code,
-            stream,
-            ttft_ms,
-            tokens: [100, 20, 30, 0, 5],
+            tokens: [100, 20],
             cache_outcome: outcome,
             provider: ProviderLabel::of("anthropic"),
-            upstream_ms: 75,
-            forwarded: true,
+            calls: vec![call(Operation::Chat, "anthropic", end, 75)],
+            first_chunk: Some(std::time::Duration::from_millis(30)),
+            chunks,
+        }
+    }
+
+    const ANTHROPIC: &str = "gen_ai_operation_name=\"chat\",gen_ai_provider_name=\"anthropic\"";
+
+    #[track_caller]
+    fn assert_lines(text: &str, lines: &[String]) {
+        for line in lines {
+            assert!(text.lines().any(|l| l == line), "{line} missing:\n{text}");
         }
     }
 
@@ -976,47 +1050,89 @@ mod tests {
     }
 
     #[test]
-    fn a_completion_counts_its_tokens_its_first_token_and_its_cache_outcome() {
+    fn a_streamed_answer_counts_its_tokens_its_time_and_its_pieces() {
         let stats = ProxyStats::new();
-        stats.count_completion(&completion(true, 200, 300, Some(CacheOutcome::Miss)));
-        let text = rendered(&stats);
-        for line in [
-            "streamscope_proxy_tokens_total{provider=\"anthropic\",token_type=\"input\"} 100",
-            "streamscope_proxy_tokens_total{provider=\"anthropic\",token_type=\"output\"} 20",
-            "streamscope_proxy_tokens_total{provider=\"anthropic\",token_type=\"cache_read\"} 30",
-            "streamscope_proxy_tokens_total{provider=\"anthropic\",token_type=\"reasoning\"} 5",
-            "streamscope_proxy_cache_lookups_total{outcome=\"miss\"} 1",
-            "streamscope_proxy_time_to_first_token_seconds_bucket{provider=\"anthropic\",le=\"0.25\"} 0",
-            "streamscope_proxy_time_to_first_token_seconds_bucket{provider=\"anthropic\",le=\"0.5\"} 1",
-            "streamscope_proxy_time_to_first_token_seconds_count{provider=\"anthropic\"} 1",
-        ] {
-            assert!(text.lines().any(|l| l == line), "{line} missing:\n{text}");
-        }
-        // A token type the provider did not count has no series.
-        assert!(!text.contains("token_type=\"cache_write\""), "{text}");
+        stats.count_completion(&completion(CallEnd::Succeeded, Some(CacheOutcome::Miss)));
+        let inference = "gen_ai_client_inference";
+        assert_lines(
+            &rendered(&stats),
+            &[
+                format!("{inference}_usage_input_tokens_total{{{ANTHROPIC},gen_ai_token_modality=\"unknown\"}} 100"),
+                format!("{inference}_usage_output_tokens_total{{{ANTHROPIC},gen_ai_token_modality=\"unknown\"}} 20"),
+                // A success carries no error_type at all.
+                format!("{inference}_duration_seconds_bucket{{{ANTHROPIC},le=\"0.05\"}} 0"),
+                format!("{inference}_duration_seconds_bucket{{{ANTHROPIC},le=\"0.1\"}} 1"),
+                format!("{inference}_time_to_first_chunk_seconds_bucket{{{ANTHROPIC},le=\"0.025\"}} 0"),
+                format!("{inference}_time_to_first_chunk_seconds_bucket{{{ANTHROPIC},le=\"0.05\"}} 1"),
+                format!("{inference}_time_per_output_chunk_seconds_bucket{{{ANTHROPIC},le=\"0.01\"}} 0"),
+                format!("{inference}_time_per_output_chunk_seconds_count{{{ANTHROPIC}}} 3"),
+                format!("{inference}_time_per_output_chunk_seconds_sum{{{ANTHROPIC}}} 0.045"),
+                "streamscope_proxy_cache_lookups_total{outcome=\"miss\"} 1".to_string(),
+            ],
+        );
     }
 
+    /// A conversation that went back to the model after a search made two calls,
+    /// and its tokens are of both.
     #[test]
-    fn a_first_token_is_timed_only_for_a_successful_stream_a_provider_answered() {
+    fn every_call_of_a_conversation_is_timed() {
         let stats = ProxyStats::new();
-        stats.count_completion(&completion(false, 200, 300, None)); // not streamed
-        stats.count_completion(&completion(true, 502, 300, None)); // failed
-        stats.count_completion(&completion(true, 200, 0, None)); // no first token
-        stats.count_completion(&completion(true, 200, 300, Some(CacheOutcome::Hit))); // from the cache
-        let text = rendered(&stats);
-        assert!(!text.contains("streamscope_proxy_time_to_first_token_seconds_count"), "{text}");
-        // The three a provider answered count their tokens; the cache hit does not.
-        assert!(
-            text.lines().any(|l| l == "streamscope_proxy_tokens_total{provider=\"anthropic\",token_type=\"input\"} 300"),
-            "{text}"
+        let mut two = completion(CallEnd::Succeeded, None);
+        two.calls.push(call(Operation::Chat, "anthropic", CallEnd::of_status(529, false), 75));
+        stats.count_completion(&two);
+        assert_lines(
+            &rendered(&stats),
+            &[
+                format!("gen_ai_client_inference_duration_seconds_count{{{ANTHROPIC}}} 1"),
+                format!("gen_ai_client_inference_duration_seconds_count{{{ANTHROPIC},error_type=\"529\"}} 1"),
+                format!("gen_ai_client_inference_usage_input_tokens_total{{{ANTHROPIC},gen_ai_token_modality=\"unknown\"}} 100"),
+            ],
         );
-        assert!(text.lines().any(|l| l == "streamscope_proxy_cache_lookups_total{outcome=\"hit\"} 1"), "{text}");
-        // A first token past the last bound lands in the overflow bucket.
-        stats.count_completion(&completion(true, 200, 61_000, None));
+    }
+
+    /// Each end of a call has its own series, embeddings a metric of their
+    /// own, and a call not followed to its end none.
+    #[test]
+    fn a_call_is_timed_under_how_it_ended() {
+        let stats = ProxyStats::new();
+        let failed = |status| CallEnd::of_status(status, false);
+        stats.record_provider_call(&call(Operation::Chat, "openai", failed(429), 5));
+        stats.record_provider_call(&call(Operation::GenerateContent, "openai", failed(418), 5));
+        stats.record_provider_call(&call(Operation::Embeddings, "azure", CallEnd::Succeeded, 5));
+        stats.record_provider_call(&call(Operation::Chat, "openai", CallEnd::Unfinished, 5));
+        stats.record_provider_tokens(Operation::GenerateContent, ProviderLabel::of("openai"), [7, 0]);
         let text = rendered(&stats);
-        let ttft = "streamscope_proxy_time_to_first_token_seconds";
-        assert!(text.lines().any(|l| l == format!("{ttft}_bucket{{provider=\"anthropic\",le=\"60\"}} 0")), "{text}");
-        assert!(text.lines().any(|l| l == format!("{ttft}_count{{provider=\"anthropic\"}} 1")), "{text}");
+        let labels = |op: &str, provider: &str| format!("gen_ai_operation_name=\"{op}\",gen_ai_provider_name=\"{provider}\"");
+        assert_lines(
+            &text,
+            &[
+                format!("gen_ai_client_inference_duration_seconds_count{{{},error_type=\"429\"}} 1", labels("chat", "openai")),
+                format!(
+                    "gen_ai_client_inference_duration_seconds_count{{{},error_type=\"_OTHER\"}} 1",
+                    labels("generate_content", "openai")
+                ),
+                format!("gen_ai_client_embeddings_duration_seconds_count{{{}}} 1", labels("embeddings", "azure.ai.openai")),
+                format!(
+                    "gen_ai_client_inference_usage_input_tokens_total{{{},gen_ai_token_modality=\"unknown\"}} 7",
+                    labels("generate_content", "openai")
+                ),
+            ],
+        );
+        assert_eq!(text.lines().filter(|l| l.starts_with("gen_ai_client") && l.contains("_count{")).count(), 3, "{text}");
+        assert!(!text.contains("output_tokens_total{"), "a count of none has no series: {text}");
+    }
+
+    /// The pieces of an answer are timed only when it succeeded and streamed.
+    #[test]
+    fn a_failed_or_whole_answer_times_no_piece() {
+        let stats = ProxyStats::new();
+        stats.count_completion(&completion(CallEnd::Failed(CallError::OTHER), None));
+        stats.count_completion(&completion(CallEnd::Unfinished, None));
+        stats.count_completion(&Completion { first_chunk: None, ..completion(CallEnd::Succeeded, None) });
+        let text = rendered(&stats);
+        assert!(!text.contains("chunk_seconds_count"), "{text}");
+        assert_lines(&text, &[format!("gen_ai_client_inference_duration_seconds_count{{{ANTHROPIC},error_type=\"_OTHER\"}} 1")]);
+        assert_lines(&text, &[format!("gen_ai_client_inference_duration_seconds_count{{{ANTHROPIC}}} 1")]);
     }
 
     #[test]
@@ -1029,11 +1145,11 @@ mod tests {
             (CacheOutcome::Bypass, 4),
         ] {
             for _ in 0..n {
-                stats.count_completion(&completion(false, 200, 0, Some(outcome)));
+                stats.count_completion(&completion(CallEnd::Succeeded, Some(outcome)));
             }
         }
         // A request under no cache policy is no lookup.
-        stats.count_completion(&completion(false, 200, 0, None));
+        stats.count_completion(&completion(CallEnd::Succeeded, None));
         assert_eq!(stats.snapshot().cache_lookups, [1, 2, 3, 4]);
         assert_eq!(stats.snapshot().cache_lookups, [1, 2, 3, 4], "a second read sees the same totals");
     }
@@ -1162,11 +1278,11 @@ mod tests {
             text.lines().any(|l| l == "streamscope_proxy_request_duration_seconds_count{surface=\"mcp\"} 2"),
             "the channel is timed:\n{text}"
         );
-        let family = "streamscope_proxy_mcp_operation_duration_seconds";
+        let family = "mcp_server_operation_duration_seconds";
         for line in [
-            format!("{family}_bucket{{mcp_method=\"tools/call\",error_type=\"tool_error\",le=\"0.025\"}} 0"),
-            format!("{family}_bucket{{mcp_method=\"tools/call\",error_type=\"tool_error\",le=\"0.05\"}} 1"),
-            format!("{family}_count{{mcp_method=\"tools/list\",error_type=\"none\"}} 1"),
+            format!("{family}_bucket{{mcp_method_name=\"tools/call\",error_type=\"tool_error\",le=\"0.025\"}} 0"),
+            format!("{family}_bucket{{mcp_method_name=\"tools/call\",error_type=\"tool_error\",le=\"0.05\"}} 1"),
+            format!("{family}_count{{mcp_method_name=\"tools/list\"}} 1"),
         ] {
             assert!(text.lines().any(|l| l == line), "{line} missing:\n{text}");
         }
@@ -1194,30 +1310,23 @@ mod tests {
     }
 
     /// A cache hit asked no provider and an analyzed exchange was forwarded by
-    /// another gateway: neither is timed as this gateway's upstream call, and
-    /// the analyzed one's tokens are still the provider's.
+    /// another gateway: neither is timed, and the analyzed one's tokens are
+    /// still the provider's.
     #[test]
-    fn only_a_forwarded_uncached_answer_is_timed_as_the_upstreams() {
+    fn only_a_call_this_gateway_made_is_timed() {
         let stats = ProxyStats::new();
-        stats.count_completion(&completion(true, 200, 300, Some(CacheOutcome::Hit)));
-        stats.count_completion(&Completion { forwarded: false, ..completion(true, 200, 300, None) });
+        stats.count_completion(&completion(CallEnd::Succeeded, Some(CacheOutcome::Hit)));
+        assert!(!rendered(&stats).contains("gen_ai_token_modality"), "a hit's tokens are not a provider's");
+        stats.count_completion(&Completion { calls: Vec::new(), first_chunk: None, ..completion(CallEnd::Succeeded, None) });
         let text = rendered(&stats);
-        assert!(!text.contains("streamscope_proxy_upstream_duration_seconds_count"), "{text}");
-        assert!(!text.contains("streamscope_proxy_time_to_first_token_seconds_count"), "{text}");
-        assert!(
-            text.lines().any(|l| l == "streamscope_proxy_tokens_total{provider=\"anthropic\",token_type=\"input\"} 100"),
-            "{text}"
+        assert!(!text.contains("gen_ai_client_inference_duration_seconds_count"), "{text}");
+        assert!(!text.contains("chunk_seconds_count"), "{text}");
+        assert_lines(
+            &text,
+            &[format!("gen_ai_client_inference_usage_input_tokens_total{{{ANTHROPIC},gen_ai_token_modality=\"unknown\"}} 100")],
         );
-        // The positive control: a forwarded answer a provider gave is timed.
-        stats.count_completion(&completion(true, 200, 300, None));
-        let text = rendered(&stats);
-        assert!(
-            text.lines().any(|l| l == "streamscope_proxy_upstream_duration_seconds_count{provider=\"anthropic\"} 1"),
-            "{text}"
-        );
-        assert!(
-            text.lines().any(|l| l == "streamscope_proxy_time_to_first_token_seconds_count{provider=\"anthropic\"} 1"),
-            "{text}"
-        );
+        // The positive control.
+        stats.count_completion(&completion(CallEnd::Succeeded, None));
+        assert_lines(&rendered(&stats), &[format!("gen_ai_client_inference_duration_seconds_count{{{ANTHROPIC}}} 1")]);
     }
 }

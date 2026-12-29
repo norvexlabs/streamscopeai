@@ -12,6 +12,8 @@
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import { hourChoices, REQUIREMENTS, type Requirement } from '#lib/sandboxRequirement.js';
   import type { components } from '#lib/generated/api-types.js';
+  import RichText from '#lib/components/RichText.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   type Settings = components['schemas']['SandboxSettings'];
   type Patch = components['schemas']['SandboxSettingsPatch'];
@@ -60,22 +62,21 @@
     <div class="flex items-start gap-3 min-w-0">
       <IconTile name="sandbox" />
       <div class="min-w-0">
-        <p class="font-medium text-(--text-primary)">Ask for the sandbox</p>
+        <p class="font-medium text-(--text-primary)">{m.sandbox_req_title()}</p>
         <p class="text-xs text-(--text-secondary) mt-0.5">{explained}</p>
       </div>
     </div>
-    <SegmentedControl label="Ask for the sandbox" bind:value={mode} options={REQUIREMENTS} onchange={pick} />
+    <SegmentedControl label={m.sandbox_req_title()} bind:value={mode} options={REQUIREMENTS} onchange={pick} />
   </div>
   {#if settings.requirement !== 'off'}
     <p class="text-xs text-(--text-secondary)">
-      Developers run <code>ssai sync</code> once so that their tools use each run's own key. A guard against mistakes, not
-      against the owner of the machine: <code>ssai</code> states the sandbox, and nothing proves it.
+      <RichText text={m.sandbox_req_intro()} codeClass="" />
     </p>
     <div class="grid sm:grid-cols-2 gap-4">
       <label class="block">
-        <span class="text-xs text-(--text-primary)">A run lasts at most</span>
+        <span class="text-xs text-(--text-primary)">{m.sandbox_req_run_hours()}</span>
         <span class="block text-xs text-(--text-secondary) mb-1.5">
-          For tools that read their key once, at start. Others renew it by themselves.
+          {m.sandbox_req_run_hours_help()}
         </span>
         <SelectInput
           bind:value={runHours}
@@ -88,9 +89,9 @@
         </SelectInput>
       </label>
       <label class="block">
-        <span class="text-xs text-(--text-primary)">Ask developers to sign in again after</span>
+        <span class="text-xs text-(--text-primary)">{m.sandbox_req_sign_in_hours()}</span>
         <span class="block text-xs text-(--text-secondary) mb-1.5">
-          <code>ssai run</code> opens the sign-in page when the last sign-in is older.
+          <RichText text={m.sandbox_req_sign_in_hours_help()} codeClass="" />
         </span>
         <SelectInput
           bind:value={signInHours}
@@ -108,9 +109,9 @@
 
 <ConfirmDialog
   open={confirming}
-  title="Refuse requests from outside the sandbox"
-  message="In the workspaces on this profile, the gateway refuses a person's request unless it comes from ssai run in a sandbox, and any app that sends each person's own sign-in. Observe first: in the Audit Log, open Badges and click Sandbox twice. When no request of a person is in the list any more, nobody is cut off."
-  confirmLabel="Enforce"
+  title={m.sandbox_req_confirm_title()}
+  message={m.sandbox_req_confirm_body()}
+  confirmLabel={m.sandbox_req_enforce()}
   destructive
   onconfirm={() => {
     confirming = false;

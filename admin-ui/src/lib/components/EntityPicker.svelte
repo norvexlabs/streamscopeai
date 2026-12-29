@@ -18,14 +18,15 @@
 
 <script lang="ts">
   import Icon from '#lib/components/Icon.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   let {
     search,
     value = $bindable(null),
-    placeholder = 'Search…',
+    placeholder = m.picker_search(),
     label,
     disabled = false,
-    emptyText = 'No matches',
+    emptyText = m.picker_no_matches(),
     onselect,
   }: {
     /** Async search — returns matching items for the typed query. */
@@ -150,7 +151,8 @@
         type="button"
         onclick={clear}
         class="absolute right-2.5 top-1/2 -translate-y-1/2 text-(--text-secondary) hover:text-(--text-primary) transition-colors"
-        title="Clear"
+        title={m.common_clear()}
+        aria-label={m.common_clear()}
       >
         <Icon name="close" size="sm" tone="neutral" />
       </button>
@@ -164,7 +166,7 @@
       class="absolute z-30 mt-1 w-full max-h-64 overflow-auto rounded-lg border border-(--border) bg-(--bg-card) shadow-(--shadow-pop) py-1"
     >
       {#if loading}
-        <li class="px-3 py-2 text-xs text-(--text-secondary)">Searching…</li>
+        <li class="px-3 py-2 text-xs text-(--text-secondary)">{m.picker_searching()}</li>
       {:else if results.length === 0}
         <li class="px-3 py-2 text-xs text-(--text-secondary)">{emptyText}</li>
       {:else}

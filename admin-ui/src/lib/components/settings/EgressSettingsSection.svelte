@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
+  import RichText from '#lib/components/RichText.svelte';
   import SaveBar from '#lib/components/forms/SaveBar.svelte';
   import StoredForm from '#lib/components/forms/StoredForm.svelte';
   import { useDraft } from '#lib/draft.svelte.js';
@@ -12,15 +14,15 @@
   type Surface = Extract<keyof Egress, string>;
 
   const SURFACES: { id: Surface; label: string; hint: string }[] = [
-    { id: 'llm', label: 'LLM providers', hint: 'Gateway requests to a provider, liveness checks, model discovery, replica endpoints.' },
-    { id: 'mcp', label: 'MCP servers', hint: 'Upstream MCP servers and their OAuth endpoints.' },
-    { id: 'a2a', label: 'A2A agents', hint: 'Upstream agents and their agent cards.' },
-    { id: 'oidc', label: 'Identity providers', hint: 'OpenID Connect issuers: discovery, signing keys, token exchange.' },
-    { id: 'extensions', label: 'Extensions', hint: 'The web search backend and the guardrail classifier an organisation sets.' },
-    { id: 'export', label: 'Session export', hint: 'The destinations an organisation sends its sessions to (Phoenix, an OpenTelemetry Collector).' },
-    { id: 'upstream_token', label: 'Upstream token endpoints', hint: 'Token endpoints a minting provider exchanges its stored credential at.' },
-    { id: 'web', label: 'Web fetch', hint: 'URLs the built-in web tool fetches — chosen by end users and models.' },
-    { id: 'cimd', label: 'Client metadata documents', hint: 'OAuth client metadata URLs a client advertises — reachable without signing in.' },
+    { id: 'llm', label: m.settings_egress_llm(), hint: m.settings_egress_llm_hint() },
+    { id: 'mcp', label: m.settings_egress_mcp(), hint: m.settings_egress_mcp_hint() },
+    { id: 'a2a', label: m.settings_egress_a2a(), hint: m.settings_egress_a2a_hint() },
+    { id: 'oidc', label: m.settings_egress_oidc(), hint: m.settings_egress_oidc_hint() },
+    { id: 'extensions', label: m.settings_egress_extensions(), hint: m.settings_egress_extensions_hint() },
+    { id: 'export', label: m.settings_egress_export(), hint: m.settings_egress_export_hint() },
+    { id: 'upstream_token', label: m.settings_egress_token(), hint: m.settings_egress_token_hint() },
+    { id: 'web', label: m.settings_egress_web(), hint: m.settings_egress_web_hint() },
+    { id: 'cimd', label: m.settings_egress_cimd(), hint: m.settings_egress_cimd_hint() },
   ];
 
   let loading = $state(true);
@@ -58,10 +60,10 @@
     for (const id of Object.keys(draft.changes()) as Surface[]) body[id] = toList(sent[id]);
     const { data, error } = await adminApi.PATCH('/api/v1/admin/global/egress', { body });
     if (error) {
-      toast.error('Failed to save the egress lists', { body: extractError(error), code: extractErrorCode(error) ?? undefined });
+      toast.error(m.settings_egress_save_failed(), { body: extractError(error), code: extractErrorCode(error) ?? undefined });
     } else if (data) {
       draft.savedChanges(sent, toText(data));
-      toast.success('Egress lists saved — gateways apply them within seconds, no restart.');
+      toast.success(m.settings_egress_saved());
     }
     saving = false;
   }
@@ -69,13 +71,9 @@
 
 <div class="space-y-6">
   <div class="p-4 rounded-lg bg-(--info-bg) border border-(--info-border) text-(--info-text) text-sm">
-    <p class="font-semibold mb-1">Internal egress</p>
+    <p class="font-semibold mb-1">{m.settings_egress_title()}</p>
     <p>
-      Which private-network destinations each kind of outbound call may reach. Public addresses are
-      always reachable and the cloud metadata endpoint never is. One entry per line:
-      <span class="font-mono">*</span> (every private address), an IP address, a CIDR prefix
-      (<span class="font-mono">10.0.0.0/8</span>) or a host name (that exact name). An empty list
-      reaches no private address. Changes apply to every gateway without a restart.
+      <RichText text={m.settings_egress_intro()} />
     </p>
   </div>
 
@@ -91,7 +89,7 @@
             bind:value={draft.value[s.id]}
             rows="4"
             spellcheck="false"
-            placeholder="No private address"
+            placeholder={m.settings_egress_none()}
             class="w-full px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-xs font-mono focus:outline-hidden focus:border-(--accent) transition-colors resize-y"
           ></textarea>
         </div>

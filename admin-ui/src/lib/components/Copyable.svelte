@@ -41,7 +41,7 @@
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => (copied = false), 1500);
     } catch {
-      toast.error('Could not copy', { body: 'Clipboard access denied.' });
+      toast.error(m.copy_failed(), { body: m.copy_failed_body() });
     }
   }
 </script>
@@ -52,7 +52,7 @@
   <span class={mono ? 'font-mono' : ''}>{label ?? value}</span>
   <button
     onclick={copy}
-    aria-label={`Copy ${value}`}
+    aria-label={m.copy_value({ value })}
     class="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-(--text-tertiary) hover:text-(--text-primary) transition-opacity shrink-0"
   >
     {#if copied}

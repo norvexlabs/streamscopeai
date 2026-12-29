@@ -10,6 +10,8 @@
   import NumberInput from '#lib/components/forms/NumberInput.svelte';
   import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
   import type { components } from '#lib/generated/api-types.js';
+  import RichText from '#lib/components/RichText.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   type DefaultImage = components['schemas']['DefaultImage'];
 
@@ -40,28 +42,26 @@
 
 <div class="rounded-lg border border-(--border) bg-(--bg-card) p-5 space-y-4" data-testid="client-access-default-image">
   <div>
-    <h3 class="text-sm font-semibold text-(--text-primary)">Default container image</h3>
+    <h3 class="text-sm font-semibold text-(--text-primary)">{m.default_image_title()}</h3>
     <p class="text-xs text-(--text-secondary)">
-      What <code>ssai run --sandbox docker</code> uses in a project without its own
-      <code>.streamscopeai/sandbox.json</code>; a project's file replaces all of it. The sandbox adds the agent to the
-      image itself. Without a default, such a project is refused and names the file to write.
+      <RichText text={m.default_image_intro()} codeClass="" />
     </p>
   </div>
   <div class="grid grid-cols-1 sm:grid-cols-4 gap-3">
-    <FormField label="Image" for="default-image-ref" class="sm:col-span-2" help="A registry reference, e.g. mcr.microsoft.com/devcontainers/base:ubuntu">
+    <FormField label={m.default_image_image()} for="default-image-ref" class="sm:col-span-2" help={m.default_image_image_help()}>
       <TextInput id="default-image-ref" mono bind:value={image} placeholder="mcr.microsoft.com/devcontainers/base:ubuntu" {disabled} data-testid="default-image-ref" />
     </FormField>
-    <FormField label="Memory" for="default-image-memory" help="e.g. 8g; empty: no limit">
+    <FormField label={m.default_image_memory()} for="default-image-memory" help={m.default_image_memory_help()}>
       <TextInput id="default-image-memory" mono bind:value={memory} placeholder="8g" {disabled} data-testid="default-image-memory" />
     </FormField>
-    <FormField label="CPUs" for="default-image-cpus" help="Empty: no limit">
+    <FormField label={m.default_image_cpus()} for="default-image-cpus" help={m.default_image_cpus_help()}>
       <NumberInput id="default-image-cpus" bind:value={cpus} min="0.1" max="1024" step="0.5" {disabled} data-testid="default-image-cpus" />
     </FormField>
   </div>
   <div class="-mx-5 px-5 pt-4 border-t border-(--border)">
     <ToggleSetting
-      label="Docker engine inside"
-      description="Run a Docker engine in the container, so the agent can build and run containers. The container then runs privileged, inside the developer's rootless Podman."
+      label={m.default_image_engine()}
+      description={m.default_image_engine_desc()}
       value={docker}
       {disabled}
       onValueChange={(v: boolean) => (docker = v)}
@@ -74,13 +74,13 @@
         {disabled}
         data-testid="default-image-remove"
         class="px-3 py-1.5 text-xs border border-(--border) text-(--text-secondary) hover:text-(--text-primary) rounded-lg transition-colors disabled:opacity-50"
-      >Remove the default</button>
+      >{m.default_image_remove()}</button>
     {/if}
     <button
       onclick={() => onsave(draft)}
       disabled={disabled || !changed || draft.image === ''}
       data-testid="default-image-save"
       class="px-3 py-1.5 text-xs rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) transition-colors disabled:opacity-50"
-    >Save</button>
+    >{m.common_save()}</button>
   </div>
 </div>

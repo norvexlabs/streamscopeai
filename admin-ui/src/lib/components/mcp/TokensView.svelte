@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import FormError from '#lib/components/forms/FormError.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import { adminApi } from '#lib/api-client.js';
@@ -10,7 +11,8 @@
   let slug = $derived(page.params.slug ?? '');
   import { toast } from '#lib/toast.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
-  import { formatTimeAgo } from '#lib/formatters.js';
+  import { formatNumber, formatTimeAgo } from '#lib/formatters.js';
+  import RichText from '#lib/components/RichText.svelte';
   import { UrlFilters } from '#lib/hooks.svelte.js';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
@@ -113,7 +115,7 @@
       { params: { path: { jti: token.jti } } },
     );
     if (err) {
-      toast.error('Failed to revoke token', {
+      toast.error(m.mcp_token_revoke_failed(), {
         body: extractError(err),
         code: extractErrorCode(err) ?? undefined,
       });
@@ -123,13 +125,13 @@
   }
 
   function tokenStatusLabel(token: IssuedTokenRow): { kind: 'active' | 'revoked' | 'expired'; label: string } {
-    if (token.revoked_at) return { kind: 'revoked', label: 'revoked' };
-    if (new Date(token.expires_at).getTime() <= Date.now()) return { kind: 'expired', label: 'expired' };
+    if (token.revoked_at) return { kind: 'revoked', label: m.mcp_token_revoked() };
+    if (new Date(token.expires_at).getTime() <= Date.now()) return { kind: 'expired', label: m.mcp_token_expired() };
     const left = new Date(token.expires_at).getTime() - Date.now();
     const hours = left / 3_600_000;
-    if (hours >= 24) return { kind: 'active', label: `${Math.round(hours / 24)}d left` };
-    if (hours >= 1) return { kind: 'active', label: `${Math.round(hours)}h left` };
-    return { kind: 'active', label: `${Math.round(left / 60_000)}m left` };
+    if (hours >= 24) return { kind: 'active', label: m.mcp_token_days_left({ count: Math.round(hours / 24) }) };
+    if (hours >= 1) return { kind: 'active', label: m.mcp_token_hours_left({ count: Math.round(hours) }) };
+    return { kind: 'active', label: m.mcp_token_minutes_left({ count: Math.round(left / 60_000) }) };
   }
 
   function audienceForVs(vsId: string): string {
@@ -142,9 +144,9 @@
   <div class="flex items-center justify-between text-sm text-(--text-secondary)">
     {#if response}
       <p>
-        <span class="font-mono text-(--text-primary)">{response.total_breakdown.issued}</span> issued ·
-        <span class="font-mono text-(--success)">{response.total_breakdown.active}</span> active ·
-        <span class="font-mono">{response.total_breakdown.revoked + response.total_breakdown.expired}</span> revoked-or-expired
+        <RichText text={m.mcp_tokens_issued({ count: formatNumber(response.total_breakdown.issued) })} strongClass="font-mono font-normal text-(--text-primary)" /> ·
+        <RichText text={m.mcp_tokens_live({ count: formatNumber(response.total_breakdown.active) })} strongClass="font-mono font-normal text-(--success)" /> ·
+        <RichText text={m.mcp_tokens_ended({ count: formatNumber(response.total_breakdown.revoked + response.total_breakdown.expired) })} strongClass="font-mono font-normal" />
       </p>
     {:else}
       <div class="w-64"><Skeleton variant="text" count={1} /></div>
@@ -156,34 +158,34 @@
     <div class="flex flex-wrap gap-3 items-center">
       <input
         bind:value={filters.values.q}
-        placeholder="Filter by jti or scope…"
-        aria-label="Filter by jti or scope"
+        placeholder={m.mcp_tokens_filter_placeholder()}
+        aria-label={m.mcp_tokens_filter()}
         class="flex-1 min-w-50 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary)"
       />
       <SelectInput bind:value={filters.values.client_id} fluid={false}>
-        <option value="">All clients</option>
+        <option value="">{m.mcp_tokens_all_clients()}</option>
         {#each oauthClients as c}
           <option value={c.client_id}>{c.name}</option>
         {/each}
       </SelectInput>
       <SelectInput bind:value={filters.values.virtual_server_id} fluid={false}>
-        <option value="">All endpoints</option>
+        <option value="">{m.mcp_tokens_all_endpoints()}</option>
         {#each virtualServers as vs}
           <option value={vs.id}>{vs.slug}</option>
         {/each}
       </SelectInput>
       <SelectInput bind:value={filters.values.status} fluid={false}>
-        <option value="active">Active</option>
-        <option value="revoked">Revoked</option>
-        <option value="expired">Expired</option>
-        <option value="all">All</option>
+        <option value="active">{m.mcp_tokens_status_active()}</option>
+        <option value="revoked">{m.mcp_tokens_status_revoked()}</option>
+        <option value="expired">{m.mcp_tokens_status_expired()}</option>
+        <option value="all">{m.common_all()}</option>
       </SelectInput>
     </div>
     {#if filters.values.audience}
       <div class="mt-2 text-xs">
         <span class="inline-flex items-center gap-1 px-2 py-1 rounded-sm bg-(--bg-primary) text-(--text-secondary)">
-          audience: <span class="font-mono">{filters.values.audience}</span>
-          <button class="text-(--text-secondary) hover:text-(--error)" onclick={() => (filters.values.audience = '')}>×</button>
+          {m.mcp_tokens_audience()} <span class="font-mono">{filters.values.audience}</span>
+          <button class="text-(--text-secondary) hover:text-(--error)" aria-label={m.mcp_tokens_audience_clear()} onclick={() => (filters.values.audience = '')}>×</button>
         </span>
       </div>
     {/if}
@@ -197,19 +199,19 @@
     {#if loading && !response}
       <div class="px-5 py-4"><Skeleton count={6} /></div>
     {:else if response && response.items.length === 0}
-      <div class="px-5 py-12 text-center text-sm text-(--text-secondary)">No tokens match these filters</div>
+      <div class="px-5 py-12 text-center text-sm text-(--text-secondary)">{m.mcp_tokens_none()}</div>
     {:else if response}
       <table class="w-full text-sm">
         <thead>
           <tr class="border-b border-(--border) bg-(--bg-primary)">
             <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">JTI</th>
-            <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Client</th>
-            <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Endpoint</th>
-            <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">User</th>
-            <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Scope</th>
-            <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Issued</th>
-            <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Status</th>
-            <th class="px-5 py-3 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Actions</th>
+            <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.activity_col_client()}</th>
+            <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.mcp_endpoint()}</th>
+            <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_user()}</th>
+            <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.mcp_token_scope()}</th>
+            <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.mcp_token_issued()}</th>
+            <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_status()}</th>
+            <th class="px-5 py-3 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_actions()}</th>
           </tr>
         </thead>
         <tbody>
@@ -237,12 +239,12 @@
                 <a
                   href={thref(slug, auditHref({ kind: 'mcp', jti: token.jti }))}
                   class="text-xs text-(--accent) hover:text-(--accent-hover) mr-3"
-                >Audit</a>
+                >{m.browse_audit_title()}</a>
                 {#if !token.revoked_at}
                   <button
                     onclick={() => (pendingRevoke = token)}
                     class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm"
-                  >Revoke</button>
+                  >{m.common_revoke()}</button>
                 {/if}
               </td>
             </tr>
@@ -252,16 +254,20 @@
 
       <!-- Pagination -->
       <div class="flex items-center justify-between px-5 py-3 border-t border-(--border) text-xs text-(--text-secondary)">
-        <span>Showing {offset + 1}–{offset + response.items.length} of {totalForStatus(response.total_breakdown, (filters.values.status || 'active') as StatusFilter)}</span>
+        <span>{m.mcp_tokens_showing({
+            from: formatNumber(offset + 1),
+            to: formatNumber(offset + response.items.length),
+            total: formatNumber(totalForStatus(response.total_breakdown, (filters.values.status || 'active') as StatusFilter)),
+          })}</span>
         <div class="flex items-center gap-2">
           <button
             disabled={offset === 0}
             onclick={() => (offset = Math.max(0, offset - limit))}
-            class="px-2 py-1 rounded-sm hover:bg-(--bg-elevated) disabled:opacity-30">Prev</button>
+            class="px-2 py-1 rounded-sm hover:bg-(--bg-elevated) disabled:opacity-30">{m.mcp_tokens_prev()}</button>
           <button
             disabled={!response.has_more}
             onclick={() => (offset = offset + limit)}
-            class="px-2 py-1 rounded-sm hover:bg-(--bg-elevated) disabled:opacity-30">Next</button>
+            class="px-2 py-1 rounded-sm hover:bg-(--bg-elevated) disabled:opacity-30">{m.pagination_next()}</button>
         </div>
       </div>
     {/if}
@@ -270,9 +276,9 @@
 
 <ConfirmDialog
   open={pendingRevoke !== null}
-  title="Revoke token"
-  message={pendingRevoke ? `Revoke token ${pendingRevoke.jti.toString().slice(0, 8)}…? The user will be disconnected mid-session and cannot reconnect with this token.` : ''}
-  confirmLabel="Revoke"
+  title={m.mcp_token_revoke_title()}
+  message={pendingRevoke ? m.mcp_token_revoke_body({ id: `${pendingRevoke.jti.toString().slice(0, 8)}…` }) : ''}
+  confirmLabel={m.common_revoke()}
   destructive
   onconfirm={confirmRevoke}
   oncancel={() => (pendingRevoke = null)}

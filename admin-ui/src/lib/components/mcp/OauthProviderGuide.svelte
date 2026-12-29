@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import { adminApi } from '#lib/api-client.js';
   import Copyable from '#lib/components/Copyable.svelte';
   import Icon from '#lib/components/Icon.svelte';
@@ -80,7 +82,7 @@
       class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left">
       <span class="flex items-center gap-1.5 text-sm font-medium text-(--text-primary)">
         <Icon name="book" size="sm" tone="info" />
-        How to create the OAuth app{detected ? ` on ${detected.label}` : ''}
+        {detected ? m.mcp_guide_title_on({ provider: detected.label }) : m.mcp_guide_title()}
       </span>
       <Icon name={open ? 'chevronUp' : 'chevronDown'} size="sm" tone="neutral" />
     </button>
@@ -90,14 +92,13 @@
         <div class="flex flex-wrap items-center justify-between gap-2">
           <p class="text-xs text-(--text-secondary)">
             {#if recipe.supports_dcr}
-              Try <strong>Register client automatically</strong> above first; if it fails,
-              register the app by hand with the values below.
+              <RichText text={m.mcp_guide_dcr()} />
             {:else}
-              {recipe.label} needs a hand-registered app. Use the values below.
+              {m.mcp_guide_by_hand({ provider: recipe.label })}
             {/if}
           </p>
           <label class="flex items-center gap-1.5 text-xs text-(--text-secondary)">
-            Provider
+            {m.common_provider()}
             <SelectInput
               fluid={false}
               value={selectValue}
@@ -105,7 +106,7 @@
                 const v = (e.currentTarget as HTMLSelectElement).value;
                 override = v === 'auto' ? null : v;
               }}>
-              <option value="auto">Auto{detected ? ` — ${detected.label}` : ''}</option>
+              <option value="auto">{m.common_auto()}{detected ? ` — ${detected.label}` : ''}</option>
               {#each recipes as r (r.id)}
                 <option value={r.id}>{r.label}</option>
               {/each}
@@ -119,7 +120,7 @@
             target="_blank"
             rel="noopener noreferrer"
             class="inline-flex items-center gap-1.5 rounded-lg border border-(--border) px-3 py-1.5 text-sm text-(--text-primary) transition-colors hover:bg-(--bg-elevated)">
-            Open {recipe.label} console
+            {m.mcp_guide_open_console({ provider: recipe.label })}
             <Icon name="externalLink" size="sm" tone="neutral" />
           </a>
         {/if}
@@ -135,7 +136,7 @@
                     <Copyable value={redirectUri} block />
                   {:else}
                     <span class="italic text-(--text-secondary) break-normal">
-                      Set your tenant’s public URLs (Settings → Defaults) to see this value.
+                      {m.mcp_guide_urls_missing()}
                     </span>
                   {/if}
                 {:else if field.value.kind === 'homepage'}
@@ -143,7 +144,7 @@
                     <Copyable value={homepageValue} block />
                   {:else}
                     <span class="italic text-(--text-secondary) break-normal">
-                      Set your tenant’s public URL (Settings → Defaults).
+                      {m.mcp_guide_url_missing()}
                     </span>
                   {/if}
                 {:else if field.value.kind === 'literal'}
@@ -167,14 +168,14 @@
 
         {#if recipe.suggested_scopes && recipe.suggested_scopes.length > 0}
           <div class="flex flex-wrap items-center gap-2 text-xs">
-            <span class="text-(--text-secondary)">Suggested scopes:</span>
+            <span class="text-(--text-secondary)">{m.mcp_guide_scopes()}</span>
             <code class="text-(--text-primary)">{recipe.suggested_scopes.join(', ')}</code>
             {#if onfillScopes}
               <button
                 type="button"
                 onclick={() => onfillScopes?.(recipe?.suggested_scopes ?? [])}
                 class="rounded-sm border border-(--border) px-2 py-0.5 text-(--text-secondary) transition-colors hover:bg-(--bg-elevated) hover:text-(--text-primary)">
-                Use these
+                {m.mcp_guide_use()}
               </button>
             {/if}
           </div>

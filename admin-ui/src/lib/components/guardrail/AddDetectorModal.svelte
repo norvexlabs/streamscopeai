@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   /** The detectors that can read a text of the profile and do not yet. */
   import { page } from '$app/state';
   import { KIND_NAME, type Addable } from '#lib/guardrailPolicy.js';
@@ -16,9 +18,9 @@
   let { text, detectors, onclose, onadd }: Props = $props();
 </script>
 
-<Modal open title={`Add a detector to “${text}”`} maxWidth="max-w-md" autoFocus="container" {onclose}>
+<Modal open title={m.guardrail_add_title({ text })} maxWidth="max-w-md" autoFocus="container" {onclose}>
   {#if detectors.length === 0}
-    <p class="text-sm text-(--text-secondary)">Every detector that can read this text is already here.</p>
+    <p class="text-sm text-(--text-secondary)">{m.guardrail_add_none()}</p>
   {:else}
     <ul class="space-y-2">
       {#each detectors as d (d.kind)}
@@ -36,7 +38,6 @@
     </ul>
   {/if}
   <p class="mt-4 text-xs text-(--text-secondary)">
-    It starts in Observe. To make another detector, open
-    <a href={thref(page.params.slug ?? '', '/guardrail?tab=definitions')} class="text-(--accent) hover:underline">Definitions</a>.
+    <RichText text={m.guardrail_add_note()} links={{ definitions: thref(page.params.slug ?? '', '/guardrail?tab=definitions') }} />
   </p>
 </Modal>

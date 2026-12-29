@@ -481,12 +481,17 @@ pub async fn refresh_tenant(pool: &Db, tenant: TenantId) -> Result<usize, Refres
 /// one tenant connection at a time, released before any fetch), each provider
 /// read once, [`REFRESH_CONCURRENCY`] providers at a time. A failure is logged and
 /// recorded per organisation; it never stops the others.
-pub async fn refresh_all(pool: &Db) -> Result<(), sqlx::Error> {
+///
+/// Whether every organisation could be read and written: a provider that did
+/// not answer is shown on the Apps page and is no failure of the refresh.
+pub async fn refresh_all(pool: &Db) -> Result<bool, sqlx::Error> {
     use futures::StreamExt as _;
 
     type Round = BTreeMap<String, Vec<(TenantId, Target)>>;
     let round: std::sync::Arc<std::sync::Mutex<Round>> = Default::default();
-    crate::db::tenant::for_each_tenant(pool, |mut db| {
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let failed = &failed;
+    let unread = crate::db::tenant::for_each_tenant(pool, |mut db| {
         let round = round.clone();
         async move {
             let tenant = db.tenant_id();
@@ -504,7 +509,7 @@ pub async fn refresh_all(pool: &Db) -> Result<(), sqlx::Error> {
                 }
                 // Shown on the Apps page; there is nothing to read.
                 Err(RefreshError::NoProvider(_) | RefreshError::Fetch(..)) => {}
-                Err(RefreshError::Db(e)) => tracing::error!(tenant_id = %tenant, "app keys: read the sign-in: {e}"),
+                Err(RefreshError::Db(e)) => anyhow::bail!("app keys: read the sign-in: {e}"),
             }
             Ok(())
         }
@@ -519,14 +524,17 @@ pub async fn refresh_all(pool: &Db) -> Result<(), sqlx::Error> {
                 match apply(pool, tenant, &target, fetched.clone()).await {
                     Ok(_) | Err(RefreshError::NoProvider(_)) => {}
                     Err(RefreshError::Fetch(_, e)) => tracing::warn!(tenant_id = %tenant, "app keys: {e}"),
-                    Err(RefreshError::Db(e)) => tracing::error!(tenant_id = %tenant, "app keys: {e}"),
+                    Err(RefreshError::Db(e)) => {
+                        tracing::error!(tenant_id = %tenant, "app keys: {e}");
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }
         })
         .buffer_unordered(REFRESH_CONCURRENCY)
         .collect::<()>()
         .await;
-    Ok(())
+    Ok(unread == 0 && !failed.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[cfg(test)]

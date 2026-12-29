@@ -426,7 +426,7 @@ pub(super) async fn insert_key(
     .await
     .map_err(|e| {
         tracing::error!("mint automation key: {e}");
-        ApiError::internal("failed to mint key")
+        ApiError::internal("failed to create key")
     })?;
     Ok(made)
 }

@@ -21,8 +21,8 @@
     emptyDraft,
     fixLink,
     patchBody,
+    problemText,
     saveErrorTitle,
-    sentence,
     whoLabel,
     type AppDraft,
     type OidcApp,
@@ -41,6 +41,7 @@
   import StatusChip from '#lib/components/StatusChip.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   type Readiness = components['schemas']['OidcAppsReadiness'];
   type ServiceAccount = components['schemas']['ServiceAccountListItem'];
@@ -80,16 +81,16 @@
       loadError = '';
     } catch (e: unknown) {
       if (gen !== loadGen) return;
-      loadError = e instanceof Error ? e.message : 'Failed to load the apps';
+      loadError = e instanceof Error ? e.message : m.apps_err_load();
     }
     loading = false;
   }
 
   // Keys are read when an app is saved; everything else must be fixed first, but the
   // address setting, which keeps back only an app each person uses.
-  const missing = $derived((readiness?.missing ?? []).filter((m) => m.problem !== 'keys_not_read'));
-  const blocked = $derived(missing.some((m) => m.problem !== 'account_claim_unvouched'));
-  const noPeople = $derived(missing.find((m) => m.problem === 'account_claim_unvouched')?.message ?? null);
+  const missing = $derived((readiness?.missing ?? []).filter((gap) => gap.problem !== 'keys_not_read'));
+  const blocked = $derived(missing.some((gap) => gap.problem !== 'account_claim_unvouched'));
+  const noPeople = $derived(missing.some((gap) => gap.problem === 'account_claim_unvouched') ? problemText('account_claim_unvouched') : null);
   const provider = $derived(readiness?.provider_kind ?? null);
   const accountEmail = (id: string | null | undefined) => (id && accounts.find((a) => a.id === id)?.email) || null;
 
@@ -129,12 +130,12 @@
       : await adminApi.POST('/api/v1/admin/oidc-apps', { body: createBody(draft) });
     saving = false;
     if (res.error) {
-      saveError = `${saveErrorTitle(extractErrorCode(res.error))}: ${extractError(res.error)}`;
+      saveError = m.apps_save_error({ title: saveErrorTitle(extractErrorCode(res.error)), detail: extractError(res.error) });
       return;
     }
     form.markClean();
     formOpen = false;
-    toast.success(target ? 'App saved' : 'App added');
+    toast.success(target ? m.apps_saved() : m.apps_added());
     await load();
     // A new app is useless until it is set up: show how at once.
     if (!target && res.data) setupFor = res.data;
@@ -150,8 +151,8 @@
     busyId = app.id;
     const { error } = await adminApi.PATCH('/api/v1/admin/oidc-apps/{id}', { params: { path: { id: app.id } }, body: { enabled } });
     busyId = null;
-    if (error) toast.error(enabled ? 'Failed to turn on' : 'Failed to turn off', { body: extractError(error) });
-    else toast.success(enabled ? `${app.name} is on` : `${app.name} is off: its requests are refused`);
+    if (error) toast.error(enabled ? m.apps_err_turn_on() : m.apps_err_turn_off(), { body: extractError(error) });
+    else toast.success(enabled ? m.apps_turned_on({ name: app.name }) : m.apps_turned_off({ name: app.name }));
     await load();
   }
 
@@ -162,8 +163,8 @@
     busyId = app.id;
     const { error } = await adminApi.DELETE('/api/v1/admin/oidc-apps/{id}', { params: { path: { id: app.id } } });
     busyId = null;
-    if (error) toast.error('Failed to delete', { body: extractError(error) });
-    else toast.success(`${app.name} deleted`);
+    if (error) toast.error(m.common_delete_failed(), { body: extractError(error) });
+    else toast.success(m.apps_deleted({ name: app.name }));
     await load();
   }
 
@@ -171,8 +172,11 @@
     readingKeys = true;
     const { data, error } = await adminApi.POST('/api/v1/admin/oidc-apps/actions/refresh-keys');
     readingKeys = false;
-    if (error) toast.error('The keys could not be read', { body: extractError(error) });
-    else toast.success('Keys read', data.message ?? undefined);
+    if (error) toast.error(m.apps_err_keys(), { body: extractError(error) });
+    else {
+      const keys = data?.impact?.signing_keys;
+      toast.success(m.apps_keys_read(), keys == null ? undefined : keys === 1 ? m.apps_keys_one() : m.apps_keys_other({ count: keys }));
+    }
     await load();
   }
 
@@ -183,29 +187,28 @@
 </script>
 
 {#if isSystemTenant}
-  <EmptyState title="Apps belong to an organisation" body="Open an organisation to set up its apps." />
+  <EmptyState title={m.apps_system_title()} body={m.apps_system_body()} />
 {:else}
   <section class="space-y-4" data-testid="apps">
     <div class="flex items-start justify-between gap-3">
       <p class="text-sm text-(--text-secondary) max-w-3xl">
-        An app your people already use and sign in to, such as a chat, sends its requests through the gateway.
-        People do nothing: they are recognised by the sign-in they have, added on their first request, and each request is recorded under their name.
+        {m.apps_intro()}
       </p>
       <button
         onclick={() => open(null)}
         disabled={loading || blocked}
-        title={blocked ? 'Fix what is missing first' : undefined}
+        title={blocked ? m.apps_fix_first() : undefined}
         class="shrink-0 px-3 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50"
         data-testid="app-add"
-      >+ Add app</button>
+      >{m.apps_add_button()}</button>
     </div>
 
     <FormError message={loadError} />
-    {#each missing as m (m.problem)}
-      {const fix = $derived(fixLink(m.problem))}
+    {#each missing as gap (gap.problem)}
+      {const fix = $derived(fixLink(gap.problem))}
       <div data-testid="app-missing">
-        <Callout severity="warning" title={m.problem === 'account_claim_unvouched' ? 'Apps for people need one more thing' : 'Apps need one more thing'}>
-          {sentence(m.message)}
+        <Callout severity="warning" title={gap.problem === 'account_claim_unvouched' ? m.apps_missing_people() : m.apps_missing()}>
+          {problemText(gap.problem)}
           {#snippet action()}
             {#if fix}<a href={thref(slug, fix.href)} class="text-sm text-(--accent) hover:underline whitespace-nowrap">{fix.label}</a>{/if}
           {/snippet}
@@ -215,11 +218,11 @@
 
     {#if bySubject > 0 && apps.some((a) => a.mode === 'each_user')}
       <div data-testid="app-by-subject">
-        <Callout severity="warning" title="Some people are refused in apps until they sign in here again">
-          {bySubject} {bySubject === 1 ? 'account does' : 'accounts do'} not use the Primary SID yet, and apps know people by it alone.
-          Add the Primary SID rule to the sign-in of this console and the portal on AD FS. Each account takes it at its person's next sign-in.
+        <Callout severity="warning" title={m.apps_by_subject_title()}>
+          {bySubject === 1 ? m.apps_by_subject_one() : m.apps_by_subject_other({ count: bySubject })}
+          {m.apps_by_subject_fix()}
           {#snippet action()}
-            <a href={thref(slug, '/auth?tab=settings')} class="text-sm text-(--accent) hover:underline whitespace-nowrap">Open the sign-in settings</a>
+            <a href={thref(slug, '/auth?tab=settings')} class="text-sm text-(--accent) hover:underline whitespace-nowrap">{m.oidc_apps_fix_sign_in()}</a>
           {/snippet}
         </Callout>
       </div>
@@ -227,16 +230,16 @@
     {#if loading}
       <Skeleton variant="card" count={1} />
     {:else if apps.length === 0}
-      <EmptyState title="No app yet" body="Add one, then copy three values: its client id, the audience and the gateway's address." />
+      <EmptyState title={m.apps_empty()} body={m.apps_empty_body()} />
     {:else}
       <div class="card overflow-x-auto">
         <table class="w-full text-sm">
           <thead><tr class="border-b border-(--border) bg-(--bg-primary)/30">
-            <th class={th}>App</th>
-            <th class={th}>Workspace</th>
-            <th class={th}>Who can use it</th>
-            <th class={th}>State</th>
-            <th class="{th} text-right">Actions</th>
+            <th class={th}>{m.apps_col_app()}</th>
+            <th class={th}>{m.common_workspace()}</th>
+            <th class={th}>{m.apps_col_who()}</th>
+            <th class={th}>{m.apps_col_state()}</th>
+            <th class="{th} text-right">{m.common_actions()}</th>
           </tr></thead>
           <tbody>
             {#each apps as a (a.id)}
@@ -254,14 +257,14 @@
                 <td class="px-4 py-3">
                   <StatusChip status={state} label={APP_STATE[state].label} icon={APP_STATE[state].icon} tone={APP_STATE[state].tone} />
                   {#if state === 'blocked' && a.blocked}
-                    <div class="mt-0.5 max-w-xs text-xs text-(--text-secondary) wrap-break-word" data-testid="app-blocked">{sentence(a.blocked.message)}</div>
+                    <div class="mt-0.5 max-w-xs text-xs text-(--text-secondary) wrap-break-word" data-testid="app-blocked">{problemText(a.blocked.problem)}</div>
                   {/if}
                 </td>
                 <td class="px-4 py-3 text-right whitespace-nowrap space-x-3">
-                  <button onclick={() => (setupFor = a)} class={action}>Set up</button>
-                  <button onclick={() => open(a)} disabled={busy} class={action}>Edit</button>
-                  <button onclick={() => setEnabled(a, !a.enabled)} disabled={busy} class={action}>{a.enabled ? 'Turn off' : 'Turn on'}</button>
-                  <button onclick={() => (deleteTarget = a)} disabled={busy} class="text-xs text-(--error) hover:underline disabled:opacity-50">Delete</button>
+                  <button onclick={() => (setupFor = a)} class={action}>{m.apps_set_up()}</button>
+                  <button onclick={() => open(a)} disabled={busy} class={action}>{m.common_edit()}</button>
+                  <button onclick={() => setEnabled(a, !a.enabled)} disabled={busy} class={action}>{a.enabled ? m.apps_turn_off() : m.apps_turn_on()}</button>
+                  <button onclick={() => (deleteTarget = a)} disabled={busy} class="text-xs text-(--error) hover:underline disabled:opacity-50">{m.common_delete()}</button>
                 </td>
               </tr>
             {/each}
@@ -270,13 +273,13 @@
       </div>
       {#if provider && readiness}
         <p class="text-xs text-(--text-secondary)" data-testid="app-keys">
-          Tokens come from {PROVIDER_LABEL[provider]} ({readiness.issuer}).
+          {m.apps_tokens_from({ provider: PROVIDER_LABEL[provider], issuer: readiness.issuer ?? '' })}
           {#if readiness.keys_error}
-            <span class="text-(--warning)">Its signing keys could not be read: {readiness.keys_error}. The keys read before stay in use.</span>
+            <span class="text-(--warning)">{m.apps_keys_error({ error: readiness.keys_error })}</span>
           {:else if readiness.keys_fetched_at}
-            Last reading of its signing keys: {formatTimeAgo(readiness.keys_fetched_at)}.
+            {m.apps_keys_fetched({ when: formatTimeAgo(readiness.keys_fetched_at) })}
           {/if}
-          <button onclick={refreshKeys} disabled={readingKeys} class={action}>Read them now</button>
+          <button onclick={refreshKeys} disabled={readingKeys} class={action}>{m.apps_keys_refresh()}</button>
         </p>
       {/if}
     {/if}
@@ -287,8 +290,8 @@
     {form}
     {saving}
     error={saveError}
-    title={editing ? `Edit ${editing.name}` : 'Add an app'}
-    saveLabel={editing ? 'Save' : 'Add'}
+    title={editing ? m.apps_edit_title({ name: editing.name }) : m.apps_add_title()}
+    saveLabel={editing ? m.common_save() : m.common_add()}
     saveDisabled={problem !== null}
     saveDisabledHint={problem ?? ''}
     onclose={() => {
@@ -297,85 +300,86 @@
     }}
     onsave={save}
   >
-    <FormField label="Name" for="app-name">
+    <FormField label={m.common_name()} for="app-name">
+            <!-- i18n-ok: a product name -->
       <TextInput id="app-name" bind:value={draft.name} placeholder="LibreChat" />
     </FormField>
-    <FormField label="Client id" for="app-client" help="The id your identity provider gave this app.">
+    <FormField label={m.apps_client_id()} for="app-client" help={m.apps_client_id_help()}>
       <TextInput id="app-client" bind:value={draft.client_id} mono />
     </FormField>
     {#if editing}
-      <FormField label="Workspace"><p class="text-sm text-(--text-primary)">{editing.workspace_name}</p></FormField>
+      <FormField label={m.common_workspace()}><p class="text-sm text-(--text-primary)">{editing.workspace_name}</p></FormField>
     {:else}
-      <FormField label="Workspace" help="It decides the models, MCP servers and limits the app gets. Several apps may share one.">
+      <FormField label={m.common_workspace()} help={m.apps_workspace_help()}>
         <SegmentedControl
-          label="Workspace"
+          label={m.common_workspace()}
           bind:value={draft.workspace}
           options={[
-            { value: 'new', label: 'A new one for this app' },
-            { value: 'existing', label: 'One that exists' },
+            { value: 'new', label: m.apps_workspace_new() },
+            { value: 'existing', label: m.apps_workspace_existing() },
           ]}
         />
         <div class="mt-2">
           {#if draft.workspace === 'new'}
-            <TextInput id="app-new-workspace" bind:value={draft.new_workspace_name} placeholder={draft.name.trim() || 'Named after the app'} aria-label="Name of the new workspace" />
+            <TextInput id="app-new-workspace" bind:value={draft.new_workspace_name} placeholder={draft.name.trim() || m.apps_workspace_named_after()} aria-label={m.apps_workspace_new_name()} />
           {:else}
-            <SelectInput id="app-workspace" bind:value={draft.workspace_id} aria-label="Workspace">
-              <option value="" disabled>Pick a workspace</option>
+            <SelectInput id="app-workspace" bind:value={draft.workspace_id} aria-label={m.common_workspace()}>
+              <option value="" disabled>{m.apps_workspace_pick()}</option>
               {#each workspaces as w (w.id)}<option value={w.id}>{w.name}</option>{/each}
             </SelectInput>
           {/if}
         </div>
       </FormField>
     {/if}
-    <FormField label="Requests are made by">
+    <FormField label={m.apps_made_by()}>
       <SegmentedControl
-        label="Requests are made by"
+        label={m.apps_made_by()}
         bind:value={draft.mode}
         options={[
-          { value: 'each_user', label: 'Each person', title: 'Each signed-in person, from their own token' },
-          { value: 'app', label: 'The app itself', title: 'The app, as a service account' },
+          { value: 'each_user', label: m.apps_made_by_person(), title: m.apps_made_by_person_title() },
+          { value: 'app', label: m.apps_made_by_app(), title: m.apps_made_by_app_title() },
         ]}
       />
       <p class="text-[10px] text-(--text-secondary) mt-1">
         {draft.mode === 'each_user'
-          ? 'Each request is recorded under the person who signed in to the app.'
-          : "Every request is recorded under one service account. For an app that calls with its own token, not a person's."}
+          ? m.apps_made_by_person_help()
+          : m.apps_made_by_app_help()}
       </p>
     </FormField>
     {#if draft.mode === 'each_user'}
       <ToggleSetting
-        label="Add people on first use"
-        description="A person your identity provider lets in joins the workspace with their first request. Off: only members of the workspace can use the app."
+        label={m.apps_add_people()}
+        description={m.apps_add_people_help()}
         bind:value={draft.add_people}
       />
     {:else}
-      <FormField label="Service account" for="app-account" help="It joins the app's workspace. Manage service accounts in the Service Accounts tab.">
+      <FormField label={m.apps_service_account()} for="app-account" help={m.apps_service_account_help()}>
         <SelectInput id="app-account" bind:value={draft.service_account_user_id}>
-          <option value="" disabled>Pick a service account</option>
-          {#each accounts as a (a.id)}<option value={a.id} disabled={!a.is_active}>{a.email}{a.is_active ? '' : ' (disabled)'}</option>{/each}
+          <option value="" disabled>{m.apps_service_account_pick()}</option>
+          {#each accounts as a (a.id)}<option value={a.id} disabled={!a.is_active}>{a.email}{a.is_active ? '' : ` ${m.apps_account_disabled()}`}</option>{/each}
         </SelectInput>
       </FormField>
     {/if}
     <FormField
-      label="Required role (optional)"
+      label={m.apps_role()}
       for="app-role"
-      help={provider === 'keycloak' ? 'When set, only people with this realm role can use the app.' : 'When set, only tokens with this value in the role claim are accepted.'}
+      help={provider === 'keycloak' ? m.apps_role_help_realm() : m.apps_role_help_claim()}
     >
       <TextInput id="app-role" bind:value={draft.required_role} placeholder="gateway.user" mono />
     </FormField>
   </FormModal>
 
-  <Modal open={setupFor !== null} title={setupFor ? `Set up ${setupFor.name}` : 'Set up'} onclose={() => (setupFor = null)} autoFocus="close-button" maxWidth="max-w-3xl">
+  <Modal open={setupFor !== null} title={setupFor ? m.apps_set_up_title({ name: setupFor.name }) : m.apps_set_up()} onclose={() => (setupFor = null)} autoFocus="close-button" maxWidth="max-w-3xl">
     {#if setupFor}<AppSetup app={setupFor} {provider} />{/if}
   </Modal>
 
   <ConfirmDialog
     open={deleteTarget !== null}
-    title="Delete app"
+    title={m.apps_delete_title()}
     message={deleteTarget
-      ? `Delete ${deleteTarget.name}? Its requests are refused at once. The workspace ${deleteTarget.workspace_name}, the people in it and the past requests stay.`
+      ? m.apps_delete_body({ name: deleteTarget.name, workspace: deleteTarget.workspace_name })
       : ''}
-    confirmLabel="Delete"
+    confirmLabel={m.common_delete()}
     destructive
     onconfirm={remove}
     oncancel={() => (deleteTarget = null)}

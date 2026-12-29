@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   /** The two models of the organisation's experts: the LLM of those that write
    *  findings, and the decision model of those that give a score. */
   import { adminApi } from '#lib/api-client.js';
@@ -26,7 +27,7 @@
   const draft = useDraft<DefaultModels>({ ...stored });
   let saving = $state(false);
 
-  const uses = (n: number) => `${n} expert${n === 1 ? ' uses' : 's use'} it.`;
+  const uses = (n: number) => (n === 1 ? m.expert_uses_one() : m.expert_uses_other({ count: n }));
 
   /** Why the last save was refused. */
   let refused = $state('');
@@ -46,34 +47,34 @@
       return;
     }
     draft.saved(sent, { llm: data?.default_llm ?? sent.llm, decision: data?.default_decision_model ?? '' });
-    toast.success('Default models saved');
+    toast.success(m.expert_defaults_saved());
     await onsaved();
   }
 </script>
 
 <section class="card p-5" aria-labelledby="default-models-title" data-testid="default-models">
-  <h3 id="default-models-title" class="text-sm font-semibold text-(--text-primary)">Default models</h3>
+  <h3 id="default-models-title" class="text-sm font-semibold text-(--text-primary)">{m.expert_defaults_title()}</h3>
   <p class="text-xs text-(--text-secondary) mt-1 mb-4">
-    Every expert asks a model: one of these two, unless the expert has its own.
+    {m.expert_defaults_help()}
   </p>
   <div class="grid gap-5 md:grid-cols-2">
-    <FormField label="LLM" for="default-llm" help={`For experts that write findings. ${uses(using.llm)} An expert profile can name another LLM.`}>
+    <FormField label="LLM" for="default-llm" help={`${m.expert_defaults_llm_help()} ${uses(using.llm)} ${m.expert_defaults_llm_other()}`}>
       <AgentModelSelect id="default-llm" bind:value={draft.value.llm} models={models.llm} loaded={models.loaded} disabled={saving} />
     </FormField>
-    <FormField label="Decision model" for="default-decision-model" help={`For experts that give a score. ${stored.decision ? uses(using.decision) : ''}`}>
+    <FormField label={m.expert_defaults_decision()} for="default-decision-model" help={stored.decision ? `${m.expert_defaults_decision_help()} ${uses(using.decision)}` : m.expert_defaults_decision_help()}>
       <DecisionModelField
         id="default-decision-model"
         bind:value={draft.value.decision}
         stored={stored.decision}
         {models}
         disabled={saving}
-        warning="Experts that give a score do not run until you choose a model here, or one in the expert."
+        warning={m.expert_defaults_warning()}
       />
     </FormField>
   </div>
   {#if refused}<FormError class="mt-3" message={refused} />{/if}
   <SaveRow {draft} {saving} onsave={save} />
   {#if models.error}
-    <FormError class="mt-3" message={`The list of models could not be read: ${models.error}`} />
+    <FormError class="mt-3" message={m.decision_models_failed({ error: models.error })} />
   {/if}
 </section>

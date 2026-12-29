@@ -439,6 +439,24 @@ pub fn error_http_status(error: &Value) -> Option<u16> {
         .filter(|c| (400..=599).contains(c))
 }
 
+/// The HTTP status an error inside a stream stands for: the number its frame
+/// names ([`error_http_status`]), else its `code`'s. `None` for a code that says
+/// only that something failed, or that no vocabulary names.
+pub fn stream_error_status(frame: &str, code: Option<&str>) -> Option<u16> {
+    let named = serde_json::from_str::<Value>(frame).ok().and_then(|v| error_http_status(error_in(&v)?));
+    named.or_else(|| match code? {
+        "overloaded_error" => Some(529),
+        "authentication_error" | "invalid_api_key" => Some(401),
+        "billing_error" => Some(402),
+        "permission_error" => Some(403),
+        "not_found_error" | "model_not_found" => Some(404),
+        "conflict_error" => Some(409),
+        "request_too_large" => Some(413),
+        "insufficient_quota" => Some(429),
+        code => Some(gemini_stream_status(Some(code)).as_u16()).filter(|s| *s != 500),
+    })
+}
+
 /// `error.message`, or a bare `error` string, of a parsed upstream body —
 /// read from [`error_in`].
 fn message_in(v: &Value) -> Option<String> {
@@ -526,6 +544,27 @@ mod tests {
             message: "boom".into(),
             bucket: None,
             surface: None,
+        }
+    }
+
+    #[test]
+    fn an_error_inside_a_stream_stands_for_the_status_it_names() {
+        for (frame, code, status) in [
+            (r#"{"error":{"code":429,"message":"slow"}}"#, None, Some(429)),
+            (r#"{"error":{"code":402,"message":"no credit"}}"#, Some("ignored"), Some(402)),
+            ("", Some("overloaded_error"), Some(529)),
+            ("", Some("request_too_large"), Some(413)),
+            ("", Some("conflict_error"), Some(409)),
+            ("", Some("rate_limit_exceeded"), Some(429)),
+            ("", Some("insufficient_quota"), Some(429)),
+            ("", Some("UNAUTHENTICATED"), Some(401)),
+            ("", Some("context_length_exceeded"), Some(400)),
+            // These say no more than that it failed.
+            ("", Some("api_error"), None),
+            ("", Some("server_error"), None),
+            (r#"{"error":"boom"}"#, None, None),
+        ] {
+            assert_eq!(stream_error_status(frame, code), status, "{frame} {code:?}");
         }
     }
 

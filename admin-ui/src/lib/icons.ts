@@ -169,6 +169,8 @@ export const ICON = {
 
   // ── Widget chrome (close, chevrons, check, search…) ─────────────────
   close: 'M6 18L18 6M6 6l12 12',
+  filters: 'M3.75 6.75h16.5M6.75 12h10.5M10.5 17.25h3',
+  moreActions: 'M6.75 12a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0ZM12.75 12a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0ZM18.75 12a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0Z',
   check: 'M5 13l4 4L19 7',
   chevronUp: 'M5 15l7-7 7 7',
   chevronDown: 'M19 9l-7 7-7-7',
@@ -302,6 +304,8 @@ export const ICON_TONE: Record<IconName, Tone> = {
   calendar: 'neutral',
   // Widget chrome — neutral by default
   close: 'neutral',
+  filters: 'neutral',
+  moreActions: 'neutral',
   check: 'success',
   chevronUp: 'neutral',
   chevronDown: 'neutral',

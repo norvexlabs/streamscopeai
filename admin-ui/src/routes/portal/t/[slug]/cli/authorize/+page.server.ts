@@ -12,6 +12,7 @@
  */
 
 import { fail, redirect } from '@sveltejs/kit';
+import { m } from '#lib/paraglide/messages.js';
 import type { Actions, PageServerLoad } from './$types';
 import type { components } from '#lib/generated/api-types.js';
 import {
@@ -41,7 +42,7 @@ function readConsentParams(url: URL): { params?: CliConsentParams; error?: strin
   const required = ['client_id', 'redirect_uri'] as const;
   const missing = required.filter((k) => !url.searchParams.get(k));
   if (missing.length > 0) {
-    return { error: `Missing required OAuth parameter(s): ${missing.join(', ')}` };
+    return { error: m.consent_err_params({ names: missing.join(', ') }) };
   }
   return {
     params: {
@@ -72,12 +73,12 @@ export const load: PageServerLoad = async ({ params, url, locals }) => {
   const slug = params.slug;
 
   if (!isValidSlug(slug)) {
-    return { error: 'Invalid tenant slug', slug: '' };
+    return { error: m.consent_err_slug(), slug: '' };
   }
 
   const { params: consent, error: parseError } = readConsentParams(url);
   if (parseError || !consent) {
-    return { error: parseError || 'Invalid consent request', slug };
+    return { error: parseError || m.consent_err_request(), slug };
   }
 
   const portalToken = locals.portal_token;
@@ -110,11 +111,11 @@ export const actions: Actions = {
   approve: async ({ params, request, locals }) => {
     const portalToken = locals.portal_token;
     if (!portalToken) {
-      return fail(401, { error: 'Session expired — please log in again.' });
+      return fail(401, { error: m.common_session_expired() });
     }
     const consent = consentFromForm(await request.formData());
     if (!consent.client_id || !consent.redirect_uri) {
-      return fail(400, { error: 'Missing client_id or redirect_uri in form submission' });
+      return fail(400, { error: m.consent_err_form() });
     }
 
     const approve = await postAuthorize<{ redirect_to: string }>(
@@ -128,7 +129,7 @@ export const actions: Actions = {
       return fail(approve.status, { error: approve.message });
     }
     if (!approve.data.redirect_to.startsWith(consent.redirect_uri)) {
-      return fail(500, { error: 'Authorization server returned mismatched redirect URI' });
+      return fail(500, { error: m.consent_err_redirect() });
     }
     redirect(303, approve.data.redirect_to, { external: true });
   },
@@ -140,11 +141,11 @@ export const actions: Actions = {
     // but the parameter bundle is re-validated all the same.
     const portalToken = locals.portal_token;
     if (!portalToken) {
-      return fail(401, { error: 'Session expired — please log in again.' });
+      return fail(401, { error: m.common_session_expired() });
     }
     const consent = consentFromForm(await request.formData());
     if (!consent.redirect_uri || !consent.client_id) {
-      return fail(400, { error: 'Missing client_id or redirect_uri in form submission' });
+      return fail(400, { error: m.consent_err_form() });
     }
     const denied = await postAuthorize<{ redirect_to: string }>(
       'cli',
@@ -155,7 +156,7 @@ export const actions: Actions = {
     );
     if (denied.outcome === 'error') {
       return fail(denied.status, {
-        error: denied.message || 'Refusing to redirect — OAuth parameters did not validate.',
+        error: denied.message || m.consent_err_no_redirect(),
       });
     }
     return redirectToClient(denied.data.redirect_to, consent.redirect_uri, params.slug);

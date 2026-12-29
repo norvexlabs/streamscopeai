@@ -4,6 +4,7 @@
    * non-secret value is shown and edited in place; a stored secret is never
    * shown — it reads "set" and can be replaced or cleared.
    */
+  import { m } from '#lib/paraglide/messages.js';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import type { DeclaredInput, SecretEdit } from '#lib/mcp/headerInputs.js';
@@ -33,7 +34,7 @@
 
 {#if inputs.length > 0}
   <div class="space-y-2 rounded-lg border border-(--border) p-3" data-testid="admin-input-values">
-    <div class="text-xs uppercase tracking-wide text-(--text-secondary)">Administrator values</div>
+    <div class="text-xs uppercase tracking-wide text-(--text-secondary)">{m.mcp_admin_values()}</div>
     {#each inputs as d (d.id)}
       {const stored = $derived(storedSecrets.includes(d.id))}
       <div class="block" data-testid="admin-input" data-input-id={d.id}>
@@ -49,14 +50,14 @@
             <!-- filled in by the effect above before the next paint -->
           {:else if stored && s.action === 'keep'}
             <div class="flex items-center gap-2 mt-1">
-              <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--success-bg) text-(--success-text)" data-testid="secret-set">set</span>
-              <button type="button" class="text-xs text-(--accent) hover:text-(--accent-hover)" data-testid="secret-replace" onclick={() => (secrets[d.id] = { action: 'replace', value: '' })}>Replace</button>
-              <button type="button" class="text-xs text-(--error) hover:bg-(--error-bg) px-1 rounded-sm" data-testid="secret-clear" onclick={() => (secrets[d.id] = { action: 'clear', value: '' })}>Clear</button>
+              <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--success-bg) text-(--success-text)" data-testid="secret-set">{m.mcp_admin_value_set()}</span>
+              <button type="button" class="text-xs text-(--accent) hover:text-(--accent-hover)" data-testid="secret-replace" onclick={() => (secrets[d.id] = { action: 'replace', value: '' })}>{m.mcp_admin_value_replace()}</button>
+              <button type="button" class="text-xs text-(--error) hover:bg-(--error-bg) px-1 rounded-sm" data-testid="secret-clear" onclick={() => (secrets[d.id] = { action: 'clear', value: '' })}>{m.common_clear()}</button>
             </div>
           {:else if s.action === 'clear'}
             <div class="flex items-center gap-2 mt-1 text-xs text-(--warning-text)">
-              Cleared on save.
-              <button type="button" class="text-(--accent) hover:text-(--accent-hover)" onclick={() => (secrets[d.id] = { action: 'keep', value: '' })}>Undo</button>
+              {m.mcp_admin_value_cleared()}
+              <button type="button" class="text-(--accent) hover:text-(--accent-hover)" onclick={() => (secrets[d.id] = { action: 'keep', value: '' })}>{m.mcp_admin_value_undo()}</button>
             </div>
           {:else}
             <div class="flex items-center gap-2 mt-1">
@@ -64,11 +65,11 @@
                 type="password"
                 mono
                 autocomplete="off"
-                placeholder={stored ? 'new value' : 'secret value, encrypted at rest'}
+                placeholder={stored ? m.mcp_admin_value_new() : m.mcp_admin_value_secret()}
                 bind:value={secrets[d.id].value}
                 data-testid="admin-input-value" />
               {#if stored}
-                <button type="button" class="text-xs text-(--text-secondary) hover:text-(--text-primary) shrink-0" onclick={() => (secrets[d.id] = { action: 'keep', value: '' })}>Keep current</button>
+                <button type="button" class="text-xs text-(--text-secondary) hover:text-(--text-primary) shrink-0" onclick={() => (secrets[d.id] = { action: 'keep', value: '' })}>{m.mcp_admin_value_keep()}</button>
               {/if}
             </div>
           {/if}

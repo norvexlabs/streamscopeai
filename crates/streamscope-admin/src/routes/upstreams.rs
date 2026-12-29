@@ -264,8 +264,8 @@ async fn adaptive_facts(conn: &mut Scoped, id: Uuid) -> Result<AdaptiveFacts, sq
 /// window is steered by the same engine queue, so the two would fight over it.
 pub(crate) fn adaptive_with_queue_bound() -> ApiError {
     ApiError::bad_request(
-        "A learned in-flight limit replaces the engine-queue bound: clear the queue bound \
-         (on the server and on every endpoint) or turn the learned limit off",
+        "A learned in-flight limit and an engine queue bound cannot be used together. Clear the \
+         queue bound on the server and on every endpoint, or turn the learned limit off",
     )
     .code(ApiErrorCode::ValidationFailed)
 }
@@ -1439,8 +1439,8 @@ async fn apply_server_update(
             .collect();
         if !clashing.is_empty() {
             return Err(ApiError::bad_request(format!(
-                "These models override the protocol to one a {} server does not serve — \
-                 clear their protocol override first: {}",
+                "Some models have a protocol override that a {} server does not support. Clear it \
+                 on these models first: {}",
                 transport_label(resolved_transport),
                 clashing.join(", ")
             ))
@@ -1469,8 +1469,9 @@ async fn apply_server_update(
         })?;
         if routes > 0 {
             return Err(ApiError::bad_request(format!(
-                "This server has {routes} route(s) through its pass-through or to its models — delete them \
-                 before switching it to a {} transport, which carries each member's own sign-in to its vendor alone",
+                "This server has {routes} route(s) through its pass-through or to its models. \
+                 Delete them before you change to a {} transport: it sends each member's own \
+                 sign-in, which must go only to its vendor",
                 transport_label(resolved_transport)
             ))
             .code(ApiErrorCode::SignInRouteRefused));
@@ -1491,7 +1492,7 @@ async fn apply_server_update(
                 })?;
         if endpoints > 1 {
             return Err(ApiError::bad_request(format!(
-                "This server has {endpoints} endpoints — remove all but one before switching it to a {} transport",
+                "This server has {endpoints} endpoints. Keep only one before you change to a {} transport",
                 transport_label(resolved_transport)
             ))
             .code(ApiErrorCode::EndpointsUnsupported));
@@ -2176,9 +2177,9 @@ pub async fn patch_server(
             // was checked up front), and whatever else this request changed
             // has already landed: say so.
             return Err(ApiError::bad_request(
-                "The server was updated, but its scheduling settings were not: an endpoint was given \
-                 an engine-queue bound meanwhile, which a learned in-flight limit replaces — clear it \
-                 and try again",
+                "The server was updated, but its scheduling settings were not: an endpoint now has \
+                 an engine queue bound, which cannot be used with a learned in-flight limit. Clear \
+                 the bound and try again",
             )
             .code(ApiErrorCode::ValidationFailed));
         }
@@ -3296,7 +3297,7 @@ pub async fn bulk_update_models(
             .await
             .map_err(|e| {
                 tracing::error!("cascade delete auto_synced routes: {e}");
-                ApiError::internal("failed to cascade to downstream routes")
+                ApiError::internal("failed to update the downstream routes of this model")
             })?;
             routes_deleted = del.rows_affected() as i64;
 
@@ -3308,7 +3309,7 @@ pub async fn bulk_update_models(
             .await
             .map_err(|e| {
                 tracing::error!("cascade disable manual routes: {e}");
-                ApiError::internal("failed to cascade to downstream routes")
+                ApiError::internal("failed to update the downstream routes of this model")
             })?;
             routes_disabled = dis.rows_affected() as i64;
         } else {
@@ -3323,7 +3324,7 @@ pub async fn bulk_update_models(
             .await
             .map_err(|e| {
                 tracing::error!("cascade enable manual routes: {e}");
-                ApiError::internal("failed to cascade to downstream routes")
+                ApiError::internal("failed to update the downstream routes of this model")
             })?;
             routes_enabled = en.rows_affected() as i64;
 
@@ -3335,7 +3336,7 @@ pub async fn bulk_update_models(
                     .await
                     .map_err(|e| {
                         tracing::error!("cascade enable: read servers: {e}");
-                        ApiError::internal("failed to cascade to downstream routes")
+                        ApiError::internal("failed to update the downstream routes of this model")
                     })?
             } else if !affected_ids.is_empty() {
                 sqlx::query_as(
@@ -3347,7 +3348,7 @@ pub async fn bulk_update_models(
                 .await
                 .map_err(|e| {
                     tracing::error!("cascade enable: read servers: {e}");
-                    ApiError::internal("failed to cascade to downstream routes")
+                    ApiError::internal("failed to update the downstream routes of this model")
                 })?
             } else {
                 Vec::new()
@@ -3355,7 +3356,7 @@ pub async fn bulk_update_models(
             for (sid, sname) in &affected_servers {
                 mirror_sync_best_effort(&mut tx, *sid, sname, tenant_id).await.map_err(|e| {
                     tracing::error!("cascade enable: mirror savepoint: {e}");
-                    ApiError::internal("failed to cascade to downstream routes")
+                    ApiError::internal("failed to update the downstream routes of this model")
                 })?;
             }
         }
@@ -3742,7 +3743,7 @@ pub(crate) async fn read_capped_lossy(resp: reqwest::Response, cap: u64) -> Stri
 async fn read_capped_json(resp: reqwest::Response) -> Result<serde_json::Value, ApiError> {
     let raw = streamscope_core::http_body::read_body_capped(resp, MODEL_DISCOVERY_BODY_CAP)
         .await
-        .map_err(|e| ApiError::bad_gateway(format!("unreadable response from provider: {e}")))?;
+        .map_err(|e| ApiError::bad_gateway(format!("the provider's answer could not be read: {e}")))?;
     let mut body: serde_json::Value = serde_json::from_slice(&raw)
         .map_err(|e| ApiError::bad_gateway(format!("invalid JSON from provider: {e}")))?;
     // Every discovery fetch reads through here, and every discovered string
@@ -3802,7 +3803,7 @@ fn normalize_chat_endpoint_path(value: Option<String>) -> Result<Option<String>,
     }
     if !trimmed.starts_with('/') || trimmed.contains(char::is_whitespace) {
         return Err(ApiError::bad_request(
-            "chat_endpoint_path must be a rooted path with no spaces, e.g. /chat/completions",
+            "chat_endpoint_path must start with / and contain no spaces, e.g. /chat/completions",
         ));
     }
     Ok(Some(trimmed.to_string()))
@@ -3874,9 +3875,9 @@ fn resolve_transport(req: TransportRequest<'_>) -> Result<String, ApiError> {
     if transport.pass_through_only() {
         if !byok {
             return Err(ApiError::bad_request(format!(
-                "A {} server carries each client's own sign-in, so it can only be a \
-                 pass-through (BYOK) server — a stored credential would share one \
-                 person's subscription with every caller.",
+                "A {} server uses each client's own sign-in, so it can only be a pass-through \
+                 (BYOK) server. A saved credential would share one person's subscription with \
+                 everyone.",
                 transport_label(transport)
             ))
             .code(ApiErrorCode::TransportInvalid));
@@ -4053,7 +4054,7 @@ fn transport_format_error(transport: UpstreamTransport) -> ApiError {
         UpstreamTransport::Default => "any protocol",
     };
     ApiError::bad_request(format!(
-        "A {} server speaks {spoken} — choose one of those protocols.",
+        "A {} server supports only {spoken}: choose one of these protocols.",
         transport_label(transport)
     ))
     .code(ApiErrorCode::TransportInvalid)
@@ -4123,7 +4124,7 @@ fn validate_transport_base_url(
         && !trimmed.ends_with("/locations");
     if !names_project_and_location {
         return Err(ApiError::bad_request(format!(
-            "A Google Vertex AI server is addressed from its project and location, e.g. {}",
+            "The URL of a Google Vertex AI server must contain its project and location, e.g. {}",
             transport_url_example(UpstreamTransport::GoogleVertex)
         ))
         .code(ApiErrorCode::TransportInvalid));
@@ -4198,18 +4199,17 @@ pub(crate) fn upstream_probe_client() -> Result<reqwest::Client, reqwest::Error>
 
 /// What a provider refused by the egress policy is told, for an address the
 /// `llm` list does not list.
-pub(crate) const PROVIDER_NOT_LISTED: &str = "This address is internal and the platform's llm egress \
-    list does not list it (the cloud metadata endpoint is never reachable) — a platform administrator \
-    lists it under Settings → Egress (SYSTEM).";
+pub(crate) const PROVIDER_NOT_LISTED: &str = "This address is private and is not on the platform's llm egress list. A platform administrator \
+    can add it under Settings → Egress (SYSTEM). The cloud metadata address is never allowed.";
 
 /// The same, for a redirect from https down to plain http.
 pub(crate) const PROVIDER_DOWNGRADED: &str =
-    "This server redirected from https down to plain http, which is never followed — give its https address.";
+    "This server redirects from https to plain http, which the gateway never follows. Enter its https address.";
 
 /// The same, for a redirect to another host.
 pub(crate) const PROVIDER_MOVED: &str =
-    "This server redirected to another host, which is never followed because the request carries its key — \
-    give the address it redirects to.";
+    "This server redirects to another host. The gateway does not follow it, because the request \
+    holds the server's key. Enter the address it redirects to.";
 
 /// A probe's failed send that is the guard's refusal — the address a
 /// provider's host name resolved to, or a redirect hop. Never names the address
@@ -4323,15 +4323,15 @@ fn probe_verdict(status: u16, credential_presented: bool) -> ProbeVerdict {
 fn mint_failed(transport: UpstreamTransport, e: &streamscope_core::proxy::minted_token::MintFailure) -> ApiError {
     if e.is_declined() {
         return ApiError::bad_request(format!(
-            "{} refused this credential: {}. Check it, or use “Save anyway” to store it regardless.",
+            "{} refused this credential: {}. Check it, or use “Save anyway” to save it without this check.",
             transport_label(transport),
             credential_hint(e.error())
         ))
         .code(super::ApiErrorCode::UpstreamCredentialRejected);
     }
     ApiError::bad_request(format!(
-        "{} did not issue a token for this credential: {}. The identity platform could not be \
-         reached or did not answer usably. Use “Save anyway” to store it regardless.",
+        "{} gave no token for this credential: {}. The identity platform could not be reached, or \
+         its answer could not be used. Use “Save anyway” to save it without this check.",
         transport_label(transport),
         credential_hint(e.error())
     ))
@@ -4398,8 +4398,8 @@ pub(super) async fn probe_upstream_liveness(
         // Carries `upstream_unreachable` so the UI still offers "Save anyway" —
         // this failure is the gateway's, and must not block saving the server.
         ApiError::bad_request(
-            "The gateway could not build an HTTPS client for this check — retry, \
-             or use “Save anyway” to skip it.",
+            "The gateway could not prepare the HTTPS connection for this check. Try again, or use \
+             “Save anyway” to skip it.",
         )
         .code(super::ApiErrorCode::UpstreamUnreachable)
     })?;
@@ -4445,11 +4445,11 @@ pub(super) async fn probe_upstream_liveness(
             );
             let message = if is_tls_trust_error(&chain) {
                 format!(
-                    "TLS certificate for {probe_url} is not trusted — its CA is not in the appliance trust store. \
-                     Import the CA under Settings → Trusted CAs (super-admin), or use “Save anyway” to skip this check."
+                    "TLS certificate for {probe_url} is not trusted. Import its CA under Settings \
+                     → Trusted CAs (super-admin), or use “Save anyway” to skip this check."
                 )
             } else {
-                format!("Liveness probe to {probe_url} failed: {e}")
+                format!("The test call to {probe_url} failed: {e}")
             };
             return Err(ApiError::bad_request(message).code(super::ApiErrorCode::UpstreamUnreachable));
         }
@@ -4468,9 +4468,8 @@ pub(super) async fn probe_upstream_liveness(
     if verdict == ProbeVerdict::CredentialRejected {
         let snippet = summarize_probe_body(&body);
         return Err(ApiError::bad_request(format!(
-            "{probe_url} refused this credential ({status}){}{snippet}. \
-             Check the key, or use “Save anyway” to store it regardless — a \
-             provider may refuse the model list to a key that works for chat.",
+            "{probe_url} refused this credential ({status}){}{snippet}. Check the key, or use \
+             “Save anyway”: some providers refuse the model list to a key that works for chat.",
             if snippet.is_empty() { "" } else { ": " }
         ))
         .code(super::ApiErrorCode::UpstreamCredentialRejected));
@@ -4484,13 +4483,13 @@ pub(super) async fn probe_upstream_liveness(
         // wrong advice there.
         " — the URL already ends with /v1, remove it from the base URL"
     } else if status.as_u16() == 404 {
-        " — check the base URL and provider/upstream_api_format match"
+        " — check the base URL, the provider and the API format"
     } else {
         ""
     };
     let snippet = summarize_probe_body(&body);
     Err(ApiError::bad_request(format!(
-        "Liveness probe to {probe_url} failed: {status}{hint}{}{snippet}",
+        "The test call to {probe_url} failed: {status}{hint}{}{snippet}",
         if snippet.is_empty() { "" } else { " — " }
     ))
     .code(super::ApiErrorCode::UpstreamUnreachable))
@@ -4631,12 +4630,11 @@ async fn fetch_models_json(
     provider_url_refusal(base)?;
     let client = upstream_probe_client().map_err(|e| {
         tracing::error!("build model-discovery client: {e}");
-        ApiError::bad_gateway("The gateway could not build an HTTPS client for model discovery.")
+        ApiError::bad_gateway("The gateway could not prepare the HTTPS connection to list the models. Try again.")
     })?;
     if !transport.publishes_model_list() {
         return Err(ApiError::bad_request(format!(
-            "A {} server publishes no model list the gateway can read — add the models \
-             you want to use.",
+            "The gateway cannot read a model list from a {} server: add the models you want to use.",
             transport_label(transport)
         ))
         .code(super::ApiErrorCode::UpstreamUnreachable));
@@ -4685,7 +4683,7 @@ async fn fetch_models_json(
             Ok(None) => req.bearer_credential(k),
             Err(e) => {
                 return Err(ApiError::bad_gateway(format!(
-                    "{} did not issue a token for this server's credential: {}",
+                    "{} gave no token for this server's credential: {}",
                     transport_label(transport),
                     credential_hint(&e)
                 )));
@@ -4746,8 +4744,8 @@ enum NextPage {
 /// the models already configured exactly where they are.
 fn partial_list_error(provider: &str) -> ApiError {
     ApiError::bad_gateway(format!(
-        "{provider} reported more models than this read could reach — refusing a partial list, \
-         because reconciling one would retire the models it did not see."
+        "{provider} has more models than the gateway can read, so nothing was changed: with a \
+         partial list, the missing models would be removed."
     ))
 }
 
@@ -4779,7 +4777,7 @@ async fn fetch_gemini_models(
             query.push(("pageToken", t));
         }
         let url = reqwest::Url::parse_with_params(&list_url, &query)
-            .map_err(|e| ApiError::bad_gateway(format!("invalid discovery URL: {e}")))?;
+            .map_err(|e| ApiError::bad_gateway(format!("the URL to list the models is not valid: {e}")))?;
         let mut req = client
             .get(url)
             .timeout(streamscope_core::settings::core_settings().upstream_probe_timeout);
@@ -4876,7 +4874,7 @@ async fn fetch_anthropic_models(
             query.push(("after_id", a));
         }
         let url = reqwest::Url::parse_with_params(&list_url, &query)
-            .map_err(|e| ApiError::bad_gateway(format!("invalid discovery URL: {e}")))?;
+            .map_err(|e| ApiError::bad_gateway(format!("the URL to list the models is not valid: {e}")))?;
         let mut req = client
             .get(url)
             .timeout(streamscope_core::settings::core_settings().upstream_probe_timeout);
@@ -4987,7 +4985,7 @@ async fn discover_ollama_native(
     provider_url_refusal(root)?;
     let client = upstream_probe_client().map_err(|e| {
         tracing::error!("build model-discovery client: {e}");
-        ApiError::bad_gateway("The gateway could not build an HTTPS client for model discovery.")
+        ApiError::bad_gateway("The gateway could not prepare the HTTPS connection to list the models. Try again.")
     })?;
     let get = |path: &str| {
         let mut req = client

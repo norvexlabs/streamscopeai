@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   /** Every expert of the organisation. */
   import { page } from '$app/state';
   import { adminApi } from '#lib/api-client.js';
@@ -53,7 +54,7 @@
   async function enable(expert: AgentExpert, next: boolean) {
     if (!next && refusedByUse(expert)) return;
     const { error } = await adminApi.PATCH('/api/v1/admin/experts/{id}', { params: { path: { id: expert.id } }, body: { enabled: next } });
-    if (error) await failed(`Failed to switch “${expertName(expert)}” ${next ? 'on' : 'off'}`, error);
+    if (error) await failed(next ? m.expert_switch_on_failed({ name: expertName(expert) }) : m.expert_switch_off_failed({ name: expertName(expert) }), error);
     else await onchange();
   }
 
@@ -62,12 +63,19 @@
     deleting = null;
     if (!expert) return;
     const { error } = await adminApi.DELETE('/api/v1/admin/experts/{id}', { params: { path: { id: expert.id } } });
-    if (error) await failed(`Failed to delete “${expertName(expert)}”`, error);
+    if (error) await failed(m.expert_delete_failed({ name: expertName(expert) }), error);
     else {
-      toast.success(`“${expertName(expert)}” deleted`);
+      toast.success(m.expert_deleted({ name: expertName(expert) }));
       await onchange();
     }
   }
+
+  const deleteMessage = $derived.by(() => {
+    if (!deleting) return '';
+    const name = expertName(deleting);
+    const effect = deleting.question ? m.expert_delete_score({ name }) : m.expert_delete_findings({ name });
+    return deleting.is_builtin ? `${effect} ${m.expert_delete_builtin()}` : effect;
+  });
 
   /** The list an expert's results are in. It counts nothing, so it is no drill of a figure. */
   const resultsLink = (e: AgentExpert) => thref(slug, sessionsHref({ expert_id: e.id })); // drilldown-ok: a list, no figure
@@ -75,8 +83,8 @@
 
 <div class="space-y-6">
   <div class="flex items-center justify-between gap-4">
-    <p class="text-sm text-(--text-secondary)">Each expert has one job. It reads a finished session, asks a model, and reports what it finds. It runs in the profiles that choose it.</p>
-    <button type="button" onclick={() => (editing = { saved: null })} class="btn-primary shrink-0">+ New expert</button>
+    <p class="text-sm text-(--text-secondary)">{m.expert_intro()}</p>
+    <button type="button" onclick={() => (editing = { saved: null })} class="btn-primary shrink-0">{m.expert_new_button()}</button>
   </div>
 
   {#key `${defaults.llm} ${defaults.decision}`}
@@ -84,7 +92,7 @@
   {/key}
 
   {#if sorted.length === 0}
-    <div class="card"><EmptyState title="No expert yet" body="Create one with “+ New expert”, then choose it in a profile." /></div>
+    <div class="card"><EmptyState title={m.expert_none_title()} body={m.expert_none_body()} /></div>
   {:else}
     <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
       {#each sorted as e (e.id)}
@@ -92,17 +100,17 @@
           {#snippet control()}
             <Switch
               checked={e.enabled}
-              label={`Switch on ${expertName(e)}`}
-              title={e.enabled ? 'On: the profiles can run it' : 'Off: it runs nowhere'}
+              label={m.expert_switch({ name: expertName(e) })}
+              title={e.enabled ? m.expert_switch_is_on() : m.expert_switch_is_off()}
               save={(next) => enable(e, next)}
             />
           {/snippet}
           {#snippet actions()}
-            <button type="button" onclick={() => (editing = { saved: e })} class="text-(--accent) hover:underline">Edit</button>
+            <button type="button" onclick={() => (editing = { saved: e })} class="text-(--accent) hover:underline">{m.common_edit()}</button>
             {#if e.question}
-              <a href={resultsLink(e)} class="text-(--accent) hover:underline">See results</a>
+              <a href={resultsLink(e)} class="text-(--accent) hover:underline">{m.expert_results()}</a>
             {/if}
-            <button type="button" onclick={() => { if (!refusedByUse(e)) deleting = e; }} class="ml-auto text-(--error) hover:underline">Delete</button>
+            <button type="button" onclick={() => { if (!refusedByUse(e)) deleting = e; }} class="ml-auto text-(--error) hover:underline">{m.common_delete()}</button>
           {/snippet}
         </ExpertCard>
       {/each}
@@ -120,9 +128,9 @@
   />
 {/if}
 
-<Modal open={inUse !== null} title="This expert is in use" maxWidth="max-w-md" onclose={() => (inUse = null)}>
+<Modal open={inUse !== null} title={m.expert_in_use_title()} maxWidth="max-w-md" onclose={() => (inUse = null)}>
   {#if inUse}
-    <p class="text-sm text-(--text-primary)">“{expertName(inUse)}” cannot be deleted or switched off. Take it out of {inUse.used_by.length === 1 ? 'this profile' : 'these profiles'} first:</p>
+    <p class="text-sm text-(--text-primary)">{inUse.used_by.length === 1 ? m.expert_in_use_one({ name: expertName(inUse) }) : m.expert_in_use_other({ name: expertName(inUse) })}</p>
     <ul class="mt-3 space-y-1 text-sm">
       {#each inUse.used_by as use (use.profile_id)}
         <li><a href={thref(slug, profileHref(use.profile_id))} class="text-(--accent) hover:underline">{use.profile_name}</a></li>
@@ -133,11 +141,9 @@
 
 <ConfirmDialog
   open={deleting !== null}
-  title="Delete expert"
-  message={deleting
-    ? `“${expertName(deleting)}” will be deleted. ${deleting.question ? 'Its scores on sessions go with it. What it found stays on them, and the Audit Log keeps its calls.' : 'Its prompt goes with it.'}${deleting.is_builtin ? ' It is built in and stays deleted: restarts and upgrades do not bring it back.' : ''}`
-    : ''}
-  confirmLabel="Delete"
+  title={m.expert_delete_title()}
+  message={deleteMessage}
+  confirmLabel={m.common_delete()}
   destructive
   onconfirm={remove}
   oncancel={() => (deleting = null)}

@@ -3,7 +3,7 @@
 // in `streamscope_core::audit::AuditBadge` — codes are append-only.
 
 import { askOutcomeChip, askOutcomeLabel } from '#lib/askOutcome.js';
-import { formatCost } from './formatters';
+import { formatCost, formatDecimal, formatDuration, formatNumber, formatPercent, withUnit } from './formatters';
 import type { components } from './generated/api-types';
 import type { IconName } from './icons';
 import { m } from './paraglide/messages.js';
@@ -87,10 +87,18 @@ function prettyProtocol(p: string): string {
 }
 
 export const GUARDRAIL_CATEGORY_LABELS: Record<string, string> = {
-  prompt_injection: 'prompt injection',
-  jailbreak: 'jailbreak',
-  pii: 'personal information',
-  policy: 'a rule of your organization',
+  get prompt_injection() {
+    return m.guardrail_category_prompt_injection();
+  },
+  get jailbreak() {
+    return m.guardrail_category_jailbreak();
+  },
+  get pii() {
+    return m.guardrail_category_pii();
+  },
+  get policy() {
+    return m.guardrail_category_policy();
+  },
 };
 
 /** One inline-guardrail finding attached to a rendered conversation event — a
@@ -214,9 +222,9 @@ const ATTENTION_BADGE_CODES: ReadonlySet<AuditBadge['code']> = new Set([
  *  long an entry had been resident, which is a duration — not a timestamp, so
  *  `formatTimeAgo` does not apply. */
 function formatCacheAge(seconds: number): string {
-  if (seconds < 60) return `${Math.round(seconds)}s`;
-  if (seconds < 3600) return `${Math.round(seconds / 60)}m`;
-  return `${(seconds / 3600).toFixed(1)}h`;
+  if (seconds < 60) return withUnit(Math.round(seconds), 's');
+  if (seconds < 3600) return m.duration_minutes({ minutes: formatNumber(Math.round(seconds / 60)) });
+  return withUnit(formatDecimal(seconds / 3600, 1), 'h');
 }
 
 /** Severity rank for `agent_alert` levels, so the collapsed chip keeps the
@@ -313,6 +321,16 @@ export function offeredBadgeFilter(value: string | undefined, surfaces: readonly
   const offered = (c: FilterCode) => filterEntry(c).surfaces.some((sf) => surfaces.includes(sf));
   const v = parseBadgeFilter(value);
   return { with: v.with.filter(offered), without: v.without.filter(offered), unknown: v.unknown };
+}
+
+/** Everything the badge filter asks of a list of `surfaces`, in words. */
+export function badgeFilterWords(value: string | undefined, surfaces: readonly BadgeSurface[]): string[] {
+  const asked = offeredBadgeFilter(value, surfaces);
+  return [
+    ...asked.with.map((c) => filterEntry(c).label),
+    ...asked.without.map((c) => m.browse_badge_without({ badge: filterEntry(c).label })),
+    ...asked.unknown,
+  ];
 }
 
 /** What a list of `surfaces` sends for a `badges` filter value: the offered
@@ -412,262 +430,388 @@ export function detailBadges(
   return dedupeBadgesByCode((row.badges ?? []).filter((b) => !said(b)));
 }
 
-/** What becomes of a text that a detector did not read. */
-const DECIDED = 'In the profile, "If there is no answer" says if it passes.';
-
 /** Why a text was not read, and what became of it. */
 function guardrailErrorText(reason: string): string {
   switch (reason) {
-    // No failure of the detector: it reads the same every time (a limit, no readable text, a cut stream).
-    case 'incomplete_scan':
-      return `A detector did not read all of the text: it is too long, has no readable text, or was only recorded in part. ${DECIDED}`;
-    case 'refused':
-      return `A classifier could not read a part of the text: the part is too long for it, or it had an error. It is read again with the next request. ${DECIDED}`;
-    // What fits depends on what else was read with it.
-    case 'round_budget':
-      return `A classifier had no time left to read all of the text. It is read again with the next request. ${DECIDED}`;
-    case 'credential':
-      return `A hosted classifier has no credential that can be used. Enter it under Guardrail → Definitions. ${DECIDED}`;
-    case 'credential_refused':
-      return `A hosted classifier refused the credential (HTTP 401 or 403), or its quota is used up. Check it under Guardrail → Definitions. ${DECIDED}`;
-    case 'settings':
-      return `The saved settings of a classifier cannot be read. Save them again under Guardrail → Definitions. ${DECIDED}`;
     // Personal information is looked for in the gateway: it asks nobody, and what it did not read passes.
     case 'pii_incomplete':
-      return 'The arguments of this tool call were too long or too deep to be read in full for personal information. The part that was not read was not checked, and the call was not refused for it.';
+      return m.guardrail_error_pii_incomplete();
     case 'pii_unfinished':
-      return 'The search for personal information did not finish. The text was not checked, and it was not withheld for it.';
+      return m.guardrail_error_pii_unfinished();
     default:
-      return `A detector gave no answer (${reason}). ${DECIDED}`;
+      return `${(UNREAD.get(reason) ?? m.guardrail_error_no_answer)({ reason })} ${m.guardrail_error_decided()}`;
   }
 }
 
+/** Why a detector did not read a text; any other reason: it gave no answer. */
+const UNREAD = new Map<string, (inputs: { reason: string }) => string>([
+  // No failure of the detector: it reads the same every time (a limit, no readable text, a cut stream).
+  ['incomplete_scan', m.guardrail_error_incomplete_scan],
+  ['refused', m.guardrail_error_refused],
+  // What fits depends on what else was read with it.
+  ['round_budget', m.guardrail_error_round_budget],
+  ['credential', m.guardrail_error_credential],
+  ['credential_refused', m.guardrail_error_credential_refused],
+  ['settings', m.guardrail_error_settings],
+]);
+
+/** A text and the names it is about, when there are any: "2 tool calls: a, b". */
+function listed(text: string, names: readonly string[]): string {
+  return names.length > 0 ? m.text_with_names({ text, names: names.join(', ') }) : text;
+}
+
+function toolCalls(b: { count: number; names: readonly string[] }): string {
+  return listed(b.count === 1 ? m.badge_tip_calls_one() : m.badge_tip_calls_other({ count: formatNumber(b.count) }), b.names);
+}
+
+function categoryNames(categories: readonly string[]): string {
+  return categories.map((c) => GUARDRAIL_CATEGORY_LABELS[c] ?? c).join(', ');
+}
+
+const ALERT_LEVELS: Record<components['schemas']['AlertLevel'], () => string> = {
+  major: m.badge_alert_level_major,
+  minor: m.badge_alert_level_minor,
+  info: m.badge_alert_level_info,
+};
+
+function alertLevel(level: components['schemas']['AlertLevel']): string {
+  return ALERT_LEVELS[level]?.() ?? level;
+}
+
+// Authoritative list lives in `crates/streamscope-proxy/src/mcp/jsonrpc.rs`
+// — keep this map in sync with the constants there.
+const RPC_ERRORS = new Map<number, () => string>([
+  [-32001, m.rpc_error_route_not_found],
+  [-32002, m.rpc_error_resource_not_found],
+  [-32003, m.rpc_error_upstream],
+  [-32004, m.rpc_error_tool_not_found],
+  [-32401, m.rpc_error_auth_required],
+  [-32403, m.rpc_error_scope],
+  [-32429, m.rpc_error_rate_limited],
+  [-32500, m.rpc_error_upstream_credential],
+  [-32501, m.rpc_error_user_credential_missing],
+  [-32502, m.rpc_error_user_credential_expired],
+  [-32503, m.rpc_error_oauth_refresh],
+  [-32504, m.rpc_error_oauth_client],
+  [-32505, m.rpc_error_ssrf],
+  [-32506, m.rpc_error_blocked],
+  [-32507, m.rpc_error_session_lost],
+  [-32508, m.rpc_error_upstream_config],
+  [-32509, m.rpc_error_upstream_input],
+  [-32600, m.rpc_error_invalid_request],
+  [-32601, m.rpc_error_method_not_found],
+  [-32602, m.rpc_error_invalid_params],
+  [-32603, m.rpc_error_internal],
+  [-32700, m.rpc_error_parse],
+]);
+
+/** Why an answer was not stored in the cache. */
+const STORE_SKIPPED = new Map<string, () => string>([
+  ['tool_calls', m.cache_skip_tool_calls],
+  ['generated_media', m.cache_skip_generated_media],
+  ['citations', m.cache_skip_citations],
+  ['refusal', m.cache_skip_refusal],
+  ['error_status', m.cache_skip_error_status],
+  ['incomplete_response', m.cache_skip_incomplete],
+  ['paused_turn', m.cache_skip_paused],
+  ['several_calls', m.cache_skip_several_calls],
+  ['zero_completion', m.cache_skip_zero_completion],
+  ['empty_response', m.cache_skip_empty],
+  ['unrenderable_response', m.cache_skip_unrenderable],
+  ['multi_choice', m.cache_skip_multi_choice],
+  ['entry_too_large', m.cache_skip_entry_too_large],
+  ['cache_full', m.cache_skip_full],
+  ['client_bypass', m.cache_skip_client_bypass],
+]);
+
+/** Why two prompts could not be compared by meaning. */
+const SEMANTIC_SKIPPED = new Map<string, () => string>([
+  ['no_embedding_alias', m.cache_semantic_no_alias],
+  ['embedding_alias_unresolved', m.cache_semantic_unresolved],
+  ['embedding_failed', m.cache_semantic_failed],
+  ['embedding_timeout', m.cache_semantic_timeout],
+]);
+
+type LimitBucket = Extract<AuditBadge, { code: 'over_limit_admitted' }>['bucket'];
+const LIMIT_OF: Record<LimitBucket, () => string> = {
+  organisation: m.badge_limit_of_organisation,
+  workspace: m.badge_limit_of_workspace,
+  member: m.badge_limit_of_member,
+  key: m.badge_limit_of_key,
+};
+
+type LoopAction = Exclude<Extract<AuditBadge, { code: 'tool_loop' }>['action'], 'detected'>;
+const LOOP_DID: Record<LoopAction, () => string> = {
+  nudged: m.badge_loop_nudged,
+  stopped: m.badge_loop_stopped,
+  stop_skipped: m.badge_loop_stop_skipped,
+};
+/** What the gateway would have done, had it acted. */
+const LOOP_WOULD: Partial<Record<string, () => string>> = {
+  nudged: m.badge_loop_would_nudge,
+  stopped: m.badge_loop_would_stop,
+  stop_skipped: m.badge_loop_would_skip,
+};
+
 export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
   modified: {
-    label: 'Modified',
+    get label() {
+      return m.badge_label_modified();
+    },
     help: () => m.badge_help_modified(),
     family: 'policy',
     surfaces: ['llm', 'mcp', 'a2a'],
     tooltip: (_b, ctx) => {
       const names = ctx?.modifyingTransforms ?? [];
-      if (names.length === 0) {
-        return 'Transforms modified the request or response (system prompt injection or content change)';
-      }
-      return `Modified by: ${names.join(', ')}`;
+      return names.length === 0 ? m.badge_tip_modified() : m.badge_tip_modified_by({ names: names.join(', ') });
     },
     classes: 'bg-(--success-bg) text-(--success-text) border border-(--success-border)',
     iconName: 'pencil',
   },
   modified_not_applied: {
-    label: 'Would change',
+    get label() {
+      return m.badge_label_modified_not_applied();
+    },
     help: () => m.badge_help_modified_not_applied(),
     family: 'policy',
     surfaces: ['llm', 'mcp', 'a2a'],
-    tooltip: () =>
-      'Policy produced a rewrite or a refusal that did not reach the wire — the tool policy observes, the submitting enforcement point is verdict-only, the analyzed answer had already reached the client, the block was a signed thinking block the provider requires back unchanged, a request script made an edit the request has no place for, or a script reshaping the conversation rebuilt a turn without content it could not see (an image, thinking, a signature)',
+    tooltip: () => m.badge_tip_modified_not_applied(),
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'pencil',
   },
   compressed: {
-    label: 'Compressed',
+    get label() {
+      return m.badge_label_compressed();
+    },
     help: () => m.badge_help_compressed(),
     family: 'translation',
     surfaces: ['llm'],
     tooltip: (_b, ctx) => {
       const mc = ctx?.messageCount;
       if (mc && mc.before !== mc.after) {
-        return `Context compressed: ${mc.before} → ${mc.after} messages (new session baseline)`;
+        return m.badge_tip_compressed_count({ before: formatNumber(mc.before), after: formatNumber(mc.after) });
       }
-      return 'Context-window compression engaged — turn was treated as a new session baseline';
+      return m.badge_tip_compressed();
     },
     classes: 'bg-(--warning)/10 text-(--warning) border border-(--warning)',
     iconName: 'arrowDown',
   },
   refusal: {
-    label: 'Refusal',
+    get label() {
+      return m.badge_label_refusal();
+    },
     help: () => m.badge_help_refusal(),
     family: 'policy',
     surfaces: ['llm'],
-    tooltip: () => 'The model refused: the answer is its refusal, not a reply',
+    tooltip: () => m.badge_tip_refusal(),
     classes: 'bg-(--warning)/10 text-(--warning) border border-(--warning)',
     iconName: 'shield',
   },
   json_healed: {
-    label: 'JSON Healed',
+    get label() {
+      return m.badge_label_json_healed();
+    },
     help: () => m.badge_help_json_healed(),
     family: 'translation',
     surfaces: ['llm'],
-    tooltip: () => 'Upstream returned malformed JSON; the gateway repaired it before forwarding',
+    tooltip: () => m.badge_tip_json_healed(),
     classes: 'bg-(--success)/10 text-(--success) border border-(--success)',
     iconName: 'checkCircle',
   },
   tool_blocked: {
-    label: 'Tool Blocked',
+    get label() {
+      return m.badge_label_tool_blocked();
+    },
     help: () => m.badge_help_tool_blocked(),
     family: 'policy',
     surfaces: ['llm', 'mcp', 'a2a'],
     tooltip: (b) => {
       if (b.code !== 'tool_blocked') return '';
-      const phase = b.phase === 'request' ? 'Request' : 'Response';
-      const list = b.names.length > 0 ? `: ${b.names.join(', ')}` : '';
-      return `${phase}-phase tool policy blocked ${b.count} tool call(s)${list}`;
+      const calls = toolCalls(b);
+      return b.phase === 'request' ? m.badge_tip_tool_blocked_request({ calls }) : m.badge_tip_tool_blocked_response({ calls });
     },
     classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'policy',
   },
   tool_block_not_applied: {
-    label: 'Would block',
+    get label() {
+      return m.badge_label_tool_block_not_applied();
+    },
     help: () => m.badge_help_tool_block_not_applied(),
     family: 'policy',
     surfaces: ['llm', 'mcp', 'a2a'],
     tooltip: (b) => {
       if (b.code !== 'tool_block_not_applied') return '';
-      const phase = b.phase === 'request' ? 'Request' : 'Response';
-      const list = b.names.length > 0 ? `: ${b.names.join(', ')}` : '';
-      return `${phase}-phase tool policy would have blocked ${b.count} tool call(s)${list}, and they were not stopped: the tool policy observes, the submitting enforcement point is verdict-only, or the analyzed answer had already reached the client`;
+      const calls = toolCalls(b);
+      return b.phase === 'request' ? m.badge_tip_would_block_request({ calls }) : m.badge_tip_would_block_response({ calls });
     },
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'policy',
   },
   tool_blocked_overflow: {
-    label: 'Tool Block Overflow',
+    get label() {
+      return m.badge_label_tool_blocked_overflow();
+    },
     help: () => m.badge_help_tool_blocked_overflow(),
     family: 'policy',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'tool_blocked_overflow') return '';
-      const list = b.names.length > 0 ? `: ${b.names.join(', ')}` : '';
-      return `Tool block exceeded the analysis window — fail-closed dropped ${b.count} call(s)${list}`;
+      return m.badge_tip_tool_overflow({ calls: toolCalls(b) });
     },
     classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',
   },
   block_overflow: {
-    label: 'Block Overflow',
+    get label() {
+      return m.badge_label_block_overflow();
+    },
     help: () => m.badge_help_block_overflow(),
     family: 'policy',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'block_overflow') return '';
-      return `${b.kind === 'text' ? 'Text' : 'Thinking'} block exceeded the buffered-event cap — ${b.count} block(s) dropped (fail-closed)`;
+      const count = formatNumber(b.count);
+      if (b.kind === 'text') return b.count === 1 ? m.badge_tip_text_overflow_one() : m.badge_tip_text_overflow_other({ count });
+      return b.count === 1 ? m.badge_tip_thinking_overflow_one() : m.badge_tip_thinking_overflow_other({ count });
     },
     classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',
   },
   script_error: {
-    label: 'Script Error',
+    get label() {
+      return m.badge_label_script_error();
+    },
     help: () => m.badge_help_script_error(),
     family: 'policy',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'script_error') return '';
-      const phase = b.phase === 'request' ? 'request' : 'response';
-      const progs = b.programs.length > 0 ? `: ${b.programs.join(', ')}` : '';
-      return `${b.count} ${phase}-phase script(s) failed in fail-closed mode${progs}`;
+      const count = formatNumber(b.count);
+      const one = b.count === 1;
+      const failed =
+        b.phase === 'request'
+          ? one ? m.badge_tip_script_request_one() : m.badge_tip_script_request_other({ count })
+          : one ? m.badge_tip_script_response_one() : m.badge_tip_script_response_other({ count });
+      return listed(failed, b.programs);
     },
     classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',
   },
   protocol_translated: {
-    label: 'Protocol Translated',
+    get label() {
+      return m.badge_label_protocol_translated();
+    },
     help: () => m.badge_help_protocol_translated(),
     family: 'translation',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'protocol_translated') return '';
-      const base = `Cross-protocol translation: ${prettyProtocol(b.from)} → ${prettyProtocol(b.to)}`;
+      const base = m.badge_tip_protocol({ from: prettyProtocol(b.from), to: prettyProtocol(b.to) });
       const dropped = b.not_carried ?? [];
-      return dropped.length ? `${base}. Not carried to the upstream: ${dropped.join('; ')}` : base;
+      return dropped.length ? `${base}. ${m.badge_tip_not_carried({ parts: dropped.join('; ') })}` : base;
     },
     classes: 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)',
     iconName: 'arrowsLR',
   },
   upstream_adapted: {
-    label: 'Adapted to upstream',
+    get label() {
+      return m.badge_label_upstream_adapted();
+    },
     help: () => m.badge_help_upstream_adapted(),
     family: 'translation',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'upstream_adapted') return '';
       const api =
-        b.dialect === 'mistral' ? 'Mistral' : b.dialect === 'anthropic' ? 'Anthropic' : 'OpenAI-compatible';
-      const parts = [`The request was adapted to the ${api} API`];
+        b.dialect === 'mistral' ? 'Mistral' : b.dialect === 'anthropic' ? 'Anthropic' : m.badge_tip_adapted_compatible();
+      const parts = [m.badge_tip_adapted({ api })];
       const adapted = b.adapted ?? [];
       const dropped = b.not_carried ?? [];
-      if (adapted.length) parts.push(`Rewritten: ${adapted.join('; ')}`);
-      if (dropped.length) parts.push(`Not carried to the upstream: ${dropped.join('; ')}`);
+      if (adapted.length) parts.push(m.badge_tip_rewritten({ parts: adapted.join('; ') }));
+      if (dropped.length) parts.push(m.badge_tip_not_carried({ parts: dropped.join('; ') }));
       return parts.join('. ');
     },
     classes: 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)',
     iconName: 'arrowsLR',
   },
   capability_rerouted: {
-    label: 'Rerouted',
+    get label() {
+      return m.badge_label_capability_rerouted();
+    },
     help: () => m.badge_help_capability_rerouted(),
     family: 'translation',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'capability_rerouted') return '';
-      return `${b.from} cannot serve this request — ${b.reason} The gateway forwarded it to the next model on this alias that can.`;
+      return m.badge_tip_rerouted({ model: b.from, reason: b.reason });
     },
     classes: 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)',
     iconName: 'compass',
   },
   catchall: {
-    label: 'Catchall',
+    get label() {
+      return m.badge_label_catchall();
+    },
     help: () => m.badge_help_catchall(),
     family: 'translation',
     surfaces: ['llm'],
     tooltip: (_b, ctx) => {
       const c = ctx?.catchall;
       if (c && (c.method || c.path)) {
-        const m = c.method ?? '?';
-        const p = c.path ?? '?';
-        return `Catch-all: ${m} ${p}`;
+        return m.badge_tip_catchall_path({ method: c.method ?? '?', path: c.path ?? '?' });
       }
-      return 'Hit the catch-all proxy — request path did not match a dedicated handler';
+      return m.badge_tip_catchall();
     },
     classes: 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)',
     iconName: 'compass',
   },
   sanitized_tool_names: {
-    label: 'Tool Names Sanitized',
+    get label() {
+      return m.badge_label_sanitized_tool_names();
+    },
     help: () => m.badge_help_sanitized_tool_names(),
     family: 'translation',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'sanitized_tool_names') return '';
-      return `${b.count} tool name(s) rewritten before forwarding upstream`;
+      return b.count === 1 ? m.badge_tip_names_one() : m.badge_tip_names_other({ count: formatNumber(b.count) });
     },
     classes: 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)',
     iconName: 'broom',
   },
   response_sanitized_tool_names: {
-    label: 'Response Tool Names Sanitized',
+    get label() {
+      return m.badge_label_response_sanitized_tool_names();
+    },
     help: () => m.badge_help_response_sanitized_tool_names(),
     family: 'translation',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'response_sanitized_tool_names') return '';
-      return `${b.count} tool name(s) emitted by the model rewritten before delivery to the client (see transform_diff.injection_blocks for the original→sanitized mapping)`;
+      return b.count === 1 ? m.badge_tip_response_names_one() : m.badge_tip_response_names_other({ count: formatNumber(b.count) });
     },
     classes: 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)',
     iconName: 'broom',
   },
   agent_alert: {
-    label: 'Agent Alert',
+    get label() {
+      return m.badge_label_agent_alert();
+    },
     help: () => m.badge_help_agent_alert(),
     family: 'alert',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'agent_alert') return '';
-      return `Agent expert "${b.axis}" raised a ${b.level} alert`;
+      return m.badge_tip_agent_alert({ expert: b.axis, level: alertLevel(b.level) });
     },
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'bell',
   },
   session_alert: {
-    label: 'Session Alert',
+    get label() {
+      return m.badge_label_session_alert();
+    },
     help: () => m.badge_help_session_alert(),
     family: 'alert',
     surfaces: ['llm', 'mcp', 'web', 'a2a'],
@@ -675,7 +819,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       if (b.code !== 'session_alert') return '';
       // The session's most severe level and every expert that raised an alert
       // on it; the per-expert breakdown is in the session detail.
-      return `Session alert (${b.level}, the most severe) raised by ${b.experts.join(', ')} — open the session for the per-expert breakdown`;
+      return m.badge_tip_session_alert({ level: alertLevel(b.level), experts: b.experts.join(', ') });
     },
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'bell',
@@ -683,69 +827,49 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
   // MCP-specific signals. Both share the operator-attention treatment so
   // they show up alongside `tool_blocked` etc. with the same visual weight.
   mcp_rpc_error: {
-    label: 'RPC Error',
+    get label() {
+      return m.badge_label_mcp_rpc_error();
+    },
     help: () => m.badge_help_mcp_rpc_error(),
     family: 'mcp',
     surfaces: ['mcp'],
     tooltip: (b) => {
       if (b.code !== 'mcp_rpc_error') return '';
-      // Authoritative list lives in `crates/streamscope-proxy/src/mcp/jsonrpc.rs`
-      // — keep this map in sync with the constants there.
-      const codeMap: Record<number, string> = {
-        [-32001]: 'route not found',
-        [-32002]: 'resource not found',
-        [-32003]: 'upstream error',
-        [-32004]: 'tool not found',
-        [-32401]: 'auth required',
-        [-32403]: 'insufficient scope',
-        [-32429]: 'rate limited',
-        [-32500]: 'upstream credential unavailable',
-        [-32501]: 'user credential missing',
-        [-32502]: 'user credential expired',
-        [-32503]: 'user oauth refresh failed',
-        [-32504]: 'oauth client not configured',
-        [-32505]: 'ssrf refused',
-        [-32506]: 'blocked by a tool rule or by the guardrail',
-        [-32507]: 'upstream session lost',
-        [-32508]: 'upstream configuration unsupported',
-        [-32509]: 'upstream input unsupported',
-        [-32600]: 'invalid request',
-        [-32601]: 'method not found',
-        [-32602]: 'invalid params',
-        [-32603]: 'internal error',
-        [-32700]: 'parse error',
-      };
       // Recorded only: the tool ran and its result said it failed
       // (`isError`), which the client received as a result, not an error.
-      if (b.rpc_code === -32510) return 'The tool reported an error in its result (isError)';
-      const label = codeMap[b.rpc_code] ?? `code ${b.rpc_code}`;
-      return `JSON-RPC error ${b.rpc_code} — ${label}`;
+      if (b.rpc_code === -32510) return m.badge_tip_rpc_tool_failed();
+      const meaning = RPC_ERRORS.get(b.rpc_code)?.() ?? m.rpc_error_code({ code: b.rpc_code });
+      return m.badge_tip_rpc({ code: b.rpc_code, meaning });
     },
     classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',
   },
   mcp_legacy_sse: {
-    label: 'Legacy SSE',
+    get label() {
+      return m.badge_label_mcp_legacy_sse();
+    },
     help: () => m.badge_help_mcp_legacy_sse(),
     family: 'mcp',
     surfaces: ['mcp'],
-    tooltip: () =>
-      'Upstream is using the legacy text/event-stream GET transport — has not migrated to Streamable HTTP (MCP spec 2025-03-26+)',
+    tooltip: () => m.badge_tip_legacy_sse(),
     classes: 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)',
     iconName: 'arrowsLR',
   },
   mcp_sampling_intercepted: {
-    label: 'Sampling Intercepted',
+    get label() {
+      return m.badge_label_mcp_sampling_intercepted();
+    },
     help: () => m.badge_help_mcp_sampling_intercepted(),
     family: 'mcp',
     surfaces: ['mcp'],
-    tooltip: () =>
-      'Upstream sampling/createMessage was answered by the gateway via the LLM pipeline (auth, budgets, audit, transforms) instead of being forwarded to the agent',
+    tooltip: () => m.badge_tip_sampling_intercepted(),
     classes: 'bg-(--accent)/15 text-(--accent) border border-(--accent)',
     iconName: 'shield',
   },
   tool_asked: {
-    label: 'Ask rule',
+    get label() {
+      return m.badge_label_tool_asked();
+    },
     chip: (b) => (b.code === 'tool_asked' ? askOutcomeChip(b.outcome) : ''),
     help: () => m.badge_help_tool_asked(),
     family: 'policy',
@@ -755,447 +879,461 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     iconName: 'user',
   },
   mcp_tool_search: {
-    label: 'Via search',
+    get label() {
+      return m.badge_label_mcp_tool_search();
+    },
     help: () => m.badge_help_mcp_tool_search(),
     family: 'mcp',
     surfaces: ['mcp'],
-    tooltip: () => "Found and called through the workspace's shared MCP connection (search, then call)",
+    tooltip: () => m.badge_tip_tool_search(),
     classes: 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)',
     iconName: 'search',
   },
   llm_synthetic_sampling: {
-    label: 'Synthetic Sampling',
+    get label() {
+      return m.badge_label_llm_synthetic_sampling();
+    },
     help: () => m.badge_help_llm_synthetic_sampling(),
     family: 'mcp',
     surfaces: ['llm'],
-    tooltip: () =>
-      'LLM call synthesized by the gateway in response to an MCP sampling/createMessage interception (not initiated by an upstream client)',
+    tooltip: () => m.badge_tip_synthetic_sampling(),
     classes: 'bg-(--accent)/15 text-(--accent) border border-(--accent)',
     iconName: 'shield',
   },
   // Web-search signals — emitted by the built-in `/mcp/web` virtual server
   // and (when enabled) the cross-protocol substitution loop.
   web_blocked: {
-    label: 'Web Blocked',
+    get label() {
+      return m.badge_label_web_blocked();
+    },
     help: () => m.badge_help_web_blocked(),
     family: 'web',
     surfaces: ['mcp', 'web'],
-    tooltip: () =>
-      'Web-search request was blocked by tool policy before reaching the upstream search engine',
+    tooltip: () => m.badge_tip_web_blocked(),
     classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'policy',
   },
   web_url_filtered: {
-    label: 'URL Filtered',
+    get label() {
+      return m.badge_label_web_url_filtered();
+    },
     help: () => m.badge_help_web_url_filtered(),
     family: 'web',
     surfaces: ['web'],
     tooltip: (b) => {
       if (b.code !== 'web_url_filtered') return '';
-      return `${b.count} URL(s) dropped by a URL filter: the Web tool's destination lists, or the client's own domain list (the web audit row names which)`;
+      return b.count === 1 ? m.badge_tip_url_filtered_one() : m.badge_tip_url_filtered_other({ count: formatNumber(b.count) });
     },
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'shield',
   },
   web_all_results_filtered: {
-    label: 'All Results Filtered',
+    get label() {
+      return m.badge_label_web_all_results_filtered();
+    },
     help: () => m.badge_help_web_all_results_filtered(),
     family: 'web',
     surfaces: ['web'],
-    tooltip: () =>
-      'Every result returned by the upstream search engine was filtered out by tenant policy — empty result list returned to the model',
+    tooltip: () => m.badge_tip_web_all_filtered(),
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'shield',
   },
   web_rate_limited: {
-    label: 'Rate Limited',
+    get label() {
+      return m.badge_label_web_rate_limited();
+    },
     help: () => m.badge_help_web_rate_limited(),
     family: 'web',
     surfaces: ['web'],
-    tooltip: () => 'Web-search call rejected: per-tenant rate limit exceeded',
+    tooltip: () => m.badge_tip_web_rate_limited(),
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_content_stripped: {
-    label: 'Content Stripped',
+    get label() {
+      return m.badge_label_web_content_stripped();
+    },
     help: () => m.badge_help_web_content_stripped(),
     family: 'web',
     surfaces: ['web'],
     tooltip: (b) => {
       if (b.code !== 'web_content_stripped') return '';
-      return `Web-fetch content stripped before reaching the model: ${b.reason}`;
+      const reason =
+        b.reason === 'oversized' ? m.badge_web_stripped_oversized() : b.reason === 'fetch_memory' ? m.badge_web_stripped_memory() : b.reason;
+      return m.badge_tip_web_stripped({ reason });
     },
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'broom',
   },
   record_stripped: {
-    label: 'Record Stripped',
+    get label() {
+      return m.badge_label_record_stripped();
+    },
     help: () => m.badge_help_record_stripped(),
     family: 'record',
     surfaces: ['llm', 'mcp', 'web', 'a2a'],
     tooltip: (b) => {
       if (b.code !== 'record_stripped') return '';
-      const why = b.reason === 'too_deep' ? 'nested too deep' : 'too large';
-      return `This record was ${why} for the gateway to deliver whole: its structured payloads (parameters, results, diffs) were not stored and long text may be replaced by a size note — identity, status, tokens and cost were kept`;
+      return b.reason === 'too_deep' ? m.badge_tip_record_too_deep() : m.badge_tip_record_too_large();
     },
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'broom',
   },
   content_unavailable: {
-    label: 'Content Unavailable',
+    get label() {
+      return m.badge_label_content_unavailable();
+    },
     help: () => m.badge_help_content_unavailable(),
     family: 'record',
     surfaces: ['llm'],
-    tooltip: () =>
-      'Some content this request named — a conversation message, its tool definitions, its system prompt or a media file — never reached the console: the gateway could not deliver it, or the console could not store it. The request is recorded and its conversation renders without that content',
+    tooltip: () => m.badge_tip_content_unavailable(),
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_ssrf_refused: {
-    label: 'SSRF Refused',
+    get label() {
+      return m.badge_label_web_ssrf_refused();
+    },
     help: () => m.badge_help_web_ssrf_refused(),
     family: 'web',
     surfaces: ['web'],
-    tooltip: () =>
-      'Web-fetch URL pointed at a private / link-local / loopback address — refused by the SSRF guard before any network call',
+    tooltip: () => m.badge_tip_ssrf(),
     classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'shield',
   },
   web_scheme_refused: {
-    label: 'Scheme Refused',
+    get label() {
+      return m.badge_label_web_scheme_refused();
+    },
     help: () => m.badge_help_web_scheme_refused(),
     family: 'web',
     surfaces: ['web'],
-    tooltip: () =>
-      'Web-fetch URL used a non-http(s) scheme (file:, gopher:, javascript:, …) — refused by the scheme allowlist',
+    tooltip: () => m.badge_tip_scheme(),
     classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'shield',
   },
   web_substituted_server: {
-    label: 'Server Tool Substituted',
+    get label() {
+      return m.badge_label_web_substituted_server();
+    },
     help: () => m.badge_help_web_substituted_server(),
     family: 'web',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'web_substituted_server') return '';
-      const base = `Native server-tool ${b.server_type} replaced with the gateway's filtered web executor`;
+      const base = m.badge_tip_substituted_server({ tool: b.server_type });
       // Absent on a row with none, and on rows written before it was recorded.
       const notApplied = b.not_honoured ?? [];
       return notApplied.length > 0
-        ? `${base}. The client's own settings on that tool were not applied: ${notApplied.join(', ')}`
+        ? `${base}. ${m.badge_tip_substituted_not_applied({ settings: notApplied.join(', ') })}`
         : base;
     },
     classes: 'bg-(--accent)/15 text-(--accent) border border-(--accent)',
     iconName: 'arrowsLR',
   },
   web_substituted_client: {
-    label: 'Client Tool Substituted',
+    get label() {
+      return m.badge_label_web_substituted_client();
+    },
     help: () => m.badge_help_web_substituted_client(),
     family: 'web',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'web_substituted_client') return '';
-      return `Client tool ${b.client_label} routed through the gateway's filtered web executor`;
+      return m.badge_tip_substituted_client({ tool: b.client_label });
     },
     classes: 'bg-(--accent)/15 text-(--accent) border border-(--accent)',
     iconName: 'arrowsLR',
   },
   web_substitution_max_iter: {
-    label: 'Substitution Max Iter',
+    get label() {
+      return m.badge_label_web_substitution_max_iter();
+    },
     help: () => m.badge_help_web_substitution_max_iter(),
     family: 'web',
     surfaces: ['llm'],
-    tooltip: () =>
-      'Substitution loop hit the per-request iteration cap and stopped — final upstream output was forwarded as-is',
+    tooltip: () => m.badge_tip_sub_max_iter(),
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_substitution_tool_error: {
-    label: 'Substitution Error',
+    get label() {
+      return m.badge_label_web_substitution_tool_error();
+    },
     help: () => m.badge_help_web_substitution_tool_error(),
     family: 'web',
     surfaces: ['llm'],
-    tooltip: () =>
-      'Substituted web call returned an executor error — the model received the error and continued',
+    tooltip: () => m.badge_tip_sub_error(),
     classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',
   },
   web_substitution_truncated_stream: {
-    label: 'Substitution Truncated',
+    get label() {
+      return m.badge_label_web_substitution_truncated_stream();
+    },
     help: () => m.badge_help_web_substitution_truncated_stream(),
     family: 'web',
     surfaces: ['llm'],
-    tooltip: () =>
-      'Upstream stream ended without a Done event while pending intercepts were queued — the loop forwarded the last bytes as-is and dropped the pending intercepts',
+    tooltip: () => m.badge_tip_sub_truncated(),
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_substitution_mixed_pending: {
-    label: 'Substitution Mixed-Pending',
+    get label() {
+      return m.badge_label_web_substitution_mixed_pending();
+    },
     help: () => m.badge_help_web_substitution_mixed_pending(),
     family: 'web',
     surfaces: ['llm'],
-    tooltip: () =>
-      'One upstream turn emitted both intercepted and real tool_use blocks. The agent loop dispatched the intercepted call for audit and parked the result; the next request in the same session splices it back into history.',
+    tooltip: () => m.badge_tip_sub_mixed(),
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_substitution_mixed_pending_spliced: {
-    label: 'Substitution Mixed-Pending Spliced',
+    get label() {
+      return m.badge_label_web_substitution_mixed_pending_spliced();
+    },
     help: () => m.badge_help_web_substitution_mixed_pending_spliced(),
     family: 'web',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'web_substitution_mixed_pending_spliced') return '';
-      return `${b.count} parked mixed-pending result${b.count === 1 ? '' : 's'} from a prior request in this session were folded into the conversation as synthesised assistant tool_use → user tool_result pairs before forwarding upstream`;
+      return b.count === 1 ? m.badge_tip_sub_spliced_one() : m.badge_tip_sub_spliced_other({ count: formatNumber(b.count) });
     },
     classes: 'bg-(--success-bg) text-(--success-text) border border-(--success-border)',
     iconName: 'alert',
   },
   web_substitution_mixed_pending_splice_failed: {
-    label: 'Substitution Mixed-Pending Splice Failed',
+    get label() {
+      return m.badge_label_web_substitution_mixed_pending_splice_failed();
+    },
     help: () => m.badge_help_web_substitution_mixed_pending_splice_failed(),
     family: 'web',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'web_substitution_mixed_pending_splice_failed') return '';
-      return `${b.count} parked mixed-pending result${b.count === 1 ? '' : 's'} were drained from the cross-request cache but could not be folded into the upstream request (translation or re-parse failed) and were dropped — see injection_blocks for the underlying error`;
+      return b.count === 1 ? m.badge_tip_sub_splice_failed_one() : m.badge_tip_sub_splice_failed_other({ count: formatNumber(b.count) });
     },
     classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',
   },
   web_replay_folded: {
-    label: 'Web Replay Folded',
+    get label() {
+      return m.badge_label_web_replay_folded();
+    },
     help: () => m.badge_help_web_replay_folded(),
     family: 'web',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'web_replay_folded') return '';
-      return `${b.count} web tool result${b.count === 1 ? '' : 's'} the client sent back could not be restored as the call the gateway ran and ${b.count === 1 ? 'was' : 'were'} forwarded as marked text instead`;
+      return b.count === 1 ? m.badge_tip_replay_folded_one() : m.badge_tip_replay_folded_other({ count: formatNumber(b.count) });
     },
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_substitution_withheld: {
-    label: 'Substitution Withheld',
+    get label() {
+      return m.badge_label_web_substitution_withheld();
+    },
     help: () => m.badge_help_web_substitution_withheld(),
     family: 'web',
     surfaces: ['llm'],
-    tooltip: () =>
-      'The model called a web tool beside a call the client runs, in one turn: the web call was withheld and not run (the model asks again once it has the client\'s results)',
+    tooltip: () => m.badge_tip_sub_withheld(),
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_substitution_forward_failed: {
-    label: 'Substitution Forward Failed',
+    get label() {
+      return m.badge_label_web_substitution_forward_failed();
+    },
     help: () => m.badge_help_web_substitution_forward_failed(),
     family: 'web',
     surfaces: ['llm'],
-    tooltip: () =>
-      'Re-issuing the upstream call after a substitution round failed (transport / HTTP error / closure missing); the agent loop stopped and yielded a synthetic error marker to the client',
+    tooltip: () => m.badge_tip_sub_forward_failed(),
     classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',
   },
   web_substitution_serialize_failed: {
-    label: 'Substitution Serialize Failed',
+    get label() {
+      return m.badge_label_web_substitution_serialize_failed();
+    },
     help: () => m.badge_help_web_substitution_serialize_failed(),
     family: 'web',
     surfaces: ['llm'],
-    tooltip: () =>
-      'Re-serializing the cumulative DomainRequest for the next substitution round failed; the agent loop stopped and yielded a synthetic error marker',
+    tooltip: () => m.badge_tip_sub_serialize_failed(),
     classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',
   },
   web_substitution_non_streaming: {
-    label: 'Substitution Non-Streaming',
+    get label() {
+      return m.badge_label_web_substitution_non_streaming();
+    },
     help: () => m.badge_help_web_substitution_non_streaming(),
     family: 'web',
     surfaces: ['llm'],
-    tooltip: () =>
-      'A non-streaming request matched a substitution rule, but the agent loop is streaming-only — the upstream tool_use was forwarded to the client unchanged',
+    tooltip: () => m.badge_tip_sub_non_streaming(),
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_substitution_history_cap: {
-    label: 'Substitution History Cap',
+    get label() {
+      return m.badge_label_web_substitution_history_cap();
+    },
     help: () => m.badge_help_web_substitution_history_cap(),
     family: 'web',
     surfaces: ['llm'],
-    tooltip: () =>
-      'Cumulative DomainRequest body for the next substitution round exceeded web.substitution_history_max_bytes — the loop dropped its oldest tool_use/tool_result splices to bring the body under cap',
+    tooltip: () => m.badge_tip_sub_history_cap(),
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_substitution_cancelled: {
-    label: 'Substitution Cancelled',
+    get label() {
+      return m.badge_label_web_substitution_cancelled();
+    },
     help: () => m.badge_help_web_substitution_cancelled(),
     family: 'web',
     surfaces: ['llm'],
-    tooltip: () =>
-      'Substitution agent loop was cancelled mid-flight (client SSE disconnect or upstream timeout) — pending intercepted calls were dropped without dispatching, no further upstream egress was incurred',
+    tooltip: () => m.badge_tip_sub_cancelled(),
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   // What a detector of the guardrail found while the request passed.
   guardrail: {
-    label: 'Guardrail',
+    get label() {
+      return m.badge_label_guardrail();
+    },
     help: () => m.badge_help_guardrail(),
     family: 'guardrail',
     // Not in the filter: what the guardrail found is the row's finding (`Found`).
     surfaces: [],
     tooltip: (b) => {
       if (b.code !== 'guardrail') return '';
-      const cats = b.categories
-        .map((c) => GUARDRAIL_CATEGORY_LABELS[c] ?? c)
-        .join(', ');
       if (isPersonalInformation(b)) {
-        return b.action === 'block'
-          ? 'Personal information was found, and the guardrail acted on it: the values were masked, or the tool call was refused.'
-          : 'Personal information was found and only recorded. The content was not changed.';
+        return b.action === 'block' ? m.badge_tip_pii_blocked() : m.badge_tip_pii_flagged();
       }
-      const verb =
-        b.action === 'block'
-          ? 'found something and stopped it'
-          : 'found something and only recorded it';
-      return `The guardrail ${verb}: ${cats}`;
+      const categories = categoryNames(b.categories);
+      return b.action === 'block' ? m.badge_tip_guardrail_blocked({ categories }) : m.badge_tip_guardrail_flagged({ categories });
     },
     classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'shield',
   },
   cache_hit: {
-    label: 'Cached',
+    get label() {
+      return m.badge_label_cache_hit();
+    },
     help: () => m.badge_help_cache_hit(),
     family: 'cache',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'cache_hit') return '';
-      const saved = b.avoided_cost > 0
-        ? ` Saved ${formatCost(b.avoided_cost)} of upstream spend.`
-        : '';
-      const sim = b.similarity != null
-        ? ` Matched at ${(b.similarity * 100).toFixed(1)}% similarity.`
-        : '';
-      return `Answered from the response cache — no upstream call was made, so this request cost nothing.${saved}${sim} The stored answer was ${formatCacheAge(b.age_seconds)} old.`;
+      const said = [m.badge_tip_cache_hit()];
+      if (b.avoided_cost > 0) said.push(m.badge_tip_cache_saved({ amount: formatCost(b.avoided_cost) }));
+      if (b.similarity != null) said.push(m.badge_tip_cache_similarity({ share: formatPercent(b.similarity * 100) }));
+      said.push(m.badge_tip_cache_age({ age: formatCacheAge(b.age_seconds) }));
+      return said.join(' ');
     },
     classes: 'bg-(--tag-teal-bg) text-(--tag-teal-text) border border-(--success)/30',
     iconName: 'bolt',
   },
   cache_observe_hit: {
-    label: 'Cache Observed',
+    get label() {
+      return m.badge_label_cache_observe_hit();
+    },
     help: () => m.badge_help_cache_observe_hit(),
     family: 'cache',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'cache_observe_hit') return '';
-      const sim = b.similarity != null
-        ? ` at ${(b.similarity * 100).toFixed(1)}% similarity`
-        : '';
-      return `The cache held a ${formatCacheAge(b.age_seconds)}-old answer that would have matched this request${sim}, but the preset is in observe mode — the request went upstream and was billed normally. Switch the preset to Exact or Semantic to start serving these.`;
+      const age = formatCacheAge(b.age_seconds);
+      return b.similarity != null
+        ? m.badge_tip_cache_observe_similarity({ age, share: formatPercent(b.similarity * 100) })
+        : m.badge_tip_cache_observe({ age });
     },
     classes: 'bg-(--tag-blue-bg) text-(--tag-blue-text) border border-(--tag-blue-mark)/30',
     iconName: 'search',
   },
   cache_store_skipped: {
-    label: 'Answer not saved',
+    get label() {
+      return m.badge_label_cache_store_skipped();
+    },
     help: () => m.badge_help_cache_store_skipped(),
     family: 'cache',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'cache_store_skipped') return '';
-      const why: Record<string, string> = {
-        tool_calls: 'the response contains tool calls, which the cache does not store',
-        generated_media: 'the response contains generated media, which the cache does not store',
-        citations: 'the response cites sources, which the cache does not store',
-        refusal: 'the response is the model\'s refusal, which the cache does not store',
-        error_status: 'the request ended in an error',
-        incomplete_response: 'the response was cut short (client disconnect or stream timeout)',
-        paused_turn: 'the upstream paused the turn before it was done, to be continued by the client',
-        several_calls:
-          'the upstream made the answer in several calls (a context compaction first), which a replay could not reproduce',
-        zero_completion: 'the upstream returned no completion tokens',
-        empty_response: 'the response had no text content',
-        unrenderable_response:
-          'the response text could not be read back reliably, so replaying it could have altered it',
-        multi_choice:
-          'the response contains more than one alternative answer, which the cache does not store',
-        entry_too_large: 'the response exceeds the tenant\'s maximum cached entry size',
-        cache_full: 'this edge replica\'s cache is at its memory ceiling',
-        client_bypass: 'the client sent Cache-Control: no-cache',
-      };
-      return `This response was not stored in the cache because ${why[b.reason] ?? b.reason}.`;
+      return m.badge_tip_store_skipped({ why: STORE_SKIPPED.get(b.reason)?.() ?? b.reason });
     },
     classes: 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)',
     iconName: 'info',
   },
   cache_semantic_skipped: {
-    label: 'No Similarity Match',
+    get label() {
+      return m.badge_label_cache_semantic_skipped();
+    },
     help: () => m.badge_help_cache_semantic_skipped(),
     family: 'cache',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'cache_semantic_skipped') return '';
-      const why: Record<string, string> = {
-        no_embedding_alias:
-          'no embedding alias is configured — set one under Settings → Response Cache',
-        embedding_alias_unresolved:
-          'the configured embedding alias is not one this key can reach',
-        embedding_failed: 'the embedding model did not return a usable vector',
-        embedding_timeout: 'the embedding model did not answer within the time limit',
-      };
-      return `This alias is set to Semantic, but prompts could not be compared by meaning because ${why[b.reason] ?? b.reason}. The request was answered normally, and word-for-word cache matching still applied.`;
+      return m.badge_tip_semantic_skipped({ why: SEMANTIC_SKIPPED.get(b.reason)?.() ?? b.reason });
     },
     classes: 'bg-(--tag-amber-bg) text-(--tag-amber-text) border border-(--warning)/30',
     iconName: 'alert',
   },
   queued: {
-    label: 'Queued',
+    get label() {
+      return m.badge_label_queued();
+    },
     help: () => m.badge_help_queued(),
     family: 'capacity',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'queued') return '';
-      const seconds = b.wait_ms / 1000;
-      const waited = seconds >= 1 ? `${seconds.toFixed(1)}s` : `${b.wait_ms}ms`;
-      return `The model had no capacity free, so the gateway held this request for ${waited} before sending it. For a request then served, that wait is part of its latency; it is never the model's own time — it is time spent waiting for a turn, ahead of other callers or behind them depending on the request's priority class.`;
+      return m.badge_tip_queued({ waited: formatDuration(b.wait_ms) });
     },
     classes: 'bg-(--tag-blue-bg) text-(--tag-blue-text) border border-(--accent)/30',
     iconName: 'clock',
   },
   spilled: {
-    label: 'Moved replica',
+    get label() {
+      return m.badge_label_spilled();
+    },
     help: () => m.badge_help_spilled(),
     family: 'capacity',
     surfaces: ['llm'],
-    tooltip: () =>
-      'The replica this request was routed to had no room — under gateway-managed QoS, not even after the few seconds a request waits for its own replica — so the gateway sent it to another replica of the same model instead. The answer is the same — this is not a failover to a different provider — but a session pinned to a replica for its prompt cache loses that cache for this turn, and a fleet doing this constantly is a fleet that needs more capacity.',
+    tooltip: () => m.badge_tip_spilled(),
     classes: 'bg-(--tag-blue-bg) text-(--tag-blue-text) border border-(--accent)/30',
     iconName: 'refresh',
   },
   over_limit_admitted: {
-    label: 'Over limit, spare capacity',
+    get label() {
+      return m.badge_label_over_limit_admitted();
+    },
     help: () => m.badge_help_over_limit_admitted(),
     family: 'capacity',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'over_limit_admitted') return '';
-      const whose = { organisation: "the organisation's", workspace: "the workspace pool's", member: "the member's", key: "the key's" }[b.bucket];
-      return `This request was over ${whose} requests or tokens per minute. The workspace uses spare capacity, and the model had room nobody within their limit wanted, so the request was served instead of refused. It does not count toward the per-minute limit; its cost counts toward every budget.`;
+      return m.badge_tip_over_limit({ whose: LIMIT_OF[b.bucket]() });
     },
     classes: 'bg-(--tag-blue-bg) text-(--tag-blue-text) border border-(--accent)/30',
     iconName: 'trendingUp',
   },
   unpriced: {
-    label: 'Unpriced',
+    get label() {
+      return m.badge_label_unpriced();
+    },
     help: () => m.badge_help_unpriced(),
     family: 'capacity',
     surfaces: ['llm'],
-    tooltip: () =>
-      'Something this request consumed had no rate, or its cost could not be stated in the accounting currency — so the recorded cost is a floor of zero, which is not the same as free. A zero-cost request never accrues against a budget, so any budget covering it will not enforce. Set a price list on the model under its provider (or link it to a catalog entry), and add a conversion rate under Settings → Accounting for any currency it is priced in.',
+    tooltip: () => m.badge_tip_unpriced(),
     classes: 'bg-(--tag-amber-bg) text-(--tag-amber-text) border border-(--warning)/30',
     iconName: 'alert',
   },
   cost_estimated: {
-    label: 'Estimated cost',
+    get label() {
+      return m.badge_label_cost_estimated();
+    },
     help: () => m.badge_help_cost_estimated(),
     family: 'capacity',
     surfaces: ['llm'],
@@ -1204,7 +1342,9 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     iconName: 'alert',
   },
   unattested: {
-    label: 'Sandbox not confirmed',
+    get label() {
+      return m.badge_label_unattested();
+    },
     help: () => m.badge_help_unattested(),
     family: 'policy',
     // No longer recorded: `sandbox` says where a request was sent from.
@@ -1214,65 +1354,56 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     iconName: 'sandboxOff',
   },
   tool_loop: {
-    label: 'Tool loop',
+    get label() {
+      return m.badge_label_tool_loop();
+    },
     help: () => m.badge_help_tool_loop(),
     family: 'policy',
     surfaces: ['llm'],
     tooltip: (b) => {
       if (b.code !== 'tool_loop') return '';
       const tools = b.tools.length ? ` (${b.tools.join(', ')})` : '';
-      const cycle = b.cycle_len > 1 ? `a cycle of ${b.cycle_len} steps` : 'the same step';
-      const floor = b.capped ? 'at least ' : '';
+      const times = (n: number) => {
+        const count = formatNumber(n);
+        return b.capped ? m.badge_loop_times_at_least({ count }) : m.badge_loop_times({ count });
+      };
+      const step = b.cycle_len > 1 ? m.badge_loop_cycle({ count: b.cycle_len }) : m.badge_loop_same_step();
       const what =
         b.streak >= 2
-          ? `The agent ran ${cycle}${tools} ${floor}${b.streak} times in a row with the same results`
-          : `The agent made the same calls${tools} ${floor}${b.call_streak} times in a row, with results that changed`;
-      const did: Record<string, string> = {
-        nudged: 'The gateway added a note to the last tool result asking the model to change approach.',
-        stopped: 'The gateway refused tool calls for this reply and asked the model to answer in text.',
-        stop_skipped:
-          'The stop was due, but the client required a tool call, so the gateway added a note to the last tool result instead.',
-      };
-      const would: Record<string, string> = {
-        nudged: 'A note asking the model to change approach would have been added.',
-        stopped: 'Tool calls would have been refused for this reply.',
-        stop_skipped: 'A note would have been added (the client required a tool call, so no stop).',
-      };
-      const tail =
-        b.action === 'detected'
-          ? b.would
-            ? `Recorded only — ${would[b.would] ?? ''}`
-            : 'Recorded only.'
-          : (did[b.action] ?? '');
-      return `${what}. ${tail}`;
+          ? m.badge_loop_same_results({ step, tools, times: times(b.streak) })
+          : m.badge_loop_new_results({ tools, times: times(b.call_streak) });
+      const tail = b.action === 'detected' ? (b.would ? LOOP_WOULD[b.would] : undefined) ?? m.badge_loop_recorded : LOOP_DID[b.action];
+      return `${what} ${tail()}`;
     },
     classes: 'bg-(--tag-amber-bg) text-(--tag-amber-text) border border-(--warning)/30',
     iconName: 'refresh',
   },
   guardrail_repeat: {
-    label: 'Already Reported',
+    get label() {
+      return m.badge_label_guardrail_repeat();
+    },
     help: () => m.badge_help_guardrail_repeat(),
     family: 'guardrail',
     surfaces: ['llm', 'mcp'],
     tooltip: (b) => {
       if (b.code !== 'guardrail_repeat') return '';
-      const cats = b.categories.map((c) => GUARDRAIL_CATEGORY_LABELS[c] ?? c).join(', ');
-      if (b.described) {
-        return `A tool's description was withheld again: ${cats}. The finding is counted on the request that had it first, not here.`;
-      }
-      return `The guardrail already reported this on an earlier call: ${cats}. It is counted there, not here.`;
+      const categories = categoryNames(b.categories);
+      return b.described ? m.badge_tip_repeat_described({ categories }) : m.badge_tip_repeat({ categories });
     },
     classes: 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)',
     iconName: 'shield',
   },
   guardrail_error: {
-    label: 'Guardrail Error',
+    get label() {
+      return m.badge_label_guardrail_error();
+    },
     help: () => m.badge_help_guardrail_error(),
     family: 'guardrail',
     surfaces: ['llm', 'web', 'a2a', 'mcp'],
     tooltip: (b) => {
       if (b.code !== 'guardrail_error') return '';
-      return guardrailErrorText(b.reason).replace(/\.?$/, '.') + (b.withheld ? ' The content was withheld.' : '');
+      const said = guardrailErrorText(b.reason);
+      return b.withheld ? `${said} ${m.guardrail_error_withheld()}` : said;
     },
     classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',

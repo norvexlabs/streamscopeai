@@ -2,7 +2,7 @@
   import type { Snippet } from 'svelte';
   import { askOutcomeLabel } from '#lib/askOutcome.js';
   import type { components } from '#lib/generated/api-types.js';
-  import { formatDuration, formatBytes, formatDateTime } from '#lib/formatters.js';
+  import { formatDuration, formatBytes, formatNumber, formatDateTime } from '#lib/formatters.js';
   import { page } from '$app/state';
   import { scopeHref, thref } from '#lib/tenant.js';
   import { requestHref, toolCallsHref } from '#lib/deeplinks.js';
@@ -24,6 +24,7 @@
   import { portalApi } from '#lib/portal-client.js';
   import { fetchAllPages } from '#lib/api-helpers.js';
   import { isProgram, programWindow, type ProgramCall } from '#lib/programCalls.js';
+  import { RULE_ACTIONS, riskLabel } from '#lib/toolRuleWords.js';
   import { m } from '#lib/paraglide/messages.js';
 
   type McpAuditLogEntry = components['schemas']['McpAuditLogEntry'];
@@ -114,12 +115,11 @@
 
   function riskClasses(risk: string): string {
     switch (risk) {
-      case 'critical':
-      case 'high':
+      case 'danger':
         return 'bg-(--error-bg) border-(--error)/30 text-(--error)';
-      case 'medium':
+      case 'caution':
         return 'bg-(--warning-bg) border-(--warning-border) text-(--warning)';
-      case 'low':
+      case 'safe':
         return 'bg-(--success-bg) border-(--success-border) text-(--tag-teal-text)';
       default:
         return 'bg-(--bg-elevated) border-(--border) text-(--text-secondary)';
@@ -276,11 +276,11 @@
         <div class="flex items-center gap-2 flex-wrap">
           <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.browse_detail_policy()}</span>
           <span class="px-2 py-0.5 rounded-sm text-[10px] font-medium border {riskClasses(diff.policy_classification.risk)}">
-            {diff.policy_classification.risk}
+            {riskLabel(diff.policy_classification.risk)}
           </span>
           <!-- An observing policy's block was not applied: never the red of a refusal. -->
           <span class="px-2 py-0.5 rounded-sm text-[10px] font-medium border {actionClasses(diff.policy_classification.not_applied ? 'replace' : diff.policy_classification.action)}">
-            {diff.policy_classification.action}
+            {RULE_ACTIONS[diff.policy_classification.action as keyof typeof RULE_ACTIONS] ?? diff.policy_classification.action}
           </span>
           {#if diff.policy_classification.asked}
             <span class="text-[11px] text-(--text-primary)">{askOutcomeLabel(diff.policy_classification.asked)}</span>
@@ -293,13 +293,13 @@
             </code>
           {/if}
           {#if diff.policy_classification.rule_id}
-            <code class="px-1.5 py-0.5 rounded-sm text-[10px] font-mono bg-(--bg-secondary) text-(--text-secondary)" title="rule id">
+            <code class="px-1.5 py-0.5 rounded-sm text-[10px] font-mono bg-(--bg-secondary) text-(--text-secondary)" title={m.audit_detail_rule_id()}>
               {diff.policy_classification.rule_id}
             </code>
           {/if}
           {#if diff.policy_classification.profile_id}
-            <code class="px-1.5 py-0.5 rounded-sm text-[10px] font-mono bg-(--bg-secondary) text-(--text-secondary)" title="profile id">
-              profile: {diff.policy_classification.profile_id}
+            <code class="px-1.5 py-0.5 rounded-sm text-[10px] font-mono bg-(--bg-secondary) text-(--text-secondary)" title={m.audit_detail_profile_id()}>
+              {m.audit_detail_profile({ id: diff.policy_classification.profile_id })}
             </code>
           {/if}
         </div>
@@ -316,7 +316,7 @@
           <div class="text-[10px] font-semibold uppercase tracking-wider text-(--warning)">{m.browse_detail_would_rewrite()}</div>
           <pre class="text-[11px] font-mono text-(--text-secondary) whitespace-pre-wrap break-all max-h-48 overflow-y-auto">{JSON.stringify(diff.policy_classification.would_rewrite, null, 2)}</pre>
         {:else if diff.policy_classification.would_rewrite_omitted_bytes}
-          <div class="text-[10px] text-(--warning)">{m.browse_detail_would_rewrite_omitted({ size: diff.policy_classification.would_rewrite_omitted_bytes })}</div>
+          <div class="text-[10px] text-(--warning)">{m.browse_detail_would_rewrite_omitted({ size: formatNumber(diff.policy_classification.would_rewrite_omitted_bytes) })}</div>
         {/if}
       </div>
     {/if}
@@ -330,23 +330,24 @@
     {#if diff.mcp_stream}
       <div class="flex flex-wrap items-center gap-3 text-[11px]">
         <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.browse_detail_stream()}</span>
-        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title="server-initiated sampling/createMessage requests">
+        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title={m.mcp_stream_sampling_requests_hint()}>
           sampling: {diff.mcp_stream.sampling_requests}
         </span>
-        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title="server-initiated elicitation/create requests">
+        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title={m.mcp_stream_elicitation_requests_hint()}>
           elicitation: {diff.mcp_stream.elicitation_requests}
         </span>
-        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title="notifications/logging events">
+        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title={m.mcp_stream_log_hint()}>
+          <!-- i18n-ok: the notification's own name -->
           log: {diff.mcp_stream.log_notifications}
         </span>
-        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title="notifications/list_changed events">
+        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title={m.mcp_stream_list_changed_hint()}>
           list_changed: {diff.mcp_stream.list_changed_notifications}
         </span>
-        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title="notifications/elicitation/complete events">
+        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title={m.mcp_stream_elicitation_complete_hint()}>
           elicit_complete: {diff.mcp_stream.elicitation_complete_notifications}
         </span>
-        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title="total bytes streamed from upstream">
-          bytes: {formatBytes(diff.mcp_stream.stream_bytes)}
+        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title={m.mcp_stream_bytes_hint()}>
+          {m.mcp_stream_bytes({ size: formatBytes(diff.mcp_stream.stream_bytes) })}
         </span>
       </div>
     {/if}
@@ -357,7 +358,7 @@
         <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono">
           {diff.mcp_server_initiated.method}
         </span>
-        <code class="px-1.5 py-0.5 rounded-sm text-[10px] font-mono bg-(--bg-secondary) text-(--text-secondary)" title="JSON-RPC id">
+        <code class="px-1.5 py-0.5 rounded-sm text-[10px] font-mono bg-(--bg-secondary) text-(--text-secondary)" title={m.audit_detail_rpc_id()}>
           id: {JSON.stringify(diff.mcp_server_initiated.rpc_id)}
         </code>
       </div>
@@ -389,6 +390,7 @@
       <div class="flex items-center gap-2 text-[11px]">
         <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.browse_detail_transport()}</span>
         <span class="px-2 py-0.5 rounded-sm bg-(--bg-elevated) text-(--text-secondary) border border-(--border) font-mono">
+          <!-- i18n-ok: the transport's own name -->
           legacy SSE GET
         </span>
       </div>

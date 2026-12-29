@@ -27,7 +27,8 @@ fn unit_suffix(unit: &str) -> Option<&'static str> {
 fn violations(f: &Family) -> Vec<String> {
     let mut out = Vec::new();
     let prefix = format!("streamscope_{}_", f.service.as_str());
-    if !(f.name.starts_with(&prefix) || f.name == "process_start_time_seconds") {
+    let standard = ["gen_ai_client_", "mcp_server_"].iter().any(|p| f.name.starts_with(p)) && f.canonical.starts_with("OTel ");
+    if !(f.name.starts_with(&prefix) || standard || f.name == "process_start_time_seconds") {
         out.push(format!("{} does not start with {prefix}", f.name));
     }
     if !f.name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
@@ -61,9 +62,6 @@ fn violations(f: &Family) -> Vec<String> {
     if f.canonical.is_empty() {
         out.push(format!("{}: no canonical equivalent named", f.name));
     }
-    if f.category.service() != f.service && f.category != Category::Process {
-        out.push(format!("{}: category {} belongs to the other service", f.name, f.category.id()));
-    }
     for label in f.labels {
         if FORBIDDEN_LABELS.contains(&label.name) {
             out.push(format!("{}: label {} names tenant data", f.name, label.name));
@@ -82,11 +80,6 @@ fn violations(f: &Family) -> Vec<String> {
                 out.push(format!("{}: label {} repeats {v}", f.name, label.name));
             }
         }
-    }
-    if let Some(reason) = f.dashboard_omitted
-        && reason.is_empty()
-    {
-        out.push(format!("{}: an omission needs its reason", f.name));
     }
     out
 }
@@ -110,6 +103,7 @@ fn the_canonical_rules_reject_what_they_name() {
     let good = super::PROXY_REQUESTS_TOTAL;
     assert!(violations(&good).is_empty(), "{:?}", violations(&good));
     let broken: [(Family, &str); 9] = [
+        (Family { name: "gen_ai_client_calls_total", ..good }, "does not start with"),
         (Family { name: "proxy_requests_total", ..good }, "does not start with"),
         (Family { name: "streamscope_proxy_requests", ..good }, "does not end _total"),
         (Family { kind: Kind::Gauge, ..good }, "ends _total"),
@@ -118,7 +112,6 @@ fn the_canonical_rules_reject_what_they_name() {
         (Family { canonical: "", ..good }, "no canonical"),
         (Family { labels: &[Label { name: "tenant", values: &["a"] }], ..good }, "names tenant data"),
         (Family { labels: &[Label { name: "class", values: &[] }], ..good }, "no closed set"),
-        (Family { category: Category::Database, ..good }, "belongs to the other service"),
     ];
     for (f, expected) in broken {
         let found = violations(&f);
@@ -221,10 +214,10 @@ fn every_dashboard_field_is_a_catalog_metric() {
     assert!(problems.is_empty(), "dashboards read what the catalog does not declare:\n{}", problems.join("\n"));
 }
 
-/// A series name in PromQL: a family of either service, or the standard
-/// process start time.
+/// A series name in PromQL: a family of either service, an OpenTelemetry one,
+/// or the standard process start time.
 fn series_pattern() -> regex::Regex {
-    regex::Regex::new(r"\b(streamscope_(?:proxy|admin)_[a-z0-9_]+|process_start_time_seconds)\b").expect("pattern compiles")
+    regex::Regex::new(r"\b(streamscope_(?:proxy|admin)_[a-z0-9_]+|(?:gen_ai_client|mcp_server)_[a-z0-9_]+|process_start_time_seconds)\b").expect("pattern compiles")
 }
 
 /// A matcher `label op "value"`; its quotes may be escaped for the file holding the query (`\"` in a
@@ -299,6 +292,10 @@ fn promql_problems(file: &str, promql: &str, shown: &mut BTreeSet<&'static str>,
             let values: Vec<&str> = if op.contains('~') { value.split('|').collect() } else { vec![value] };
             for v in values {
                 if macros == Macros::Allowed && v.starts_with("{#") && v.ends_with('}') {
+                    continue;
+                }
+                // An empty value asks whether the label is there: only `error_type` may not be.
+                if label == "error_type" && v.is_empty() && !op.contains('~') {
                     continue;
                 }
                 if !declared.values.is_empty() && !declared.values.contains(&v) {
@@ -434,24 +431,28 @@ fn the_promql_check_rejects_what_it_names() {
         promql_problems("f", good, &mut shown, Macros::Refused)
     );
     assert!(shown.contains("streamscope_proxy_overhead_seconds"), "a histogram series is not counted as shown");
+    let failed_only = r#"mcp_server_operation_duration_seconds_count{error_type!=""}"#;
+    let found = promql_problems("f", failed_only, &mut shown, Macros::Refused);
+    assert!(found.is_empty(), "asking whether the call failed is refused: {found:?}");
     // A macro after `le`: the selector runs past the brace closing `{#LE}`.
-    let discovered = r#"streamscope_proxy_mcp_operation_duration_seconds_bucket{le="{#LE}",mcp_method="{#V}"}"#;
+    let discovered = r#"mcp_server_operation_duration_seconds_bucket{le="{#LE}",mcp_method_name="{#V}"}"#;
     assert!(
         promql_problems("f", discovered, &mut shown, Macros::Allowed).is_empty(),
         "a Zabbix discovery macro is refused as a value"
     );
     let found = promql_problems("f", discovered, &mut shown, Macros::Refused);
     assert!(found.iter().any(|p| p.contains("has no value {#V}")), "a macro passes outside Zabbix: {found:?}");
-    let undeclared = r#"streamscope_proxy_mcp_operation_duration_seconds_bucket{le="{#LE}",tenant="{#V}"}"#;
+    let undeclared = r#"mcp_server_operation_duration_seconds_bucket{le="{#LE}",tenant="{#V}"}"#;
     let found = promql_problems("f", undeclared, &mut shown, Macros::Allowed);
     assert!(found.iter().any(|p| p.contains("has no label tenant")), "a label after a macro is not read: {found:?}");
     for (bad, expected) in [
-        (r#"streamscope_proxy_mcp_operation_duration_seconds_bucket{mcp_method="{#V"}"#, "has no value {#V"),
+        (r#"mcp_server_operation_duration_seconds_bucket{mcp_method_name="{#V"}"#, "has no value {#V"),
         ("streamscope_proxy_no_such_total", "no catalog series"),
         ("streamscope_proxy_overhead_seconds", "no catalog series"),
         ("streamscope_proxy_active_streams_count", "no catalog series"),
         (r#"streamscope_proxy_request_outcomes_total{tenant="a"}"#, "has no label tenant"),
         (r#"streamscope_proxy_request_outcomes_total{class=~"2xx|9xx"}"#, "has no value 9xx"),
+        (r#"streamscope_proxy_request_outcomes_total{class!=""}"#, "has no value "),
         (r#""sum(streamscope_proxy_upstream_breakers{state=\"opened\"}) > 0""#, "has no value opened"),
         (r#"streamscope_proxy_request_outcomes_total{tenant=~"a\\.b"}"#, "has no label tenant"),
     ] {
@@ -460,39 +461,100 @@ fn the_promql_check_rejects_what_it_names() {
     }
 }
 
-#[test]
-fn every_catalog_metric_is_on_a_dashboard() {
-    let mut kibana: BTreeSet<&str> = BTreeSet::new();
+/// The families the Prometheus alert rules read.
+fn alerted() -> BTreeSet<&'static str> {
+    let mut read = BTreeSet::new();
+    promql_problems("rules.yaml", &published("prometheus", &["yaml"])["rules.yaml"], &mut read, Macros::Refused);
+    read
+}
+
+/// The families each tool's dashboards read.
+fn charted() -> [(&'static str, BTreeSet<&'static str>); 3] {
     let by_name = families_by_name();
-    for text in published("kibana", &["ndjson"]).values() {
-        for cap in field_pattern().captures_iter(text) {
-            if let Some((name, _)) = by_name.get_key_value(&cap[1]) {
-                kibana.insert(*name);
+    let kibana = published("kibana", &["ndjson"])
+        .values()
+        .flat_map(|text| field_pattern().captures_iter(text).map(|c| c[1].to_string()).collect::<Vec<_>>())
+        .filter_map(|name| by_name.get_key_value(name.as_str()).map(|(name, _)| *name))
+        .collect();
+    [("Kibana", kibana), ("Grafana", grafana_shown().0), ("Zabbix", zabbix_shown().0)]
+}
+
+/// The rule that keeps the metrics few: what `/metrics` serves is read — by an
+/// alert, or by the dashboard of every tool — and what nothing reads is on
+/// `/metrics/debug`, where no alert or dashboard reaches.
+#[test]
+fn every_key_metric_is_read_and_no_debug_metric_is() {
+    let alerted = alerted();
+    let mut problems = Vec::new();
+    for (tool, charted) in charted() {
+        for f in all() {
+            let read = charted.contains(f.name) || alerted.contains(f.name);
+            match f.page {
+                Page::Key if !read => problems.push(format!("{}: key, but no alert and no {tool} chart reads it", f.name)),
+                Page::Debug if read => problems.push(format!("{}: debug, but an alert or a {tool} chart reads it", f.name)),
+                _ => {}
             }
         }
     }
-    let (grafana, _) = grafana_shown();
-    let (zabbix, _) = zabbix_shown();
-    for (tool, shown) in [("Kibana", &kibana), ("Grafana", &grafana), ("Zabbix", &zabbix)] {
-        let missing: Vec<&str> =
-            all().filter(|f| f.dashboard_omitted.is_none() && !shown.contains(f.name)).map(|f| f.name).collect();
-        assert!(
-            missing.is_empty(),
-            "families no {tool} dashboard charts (chart them, or give a reason to omit):\n{}",
-            missing.join("\n")
-        );
-        let omitted_but_shown: Vec<&str> =
-            all().filter(|f| f.dashboard_omitted.is_some() && shown.contains(f.name)).map(|f| f.name).collect();
-        assert!(omitted_but_shown.is_empty(), "families a {tool} dashboard charts although marked omitted: {omitted_but_shown:?}");
+    assert!(problems.is_empty(), "chart or alert it, or move it to the debug page:\n{}", problems.join("\n"));
+}
+
+/// The most panels the dashboard may hold, the list of firing alerts and 36 figures:
+/// an addition past it takes another's place.
+const MAX_PANELS: usize = 37;
+
+/// The titles of a Grafana dashboard's panels, those of its rows and texts left out.
+fn panel_titles(node: &serde_json::Value, out: &mut Vec<String>) {
+    for panel in node.get("panels").and_then(|p| p.as_array()).into_iter().flatten() {
+        if !matches!(panel.get("type").and_then(|t| t.as_str()), Some("row" | "text")) {
+            out.push(panel.get("title").and_then(|t| t.as_str()).unwrap_or_default().to_string());
+        }
+        panel_titles(panel, out);
     }
 }
 
-/// Every admin family `keep` admits, as an exposition: its header and a
+/// Every alert on our own metrics says which panel shows what it found, and
+/// that panel exists; only an alert whose metrics no panel draws names none. The
+/// dashboard stays one a person can take in.
+#[test]
+fn every_alert_names_its_panel_on_a_dashboard_of_a_bounded_size() {
+    let mut titles = Vec::new();
+    for (file, text) in published("grafana", &["json"]) {
+        let before = titles.len();
+        panel_titles(&serde_json::from_str(&text).unwrap_or_else(|e| panic!("{file}: {e}")), &mut titles);
+        let held = titles.len() - before;
+        assert!((1..=MAX_PANELS).contains(&held), "{file} holds {held} panels, {MAX_PANELS} at most");
+    }
+    let rules = &published("prometheus", &["yaml"])["rules.yaml"];
+    let (charted, _) = grafana_shown();
+    let mut problems = Vec::new();
+    let mut checked = 0;
+    for alert in rules.split("- alert: ").skip(1).filter(|a| series_pattern().is_match(a)) {
+        checked += 1;
+        let name = alert.lines().next().unwrap_or_default();
+        let panel = alert.lines().find_map(|l| l.trim().strip_prefix("panel: ")).map(|p| p.trim_matches('"'));
+        match panel {
+            None => {
+                let mut read = BTreeSet::new();
+                promql_problems("rules.yaml", alert, &mut read, Macros::Refused);
+                if let Some(drawn) = read.intersection(&charted).next() {
+                    problems.push(format!("{name} names no panel, and one draws {drawn}"));
+                }
+            }
+            Some(p) if !titles.iter().any(|t| t == p) => problems.push(format!("{name} names no existing panel: {p}")),
+            Some(_) => {}
+        }
+    }
+    assert!(checked > 0, "rules.yaml holds no alert on our metrics");
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Every key admin family `keep` admits, as an exposition: its header and a
 /// sample for each combination of its label values (an open label takes one
 /// value; a histogram's sample is its `_count`).
 fn admin_headers(keep: impl Fn(&Family) -> bool) -> String {
     let mut text = String::new();
-    for f in ADMIN_FAMILIES.iter().filter(|f| keep(f)) {
+    for f in ADMIN_FAMILIES.iter().filter(|f| f.page == Page::Key && keep(f)) {
         text.push_str(&format!("# HELP {} {}\n# TYPE {} {}\n", f.name, f.help, f.name, f.kind.as_str()));
         let mut combos: Vec<Vec<(&str, &str)>> = vec![Vec::new()];
         for label in f.labels {
@@ -520,23 +582,23 @@ fn a_normal_boot_family_is_held_to_its_boot() {
     let everything = admin_headers(|f| f.presence != Presence::Cgroup);
     assert!(ADMIN_FAMILIES.iter().any(|f| f.presence == Presence::NormalBoot), "no family to hold");
 
-    let ok = exposition_problems_on(Service::Admin, &degraded, &[], Boot::Degraded);
+    let ok = exposition_problems_on(Service::Admin, Page::Key, &degraded, &[], Boot::Degraded);
     assert!(ok.is_empty(), "a degraded exposition with every always-family is refused: {ok:?}");
-    let ok = exposition_problems_on(Service::Admin, &everything, &[], Boot::Normal);
+    let ok = exposition_problems_on(Service::Admin, Page::Key, &everything, &[], Boot::Normal);
     assert!(ok.is_empty(), "a normal exposition with every family is refused: {ok:?}");
 
-    let leaked = exposition_problems_on(Service::Admin, &everything, &[], Boot::Degraded);
+    let leaked = exposition_problems_on(Service::Admin, Page::Key, &everything, &[], Boot::Degraded);
     assert!(
-        leaked.iter().any(|p| p == "streamscope_admin_db_pool_acquire_seconds is rendered on a degraded boot"),
+        leaked.iter().any(|p| p == "streamscope_admin_db_pool_connections is rendered on a degraded boot"),
         "a normal-boot family on a degraded boot is not reported: {leaked:?}"
     );
-    let missing = exposition_problems(Service::Admin, &degraded, &[]);
+    let missing = exposition_problems(Service::Admin, Page::Key, &degraded, &[]);
     assert!(
-        missing.iter().any(|p| p == "streamscope_admin_db_pool_acquire_seconds is catalogued but not rendered"),
+        missing.iter().any(|p| p == "streamscope_admin_db_pool_connections is catalogued but not rendered"),
         "a normal boot without its normal-boot families is not reported: {missing:?}"
     );
     let no_gauge = admin_headers(|f| f.presence == Presence::Always && f.name != ADMIN_DEGRADED.name);
-    let missing = exposition_problems_on(Service::Admin, &no_gauge, &[], Boot::Degraded);
+    let missing = exposition_problems_on(Service::Admin, Page::Key, &no_gauge, &[], Boot::Degraded);
     assert_eq!(missing, vec![format!("{} is catalogued but not rendered", ADMIN_DEGRADED.name)]);
 }
 
@@ -549,32 +611,36 @@ fn a_family_carries_the_samples_its_rule_says() {
         format!("# HELP {} {}\n# TYPE {} {}\n", f.name, f.help, f.name, f.kind.as_str())
     }
     let streams = &super::PROXY_ACTIVE_STREAMS;
-    let protos = &super::PROXY_HTTP_REQUESTS_TOTAL;
+    let lookups = &super::PROXY_CACHE_LOOKUPS_TOTAL;
     let pending = &super::PROXY_PENDING_AUDIT_RECORDS;
-    assert_eq!((streams.samples, protos.samples, pending.samples), (Samples::Every, Samples::Every, Samples::WhenRead));
+    assert_eq!((streams.samples, lookups.samples, pending.samples), (Samples::Every, Samples::Every, Samples::WhenRead));
     let text = format!(
-        "{}{}{} {{proto=\"h2\"}} 3\n{}",
+        "{}{}{} {{outcome=\"hit\"}} 3\n{}",
         header(streams),
-        header(protos),
-        protos.name,
+        header(lookups),
+        lookups.name,
         header(pending)
     )
-    .replace(" {proto", "{proto");
-    let problems = exposition_problems(Service::Proxy, &text, &[]);
+    .replace(" {outcome", "{outcome");
+    let problems = exposition_problems(Service::Proxy, Page::Debug, &text, &[]);
     let about = |f: &Family| problems.iter().filter(|p| p.starts_with(f.name)).cloned().collect::<Vec<_>>();
     assert_eq!(about(streams), vec![format!("{} is rendered with no sample", streams.name)]);
-    assert_eq!(about(protos), vec![format!("{} has no sample with proto=\"http/1.1\"", protos.name)]);
+    let missing: Vec<String> = super::CACHE_OUTCOMES
+        .iter()
+        .filter(|o| **o != "hit")
+        .map(|o| format!("{} has no sample with outcome=\"{o}\"", lookups.name))
+        .collect();
+    assert_eq!(about(lookups), missing);
     assert!(about(pending).is_empty(), "{:?}", about(pending));
 
-    // With every sample present, nothing is said about them.
-    let full = format!(
-        "{}{} 1\n{}{}{{proto=\"h2\"}} 3\n{}{{proto=\"http/1.1\"}} 1\n",
-        header(streams),
-        streams.name,
-        header(protos),
-        protos.name,
-        protos.name
-    );
-    let problems = exposition_problems(Service::Proxy, &full, &[]);
-    assert!(problems.iter().all(|p| !p.starts_with(streams.name) && !p.starts_with(protos.name)), "{problems:?}");
+    // With every sample present, nothing is said about them, and a family of
+    // the other page is not this page's to serve.
+    let mut full = format!("{}{} 1\n{}", header(streams), streams.name, header(lookups));
+    for outcome in super::CACHE_OUTCOMES {
+        full.push_str(&format!("{}{{outcome=\"{outcome}\"}} 1\n", lookups.name));
+    }
+    full.push_str(&header(&super::PROXY_OUTBOX_BYTES));
+    let problems = exposition_problems(Service::Proxy, Page::Debug, &full, &[]);
+    assert!(problems.iter().all(|p| !p.starts_with(streams.name) && !p.starts_with(lookups.name)), "{problems:?}");
+    assert!(problems.iter().any(|p| p.starts_with("streamscope_proxy_outbox_bytes is rendered but not in")), "{problems:?}");
 }

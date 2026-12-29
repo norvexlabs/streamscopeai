@@ -9,6 +9,7 @@
    * surfaces "needs_connection", one waiting for a header only the client
    * sends "needs_client_header", and a redirect is reported, never followed.
    */
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import AccessNote from '#lib/components/portal/AccessNote.svelte';
   import { portalScope } from '#lib/scope.svelte.js';
   import FormError from '#lib/components/forms/FormError.svelte';
@@ -93,7 +94,7 @@
   <FormError message={pageError} class="mb-3" />
 
   {#if loading}
-    <div class="text-sm text-(--text-secondary)">{m.portal_comp_loading()}</div>
+    <Skeleton />
   {:else if virtualServers.length === 0}
     <div class="text-sm text-(--text-secondary) py-12 text-center">
       <p class="mb-2">{m.portal_comp_no_vs_access()}</p>

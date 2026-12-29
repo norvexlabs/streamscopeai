@@ -26,6 +26,7 @@
   import RevealKeyModal from '#lib/components/RevealKeyModal.svelte';
   import { portalKeySnippet } from '#lib/keySnippets.js';
   import { presetToExpiresAt, type ExpiryPreset } from '#lib/keyExpiry.js';
+  import RichText from '#lib/components/RichText.svelte';
   import ExpiryPicker from '#lib/components/forms/ExpiryPicker.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
 
@@ -41,6 +42,7 @@
 
   let accounts = $state<WsAutomationAccount[]>([]);
   let loading = $state(true);
+  let loadError = $state('');
   let selectedId = $state<string | null>(null);
   let keys = $state<WsAutomationKeyItem[]>([]);
   let keysLoading = $state(false);
@@ -69,9 +71,10 @@
   async function loadAccounts() {
     if (!workspaceId) return;
     loading = true;
-    const { data } = await portalApi.GET('/api/v1/portal/workspaces/{id}/automation-accounts', {
+    const { data, error } = await portalApi.GET('/api/v1/portal/workspaces/{id}/automation-accounts', {
       params: { path: { id: workspaceId }, query: { limit: 200 } },
     });
+    loadError = error ? extractError(error, m.automation_err_load()) : '';
     accounts = data?.items ?? [];
     loading = false;
   }
@@ -190,7 +193,7 @@
     <div>
       <h2 class="text-sm font-semibold text-(--text-primary)">{m.automation_title()}</h2>
       <p class="text-xs text-(--text-secondary) mt-0.5">
-        {m.automation_intro_before()} <code class="font-mono">ak-</code> {m.automation_intro_after()}
+        <RichText text={m.automation_intro()} />
       </p>
     </div>
     <button
@@ -201,9 +204,11 @@
 
   {#if loading}
     <div class="px-6 py-4"><Skeleton count={2} /></div>
+  {:else if loadError}
+    <div class="px-6 py-4"><FormError message={loadError} /></div>
   {:else if accounts.length === 0}
     <div class="px-6 py-8 text-center text-sm text-(--text-secondary)">
-      {m.automation_empty_before()} <code class="font-mono">ak-</code> {m.automation_empty_after()}
+      <RichText text={m.automation_empty()} />
     </div>
   {:else}
     <div class="divide-y divide-(--border)">
@@ -247,7 +252,7 @@
                         <span class="text-sm text-(--text-primary)">{k.name || m.automation_unnamed()}</span>
                         <span class="font-mono text-xs text-(--text-secondary)">{k.key_prefix}…</span>
                         {#if k.maker_left}<span class="text-[10px] text-(--warning)">{m.automation_maker_left({ who: k.minted_by_email ?? m.automation_maker_unknown() })}</span>{/if}
-                        <span class="text-[10px] text-(--text-tertiary)">{k.last_used_at ? m.automation_used({ ago: formatTimeAgo(k.last_used_at) }) : m.automation_never_used()}{#if k.expires_at} · {m.automation_expires({ date: formatDateTime(k.expires_at) })}{/if}</span>
+                        <span class="text-[10px] text-(--text-tertiary)">{k.last_used_at ? m.automation_used({ ago: formatTimeAgo(k.last_used_at) }) : m.automation_never_used()}{#if k.expires_at}{' · '}{m.automation_expires({ date: formatDateTime(k.expires_at) })}{/if}</span>
                       </span>
                       <span class="flex items-center gap-3 shrink-0">
                         {#if keyLive(k)}
@@ -273,7 +278,7 @@
 <Modal open={showCreate} title={m.automation_create_title()} onclose={() => (showCreate = false)} maxWidth="max-w-md">
   <div class="space-y-4">
     <FormField label={m.automation_name()} help={m.automation_name_help()}>
-      <TextInput bind:value={newName} placeholder="ci-bot" />
+      <TextInput bind:value={newName} placeholder={/* i18n-ok: an example name */ 'ci-bot'} />
     </FormField>
     <FormError message={createError} />
     <div class="flex items-center justify-end gap-2">
@@ -289,7 +294,7 @@
 <Modal open={showMint} title={m.automation_key_title()} onclose={() => (showMint = false)} maxWidth="max-w-md">
   <div class="space-y-4">
     <FormField label={m.automation_key_name()}>
-      <TextInput bind:value={keyName} placeholder="ci-deploy" />
+      <TextInput bind:value={keyName} placeholder={/* i18n-ok: an example name */ 'ci-deploy'} />
     </FormField>
     <ExpiryPicker bind:value={keyExpiry} />
     <FormError message={mintError} />

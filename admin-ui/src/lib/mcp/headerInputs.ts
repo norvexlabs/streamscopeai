@@ -20,6 +20,7 @@
  * The server validates every declaration again; these functions mirror its
  * reading only so the form can show the inputs a declaration produces.
  */
+import { m } from '#lib/paraglide/messages.js';
 import type { components } from '../generated/api-types';
 
 export type Remote = components['schemas']['Remote'];
@@ -321,8 +322,8 @@ export function emptyHeaderRow(): HeaderRow {
  *  `Authorization: Bearer <token>` — the same for every user. */
 export function bearerSharedRow(): HeaderRow {
   return {
-    name: 'Authorization',
-    description: 'Bearer token shared by every user',
+    name: 'Authorization', // i18n-ok: a header name
+    description: m.mcp_header_bearer_description(),
     isSecret: true,
     isRequired: true,
     placeholder: '',
@@ -330,7 +331,7 @@ export function bearerSharedRow(): HeaderRow {
     mode: 'template',
     value: 'Bearer {token}',
     variables: [
-      { name: 'token', description: 'API token', isSecret: true, isRequired: true, placeholder: '', choices: '' },
+      { name: 'token', description: m.mcp_header_token_description(), isSecret: true, isRequired: true, placeholder: '', choices: '' },
     ],
     filler: 'admin',
   };
@@ -343,12 +344,12 @@ export function rowWarnings(row: HeaderRow): string[] {
     const declared = new Set(row.variables.map((v) => v.name.trim()).filter(Boolean));
     const tokens = templateTokens(row.value);
     for (const t of tokens) {
-      if (!declared.has(t)) out.push(`{${t}} is not a declared variable and is sent literally`);
+      if (!declared.has(t)) out.push(m.mcp_header_warn_undeclared({ name: `{${t}}` }));
     }
     for (const v of declared) {
-      if (!tokens.includes(v)) out.push(`variable ${v} is not used in the template`);
+      if (!tokens.includes(v)) out.push(m.mcp_header_warn_unused({ name: v }));
     }
-    if (!tokens.some((t) => declared.has(t))) out.push('the template references no variable — it is a fixed header');
+    if (!tokens.some((t) => declared.has(t))) out.push(m.mcp_header_warn_fixed());
   }
   return out;
 }

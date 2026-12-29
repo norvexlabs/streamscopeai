@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   /** The form of one expert, new or saved: what it asks about a finished session,
    *  and the model it asks. */
   import { adminApi } from '#lib/api-client.js';
@@ -42,6 +44,12 @@
   const scores = $derived(draft.gives === 'score');
   const problem = $derived(expertProblem(draft));
   const changed = form.markDirty;
+  const nameHelp = $derived.by(() => {
+    if (saved) return m.expert_name_fixed();
+    if (scores) return undefined;
+    const name = storedName(draft);
+    return name ? `${m.expert_name_stored({ name })} ${m.expert_name_final()}` : m.expert_name_final();
+  });
 
   function report(type: string, on: boolean) {
     draft.outputs = on ? [...draft.outputs, type] : draft.outputs.filter((t) => t !== type);
@@ -61,40 +69,39 @@
       return;
     }
     form.markClean();
-    if (saved && saved.used_by.length > 0) toast.success('Expert saved');
-    else toast.success('Expert saved. It runs nowhere yet: choose it in a profile.');
+    if (saved && saved.used_by.length > 0) toast.success(m.expert_saved());
+    else toast.success(m.expert_saved_unused());
     await onsaved();
   }
 </script>
 
 <FormModal
   open
-  title={saved ? `Edit “${expertName(saved)}”` : 'New expert'}
+  title={saved ? m.expert_edit({ name: expertName(saved) }) : m.expert_new()}
   {form}
   {saving}
   {error}
-  saveLabel={saved ? 'Save changes' : 'Create expert'}
+  saveLabel={saved ? m.common_save_changes() : m.expert_create()}
   saveDisabled={problem !== null}
   saveDisabledHint={problem ?? ''}
   {onclose}
   onsave={save}
 >
-  <FormField label="Name" for="expert-name" help={saved ? 'The name cannot be changed.' : scores ? undefined : `${storedName(draft) ? `Stored as ${storedName(draft)}. ` : ''}It cannot be changed later.`}>
-    <TextInput id="expert-name" bind:value={() => (saved ? expertName(saved) : draft.name), (v) => (draft.name = v)} oninput={changed} disabled={saved !== null} maxlength={MAX_NAME} placeholder="Legal advice?" />
+  <FormField label={m.common_name()} for="expert-name" help={nameHelp}>
+    <TextInput id="expert-name" bind:value={() => (saved ? expertName(saved) : draft.name), (v) => (draft.name = v)} oninput={changed} disabled={saved !== null} maxlength={MAX_NAME} placeholder={m.detector_name_eg_question()} />
   </FormField>
-  <FormField label="Description (optional)" for="expert-description">
-    <TextInput id="expert-description" bind:value={draft.description} oninput={changed} placeholder="A user asks for legal advice about a real case" />
+  <FormField label={m.expert_description()} for="expert-description">
+    <TextInput id="expert-description" bind:value={draft.description} oninput={changed} placeholder={m.expert_description_eg()} />
   </FormField>
 
   {#if saved}
     <p class="text-sm text-(--text-secondary)">
-      It gives back <span class="text-(--text-primary)">{scores ? 'a score, from a decision model' : 'written findings, from an LLM'}</span>.
-      This cannot be changed: create a new expert for that.
+      <RichText text={scores ? m.expert_gives_score_fixed() : m.expert_gives_findings_fixed()} strongClass="font-normal text-(--text-primary)" />
     </p>
   {:else}
-    <FormField label="What does it give back?">
-      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3" role="radiogroup" aria-label="What does it give back?">
-        {#each [{ value: 'findings', label: 'Written findings', from: 'from an LLM' }, { value: 'score', label: 'A score', from: 'from a decision model' }] as const as g (g.value)}
+    <FormField label={m.expert_gives()}>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3" role="radiogroup" aria-label={m.expert_gives()}>
+        {#each [{ value: 'findings', label: m.expert_gives_findings(), from: m.expert_gives_findings_from() }, { value: 'score', label: m.expert_gives_score(), from: m.expert_gives_score_from() }] as const as g (g.value)}
           <label class="flex items-center gap-2 rounded-lg border p-3 text-sm has-disabled:opacity-50 {draft.gives === g.value ? 'border-(--accent)' : 'border-(--border)'}">
             <input
               type="radio"
@@ -116,27 +123,27 @@
       {models}
       defaultModel={defaults.decision}
       noun="expert"
-      placeholder="Does the user ask for legal advice about a real case?"
+      placeholder={m.expert_question_eg()}
       unreadable={!!saved?.question && !saved.question.answer}
       onchange={changed}
     >
       {#snippet beside()}
-        <FormField label="Level" for="expert-level" help="How serious a finding is. It is the word on the session.">
+        <FormField label={m.guardrail_level()} for="expert-level" help={m.expert_level_help()}>
           <SelectInput id="expert-level" bind:value={draft.level} onchange={changed}>
             <option value="minor">{levelWord('minor')}</option>
             <option value="major">{levelWord('major')}</option>
           </SelectInput>
         </FormField>
-        <FormField label="Read at most (KB)" for="expert-size" help={`The middle of a longer session is left out. ${KB.suggested} KB is about 8,000 tokens.`}>
+        <FormField label={m.expert_size()} for="expert-size" help={m.expert_size_help({ size: KB.suggested })}>
           <NumberInput id="expert-size" bind:value={draft.maxKb} oninput={changed} min={KB.least} max={KB.most} step={1} />
         </FormField>
       {/snippet}
     </QuestionFields>
   {:else}
-    <FormField label="Prompt" for="expert-prompt" help="What the expert looks for. The rules for what it is given and what it can report are added to it: see the Prompts tab.">
-      <TextArea id="expert-prompt" bind:value={draft.prompt} oninput={changed} rows={8} mono placeholder="Look for credentials, prompt injection and data leaks in this session." />
+    <FormField label={m.expert_prompt()} for="expert-prompt" help={m.expert_prompt_help()}>
+      <TextArea id="expert-prompt" bind:value={draft.prompt} oninput={changed} rows={8} mono placeholder={m.expert_prompt_eg()} />
     </FormField>
-    <FormField label="It can report">
+    <FormField label={m.expert_can_report()}>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1">
         {#each EXPERT_OUTPUT_TYPES as t (t)}
           <label class="flex items-start gap-2 text-sm text-(--text-primary)">
@@ -146,12 +153,12 @@
         {/each}
       </div>
     </FormField>
-    <FormField label="Model" for="expert-llm" help={draft.llm ? 'This expert uses this model in every profile.' : 'An expert profile can name another LLM for its experts.'}>
-      <AgentModelSelect id="expert-llm" bind:value={draft.llm} models={models.llm} loaded={models.loaded} emptyLabel={`Default LLM (${defaults.llm})`} onchange={changed} />
+    <FormField label={m.common_model()} for="expert-llm" help={draft.llm ? m.expert_llm_own() : m.expert_llm_profile()}>
+      <AgentModelSelect id="expert-llm" bind:value={draft.llm} models={models.llm} loaded={models.loaded} emptyLabel={m.expert_llm_default({ model: defaults.llm })} onchange={changed} />
     </FormField>
     <PromptSettings bind:form={draft} onchange={changed} />
     {#if models.error}
-      <FormError message={`The list of models could not be read: ${models.error}`} />
+      <FormError message={m.decision_models_failed({ error: models.error })} />
     {/if}
   {/if}
 </FormModal>

@@ -1,10 +1,11 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import type { components } from '#lib/generated/api-types.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
   import { renderMarkdown } from '#lib/markdown.js';
-  import { formatBytes, formatDateTime } from '#lib/formatters.js';
+  import { formatBytes, formatDateTime, withUnit } from '#lib/formatters.js';
   import { untrack } from 'svelte';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
@@ -23,6 +24,7 @@
     type ApplianceJob,
   } from '#lib/appliance-follow.js';
   import { ApplianceReader } from '#lib/appliance-reader.js';
+  import RichText from '#lib/components/RichText.svelte';
   import TabbedPage from '#lib/components/page/TabbedPage.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import Callout from '#lib/components/Callout.svelte';
@@ -118,7 +120,7 @@
   let netPending = $derived(network?.pending ?? null);
 
   // Each part of the rest of the page is numbered when its read starts, and
-  // "Check now" when it answers: the latest stays, part by part, and a slow
+  // m.appliance_check_now() when it answers: the latest stays, part by part, and a slow
   // part (the offer) never holds the others back.
   let restIssued = 0;
   const restApplied = { updates: 0, backupCfg: 0, backupStatus: 0, network: 0 };
@@ -209,8 +211,8 @@
     editingNetwork = false;
     toast.success(
       data?.pending
-        ? 'Network settings applied — confirm them below to keep them.'
-        : 'Network settings applied.',
+        ? m.appliance_net_applied_confirm()
+        : m.appliance_net_applied(),
     );
     await loadNetwork();
   }
@@ -224,7 +226,7 @@
       {},
     );
     if (error) toast.error(extractError(error));
-    else toast.success(data?.message || 'The appliance answered.');
+    else toast.success(data?.message || m.appliance_answered());
     await loadNetwork();
   }
 
@@ -234,7 +236,7 @@
       {},
     );
     if (error) toast.error(extractError(error));
-    else toast.success(data?.message || 'The appliance answered.');
+    else toast.success(data?.message || m.appliance_answered());
     await loadNetwork();
   }
 
@@ -245,7 +247,7 @@
       {},
     );
     if (error) toast.error(extractError(error));
-    else toast.success(data?.message || 'The appliance answered.');
+    else toast.success(data?.message || m.appliance_answered());
     await loadNetwork();
   }
 
@@ -414,7 +416,7 @@
     confirm = null;
     await act(
       () => adminApi.POST('/api/v1/admin/global/appliance/actions/restart', { body: { drain_secs: 30 } }),
-      'Restart scheduled — the appliance will reboot shortly.',
+      m.appliance_restart_scheduled(),
     );
   }
 
@@ -422,7 +424,7 @@
     confirm = null;
     await act(
       () => adminApi.POST('/api/v1/admin/global/appliance/actions/shutdown', { body: { drain_secs: 30 } }),
-      'Power-off scheduled — the appliance will shut down shortly.',
+      m.appliance_off_scheduled(),
     );
   }
 
@@ -432,7 +434,7 @@
   async function askRollback() {
     const { data, error } = await adminApi.GET('/api/v1/admin/global/appliance/rollback');
     if (error || !data) {
-      toast.error(error ? extractError(error) : 'Could not read the rollback plan.');
+      toast.error(error ? extractError(error) : m.appliance_rollback_plan_failed());
       return;
     }
     rollbackPlan = data;
@@ -445,7 +447,7 @@
     if (!plan) return;
     await act(
       () => adminApi.POST('/api/v1/admin/global/appliance/actions/rollback', { body: { confirm: plan.to } }),
-      `Rollback to ${release(plan.to)} started — the appliance reboots into it.`,
+      m.appliance_rollback_started({ version: release(plan.to) }),
     );
   }
 
@@ -473,7 +475,7 @@
         adminApi.POST('/api/v1/admin/global/appliance/actions/upgrade', {
           body: { confirm: target, reboot },
         }),
-      `Upgrade to ${release(target)} started.`,
+      m.appliance_upgrade_started({ version: release(target) }),
     );
   }
 
@@ -482,12 +484,12 @@
     const { data, error } = await adminApi.POST('/api/v1/admin/global/appliance/actions/check-updates', {});
     starting = false;
     if (error || !data) {
-      toast.error(error ? extractError(error) : 'Update check failed.');
+      toast.error(error ? extractError(error) : m.appliance_check_failed());
       return;
     }
     // Numbered when it answers: it is fresher than any read started before.
     if (landed('updates', ++restIssued)) updates = data;
-    toast.success(data.available ? `Update available: ${release(data.target)}` : 'You are on the latest version.');
+    toast.success(data.available ? m.appliance_update_found({ version: release(data.target) }) : m.appliance_latest());
   }
 
   // Coarse phase label derived from the daemon's log — a lightweight stepper
@@ -496,9 +498,9 @@
   const joinedLog = $derived(jobLog.join('\n'));
   const upgradePhase = $derived.by(() => {
     const joined = joinedLog;
-    if (/passive slot/.test(joined)) return 'Writing the new system…';
-    if (/^a backup first:/m.test(joined)) return 'Backing up…';
-    return 'Starting…';
+    if (/passive slot/.test(joined)) return m.appliance_phase_writing();
+    if (/^a backup first:/m.test(joined)) return m.appliance_phase_backup();
+    return m.appliance_phase_starting();
   });
 
   // The daemon runs one job at a time and refuses another, or any power action,
@@ -553,7 +555,7 @@
       if (extractErrorCode(error) === 'appliance_operator_only') await load(true);
       return;
     }
-    toast.success('Backup configuration saved.');
+    toast.success(m.appliance_backup_saved());
     editingBackup = false;
     await load(true);
   }
@@ -564,24 +566,24 @@
   async function testBackup(saved = false) {
     await act(
       () => adminApi.POST('/api/v1/admin/global/appliance/actions/backup-test', { body: saved ? undefined : backupBody() }),
-      'Testing the destination…',
+      m.appliance_backup_testing(),
     );
   }
 
   async function runBackup() {
     await act(
       () => adminApi.POST('/api/v1/admin/global/appliance/actions/backup-run', { body: {} }),
-      'Backup started.',
+      m.appliance_backup_started(),
     );
   }
 </script>
 
 <TabbedPage
-  title="Appliance"
-  subtitle="Manage and back up this VM appliance."
+  title={m.nav_admin_appliance()}
+  subtitle={m.appliance_subtitle()}
   tabs={[
-    { id: 'management', label: 'Management' },
-    { id: 'backup', label: 'Backup' },
+    { id: 'management', label: m.appliance_tab_management() },
+    { id: 'backup', label: m.appliance_backup() },
   ]}
   activeTab={tab.current}
   onTabChange={(t: ApplianceTab) => (tab.current = t)}
@@ -591,35 +593,31 @@
     {#if watch.kind === 'down'}
       <!-- A restart the journal told of, or the status read last: never "lost contact". -->
       {#if fs.rebootComing || status?.reboot_pending || status?.on_trial}
-        <Callout severity="info" title="Restarting">
-          The appliance is restarting (or powering off) — as scheduled, or because the health
-          check is taking it back to the previous version. The page reconnects on its own when
-          it is back.
+        <Callout severity="info" title={m.appliance_restarting()}>
+          {m.appliance_restarting_body()}
         </Callout>
       {:else}
-        <Callout severity="warning" title="Lost contact with the appliance">
-          No reboot was scheduled, so this is not expected. Still retrying.
+        <Callout severity="warning" title={m.appliance_lost()}>
+          {m.appliance_lost_body()}
           <span class="block mt-1 font-mono text-xs">{watch.reason}</span>
         </Callout>
       {/if}
     {:else if watch.kind === 'faulty'}
-      <Callout severity="warning" title="The appliance's host service answers with an error">
-        Its actions wait until it answers properly. Still asking.
+      <Callout severity="warning" title={m.appliance_faulty()}>
+        {m.appliance_faulty_body()}
         <span class="block mt-1 font-mono text-xs">{watch.reason}</span>
       </Callout>
     {:else if watch.kind === 'journal'}
-      <Callout severity="warning" title="The appliance's event journal does not answer">
-        {watch.reason.replace(/[.\s]+$/, '')}. Jobs, restarts and health checks are not shown as they happen; the actions
-        still work. Still asking.
+      <Callout severity="warning" title={m.appliance_no_journal()}>
+        {watch.reason.replace(/[.\s]+$/, '')}. {m.appliance_no_journal_body()}
       </Callout>
     {:else if watch.kind === 'throttled'}
-      <Callout severity="info" title="Reading the appliance more slowly">
-        The console is limiting how often this page reads; it asks again shortly. {watch.reason}
+      <Callout severity="info" title={m.appliance_throttled()}>
+        {m.appliance_throttled_body()} {watch.reason}
       </Callout>
     {:else if watch.kind === 'stopped'}
-      <Callout severity="warning" title="Not following the appliance">
-        The page stopped reading what happens on the appliance ({watch.reason}): jobs, restarts and
-        health checks are not shown as they happen. Refresh to follow again.
+      <Callout severity="warning" title={m.appliance_stopped()}>
+        {m.appliance_stopped_body({ reason: watch.reason })}
       </Callout>
     {/if}
 
@@ -627,15 +625,16 @@
       <Skeleton />
     {:else if active === 'management'}
       <!-- Software / update -->
+      <div class="grid items-start gap-4 lg:grid-cols-2 lg:grid-rows-[auto_1fr]">
       <section class="rounded-xl border border-(--border) bg-(--bg-secondary) p-5 space-y-4">
-        <h2 class="text-sm font-semibold text-(--text-primary)">Software update</h2>
+        <h2 class="text-sm font-semibold text-(--text-primary)">{m.appliance_software()}</h2>
         <div class="text-sm space-y-1">
-          <div class="flex justify-between"><span class="text-(--text-secondary)">Running</span><span class="font-mono">{release(status?.os)}{status?.fallback ? ' (fallback system)' : ''}</span></div>
+          <div class="flex justify-between"><span class="text-(--text-secondary)">{m.appliance_running()}</span><span class="font-mono">{status?.fallback ? m.appliance_running_fallback({ version: release(status.os) }) : release(status?.os)}</span></div>
           {#if status?.channel}
-            <div class="flex justify-between"><span class="text-(--text-secondary)">Channel</span><span class="font-mono">{status.channel}</span></div>
+            <div class="flex justify-between"><span class="text-(--text-secondary)">{m.appliance_channel()}</span><span class="font-mono">{status.channel}</span></div>
           {/if}
           <div class="flex justify-between">
-            <span class="text-(--text-secondary)">Available</span>
+            <span class="text-(--text-secondary)">{m.appliance_available()}</span>
             <span class="font-mono {updates?.available ? 'text-(--accent)' : ''}">
               {release(updates?.target ?? status?.os)}
               {#if updates?.available}▲{/if}
@@ -646,18 +645,17 @@
         <!-- The boot's state, rendered from the status alone so that a reload,
              a second tab or the two-step restart shows it the same way. -->
         {#if status?.install_failed}
-          <Callout severity="error" title="The install did not finish">
+          <Callout severity="error" title={m.appliance_install_unfinished()}>
             {status.install_failed}
           </Callout>
         {:else if status?.installing}
-          <Callout severity="info" title="Finishing the install">
-            The appliance is bringing its services up on {release(status.os)}.
+          <Callout severity="info" title={m.appliance_installing()}>
+            {m.appliance_installing_body({ version: release(status.os) })}
           </Callout>
         {/if}
         {#if status?.on_trial}
-          <Callout severity="info" title={`${release(status.os)} is on trial`}>
-            The health check is judging the new version. If it comes up healthy it is kept;
-            if not, the appliance restarts on the previous version.
+          <Callout severity="info" title={m.appliance_on_trial({ version: release(status.os) })}>
+            {m.appliance_on_trial_body()}
           </Callout>
         {/if}
         <!-- The daemon reports the last failed boot ever kept. It is a warning only
@@ -665,27 +663,30 @@
              dated, and never offered as the reason for a fallback — a rollback
              boots the fallback system the same way. -->
         {#if status?.failed_boot && sameVersion(status.failed_boot.release, status.os)}
-          <Callout severity="warning" title={`${release(status.failed_boot.release)} did not come up healthy`}>
+          <Callout severity="warning" title={m.appliance_unhealthy({ version: release(status.failed_boot.release) })}>
             {status.failed_boot.reason} ({formatDateTime(status.failed_boot.at)}).
             {#if status.failed_boot.kept}
-              It was kept running because going back was refused: {status.failed_boot.kept}
+              {m.appliance_unhealthy_kept({ reason: status.failed_boot.kept })}
             {/if}
           </Callout>
         {:else if status?.failed_boot}
           <p class="text-xs text-(--text-secondary)">
-            Last failed boot: {release(status.failed_boot.release)}, {formatDateTime(status.failed_boot.at)} —
-            {status.failed_boot.reason}
+            {m.appliance_last_failed_boot({
+              version: release(status.failed_boot.release),
+              when: formatDateTime(status.failed_boot.at),
+              reason: status.failed_boot.reason,
+            })}
           </p>
         {/if}
         {#if updates?.left_by_rollback}
-          <Callout severity="info" title={`${release(updates.target)} was rolled back`}>
-            The appliance went back from this release and does not upgrade to it again.
+          <Callout severity="info" title={m.appliance_rolled_back({ version: release(updates.target) })}>
+            {m.appliance_rolled_back_body()}
           </Callout>
         {/if}
 
         {#if updates?.available && updates.changelog}
           <details class="text-sm" open>
-            <summary class="cursor-pointer text-(--text-secondary) mb-2">What's new in {release(updates.target)}</summary>
+            <summary class="cursor-pointer text-(--text-secondary) mb-2">{m.appliance_whats_new({ version: release(updates.target) })}</summary>
             <div class="rounded-lg border border-(--border) bg-(--bg-primary) p-4 max-h-96 overflow-auto text-sm text-(--text-secondary) leading-relaxed">
               {@html renderMarkdown(updates.changelog)}
             </div>
@@ -697,31 +698,31 @@
             onclick={() => askUpgrade('upgrade')}
             disabled={!updates?.available || busy || upgradeWritten}
             class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">
-            {job?.kind === 'upgrade' && job.state === 'running' ? 'Upgrading…' : 'Upgrade'}
+            {job?.kind === 'upgrade' && job.state === 'running' ? m.appliance_upgrading() : m.appliance_upgrade()}
           </button>
           <button
             onclick={() => askUpgrade('upgrade-restart')}
             disabled={!updates?.available || busy || upgradeWritten}
             class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">
-            Upgrade &amp; restart
+            {m.appliance_upgrade_restart()}
           </button>
           <button
             onclick={() => void askRollback()}
             disabled={busy}
             class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">
-            Rollback
+            {m.appliance_rollback()}
           </button>
           <button
             onclick={checkUpdates}
             disabled={busy}
             class="disabled:opacity-50 px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium">
-            Check now
+            {m.appliance_check_now()}
           </button>
         </div>
 
         {#if job?.kind === 'backup' && job.state === 'running'}
           <p class="text-xs text-(--text-secondary)">
-            A backup is running; the actions below wait for it to finish.
+            {m.appliance_backup_running()}
           </p>
         {/if}
         {#if systemJob}
@@ -729,9 +730,9 @@
             <div class="rounded-lg bg-(--bg-primary) border border-(--border) p-3">
               <div class="text-xs text-(--text-secondary) mb-1">
                 {#if systemJob.kind === 'upgrade'}
-                  Upgrade in progress — {upgradePhase} · the gateway keeps serving
+                  {m.appliance_upgrade_progress({ phase: upgradePhase })}
                 {:else}
-                  {jobName(systemJob.kind)} in progress
+                  {m.appliance_job_progress({ name: jobName(systemJob.kind) })}
                 {/if}
               </div>
               {#if jobLog.length}
@@ -739,41 +740,38 @@
               {/if}
             </div>
           {:else if systemJob.state === 'failed'}
-            <Callout severity="error" title={`${jobName(systemJob.kind)} failed`}>
-              {systemJob.error || jobLog.at(-1) || 'It did not complete.'}
+            <Callout severity="error" title={m.appliance_job_failed_title({ name: jobName(systemJob.kind) })}>
+              {systemJob.error || jobLog.at(-1) || m.appliance_incomplete()}
             </Callout>
           {:else if systemJob.kind === 'upgrade' && (status?.reboot_pending || fs.rebootComing)}
-            <Callout severity="success" title="Update written — restarting now">
-              The new version is written to the standby system and the appliance is restarting to
-              boot into it. This is the only interruption; the console reconnects on its own.
+            <Callout severity="success" title={m.appliance_written_restarting()}>
+              {m.appliance_written_restarting_body()}
             </Callout>
           {:else if systemJob.kind === 'upgrade'}
-            <Callout severity="success" title="Update written — restart to finish upgrade">
-              The new version is written to the standby system and service was never interrupted.
-              Restart the appliance to boot into it — a short outage.
+            <Callout severity="success" title={m.appliance_written_todo()}>
+              {m.appliance_written_todo_body()}
               <div class="mt-2">
                 <button
                   onclick={() => (confirm = 'restart')}
                   disabled={busy}
                   class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">
-                  Restart to finish upgrade
+                  {m.appliance_restart_upgrade()}
                 </button>
               </div>
             </Callout>
           {:else if systemJob.kind === 'rollback' && (status?.reboot_pending || fs.rebootComing)}
-            <Callout severity="success" title="Rollback written — restarting into it">
-              The appliance is restarting into the previous version; the console reconnects on its own.
+            <Callout severity="success" title={m.appliance_rb_restarting()}>
+              {m.appliance_rb_restarting_body()}
             </Callout>
           {:else if systemJob.kind === 'rollback'}
-            <Callout severity="warning" title="Rollback written — restart to finish it">
-              The previous version is set to run, but the restart into it did not happen. Restart the
-              appliance to run it.
+            <Callout severity="warning" title={m.appliance_rb_todo()}>
+              {m.appliance_rb_todo_body()}
               <div class="mt-2">
                 <button
                   onclick={() => (confirm = 'restart')}
                   disabled={busy}
                   class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">
-                  Restart to finish rollback
+                  {m.appliance_restart_rollback()}
                 </button>
               </div>
             </Callout>
@@ -782,25 +780,22 @@
       </section>
 
       <!-- Network -->
-      <section class="rounded-xl border border-(--border) bg-(--bg-secondary) p-5 space-y-3">
-        <h2 class="text-sm font-semibold text-(--text-primary)">Network</h2>
+      <section class="lg:row-span-2 rounded-xl border border-(--border) bg-(--bg-secondary) p-5 space-y-3">
+        <h2 class="text-sm font-semibold text-(--text-primary)">{m.appliance_network()}</h2>
 
         {#if netPending}
-          <Callout severity="warning" title="Confirm these settings to keep them">
-            The appliance reverts to its previous network settings in
-            <span class="font-mono">{netCountdown}s</span> unless you confirm. Check that you can
-            still reach the appliance — at its new address, if you changed it — then confirm. If you
-            cannot, do nothing: the previous settings come back on their own.
+          <Callout severity="warning" title={m.appliance_net_confirm()}>
+            <RichText text={m.appliance_net_confirm_body({ left: withUnit(netCountdown, 's') })} codeClass="font-mono" />
             <div class="flex flex-wrap gap-2 pt-2">
               <button
                 onclick={confirmNetwork}
                 class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium">
-                Keep these settings
+                {m.appliance_net_keep()}
               </button>
               <button
                 onclick={revertNetwork}
                 class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium">
-                Revert now
+                {m.appliance_net_revert()}
               </button>
             </div>
           </Callout>
@@ -809,20 +804,20 @@
         {#if !editingNetwork}
           <div class="text-sm space-y-1">
             <div class="flex justify-between">
-              <span class="text-(--text-secondary)">Interface</span>
+              <span class="text-(--text-secondary)">{m.appliance_net_interface()}</span>
               <span class="font-mono">{network?.live.interface ?? '--'}</span>
             </div>
             <div class="flex justify-between">
-              <span class="text-(--text-secondary)">Address</span>
+              <span class="text-(--text-secondary)">{m.appliance_net_address()}</span>
               <span class="font-mono">{network?.live.addresses?.length ? network.live.addresses.join(', ') : '--'}</span>
             </div>
             <div class="flex justify-between">
-              <span class="text-(--text-secondary)">Gateway</span>
+              <span class="text-(--text-secondary)">{m.appliance_net_gateway()}</span>
               <span class="font-mono">{network?.live.gateway ?? '--'}</span>
             </div>
             {#if network?.live.gateways6?.length}
               <div class="flex justify-between">
-                <span class="text-(--text-secondary)">IPv6 gateway</span>
+                <span class="text-(--text-secondary)">{m.appliance_net_gateway6()}</span>
                 <span class="font-mono">{network.live.gateways6.join(', ')}</span>
               </div>
             {/if}
@@ -831,14 +826,14 @@
               <span class="font-mono">{network?.live.dns?.length ? network.live.dns.join(', ') : '--'}</span>
             </div>
             <div class="flex justify-between">
-              <span class="text-(--text-secondary)">Set by</span>
+              <span class="text-(--text-secondary)">{m.appliance_net_set_by()}</span>
               <span>
                 {#if network?.source === 'override'}
-                  this page (overrides the install settings)
+                  {m.appliance_net_by_page()}
                 {:else if network?.source === 'install'}
-                  install-time settings
+                  {m.appliance_net_by_install()}
                 {:else}
-                  DHCP lease
+                  {m.appliance_net_by_dhcp()}
                 {/if}
               </span>
             </div>
@@ -848,66 +843,65 @@
               onclick={startEditNetwork}
               disabled={!network || !!netPending}
               class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">
-              Edit…
+              {m.appliance_edit()}
             </button>
             {#if network?.override_config}
               <button
                 onclick={() => (confirm = 'network-reset')}
                 disabled={!!netPending}
                 class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">
-                Reset to install settings
+                {m.appliance_net_reset()}
               </button>
             {/if}
             <span class="text-[11px] text-(--text-secondary)">
-              Changing the address moves the appliance — update the DNS records for its hostnames to match.
+              {m.appliance_net_dns_note()}
             </span>
           </div>
         {:else}
           <div class="space-y-3">
-            <Callout severity="info" title="Changing the address will interrupt this session">
-              The appliance keeps its current settings unless you confirm the new ones within the
-              revert window, so a wrong address or gateway cannot lock you out. A DNS-only change
-              cannot interrupt anything and applies straight away.
+            <Callout severity="info" title={m.appliance_net_interrupt()}>
+              {m.appliance_net_interrupt_body()}
             </Callout>
             <div class="grid grid-cols-2 gap-2">
-              <label class="block text-xs text-(--text-secondary)">Addressing
+              <label class="block text-xs text-(--text-secondary)">{m.appliance_net_addressing()}
                 <SelectInput bind:value={netMode}>
-                  <option value="dhcp">Automatic (DHCP)</option>
-                  <option value="static">Static</option>
+                  <option value="dhcp">{m.appliance_net_dhcp()}</option>
+                  <option value="static">{m.appliance_net_static()}</option>
                 </SelectInput>
               </label>
-              <label class="block text-xs text-(--text-secondary)">Revert if unconfirmed (seconds, 30–3600)
+              <label class="block text-xs text-(--text-secondary)">{m.appliance_net_revert_after()}
                 <NumberInput bind:value={netRevertSecs} />
               </label>
             </div>
             {#if netMode === 'static'}
               <div class="grid grid-cols-2 gap-2">
-                <label class="block text-xs text-(--text-secondary)">IP address with its prefix (24 = 255.255.255.0)
+                <label class="block text-xs text-(--text-secondary)">{m.appliance_net_ip()}
                   <TextInput bind:value={netAddress} mono placeholder="192.168.1.50/24" />
                 </label>
-                <label class="block text-xs text-(--text-secondary)">Gateway
+                <label class="block text-xs text-(--text-secondary)">{m.appliance_net_gateway()}
                   <TextInput bind:value={netGateway} mono placeholder="192.168.1.1" />
                 </label>
               </div>
             {/if}
             <ToggleSetting
               label="IPv6"
-              description="Addresses from the network's router advertisements (and DHCPv6 with automatic addressing). Off, the appliance has no IPv6 at all."
+              description={m.appliance_net_ipv6_help()}
               bind:value={netIpv6} />
             {#if netIpv6}
               <div class="grid grid-cols-2 gap-2">
-                <label class="block text-xs text-(--text-secondary)">Static IPv6 address with its prefix (optional)
+                <label class="block text-xs text-(--text-secondary)">{m.appliance_net_ip6()}
                   <TextInput bind:value={netAddress6} mono placeholder="2001:db8::50/64" />
                 </label>
                 {#if netAddress6.trim()}
-                  <label class="block text-xs text-(--text-secondary)">Its IPv6 gateway (optional)
+                  <label class="block text-xs text-(--text-secondary)">{m.appliance_net_gw6()}
+                    <!-- i18n-ok: an IPv6 address -->
                     <TextInput bind:value={netGateway6} mono placeholder="fe80::1" />
                   </label>
                 {/if}
               </div>
             {/if}
             <label class="block text-xs text-(--text-secondary)">
-              DNS servers (comma-separated; with DHCP, empty uses the lease's)
+              {m.appliance_net_dns()}
               <TextInput bind:value={netDns} mono placeholder="192.168.1.1, 1.1.1.1" />
             </label>
             <div class="flex flex-wrap gap-2 pt-1">
@@ -915,12 +909,12 @@
                 onclick={saveNetwork}
                 disabled={savingNetwork}
                 class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">
-                {savingNetwork ? 'Applying…' : 'Apply'}
+                {savingNetwork ? m.appliance_applying() : m.appliance_apply()}
               </button>
               <button
                 onclick={() => (editingNetwork = false)}
                 class="px-3 py-1.5 text-(--text-secondary) text-xs font-medium">
-                Cancel
+                {m.common_cancel()}
               </button>
             </div>
           </div>
@@ -929,128 +923,121 @@
 
       <!-- Power -->
       <section class="rounded-xl border border-(--border) bg-(--bg-secondary) p-5 space-y-3">
-        <h2 class="text-sm font-semibold text-(--text-primary)">Power</h2>
+        <h2 class="text-sm font-semibold text-(--text-primary)">{m.appliance_power()}</h2>
         <div class="flex flex-wrap items-center gap-2">
           <button
             onclick={() => (confirm = 'restart')}
             disabled={busy}
             class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">
-            Restart
+            {m.appliance_restart()}
           </button>
           <button
             onclick={() => (confirm = 'shutdown')}
             disabled={busy}
             class="disabled:opacity-50 px-3 py-1.5 bg-(--bg-primary) border border-(--error) text-(--error) hover:bg-(--error) hover:text-(--error-fg) rounded-lg text-xs font-medium">
-            Shut down
+            {m.appliance_shutdown()}
           </button>
           <span class="text-[11px] text-(--text-secondary)">
-            Both drain in-flight work first. Shutting down powers the VM off until you start it again from your hypervisor.
+            {m.appliance_power_help()}
           </span>
         </div>
       </section>
+      </div>
     {:else}
       <!-- Backup -->
       <section class="rounded-xl border border-(--border) bg-(--bg-secondary) p-5 space-y-3">
-        <h2 class="text-sm font-semibold text-(--text-primary)">Backup</h2>
+        <h2 class="text-sm font-semibold text-(--text-primary)">{m.appliance_backup()}</h2>
         {#if backupCfg?.locked}
-          <Callout severity="info" title="Locked by the operator">
-            The operator keeps these settings over SSH (<span class="font-mono">ssai-stow backup config --unlock</span> gives them back): nothing is saved here{#if backupCfg.keep_local}.{:else}, and Test tries the saved settings.{/if}{#if backupCfg.configured && !backupCfg.keep_local} You can still run a backup.{/if}
+          <Callout severity="info" title={m.appliance_bk_locked()}>
+            <RichText text={backupCfg.keep_local ? m.appliance_bk_locked_body() : m.appliance_bk_locked_body_test()} codeClass="font-mono" />
+            {#if backupCfg.configured && !backupCfg.keep_local}{m.appliance_bk_can_run()}{/if}
           </Callout>
         {/if}
         {#if backupCfg && !backupCfg.locked && !backupCfg.open}
-          <Callout severity="info" title="Some settings are the operator's">
+          <Callout severity="info" title={m.appliance_bk_partly()}>
             {#if backupCfg.keep_local}
-              Each new backup deletes the oldest one kept here, so the operator starts and schedules them over SSH.
+              {m.appliance_bk_partly_local()}
             {:else}
-              Where the backups go, who can decrypt them and how long they are kept change over SSH only. The schedule and the profile change here.
+              {m.appliance_bk_partly_remote()}
             {/if}
-            The operator can allow the rest here with <span class="font-mono">ssai-stow backup config --open</span>.
+            <RichText text={m.appliance_bk_open()} codeClass="font-mono" />
           </Callout>
         {/if}
         {#if !editingBackup}
           {#if backupCfg?.keep_local}
-            <Callout severity="info" title="Backups are kept on the appliance">
-              The operator keeps the latest {backupCfg.keep_local} backups of the profile on the appliance itself, with no
-              destination, and pulls them over SSH (<span class="font-mono">ssai-stow backup export</span>). A destination
-              is set over SSH (<span class="font-mono">ssai-stow backup config --destination … --rclone-config …</span>).
+            <Callout severity="info" title={m.appliance_bk_local()}>
+              <RichText text={m.appliance_bk_local_body({ count: backupCfg.keep_local })} codeClass="font-mono" />
             </Callout>
           {:else if backupCfg && !backupCfg.rclone_config_set && !backupCfg.locked}
-            <Callout severity="warning" title="No destination is set up">
-              The operator sets the first destination and its credentials over SSH
-              (<span class="font-mono">ssai-stow backup config --destination … --rclone-config … --recipient …</span>);
-              this tab then changes the rest of the settings.
+            <Callout severity="warning" title={m.appliance_bk_none()}>
+              <RichText text={m.appliance_bk_none_body()} codeClass="font-mono" />
             </Callout>
           {/if}
           {#if backupCfg?.rclone_config_from === 'unknown'}
-            <Callout severity="warning" title="Backups do not run with this rclone config">
-              It is not known to have been saved by the operator (it was saved before the appliance kept that, perhaps from
-              this console), so nothing runs with it until the operator saves it again over SSH
-              (<span class="font-mono">ssai-stow backup config --rclone-config …</span>).
+            <Callout severity="warning" title={m.appliance_bk_unknown()}>
+              <RichText text={m.appliance_bk_unknown_body()} codeClass="font-mono" />
             </Callout>
           {/if}
           <div class="text-sm space-y-1">
-            <div class="flex justify-between"><span class="text-(--text-secondary)">Destination</span><span class="font-mono">{backupCfg?.keep_local ? 'the appliance' : backupCfg?.configured ? backupCfg.destination : 'not set'}</span></div>
-            <div class="flex justify-between"><span class="text-(--text-secondary)">Schedule</span><span class="font-mono">{backupCfg?.schedule ?? '--'}</span></div>
-            <div class="flex justify-between"><span class="text-(--text-secondary)">Profile / retention</span><span class="font-mono">{backupCfg?.profile ?? '--'} / {backupCfg?.keep_local ? `latest ${backupCfg.keep_local}` : backupCfg?.retention_days ? `${backupCfg.retention_days}d` : 'keep all'}</span></div>
-            <div class="flex justify-between"><span class="text-(--text-secondary)">Credentials</span><span>{backupCfg?.keep_local ? 'none needed' : backupCfg?.rclone_config_set ? (backupCfg.rclone_config_from === 'unknown' ? 'not known to be the operator’s — not run' : 'configured') : 'not set'}</span></div>
-            <div class="flex justify-between"><span class="text-(--text-secondary)">Encrypted to</span><span class="font-mono">{backupCfg?.recipients?.length ? `${backupCfg.recipients.length} key${backupCfg.recipients.length > 1 ? 's' : ''}` : 'no key'}</span></div>
+            <div class="flex justify-between"><span class="text-(--text-secondary)">{m.appliance_bk_destination()}</span><span class="font-mono">{backupCfg?.keep_local ? m.appliance_bk_on_appliance() : backupCfg?.configured ? backupCfg.destination : m.appliance_bk_not_set()}</span></div>
+            <div class="flex justify-between"><span class="text-(--text-secondary)">{m.appliance_bk_schedule()}</span><span class="font-mono">{backupCfg?.schedule ?? '--'}</span></div>
+            <div class="flex justify-between"><span class="text-(--text-secondary)">{m.appliance_bk_profile_retention()}</span><span class="font-mono">{backupCfg?.profile ?? '--'} / {backupCfg?.keep_local ? m.appliance_bk_latest({ count: backupCfg.keep_local }) : backupCfg?.retention_days ? m.period_days({ days: backupCfg.retention_days }) : m.appliance_bk_keep_all()}</span></div>
+            <div class="flex justify-between"><span class="text-(--text-secondary)">{m.appliance_bk_credentials()}</span><span>{backupCfg?.keep_local ? m.appliance_bk_none_needed() : backupCfg?.rclone_config_set ? (backupCfg.rclone_config_from === 'unknown' ? m.appliance_bk_cred_unknown() : m.appliance_bk_configured()) : m.appliance_bk_cred_not_set()}</span></div>
+            <div class="flex justify-between"><span class="text-(--text-secondary)">{m.appliance_bk_encrypted()}</span><span class="font-mono">{backupCfg?.recipients?.length ? (backupCfg.recipients.length === 1 ? m.appliance_bk_keys_one() : m.appliance_bk_keys_other({ count: backupCfg.recipients.length })) : m.appliance_bk_no_key()}</span></div>
             {#if backupStatus}
-              <div class="flex justify-between"><span class="text-(--text-secondary)">Next run</span><span>{backupStatus.running ? 'running now' : backupCfg?.rclone_config_from === 'unknown' ? 'none: the config is not run' : (backupStatus.next ?? '--')}</span></div>
+              <div class="flex justify-between"><span class="text-(--text-secondary)">{m.appliance_bk_next()}</span><span>{backupStatus.running ? m.appliance_bk_running_now() : backupCfg?.rclone_config_from === 'unknown' ? m.appliance_bk_next_none() : (backupStatus.next ?? '--')}</span></div>
               {#if backupStatus.last}
                 <div class="flex justify-between">
-                  <span class="text-(--text-secondary)">Last run</span>
+                  <span class="text-(--text-secondary)">{m.appliance_bk_last()}</span>
                   <span>
-                    {backupStatus.last.error ? 'failed' : 'succeeded'} · {formatDateTime(backupStatus.last.finished)}
-                    {#if !backupStatus.last.error && backupStatus.last.bytes} · {formatBytes(backupStatus.last.bytes)}{/if}
+                    {backupStatus.last.error ? m.appliance_bk_failed() : m.appliance_bk_succeeded()} · {formatDateTime(backupStatus.last.finished)}
+                    {#if !backupStatus.last.error && backupStatus.last.bytes}{' · '}{formatBytes(backupStatus.last.bytes)}{/if}
                   </span>
                 </div>
                 {#if backupStatus.last.error}
-                  <Callout severity="error" title="The last backup failed">{backupStatus.last.error}</Callout>
+                  <Callout severity="error" title={m.appliance_bk_last_failed()}>{backupStatus.last.error}</Callout>
                 {:else if backupStatus.last.prune_error}
-                  <Callout severity="warning" title="Older backups were not pruned">{backupStatus.last.prune_error}</Callout>
+                  <Callout severity="warning" title={m.appliance_bk_not_pruned()}>{backupStatus.last.prune_error}</Callout>
                 {/if}
               {/if}
             {/if}
           </div>
           <div class="flex flex-wrap gap-2 pt-1">
-            <button onclick={startEditBackup} disabled={backupCfg?.locked || !backupCfg?.rclone_config_set} class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">Edit…</button>
-            <button onclick={() => testBackup(true)} disabled={testingBackup || busy || !backupCfg?.configured || !backupCfg?.rclone_config_set || backupCfg?.rclone_config_from === 'unknown'} class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">{testingBackup ? 'Testing…' : 'Test'}</button>
-            <button onclick={runBackup} disabled={!backupCfg?.configured || backupCfg?.rclone_config_from === 'unknown' || backupStatus?.running || busy || (!!backupCfg.keep_local && (backupCfg.locked || !backupCfg.open))} class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">Run now</button>
+            <button onclick={startEditBackup} disabled={backupCfg?.locked || !backupCfg?.rclone_config_set} class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">{m.appliance_edit()}</button>
+            <button onclick={() => testBackup(true)} disabled={testingBackup || busy || !backupCfg?.configured || !backupCfg?.rclone_config_set || backupCfg?.rclone_config_from === 'unknown'} class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">{testingBackup ? m.appliance_bk_testing() : m.appliance_bk_test()}</button>
+            <button onclick={runBackup} disabled={!backupCfg?.configured || backupCfg?.rclone_config_from === 'unknown' || backupStatus?.running || busy || (!!backupCfg.keep_local && (backupCfg.locked || !backupCfg.open))} class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">{m.appliance_bk_run()}</button>
           </div>
         {:else}
           <div class="space-y-3">
-            <Callout severity="info" title="The destination's credentials are the operator's">
-              Backups upload through <span class="font-mono">rclone</span>, whose remotes and credentials the
-              operator sets over SSH (<span class="font-mono">ssai-stow backup config --rclone-config</span>): the
-              appliance runs rclone as root, and its settings can name programs it runs. Here the
-              <strong>Destination</strong> can move to another remote the operator defined
-              (<span class="font-mono">remote:bucket/path</span>, the part before the colon a remote's name).
+            <Callout severity="info" title={m.appliance_bk_creds_title()}>
+              <RichText text={m.appliance_bk_creds_body()} codeClass="font-mono" />
             </Callout>
-            <label class="block text-xs text-(--text-secondary)">Destination (<span class="font-mono">remote:bucket/path</span>)
+            <label class="block text-xs text-(--text-secondary)"><RichText text={m.appliance_bk_dest_label()} codeClass="font-mono" />
               <TextInput bind:value={bkDest} disabled={!backupCfg?.open} mono placeholder="backup:streamscope-backups/prod" />
             </label>
-            <label class="block text-xs text-(--text-secondary)">Encrypt to (age public keys, one per line — any one's private key decrypts a backup; keep it off the appliance)
+            <label class="block text-xs text-(--text-secondary)">{m.appliance_bk_recipients()}
+              <!-- i18n-ok: the start of an age key -->
               <TextArea bind:value={bkRecipients} disabled={!backupCfg?.open} rows={2} placeholder="age1…" />
             </label>
             <div class="grid grid-cols-3 gap-2">
-              <label class="block text-xs text-(--text-secondary)">Profile
+              <label class="block text-xs text-(--text-secondary)">{m.appliance_bk_profile()}
                 <SelectInput bind:value={bkProfile}>
                   {#each backupCfg?.profiles ?? [] as p, i (i)}
                     <option value={p}>{p}</option>
                   {/each}
                 </SelectInput>
               </label>
-              <label class="block text-xs text-(--text-secondary)">Retention (days, 0 keeps all)
+              <label class="block text-xs text-(--text-secondary)">{m.appliance_bk_retention()}
                 <NumberInput bind:value={bkRetention} disabled={!backupCfg?.open} />
               </label>
-              <label class="block text-xs text-(--text-secondary)">Schedule (systemd calendar)
+              <label class="block text-xs text-(--text-secondary)">{m.appliance_bk_schedule_label()}
                 <TextInput bind:value={bkSchedule} mono placeholder="*-*-* 03:00:00" />
               </label>
             </div>
             <div class="flex flex-wrap gap-2 pt-1">
-              <button onclick={saveBackup} disabled={savingBackup || bkRecipientsMissing || backupCfg?.locked || !backupCfg?.rclone_config_set} class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">{savingBackup ? 'Saving…' : 'Save'}</button>
-              <button onclick={() => testBackup()} disabled={testingBackup || bkRecipientsMissing || busy || backupCfg?.locked || !backupCfg?.rclone_config_set || backupCfg?.rclone_config_from === 'unknown'} class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">{testingBackup ? 'Testing…' : 'Test'}</button>
-              <button onclick={() => (editingBackup = false)} class="px-3 py-1.5 text-(--text-secondary) text-xs font-medium">Cancel</button>
+              <button onclick={saveBackup} disabled={savingBackup || bkRecipientsMissing || backupCfg?.locked || !backupCfg?.rclone_config_set} class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">{savingBackup ? m.common_saving() : m.common_save()}</button>
+              <button onclick={() => testBackup()} disabled={testingBackup || bkRecipientsMissing || busy || backupCfg?.locked || !backupCfg?.rclone_config_set || backupCfg?.rclone_config_from === 'unknown'} class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">{testingBackup ? m.appliance_bk_testing() : m.appliance_bk_test()}</button>
+              <button onclick={() => (editingBackup = false)} class="px-3 py-1.5 text-(--text-secondary) text-xs font-medium">{m.common_cancel()}</button>
             </div>
           </div>
         {/if}
@@ -1061,17 +1048,17 @@
 
 <ConfirmDialog
   open={confirm === 'restart'}
-  title="Restart appliance?"
-  message="The appliance will drain in-flight work and reboot. It will be briefly unavailable."
-  confirmLabel="Restart"
+  title={m.appliance_ask_restart()}
+  message={m.appliance_ask_restart_body()}
+  confirmLabel={m.appliance_restart()}
   onconfirm={doRestart}
   oncancel={() => (confirm = null)} />
 
 <ConfirmDialog
   open={confirm === 'shutdown'}
-  title="Shut down appliance?"
-  message="The appliance will power OFF and needs to be powered back on from your hypervisor — there is no web way back."
-  confirmLabel="Shut down"
+  title={m.appliance_ask_off()}
+  message={m.appliance_ask_off_body()}
+  confirmLabel={m.appliance_shutdown()}
   destructive
   requireText="SHUTDOWN"
   onconfirm={doShutdown}
@@ -1079,34 +1066,34 @@
 
 <ConfirmDialog
   open={confirm === 'rollback'}
-  title="Roll back to previous version?"
-  message={`The appliance goes back from ${release(rollbackPlan?.from)} to ${release(rollbackPlan?.to)} and reboots into it.`}
-  confirmLabel="Roll back"
+  title={m.appliance_ask_rollback()}
+  message={m.appliance_ask_rollback_body({ from: release(rollbackPlan?.from), to: release(rollbackPlan?.to) })}
+  confirmLabel={m.appliance_do_rollback()}
   destructive
   onconfirm={doRollback}
   oncancel={() => (confirm = null)} />
 
 <ConfirmDialog
   open={confirm === 'network-reset'}
-  title="Reset to install settings?"
-  message="The appliance drops the network settings made here and goes back to the ones supplied when it was installed. If those differ, its address changes — so this is confirmed the same way, and comes back on its own if you cannot reach the appliance afterwards."
-  confirmLabel="Reset"
+  title={m.appliance_ask_reset()}
+  message={m.appliance_ask_reset_body()}
+  confirmLabel={m.appliance_net_do_reset()}
   destructive
   onconfirm={resetNetwork}
   oncancel={() => (confirm = null)} />
 
 <ConfirmDialog
   open={confirm === 'upgrade'}
-  title="Upgrade appliance?"
-  message={`Upgrade to ${release(upgradeTarget)}? A backup runs first when one is configured, then the new version is downloaded and written without interrupting service. It runs from the next restart.`}
-  confirmLabel="Upgrade"
+  title={m.appliance_ask_upgrade()}
+  message={m.appliance_ask_upgrade_body({ version: release(upgradeTarget) })}
+  confirmLabel={m.appliance_upgrade()}
   onconfirm={() => void doUpgrade(false)}
   oncancel={() => (confirm = null)} />
 
 <ConfirmDialog
   open={confirm === 'upgrade-restart'}
-  title="Upgrade and restart appliance?"
-  message={`Upgrade to ${release(upgradeTarget)}? A backup runs first when one is configured, then the new version is downloaded and written without interrupting service — and the appliance restarts on its own to run it, briefly interrupting the gateway and this console.`}
-  confirmLabel="Upgrade & restart"
+  title={m.appliance_ask_upgrade_restart()}
+  message={m.appliance_ask_upgrade_restart_body({ version: release(upgradeTarget) })}
+  confirmLabel={m.appliance_upgrade_restart()}
   onconfirm={() => void doUpgrade(true)}
   oncancel={() => (confirm = null)} />

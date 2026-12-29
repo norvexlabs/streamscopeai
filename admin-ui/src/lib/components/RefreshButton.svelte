@@ -20,6 +20,7 @@
   // state, for the views that poll on their own.
   import { onDestroy, tick } from 'svelte';
   import Icon from '#lib/components/Icon.svelte';
+  import { m } from '#lib/paraglide/messages.js';
   import { refreshCycle } from '#lib/refreshCycle.svelte.js';
   import {
     hideAuto,
@@ -258,7 +259,7 @@
           : 'text-(--text-tertiary) opacity-50 cursor-default'}"
     >
       <span class="w-1.5 h-1.5 rounded-full {auto ? 'bg-(--success) animate-pulse' : 'bg-(--border)'}"></span>
-      {#if auto}{autoRefresh.label} · {held ? autoRefresh.pausedLabel : `${minutes}m`}{:else}{autoRefresh.label}{/if}
+      {#if auto}{autoRefresh.label} · {held ? autoRefresh.pausedLabel : m.duration_minutes({ minutes })}{:else}{autoRefresh.label}{/if}
     </button>
   {/if}
 </div>

@@ -1,7 +1,7 @@
 <script lang="ts">
   // Standard page shell — owns the title/subtitle/actions header + optional
   // filter strip, then renders the page body. The route layout already provides
-  // the padded, full-width content area (`<main class="flex-1 p-8">`), so a page
+  // the padded, full-width content area (the layout's `<main>`), so a page
   // MUST NOT add its own width/padding wrapper (`max-w-*` / `mx-auto` / `p-6`) —
   // rendering through this shell (or <TabbedPage>, which composes it) keeps that
   // structural. Enforced by the `lint-page-container.sh` lint.
@@ -30,14 +30,14 @@
   } = $props();
 </script>
 
-<div class="space-y-6">
+<div class="space-y-4">
   <header class="flex items-start justify-between gap-4">
-    <div class="min-w-0">
-      <h1 class="text-2xl font-bold text-(--text-primary)">{title}</h1>
+    <div class="flex flex-wrap items-baseline gap-x-3 min-w-0">
+      <h1 class="text-xl font-semibold text-(--text-primary)">{title}</h1>
       {#if subtitle}
-        <p class="text-sm text-(--text-secondary) mt-1">{subtitle}</p>
+        <p class="text-[13px] text-(--text-tertiary)">{subtitle}</p>
       {:else if description}
-        <div class="text-sm text-(--text-secondary) mt-1">
+        <div class="text-[13px] text-(--text-tertiary)">
           {@render description()}
         </div>
       {/if}

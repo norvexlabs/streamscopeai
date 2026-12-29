@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   /** The sensitivity of the search for personal information. The number behind a band is
    *  never shown, and stays as stored until another band is picked. */
   import { BAND_NAME, BANDS, bandOf, FOLLOW, followLabel, heldBand, thresholdOf, type Band, type Follow } from '#lib/guardrailPolicy.js';
@@ -24,10 +25,10 @@
   }
 </script>
 
-<FormField label="Sensitivity" for={`${uid}-sensitivity`} help="High finds more, and is wrong more often." class="max-w-sm">
+<FormField label={m.guardrail_sensitivity()} for={`${uid}-sensitivity`} help={m.guardrail_sensitivity_help()} class="max-w-sm">
   <SelectInput id={`${uid}-sensitivity`} bind:value={() => shown, pick}>
     {#if layered}<option value={FOLLOW}>{followLabel(BAND_NAME[bandOf(stored.inherited)])}</option>{/if}
     {#each BANDS as band (band)}<option value={band}>{BAND_NAME[band]}</option>{/each}
   </SelectInput>
 </FormField>
-{#if held}<p class="text-xs text-(--warning) mt-1" data-testid="sensitivity-held">The lock makes it {BAND_NAME[held]}.</p>{/if}
+{#if held}<p class="text-xs text-(--warning) mt-1" data-testid="sensitivity-held">{m.guardrail_sensitivity_held({ band: BAND_NAME[held] })}</p>{/if}

@@ -1,5 +1,6 @@
 <script lang="ts">
   import FormError from '#lib/components/forms/FormError.svelte';
+	import { m } from '#lib/paraglide/messages.js';
 	import type { Snippet } from 'svelte';
 	import { page } from '$app/state';
 	import { scopeHref } from '#lib/tenant.js';
@@ -15,7 +16,7 @@
 		loading = false,
 		error = '',
 		empty = false,
-		emptyMessage = 'No data for the selected period.',
+		emptyMessage = m.dash_panel_empty(),
 		skeleton,
 		emptySlot,
 		children,
@@ -57,12 +58,12 @@
 	const scopedActionHref = $derived(scopeHref(page.params.slug ?? '', page.url.pathname, actionHref));
 </script>
 
-<div class="rounded-lg border border-(--border) bg-(--bg-card) overflow-hidden">
-	<header class="flex items-center justify-between gap-2 px-5 py-3 border-b border-(--border)">
-		<div class="min-w-0">
-			<h2 class="text-sm font-semibold text-(--text-primary) truncate">{title}</h2>
+<div class="card overflow-hidden">
+	<header class="flex items-center justify-between gap-2 px-4 py-1.5 min-h-11 border-b border-(--border)">
+		<div class="flex flex-wrap items-baseline gap-x-2 min-w-0">
+			<h2 class="text-sm font-semibold text-(--text-primary) line-clamp-2">{title}</h2>
 			{#if subtitle}
-				<p class="text-xs text-(--text-secondary) mt-0.5">{subtitle}</p>
+				<p class="min-w-0 text-xs text-(--text-tertiary)">{subtitle}</p>
 			{/if}
 		</div>
 		{#if headerExtra || (action && actionHref)}
@@ -81,7 +82,7 @@
 			</div>
 		{/if}
 	</header>
-	<div class={flush ? '' : 'p-5'}>
+	<div class={flush ? '' : 'px-4 py-3'}>
 		{#if view.skeleton}
 			{#if skeleton}
 				{@render skeleton()}

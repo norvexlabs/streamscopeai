@@ -4,6 +4,7 @@
  * smallest PATCH for the edits. A lock is applied by the server alone; here it
  * only narrows what is offered.
  */
+import { m } from '#lib/paraglide/messages.js';
 import type { components } from '#lib/generated/api-types.js';
 
 type Schemas = components['schemas'];
@@ -53,65 +54,65 @@ const NOTHING: Cell = { mode: null, on_error: null, level: null, notify: null, s
 // ── The texts ────────────────────────────────────────────────────────────
 
 /** What a text is called, which detectors can read it, and what Block does to
- *  it: for personal information, and for any other detector. */
+ *  it, as a sentence: for personal information, and for any other detector. */
 type TextInfo = { label: string; help: string; takes: readonly DetectorKind[]; block?: string; mask?: string };
 
 /** Every text a detector can read, in the order of the page. */
 export const CHECK_INFO: Record<Checkpoint, TextInfo> = {
 	user_messages: {
-		label: 'User messages',
-		help: 'What a user writes, to a model or to an agent.',
+		get label() { return m.guardrail_text_user_messages(); },
+		get help() { return m.guardrail_text_user_messages_help(); },
 		takes: ['classifier', 'question', 'pii'],
-		block: 'refuses the latest message, and replaces an older one by a notice',
-		mask: 'hides each value',
+		get block() { return m.guardrail_block_user_messages(); },
+		get mask() { return m.guardrail_mask(); },
 	},
 	client_tool_results: {
-		label: 'Tool results from the client',
-		help: 'Results of tools on the user’s computer, and files attached to a message.',
+		get label() { return m.guardrail_text_client_tool_results(); },
+		get help() { return m.guardrail_text_client_tool_results_help(); },
 		takes: ['classifier', 'question'],
-		block: 'replaces the text by a notice',
+		get block() { return m.guardrail_block_text(); },
 	},
 	mcp_results: {
-		label: 'MCP results',
-		help: 'What MCP servers answer: tool results, prompts, resources.',
+		get label() { return m.guardrail_text_mcp_results(); },
+		get help() { return m.guardrail_text_mcp_results_help(); },
 		takes: ['classifier', 'question'],
-		block: 'turns a tool result into a tool error, and replaces any other text by a notice',
+		get block() { return m.guardrail_block_mcp_results(); },
 	},
 	web_pages: {
-		label: 'Web pages',
-		help: 'Pages and search results that the gateway reads.',
+		get label() { return m.guardrail_text_web_pages(); },
+		get help() { return m.guardrail_text_web_pages_help(); },
 		takes: ['classifier', 'question'],
-		block: 'replaces the page by a notice',
+		get block() { return m.guardrail_block_web_pages(); },
 	},
 	agent_content: {
-		label: 'Answers of other agents (A2A)',
-		help: 'What an agent answers through the A2A gateway.',
+		get label() { return m.guardrail_text_agent_content(); },
+		get help() { return m.guardrail_text_agent_content_help(); },
 		takes: ['classifier', 'question', 'pii'],
-		block: 'replaces the answer by a notice',
-		mask: 'hides each value. A streamed answer is only recorded',
+		get block() { return m.guardrail_block_agent_content(); },
+		get mask() { return m.guardrail_mask_streamed(); },
 	},
 	tool_descriptions: {
-		label: 'Tool descriptions',
-		help: 'What a tool says about itself. The model reads it as an instruction.',
+		get label() { return m.guardrail_text_tool_descriptions(); },
+		get help() { return m.guardrail_text_tool_descriptions_help(); },
 		takes: ['classifier'],
-		block: 'replaces the description by a notice. The tool can still be called',
+		get block() { return m.guardrail_block_tool_descriptions(); },
 	},
 	tool_calls: {
-		label: 'Tool calls',
-		help: 'What the model asks to run. Observe only.',
+		get label() { return m.guardrail_text_tool_calls(); },
+		get help() { return m.guardrail_text_tool_calls_help(); },
 		takes: ['question'],
 	},
 	tool_arguments: {
-		label: 'Tool-call arguments',
-		help: 'What is sent to an MCP server. Only payment, bank and identity numbers are looked for.',
+		get label() { return m.guardrail_text_tool_arguments(); },
+		get help() { return m.guardrail_text_tool_arguments_help(); },
 		takes: ['pii'],
-		mask: 'refuses the call. Nothing is hidden',
+		get mask() { return m.guardrail_mask_tool_arguments(); },
 	},
 	model_responses: {
-		label: 'Model responses',
-		help: 'What the model answers.',
+		get label() { return m.guardrail_text_model_responses(); },
+		get help() { return m.guardrail_text_model_responses_help(); },
 		takes: ['pii'],
-		mask: 'hides each value. A streamed answer is only recorded',
+		get mask() { return m.guardrail_mask_streamed(); },
 	},
 };
 export const TEXTS = Object.keys(CHECK_INFO) as Checkpoint[];
@@ -123,10 +124,16 @@ export function checkLabel(check: string): string {
 
 // ── The detectors ────────────────────────────────────────────────────────
 
-export const PII_NAME = 'Personal information';
+export function piiName(): string {
+	return m.guardrail_pii_name();
+}
 /** Its id in a result: one in every organisation. */
 export const PII_DETECTOR = '00000000-0000-4000-8000-000000000911';
-export const KIND_NAME: Record<DetectorKind, string> = { question: 'Question', classifier: 'Classifier', pii: 'Built-in' };
+export const KIND_NAME: Record<DetectorKind, string> = {
+	get question() { return m.guardrail_kind_question(); },
+	get classifier() { return m.guardrail_kind_classifier(); },
+	get pii() { return m.common_built_in(); },
+};
 
 type Kinded = Pick<CheckView, 'kind'>;
 
@@ -141,15 +148,28 @@ export function detectorId(view: Kinded): string | null {
 }
 
 export function detectorName(view: Pick<CheckView, 'kind' | 'detector'>): string {
-	return view.kind === 'pii' ? PII_NAME : (view.detector ?? 'A deleted detector');
+	return view.kind === 'pii' ? piiName() : (view.detector ?? m.guardrail_deleted_detector());
 }
 
 // ── Words ────────────────────────────────────────────────────────────────
 
-export const MODE_NAME: Record<Mode, string> = { off: 'Off', observe: 'Observe', enforce: 'Block' };
-export const LEVEL_NAME: Record<Level, string> = { minor: 'Minor', major: 'Major' };
-const ON_ERROR_NAME: Record<OnError, string> = { open: 'Send it anyway', closed: 'Stop it' };
-const YES_NO = { true: 'On', false: 'Off' } as const;
+export const MODE_NAME: Record<Mode, string> = {
+	get off() { return m.common_off(); },
+	get observe() { return m.common_observe(); },
+	get enforce() { return m.guardrail_mode_block(); },
+};
+export const LEVEL_NAME: Record<Level, string> = {
+	get minor() { return m.guardrail_level_minor(); },
+	get major() { return m.guardrail_level_major(); },
+};
+const ON_ERROR_NAME: Record<OnError, string> = {
+	get open() { return m.guardrail_unanswered_send(); },
+	get closed() { return m.guardrail_unanswered_stop(); },
+};
+const YES_NO: Record<'true' | 'false', string> = {
+	get true() { return m.common_on(); },
+	get false() { return m.common_off(); },
+};
 
 // In order of strictness: a lock leaves open its own value and those after it.
 const MODES: readonly Mode[] = ['off', 'observe', 'enforce'];
@@ -157,14 +177,18 @@ const ON_ERRORS: readonly OnError[] = ['open', 'closed'];
 const LEVELS: readonly Level[] = ['minor', 'major'];
 
 export function followLabel(now: string): string {
-	return `Follow the Default (${now})`;
+	return m.guardrail_follow_default({ now });
 }
 
 // ── Sensitivity ──────────────────────────────────────────────────────────
 
 export type Band = 'low' | 'medium' | 'high';
 export const BANDS: readonly Band[] = ['low', 'medium', 'high'];
-export const BAND_NAME: Record<Band, string> = { low: 'Low', medium: 'Medium', high: 'High' };
+export const BAND_NAME: Record<Band, string> = {
+	get low() { return m.guardrail_band_low(); },
+	get medium() { return m.guardrail_band_medium(); },
+	get high() { return m.guardrail_band_high(); },
+};
 
 /** A more sensitive search has a lower threshold. `number` is what a band is
  *  saved as; `from` is where Low and Medium begin. */
@@ -282,7 +306,7 @@ export function addable(saved: Saved, draft: Draft, text: Checkpoint, detectors:
 	const { takes } = CHECK_INFO[text];
 	const all: Addable[] = [
 		...detectors.map((d) => ({ kind: `${d.kind}:${d.id}`, name: d.name, type: d.kind })),
-		{ kind: 'pii', name: PII_NAME, type: 'pii' },
+		{ kind: 'pii', name: piiName(), type: 'pii' },
 	];
 	return all.filter((d) => takes.includes(d.type) && !there.has(d.kind));
 }
@@ -350,10 +374,10 @@ export type LineView = {
 };
 
 function aboutModes(view: CheckView): string {
-	if (onlyRecords(view)) return 'A tool call is only observed.';
+	if (onlyRecords(view)) return m.guardrail_tool_call_observed();
 	const info = Object.hasOwn(CHECK_INFO, view.check) ? CHECK_INFO[view.check] : null;
 	const block = kindOf(view) === 'pii' ? info?.mask : info?.block;
-	return `Observe records what is found.${block ? ` Block ${block}.` : ''}`;
+	return [m.guardrail_observe_records(), block].filter(Boolean).join(' ');
 }
 
 export function lineView(saved: Saved, view: CheckView, cell: Cell): LineView {
@@ -374,11 +398,11 @@ export function lineView(saved: Saved, view: CheckView, cell: Cell): LineView {
 
 	const weaker: string[] = [];
 	const raised = (name: string, own: string | null, held: string) => {
-		if (floor && own !== null && own !== held) weaker.push(`${name}: this profile says ${own}, the lock makes it ${held}.`);
+		if (floor && own !== null && own !== held) weaker.push(m.guardrail_lock_raises({ name, own, held }));
 	};
-	raised('Mode', cell.mode && MODE_NAME[cell.mode], MODE_NAME[now.mode]);
-	raised('Level', cell.level && LEVEL_NAME[cell.level], LEVEL_NAME[now.level]);
-	if (onErrors.length > 0) raised('Without an answer', cell.on_error && ON_ERROR_NAME[cell.on_error], ON_ERROR_NAME[now.on_error]);
+	raised(m.common_mode(), cell.mode && MODE_NAME[cell.mode], MODE_NAME[now.mode]);
+	raised(m.guardrail_level(), cell.level && LEVEL_NAME[cell.level], LEVEL_NAME[now.level]);
+	if (onErrors.length > 0) raised(m.guardrail_without_answer(), cell.on_error && ON_ERROR_NAME[cell.on_error], ON_ERROR_NAME[now.on_error]);
 	return {
 		mode: shown(cell.mode, now.mode),
 		modes,
@@ -458,16 +482,16 @@ export function patchOf(saved: Saved, draft: Draft): Patch | null {
 /** What the save bar says is not saved: "User messages, what to find". */
 export function changesText(patch: Patch): string {
 	const parts = [...new Set((patch.checks ?? []).map((c) => checkLabel(c.check)))];
-	if (patch.pii?.entities !== undefined) parts.push('what to find');
-	if (patch.pii?.threshold !== undefined) parts.push('sensitivity');
-	if (patch.pii?.redaction_placeholder !== undefined) parts.push('mask text');
+	if (patch.pii?.entities !== undefined) parts.push(m.guardrail_change_entities());
+	if (patch.pii?.threshold !== undefined) parts.push(m.guardrail_change_sensitivity());
+	if (patch.pii?.redaction_placeholder !== undefined) parts.push(m.guardrail_change_mask_text());
 	return parts.join(', ');
 }
 
 /** Why the values for personal information cannot be saved, or `null`. */
 export function piiProblem(pii: PiiDraft): string | null {
 	const mask = pii.redaction_placeholder;
-	return mask !== null && !mask.includes('{entity}') ? 'Keep {entity} in the text: it becomes the type that was found.' : null;
+	return mask !== null && !mask.includes('{entity}') ? m.guardrail_mask_text_problem({ entity: '{entity}' }) : null;
 }
 
 /** Why a search for personal information that is on finds nothing on this text, or
@@ -476,13 +500,13 @@ export function whyFindsNothing(saved: Saved, draft: Draft, view: CheckView): st
 	const { policy } = saved;
 	if (kindOf(view) !== 'pii' || runs(view, draft.checks[checkKey(view)] ?? cellOf(view)).mode === 'off') return null;
 	const chosen = [...(draft.pii.entities ?? policy.pii.inherited.entities), ...heldEntities(policy.pii, draft.pii)];
-	if (chosen.length === 0) return 'No type is chosen: nothing is found.';
+	if (chosen.length === 0) return m.guardrail_no_type_chosen();
 	const looks = view.check !== 'tool_arguments' || chosen.some((type) => policy.pii_argument_entity_types.includes(type));
-	return looks ? null : 'None of the chosen types is looked for here.';
+	return looks ? null : m.guardrail_no_type_here();
 }
 
 function listed(names: string[]): string {
-	return names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+	return names.length < 2 ? names.join('') : m.guardrail_list_and({ first: names.slice(0, -1).join(', '), last: names[names.length - 1] });
 }
 
 /** The question asked before a save that starts to act or to lock; `null` when
@@ -493,9 +517,9 @@ export function confirmText(saved: Saved, draft: Draft): { title: string; messag
 	const blocks = views.filter((view) => view.effective.mode !== 'enforce' && runs(view, cell(view)).mode === 'enforce');
 	const locks = saved.place === 'default' ? views.filter((view) => !view.locked && cell(view).locked) : [];
 	if (blocks.length === 0 && locks.length === 0) return null;
-	const where = `in every workspace that uses this profile${saved.place === 'default' ? ', and in every profile that follows it' : ''}`;
+	const where = saved.place === 'default' ? m.guardrail_reach_default() : m.guardrail_reach_profile();
 	// A lock carries the mode past the profile, whether it is new or not.
-	const everywhere = 'in every workspace, whatever its profile and also when its guardrail is Off, except the Agent workspace';
+	const everywhere = m.guardrail_reach_locked();
 	const texts = (of: CheckView[]) => listed([...new Set(of.map((view) => checkLabel(view.check)))]);
 	const parts: string[] = [];
 	for (const [held, reach] of [[false, where], [true, everywhere]] as const) {
@@ -504,22 +528,23 @@ export function confirmText(saved: Saved, draft: Draft): { title: string; messag
 		const others = these.filter((view) => kindOf(view) !== 'pii');
 		const masks = pii.filter((view) => view.check !== 'tool_arguments');
 		if (others.length > 0) {
-			const names = listed([...new Set(others.map((view) => `“${detectorName(view)}”`))]);
-			parts.push(`What ${names} ${others.length === 1 ? 'finds' : 'find'} in ${texts(others)} will be stopped, ${reach}. A detector can be wrong: look first at what it finds in Observe.`);
+			const named = new Set(others.map((view) => m.guardrail_quoted_name({ name: detectorName(view) })));
+			const names = listed([...named]);
+			const stops = { names, texts: texts(others), reach };
+			parts.push(named.size === 1 ? m.guardrail_confirm_stops_one(stops) : m.guardrail_confirm_stops_other(stops));
 		}
-		if (masks.length > 0) parts.push(`Personal information in ${texts(masks)} will be hidden, ${reach}.`);
+		if (masks.length > 0) parts.push(m.guardrail_confirm_masks({ texts: texts(masks), reach }));
 		if (masks.length < pii.length) {
-			parts.push(`A call to an MCP server will be refused when its arguments hold a payment, bank or identity number, ${reach}.`);
+			parts.push(m.guardrail_confirm_refuses({ reach }));
 		}
 	}
-	const lockTitle = `Lock ${locks.length} detector${locks.length === 1 ? '' : 's'}?`;
+	const lockTitle = locks.length === 1 ? m.guardrail_lock_title_one() : m.guardrail_lock_title_other({ count: locks.length });
 	if (locks.length > 0) {
-		parts.push(
-			`${blocks.length > 0 ? `${lockTitle} ` : ''}Every other profile will use at least these settings. No workspace can turn its guardrail Off, except the Agent workspace.`,
-		);
-		if (locks.some((view) => kindOf(view) === 'pii')) parts.push('Every profile will also look for at least the same types of personal information.');
+		if (blocks.length > 0) parts.push(lockTitle);
+		parts.push(m.guardrail_lock_effect());
+		if (locks.some((view) => kindOf(view) === 'pii')) parts.push(m.guardrail_lock_effect_pii());
 	}
-	return { title: blocks.length > 0 ? 'Start blocking?' : lockTitle, message: parts.join(' ') };
+	return { title: blocks.length > 0 ? m.guardrail_confirm_title() : lockTitle, message: parts.join(' ') };
 }
 
 /** Whether a value of the profile's own is one the lock allows. */
@@ -574,5 +599,5 @@ export function rebase(draft: Draft, was: Saved, fresh: Saved): Draft {
  *  no lock on the Default, or the Agent workspace, which no lock holds. */
 export function offRefusal(profiles: readonly { is_default: boolean; locked?: boolean }[], role: string | undefined): string | undefined {
 	if (role === 'agent' || !profiles.some((p) => p.is_default && p.locked)) return undefined;
-	return 'Off is not available: the Default profile locks at least one detector.';
+	return m.guardrail_off_refusal();
 }

@@ -44,11 +44,11 @@
 </script>
 
 <div class="overflow-x-auto">
-  <table class="w-full text-sm">
+  <table class="w-full text-[13px]">
     <thead>
-      <tr class="border-b border-(--border) text-xs text-(--text-secondary) uppercase tracking-wider">
+      <tr class="border-b border-(--border) text-xs text-(--text-tertiary)">
         {#each columns as c (c.key)}
-          <th class="px-5 py-2.5 font-medium {c.numeric ? 'text-right' : 'text-left'}">{c.label}</th>
+          <th class="px-4 py-2 font-medium {c.numeric ? 'text-right' : 'text-left'}">{c.label}</th>
         {/each}
       </tr>
     </thead>
@@ -61,7 +61,7 @@
           onclick={(e) => open(e, href)}
         >
           {#each columns as c, i (c.key)}
-            <td class="px-5 py-2.5 {c.numeric ? 'text-right font-mono tabular-nums text-(--text-secondary)' : 'text-(--text-primary)'}">
+            <td class="px-4 py-2 {c.numeric ? 'text-right tabular-nums text-(--text-secondary)' : 'text-(--text-primary)'}">
               {#if i === 0 && href}
                 <a {href} class="hover:text-(--accent) transition-colors">{@render cell(item, c.key)}</a>
               {:else}

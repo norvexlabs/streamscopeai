@@ -50,6 +50,9 @@
     fluid?: boolean;
     /** `field` (default): bordered form control. `bare`: no border or background. */
     variant?: 'field' | 'bare';
+    /** What the closed control shows in place of the chosen option's label,
+     *  where there is no room for it. With `fluid={false}`. */
+    brief?: string;
     /** The <option> elements. */
     children: Snippet;
   }
@@ -59,6 +62,7 @@
     class: cls = '',
     fluid = true,
     variant = 'field',
+    brief,
     children,
     onkeydown: callerKeydown,
     onblur: callerBlur,
@@ -415,6 +419,8 @@
   >
     {#if fluid}
       <span class="ss-value">{shown}</span>
+    {:else if brief}
+      <span class="ss-value">{brief}</span>
     {:else}
       <span class="ss-sizer">
         <span class="ss-value">{shown}</span>

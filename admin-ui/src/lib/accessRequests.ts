@@ -1,7 +1,9 @@
 /** What the console says of an access request. */
+import { formatNumber } from '#lib/formatters.js';
 import { isBudget } from '#lib/portalAccess.js';
 import type { components } from '#lib/generated/api-types.js';
 import type { IconName, Tone } from '#lib/icons.js';
+import { m } from '#lib/paraglide/messages.js';
 
 type Content = components['schemas']['AccessRequestContent'];
 type Status = components['schemas']['AccessRequestStatus'];
@@ -30,30 +32,30 @@ export function requestedSkill(
 }
 
 export const REQUEST_STATUS: Record<Status, { label: string; icon: IconName; tone: Tone }> = {
-	open: { label: 'Pending', icon: 'clock', tone: 'warning' },
-	approved: { label: 'Approved', icon: 'checkCircle', tone: 'success' },
-	declined: { label: 'Declined', icon: 'blocked', tone: 'error' },
-	withdrawn: { label: 'Withdrawn', icon: 'close', tone: 'neutral' },
+	open: { get label() { return m.portal_access_status_open(); }, icon: 'clock', tone: 'warning' },
+	approved: { get label() { return m.portal_access_status_approved(); }, icon: 'checkCircle', tone: 'success' },
+	declined: { get label() { return m.portal_access_status_declined(); }, icon: 'blocked', tone: 'error' },
+	withdrawn: { get label() { return m.portal_access_status_withdrawn(); }, icon: 'close', tone: 'neutral' },
 };
 
 /** How much a destination opens. */
-export const REACH_LABELS: Record<Reach, string> = {
-	host: 'one host',
-	subdomains: 'every name under it',
-	address: 'one address',
-	private: 'a private network',
-	internet: 'the whole Internet',
-	metadata: 'the cloud metadata address',
+export const REACH_LABELS: Record<Reach, () => string> = {
+	host: m.access_req_reach_host,
+	subdomains: m.access_req_reach_subdomains,
+	address: m.access_req_reach_address,
+	private: m.access_req_reach_private,
+	internet: m.access_req_reach_internet,
+	metadata: m.access_req_reach_metadata,
 };
 
 /** The limits of a member, as the console names them. */
-const LIMIT_LABELS: Record<components['schemas']['LimitMetric'], string> = {
-	requests_per_minute: 'LLM requests per minute',
-	requests_per_minute_mcp: 'MCP requests per minute',
-	requests_per_minute_a2a: 'A2A requests per minute',
-	tokens_per_minute: 'Tokens per minute',
-	daily_budget: 'Daily budget',
-	monthly_budget: 'Monthly budget',
+const LIMIT_LABELS: Record<components['schemas']['LimitMetric'], () => string> = {
+	requests_per_minute: m.access_req_limit_rpm,
+	requests_per_minute_mcp: m.access_req_limit_rpm_mcp,
+	requests_per_minute_a2a: m.access_req_limit_rpm_a2a,
+	tokens_per_minute: m.access_req_limit_tpm,
+	daily_budget: m.access_req_limit_daily,
+	monthly_budget: m.access_req_limit_monthly,
 };
 
 type Offered = components['schemas']['Offered'] & { models?: string[]; model_count?: number };
@@ -79,23 +81,31 @@ export function alsoOpens(provider: Offered, asked: string): string {
 	const has = named.length > others.length && named.some((m) => m.toLowerCase() === asked.toLowerCase());
 	const more = (provider.model_count ?? 0) - others.length - (has ? 1 : 0);
 	if (others.length === 0) return '';
-	return others.join(', ') + (more > 0 ? ` and ${more} more` : '');
+	return andMore(others.join(', '), more);
 }
 
 const SHOWN = 3;
 
+const andMore = (names: string, more: number): string => (more > 0 ? m.access_req_and_more({ names, count: more }) : names);
+
 /** What is asked for, on one line; a budget in `currency`. */
 export function askedFor(content: Content, currency: string): string {
-	if (content.kind === 'skill') return `Skill ${content.name}`;
-	if (content.kind === 'local_server') return `Local MCP server ${content.name}`;
-	if (content.kind === 'model') return `Model ${content.name}`;
-	if (content.kind === 'mcp_server') return `Remote MCP server ${content.name}`;
-	if (content.kind === 'client') return `AI client ${content.name}`;
-	if (content.kind === 'network_profile') return `Network profile ${content.name}`;
-	if (content.kind === 'limit') return `${LIMIT_LABELS[content.metric]}: ${content.amount.toLocaleString('en')}${isBudget(content.metric) ? ` ${currency}` : ''}`;
-	if (content.kind === 'automation_key') return `Automation key for ${content.name}, ${content.days} day${content.days === 1 ? '' : 's'}`;
-	if (content.kind === 'other') return 'Something a newer version of the gateway knows';
+	if (content.kind === 'skill') return m.portal_access_skill({ name: content.name });
+	if (content.kind === 'local_server') return m.portal_access_server({ name: content.name });
+	if (content.kind === 'model') return m.portal_access_model({ name: content.name });
+	if (content.kind === 'mcp_server') return m.portal_access_mcp_server({ name: content.name });
+	if (content.kind === 'client') return m.portal_access_client({ name: content.name });
+	if (content.kind === 'network_profile') return m.portal_access_network_profile({ name: content.name });
+	if (content.kind === 'limit') {
+		const amount = formatNumber(content.amount);
+		return m.portal_access_limit({ limit: LIMIT_LABELS[content.metric](), amount: isBudget(content.metric) ? `${amount} ${currency}` : amount });
+	}
+	if (content.kind === 'automation_key') {
+		const { name, days } = content;
+		return days === 1 ? m.access_req_automation_key_one({ name }) : m.portal_access_automation_key({ name, days });
+	}
+	if (content.kind === 'other') return m.portal_access_other();
 	const { entries } = content;
 	const more = entries.length - SHOWN;
-	return entries.slice(0, SHOWN).join(', ') + (more > 0 ? ` and ${more} more` : '');
+	return andMore(entries.slice(0, SHOWN).join(', '), more);
 }

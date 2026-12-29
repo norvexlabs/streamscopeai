@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   /** What the guardrail can read with: its default decision model, and every
    *  detector of the organisation. */
   import { onMount } from 'svelte';
@@ -8,7 +9,7 @@
   import type { AgentModels } from '#lib/expertModels.js';
   import type { components } from '#lib/generated/api-types.js';
   import { usedIn, type Detector } from '#lib/guardrailDetectors.js';
-  import { PII_NAME } from '#lib/guardrailPolicy.js';
+  import { piiName } from '#lib/guardrailPolicy.js';
   import { thref } from '#lib/tenant.js';
   import { toast } from '#lib/toast.svelte.js';
   import Callout from '#lib/components/Callout.svelte';
@@ -77,7 +78,7 @@
     tested = null;
     const { data, error } = await adminApi.POST('/api/v1/admin/detectors/{id}/actions/test', { params: { path: { id: d.id } } });
     testing = null;
-    if (error) toast.error(`Failed to test ${d.name}`, { body: extractError(error) });
+    if (error) toast.error(m.detector_test_failed({ name: d.name }), { body: extractError(error) });
     else if (data) tested = { id: d.id, result: data };
   }
 
@@ -91,17 +92,17 @@
     deleting = null;
     if (!d) return;
     const { error } = await adminApi.DELETE('/api/v1/admin/detectors/{id}', { params: { path: { id: d.id } } });
-    if (error) toast.error(`Failed to delete ${d.name}`, { body: extractError(error) });
-    else toast.success(`${d.name} deleted`);
+    if (error) toast.error(m.detector_delete_failed({ name: d.name }), { body: extractError(error) });
+    else toast.success(m.detector_deleted({ name: d.name }));
     await load();
   }
 </script>
 
 {#if loadError}
-  <Callout severity="error" title="The detectors could not be read">
+  <Callout severity="error" title={m.detector_load_failed()}>
     {loadError}
     {#snippet action()}
-      <button type="button" onclick={load} class="text-xs text-(--accent) hover:underline">Try again</button>
+      <button type="button" onclick={load} class="text-xs text-(--accent) hover:underline">{m.common_retry()}</button>
     {/snippet}
   </Callout>
 {/if}
@@ -115,33 +116,32 @@
     <section aria-labelledby="detectors-title">
       <div class="flex items-start justify-between gap-4 mb-3">
         <div>
-          <h3 id="detectors-title" class="text-sm font-semibold text-(--text-primary)">Detectors</h3>
+          <h3 id="detectors-title" class="text-sm font-semibold text-(--text-primary)">{m.detector_list_title()}</h3>
           <p class="text-xs text-(--text-secondary) mt-1">
-            A detector reads a text and says if there is a problem. It is a question to a decision model, or a classifier.
-            It reads nothing until you add it to a text in a profile.
+            {m.detector_list_help()}
           </p>
         </div>
-        <button type="button" onclick={() => (editing = { saved: null })} class="btn-primary shrink-0">+ New detector</button>
+        <button type="button" onclick={() => (editing = { saved: null })} class="btn-primary shrink-0">{m.detector_new_button()}</button>
       </div>
       <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
         {#each sorted as d (d.id)}
           <DetectorCard detector={d} result={tested?.id === d.id ? tested.result : null}>
             {#snippet actions()}
               {#if d.classifier}
-                <button type="button" onclick={() => test(d)} disabled={testing !== null} class="text-(--accent) hover:underline disabled:opacity-50">{testing === d.id ? 'Testing…' : 'Test'}</button>
+                <button type="button" onclick={() => test(d)} disabled={testing !== null} class="text-(--accent) hover:underline disabled:opacity-50">{testing === d.id ? m.common_testing() : m.common_test()}</button>
               {/if}
-              <button type="button" onclick={() => (editing = { saved: d })} class="text-(--accent) hover:underline">Edit</button>
-              <button type="button" onclick={() => askDelete(d)} class="ml-auto text-(--error) hover:underline">Delete</button>
+              <button type="button" onclick={() => (editing = { saved: d })} class="text-(--accent) hover:underline">{m.common_edit()}</button>
+              <button type="button" onclick={() => askDelete(d)} class="ml-auto text-(--error) hover:underline">{m.common_delete()}</button>
             {/snippet}
           </DetectorCard>
         {/each}
         <article class="card flex flex-col gap-3 p-4" data-testid="detector-card">
           <div class="flex items-center gap-2 flex-wrap">
-            <h4 class="text-sm font-semibold text-(--text-primary)">{PII_NAME}</h4>
-            <TagBadge color="neutral" class="text-[10px]">Built-in</TagBadge>
+            <h4 class="text-sm font-semibold text-(--text-primary)">{piiName()}</h4>
+            <TagBadge color="neutral" class="text-[10px]">{m.common_built_in()}</TagBadge>
           </div>
-          <p class="text-sm text-(--text-secondary)">Finds e-mail addresses, card numbers and other personal data. It runs inside the gateway.</p>
-          <p class="text-xs text-(--text-secondary)">You choose in each profile what it looks for.</p>
+          <p class="text-sm text-(--text-secondary)">{m.detector_pii_about()}</p>
+          <p class="text-xs text-(--text-secondary)">{m.detector_pii_choose()}</p>
         </article>
       </div>
     </section>
@@ -154,10 +154,10 @@
   <DetectorModal saved={editing.saved} {models} {defaultModel} onclose={() => (editing = null)} onsaved={saved} />
 {/if}
 
-<Modal open={inUse !== null} title="This detector is in use" maxWidth="max-w-md" onclose={() => (inUse = null)}>
+<Modal open={inUse !== null} title={m.detector_in_use_title()} maxWidth="max-w-md" onclose={() => (inUse = null)}>
   {#if inUse}
     {const profiles = $derived(usedIn(inUse))}
-    <p class="text-sm text-(--text-primary)">“{inUse.name}” cannot be deleted. Remove it from {profiles.length === 1 ? 'this profile' : 'these profiles'} first:</p>
+    <p class="text-sm text-(--text-primary)">{profiles.length === 1 ? m.detector_in_use_one({ name: inUse.name }) : m.detector_in_use_other({ name: inUse.name })}</p>
     <ul class="mt-3 space-y-1 text-sm">
       {#each profiles as p (p.id)}
         <li><a href={thref(slug, `/guardrail/profiles/${p.id}`)} class="text-(--accent) hover:underline">{p.name}</a> <span class="text-(--text-secondary)">({p.texts.join(', ')})</span></li>
@@ -168,9 +168,9 @@
 
 <ConfirmDialog
   open={deleting !== null}
-  title="Delete detector"
-  message={deleting ? `Delete “${deleting.name}”?${deleting.classifier ? ' Its credential goes with it.' : ''} The Audit Log keeps what it found.` : ''}
-  confirmLabel="Delete"
+  title={m.detector_delete_title()}
+  message={!deleting ? '' : deleting.classifier ? m.detector_delete_classifier({ name: deleting.name }) : m.detector_delete_question({ name: deleting.name })}
+  confirmLabel={m.common_delete()}
   destructive
   onconfirm={remove}
   oncancel={() => (deleting = null)}

@@ -13,6 +13,7 @@
  */
 
 import { fail } from '@sveltejs/kit';
+import { m } from '#lib/paraglide/messages.js';
 import type { Actions, PageServerLoad } from './$types';
 import type { components } from '#lib/generated/api-types.js';
 import { isValidSlug, postAuthorize, redirectToLogin } from '#lib/server/oauth-consent.js';
@@ -22,7 +23,7 @@ type DevicePreview = components['schemas']['DeviceConsentPreviewResponse'];
 export const load: PageServerLoad = async ({ params, locals }) => {
   const slug = params.slug;
   if (!isValidSlug(slug)) {
-    return { error: 'Invalid tenant slug', slug: '' };
+    return { error: m.consent_err_slug(), slug: '' };
   }
 
   const portalToken = locals.portal_token;
@@ -48,11 +49,11 @@ async function postDecision(
   action: 'device/approve' | 'device/deny',
 ) {
   if (!portalToken) {
-    return refused(401, 'Session expired — please log in again.');
+    return refused(401, m.common_session_expired());
   }
   const userCode = (await request.formData()).get('user_code')?.toString() ?? '';
   if (!userCode) {
-    return refused(400, 'Missing device code in form submission');
+    return refused(400, m.consent_err_device_code());
   }
   const result = await postAuthorize('cli', slug, action, portalToken, { user_code: userCode });
   if (result.outcome === 'error') {
@@ -64,7 +65,7 @@ async function postDecision(
 export const actions: Actions = {
   preview: async ({ params, request, locals }) => {
     if (!locals.portal_token) {
-      return refused(401, 'Session expired — please log in again.');
+      return refused(401, m.common_session_expired());
     }
     const userCode = (await request.formData()).get('user_code')?.toString().trim() ?? '';
     const preview = await postAuthorize<DevicePreview>('cli', params.slug, 'device/preview', locals.portal_token, {

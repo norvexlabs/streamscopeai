@@ -3,8 +3,9 @@ import { redirect, type RequestEvent } from '@sveltejs/kit';
 import { sequence, type Handle } from '@sveltejs/kit/hooks';
 import { unauthorizedJson } from '#lib/server/api-errors.js';
 import { apiPathOf } from '#lib/tenant.js';
+import { m } from '#lib/paraglide/messages.js';
 import { paraglideMiddleware } from '#lib/paraglide/server.js';
-import { getTextDirection } from '#lib/paraglide/runtime.js';
+import { getLocale, getTextDirection } from '#lib/paraglide/runtime.js';
 import { isHeaderAuth } from '#lib/server/auth-mode.js';
 import { isCrossOriginRequest } from '#lib/server/cross-origin.js';
 import { THEME_COOKIE, themeOf } from '#lib/theme.js';
@@ -154,7 +155,7 @@ function sessionCheckUnavailable(
   link: { href: string; label: string },
   answered?: Unanswered,
 ): Response {
-  const message = 'The console cannot reach its API right now — try again shortly.';
+  const message = m.hooks_api_unreachable();
   const retry = { 'Retry-After': answered?.retryAfter ?? '5' };
   if (answered && answered.status >= 300 && answered.status < 400) {
     console.error(
@@ -192,8 +193,8 @@ function sessionCheckUnavailable(
       return json({ type: 'error', error: { message: error.message, code: error.code, status } }, status);
     case 'page': {
       const html =
-        '<!doctype html><meta charset="utf-8"><title>Temporarily unavailable</title>' +
-        `<p>${message}</p><p><a href="${escapeHtml(link.href)}">${escapeHtml(link.label)}</a></p>`;
+        `<!doctype html><html lang="${getLocale()}"><meta charset="utf-8"><title>${escapeHtml(m.hooks_unavailable_title())}</title>` +
+        `<p>${escapeHtml(message)}</p><p><a href="${escapeHtml(link.href)}">${escapeHtml(link.label)}</a></p>`;
       return new Response(html, {
         status: 503,
         headers: { ...retry, 'Content-Type': 'text/html; charset=utf-8' },
@@ -225,12 +226,12 @@ function refusal(kind: AnswerKind, status: number, code: string, message: string
  * attempt the same way.
  */
 function addressRefused(kind: AnswerKind): Response {
-  const message = 'The admin console is not available from your network address.';
+  const message = m.hooks_address_refused();
   if (kind !== 'page') return refusal(kind, 403, ADMIN_ADDRESS_REFUSED, message, 'auth_error');
   const html =
-    '<!doctype html><html lang="en"><meta charset="utf-8"><title>Not available from your network</title>' +
-    `<p>${message}</p><p>Connect from an allowed network and reload this page, or ask your administrator.</p>` +
-    '<p><a href="/">Go to the portal</a></p></html>';
+    `<!doctype html><html lang="${getLocale()}"><meta charset="utf-8"><title>${escapeHtml(m.invite_network_title())}</title>` +
+    `<p>${escapeHtml(message)}</p><p>${escapeHtml(m.hooks_address_help())}</p>` +
+    `<p><a href="/">${escapeHtml(m.hooks_go_portal())}</a></p></html>`;
   return addSecurityHeaders(new Response(html, {
     status: 403,
     headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
@@ -243,7 +244,7 @@ function pageBodyRefusal(event: RequestEvent): Response | null {
   const verdict = pageBodyVerdict(event.url.pathname, request.body !== null, request.headers.get('content-length'));
   if (verdict === 'ok') return null;
   return refusal(answerKind(event, false), 413, 'payload_too_large',
-    `A request body may be at most ${PAGE_BODY_LIMIT} bytes here.`, 'invalid_request');
+    m.hooks_body_limit({ limit: PAGE_BODY_LIMIT.toLocaleString(getLocale()) }), 'invalid_request');
 }
 
 /**
@@ -287,7 +288,7 @@ function followGatewayTenant(
     redirect(303, `${prefix}/${answeredSlug}${rest}${event.url.search}`);
   }
   return refusal(answerKind(event, isApi), 403, 'permission_denied',
-    'This address belongs to another organisation than the one you are signed in to.', 'forbidden');
+    m.hooks_other_tenant(), 'forbidden');
 }
 
 /** Resolve the request locale (cookie → Accept-Language → English) into an
@@ -317,7 +318,7 @@ const authHandle: Handle = async ({ event, resolve }) => {
   if (isCrossOriginRequest(event.request.method, event.request.headers, event.url.origin)) {
     console.warn(`[SECURITY] refused a cross-origin ${event.request.method} to ${path}`);
     return addSecurityHeaders(new Response(
-      JSON.stringify({ error: { code: 'request_refused', message: 'Cross-origin request refused.', type: 'forbidden' } }),
+      JSON.stringify({ error: { code: 'request_refused', message: m.hooks_cross_origin(), type: 'forbidden' } }),
       { status: 403, headers: { 'Content-Type': 'application/json' } },
     ));
   }
@@ -373,7 +374,7 @@ const authHandle: Handle = async ({ event, resolve }) => {
 
       const portalEmail = event.request.headers.get('x-auth-request-email');
       if (!portalEmail) {
-        return new Response('Portal requires X-Auth-Request-Email header', { status: 401 });
+        return new Response(m.hooks_portal_header(), { status: 401 });
       }
       let answeredSlug: string | undefined;
       try {
@@ -385,14 +386,14 @@ const authHandle: Handle = async ({ event, resolve }) => {
           // throttle, a success with no identity in it) is not an
           // authentication failure.
           if (res.ok || sessionVerdict(res.status) === 'no_verdict') {
-            return new Response('Portal authentication service unavailable', { status: 503 });
+            return new Response(m.hooks_portal_unavailable(), { status: 503 });
           }
-          return new Response('Portal authentication failed', { status: 401 });
+          return new Response(m.hooks_portal_failed(), { status: 401 });
         }
         event.locals.portal_token = data.token;
         answeredSlug = data.tenant_slug;
       } catch {
-        return new Response('Portal authentication service unavailable', { status: 503 });
+        return new Response(m.hooks_portal_unavailable(), { status: 503 });
       }
       const elsewhere = followGatewayTenant(
         event, '/portal/t', slug, answeredSlug, apiPathOf(path) !== null,
@@ -414,7 +415,7 @@ const authHandle: Handle = async ({ event, resolve }) => {
     }
 
     if (!event.request.headers.get('x-auth-request-user')) {
-      return new Response('Authentication required', { status: 401 });
+      return new Response(m.hooks_auth_required(), { status: 401 });
     }
     try {
       const { data, error, response: res } = await adminServer.GET('/api/v1/auth/me', {
@@ -438,16 +439,16 @@ const authHandle: Handle = async ({ event, resolve }) => {
       } else if (res.ok || sessionVerdict(res.status) === 'no_verdict') {
         // An outage, a throttle or a success with no identity in it says
         // nothing about the identity.
-        return new Response('Authentication service unavailable', { status: 503 });
+        return new Response(m.hooks_auth_unavailable(), { status: 503 });
       } else {
-        return new Response('Authentication failed', { status: 401 });
+        return new Response(m.hooks_auth_failed(), { status: 401 });
       }
     } catch (e) {
       // A redirect is thrown, so it arrives here looking like a failure. Let it
       // through before reporting the service unreachable, or the tenant
       // correction above turns into a 503.
       if (e instanceof Response || (e && typeof e === 'object' && 'status' in e)) throw e;
-      return new Response('Authentication service unavailable', { status: 503 });
+      return new Response(m.hooks_auth_unavailable(), { status: 503 });
     }
 
     const response = await resolve(event);
@@ -532,10 +533,10 @@ const authHandle: Handle = async ({ event, resolve }) => {
       // Rendering it signed-out instead would tell the user their tenant or
       // session is gone.
       const link = isOauthConsent
-        ? { href: `${event.url.pathname}${event.url.search}`, label: 'Try again' }
+        ? { href: `${event.url.pathname}${event.url.search}`, label: m.common_retry() }
         : {
             href: slug ? `/portal/login/${encodeURIComponent(slug)}` : '/portal/login',
-            label: 'Sign in again',
+            label: m.hooks_sign_in_again(),
           };
       return sessionCheckUnavailable(answerKind(event, isPortalApi), link, answered);
     };
@@ -631,7 +632,7 @@ const authHandle: Handle = async ({ event, resolve }) => {
       }
       return sessionCheckUnavailable(
         answerKind(event, isAdminApi),
-        { href: `/login/${encodeURIComponent(slug)}`, label: 'Sign in again' },
+        { href: `/login/${encodeURIComponent(slug)}`, label: m.hooks_sign_in_again() },
         answered,
       );
     };

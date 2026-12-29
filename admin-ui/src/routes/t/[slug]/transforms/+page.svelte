@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import Callout from '#lib/components/Callout.svelte';
   import type { TransformProgram } from '#lib/api-types.js';
   import { adminApi } from '#lib/api-client.js';
@@ -16,6 +18,7 @@
   import ProfilesManager from '#lib/components/policy/ProfilesManager.svelte';
   import { profileLists } from '#lib/scope.svelte.js';
   import { scopeColor, filterChipColor } from '#lib/colormaps/transforms.js';
+  import { transformScopeLabel } from '#lib/transformScopes.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import { useLoadView } from '#lib/loadView.svelte.js';
 
@@ -25,7 +28,7 @@
   // The Request/Response pipeline view shows every program (scope tagged per
   // row); per-profile editing lives in the `/transforms/profiles/[id]` drill-down.
   const profileName = $derived((id: string | null | undefined) =>
-    id ? (profileLists.transform.find((p) => p.id === id)?.name ?? 'Unknown profile') : 'Shared'
+    id ? (profileLists.transform.find((p) => p.id === id)?.name ?? m.transform_unknown_profile()) : m.transform_shared()
   );
   let programs = $state<TransformProgram[]>([]);
   let loading = $state(true);
@@ -55,13 +58,6 @@
 
   usePeriodicLoad(loadData);
 
-  function scopeLabel(scope: string) {
-    switch (scope) {
-      case 'system_prompt': return 'system_prompt';
-      default: return scope;
-    }
-  }
-
   // Pipeline visualization constants
   const BUILTIN_SCRIPT_NAMES = new Set(['compression']);
   const REQUEST_SCOPE_ORDER = ['global', 'system_prompt', 'messages', 'tools'] as const;
@@ -85,7 +81,7 @@
 
 <div class="space-y-6">
   <div class="flex items-center justify-between">
-    <h1 class="text-2xl font-semibold text-(--text-primary)">Transforms</h1>
+    <h1 class="text-xl font-semibold text-(--text-primary)">{m.common_transforms()}</h1>
   </div>
 
   {#if error}
@@ -93,26 +89,26 @@
   {/if}
 
   <!-- Tabs -->
-  <Tabs tabs={[{id: 'profiles', label: 'Profiles'}, {id: 'request', label: 'Request'}, {id: 'response', label: 'Response'}]} active={activeTab} onchange={(t) => activeTab = t as typeof activeTab} />
+  <Tabs tabs={[{id: 'profiles', label: m.common_profiles()}, {id: 'request', label: m.common_request()}, {id: 'response', label: m.transform_response()}]} active={activeTab} onchange={(t) => activeTab = t as typeof activeTab} />
 
   {#snippet scriptChain()}
     <div class="card w-full p-5">
       <div class="flex items-center justify-between mb-4">
         <div class="flex items-center gap-3">
           <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--accent)/15 text-sm font-mono text-(--accent)">{currentPhase === 'response' ? '2' : '4'}</span>
-          <span class="font-semibold text-(--text-primary)">Script Chain</span>
-          <span class="text-xs text-(--text-secondary)">Scripts by scope then priority — all profiles</span>
+          <span class="font-semibold text-(--text-primary)">{m.transform_chain()}</span>
+          <span class="text-xs text-(--text-secondary)">{m.transform_chain_help()}</span>
         </div>
-        <a href={thref(slug, '/transforms')} onclick={(e) => { e.preventDefault(); activeTab = 'profiles'; }} class="text-xs text-(--accent) hover:underline">Edit in Profiles →</a>
+        <a href={thref(slug, '/transforms')} onclick={(e) => { e.preventDefault(); activeTab = 'profiles'; }} class="text-xs text-(--accent) hover:underline">{m.transform_edit_in_profiles()}</a>
       </div>
       <div class="space-y-3">
         {#each SCOPE_ORDER as scope}
           {const scopePrograms = $derived(scriptsByScope[scope] || [])}
           <div class="rounded-lg border border-(--border) overflow-hidden">
             <div class="flex items-center gap-2 px-4 py-2 bg-(--bg-primary)/50">
-              <TagBadge color={scopeColor(scope)} class="text-xs">{scopeLabel(scope)}</TagBadge>
+              <TagBadge color={scopeColor(scope)} class="text-xs">{transformScopeLabel(scope)}</TagBadge>
               {#if scopePrograms.length === 0}
-                <span class="text-xs text-(--text-secondary) italic">No scripts</span>
+                <span class="text-xs text-(--text-secondary) italic">{m.transform_no_scripts()}</span>
               {/if}
             </div>
             {#each scopePrograms as p}
@@ -122,12 +118,12 @@
                     <a href={thref(slug, `/transforms/${p.id}`)} class="font-medium text-(--text-primary) hover:text-(--accent) truncate">{p.name}</a>
                     <span class="text-xs text-(--text-secondary) font-mono shrink-0">p:{p.priority}</span>
                     {#if BUILTIN_SCRIPT_NAMES.has(p.name)}
-                      <TagBadge color="blue" class="text-xs shrink-0">Built-in</TagBadge>
+                      <TagBadge color="blue" class="text-xs shrink-0">{m.common_built_in()}</TagBadge>
                     {/if}
                     {#if p.profile_id}
                       <TagBadge color="indigo" class="text-xs shrink-0">{profileName(p.profile_id)}</TagBadge>
                     {:else}
-                      <TagBadge color="neutral" class="text-xs shrink-0">Shared</TagBadge>
+                      <TagBadge color="neutral" class="text-xs shrink-0">{m.transform_shared()}</TagBadge>
                     {/if}
                   </div>
                   {#if p.description}
@@ -136,20 +132,20 @@
                   {#if p.model_filter || p.app_filter || p.match_mode === 'span'}
                     <div class="flex gap-2 mt-1">
                       {#if p.match_mode === 'span'}
-                        <TagBadge color={scopeColor(p.scope)} class="text-xs">per-match</TagBadge>
+                        <TagBadge color={scopeColor(p.scope)} class="text-xs">{m.transform_per_match()}</TagBadge>
                       {/if}
                       {#if p.model_filter}
-                        <TagBadge color={filterChipColor.models} class="text-xs">models: {p.model_filter}</TagBadge>
+                        <TagBadge color={filterChipColor.models} class="text-xs">{m.transform_models_chip({ filter: p.model_filter })}</TagBadge>
                       {/if}
                       {#if p.app_filter}
-                        <TagBadge color={filterChipColor.apps} class="text-xs">apps: {p.app_filter}</TagBadge>
+                        <TagBadge color={filterChipColor.apps} class="text-xs">{m.transform_apps_chip({ filter: p.app_filter })}</TagBadge>
                       {/if}
                     </div>
                   {/if}
                 </div>
                 <div class="flex items-center gap-3 shrink-0 ml-4">
-                  <span class="text-xs {p.enabled ? 'text-(--success)' : 'text-(--text-secondary)'}">{p.enabled ? 'Enabled' : 'Disabled'}</span>
-                  <a href={thref(slug, `/transforms/${p.id}`)} class="text-(--accent) hover:underline text-sm">Open →</a>
+                  <span class="text-xs {p.enabled ? 'text-(--success)' : 'text-(--text-secondary)'}">{p.enabled ? m.common_enabled() : m.common_disabled()}</span>
+                  <a href={thref(slug, `/transforms/${p.id}`)} class="text-(--accent) hover:underline text-sm">{m.transform_open()}</a>
                 </div>
               </div>
             {/each}
@@ -167,7 +163,7 @@
   {:else if activeTab === 'request'}
     <!-- REQUEST Pipeline Visualization -->
     <div class="flex flex-col items-center gap-0">
-      <div class="w-full text-center py-3 px-6 rounded-lg bg-(--bg-secondary) border border-(--border) text-sm text-(--text-secondary) font-mono tracking-widest uppercase">Client Request</div>
+      <div class="w-full text-center py-3 px-6 rounded-lg bg-(--bg-secondary) border border-(--border) text-sm text-(--text-secondary) font-mono tracking-widest uppercase">{m.transform_client_request()}</div>
       <div class="w-0 h-7 border-l-2 border-dashed border-(--border)"></div>
 
       <!-- ① Resolve Upstream -->
@@ -175,12 +171,12 @@
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-3">
             <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--bg-elevated) text-sm font-mono text-(--text-secondary)">1</span>
-            <span class="font-semibold text-(--text-primary)">Resolve Upstream</span>
-            <span class="px-2 py-0.5 text-xs rounded-sm bg-(--bg-elevated) text-(--text-secondary)">System</span>
+            <span class="font-semibold text-(--text-primary)">{m.transform_step_resolve()}</span>
+            <span class="px-2 py-0.5 text-xs rounded-sm bg-(--bg-elevated) text-(--text-secondary)">{m.common_system()}</span>
           </div>
-          <span class="text-xs text-(--success)">Always</span>
+          <span class="text-xs text-(--success)">{m.transform_always()}</span>
         </div>
-        <p class="text-sm text-(--text-secondary) mt-2 ml-10">Routes the model alias to an upstream target: resolves URL, API key, provider, context window, and protocol format.</p>
+        <p class="text-sm text-(--text-secondary) mt-2 ml-10">{m.transform_step_resolve_help()}</p>
       </div>
       <div class="w-0 h-7 border-l-2 border-dashed border-(--border)"></div>
 
@@ -189,12 +185,12 @@
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-3">
             <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--bg-elevated) text-sm font-mono text-(--text-secondary)">2</span>
-            <span class="font-semibold text-(--text-primary)">Normalize</span>
-            <span class="px-2 py-0.5 text-xs rounded-sm bg-(--bg-elevated) text-(--text-secondary)">System</span>
+            <span class="font-semibold text-(--text-primary)">{m.transform_step_normalize()}</span>
+            <span class="px-2 py-0.5 text-xs rounded-sm bg-(--bg-elevated) text-(--text-secondary)">{m.common_system()}</span>
           </div>
-          <span class="text-xs text-(--success)">Always</span>
+          <span class="text-xs text-(--success)">{m.transform_always()}</span>
         </div>
-        <p class="text-sm text-(--text-secondary) mt-2 ml-10">Converts native request into a protocol-agnostic text-only view. Non-text content preserved unchanged.</p>
+        <p class="text-sm text-(--text-secondary) mt-2 ml-10">{m.transform_step_normalize_help()}</p>
       </div>
       <div class="w-0 h-7 border-l-2 border-dashed border-(--border)"></div>
 
@@ -203,13 +199,13 @@
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-3">
             <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--bg-elevated) text-sm font-mono text-(--text-secondary)">3</span>
-            <span class="font-semibold text-(--text-primary)">Tool Policy</span>
-            <span class="px-2 py-0.5 text-xs rounded-sm bg-(--bg-elevated) text-(--text-secondary)">System</span>
+            <span class="font-semibold text-(--text-primary)">{m.tool_policy_title()}</span>
+            <span class="px-2 py-0.5 text-xs rounded-sm bg-(--bg-elevated) text-(--text-secondary)">{m.common_system()}</span>
           </div>
-          <span class="text-xs text-(--text-secondary)">Conditional</span>
+          <span class="text-xs text-(--text-secondary)">{m.transform_conditional()}</span>
         </div>
         <p class="text-sm text-(--text-secondary) mt-2 ml-10">
-          Removes blocked tools from request (name-only rules). Active when block rules exist in <a href={thref(slug, '/policy')} class="text-(--accent) hover:underline">risk rules</a>.
+          <RichText text={m.transform_step_policy_help()} links={{ policy: thref(slug, '/policy') }} />
         </p>
       </div>
       <div class="w-0 h-7 border-l-2 border-dashed border-(--border)"></div>
@@ -223,12 +219,12 @@
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-3">
             <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--bg-elevated) text-sm font-mono text-(--text-secondary)">5</span>
-            <span class="font-semibold text-(--text-primary)">Stream Options</span>
-            <span class="px-2 py-0.5 text-xs rounded-sm bg-(--bg-elevated) text-(--text-secondary)">System</span>
+            <span class="font-semibold text-(--text-primary)">{m.transform_step_stream()}</span>
+            <span class="px-2 py-0.5 text-xs rounded-sm bg-(--bg-elevated) text-(--text-secondary)">{m.common_system()}</span>
           </div>
-          <span class="text-xs text-(--success)">Always</span>
+          <span class="text-xs text-(--success)">{m.transform_always()}</span>
         </div>
-        <p class="text-sm text-(--text-secondary) mt-2 ml-10">Injects stream_options.include_usage for streaming ChatCompletions to capture token usage from upstream.</p>
+        <p class="text-sm text-(--text-secondary) mt-2 ml-10">{m.transform_step_stream_help()}</p>
       </div>
       <div class="w-0 h-7 border-l-2 border-dashed border-(--border)"></div>
 
@@ -237,22 +233,22 @@
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-3">
             <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--bg-elevated) text-sm font-mono text-(--text-secondary)">6</span>
-            <span class="font-semibold text-(--text-primary)">Convert to Upstream Protocol</span>
-            <span class="px-2 py-0.5 text-xs rounded-sm bg-(--bg-elevated) text-(--text-secondary)">System</span>
+            <span class="font-semibold text-(--text-primary)">{m.transform_step_convert()}</span>
+            <span class="px-2 py-0.5 text-xs rounded-sm bg-(--bg-elevated) text-(--text-secondary)">{m.common_system()}</span>
           </div>
-          <span class="text-xs text-(--warning)">Auto</span>
+          <span class="text-xs text-(--warning)">{m.common_auto()}</span>
         </div>
-        <p class="text-sm text-(--text-secondary) mt-2 ml-10">Serializes the transformed request into the upstream's protocol format via DomainRequest hub. Passthrough when client and upstream use the same protocol.</p>
+        <p class="text-sm text-(--text-secondary) mt-2 ml-10">{m.transform_step_convert_help()}</p>
       </div>
       <div class="w-0 h-7 border-l-2 border-dashed border-(--border)"></div>
 
-      <div class="w-full text-center py-3 px-6 rounded-lg bg-(--bg-secondary) border border-(--border) text-sm text-(--text-secondary) font-mono tracking-widest uppercase">Upstream</div>
+      <div class="w-full text-center py-3 px-6 rounded-lg bg-(--bg-secondary) border border-(--border) text-sm text-(--text-secondary) font-mono tracking-widest uppercase">{m.transform_upstream()}</div>
     </div>
 
   {:else if activeTab === 'response'}
     <!-- RESPONSE Pipeline Visualization -->
     <div class="flex flex-col items-center gap-0">
-      <div class="w-full text-center py-3 px-6 rounded-lg bg-(--bg-secondary) border border-(--border) text-sm text-(--text-secondary) font-mono tracking-widest uppercase">Upstream Response</div>
+      <div class="w-full text-center py-3 px-6 rounded-lg bg-(--bg-secondary) border border-(--border) text-sm text-(--text-secondary) font-mono tracking-widest uppercase">{m.transform_upstream_response()}</div>
       <div class="w-0 h-7 border-l-2 border-dashed border-(--border)"></div>
 
       <!-- ① Block Accumulator (SSE only) -->
@@ -260,18 +256,16 @@
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-3">
             <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--tag-cyan-bg) text-sm font-mono text-(--tag-cyan-text)">1</span>
-            <span class="font-semibold text-(--text-primary)">Block Accumulator</span>
-            <TagBadge color="cyan" class="text-xs">SSE only</TagBadge>
+            <span class="font-semibold text-(--text-primary)">{m.transform_step_accumulator()}</span>
+            <TagBadge color="cyan" class="text-xs">{m.transform_sse_only()}</TagBadge>
           </div>
-          <span class="text-xs text-(--warning)">Auto</span>
+          <span class="text-xs text-(--warning)">{m.common_auto()}</span>
         </div>
         <p class="text-sm text-(--text-secondary) mt-2 ml-10">
-          <strong class="text-(--text-primary)">Streaming responses:</strong> buffers SSE events into complete content blocks (text, tool_use, thinking) so they can be inspected before reaching the client.
-          Activated when response scripts or argument-based <a href={thref(slug, '/policy')} class="text-(--accent) hover:underline">tool block rules</a> exist.
-          When inactive, events pass through with zero overhead (fast path).
+          <RichText text={m.transform_step_accumulator_stream()} links={{ policy: thref(slug, '/policy') }} strongClass="text-(--text-primary)" />
         </p>
         <p class="text-sm text-(--text-secondary) mt-2 ml-10">
-          <strong class="text-(--text-primary)">Non-streaming responses:</strong> the full JSON body is already buffered — no accumulation needed, policy is applied directly on the complete response.
+          <RichText text={m.transform_step_accumulator_full()} strongClass="text-(--text-primary)" />
         </p>
       </div>
       <div class="w-0 h-7 border-l-2 border-dashed border-(--border)"></div>
@@ -281,15 +275,13 @@
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-3">
             <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--error)/20 text-sm font-mono text-(--error)">!</span>
-            <span class="font-semibold text-(--text-primary)">Tool Policy (Arguments)</span>
-            <span class="px-2 py-0.5 text-xs rounded-sm bg-(--error-bg) text-(--error)">Block</span>
+            <span class="font-semibold text-(--text-primary)">{m.transform_step_policy_args()}</span>
+            <span class="px-2 py-0.5 text-xs rounded-sm bg-(--error-bg) text-(--error)">{m.common_block()}</span>
           </div>
-          <span class="text-xs text-(--text-secondary)">Conditional</span>
+          <span class="text-xs text-(--text-secondary)">{m.transform_conditional()}</span>
         </div>
         <p class="text-sm text-(--text-secondary) mt-2 ml-10">
-          Checks tool calls against argument-aware
-          <a href={thref(slug, '/policy')} class="text-(--accent) hover:underline">risk rules</a>
-          (`phase: response, scope: tool_calls`). Block actions suppress the call — the client sees a notice; replace actions rewrite args in place. Applies to both streaming and non-streaming responses.
+          <RichText text={m.transform_step_args_help()} links={{ policy: thref(slug, '/policy') }} />
         </p>
       </div>
       <div class="w-0 h-7 border-l-2 border-dashed border-(--border)"></div>
@@ -303,16 +295,16 @@
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-3">
             <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--bg-elevated) text-sm font-mono text-(--text-secondary)">4</span>
-            <span class="font-semibold text-(--text-primary)">Protocol Translation</span>
-            <span class="px-2 py-0.5 text-xs rounded-sm bg-(--bg-elevated) text-(--text-secondary)">System</span>
+            <span class="font-semibold text-(--text-primary)">{m.transform_step_translation()}</span>
+            <span class="px-2 py-0.5 text-xs rounded-sm bg-(--bg-elevated) text-(--text-secondary)">{m.common_system()}</span>
           </div>
-          <span class="text-xs text-(--warning)">Auto</span>
+          <span class="text-xs text-(--warning)">{m.common_auto()}</span>
         </div>
-        <p class="text-sm text-(--text-secondary) mt-2 ml-10">Translates upstream response into the client's protocol format. Passthrough when same protocol. Handles token scaling, usage merge, and finish reason normalization.</p>
+        <p class="text-sm text-(--text-secondary) mt-2 ml-10">{m.transform_step_translation_help()}</p>
       </div>
       <div class="w-0 h-7 border-l-2 border-dashed border-(--border)"></div>
 
-      <div class="w-full text-center py-3 px-6 rounded-lg bg-(--bg-secondary) border border-(--border) text-sm text-(--text-secondary) font-mono tracking-widest uppercase">Client</div>
+      <div class="w-full text-center py-3 px-6 rounded-lg bg-(--bg-secondary) border border-(--border) text-sm text-(--text-secondary) font-mono tracking-widest uppercase">{m.transform_client()}</div>
     </div>
 
   {:else if activeTab === 'profiles'}

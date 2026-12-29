@@ -7,7 +7,7 @@
   import { extractError } from '#lib/api-helpers.js';
   import { accountingCurrency } from '#lib/currency.svelte.js';
   import { REACH_LABELS, REQUEST_STATUS, alsoOpens, askedFor, offeredFor, proposed, requestedSkill } from '#lib/accessRequests.js';
-  import { formatDate, formatTimeAgo } from '#lib/formatters.js';
+  import { formatDate, formatNumber, formatTimeAgo } from '#lib/formatters.js';
   import { useDirtyForm, usePagination, useTabState } from '#lib/hooks.svelte.js';
   import { isSingleFile } from '#lib/skills.js';
   import { firstNames } from '#lib/profileUsage.js';
@@ -27,6 +27,7 @@
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import TabbedPage from '#lib/components/page/TabbedPage.svelte';
   import type { components } from '#lib/generated/api-types.js';
+  import { m } from '#lib/paraglide/messages.js';
 
   type Request = components['schemas']['AdminAccessRequest'];
   type Detail = components['schemas']['AccessRequestDetail'];
@@ -34,7 +35,7 @@
   type AccessApproval = components['schemas']['AccessApproval'];
 
   const slug = $derived(page.params.slug ?? '');
-  const TABS = [{ id: 'open', label: 'Pending' }, { id: 'answered', label: 'All' }] as const;
+  const TABS = [{ id: 'open', label: m.access_req_tab_open() }, { id: 'answered', label: m.access_req_tab_all() }] as const;
   type TabId = (typeof TABS)[number]['id'];
   const tab = useTabState<TabId>(TABS.map((t) => t.id), 'open');
 
@@ -55,7 +56,7 @@
     if (read !== reads) return;
     loading = false;
     if (error || !data) {
-      loadError = extractError(error, 'Failed to load the access requests');
+      loadError = extractError(error, m.access_req_err_load());
       return;
     }
     requests = pager.absorbOffset(data);
@@ -96,9 +97,9 @@
   const personal = $derived(review?.kind === 'limit' || review?.kind === 'automation_key');
   const chosen = $derived(offered?.find((o) => o.id === choice));
   const GIVES = {
-    model: { label: 'LLM provider', none: 'You have no LLM provider yet: add one under LLM providers.', unknown: 'No provider has a model of this name.' },
-    mcp_server: { label: 'MCP server', none: 'You have no MCP server yet: add one under MCP servers.', unknown: 'No MCP server has this name or address.' },
-    client: { label: 'AI client', none: 'You have no AI client.', unknown: 'No client has this name.' },
+    model: { label: m.access_req_give_provider(), pick: m.access_req_pick_provider(), none: m.access_req_no_provider(), unknown: m.access_req_unknown_provider() },
+    mcp_server: { label: m.access_req_give_mcp(), pick: m.access_req_pick_mcp(), none: m.access_req_no_mcp(), unknown: m.access_req_unknown_mcp() },
+    client: { label: m.access_req_give_client(), pick: m.access_req_pick_client(), none: m.access_req_no_client(), unknown: m.access_req_unknown_client() },
   };
   const gives = $derived(review && review.kind in GIVES ? GIVES[review.kind as keyof typeof GIVES] : null);
   const missing = $derived(
@@ -108,10 +109,15 @@
         (offered !== null && !chosen)),
   );
   const missingHint = $derived.by(() => {
-    if (review?.kind === 'network_profile' && review.refusal) return 'This profile cannot be offered as it is';
-    if (gives) return `Choose the ${gives.label}`;
-    return review?.kind === 'network' && how === 'list' ? 'Choose a list' : 'Give the network profile a name';
+    if (review?.kind === 'network_profile' && review.refusal) return m.access_req_profile_unusable();
+    if (gives) return gives.pick;
+    return review?.kind === 'network' && how === 'list' ? m.access_req_pick_list() : m.access_req_name_profile();
   });
+
+  function sentFiles(count: number, scripts: boolean): string {
+    if (scripts) return count === 1 ? m.access_req_files_scripts_one() : m.access_req_files_scripts({ count });
+    return count === 1 ? m.access_req_files_one() : m.access_req_files({ count });
+  }
 
   async function open(r: Request) {
     opened = r;
@@ -128,7 +134,7 @@
     form.markClean();
     const { data, error } = await adminApi.GET('/api/v1/admin/access-requests/{id}', { params: { path: { id: r.id } } });
     if (opened?.id !== r.id) return;
-    if (error || !data) detailError = extractError(error, 'Failed to load the request');
+    if (error || !data) detailError = extractError(error, m.access_req_err_load_one());
     else {
       detail = data;
       // As the profile has it now, so an approval of a new version keeps it.
@@ -143,7 +149,7 @@
     const q = search.trim().toLowerCase();
     return (data?.items ?? [])
       .filter((l) => l.name.toLowerCase().includes(q))
-      .map((l) => ({ id: l.id, label: l.name, sublabel: `used ${l.used_by.length} time${l.used_by.length === 1 ? '' : 's'}` }));
+      .map((l) => ({ id: l.id, label: l.name, sublabel: l.used_by.length === 1 ? m.access_req_list_used_one() : m.access_req_list_used({ count: l.used_by.length }) }));
   }
 
   function approval(): AccessApproval {
@@ -173,10 +179,10 @@
         : await adminApi.POST('/api/v1/admin/access-requests/{id}/actions/decline', { params, body: { answer: answer.trim() } });
     saving = false;
     if (error) {
-      saveError = extractError(error, 'Failed to answer the request');
+      saveError = extractError(error, m.access_req_err_answer());
       return;
     }
-    toast.success(decision === 'approve' ? 'Request approved' : 'Request declined');
+    toast.success(decision === 'approve' ? m.access_req_approved() : m.access_req_declined());
     form.markClean();
     opened = null;
     await load();
@@ -184,8 +190,8 @@
 </script>
 
 <TabbedPage
-  title="Access requests"
-  subtitle="What developers ask for, in the terminal or in the portal. An approval applies at once."
+  title={m.access_req_title()}
+  subtitle={m.access_req_subtitle()}
   tabs={[...TABS]}
   activeTab={tab.current}
   onTabChange={show}
@@ -200,8 +206,8 @@
         </div>
       {:else if requests.length === 0}
         <EmptyState
-          title={tab.current === 'open' ? 'No pending request' : 'No request yet'}
-          body="A developer sends one with ssai request: a destination the sandbox refuses, a skill, a model, an MCP server, a higher limit."
+          title={tab.current === 'open' ? m.access_req_empty_open() : m.access_req_empty()}
+          body={m.access_req_empty_body()}
         />
       {:else}
         <div class="divide-y divide-(--border)">
@@ -211,14 +217,14 @@
                 <p class="text-sm font-medium text-(--text-primary) break-all">{askedFor(r.content, accountingCurrency())}</p>
                 <p class="text-xs text-(--text-secondary) mt-0.5">
                   {r.user_email} · {r.workspace_name} · <span title={formatDate(r.created_at)}>{formatTimeAgo(r.created_at)}</span>
-                  {#if r.also_asked > 0}· {r.also_asked} other{r.also_asked === 1 ? '' : 's'} asked the same{/if}
+                  {#if r.also_asked > 0}· {r.also_asked === 1 ? m.access_req_also_one() : m.access_req_also({ count: r.also_asked })}{/if}
                 </p>
-                {#if r.reason}<p class="text-xs text-(--text-primary) mt-0.5 wrap-break-word">“{r.reason}”</p>{/if}
-                {#if r.answer}<p class="text-xs text-(--text-secondary) mt-0.5 wrap-break-word">Answer: {r.answer}</p>{/if}
+                {#if r.reason}<p class="text-xs text-(--text-primary) mt-0.5 wrap-break-word">{m.text_quoted({ text: r.reason })}</p>{/if}
+                {#if r.answer}<p class="text-xs text-(--text-secondary) mt-0.5 wrap-break-word">{m.portal_access_answer({ answer: r.answer })}</p>{/if}
               </div>
               <div class="flex items-center gap-3 shrink-0">
                 {#if r.status === 'open'}
-                  <button type="button" onclick={() => open(r)} class="text-xs text-(--accent) hover:underline">Review</button>
+                  <button type="button" onclick={() => open(r)} class="text-xs text-(--accent) hover:underline">{m.access_req_review()}</button>
                 {:else}
                   <StatusChip {...REQUEST_STATUS[r.status]} />
                 {/if}
@@ -234,11 +240,11 @@
 
 <FormModal
   open={opened !== null}
-  title="Asked by {opened?.user_email ?? ''}"
+  title={m.access_req_asked_by({ email: opened?.user_email ?? '' })}
   {form}
   {saving}
   error={saveError ?? detailError}
-  saveLabel={decision === 'approve' ? 'Approve' : 'Decline'}
+  saveLabel={decision === 'approve' ? m.access_req_approve() : m.access_req_decline()}
   saveDisabled={!detail || missing}
   saveDisabledHint={missingHint}
   onclose={() => (opened = null)}
@@ -248,7 +254,7 @@
     {#if !detailError}<Skeleton variant="card" />{/if}
   {:else}
     <div class="space-y-4">
-      {#if detail.reason}<p class="text-sm text-(--text-primary) wrap-break-word">“{detail.reason}”</p>{/if}
+      {#if detail.reason}<p class="text-sm text-(--text-primary) wrap-break-word">{m.text_quoted({ text: detail.reason })}</p>{/if}
       {#if gives || personal}
         <p class="text-sm text-(--text-primary) font-medium break-all">{askedFor(detail.content, accountingCurrency())}</p>
       {/if}
@@ -257,10 +263,10 @@
         <div class="text-xs text-(--text-secondary) space-y-1">
           <p class="text-sm text-(--text-primary) font-medium">{askedFor(detail.content, accountingCurrency())}</p>
           {#if doc.description}<p class="wrap-break-word">{doc.description}</p>{/if}
-          <p>{doc.extends ? `Builds on ${doc.extends}, and adds:` : 'Builds on no other profile. It allows only:'}</p>
-          {#if doc.allow_lists?.length}<p>Allows the lists <span class="font-mono text-(--text-primary)">{doc.allow_lists.join(', ')}</span></p>{/if}
-          {#if doc.block_lists?.length}<p>Blocks the lists <span class="font-mono text-(--text-primary)">{doc.block_lists.join(', ')}</span></p>{/if}
-          {#if doc.block?.length}<p class="break-all">Blocks <span class="font-mono text-(--text-primary)">{doc.block.join(', ')}</span></p>{/if}
+          <p>{doc.extends ? m.access_req_builds_on({ profile: doc.extends }) : m.access_req_builds_alone()}</p>
+          {#if doc.allow_lists?.length}<p>{m.access_req_allows_lists()} <span class="font-mono text-(--text-primary)">{doc.allow_lists.join(', ')}</span></p>{/if}
+          {#if doc.block_lists?.length}<p>{m.access_req_blocks_lists()} <span class="font-mono text-(--text-primary)">{doc.block_lists.join(', ')}</span></p>{/if}
+          {#if doc.block?.length}<p class="break-all">{m.access_req_blocks()} <span class="font-mono text-(--text-primary)">{doc.block.join(', ')}</span></p>{/if}
         </div>
       {/if}
       {#if 'destinations' in detail.review && detail.review.destinations.length > 0}
@@ -268,54 +274,54 @@
           {#each detail.review.destinations as d (d.entry)}
             <li class="px-3 py-2 text-xs">
               <span class="font-mono text-(--text-primary) break-all">{d.entry}</span>
-              <span class="text-(--text-secondary)"> · {REACH_LABELS[d.reach]}{d.already_allowed ? ' · allowed already' : ''}</span>
-              {#if d.blocked_by.length > 0}<p class="text-(--warning-text)">Blocked by {d.blocked_by.join(', ')}</p>{/if}
+              <span class="text-(--text-secondary)">{' · '}{REACH_LABELS[d.reach]()}{d.already_allowed ? ` · ${m.access_req_allowed_already()}` : ''}</span>
+              {#if d.blocked_by.length > 0}<p class="text-(--warning-text)">{m.access_req_blocked_by({ lists: d.blocked_by.join(', ') })}</p>{/if}
             </li>
           {/each}
         </ul>
         {#if blocked}
-          <FormError severity="warning" message="A block wins over an approval: take the entry out of the list that blocks it, under Destinations, or it stays refused." />
+          <FormError severity="warning" message={m.access_req_warn_destination_blocked()} />
         {/if}
       {:else if detail.review.kind === 'skill' && detail.content.kind === 'skill'}
         <div class="border border-(--border) rounded-lg px-3 py-2 text-xs space-y-1">
           <p class="text-(--text-primary) font-medium">{detail.content.name}</p>
           <p class="text-(--text-secondary) wrap-break-word">{detail.content.description}</p>
           <p class="text-(--text-secondary)">
-            {detail.content.file_count} file{detail.content.file_count === 1 ? '' : 's'}{detail.content.has_scripts ? ', with scripts' : ''}, sent from the developer's machine
+            {sentFiles(detail.content.file_count, detail.content.has_scripts)}
           </p>
           {#if detail.review.version_id}
-            <button type="button" onclick={() => (reviewing = true)} class="text-(--accent) hover:underline">Read its files</button>
+            <button type="button" onclick={() => (reviewing = true)} class="text-(--accent) hover:underline">{m.access_req_read_files()}</button>
           {/if}
         </div>
         {#if detail.review.replaces_source}
-          <FormError severity="warning" message="The profile approves a skill of this name from {detail.review.replaces_source}. Approving this one takes its place, and later versions from there are no longer offered." />
+          <FormError severity="warning" message={m.access_req_warn_replaces({ source: detail.review.replaces_source })} />
         {/if}
         {#if blocked}
-          <FormError severity="warning" message="This skill is blocked. A block wins over an approval: remove it under Skills & local MCP → Blocked, or it stays refused." />
+          <FormError severity="warning" message={m.access_req_warn_skill_blocked()} />
         {/if}
       {:else if detail.review.kind === 'local_server'}
         <div class="border border-(--border) rounded-lg px-3 py-2 text-xs space-y-1">
           <p class="font-mono text-(--text-primary) break-all">{detail.review.command_line}</p>
           {#if detail.content.kind === 'local_server' && detail.content.launch.env?.length}
             <p class="text-(--text-secondary) break-all">
-              With values each developer fills in: <span class="font-mono text-(--text-primary)">{detail.content.launch.env.map((v) => v.name).join(', ')}</span>
+              {m.access_req_env_values()} <span class="font-mono text-(--text-primary)">{detail.content.launch.env.map((v) => v.name).join(', ')}</span>
             </p>
           {/if}
           <p class="text-(--text-secondary)">
-            {detail.review.server_id ? 'One of your local MCP servers already starts this way.' : `Approving adds it to your local MCP servers, as ${detail.review.slug}.`}
+            {detail.review.server_id ? m.access_req_server_known() : m.access_req_server_added({ slug: detail.review.slug })}
           </p>
         </div>
         {#if blocked}
-          <FormError severity="warning" message="This server is blocked. A block wins over an approval: remove it under Skills & local MCP → Blocked, or it stays refused." />
+          <FormError severity="warning" message={m.access_req_warn_server_blocked()} />
         {:else if detail.review.switched_off}
-          <FormError severity="warning" message="That server is switched off: switch it on under Skills & local MCP → MCP library, or nobody gets it." />
+          <FormError severity="warning" message={m.access_req_warn_server_off()} />
         {/if}
       {/if}
 
-      <FormField label="Answer" for="request-decision">
+      <FormField label={m.access_req_answer()} for="request-decision">
         <SelectInput id="request-decision" bind:value={decision} onchange={form.markDirty}>
-          <option value="approve">Approve</option>
-          <option value="decline">Decline</option>
+          <option value="approve">{m.access_req_approve()}</option>
+          <option value="decline">{m.access_req_decline()}</option>
         </SelectInput>
       </FormField>
 
@@ -323,81 +329,82 @@
         {#if detail.review.kind === 'limit' && detail.content.kind === 'limit'}
           {const { current, pool } = $derived(detail.review)}
           <p class="text-xs text-(--text-secondary)" data-testid="limit-now">
-            They have {current?.toLocaleString('en') ?? 'no limit'} now. The whole workspace has {pool?.toLocaleString('en') ?? 'no limit'}. Their other limits stay as they are.
+            {m.access_req_limit_now({ current: current == null ? m.access_req_no_limit() : formatNumber(current), pool: pool == null ? m.access_req_no_limit() : formatNumber(pool) })}
           </p>
           {#if pool != null && detail.content.amount > pool}
-            <FormError severity="warning" message="This is more than the whole workspace has, which still applies: raise the workspace's limit too, or they get at most that." />
+            <FormError severity="warning" message={m.access_req_warn_above_pool()} />
           {/if}
           {#if current == null}
-            <FormError severity="warning" message="An approval sets a limit where they have none." />
+            <FormError severity="warning" message={m.access_req_warn_new_limit()} />
           {/if}
         {:else if detail.review.kind === 'automation_key'}
           <p class="text-xs text-(--text-secondary)">
-            An approval makes a service account of this name in the workspace, as a plain member. {detail.user_email} takes its key once, in the portal, and it stops working after the days asked. You never see it. The account stays under Service accounts until you remove it.
+            {m.access_req_automation_explained({ email: detail.user_email })}
           </p>
         {:else if detail.review.kind === 'network'}
-        <FormField label="Allow it" for="request-how">
+        <FormField label={m.access_req_allow_it()} for="request-how">
           <SelectInput id="request-how" bind:value={how} onchange={form.markDirty}>
-            <option value="workspace">For every run of the workspace</option>
-            <option value="preset">Only in a network profile the developer chooses</option>
-            <option value="list">In an existing destination list</option>
+            <option value="workspace">{m.access_req_allow_workspace()}</option>
+            <option value="preset">{m.access_req_allow_preset()}</option>
+            <option value="list">{m.access_req_allow_list()}</option>
           </SelectInput>
         </FormField>
         {#if how === 'preset'}
-          <FormField label="Name of the network profile" for="request-preset" help="The developer starts with ssai run --network and this name, which must be a new one.">
+          <FormField label={m.access_req_profile_name()} for="request-preset" help={m.access_req_preset_help()}>
+                        <!-- i18n-ok: an example name -->
             <TextInput id="request-preset" bind:value={presetName} oninput={form.markDirty} mono placeholder="deploy" />
           </FormField>
         {:else if how === 'list'}
-          <FormField label="List" help="Everything that uses the list then reaches these destinations.">
-            <EntityPicker label="Destination list" search={searchLists} bind:value={list} onselect={form.markDirty} />
+          <FormField label={m.access_req_list()} help={m.access_req_list_help()}>
+            <EntityPicker label={m.access_req_destination_list()} search={searchLists} bind:value={list} onselect={form.markDirty} />
           </FormField>
         {/if}
         {:else if gives && offered}
           {#if offered.length === 0}
             <FormError severity="warning" message={gives.none} />
           {:else}
-            <FormField label={gives.label} for="request-choice" help={offered.some((o) => o.asked) ? undefined : `${gives.unknown} Choose what fits, or decline and say what to use.`}>
+            <FormField label={gives.label} for="request-choice" help={offered.some((o) => o.asked) ? undefined : gives.unknown}>
               <SelectInput id="request-choice" bind:value={choice} onchange={form.markDirty}>
-                <option value="" disabled>Choose</option>
+                <option value="" disabled>{m.access_req_choose()}</option>
                 {#each offered as o (o.id)}
-                  <option value={o.id}>{o.name}{o.asked ? ' (asked for)' : ''}{o.granted ? ' (they have it)' : ''}</option>
+                  <option value={o.id}>{o.name}{o.asked ? ` ${m.access_req_option_asked()}` : ''}{o.granted ? ` ${m.access_req_option_granted()}` : ''}</option>
                 {/each}
               </SelectInput>
             </FormField>
           {/if}
           {#if chosen?.granted}
-            <FormError severity="warning" message="The workspace has it already: an approval changes nothing. Tell the developer how to use it." />
+            <FormError severity="warning" message={m.access_req_warn_granted()} />
           {:else if chosen && detail.content.kind === 'model' && alsoOpens(chosen, detail.content.name)}
-            <p class="text-xs text-(--text-secondary) wrap-break-word" data-testid="also-opens">A provider is given whole. It also opens {alsoOpens(chosen, detail.content.name)}.</p>
+            <p class="text-xs text-(--text-secondary) wrap-break-word" data-testid="also-opens">{m.access_req_also_opens({ models: alsoOpens(chosen, detail.content.name) })}</p>
           {/if}
         {:else if detail.review.kind === 'network_profile'}
           {#if detail.review.refusal}
-            <FormError message="It cannot be offered as it is: {detail.review.refusal}" />
+            <FormError message={m.access_req_profile_refused({ reason: detail.review.refusal })} />
           {:else}
-            <FormField label="Name of the network profile" for="request-profile" help={detail.review.name_taken ? 'This name is taken: give it another one.' : 'The developer starts with ssai run --network and this name.'}>
+            <FormField label={m.access_req_profile_name()} for="request-profile" help={detail.review.name_taken ? m.access_req_name_taken() : m.access_req_profile_help()}>
               <TextInput id="request-profile" bind:value={presetName} oninput={form.markDirty} mono />
             </FormField>
           {/if}
         {:else if detail.content.kind === 'skill' && isSingleFile(detail.content.name)}
-          <p class="text-xs text-(--text-secondary)">It is one file, not a folder: it is approved where a project has it, and is not installed for everyone.</p>
+          <p class="text-xs text-(--text-secondary)">{m.access_req_single_file()}</p>
         {:else}
-          <ToggleSetting bind:value={installed} onValueChange={form.markDirty} label="Install it for everyone" description="Written on each developer's machine by ssai sync. Otherwise each one chooses it." />
+          <ToggleSetting bind:value={installed} onValueChange={form.markDirty} label={m.access_req_install()} description={m.access_req_install_desc()} />
         {/if}
         <p class="text-xs text-(--text-secondary)">
           {#if personal}
-            Only {detail.user_email} gets it.
+            {m.access_req_only_person({ email: detail.user_email })}
           {:else if detail.profile_id}
-            This changes the profile <a href={thref(slug, `/${'installed' in detail.review ? 'skills' : 'client-access'}/profiles/${detail.profile_id}`)} class="text-(--accent) hover:underline">{detail.profile_name}</a>.
+            {m.access_req_changes_profile()} <a href={thref(slug, `/${'installed' in detail.review ? 'skills' : 'client-access'}/profiles/${detail.profile_id}`)} class="text-(--accent) hover:underline">{detail.profile_name}</a>.
           {:else}
-            Everyone in the workspace {detail.workspace_name} gets it.
+            {m.access_req_everyone_in({ workspace: detail.workspace_name })}
           {/if}
           {#if detail.other_workspaces.length > 0}
-            It is also used by {firstNames(detail.other_workspaces.map((w) => w.name))}: they get it too.
+            {m.access_req_also_used_by({ workspaces: firstNames(detail.other_workspaces.map((w) => w.name)) })}
           {/if}
         </p>
       {/if}
 
-      <FormField label="Message to the developer" for="request-answer" help={decision === 'decline' ? 'Optional. Say why, or what to do instead.' : 'Optional.'}>
+      <FormField label={m.access_req_message()} for="request-answer" help={decision === 'decline' ? m.access_req_message_decline_help() : m.access_req_message_help()}>
         <TextInput id="request-answer" bind:value={answer} oninput={form.markDirty} maxlength={500} />
       </FormField>
     </div>

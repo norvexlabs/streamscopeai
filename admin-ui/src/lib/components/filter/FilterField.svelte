@@ -16,7 +16,9 @@
   // explicit `for` stops the <label> from activating the control's first
   // labelable descendant when the caption is clicked.
 
+  // In the one-line bar (`place.ts`) the caption is for a screen reader alone.
   import type { Snippet } from 'svelte';
+  import { inFilterBar } from './place.js';
 
   interface Props {
     label: string;
@@ -30,11 +32,12 @@
   }
 
   let { label, class: cls = '', for: forId, children }: Props = $props();
+  const hidden = inFilterBar();
 </script>
 
 <div class={cls}>
   <label class="block" for={forId}>
-    <span class="block text-xs text-(--text-secondary) mb-1 uppercase tracking-wider">{label}</span>
+    <span class={hidden ? 'sr-only' : 'block text-xs text-(--text-secondary) mb-1 uppercase tracking-wider'}>{label}</span>
     {@render children()}
   </label>
 </div>

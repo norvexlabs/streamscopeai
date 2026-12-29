@@ -4,6 +4,7 @@
  */
 import type { components } from '#lib/generated/api-types.js';
 import { categoryText } from './findings.js';
+import { formatDecimal } from './formatters.js';
 import type { TagColor } from './components/TagBadge.svelte';
 import { m } from './paraglide/messages.js';
 import type { Locale } from './paraglide/runtime.js';
@@ -15,18 +16,18 @@ export type Verdict = Schemas['DetectorVerdict'];
 export type ResultBadge = { label: string; color: TagColor; hint: string };
 
 export const VERDICTS: Record<Verdict, ResultBadge> = {
-	flagged: { label: 'Problem', color: 'amber', hint: 'It found something.' },
-	clean: { label: 'Clean', color: 'teal', hint: 'It was read, and nothing was found.' },
-	not_checked: { label: 'Could not check', color: 'neutral', hint: 'There is no answer: nothing is known of it.' },
+	flagged: { get label() { return m.detector_result_problem(); }, color: 'amber', get hint() { return m.detector_result_problem_hint(); } },
+	clean: { get label() { return m.detector_result_clean(); }, color: 'teal', get hint() { return m.detector_result_clean_hint(); } },
+	not_checked: { get label() { return m.detector_result_not_checked(); }, color: 'neutral', get hint() { return m.detector_result_not_checked_hint(); } },
 };
 
 /** What a list can be narrowed to, each with its words. `checked` is any answer. */
 export const RESULT_IS: Record<Schemas['DetectorResultIs'], string> = {
-	flagged: 'Problem found',
-	blocked: 'Problem found and stopped',
-	clean: 'Clean',
-	checked: 'Checked (problem or clean)',
-	not_checked: 'Could not check',
+	get flagged() { return m.detector_result_found(); },
+	get blocked() { return m.detector_result_stopped(); },
+	get clean() { return m.detector_result_clean(); },
+	get checked() { return m.detector_result_checked(); },
+	get not_checked() { return m.detector_result_not_checked(); },
 };
 export const RESULT_FILTERS = Object.keys(RESULT_IS) as Schemas['DetectorResultIs'][];
 
@@ -67,21 +68,20 @@ const CAUSES: Readonly<Record<string, typeof m.event_cause_none>> = {
 	credential_refused: m.event_cause_credential_refused,
 };
 
-/** Why nothing was answered. In English, as the pages of the console are; a
- *  part that both planes show passes the reader's language. */
-export function causeText(cause: string | null, locale: Locale = 'en'): string {
+/** Why nothing was answered, in the reader's language unless another is named. */
+export function causeText(cause: string | null, locale?: Locale): string {
 	if (cause === null) return m.event_cause_none({}, { locale });
 	return Object.hasOwn(CAUSES, cause) ? CAUSES[cause]({}, { locale }) : cause;
 }
 
 const ACTIONS: Readonly<Record<string, string>> = {
-	passed: 'Let through',
-	recorded: 'Recorded only',
-	refused: 'Refused',
-	replaced: 'Replaced by a notice',
-	not_checked: 'Could not check',
-	repeated: 'Recorded on an earlier request',
-	replaced_again: 'Replaced again',
+	get passed() { return m.detector_action_passed(); },
+	get recorded() { return m.detector_action_recorded(); },
+	get refused() { return m.detector_action_refused(); },
+	get replaced() { return m.detector_action_replaced(); },
+	get not_checked() { return m.detector_result_not_checked(); },
+	get repeated() { return m.detector_action_repeated(); },
+	get replaced_again() { return m.detector_action_replaced_again(); },
 };
 
 /** What the gateway did with what the detector said. */
@@ -93,6 +93,6 @@ export function actionText(action: string): string {
  *  from 0.45)". A classifier has no answer to name, and a hosted one no limit. */
 export function scoreText(answer: string | null, score: number | null, from: number | null): string {
 	if (score === null) return '--';
-	const limit = from === null ? '' : ` (a problem from ${from.toFixed(2)})`;
-	return `${answer === null ? '' : `${answer}: `}${score.toFixed(2)}${limit}`;
+	const shown = from === null ? formatDecimal(score, 2) : m.detector_score_from({ score: formatDecimal(score, 2), from: formatDecimal(from, 2) });
+	return answer === null ? shown : m.detector_score_answer({ answer, score: shown });
 }

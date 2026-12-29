@@ -1,22 +1,26 @@
 //! The one list of every metric family the two services expose.
 //!
 //! A family is declared here once — its name, type, unit, help text, closed
-//! label values, the subsystem it describes and the metric it is modelled on
-//! in a canonical product — and the exposition takes its `# HELP` / `# TYPE`
+//! label values, the component it describes, the page that serves it and the
+//! metric it is modelled on — and the exposition takes its `# HELP` / `# TYPE`
 //! lines from this entry ([`super::PromBuf::family`]), so a family that is not
 //! here cannot be rendered. The catalog is published as
 //! `docs/monitoring/metrics.json` (written by `the_published_catalog_is_current`
-//! under `STREAMSCOPE_WRITE_METRICS_DOCS=1`) and the dashboards read
-//! it; tests hold the exposition, the published file and the dashboards to it
-//! (`the_exposition_matches_the_catalog`, `the_published_catalog_is_current`,
-//! `every_dashboard_field_is_a_catalog_metric`,
-//! `every_catalog_metric_is_on_a_dashboard`).
+//! under `STREAMSCOPE_WRITE_METRICS_DOCS=1`) and the dashboards read it.
+//!
+//! **A family is key or debug** ([`Page`]). A key family is one an alert or a
+//! dashboard reads, and it is served at `/metrics`. Anything else is debug: at
+//! `/metrics/debug` on the same port, for support and the memory bench, with no
+//! chart, no alert and no promise that its name stays
+//! (`every_key_metric_is_read_and_no_debug_metric_is`). So a new family never
+//! adds a chart by itself: it is debug until an alert or a chart needs it.
 //!
 //! Rules every entry keeps (`every_family_is_canonical`): Prometheus naming
-//! (a `streamscope_<service>_` prefix, except the standard process start time;
-//! counters end `_total`; base units in the name), a closed set of label
-//! values, and never a label naming a tenant, workspace, user, key, model,
-//! server or tool — the endpoint is unauthenticated and carries no tenant data.
+//! (a `streamscope_<service>_` prefix, except the standard process start time
+//! and the OpenTelemetry `gen_ai_` / `mcp_server_` metrics; counters end
+//! `_total`; base units in the name), a closed set of label values, and never a
+//! label naming a tenant, workspace, user, key, model, server or tool — the
+//! endpoint is unauthenticated and carries no tenant data.
 
 mod admin;
 mod proxy;
@@ -111,153 +115,109 @@ pub struct Label {
     pub values: &'static [&'static str],
 }
 
-/// The subsystem a family describes. Its order is the dashboards' order.
+/// The component a family describes. Its order is the dashboard's order of rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Category {
-    RequestLifecycle,
-    DispatchGate,
-    EngineReadings,
-    AdaptiveConcurrency,
-    UpstreamHealth,
-    ResponseCache,
-    SessionDetector,
-    UsageCounters,
-    AuditPipeline,
-    ConfigSync,
-    McpGateway,
-    WebTools,
-    Process,
-    AdminHttp,
+pub enum Component {
+    Gateway,
+    Providers,
+    Capacity,
+    Audit,
+    Tools,
+    ControlPlane,
     Database,
-    EdgeFleet,
-    LeaderWorkers,
+    Resources,
 }
 
-impl Category {
-    pub const ALL: [Category; 17] = [
-        Self::RequestLifecycle,
-        Self::DispatchGate,
-        Self::EngineReadings,
-        Self::AdaptiveConcurrency,
-        Self::UpstreamHealth,
-        Self::ResponseCache,
-        Self::SessionDetector,
-        Self::UsageCounters,
-        Self::AuditPipeline,
-        Self::ConfigSync,
-        Self::McpGateway,
-        Self::WebTools,
-        Self::Process,
-        Self::AdminHttp,
+impl Component {
+    pub const ALL: [Component; 8] = [
+        Self::Gateway,
+        Self::Providers,
+        Self::Capacity,
+        Self::Audit,
+        Self::Tools,
+        Self::ControlPlane,
         Self::Database,
-        Self::EdgeFleet,
-        Self::LeaderWorkers,
+        Self::Resources,
     ];
 
     pub const fn id(self) -> &'static str {
         match self {
-            Self::RequestLifecycle => "request_lifecycle",
-            Self::DispatchGate => "dispatch_gate",
-            Self::EngineReadings => "engine_readings",
-            Self::AdaptiveConcurrency => "adaptive_concurrency",
-            Self::UpstreamHealth => "upstream_health",
-            Self::ResponseCache => "response_cache",
-            Self::SessionDetector => "session_detector",
-            Self::UsageCounters => "usage_counters",
-            Self::AuditPipeline => "audit_pipeline",
-            Self::ConfigSync => "config_sync",
-            Self::McpGateway => "mcp_gateway",
-            Self::WebTools => "web_tools",
-            Self::Process => "process",
-            Self::AdminHttp => "admin_http",
+            Self::Gateway => "gateway",
+            Self::Providers => "providers",
+            Self::Capacity => "capacity",
+            Self::Audit => "audit",
+            Self::Tools => "tools",
+            Self::ControlPlane => "control_plane",
             Self::Database => "database",
-            Self::EdgeFleet => "edge_fleet",
-            Self::LeaderWorkers => "leader_workers",
-        }
-    }
-
-    /// The service whose dashboard shows the category. Process figures are
-    /// rendered by both; they are shown with the gateway's.
-    pub const fn service(self) -> Service {
-        match self {
-            Self::AdminHttp | Self::Database | Self::EdgeFleet | Self::LeaderWorkers => Service::Admin,
-            _ => Service::Proxy,
+            Self::Resources => "resources",
         }
     }
 
     pub const fn title(self) -> &'static str {
         match self {
-            Self::RequestLifecycle => "Request lifecycle",
-            Self::DispatchGate => "Dispatch gate",
-            Self::EngineReadings => "Engine readings",
-            Self::AdaptiveConcurrency => "Adaptive concurrency",
-            Self::UpstreamHealth => "Upstream health",
-            Self::ResponseCache => "Response cache",
-            Self::SessionDetector => "Session tracking",
-            Self::UsageCounters => "Budget and rate counters",
-            Self::AuditPipeline => "Audit pipeline",
-            Self::ConfigSync => "Configuration sync",
-            Self::McpGateway => "MCP gateway",
-            Self::WebTools => "Web tools",
-            Self::Process => "Process resources",
-            Self::AdminHttp => "Admin API traffic",
-            Self::Database => "Database",
-            Self::EdgeFleet => "Gateway fleet",
-            Self::LeaderWorkers => "Background workers",
+            Self::Gateway => "Gateway",
+            Self::Providers => "Providers",
+            Self::Capacity => "Capacity",
+            Self::Audit => "Audit and configuration",
+            Self::Tools => "Tools and guardrail",
+            Self::ControlPlane => "Control plane",
+            Self::Database => "Database and background jobs",
+            Self::Resources => "Resources",
         }
     }
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::RequestLifecycle => {
-                "Model and media requests from arrival to the last byte: how many, how they ended, how long the gateway itself took, how long the provider took, the first token of a stream, and the tokens the providers counted."
+            Self::Gateway => {
+                "Requests the gateway served, how they ended, and the time the gateway itself took."
             }
-            Self::DispatchGate => {
-                "Requests held while every endpoint that could serve them is busy, released by class and fairness, and how long they waited. A rising queue, longer waits or refusals mean the capacity in front of the models is the bottleneck."
+            Self::Providers => {
+                "The calls the gateway made to each provider: failures, response time, how fast answers start and are written, and the endpoints held out of rotation."
             }
-            Self::EngineReadings => {
-                "Each gateway reads the load an inference engine (vLLM) publishes about itself, so several gateways can share one engine. A quiet engine means its waiting-queue bound is not being applied."
+            Self::Capacity => {
+                "Requests that wait for a free slot at a model, those refused for want of one, and the limits that protect the gateway's memory."
             }
-            Self::AdaptiveConcurrency => {
-                "Endpoints whose in-flight limit is learned from the engine's memory and token latency: what each learned window is doing now, and the decisions it took."
+            Self::Audit => {
+                "Audit records on their way from the gateway to the control plane, and the configuration on its way back."
             }
-            Self::UpstreamHealth => {
-                "Each gateway takes an endpoint that stops answering out of rotation, then tries it again after a cooldown. Open breakers mean a provider or engine is down."
+            Self::Tools => {
+                "MCP requests by method and how they failed, and the guardrail checks that got no answer."
             }
-            Self::ResponseCache => {
-                "Answers kept in memory and served again to identical (or, in semantic mode, equivalent) requests. Evictions rising against flat occupancy mean the cache is too small for its traffic."
+            Self::ControlPlane => {
+                "The admin API behind the console, and the sign-in attempts it decided."
             }
-            Self::SessionDetector => {
-                "The recent turns each gateway keeps to recognise which conversation a request continues. A user evicted at the limit starts a new session on their next turn."
-            }
-            Self::UsageCounters => {
-                "Budget and rate counters each gateway tracks and converges across the fleet through the control plane."
-            }
-            Self::AuditPipeline => {
-                "Every request's audit record goes to an in-memory queue, then a buffer on the gateway's disk, then the control plane. Drops, evictions and a growing buffer mean audit records are at risk."
-            }
-            Self::ConfigSync => {
-                "When the gateway last held everything the control plane had for it, the bodies it refused, and whether central settings wait for its restart. A stale value means revoked keys or removed providers may still be served."
-            }
-            Self::McpGateway => {
-                "MCP client sessions, the upstream connections behind them and the notification streams held open (and how their connections ended), with the entries refused at each map's limit."
-            }
-            Self::WebTools => {
-                "How each built-in web search and fetch ended, the memory the fetches may hold together, the fetches refused for want of it, and the pages waiting for text extraction."
-            }
-            Self::Process => {
-                "CPU, memory against the container limit, and restarts of each process."
-            }
-            Self::AdminHttp => "Requests the admin API answered, by status class, and how long they took, and the sign-in attempts it decided, by method and result.",
             Self::Database => {
-                "The admin API's PostgreSQL connection pools against their ceiling, and how long a request waits for a connection."
+                "The admin API's PostgreSQL connections, and the work it does in the background."
             }
-            Self::EdgeFleet => {
-                "Audit shares the gateways sent and what became of them, and how many gateways are live and hold the current configuration."
+            Self::Resources => {
+                "CPU, memory against its limit, and restarts, of every process."
             }
-            Self::LeaderWorkers => {
-                "Background work one admin replica runs at a time (retention, the agent, alerts, model sync, …): who runs each now and when it last released its lock after a run, the analysis agent's backlog and model calls, and the notifications dispatched."
-            }
+        }
+    }
+}
+
+/// The page of the metrics listener that serves a family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    /// `/metrics`: read by an alert or a dashboard.
+    Key,
+    /// `/metrics/debug`: for a person looking into one replica.
+    Debug,
+}
+
+impl Page {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Key => "key",
+            Self::Debug => "debug",
+        }
+    }
+
+    /// The path the metrics listener serves the page at.
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::Key => "/metrics",
+            Self::Debug => "/metrics/debug",
         }
     }
 }
@@ -273,7 +233,8 @@ pub struct Family {
     pub unit: &'static str,
     pub help: &'static str,
     pub labels: &'static [Label],
-    pub category: Category,
+    pub component: Component,
+    pub page: Page,
     /// The metric this one is modelled on in a canonical product, as
     /// `product: metric` — what a reader who knows that product should compare
     /// it with.
@@ -281,8 +242,6 @@ pub struct Family {
     pub presence: Presence,
     /// What samples it carries when rendered.
     pub samples: Samples,
-    /// Why no dashboard charts the family, when none does.
-    pub dashboard_omitted: Option<&'static str>,
 }
 
 impl Family {
@@ -293,7 +252,7 @@ impl Family {
     }
 }
 
-/// A family that renders on every scrape and is charted. The fields a
+/// A key family that renders on every scrape. The fields a
 /// family rarely sets take these values; the entries override them.
 pub(crate) const BASE: Family = Family {
     service: Service::Proxy,
@@ -302,11 +261,11 @@ pub(crate) const BASE: Family = Family {
     unit: "1",
     help: "",
     labels: &[],
-    category: Category::RequestLifecycle,
+    component: Component::Gateway,
+    page: Page::Key,
     canonical: "",
     presence: Presence::Always,
     samples: Samples::Every,
-    dashboard_omitted: None,
 };
 
 /// The HTTP status classes a response is counted under.
@@ -327,12 +286,11 @@ pub fn all() -> impl Iterator<Item = &'static Family> {
 
 /// The catalog as published (`docs/monitoring/metrics.json`).
 pub fn to_json() -> serde_json::Value {
-    let categories: Vec<serde_json::Value> = Category::ALL
+    let components: Vec<serde_json::Value> = Component::ALL
         .iter()
         .map(|c| {
             serde_json::json!({
                 "id": c.id(),
-                "service": c.service().as_str(),
                 "title": c.title(),
                 "description": c.description(),
             })
@@ -355,15 +313,15 @@ pub fn to_json() -> serde_json::Value {
                 "unit": f.unit,
                 "help": f.help,
                 "labels": labels,
-                "category": f.category.id(),
+                "component": f.component.id(),
+                "page": f.page.as_str(),
                 "canonical": f.canonical,
                 "presence": presence,
                 "samples": f.samples.as_str(),
-                "dashboard_omitted": f.dashboard_omitted,
             })
         })
         .collect();
-    serde_json::json!({ "categories": categories, "families": families })
+    serde_json::json!({ "components": components, "families": families })
 }
 
 /// The published file's text: the catalog, pretty-printed, newline-ended.
@@ -373,26 +331,26 @@ pub fn to_published_text() -> String {
     text
 }
 
-/// Every way a rendered exposition of `service` departs from the catalog:
+/// Every way a rendered `page` of `service` departs from the catalog:
 /// a family it declares that the catalog does not (or with another type or
 /// help), a family the catalog says it always renders that is missing, a
-/// sample of an undeclared family, a label the family does not declare, or a
+/// sample of an undeclared family, a family of the other page, a label the family does not declare, or a
 /// label value outside its closed set. `features` are the cargo features the
 /// build has; a [`Presence::Cgroup`] family may or may not be there.
 ///
 /// The services' router tests run it over the real `/metrics` answer
 /// (`the_exposition_matches_the_catalog`). A normal boot's exposition; see
 /// [`exposition_problems_on`] for a degraded one's.
-pub fn exposition_problems(service: Service, text: &str, features: &[&str]) -> Vec<String> {
-    exposition_problems_on(service, text, features, Boot::Normal)
+pub fn exposition_problems(service: Service, page: Page, text: &str, features: &[&str]) -> Vec<String> {
+    exposition_problems_on(service, page, text, features, Boot::Normal)
 }
 
 /// [`exposition_problems`] for an exposition served on `boot`: on a degraded
 /// boot a [`Presence::NormalBoot`] family must be absent
 /// (`the_degraded_exposition_matches_the_catalog`).
-pub fn exposition_problems_on(service: Service, text: &str, features: &[&str], boot: Boot) -> Vec<String> {
-    let families = of(service);
-    let find = |name: &str| families.iter().find(|f| f.name == name);
+pub fn exposition_problems_on(service: Service, page: Page, text: &str, features: &[&str], boot: Boot) -> Vec<String> {
+    let families: Vec<&Family> = of(service).iter().filter(|f| f.page == page).collect();
+    let find = |name: &str| families.iter().copied().find(|f| f.name == name);
     let mut problems = Vec::new();
     let mut declared: Vec<&str> = Vec::new();
     // Per family: whether it had a sample, and the label values it showed.
@@ -401,7 +359,7 @@ pub fn exposition_problems_on(service: Service, text: &str, features: &[&str], b
         if let Some(rest) = line.strip_prefix("# TYPE ") {
             let (name, kind) = rest.split_once(' ').unwrap_or((rest, ""));
             match find(name) {
-                None => problems.push(format!("{name} is rendered but not in the catalog")),
+                None => problems.push(format!("{name} is rendered but not in the catalog's {} page", page.as_str())),
                 Some(f) if f.kind.as_str() != kind => {
                     problems.push(format!("{name} is rendered as {kind}, catalogued as {}", f.kind.as_str()))
                 }
@@ -478,7 +436,7 @@ pub fn exposition_problems_on(service: Service, text: &str, features: &[&str], b
             }
         }
     }
-    for f in families {
+    for f in &families {
         let expected = match f.presence {
             Presence::Always => Some(true),
             Presence::Cgroup => None,

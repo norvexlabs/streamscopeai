@@ -7,7 +7,7 @@
   import type { BrowsePlane } from '#lib/browse/planes.js';
   import { formatClockTooltip } from '#lib/chartHelpers.js';
   import { failureLabel } from '#lib/failures.js';
-  import { formatCost, formatDuration, formatSpendList, formatTokens } from '#lib/formatters.js';
+  import { formatCost, formatDuration, formatNumber, formatSpendList, formatTokens } from '#lib/formatters.js';
   import { usePagination } from '#lib/hooks.svelte.js';
   import { COLUMNS, type ColumnId } from '#lib/activity/columns.js';
   import { kindOf } from '#lib/activity/kinds.js';
@@ -136,7 +136,7 @@
   const heading = $derived(
     conversing ? (nodes.get(sessionNode(session))?.label ?? m.activity_session_id({ id: session?.slice(0, 8) ?? '' })) : [current?.title, current?.what].filter(Boolean).join(' · '),
   );
-  const requests = $derived(totals.requests === 1 ? m.activity_requests_one() : m.activity_requests_many({ count: totals.requests.toLocaleString() }));
+  const requests = $derived(totals.requests === 1 ? m.activity_requests_one() : m.activity_requests_many({ count: formatNumber(totals.requests) }));
   const btn = 'rounded-lg border border-(--border) px-2 py-0.5 text-xs text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors';
   const chip = 'inline-flex max-w-96 items-center gap-1.5 rounded-full border border-(--accent) px-2 py-0.5';
 </script>
@@ -162,7 +162,7 @@
     <h2 class="text-sm font-semibold">{narrowed ? m.activity_data_selected() : m.activity_data_all()}</h2>
     <span class="text-(--text-secondary)">
       <span data-testid="activity-requests" data-count={totals.requests}>{requests}</span> ·
-      <span class={{ 'text-(--error)': totals.failed }}>{m.activity_failed_count({ count: totals.failed.toLocaleString() })}</span> ·
+      <span class={{ 'text-(--error)': totals.failed }}>{m.activity_failed_count({ count: formatNumber(totals.failed) })}</span> ·
       {m.activity_tokens_count({ count: formatTokens(totals.tokens) })}{totals.spend.length ? ` · ${formatSpendList(totals.spend)}` : ''}
     </span>
     {#each pickedNodes as n (n.id)}

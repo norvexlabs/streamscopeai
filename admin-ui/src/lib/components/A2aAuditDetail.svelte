@@ -13,7 +13,7 @@
   import type { components } from '#lib/generated/api-types.js';
   import { adminApi } from '#lib/api-client.js';
   import { portalApi } from '#lib/portal-client.js';
-  import { formatDuration, formatBytes, formatDateTime, formatTaskState } from '#lib/formatters.js';
+  import { formatDuration, formatBytes, formatNumber, formatDateTime, formatTaskState } from '#lib/formatters.js';
   import { page } from '$app/state';
   import { thref } from '#lib/tenant.js';
   import Badge from '#lib/components/Badge.svelte';
@@ -26,6 +26,7 @@
   import RawJsonBlock from '#lib/components/RawJsonBlock.svelte';
   import GuardrailBanner from '#lib/components/events/GuardrailBanner.svelte';
   import A2aCallEvent from '#lib/components/events/A2aCallEvent.svelte';
+  import { RULE_ACTIONS } from '#lib/toolRuleWords.js';
   import { m } from '#lib/paraglide/messages.js';
 
   type A2aAuditLogEntry = components['schemas']['A2aAuditLogEntry'];
@@ -204,9 +205,9 @@
     <div class="pt-2 border-t border-(--border) text-xs space-y-1">
       {#each policyFindings as p, i (i)}
         <div class="flex items-center gap-2">
-          <StatusPill tone={p.action === 'block' && !p.not_applied ? 'error' : 'warning'}>{p.action}</StatusPill>
+          <StatusPill tone={p.action === 'block' && !p.not_applied ? 'error' : 'warning'}>{RULE_ACTIONS[p.action as keyof typeof RULE_ACTIONS] ?? p.action}</StatusPill>
           {#if p.not_applied}<span class="text-[9px] uppercase font-semibold text-(--warning)">{m.conv_not_applied()}</span>{/if}
-          <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">{p.phase}</span>
+          <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">{p.phase === 'response' ? m.audit_detail_response() : m.audit_detail_request()}</span>
           {#if p.rule_id && selfScoped}
             <span class="font-mono text-[11px] text-(--text-primary)">{p.rule_id}</span>
           {:else if p.rule_id}
@@ -229,7 +230,7 @@
             {/each}
           </div>
         {:else if p.would_rewrite_omitted_bytes}
-          <div class="pl-2 text-[10px] text-(--warning)">{m.browse_detail_would_rewrite_omitted({ size: p.would_rewrite_omitted_bytes })}</div>
+          <div class="pl-2 text-[10px] text-(--warning)">{m.browse_detail_would_rewrite_omitted({ size: formatNumber(p.would_rewrite_omitted_bytes) })}</div>
         {/if}
       {/each}
     </div>
@@ -257,13 +258,15 @@
       <!-- The payloads verbatim, as they crossed the wire. -->
       <div class="space-y-2">
         {#if row.params}
+          <!-- i18n-ok: the JSON-RPC member -->
           <RawJsonBlock label="params" value={row.params} />
         {/if}
         {#if row.result}
+          <!-- i18n-ok: the JSON-RPC member -->
           <RawJsonBlock label="result" value={row.result} />
         {/if}
         {#if row.stream_events}
-          <RawJsonBlock label="stream events" value={row.stream_events} />
+          <RawJsonBlock label={m.raw_stream_events()} value={row.stream_events} />
         {/if}
       </div>
     {:else if callEvent}

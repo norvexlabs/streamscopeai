@@ -110,86 +110,88 @@ export const gatewayNav = [
 
 export type GatewayHref = (typeof gatewayNav)[number]['href'];
 
+// Each label is a getter: the tree is shared by every request of the server, so
+// its text is read when it is shown, in the language of that request.
 export const adminNav: NavCluster[] = [
 	{
 		// Platform-operator surface. Every item is superAdminOnly, so the whole
 		// cluster auto-hides for regular tenants — it is visible only inside the
 		// SYSTEM tenant.
 		kind: 'cluster',
-		label: 'Platform',
+		get label() { return m.nav_admin_platform(); },
 		items: [
-			{ kind: 'leaf', href: '/admin/overview', label: 'Overview', icon: 'home', superAdminOnly: true },
-			{ kind: 'leaf', href: '/admin/tenants', label: 'Tenants', icon: 'building', superAdminOnly: true },
-			{ kind: 'leaf', href: '/admin/edge', label: 'Edge Nodes', icon: 'edge', superAdminOnly: true },
-			{ kind: 'leaf', href: '/admin/appliance', label: 'Appliance', icon: 'cube', superAdminOnly: true, applianceOnly: true },
+			{ kind: 'leaf', href: '/admin/overview', get label() { return m.common_overview(); }, icon: 'home', superAdminOnly: true },
+			{ kind: 'leaf', href: '/admin/tenants', get label() { return m.nav_admin_tenants(); }, icon: 'building', superAdminOnly: true },
+			{ kind: 'leaf', href: '/admin/edge', get label() { return m.nav_admin_edge_nodes(); }, icon: 'edge', superAdminOnly: true },
+			{ kind: 'leaf', href: '/admin/appliance', get label() { return m.nav_admin_appliance(); }, icon: 'cube', superAdminOnly: true, applianceOnly: true },
 		],
 	},
 	{
 		kind: 'cluster',
-		label: 'Observability',
+		get label() { return m.nav_admin_observability(); },
 		items: [
 			{
 				kind: 'subtree',
 				href: '/dashboard',
-				label: 'Dashboard',
+				get label() { return m.nav_admin_dashboard(); },
 				icon: 'home',
 				hideForSystem: true,
 				children: [
-					{ kind: 'leaf', href: '/dashboard', label: 'Overview', icon: 'home' },
+					{ kind: 'leaf', href: '/dashboard', get label() { return m.common_overview(); }, icon: 'home' },
 					{ kind: 'leaf', href: '/dashboard/llm', label: 'LLM', icon: 'bars3' },
-					{ kind: 'leaf', href: '/dashboard/servers', label: 'Servers', icon: 'edge' },
-					{ kind: 'leaf', href: '/dashboard/media', label: 'Media', icon: 'image' },
+					{ kind: 'leaf', href: '/dashboard/servers', get label() { return m.common_servers(); }, icon: 'edge' },
+					{ kind: 'leaf', href: '/dashboard/media', get label() { return m.nav_admin_media(); }, icon: 'image' },
 					{ kind: 'leaf', href: '/dashboard/mcp', label: 'MCP', icon: 'bolt' },
-					{ kind: 'leaf', href: '/dashboard/web', label: 'Web', icon: 'globe' },
+					{ kind: 'leaf', href: '/dashboard/web', get label() { return m.common_web(); }, icon: 'globe' },
 					{ kind: 'leaf', href: '/dashboard/a2a', label: 'A2A', icon: 'users' },
-					{ kind: 'leaf', href: '/dashboard/users', label: 'Users', icon: 'users' },
-					{ kind: 'leaf', href: '/dashboard/tools', label: 'Tools', icon: 'settings' },
-					{ kind: 'leaf', href: '/dashboard/transforms', label: 'Transforms', icon: 'bolt' },
-					{ kind: 'leaf', href: '/dashboard/guardrail', label: 'Guardrail', icon: 'shield' },
-					{ kind: 'leaf', href: '/dashboard/experts', label: 'Experts', icon: 'lightbulb' },
-					{ kind: 'leaf', href: '/dashboard/proxy', label: 'Proxy', icon: 'arrowRight' },
+					{ kind: 'leaf', href: '/dashboard/users', get label() { return m.common_users(); }, icon: 'users' },
+					{ kind: 'leaf', href: '/dashboard/tools', get label() { return m.common_tools(); }, icon: 'settings' },
+					{ kind: 'leaf', href: '/dashboard/transforms', get label() { return m.common_transforms(); }, icon: 'bolt' },
+					{ kind: 'leaf', href: '/dashboard/guardrail', get label() { return m.common_guardrail(); }, icon: 'shield' },
+					{ kind: 'leaf', href: '/dashboard/experts', get label() { return m.common_experts(); }, icon: 'lightbulb' },
+					{ kind: 'leaf', href: '/dashboard/proxy', get label() { return m.nav_admin_proxy(); }, icon: 'arrowRight' },
 				],
 			},
-			{ kind: 'leaf', href: '/sessions', label: 'Sessions', icon: 'chat', hideForSystem: true },
-			{ kind: 'leaf', href: '/tool-calls', label: 'Tool Calls', icon: 'bag', hideForSystem: true },
-			{ kind: 'leaf', href: '/audit', label: 'Audit Log', icon: 'audit', hideForSystem: true },
+			{ kind: 'leaf', href: '/sessions', get label() { return m.common_sessions(); }, icon: 'chat', hideForSystem: true },
+			{ kind: 'leaf', href: '/tool-calls', get label() { return m.nav_admin_tool_calls(); }, icon: 'bag', hideForSystem: true },
+			{ kind: 'leaf', href: '/audit', get label() { return m.nav_admin_audit_log(); }, icon: 'audit', hideForSystem: true },
 		],
 	},
 	{
 		kind: 'cluster',
-		label: 'Governance',
+		get label() { return m.nav_admin_governance(); },
 		items: [
-			{ kind: 'leaf', href: '/workspaces', label: 'Workspaces', icon: 'building', hideForSystem: true },
+			{ kind: 'leaf', href: '/workspaces', get label() { return m.common_workspaces(); }, icon: 'building', hideForSystem: true },
 			// Keys stays visible in SYSTEM scope: that's where Operator (super-admin)
 			// automation keys are minted/revoked for system service accounts.
-			{ kind: 'leaf', href: '/users', label: 'Keys', icon: 'users' },
-			{ kind: 'leaf', href: '/policy', label: 'Tool Policy', icon: 'policy', hideForSystem: true },
-			{ kind: 'leaf', href: '/guardrail', label: 'Guardrail', icon: 'shield', hideForSystem: true },
-			{ kind: 'leaf', href: '/transforms', label: 'Transforms', icon: 'bolt', hideForSystem: true },
-			{ kind: 'leaf', href: '/experts', label: 'Experts', icon: 'lightbulb', hideForSystem: true },
-			{ kind: 'leaf', href: '/client-access', label: 'Portal & clients', icon: 'clipboardCheck', hideForSystem: true },
-			{ kind: 'leaf', href: '/skills', label: 'Skills & local MCP', icon: 'book', hideForSystem: true },
-			{ kind: 'leaf', href: '/access-requests', label: 'Access requests', icon: 'bell', hideForSystem: true },
-			{ kind: 'leaf', href: '/destinations', label: 'Destinations', icon: 'compass', hideForSystem: true },
-			{ kind: 'leaf', href: '/export', label: 'Session export', icon: 'externalLink', hideForSystem: true },
+			{ kind: 'leaf', href: '/users', get label() { return m.common_keys(); }, icon: 'users' },
+			{ kind: 'leaf', href: '/policy', get label() { return m.nav_admin_tool_policy(); }, icon: 'policy', hideForSystem: true },
+			{ kind: 'leaf', href: '/guardrail', get label() { return m.common_guardrail(); }, icon: 'shield', hideForSystem: true },
+			{ kind: 'leaf', href: '/transforms', get label() { return m.common_transforms(); }, icon: 'bolt', hideForSystem: true },
+			{ kind: 'leaf', href: '/experts', get label() { return m.common_experts(); }, icon: 'lightbulb', hideForSystem: true },
+			{ kind: 'leaf', href: '/client-access', get label() { return m.nav_admin_portal_clients(); }, icon: 'clipboardCheck', hideForSystem: true },
+			{ kind: 'leaf', href: '/skills', get label() { return m.nav_admin_skills_mcp(); }, icon: 'book', hideForSystem: true },
+			{ kind: 'leaf', href: '/access-requests', get label() { return m.nav_admin_access_requests(); }, icon: 'bell', hideForSystem: true },
+			{ kind: 'leaf', href: '/destinations', get label() { return m.nav_admin_destinations(); }, icon: 'compass', hideForSystem: true },
+			{ kind: 'leaf', href: '/export', get label() { return m.nav_admin_session_export(); }, icon: 'externalLink', hideForSystem: true },
 		],
 	},
 	{
 		kind: 'cluster',
-		label: 'Configuration',
+		get label() { return m.nav_admin_configuration(); },
 		items: [
-			{ kind: 'leaf', href: '/clients', label: 'Clients', icon: 'desktop', hideForSystem: true },
+			{ kind: 'leaf', href: '/clients', get label() { return m.nav_admin_clients(); }, icon: 'desktop', hideForSystem: true },
 			{
 				kind: 'subtree',
 				href: '/gateways',
-				label: 'Gateways',
+				get label() { return m.nav_admin_gateways(); },
 				icon: 'cube',
 				hideForSystem: true,
 				children: [...gatewayNav],
 			},
-			{ kind: 'leaf', href: '/auth', label: 'Auth', icon: 'lock' },
-			{ kind: 'leaf', href: '/admin-audit', label: 'Audit', icon: 'audit' },
-			{ kind: 'leaf', href: '/settings', label: 'Settings', icon: 'cog' },
+			{ kind: 'leaf', href: '/auth', get label() { return m.nav_admin_auth(); }, icon: 'lock' },
+			{ kind: 'leaf', href: '/admin-audit', get label() { return m.nav_admin_admin_audit(); }, icon: 'audit' },
+			{ kind: 'leaf', href: '/settings', get label() { return m.common_settings(); }, icon: 'cog' },
 		],
 	},
 ];
@@ -294,7 +296,10 @@ const ID_SEGMENT = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 function tailLabel(tail: string[], isRow: (segment: string, index: number) => boolean): string {
 	const named = tail.filter((s, i) => !isRow(s, i));
 	const last = named[named.length - 1];
-	if (!last) return 'Details';
+	if (!last) return m.nav_admin_details();
+	if (last === 'profiles') return m.common_profiles();
+	if (last === 'servers') return m.common_servers();
+	if (last === 'activity') return m.nav_portal_cluster_activity();
 	const words = last.replace(/[-_]+/g, ' ');
 	return words.charAt(0).toUpperCase() + words.slice(1);
 }
@@ -308,7 +313,7 @@ function tailLabel(tail: string[], isRow: (segment: string, index: number) => bo
  *  a segment its `[param]` names is a row, whatever it looks like (a slug
  *  included). Without it, a UUID or a number is taken for a row. */
 export function breadcrumbFor(nav: NavCluster[], pathname: string, routeId?: string | null): Crumb[] {
-	if (pathname === '/') return [{ label: 'Dashboard', href: '/dashboard' }];
+	if (pathname === '/') return [{ get label() { return m.nav_admin_dashboard(); }, href: '/dashboard' }];
 	// A `(group)` segment never reaches the URL; a rest or optional parameter
 	// spans a variable number of segments, so such a route cannot be aligned
 	// segment by segment and the id check stands in for it.

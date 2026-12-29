@@ -7,6 +7,7 @@
     color = 'var(--accent)',
     label,
     track = 'var(--bg-primary)',
+    thin = false,
     ...rest
   }: {
     /** How full, 0–100; past either end it stops at it. */
@@ -14,6 +15,8 @@
     color?: string;
     label?: string;
     track?: string;
+    /** Half the height, under a line of a list. */
+    thin?: boolean;
     [key: `data-${string}`]: unknown;
   } = $props();
 
@@ -21,7 +24,7 @@
 </script>
 
 <div
-  class="w-full h-1.5 rounded-full overflow-hidden"
+  class="w-full {thin ? 'h-0.75' : 'h-1.5'} rounded-full overflow-hidden"
   style="background: {track}"
   role={label ? 'meter' : 'presentation'}
   aria-label={label}

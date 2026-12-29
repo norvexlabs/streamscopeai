@@ -31,41 +31,6 @@ groups:
           sum by (job) (rate(streamscope_proxy_request_outcomes_total{origin="gateway",class="5xx"}[3d]))
           /
           sum by (job) (rate(streamscope_proxy_request_outcomes_total[3d]))
-      - record: "streamscope:gateway_overhead_slow:ratio_rate5m"
-        expr: |-
-          1 - (
-            sum by (job) (rate(streamscope_proxy_overhead_seconds_bucket{le="0.065536"}[5m]))
-            /
-            sum by (job) (rate(streamscope_proxy_overhead_seconds_count[5m]))
-          )
-      - record: "streamscope:gateway_overhead_slow:ratio_rate30m"
-        expr: |-
-          1 - (
-            sum by (job) (rate(streamscope_proxy_overhead_seconds_bucket{le="0.065536"}[30m]))
-            /
-            sum by (job) (rate(streamscope_proxy_overhead_seconds_count[30m]))
-          )
-      - record: "streamscope:gateway_overhead_slow:ratio_rate1h"
-        expr: |-
-          1 - (
-            sum by (job) (rate(streamscope_proxy_overhead_seconds_bucket{le="0.065536"}[1h]))
-            /
-            sum by (job) (rate(streamscope_proxy_overhead_seconds_count[1h]))
-          )
-      - record: "streamscope:gateway_overhead_slow:ratio_rate6h"
-        expr: |-
-          1 - (
-            sum by (job) (rate(streamscope_proxy_overhead_seconds_bucket{le="0.065536"}[6h]))
-            /
-            sum by (job) (rate(streamscope_proxy_overhead_seconds_count[6h]))
-          )
-      - record: "streamscope:gateway_overhead_slow:ratio_rate3d"
-        expr: |-
-          1 - (
-            sum by (job) (rate(streamscope_proxy_overhead_seconds_bucket{le="0.065536"}[3d]))
-            /
-            sum by (job) (rate(streamscope_proxy_overhead_seconds_count[3d]))
-          )
   - name: "streamscope-slo"
     rules:
       - alert: "StreamscopeGatewayAvailabilityBurnFast"
@@ -73,79 +38,49 @@ groups:
           streamscope:gateway_availability_errors:ratio_rate1h > (14.4 * 0.001)
           and
           streamscope:gateway_availability_errors:ratio_rate5m > (14.4 * 0.001)
+          and
+          sum by (job) (increase(streamscope_proxy_request_outcomes_total{origin="gateway",class="5xx"}[1h])) >= 5
         for: "2m"
         labels:
           severity: "critical"
           slo: "gateway-availability"
         annotations:
-          summary: "Gateway availability error budget burning at 14.4x the sustainable rate"
-          description: "Over the last 1h and 5m, {{ $labels.job }} spent its availability error budget at 14.4 times the rate the objective allows ({{ $value | humanizePercentage }} of requests over the last 1h against a budget of 0.10%)."
+          summary: "The gateway fails {{ $value | humanizePercentage }} of its requests"
+          description: "Over the last 1h and the last 5m, {{ $labels.job }} itself failed requests at 14.4 times the rate the objective allows (0.1% of the requests). Provider errors and refusals by policy are not counted."
+          panel: "Gateway errors, 1 h"
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayavailabilityburn"
       - alert: "StreamscopeGatewayAvailabilityBurnMedium"
         expr: |-
           streamscope:gateway_availability_errors:ratio_rate6h > (6 * 0.001)
           and
           streamscope:gateway_availability_errors:ratio_rate30m > (6 * 0.001)
+          and
+          sum by (job) (increase(streamscope_proxy_request_outcomes_total{origin="gateway",class="5xx"}[6h])) >= 10
         for: "15m"
         labels:
           severity: "critical"
           slo: "gateway-availability"
         annotations:
-          summary: "Gateway availability error budget burning at 6x the sustainable rate"
-          description: "Over the last 6h and 30m, {{ $labels.job }} spent its availability error budget at 6 times the rate the objective allows ({{ $value | humanizePercentage }} of requests over the last 6h against a budget of 0.10%)."
+          summary: "The gateway fails {{ $value | humanizePercentage }} of its requests"
+          description: "Over the last 6h and the last 30m, {{ $labels.job }} itself failed requests at 6 times the rate the objective allows (0.1% of the requests). Provider errors and refusals by policy are not counted."
+          panel: "Gateway errors, 1 h"
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayavailabilityburn"
       - alert: "StreamscopeGatewayAvailabilityBurnSlow"
         expr: |-
           streamscope:gateway_availability_errors:ratio_rate3d > (0.001)
           and
           streamscope:gateway_availability_errors:ratio_rate6h > (0.001)
+          and
+          sum by (job) (increase(streamscope_proxy_request_outcomes_total{origin="gateway",class="5xx"}[3d])) >= 10
         for: "1h"
         labels:
           severity: "warning"
           slo: "gateway-availability"
         annotations:
-          summary: "Gateway availability error budget burning at 1x the sustainable rate"
-          description: "Over the last 3d and 6h, {{ $labels.job }} spent its availability error budget at 1 times the rate the objective allows ({{ $value | humanizePercentage }} of requests over the last 3d against a budget of 0.10%)."
+          summary: "The gateway fails {{ $value | humanizePercentage }} of its requests"
+          description: "Over the last 3d and the last 6h, {{ $labels.job }} itself failed requests at 1 times the rate the objective allows (0.1% of the requests). Provider errors and refusals by policy are not counted."
+          panel: "Gateway errors, 1 h"
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayavailabilityburn"
-      - alert: "StreamscopeGatewayOverheadBurnFast"
-        expr: |-
-          streamscope:gateway_overhead_slow:ratio_rate1h > (14.4 * 0.01)
-          and
-          streamscope:gateway_overhead_slow:ratio_rate5m > (14.4 * 0.01)
-        for: "2m"
-        labels:
-          severity: "critical"
-          slo: "gateway-overhead"
-        annotations:
-          summary: "Gateway overhead error budget burning at 14.4x the sustainable rate"
-          description: "Over the last 1h and 5m, {{ $labels.job }} spent its overhead error budget at 14.4 times the rate the objective allows ({{ $value | humanizePercentage }} of requests over the last 1h against a budget of 1.00%)."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayoverheadburn"
-      - alert: "StreamscopeGatewayOverheadBurnMedium"
-        expr: |-
-          streamscope:gateway_overhead_slow:ratio_rate6h > (6 * 0.01)
-          and
-          streamscope:gateway_overhead_slow:ratio_rate30m > (6 * 0.01)
-        for: "15m"
-        labels:
-          severity: "critical"
-          slo: "gateway-overhead"
-        annotations:
-          summary: "Gateway overhead error budget burning at 6x the sustainable rate"
-          description: "Over the last 6h and 30m, {{ $labels.job }} spent its overhead error budget at 6 times the rate the objective allows ({{ $value | humanizePercentage }} of requests over the last 6h against a budget of 1.00%)."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayoverheadburn"
-      - alert: "StreamscopeGatewayOverheadBurnSlow"
-        expr: |-
-          streamscope:gateway_overhead_slow:ratio_rate3d > (0.01)
-          and
-          streamscope:gateway_overhead_slow:ratio_rate6h > (0.01)
-        for: "1h"
-        labels:
-          severity: "warning"
-          slo: "gateway-overhead"
-        annotations:
-          summary: "Gateway overhead error budget burning at 1x the sustainable rate"
-          description: "Over the last 3d and 6h, {{ $labels.job }} spent its overhead error budget at 1 times the rate the objective allows ({{ $value | humanizePercentage }} of requests over the last 3d against a budget of 1.00%)."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayoverheadburn"
   - name: "streamscope-gateway"
     rules:
       - alert: "StreamscopeGatewayMetricsAbsent"
@@ -156,27 +91,96 @@ groups:
         annotations:
           summary: "No gateway is reporting metrics"
           description: "Prometheus has scraped no gateway for 10 minutes: every gateway is down, or none is scraped."
+          panel: "Gateways"
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopemetricsabsent"
-      - alert: "StreamscopeAuditRecordsLost"
+      - alert: "StreamscopeGatewayOverheadSlow"
         expr: |-
-          increase(streamscope_proxy_outbox_evicted_records_total[10m])
-          + increase(streamscope_proxy_audit_dropped_records_total[10m])
-          > 0
+          1 - (
+            sum by (job) (rate(streamscope_proxy_overhead_seconds_bucket{le="0.065536"}[1h]))
+            /
+            sum by (job) (rate(streamscope_proxy_overhead_seconds_count[1h]))
+          ) > 0.01
+          and
+          sum by (job) (increase(streamscope_proxy_overhead_seconds_count[1h]))
+          - sum by (job) (increase(streamscope_proxy_overhead_seconds_bucket{le="0.065536"}[1h])) >= 5
+        for: "15m"
         labels:
-          severity: "critical"
+          severity: "warning"
         annotations:
-          summary: "Audit records lost on {{ $labels.instance }}"
-          description: "{{ $value | humanize }} audit records will never reach the control plane: evicted at the gateway's audit buffer ceiling, or dropped with AUDIT_FAIL_MODE=open."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditrecordslost"
-      - alert: "StreamscopeAuditOutboxNearCeiling"
-        expr: "streamscope_proxy_outbox_bytes / (streamscope_proxy_outbox_max_bytes > 0) > 0.8"
+          summary: "{{ $value | humanizePercentage }} of the requests are slowed by the gateway"
+          description: "In the last hour, more than 1% of the requests spent over 65 ms in {{ $labels.job }} itself. The provider's time is not counted."
+          panel: "Slowed by the gateway"
+          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayoverheadslow"
+      - alert: "StreamscopeProviderFailing"
+        expr: |-
+          sum by (job, gen_ai_provider_name) (rate(gen_ai_client_inference_duration_seconds_count{error_type=~"401|402|403|408|429|500|502|503|504|529|timeout|connection_error|_OTHER"}[10m]) or rate(gen_ai_client_embeddings_duration_seconds_count{error_type=~"401|402|403|408|429|500|502|503|504|529|timeout|connection_error|_OTHER"}[10m]))
+          /
+          sum by (job, gen_ai_provider_name) (rate(gen_ai_client_inference_duration_seconds_count[10m]) or rate(gen_ai_client_embeddings_duration_seconds_count[10m]))
+          > 0.1
+          and
+          10 * 60 * sum by (job, gen_ai_provider_name) (rate(gen_ai_client_inference_duration_seconds_count{error_type=~"401|402|403|408|429|500|502|503|504|529|timeout|connection_error|_OTHER"}[10m]) or rate(gen_ai_client_embeddings_duration_seconds_count{error_type=~"401|402|403|408|429|500|502|503|504|529|timeout|connection_error|_OTHER"}[10m])) >= 5
+        for: "5m"
+        labels:
+          severity: "warning"
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of the calls to {{ $labels.gen_ai_provider_name }} fail"
+          description: "More than 10% of the calls to this provider failed in 10 minutes: errors of the provider, no answer in time, or a refusal of your account (key, quota, payment). Requests with a fallback may still succeed."
+          panel: "Failed calls by provider"
+          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeproviderfailing"
+      - alert: "StreamscopeUpstreamBreakersOpen"
+        expr: "sum by (job, instance, gen_ai_provider_name) (streamscope_proxy_upstream_breakers{state=\"open\"}) > 0"
+        for: "5m"
+        labels:
+          severity: "warning"
+        annotations:
+          summary: "{{ $value }} {{ $labels.gen_ai_provider_name }} server(s) out of rotation on {{ $labels.instance }}"
+          description: "The gateway stopped sending requests to these servers because they do not answer. It tries them again by itself."
+          panel: "Failed calls by provider"
+          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeupstreambreakersopen"
+      - alert: "StreamscopeCapacityShort"
+        expr: |-
+          (
+          (sum by (job) (rate(streamscope_proxy_request_outcomes_total{surface=~"llm|media",reason=~"shed|queue_timeout|gateway_saturated"}[10m]))
+          /
+          sum by (job) (rate(streamscope_proxy_request_outcomes_total{surface=~"llm|media"}[10m]))) > 0.05
+          and
+          sum by (job) (increase(streamscope_proxy_request_outcomes_total{surface=~"llm|media",reason=~"shed|queue_timeout|gateway_saturated"}[10m])) >= 5
+          )
+          or
+          (
+          histogram_quantile(0.95, sum by (job, le) (
+            rate(streamscope_proxy_dispatch_wait_seconds_bucket{outcome="dispatched"}[10m])
+          )) > 30
+          and
+          sum by (job) (increase(streamscope_proxy_dispatch_wait_seconds_count{outcome="dispatched"}[10m]))
+          - sum by (job) (increase(streamscope_proxy_dispatch_wait_seconds_bucket{outcome="dispatched",le="30"}[10m])) >= 5
+          )
         for: "10m"
         labels:
           severity: "warning"
         annotations:
-          summary: "Audit buffer on {{ $labels.instance }} is {{ $value | humanizePercentage }} full"
-          description: "The gateway's audit buffer is near its ceiling (EDGE_OUTBOX_MAX_MB); past it the oldest records are evicted and lost."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditoutboxnearceiling"
+          summary: "Not enough capacity for the model requests of {{ $labels.job }}"
+          description: "For 10 minutes, more than 5% of the model requests were refused because every server was busy or the gateway was full, or the slowest 5 % waited more than 30 seconds for a free one."
+          panel: "Refused, no capacity"
+          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopecapacityshort"
+      - alert: "StreamscopeLimitReached"
+        expr: "sum by (job, instance, limit) (increase(streamscope_proxy_limit_reached_total[15m])) > 5"
+        labels:
+          severity: "warning"
+        annotations:
+          summary: "Limit {{ $labels.limit }} reached {{ $value | humanize }} times on {{ $labels.instance }}"
+          description: "In the last 15 minutes the gateway met this limit again and again. It protects the gateway's memory: requests or tool calls were refused, or run slower."
+          panel: "Limits reached"
+          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopelimitreached"
+      - alert: "StreamscopeAuditRecordsLost"
+        expr: "sum by (job, instance, cause) (increase(streamscope_proxy_audit_records_lost_total[10m])) > 0"
+        labels:
+          severity: "critical"
+        annotations:
+          summary: "Audit records lost on {{ $labels.instance }}"
+          description: "{{ $value | humanize }} audit records will never reach the control plane. Cause buffer_full: the gateway's audit buffer is full. Cause queue_full: AUDIT_FAIL_MODE=open let requests pass with no record."
+          panel: "Audit records lost"
+          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditrecordslost"
       - alert: "StreamscopeAuditOutboxFull"
         expr: "streamscope_proxy_outbox_bytes / (streamscope_proxy_outbox_max_bytes > 0) > 0.95"
         for: "5m"
@@ -184,151 +188,58 @@ groups:
           severity: "critical"
         annotations:
           summary: "Audit buffer on {{ $labels.instance }} is {{ $value | humanizePercentage }} full"
-          description: "The gateway's audit buffer is at its ceiling: the oldest records are about to be evicted."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditoutboxnearceiling"
-      - alert: "StreamscopeAuditOutboxNotDraining"
-        expr: |-
-          min_over_time(streamscope_proxy_pending_audit_records[15m]) > 0
-          and
-          increase(streamscope_proxy_outbox_shipped_records_total[15m]) == 0
+          description: "The gateway's audit buffer (EDGE_OUTBOX_MAX_MB) is almost full. When it is full, the oldest records are lost."
+          panel: "Audit buffer used"
+          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditoutboxfull"
+      - alert: "StreamscopeAuditDeliveryLate"
+        expr: "streamscope_proxy_outbox_oldest_record_age_seconds > 900"
         for: "5m"
         labels:
           severity: "warning"
         annotations:
-          summary: "Audit records on {{ $labels.instance }} have not been delivered for 20 minutes"
-          description: "Audit records have waited in the gateway's buffer for 20 minutes while the control plane answered for none: the gateway cannot reach the admin API, or every share is refused."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditoutboxnotdraining"
+          summary: "Audit records on {{ $labels.instance }} are {{ $value | humanizeDuration }} late"
+          description: "The gateway holds audit records it cannot hand to the control plane: it does not reach the admin API, or the admin API refuses them. Nothing is lost until the audit buffer is full."
+          panel: "Audit delay"
+          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditdeliverylate"
       - alert: "StreamscopeConfigSyncStale"
-        expr: "time() - streamscope_proxy_config_synced_timestamp_seconds > 300"
+        expr: |-
+          time() - (
+            streamscope_proxy_config_synced_timestamp_seconds > 0
+            or on (job, instance) (process_start_time_seconds and on (job, instance) streamscope_proxy_config_synced_timestamp_seconds)
+          ) > 300
         for: "5m"
         labels:
           severity: "critical"
         annotations:
           summary: "Gateway {{ $labels.instance }} has not held current configuration for {{ $value | humanizeDuration }}"
-          description: "For over 5 minutes (or since it started) the gateway has not been told it holds everything the control plane has for it: revoked keys and removed providers may still be served."
+          description: "For over 5 minutes the gateway has not been told it holds everything the control plane has for it: revoked keys and removed providers may still be served."
+          panel: "Configuration age"
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeconfigsyncstale"
       - alert: "StreamscopeConfigRefused"
-        expr: "increase(streamscope_proxy_config_refused_bodies_total[15m]) > 0"
+        expr: "sum by (job, instance) (increase(streamscope_proxy_config_refused_bodies_total[15m])) > 0"
         labels:
           severity: "warning"
         annotations:
           summary: "Gateway {{ $labels.instance }} refused configuration it could not read"
-          description: "{{ $value | humanize }} configuration bodies from the control plane did not parse on this gateway in 15 minutes: the configuration they carry is not applied here."
+          description: "{{ $value | humanize }} parts of the configuration could not be read by this gateway in 15 minutes, and are not applied there."
+          panel: "Configuration age"
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeconfigrefused"
-      - alert: "StreamscopeConfigRestartPending"
-        expr: "max by (job, instance) (streamscope_proxy_config_restart_pending) == 1"
-        for: "1h"
-        labels:
-          severity: "warning"
-        annotations:
-          summary: "Gateway {{ $labels.instance }} has settings waiting for a restart"
-          description: "Central settings changed since this gateway started take effect only when it restarts."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeconfigrestartpending"
-      - alert: "StreamscopeUpstreamBreakersOpen"
-        expr: "max by (job, instance) (streamscope_proxy_upstream_breakers{state=\"open\"}) > 0"
-        for: "5m"
-        labels:
-          severity: "warning"
-        annotations:
-          summary: "{{ $value }} upstream target(s) out of rotation on {{ $labels.instance }}"
-          description: "The gateway has taken upstream targets out of rotation after repeated failures: a provider, server or engine is down."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeupstreambreakersopen"
-      - alert: "StreamscopeDispatchRefusalsRising"
-        expr: |-
-          sum by (job, instance) (rate(streamscope_proxy_dispatch_refused_total{reason!="shutting_down"}[5m]))
-          /
-          sum by (job, instance) (rate(streamscope_proxy_requests_total{surface=~"llm|media"}[5m]))
-          > 0.05
-        for: "10m"
-        labels:
-          severity: "warning"
-        annotations:
-          summary: "{{ $value | humanizePercentage }} of requests on {{ $labels.instance }} refused for capacity"
-          description: "The dispatch gate is shedding, timing out or refusing requests because every endpoint that could serve them is busy."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopedispatchrefusalsrising"
-      - alert: "StreamscopeDispatchWaitHigh"
-        expr: |-
-          histogram_quantile(0.95, sum by (job, instance, le) (
-            rate(streamscope_proxy_dispatch_wait_seconds_bucket{outcome="dispatched"}[10m])
-          )) > 30
-        for: "15m"
-        labels:
-          severity: "warning"
-        annotations:
-          summary: "Requests on {{ $labels.instance }} wait {{ $value | humanizeDuration }} for capacity (p95)"
-          description: "The slowest 5 % of the requests the dispatch gate sent upstream waited more than 30 seconds for a free slot, for 15 minutes: the capacity in front of the models is the bottleneck."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopedispatchwaithigh"
       - alert: "StreamscopeGuardrailScansUnread"
         expr: |-
-          sum by (job, instance) (rate(streamscope_proxy_guardrail_scan_seconds_count{outcome="unread"}[5m]))
+          sum by (job) (rate(streamscope_proxy_guardrail_scan_seconds_count{outcome="unread"}[5m]))
           /
-          sum by (job, instance) (rate(streamscope_proxy_guardrail_scan_seconds_count[5m]))
+          sum by (job) (rate(streamscope_proxy_guardrail_scan_seconds_count[5m]))
           > 0.1
+          and
+          sum by (job) (increase(streamscope_proxy_guardrail_scan_seconds_count{outcome="unread"}[10m])) >= 5
         for: "10m"
         labels:
           severity: "warning"
         annotations:
-          summary: "{{ $value | humanizePercentage }} of guardrail checks on {{ $labels.instance }} not completed"
-          description: "The prompt-injection classifier fails or does not answer in time: messages go to the model unchecked, or are withheld where a guardrail profile says so."
+          summary: "{{ $value | humanizePercentage }} of the guardrail checks get no answer"
+          description: "A detector fails or does not answer in time: messages go to the model unchecked, or are withheld where a guardrail profile says so."
+          panel: "Guardrail checks with no answer"
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeguardrailscansunread"
-      - alert: "StreamscopeEngineQuiet"
-        expr: "max by (job, instance) (streamscope_proxy_engine_quiet_endpoints) > 0"
-        for: "10m"
-        labels:
-          severity: "warning"
-        annotations:
-          summary: "{{ $value }} inference endpoint(s) quiet on {{ $labels.instance }}"
-          description: "The gateway reads no fresh load from these engines, so their waiting-queue bound is not applied."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeenginequiet"
-      - alert: "StreamscopeMcpSessionCapDrops"
-        expr: "sum by (job, instance, map) (increase(streamscope_proxy_mcp_session_cap_drops_total[15m])) > 0"
-        labels:
-          severity: "warning"
-        annotations:
-          summary: "MCP {{ $labels.map }} map full on {{ $labels.instance }}"
-          description: "{{ $value | humanize }} entries were refused at the map's limit in 15 minutes (MCP_SESSION_MAX_ENTRIES): calls still succeed, some slower."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopemcpsessioncapdrops"
-      - alert: "StreamscopeRequestMemoryRefusals"
-        expr: "sum by (job, instance, reason) (increase(streamscope_proxy_request_memory_refusals_total[15m])) > 5"
-        labels:
-          severity: "warning"
-        annotations:
-          summary: "Requests refused for memory on {{ $labels.instance }} ({{ $labels.reason }})"
-          description: "{{ $value | humanize }} requests were refused in 15 minutes because the request memory budget was busy (429) or smaller than the body (413)."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscoperequestmemoryrefusals"
-      - alert: "StreamscopeWebFetchMemoryRefusals"
-        expr: "sum by (job, instance, reason) (increase(streamscope_proxy_web_fetch_memory_refusals_total[15m])) > 5"
-        labels:
-          severity: "warning"
-        annotations:
-          summary: "Web fetches refused for memory on {{ $labels.instance }} ({{ $labels.reason }})"
-          description: "{{ $value | humanize }} web fetches were refused in 15 minutes because the fetch memory budget (WEB_FETCH_MEMORY_MIB) was busy or too small for the page."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopewebfetchmemoryrefusals"
-      - alert: "StreamscopeProgramsRefused"
-        expr: "sum by (job, instance, result) (increase(streamscope_proxy_mcp_programs_total{result=~\"busy|memory\"}[15m])) > 5"
-        labels:
-          severity: "warning"
-        annotations:
-          summary: "Models' programs refused or stopped on {{ $labels.instance }} ({{ $labels.result }})"
-          description: "{{ $value | humanize }} programs of models were refused (busy) or stopped (memory) in 15 minutes: the gateway or one person had as many as they can, or held all the memory programs may."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeprogramsrefused"
-      - alert: "StreamscopeVendorChannelUnmatched"
-        expr: "sum by (job, instance, channel) (increase(streamscope_proxy_vendor_channel_requests_total{outcome=\"unmatched\"}[15m])) > 0"
-        labels:
-          severity: "warning"
-        annotations:
-          summary: "Unlisted {{ $labels.channel }} vendor calls on {{ $labels.instance }}"
-          description: "{{ $value | humanize }} calls on the {{ $labels.channel }} vendor side channel named a path the gateway does not list, in 15 minutes: a client release calls its vendor for something new. They were refused (403)."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopevendorchannelunmatched"
-      - alert: "StreamscopeGatewayMemoryNearLimit"
-        expr: "streamscope_proxy_memory_working_set_bytes / streamscope_proxy_memory_limit_bytes > 0.9"
-        for: "10m"
-        labels:
-          severity: "warning"
-        annotations:
-          summary: "Gateway {{ $labels.instance }} uses {{ $value | humanizePercentage }} of its memory limit"
-          description: "The gateway's working set is near its container limit; past it the container is killed."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopememorynearlimit"
   - name: "streamscope-control-plane"
     rules:
       - alert: "StreamscopeAdminMetricsAbsent"
@@ -339,6 +250,7 @@ groups:
         annotations:
           summary: "No admin API is reporting metrics"
           description: "Prometheus has scraped no admin API for 10 minutes: every replica is down, or none is scraped."
+          panel: "Control plane"
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopemetricsabsent"
       - alert: "StreamscopeAdminDegraded"
         expr: "max by (job, instance) (streamscope_admin_degraded) == 1"
@@ -346,21 +258,25 @@ groups:
         labels:
           severity: "critical"
         annotations:
-          summary: "Admin API {{ $labels.instance }} booted degraded"
+          summary: "Admin API {{ $labels.instance }} started degraded"
           description: "A start-up step failed (a migration, most often): the replica answers every request 503 MIGRATION_FAILED."
+          panel: "Control plane"
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeadmindegraded"
       - alert: "StreamscopeAdminServerErrors"
         expr: |-
-          sum by (job, instance) (rate(streamscope_admin_http_responses_total{class="5xx"}[5m]))
+          sum by (job) (rate(streamscope_admin_http_responses_total{class="5xx"}[5m]))
           /
-          sum by (job, instance) (rate(streamscope_admin_http_responses_total[5m]))
+          sum by (job) (rate(streamscope_admin_http_responses_total[5m]))
           > 0.05
+          and
+          sum by (job) (increase(streamscope_admin_http_responses_total{class="5xx"}[10m])) >= 5
         for: "10m"
         labels:
           severity: "warning"
         annotations:
-          summary: "{{ $value | humanizePercentage }} of admin API responses on {{ $labels.instance }} are server errors"
-          description: "The admin API answers more than 5 % of its requests with a 5xx."
+          summary: "{{ $value | humanizePercentage }} of the admin API's answers are server errors"
+          description: "The admin API answers more than 5% of its requests with a 5xx."
+          panel: "Responses by class"
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeadminservererrors"
       - alert: "StreamscopeSignInFailuresHigh"
         expr: "sum by (job) (rate(streamscope_admin_auth_attempts_total{result=~\"refused|rate_limited\"}[5m])) > 1"
@@ -369,7 +285,8 @@ groups:
           severity: "warning"
         annotations:
           summary: "{{ $value | humanize }} refused sign-in attempts per second"
-          description: "More than one sign-in attempt a second has been refused or rate-limited for 10 minutes: a credential-guessing run, or a client retrying a revoked credential."
+          description: "More than one sign-in attempt a second has been refused or rate-limited for 10 minutes: someone guesses credentials, or a client repeats a revoked one."
+          panel: "Sign-ins that did not succeed"
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopesigninfailureshigh"
       - alert: "StreamscopeSignInErrors"
         expr: "sum by (job, method) (increase(streamscope_admin_auth_attempts_total{result=\"error\"}[10m])) > 0"
@@ -378,104 +295,97 @@ groups:
         annotations:
           summary: "Sign-in ({{ $labels.method }}) could not be checked"
           description: "{{ $value | humanize }} sign-in attempts in 10 minutes failed because the server could not check them: the database or the identity provider did not answer."
+          panel: "Sign-ins that did not succeed"
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopesigninerrors"
       - alert: "StreamscopeDbPoolAcquireTimeouts"
         expr: "sum by (job, instance, pool) (increase(streamscope_admin_db_pool_acquire_timeouts_total[10m])) > 0"
         labels:
           severity: "warning"
         annotations:
-          summary: "Database connection waits timing out on {{ $labels.instance }} ({{ $labels.pool }} pool)"
-          description: "{{ $value | humanize }} requests gave up waiting for a database connection in 10 minutes: every connection was busy, or the database was unreachable."
+          summary: "No free database connection on {{ $labels.instance }} ({{ $labels.pool }} pool)"
+          description: "{{ $value | humanize }} requests gave up waiting for a database connection in 10 minutes: every connection was busy, or the database did not answer."
+          panel: "Database waits failed"
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopedbpoolacquiretimeouts"
-      - alert: "StreamscopeDbPoolExhausted"
+      - alert: "StreamscopeAuditRowsRefused"
         expr: |-
-          streamscope_admin_db_pool_connections - streamscope_admin_db_pool_idle_connections
-          >= streamscope_admin_db_pool_max_connections
-        for: "10m"
+          sum by (job, instance) (
+            increase(streamscope_admin_audit_rows_lost_total[15m])
+            or increase(streamscope_admin_edge_ingest_shares_total{outcome="rejected"}[15m])
+          ) > 0
         labels:
           severity: "warning"
         annotations:
-          summary: "Database pool on {{ $labels.instance }} fully checked out"
-          description: "Every connection of the admin API's pool has been in use for 10 minutes."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopedbpoolacquiretimeouts"
-      - alert: "StreamscopeAuditRowsLost"
-        expr: "sum by (job, instance, trail) (increase(streamscope_admin_audit_rows_lost_total[10m])) > 0"
-        labels:
-          severity: "warning"
-        annotations:
-          summary: "Audit rows lost on {{ $labels.instance }} ({{ $labels.trail }} trail)"
-          description: "{{ $value | humanize }} changes or sign-in attempts of the last 10 minutes are missing from this audit trail: the database refused their rows, or did not take them for a minute."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditrowslost"
-      - alert: "StreamscopeEdgeIngestRejected"
-        expr: "sum by (job, instance) (increase(streamscope_admin_edge_ingest_shares_total{outcome=\"rejected\"}[15m])) > 0"
-        labels:
-          severity: "warning"
-        annotations:
-          summary: "Audit shares refused by {{ $labels.instance }}"
-          description: "{{ $value | humanize }} audit shares from the gateways were refused in 15 minutes; the console's notifications name what was refused."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeedgeingestrejected"
-      - alert: "StreamscopeGatewaysNotSynced"
+          summary: "Audit rows refused on {{ $labels.instance }}"
+          description: "In 15 minutes, audit rows did not reach the database: a change or a sign-in in the console whose row was refused, or a gateway's records that were refused. The console's notifications and the admin API's log name them."
+          panel: "Audit records lost"
+          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditrowsrefused"
+      - alert: "StreamscopeWorkerFailing"
         expr: |-
-          max by (job) (streamscope_admin_edge_instances{state="synced"})
-          < max by (job) (streamscope_admin_edge_instances{state="live"})
-        for: "10m"
+          time() - max by (job, worker) (streamscope_admin_worker_last_success_timestamp_seconds)
+          > 3 * max by (job, worker) (streamscope_admin_worker_interval_seconds)
+        for: "5m"
         labels:
           severity: "warning"
         annotations:
-          summary: "Live gateways not holding the current configuration"
-          description: "Fewer gateway replicas hold the current configuration than are live, for 10 minutes."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewaysnotsynced"
-      - alert: "StreamscopeWorkerStalled"
-        expr: |-
-          time() - max by (job, lock) (streamscope_admin_leader_last_release_timestamp_seconds)
-          > on (job, lock) 3 * max by (job, lock) (streamscope_admin_worker_interval_seconds)
-          and on (job, lock) (
-            3 * max by (job, lock) (streamscope_admin_worker_interval_seconds)
-            < on (job) group_left () max by (job) (time() - process_start_time_seconds)
-          )
-        labels:
-          severity: "warning"
-        annotations:
-          summary: "Background worker {{ $labels.lock }} has not completed a run for {{ $value | humanizeDuration }}"
-          description: "No admin API replica has released the {{ $labels.lock }} lock after a run for 3 times the wait its loop chose: the worker is stuck or not running."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeworkerstalled"
+          summary: "Background job {{ $labels.worker }} has not succeeded for {{ $value | humanizeDuration }}"
+          description: "No admin API replica has completed this job for 3 times its own interval: it fails each time, or does not run."
+          panel: "Time since each job last succeeded"
+          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeworkerfailing"
       - alert: "StreamscopeAgentCallsFailing"
         expr: |-
           sum by (job) (increase(streamscope_admin_agent_calls_total{result=~"failed|model_unavailable"}[1h]))
           /
           sum by (job) (increase(streamscope_admin_agent_calls_total[1h]))
           > 0.5
+          and
+          sum by (job) (increase(streamscope_admin_agent_calls_total{result=~"failed|model_unavailable"}[1h])) >= 5
         for: "15m"
         labels:
           severity: "warning"
         annotations:
-          summary: "{{ $value | humanizePercentage }} of the calls to the LLM of the experts fail"
-          description: "Most of the agent's calls to the LLM of the experts failed or found the model unavailable in the last hour; sessions are not being analysed."
+          summary: "{{ $value | humanizePercentage }} of the calls to the experts' model fail"
+          description: "Most calls of the experts to their model failed in the last hour: sessions are not analysed."
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeagentcallsfailing"
-      - alert: "StreamscopeNotificationsFailing"
-        expr: "sum by (job) (increase(streamscope_admin_notifications_dispatched_total{result=\"failed\"}[30m])) > 0"
+      - alert: "StreamscopeDeliveriesFailing"
+        expr: |-
+          sum by (job) (
+            increase(streamscope_admin_notifications_dispatched_total{result="failed"}[1h])
+            or increase(streamscope_admin_export_deliveries_total{result="given_up"}[1h])
+          ) > 0
         labels:
           severity: "warning"
         annotations:
-          summary: "Notifications failed to reach their channel"
-          description: "{{ $value | humanize }} notifications could not be delivered to their channel in 30 minutes."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopenotificationsfailing"
-      - alert: "StreamscopeSessionExportsGivenUp"
-        expr: "sum by (job) (increase(streamscope_admin_export_deliveries_total{result=\"given_up\"}[1h])) > 0"
+          summary: "Notifications or exports do not reach their destination"
+          description: "{{ $value | humanize }} notifications could not be delivered, or sessions and security events were given up, in an hour. The console names the channel or the destination."
+          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopedeliveriesfailing"
+  - name: "streamscope-processes"
+    rules:
+      - alert: "StreamscopeReplicaDown"
+        expr: |-
+          up == 0
+          and on (job, instance) (
+            last_over_time(streamscope_proxy_build_info[6h]) or last_over_time(streamscope_admin_build_info[6h])
+          )
+        for: "5m"
         labels:
           severity: "warning"
         annotations:
-          summary: "Sessions could not be sent to an organisation's destination"
-          description: "{{ $value | humanize }} sessions or security events were given up in an hour: their destination failed for 24 hours or refuses them."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopesessionexportsgivenup"
-      - alert: "StreamscopeAdminMemoryNearLimit"
-        expr: "streamscope_admin_memory_working_set_bytes / streamscope_admin_memory_limit_bytes > 0.9"
+          summary: "{{ $labels.job }} {{ $labels.instance }} is down"
+          description: "This replica answered in the last 6 hours and has not answered for 5 minutes. The others still serve. A replica you removed on purpose is silent after it leaves the scrape configuration."
+          panel: "Gateways"
+          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopereplicadown"
+      - alert: "StreamscopeMemoryNearLimit"
+        expr: |-
+          ((streamscope_proxy_memory_working_set_bytes / streamscope_proxy_memory_limit_bytes)
+          or (streamscope_admin_memory_working_set_bytes / streamscope_admin_memory_limit_bytes))
+          > 0.9
         for: "10m"
         labels:
           severity: "warning"
         annotations:
-          summary: "Admin API {{ $labels.instance }} uses {{ $value | humanizePercentage }} of its memory limit"
-          description: "The admin API's working set is near its container limit; past it the container is killed."
+          summary: "{{ $labels.job }} {{ $labels.instance }} uses {{ $value | humanizePercentage }} of its memory limit"
+          description: "The process is near its container's memory limit; past it the container is killed."
+          panel: "Fullest memory"
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopememorynearlimit"
       - alert: "StreamscopeProcessRestarting"
         expr: |-
@@ -485,7 +395,8 @@ groups:
           severity: "warning"
         annotations:
           summary: "{{ $labels.job }} {{ $labels.instance }} restarted {{ $value }} times in an hour"
-          description: "The process started again at least twice in the last hour: it is crashing, or being killed (memory limit, failed liveness)."
+          description: "The process started again at least twice in the last hour: it crashes, or it is killed (memory limit, failed liveness check)."
+          panel: "Memory, share of limit"
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeprocessrestarting"
   - name: "streamscope-postgres-cloudnativepg"
     rules:
@@ -560,12 +471,4 @@ groups:
         annotations:
           summary: "PostgreSQL {{ $labels.instance }} uses {{ $value | humanizePercentage }} of max_connections"
           description: "Connections are near max_connections; new ones will be refused. Requires the Prometheus community postgres_exporter, scraped beside the services."
-          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#postgresql-alerts"
-      - alert: "StreamscopePostgresDeadlocks"
-        expr: "sum by (job, instance) (increase(pg_stat_database_deadlocks[15m])) > 0"
-        labels:
-          severity: "warning"
-        annotations:
-          summary: "Deadlocks on PostgreSQL {{ $labels.instance }}"
-          description: "{{ $value | humanize }} deadlocks in 15 minutes; each aborted a transaction. Requires the Prometheus community postgres_exporter, scraped beside the services."
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#postgresql-alerts"

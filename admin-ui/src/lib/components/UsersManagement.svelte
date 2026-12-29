@@ -20,12 +20,15 @@
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import FilterBar from '#lib/components/filter/FilterBar.svelte';
+  import type { FilterChip } from '#lib/browse/filterChips.js';
   import FilterField from '#lib/components/filter/FilterField.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import { UrlFilters } from '#lib/hooks.svelte.js';
   import { keyKindLabel } from '#lib/keyScopes.js';
   import { KEY_EXPIRY_WINDOW_DAYS } from '#lib/constants.js';
   import { isExpiring } from '#lib/keyComingDue.js';
+  import RichText from '#lib/components/RichText.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   interface Props {
     owners: KeyOwner[];
@@ -188,6 +191,18 @@
     !!(filters.get('q') || filters.get('status') || filters.get('kind') || filters.get('owner') || filters.get('workspace')),
   );
 
+  // The search and the status stand in the bar.
+  type KeyFilter = 'q' | 'status' | 'kind' | 'owner' | 'workspace';
+  const chips = $derived.by((): FilterChip[] => {
+    const { kind, owner, workspace } = filters.values;
+    const of = owners.find((o) => o.id === owner);
+    return [
+      ...(kind ? [{ keys: ['kind'], label: m.common_type(), text: keyKindLabel(kind) }] : []),
+      ...(owner ? [{ keys: ['owner'], label: m.keys_page_owner(), text: of?.display_name || of?.email || owner }] : []),
+      ...(workspace ? [{ keys: ['workspace'], label: m.common_workspace(), text: workspaceOptions.find(([id]) => id === workspace)?.[1] ?? workspace }] : []),
+    ];
+  });
+
   function confirmRevoke(key: KeyListItem) {
     revokeTarget = key;
   }
@@ -205,57 +220,53 @@
 
 </script>
 
-<FilterBar class="mb-5">
-  <FilterField label="Search" class="flex-1 min-w-50">
+<FilterBar class="mb-5" active={chips} onremove={(chip) => { for (const k of chip.keys) filters.values[k as KeyFilter] = ''; }} onclear={() => filters.clear()} dirty={!!(filters.values.q || filters.values.status)}>
+  <FilterField label={m.browse_filter_search()} class="flex-1 min-w-50">
     <input
       type="text"
       bind:value={filters.values.q}
-      placeholder="Owner, key name, prefix…"
+      placeholder={m.keys_page_search()}
       class="w-full px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-sm text-(--text-primary) placeholder:text-(--text-secondary)"
     />
   </FilterField>
-  <FilterField label="Status" class="min-w-32.5">
+  <FilterField label={m.common_status()} class="min-w-32.5">
     <SelectInput bind:value={filters.values.status}>
-      <option value="">All</option>
-      <option value="active">Active keys</option>
-      <option value="expiring">Expired or expiring keys (&lt;{KEY_EXPIRY_WINDOW_DAYS}d)</option>
-      <option value="maker_left">Maker has left</option>
-      <option value="expired">Expired keys</option>
-      <option value="revoked">Revoked keys</option>
-      <option value="disabled_owner">Disabled owners</option>
+      <option value="">{m.keys_page_all_statuses()}</option>
+      <option value="active">{m.keys_page_active()}</option>
+      <option value="expiring">{m.keys_page_expiring({ days: KEY_EXPIRY_WINDOW_DAYS })}</option>
+      <option value="maker_left">{m.keys_page_maker_left()}</option>
+      <option value="expired">{m.keys_page_expired()}</option>
+      <option value="revoked">{m.keys_page_revoked()}</option>
+      <option value="disabled_owner">{m.keys_page_disabled_owners()}</option>
     </SelectInput>
   </FilterField>
-  <FilterField label="Type" class="min-w-37.5">
+  {#snippet more()}
+  <FilterField label={m.common_type()} class="min-w-37.5">
     <SelectInput bind:value={filters.values.kind}>
-      <option value="">All</option>
+      <option value="">{m.common_all()}</option>
       <option value="sk">{keyKindLabel('sk')} (sk-)</option>
       <option value="vk">{keyKindLabel('vk')} (vk-)</option>
       <option value="ak_admin">{keyKindLabel('ak_admin')} (ak-)</option>
       <option value="ak_portal">{keyKindLabel('ak_portal')} (ak-)</option>
     </SelectInput>
   </FilterField>
-  <FilterField label="Owner" class="min-w-42.5">
+  <FilterField label={m.keys_page_owner()} class="min-w-42.5">
     <SelectInput bind:value={filters.values.owner}>
-      <option value="">All</option>
+      <option value="">{m.common_all()}</option>
       {#each owners as o (o.id)}
         <option value={o.id}>{o.display_name || o.email}</option>
       {/each}
     </SelectInput>
   </FilterField>
-  <FilterField label="Workspace" class="min-w-37.5">
+  <FilterField label={m.common_workspace()} class="min-w-37.5">
     <SelectInput bind:value={filters.values.workspace}>
-      <option value="">All</option>
+      <option value="">{m.common_all()}</option>
       {#each workspaceOptions as [id, name] (id)}
         <option value={id}>{name}</option>
       {/each}
     </SelectInput>
   </FilterField>
-  {#if anyFilterActive}
-    <button
-      onclick={() => filters.clear()}
-      class="px-3 py-1.5 text-xs text-(--text-secondary) hover:text-(--text-primary) transition-colors"
-    >Clear</button>
-  {/if}
+  {/snippet}
 </FilterBar>
 
 <!-- Owner card list -->
@@ -284,13 +295,14 @@
       <Icon name="users" size="lg" tone="neutral" />
     </div>
     {#if anyFilterActive}
-      <p class="text-sm text-(--text-secondary)">No keys or owners match the filters</p>
+      <p class="text-sm text-(--text-secondary)">{m.keys_page_no_match()}</p>
     {:else}
       <p class="text-sm text-(--text-secondary)">
-        No key owners yet — create accounts under
-        <a href={thref(slug, '/auth?tab=accounts')} class="text-(--accent) hover:underline">Auth → Accounts</a>
-        or
-        <a href={thref(slug, '/auth?tab=service-accounts')} class="text-(--accent) hover:underline">Service Accounts</a>.
+        <RichText
+          text={m.keys_page_empty()}
+          links={{ accounts: thref(slug, '/auth?tab=accounts'), service: thref(slug, '/auth?tab=service-accounts') }}
+          linkClass="text-(--accent) hover:underline"
+        />
       </p>
     {/if}
   </div>
@@ -299,11 +311,11 @@
 <!-- Revoke confirmation -->
 <ConfirmDialog
   open={revokeTarget !== null}
-  title="Revoke API Key?"
+  title={m.keys_page_revoke_title()}
   message={revokeTarget
-    ? `This will immediately disable ${revokeTarget.key_prefix}...${revokeTarget.name ? ` (${revokeTarget.name})` : ''}. This action cannot be undone.`
+    ? m.keys_page_revoke_body({ key: `${revokeTarget.key_prefix}...${revokeTarget.name ? ` (${revokeTarget.name})` : ''}` })
     : ''}
-  confirmLabel="Revoke"
+  confirmLabel={m.common_revoke()}
   destructive
   onconfirm={handleRevoke}
   oncancel={() => revokeTarget = null}

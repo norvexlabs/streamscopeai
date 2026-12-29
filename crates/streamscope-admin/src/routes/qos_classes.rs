@@ -726,7 +726,7 @@ pub async fn set_mint_default_qos_class(
 
     let mut tx = db.conn().begin().await.map_err(|e| {
         tracing::error!("set mint default (begin): {e}");
-        ApiError::internal("failed to set the mint default")
+        ApiError::internal("failed to change which new keys start on this class")
     })?;
     // Either way this class ends up holding exactly the star asked for; when one
     // is given, the class that held it loses it first (one star per kind).
@@ -742,7 +742,7 @@ pub async fn set_mint_default_qos_class(
         .await
         .map_err(|e| {
             tracing::error!("clear mint default: {e}");
-            ApiError::internal("failed to set the mint default")
+            ApiError::internal("failed to change which new keys start on this class")
         })?;
     }
     let updated = sqlx::query(
@@ -758,10 +758,10 @@ pub async fn set_mint_default_qos_class(
         // catches the loser, and that is an ordinary conflict the UI can retry,
         // not a fault.
         if super::is_unique_violation(&e) {
-            return ApiError::conflict("another class took that star — reload and try again", ApiErrorCode::QosClassStarTaken);
+            return ApiError::conflict("another class became the default for these keys — reload and try again", ApiErrorCode::QosClassStarTaken);
         }
         tracing::error!("set mint default: {e}");
-        ApiError::internal("failed to set the mint default")
+        ApiError::internal("failed to change which new keys start on this class")
     })?
     .rows_affected();
     if updated == 0 {
@@ -771,7 +771,7 @@ pub async fn set_mint_default_qos_class(
     }
     tx.commit().await.map_err(|e| {
         tracing::error!("set mint default (commit): {e}");
-        ApiError::internal("failed to set the mint default")
+        ApiError::internal("failed to change which new keys start on this class")
     })?;
 
     // Minting is admin-side: which class a NEW key gets changes no edge config,
@@ -890,7 +890,7 @@ pub(crate) async fn resolve_key_class(
         // admin's call; an unanswerable one is not a grant.
         (_, ClassAuthority::TenantAdmin) => Ok((Some(requested), workspace_rank.is_some())),
         (_, ClassAuthority::Delegated) => Err(ApiError::forbidden(
-            "that priority class is more important than this workspace's; only a tenant admin can grant it",
+            "this priority class is higher than the one of the workspace: only a tenant admin can give it",
         )
         .code(ApiErrorCode::QosClassNotEntitled)),
     }

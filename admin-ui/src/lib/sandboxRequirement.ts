@@ -1,21 +1,24 @@
 import type { components } from './generated/api-types';
+import { m } from '#lib/paraglide/messages.js';
 
 export type Requirement = components['schemas']['SandboxRequirement'];
 
 /** What each mode does, in the words the console shows under the choice. */
-export const REQUIREMENTS: { value: Requirement; label: string; explained: string }[] = [
-  { value: 'off', label: 'Off', explained: 'The gateway does not ask where a request comes from.' },
+export const REQUIREMENTS: { value: Requirement; readonly label: string; readonly explained: string }[] = [
+  {
+    value: 'off',
+    get label() { return m.common_off(); },
+    get explained() { return m.sandbox_req_off_explained(); },
+  },
   {
     value: 'observe',
-    label: 'Observe',
-    explained:
-      'Every request is accepted. To list those sent from outside ssai run, open Badges in the Audit Log and click Sandbox twice: the list shows the requests without it.',
+    get label() { return m.sandbox_req_observe(); },
+    get explained() { return m.sandbox_req_observe_explained(); },
   },
   {
     value: 'enforce',
-    label: 'Enforce',
-    explained:
-      'A person\u2019s request is refused unless it comes from ssai run in a sandbox. Service accounts are never refused. Pass-through keys are not refused, and are listed as outside the sandbox. Apps that send each person\u2019s own sign-in are refused.',
+    get label() { return m.sandbox_req_enforce(); },
+    get explained() { return m.sandbox_req_enforce_explained(); },
   },
 ];
 
@@ -23,5 +26,5 @@ export const REQUIREMENTS: { value: Requirement; label: string; explained: strin
 export function hourChoices(offered: readonly number[], stored: number): { value: string; label: string }[] {
   return [...new Set([...offered, stored])]
     .sort((a, b) => a - b)
-    .map((h) => ({ value: String(h), label: h % 24 === 0 && h > 24 ? `${h / 24} days` : h === 1 ? '1 hour' : `${h} hours` }));
+    .map((h) => ({ value: String(h), label: h % 24 === 0 && h > 24 ? m.sandbox_req_days({ count: h / 24 }) : h === 1 ? m.sandbox_req_hour() : m.sandbox_req_hours({ count: h }) }));
 }

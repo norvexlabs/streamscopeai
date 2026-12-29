@@ -17,6 +17,8 @@
     Authoring new tiers is not offered here.
 -->
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import NumberInput from '#lib/components/forms/NumberInput.svelte';
   import CurrencyInput from '#lib/components/forms/CurrencyInput.svelte';
   import SourceBadge, { type FieldSource } from '#lib/components/SourceBadge.svelte';
@@ -94,12 +96,12 @@
 
 <div class="space-y-3">
   <div class="flex items-center gap-2 flex-wrap">
-    <span class="text-xs font-medium text-(--text-secondary)">Price list</span>
+    <span class="text-xs font-medium text-(--text-secondary)">{m.llm_rates_title()}</span>
     {#if source}<SourceBadge {source} />{/if}
     <HelpTooltip
       body={inheritable
-        ? "Prices are inherited from the catalog as one list — the currency travels with them, so a row can never take its numbers from one quote and its currency from another. Override to state this model's own prices."
-        : 'This is the reference list every upstream model inherits when it states no price of its own. The currency travels with the prices, so a row can never take its numbers from one quote and its currency from another.'}
+        ? m.llm_rates_help_inherited()
+        : m.llm_rates_help_reference()}
     />
     {#if inheritable}
       <div class="ml-auto inline-flex rounded-lg border border-(--border) overflow-hidden">
@@ -109,21 +111,21 @@
           class="px-2.5 py-1 text-xs transition-colors {form.overriding
             ? 'text-(--text-secondary) hover:bg-(--bg-elevated)'
             : 'bg-(--accent) text-(--accent-fg)'}"
-        >Inherit from catalog</button>
+        >{m.llm_rates_inherit()}</button>
         <button
           type="button"
           onclick={startOverride}
           class="px-2.5 py-1 text-xs transition-colors {form.overriding
             ? 'bg-(--accent) text-(--accent-fg)'
             : 'text-(--text-secondary) hover:bg-(--bg-elevated)'}"
-        >Override</button>
+        >{m.llm_rates_override()}</button>
       </div>
     {/if}
   </div>
 
   <div class="flex items-center gap-3">
     <label class="text-[10px] uppercase tracking-wider text-(--text-secondary) shrink-0" for="{idPrefix}-currency">
-      Currency
+      {m.llm_rates_currency()}
     </label>
     <div class="w-24 shrink-0">
       {#if form.overriding}
@@ -138,16 +140,13 @@
       {/if}
     </div>
     <p class="text-[10px] text-(--text-secondary)">
-      Every price below is quoted in this currency. A model priced in a currency the Accounting
-      settings cannot convert records no spend, and its requests are flagged.
+      {m.llm_rates_currency_help()}
     </p>
   </div>
 
   {#if form.overriding}
     <p class="text-[10px] text-(--text-secondary)">
-      Leave a box <strong>blank</strong> to say that unit has no price — its requests record a cost
-      of zero and are flagged. Type <strong>0</strong> to say the unit is genuinely free. The two
-      are not the same, and only the second one keeps budgets enforcing.
+      <RichText text={m.llm_rates_blank_help()} />
     </p>
   {/if}
 
@@ -175,17 +174,17 @@
                 class="mt-1 flex items-center gap-2 px-2 py-1.5 rounded-lg border border-(--border) bg-(--bg-primary)"
                 id="{idPrefix}-{unit.key}"
               >
-                <span class="font-mono text-xs text-(--text-primary) truncate" title="Tiered rate">
+                <span class="font-mono text-xs text-(--text-primary) truncate" title={m.llm_rates_tiered()}>
                   {formatPrice(tiered.rate, displayCurrency)}{#each tiered.tiers as tier, i (i)}
-                    &rarr; {formatPrice(tier.rate, displayCurrency)} above {formatThreshold(tier.above)}{/each}
+                    &rarr; {m.llm_rates_tier_step({ price: formatPrice(tier.rate, displayCurrency), threshold: formatThreshold(tier.above) })}{/each}
                 </span>
                 {#if form.overriding}
                   <button
                     type="button"
-                    title="Discard the tiers and replace them with a single flat price"
+                    title={m.llm_rates_make_flat_title()}
                     onclick={() => flattenTier(unit.key)}
                     class="ml-auto shrink-0 text-[10px] text-(--accent) hover:text-(--accent-hover) font-medium"
-                  >Make flat</button>
+                  >{m.llm_rates_make_flat()}</button>
                 {/if}
               </div>
             {:else if form.overriding}
@@ -195,7 +194,7 @@
                 step="any"
                 min="0"
                 bind:value={form.units[unit.key]}
-                placeholder="No price"
+                placeholder={m.llm_rates_no_price()}
               />
             {:else}
               <!-- Inheriting: the resolved value rides the placeholder, the same
@@ -205,7 +204,7 @@
                 class="mt-1"
                 disabled
                 value={undefined}
-                placeholder={inherited === undefined ? 'No price' : String(inherited)}
+                placeholder={inherited === undefined ? m.llm_rates_no_price() : String(inherited)}
               />
             {/if}
           </div>
@@ -216,9 +215,9 @@
 
   <div>
     <h5 class="text-[10px] font-medium text-(--text-secondary) uppercase tracking-wider mb-2">
-      Token price multipliers
+      {m.llm_rates_multipliers()}
       <HelpTooltip
-        body="What the provider charges, as a multiple of every token price above, for a request it reports serving under the condition. Multipliers stack with each other and with the cache prices. A request served under a condition with no multiplier here is billed at the standard price, as a floor, and flagged as not fully priced."
+        body={m.llm_rates_multipliers_help()}
       />
     </h5>
     <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
@@ -233,7 +232,7 @@
               step="any"
               min="0"
               bind:value={form.modifiers[modifier.key]}
-              placeholder="None"
+              placeholder={m.common_none()}
             />
           {:else}
             <NumberInput
@@ -241,7 +240,7 @@
               class="mt-1"
               disabled
               value={undefined}
-              placeholder={inherited === undefined ? 'None' : `×${inherited}`}
+              placeholder={inherited === undefined ? m.common_none() : `×${inherited}`}
             />
           {/if}
         </div>
@@ -253,18 +252,15 @@
     <p class="flex items-start gap-1.5 text-[10px] text-(--warning-text)">
       <span class="shrink-0 mt-px"><Icon name="alert" size="sm" tone="warning" /></span>
       <span>
-        Every price is blank, so this list carries <strong>no price</strong> — requests against it
-        record a cost of zero and are flagged, and no budget covering them will enforce. That is not
-        the same as a price of 0, which means the model is genuinely free.{#if inheritable}
-          Switch back to Inherit to take the catalog's list instead.{/if}
+        <RichText text={m.llm_rates_empty_warning()} />{#if inheritable}
+          {m.llm_rates_empty_switch_back()}{/if}
       </span>
     </p>
   {:else if !form.overriding && ratesAreEmpty(resolved)}
     <p class="flex items-start gap-1.5 text-[10px] text-(--warning-text)">
       <span class="shrink-0 mt-px"><Icon name="alert" size="sm" tone="warning" /></span>
       <span>
-        No catalog price resolves for this model, so its requests record a cost of zero and are
-        flagged. Link it to a catalog entry, or override the price list here.
+        {m.llm_rates_no_catalog_price()}
       </span>
     </p>
   {/if}

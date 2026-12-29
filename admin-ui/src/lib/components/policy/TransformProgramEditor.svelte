@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import type { TransformProgram } from '#lib/api-types.js';
   import { adminApi } from '#lib/api-client.js';
@@ -27,7 +29,7 @@
 
   let formName = $state('');
   let formDescription = $state('');
-  let formSource = $state('def transform(ctx):\n    return ctx\n');
+  let formSource = $state('def transform(ctx):\n    return ctx\n'); // i18n-ok: code
   let formPhase = $state('request');
   let formScope = $state('global');
   let formPriority = $state(100);
@@ -63,7 +65,7 @@
     } else {
       formName = '';
       formDescription = '';
-      formSource = 'def transform(ctx):\n    return ctx\n';
+      formSource = 'def transform(ctx):\n    return ctx\n'; // i18n-ok: code
       formPhase = defaultPhase;
       formScope = 'global';
       formPriority = 100;
@@ -93,7 +95,7 @@
         body: { source: formSource },
       });
       if (err) {
-        validationResult = { valid: false, error: extractError(err, 'Validation request failed') };
+        validationResult = { valid: false, error: extractError(err, m.transform_validation_failed()) };
       } else if (data) {
         validationResult = data as { valid: boolean; error?: string };
       }
@@ -135,7 +137,7 @@
     }
     saving = false;
     if (err) {
-      saveError = extractError(err, 'Failed to save program');
+      saveError = extractError(err, m.transform_save_failed());
       return;
     }
     onsaved();
@@ -143,123 +145,121 @@
   }
 </script>
 
-<Modal {open} title="{editing ? 'Edit' : 'Create'} Transform Program" {onclose} maxWidth="max-w-3xl">
+<Modal {open} title={editing ? m.transform_edit() : m.transform_create()} {onclose} maxWidth="max-w-3xl">
   <div class="space-y-4">
     <FormError message={saveError} />
     <div>
-      <label class="block text-sm text-(--text-secondary) mb-1">Name
-        <input bind:value={formName} class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm" placeholder="e.g. guardrail-injection" />
+      <label class="block text-sm text-(--text-secondary) mb-1">{m.common_name()}
+        <input bind:value={formName} class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm" placeholder={m.transform_eg_name()} />
       </label>
     </div>
 
     <div>
-      <label class="block text-sm text-(--text-secondary) mb-1">Description
-        <textarea bind:value={formDescription} rows="3" class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm resize-y" placeholder="Optional description"></textarea>
+      <label class="block text-sm text-(--text-secondary) mb-1">{m.common_description()}
+        <textarea bind:value={formDescription} rows="3" class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm resize-y" placeholder={m.transform_description_placeholder()}></textarea>
       </label>
     </div>
 
     <div class="flex gap-4">
       <div class="flex-1">
-        <label class="block text-sm text-(--text-secondary) mb-1">Scope
+        <label class="block text-sm text-(--text-secondary) mb-1">{m.tool_rule_scope()}
           <SelectInput bind:value={formScope}>
-            <option value="global">Global</option>
+            <option value="global">{m.transform_scope_global()}</option>
             {#if formPhase === 'response'}
-              <option value="text">Text</option>
-              <option value="tool">Tool</option>
-              <option value="thinking">Thinking</option>
+              <option value="text">{m.transform_scope_text()}</option>
+              <option value="tool">{m.common_tool()}</option>
+              <option value="thinking">{m.transform_scope_thinking()}</option>
             {:else}
-              <option value="system_prompt">System Prompt</option>
-              <option value="messages">Messages</option>
-              <option value="tools">Tools</option>
+              <option value="system_prompt">{m.transform_scope_system_prompt()}</option>
+              <option value="messages">{m.transform_scope_messages()}</option>
+              <option value="tools">{m.common_tools()}</option>
             {/if}
           </SelectInput>
         </label>
       </div>
       <div class="w-28">
-        <label class="block text-sm text-(--text-secondary) mb-1">Priority
+        <label class="block text-sm text-(--text-secondary) mb-1">{m.common_priority()}
           <input type="number" bind:value={formPriority} class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm" />
         </label>
       </div>
       <div class="flex items-end pb-1">
         <label class="flex items-center gap-2 text-sm text-(--text-secondary)">
           <input type="checkbox" bind:checked={formEnabled} class="rounded-sm" />
-          Enabled
+          {m.common_enabled()}
         </label>
       </div>
     </div>
 
     <div class="flex gap-4">
       <div class="flex-1">
-        <label class="block text-sm text-(--text-secondary) mb-1">Model Filter
-          <input bind:value={formModelFilter} class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm" placeholder="e.g. gpt-4o, gpt-4o-mini (empty = all)" />
+        <label class="block text-sm text-(--text-secondary) mb-1">{m.transform_model_filter()}
+          <input bind:value={formModelFilter} class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm" placeholder={m.transform_eg_models()} />
         </label>
       </div>
       <div class="flex-1">
-        <label class="block text-sm text-(--text-secondary) mb-1">App Filter
-          <input bind:value={formAppFilter} class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm" placeholder="e.g. opencode, claude-code (empty = all)" />
+        <label class="block text-sm text-(--text-secondary) mb-1">{m.transform_app_filter()}
+          <input bind:value={formAppFilter} class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm" placeholder={m.transform_eg_apps()} />
         </label>
       </div>
     </div>
 
     {#if !lockProfile}
       <div>
-        <label class="block text-sm text-(--text-secondary) mb-1">Profile scope
+        <label class="block text-sm text-(--text-secondary) mb-1">{m.transform_profile_scope()}
           <SelectInput bind:value={formProfileId}>
-            <option value="">Shared — runs for every profile (baseline)</option>
+            <option value="">{m.transform_shared_option()}</option>
             {#each profileLists.transform as p (p.id)}
-              <option value={p.id}>{p.name}{p.is_default ? ' (default)' : ''}</option>
+              <option value={p.id}>{p.is_default ? m.transform_default_profile({ name: p.name }) : p.name}</option>
             {/each}
           </SelectInput>
         </label>
         <p class="mt-1 text-xs text-(--text-secondary)">
-          Shared programs apply to every workspace's transform set. A profile-scoped program runs only
-          for workspaces assigned that profile (in addition to the shared baseline).
+          {m.transform_shared_help()}
         </p>
       </div>
     {/if}
 
     <div>
-      <label class="block text-sm text-(--text-secondary) mb-1">Execution
+      <label class="block text-sm text-(--text-secondary) mb-1">{m.transform_execution()}
         <SelectInput bind:value={formMatchMode}>
-          <option value="full">Full context — script edits the whole scope</option>
-          <option value="span">Per match (span) — script rewrites each match of the pattern</option>
+          <option value="full">{m.transform_full()}</option>
+          <option value="span">{m.transform_span()}</option>
         </SelectInput>
       </label>
       <p class="mt-1 text-xs text-(--text-secondary)">
         {#if formMatchMode === 'span'}
-          Runs <code>def transform(m)</code> once per match of the pattern below
-          (<code>m['matched']</code>, <code>m['groups']</code>, <code>m['before']</code>, <code>m['after']</code> → replacement).
+          <RichText text={m.transform_span_short()} />
         {:else}
-          Runs <code>def transform(ctx)</code> once over the whole scope.
+          <RichText text={m.transform_full_short()} />
         {/if}
       </p>
     </div>
 
     <div>
       <label class="block text-sm text-(--text-secondary) mb-1">
-        {formMatchMode === 'span' ? 'Match pattern' : 'Trigger Regex'}
+        {formMatchMode === 'span' ? m.transform_match_pattern() : m.transform_trigger_regex()}
         {#if formMatchMode === 'span'}<span class="text-(--error)">*</span>{/if}
         <input
           bind:value={formTriggerRegex}
           class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm font-mono"
           placeholder={formMatchMode === 'span'
-            ? 'Required — the script runs once per match of this pattern'
-            : 'e.g. @ — fast-find; runs only when content matches (empty = always)'}
+            ? m.transform_pattern_required()
+            : m.transform_trigger_eg()}
         />
       </label>
       {#if formSpanNeedsTrigger}
-        <p class="mt-1 text-xs text-(--error)">Span mode requires a match pattern.</p>
+        <p class="mt-1 text-xs text-(--error)">{m.transform_span_needs()}</p>
       {/if}
     </div>
 
     <div>
       <div class="flex items-center justify-between mb-1">
-        <label for="script-source" class="text-sm text-(--text-secondary)">Python source</label>
+        <label for="script-source" class="text-sm text-(--text-secondary)">{m.transform_source()}</label>
         <div class="flex items-center gap-2">
           {#if validating}
-            <span class="text-xs text-(--text-secondary)">Validating…</span>
+            <span class="text-xs text-(--text-secondary)">{m.transform_validating()}</span>
           {:else if validationResult?.valid}
-            <span class="text-xs text-(--success)">Valid</span>
+            <span class="text-xs text-(--success)">{m.transform_valid()}</span>
           {/if}
         </div>
       </div>
@@ -274,13 +274,13 @@
     </div>
 
     <div class="flex justify-end gap-3">
-      <button onclick={onclose} class="px-4 py-2 text-sm text-(--text-secondary) hover:text-(--text-primary)">Cancel</button>
+      <button onclick={onclose} class="px-4 py-2 text-sm text-(--text-secondary) hover:text-(--text-primary)">{m.common_cancel()}</button>
       <button
         onclick={save}
         disabled={saving || !formName || !formSource || formSpanNeedsTrigger}
         class="btn-primary"
       >
-        {saving ? 'Saving…' : (editing ? 'Update' : 'Create')}
+        {saving ? m.common_saving() : (editing ? m.transform_update() : m.common_create())}
       </button>
     </div>
   </div>

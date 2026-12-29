@@ -1,9 +1,10 @@
 <script lang="ts">
   import Icon from '#lib/components/Icon.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   let {
     value = $bindable(''),
-    placeholder = 'Filter...',
+    placeholder = m.filter_placeholder(),
     label = placeholder.replace(/(\.\.\.|…)$/, ''),
     matchInfo = ''
   }: {
@@ -51,8 +52,8 @@
       <button
         onclick={() => { value = ''; inputEl?.focus(); }}
         class="absolute right-2.5 top-1/2 -translate-y-1/2 text-(--text-secondary) hover:text-(--text-primary) transition-colors"
-        title="Clear filter"
-        aria-label="Clear filter"
+        title={m.filter_clear()}
+        aria-label={m.filter_clear()}
       >
         <Icon name="close" size="sm" tone="neutral" />
       </button>

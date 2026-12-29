@@ -5,6 +5,7 @@
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import { hasUnsaved } from '#lib/draft.svelte.js';
   import { leaveGuard } from '#lib/leaveGuard.svelte.js';
+  import { m } from '#lib/paraglide/messages.js';
 
   beforeNavigate((nav) => {
     if (!hasUnsaved()) return;
@@ -23,10 +24,10 @@
 
 <ConfirmDialog
   open={leaveGuard.asking}
-  title="Discard changes?"
-  message="You have unsaved edits. Discard them?"
-  confirmLabel="Discard"
-  cancelLabel="Keep editing"
+  title={m.common_discard_title()}
+  message={m.common_discard_body()}
+  confirmLabel={m.common_discard()}
+  cancelLabel={m.common_keep_editing()}
   destructive
   onconfirm={() => leaveGuard.settle(true)}
   oncancel={() => leaveGuard.settle(false)}

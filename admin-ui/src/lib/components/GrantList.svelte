@@ -29,6 +29,7 @@
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
   import ByokBadge from '#lib/components/ByokBadge.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   let {
     title,
@@ -143,12 +144,12 @@
           <div class="flex items-center gap-2">
             <span class="text-sm text-(--text-primary) truncate">{entry.label}</span>
             {#if entry.sublabel}<span class="text-xs text-(--text-secondary) truncate">{entry.sublabel}</span>{/if}
-            {#if entry.byok}<ByokBadge title="BYOK pass-through — keyless; the client forwards its own credential." />{/if}
+            {#if entry.byok}<ByokBadge title={m.grant_byok_hint()} />{/if}
             {#if entry.off}
               <span
                 class="px-1.5 py-0.5 rounded-sm text-xs font-medium bg-(--text-secondary)/15 text-(--text-secondary)"
-                title="Its server is turned off in the LLM gateway, so this grant reaches nothing until it is turned on"
-              >Off</span>
+                title={m.grant_server_off_hint()}
+              >{m.common_off()}</span>
             {/if}
           </div>
           {#if entry.warning}<p class="mt-0.5 text-xs text-(--warning)">{entry.warning}</p>{/if}
@@ -157,7 +158,7 @@
             {#if choices.length > 0}
               {#key choiceGen}
                 <SelectInput
-                  aria-label={`${choicesLabel}: ${entry.label}`}
+                  aria-label={m.text_with_names({ text: choicesLabel, names: entry.label })}
                   value={entry.choice}
                   disabled={busy}
                   fluid={false}
@@ -171,7 +172,7 @@
               onclick={() => remove(entry)}
               disabled={busy}
               class="text-xs text-(--error) hover:underline font-medium disabled:opacity-50"
-            >Remove</button>
+            >{m.common_remove()}</button>
           </div>
         </li>
       {/each}
@@ -180,14 +181,14 @@
   <div class="flex flex-col sm:flex-row gap-2 sm:items-start max-w-2xl">
     <div class="flex-1">
       {#key pickerGen}
-        <EntityPicker label={addPlaceholder.replace(/(\.\.\.|…)$/, '')} {search} bind:value={picked} placeholder={addPlaceholder} emptyText="Nothing left to grant" disabled={busy} />
+        <EntityPicker label={addPlaceholder.replace(/(\.\.\.|…)$/, '')} {search} bind:value={picked} placeholder={addPlaceholder} emptyText={m.grant_none_left()} disabled={busy} />
       {/key}
     </div>
     <button
       onclick={add}
       disabled={!picked || busy}
       class="px-4 py-2 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50"
-    >+ Add</button>
+    >+ {m.common_add()}</button>
   </div>
   {#if unavailableNote}
     <p class="text-xs text-(--text-secondary)">{unavailableNote}</p>
@@ -196,9 +197,9 @@
 
 <ConfirmDialog
   open={pendingRemove !== null}
-  title="Remove grant"
+  title={m.grant_remove_title()}
   message={pendingRemove?.message ?? ''}
-  confirmLabel="Remove"
+  confirmLabel={m.common_remove()}
   destructive
   onconfirm={() => {
     const id = pendingRemove?.entry.id;

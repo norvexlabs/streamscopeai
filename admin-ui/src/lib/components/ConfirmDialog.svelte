@@ -36,6 +36,8 @@
 
   let typed = $state('');
   const requireOk = $derived(!requireText || typed === requireText);
+  // The sentence around the text to type, which is shown as code.
+  const [typeBefore, typeAfter = ''] = m.dialog_type_to_confirm({ text: '\u0000' }).split('\u0000');
 
   // Reset the typed buffer whenever the dialog reopens so a previous
   // attempt doesn't auto-arm the next confirmation.
@@ -80,7 +82,7 @@
       {#if requireText}
         <div class="space-y-1.5">
           <label for="confirm-typed" class="block text-xs text-(--text-secondary)">
-            Type <code class="font-mono text-(--text-primary)">{requireText}</code> to confirm
+            {typeBefore}<code class="font-mono text-(--text-primary)">{requireText}</code>{typeAfter}
           </label>
           <input
             id="confirm-typed"

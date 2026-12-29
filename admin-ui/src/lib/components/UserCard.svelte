@@ -18,6 +18,7 @@
   let slug = $derived(page.params.slug ?? '');
   import { ownerKindLabel } from '#lib/keyScopes.js';
   import FormError from '#lib/components/forms/FormError.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   interface Props {
     user: UserResponse;
@@ -66,8 +67,8 @@
       // `null` clears the per-key cap; a present object replaces the triple.
       body: { budget: budget ?? { daily_budget: null, monthly_budget: null, budget_mode: 'enforce' } },
     });
-    if (err) throw new Error(extractError(err, 'Failed to update budget'));
-    toast.success('Budget updated');
+    if (err) throw new Error(extractError(err, m.user_card_err_budget()));
+    toast.success(m.user_card_budget_updated());
     onKeyUpdate?.();
   }
 
@@ -85,12 +86,12 @@
       params: { path: { id: user.id } },
     });
     if (err || !data) {
-      workspacesError = extractError(err, 'Failed to load workspaces');
+      workspacesError = extractError(err, m.mcp_grant_load_failed());
       return;
     }
-    workspaces = data.workspace_memberships.map((m) => ({
-      id: m.workspace_id,
-      name: m.workspace_name,
+    workspaces = data.workspace_memberships.map((ws) => ({
+      id: ws.workspace_id,
+      name: ws.workspace_name,
     }));
     showCreateKey = true;
   }
@@ -110,7 +111,7 @@
   async function keyWarning(workspaceId: string): Promise<string> {
     const { data } = await adminApi.GET('/api/v1/admin/workspaces/{id}', { params: { path: { id: workspaceId } } });
     return data?.no_personal_keys
-      ? 'This workspace has no personal API keys. This key stays in the list of personal keys until it is revoked. A BYOK key works anywhere; any other works only inside `ssai run`.'
+      ? m.user_card_no_personal_keys()
       : '';
   }
 
@@ -133,7 +134,7 @@
         qos_class_id: body.qos_class_id,
       },
     });
-    if (err || !data) throw new Error(extractError(err, 'Failed to create key'));
+    if (err || !data) throw new Error(extractError(err, m.portal_comp_failed_create_key()));
     onKeyCreate({ key: data.key, id: data.id, name: data.name ?? null });
     return { id: data.id, key: data.key, name: data.name ?? null, proxy_base_url: data.proxy_base_url };
   }
@@ -162,7 +163,7 @@
       await onUserUpdate(user.id, { email: user.email, display_name: trimmed || undefined });
       editing = false;
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : 'Failed to save display name');
+      toast.error(e instanceof Error ? e.message : m.user_card_err_name());
     } finally {
       editSaving = false;
     }
@@ -207,13 +208,13 @@
           {user.is_active
             ? 'bg-(--success)/10 text-(--success) border border-(--success)'
             : 'bg-(--error)/10 text-(--error) border border-(--error)'}">
-          {user.is_active ? 'Active' : 'Disabled'}
+          {user.is_active ? m.common_active() : m.common_disabled()}
         </span>
         <span class="opacity-40">&middot;</span>
-        <span class="font-mono tabular-nums">{activeKeyCount} key{activeKeyCount === 1 ? '' : 's'}</span>
+        <span class="font-mono tabular-nums">{activeKeyCount === 1 ? m.automation_keys_one() : m.automation_keys_many({ count: activeKeyCount })}</span>
         {#if usageData}
           <span class="opacity-40">&middot;</span>
-          <span class="font-mono tabular-nums">{formatCount(usageData.request_count)} reqs</span>
+          <span class="font-mono tabular-nums">{m.user_card_requests({ count: formatCount(usageData.request_count) })}</span>
           <span class="opacity-40">&middot;</span>
           <span class="font-mono tabular-nums">{formatSpend(usageData.spend)}</span>
         {/if}
@@ -225,7 +226,7 @@
       type="button"
       class="shrink-0 p-1 text-(--text-secondary) hover:text-(--text-primary) rounded-sm"
       aria-expanded={expanded}
-      aria-label="{expanded ? 'Collapse' : 'Expand'} details for {user.email}"
+      aria-label={expanded ? m.user_card_collapse({ email: user.email }) : m.user_card_expand({ email: user.email })}
       onclick={(e) => { e.stopPropagation(); onToggleExpand(); }}
     >
       <span class="inline-flex transition-transform duration-200 {expanded ? 'rotate-180' : ''}">
@@ -240,7 +241,7 @@
       <!-- User info: display name + status toggle -->
       <div class="flex items-center justify-between gap-4">
         <div class="flex items-center gap-2 text-sm min-w-0">
-          <span class="text-(--text-secondary) shrink-0">Display Name:</span>
+          <span class="text-(--text-secondary) shrink-0">{m.user_card_display_name()}</span>
           {#if editing}
             <input
               bind:value={editValue}
@@ -256,7 +257,7 @@
               tabindex="0"
               onkeydown={(e) => { if (e.key === 'Enter') startEdit(); }}
             >
-              {user.display_name || 'No name'}
+              {user.display_name || m.user_card_no_name()}
             </span>
           {/if}
         </div>
@@ -265,11 +266,11 @@
                this page manages keys only. -->
           {#if isHuman}
             <a href={thref(slug, '/auth?tab=accounts')} class="text-xs text-(--accent) hover:underline">
-              Manage account in Auth → Accounts
+              {m.user_card_manage_account()}
             </a>
           {:else}
             <a href={thref(slug, '/auth?tab=service-accounts')} class="text-xs text-(--accent) hover:underline">
-              Manage account in Auth → Service Accounts
+              {m.user_card_manage_service()}
             </a>
           {/if}
         </div>
@@ -279,7 +280,7 @@
       <div>
         <div class="flex items-center justify-between mb-3">
           <span class="text-sm font-medium text-(--text-primary)">
-            Keys ({userKeys.length})
+            {m.user_card_keys({ count: userKeys.length })}
           </span>
         </div>
 
@@ -297,16 +298,16 @@
             {/each}
           </div>
         {:else}
-          <p class="text-xs text-(--text-secondary) py-2">No keys</p>
+          <p class="text-xs text-(--text-secondary) py-2">{m.user_card_no_keys()}</p>
         {/if}
 
         {#if ownerKind === 'agent'}
           <p class="mt-3 text-xs text-(--text-secondary)">
-            The agent's key is managed automatically — rotate it from Auth → Service Accounts.
+            {m.user_card_agent_key()}
           </p>
         {:else if isHuman && isSystemTenant}
           <p class="mt-3 text-xs text-(--text-secondary)">
-            The system tenant runs no gateway workloads — no gateway keys here.
+            {m.user_card_system_no_keys()}
           </p>
         {:else}
           <button
@@ -314,7 +315,7 @@
             onclick={() => (isHuman ? openCreateKey() : (showMintAutomation = true))}
           >
             <Icon name="plus" size="sm" tone="neutral" />
-            New Key
+            {m.user_card_new_key()}
           </button>
         {/if}
         {#if workspacesError}
@@ -325,10 +326,10 @@
   {/if}
 </div>
 
-<Modal open={showCreateKey} title="Create API Key" onclose={() => showCreateKey = false} maxWidth="max-w-lg">
+<Modal open={showCreateKey} title={m.user_card_create_key()} onclose={() => showCreateKey = false} maxWidth="max-w-lg">
   {#if workspaces.length === 0}
     <p class="text-sm text-(--text-secondary)">
-      This user is not a member of any workspace. Add them to a workspace first.
+      {m.user_card_no_workspace()}
     </p>
   {:else}
     <CreateKeyForm

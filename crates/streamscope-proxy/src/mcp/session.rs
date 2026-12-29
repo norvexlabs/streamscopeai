@@ -89,7 +89,7 @@ const TENANT_SHARE_DIVISOR: usize = 2;
 impl CappedMap {
     pub const ALL: [Self; 4] = [Self::Sessions, Self::LogLevels, Self::UpstreamEras, Self::UpstreamHandshakes];
 
-    /// The `map` label of `streamscope_proxy_mcp_session_cap_drops_total`.
+    /// Its name in the log.
     pub fn label(self) -> &'static str {
         match self {
             Self::Sessions => "sessions",
@@ -284,7 +284,6 @@ pub struct McpSessionCounts {
     pub sessions: usize,
     pub upstream_sessions: usize,
     pub upstream_handshakes: usize,
-    pub upstream_eras: usize,
 }
 
 #[derive(Debug)]
@@ -582,7 +581,7 @@ impl McpSessionMap {
                     bytes = weight,
                     limit = HANDSHAKE_ENTRY_MAX,
                     "an upstream MCP server's handshake is too large to keep; it is used for its request and made \
-                     again on the next (counted in streamscope_proxy_mcp_session_cap_drops_total)"
+                     again on the next (counted in streamscope_proxy_limit_reached_total)"
                 );
             } else {
                 tracing::warn!(
@@ -591,7 +590,7 @@ impl McpSessionMap {
                     tenant_cap,
                     map = which.label(),
                     "MCP session map at capacity, or this tenant at its share of it; dropping new entries until a \
-                     sweep frees room (counted in streamscope_proxy_mcp_session_cap_drops_total)"
+                     sweep frees room (counted in streamscope_proxy_limit_reached_total)"
                 );
             }
         }
@@ -609,7 +608,6 @@ impl McpSessionMap {
             sessions: self.map.len(),
             upstream_sessions: self.upstream_sessions.len(),
             upstream_handshakes: self.upstream_handshakes.len(),
-            upstream_eras: self.upstream_eras.len(),
         }
     }
 

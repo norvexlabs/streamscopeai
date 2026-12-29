@@ -11,7 +11,7 @@
   import type { PortalHome } from '#lib/api-types.js';
   import StatCard from '#lib/components/dashboard/StatCard.svelte';
   import { highestDay, spendBars } from '#lib/portalHome.js';
-  import { formatCost, formatUtcDay, formatUtcWeekday } from '#lib/formatters.js';
+  import { formatCost, formatNumber, formatUtcDay, formatUtcWeekday } from '#lib/formatters.js';
   import { m } from '#lib/paraglide/messages.js';
 
   let { days, loading = false }: { days: PortalHome['daily'] | undefined; loading?: boolean } = $props();
@@ -24,7 +24,10 @@
   const current = $derived(picked == null ? null : (bars[picked] ?? null));
 
   const spendOf = (b: Bar) => (b.amount == null ? m.spend_mixed_short() : formatCost(b.amount, b.currency));
-  const describe = (b: Bar) => m.portal_home_strip_bar({ day: formatUtcDay(b.day), spend: spendOf(b), count: b.requests });
+  const describe = (b: Bar) => {
+    const at = { day: formatUtcDay(b.day), spend: spendOf(b) };
+    return b.requests === 1 ? m.portal_home_strip_bar_one(at) : m.portal_home_strip_bar({ ...at, count: formatNumber(b.requests) });
+  };
   const caption = $derived(
     current
       ? describe(current)
@@ -54,9 +57,11 @@
 </script>
 
 <StatCard label={m.portal_home_strip_title()} icon="bars3" {loading}>
-  <p class="text-xs leading-4 mb-2 tabular-nums text-(--text-primary) truncate" title={caption} data-testid="spend-strip-caption">{caption}</p>
+  <!-- The caption stands beside the days where the card has the room, and above them elsewhere. -->
+  <div class="@container w-full"><div class="flex flex-col gap-1 @sm:flex-row @sm:items-end @sm:gap-3">
+  <p class="text-[11px] leading-4 @sm:w-44 @sm:shrink-0 tabular-nums text-(--text-secondary) line-clamp-2" title={caption} data-testid="spend-strip-caption">{caption}</p>
   <div
-    class="relative h-10 rounded-sm"
+    class="relative h-9 shrink-0 rounded-sm @sm:flex-1"
     role="slider"
     tabindex="0"
     aria-label={m.portal_home_strip_title()}
@@ -87,13 +92,9 @@
     </ChartCore>
     <div class="absolute inset-0 flex">
       {#each bars as b, i (b.day)}
-        <div class={['flex-1 rounded-sm', { 'bg-(--text-primary)/8': i === picked }]} data-day={b.day}></div>
+        <div class={['flex-1 rounded-sm', { 'bg-(--text-primary)/8': i === picked }]} data-day={b.day}><span class="absolute top-full mt-0.5 text-[10px] leading-3 text-(--text-tertiary)" style="left: {((i + 0.4) / (bars.length - 0.2)) * 100}%; transform: translateX(-50%)" aria-hidden="true">{formatUtcWeekday(b.day)}</span></div>
       {/each}
     </div>
   </div>
-  <div class="flex mt-1 text-[10px] text-(--text-tertiary)" aria-hidden="true">
-    {#each bars as b (b.day)}
-      <span class={['flex-1 text-center truncate', { 'text-(--text-primary) font-medium': b.today }]}>{formatUtcWeekday(b.day)}</span>
-    {/each}
-  </div>
+  </div></div>
 </StatCard>

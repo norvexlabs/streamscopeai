@@ -316,11 +316,11 @@
             type="button"
             onclick={() => (flagging = true)}
             class="inline-flex items-center gap-1.5 rounded-lg border border-(--border) px-2.5 py-1 text-xs text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors"
-            title={conversation.flag ? 'Change or remove your organization’s flag' : 'Say that this session needs a look'}
+            title={conversation.flag ? m.session_flag_change_hint() : m.session_flag_hint()}
             data-testid="session-flag-button"
           >
             <Icon name="bell" size="sm" tone="neutral" />
-            {conversation.flag ? 'Flagged' : 'Flag'}
+            {conversation.flag ? m.session_flag_flagged() : m.session_flag_action()}
           </button>
         {/if}
         {#if exportAllowed}
@@ -412,7 +412,7 @@
   <FindingsList {findings} failed={findingsUnread && !!conversation} gone={findingsRead && !!conversation?.finding} more={moreFindings} ongo={goToFinding} hrefOf={findingHref} class="mb-4" />
 
   {#if answersUnread}
-    <FormError class="mb-4" message="What the experts said of the whole session could not be read. Reload the page to try again." />
+    <FormError class="mb-4" message={m.session_answers_unread()} />
   {:else}
     <SessionAnswers {answers} />
   {/if}

@@ -1,10 +1,12 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import Switch from '#lib/components/forms/Switch.svelte';
   import { fromAction } from 'svelte/attachments';
   import { focusTrap } from '#lib/actions/focusTrap.js';
   import { adminApi } from '#lib/api-client.js';
-  import { extractError, extractErrorCode, fetchAllPages, orphanedRoutes } from '#lib/api-helpers.js';
+  import { extractError, extractErrorCode, fetchAllPages, orphanedRoutesText, serverDeleteText } from '#lib/api-helpers.js';
   import { catalogPatch } from '#lib/catalog-patch.js';
   import type { ModelResponse, ServerResponse, ModelSyncResponse, DiscoveredModel, RemovedModelInfo, CatalogEntry, DownstreamProvider, DownstreamRoute } from '#lib/api-types.js';
   import type { components } from '#lib/generated/api-types.js';
@@ -57,7 +59,7 @@
   import ChipMultiSelect from '#lib/components/forms/ChipMultiSelect.svelte';
   import ByokBadge from '#lib/components/ByokBadge.svelte';
   import StatusChip from '#lib/components/StatusChip.svelte';
-  import { SERVER_HEALTH, serverHealthReason } from '#lib/endpoints.js';
+  import { SERVER_HEALTH, keptReason, serverHealthReason } from '#lib/endpoints.js';
   import HelpTooltip from '#lib/components/HelpTooltip.svelte';
   import { usePagination, usePeriodicLoad, useTabState, type Pagination as PaginationState } from '#lib/hooks.svelte.js';
   import Pagination from '#lib/components/Pagination.svelte';
@@ -65,6 +67,32 @@
   import { untrack } from 'svelte';
   import { useLoadView } from '#lib/loadView.svelte.js';
   import { toast } from '#lib/toast.svelte.js';
+
+  const thrownText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+  const modelCountText = (count: number) => (count === 1 ? m.llm_count_models_one() : m.llm_count_models_other({ count }));
+  const routeCountText = (count: number) => (count === 1 ? m.llm_count_routes_one() : m.llm_count_routes_other({ count }));
+
+  /** A media type as a person reads it; the stored value stays the wire's. */
+  function modelTypeLabel(type: string): string {
+    switch (type) {
+      case 'text': return m.llm_type_text();
+      case 'embedding': return m.llm_type_embedding();
+      case 'audio': return m.llm_type_audio();
+      case 'image': return m.llm_type_image();
+      case 'video': return m.llm_type_video();
+      default: return type;
+    }
+  }
+
+  function cacheModeLabel(mode: string): string {
+    switch (mode) {
+      case 'exact': return m.llm_cache_mode_exact();
+      case 'semantic': return m.llm_cache_mode_semantic();
+      case 'observe': return m.llm_cache_mode_observe();
+      default: return mode;
+    }
+  }
+
 
   // Tab state
   type LlmTab = 'downstream' | 'upstream' | 'passthrough';
@@ -129,7 +157,9 @@
   // moved meanwhile.
   let routeClientSlotsOpened = $state<ClientSlot[]>([]);
   const CLIENT_SLOTS: { value: ClientSlot; label: string }[] = [
+    // i18n-ok: the slots' own names, the ones the badges and the client configs use
     { value: 'fast', label: 'Fast' },
+    // i18n-ok: a slot's own name
     { value: 'plan', label: 'Plan' },
   ];
   const sameSlots = (a: ClientSlot[], b: ClientSlot[]) =>
@@ -181,7 +211,7 @@
 
   // Impact modal state
   let impactModal = $state<{ open: boolean; title: string; message: string; affectedKeys: number; affectedUsers: number; confirmLabel: string; onconfirm: () => void }>({
-    open: false, title: '', message: '', affectedKeys: 0, affectedUsers: 0, confirmLabel: 'Delete', onconfirm: () => {},
+    open: false, title: '', message: '', affectedKeys: 0, affectedUsers: 0, confirmLabel: m.common_delete(), onconfirm: () => {},
   });
 
   // Passthrough route policies state
@@ -216,7 +246,7 @@
     if (!q) return '';
     const shown = filteredDownstreamProviders.length;
     const total = visibleDownstreamProviders.length;
-    return `${shown} of ${total} provider${total !== 1 ? 's' : ''}`;
+    return m.llm_shown_of({ shown, total: total === 1 ? m.llm_count_providers_one() : m.llm_count_providers_other({ count: total }) });
   });
 
   // Upstream: the operator's own servers; pass-through servers are on the
@@ -242,9 +272,9 @@
     const total = orderedServers.length;
     const matchingModels = allModels.filter((m) => m.upstream_model.toLowerCase().includes(q) || (m.model_type ?? '').toLowerCase().includes(q)).length;
     const catalogMatches = filteredCatalog.length;
-    const parts = [`${shown} of ${total} server${total !== 1 ? 's' : ''}`];
-    if (matchingModels > 0) parts.push(`${matchingModels} model${matchingModels !== 1 ? 's' : ''}`);
-    if (catalogMatches > 0 && catalogMatches < catalog.length) parts.push(`${catalogMatches} catalog`);
+    const parts = [m.llm_shown_of({ shown, total: total === 1 ? m.llm_count_servers_one() : m.llm_count_servers_other({ count: total }) })];
+    if (matchingModels > 0) parts.push(modelCountText(matchingModels));
+    if (catalogMatches > 0 && catalogMatches < catalog.length) parts.push(m.llm_count_catalog({ count: catalogMatches }));
     return parts.join(', ');
   });
   function modelMatchesUpstreamFilter(model: ModelResponse): boolean {
@@ -255,8 +285,8 @@
   /** What a `client:role` badge of an alias says. */
   function clientModelTitle(use: DownstreamRoute['client_models'][number]): string {
     return use.client === '*'
-      ? `The ${use.role} model in the generated config of every client, except those another alias names.`
-      : `The ${use.role} model in the generated config of ${use.client}.`;
+      ? m.llm_client_model_all({ role: use.role })
+      : m.llm_client_model_one({ role: use.role, client: use.client });
   }
 
   function routeMatchesDownstreamFilter(route: DownstreamRoute): boolean {
@@ -301,8 +331,10 @@
   });
 
   function formatUpstreamApiFormat(f: string | null | undefined): string {
+    // i18n-ok: protocol names
     if (!f) return 'Chat';
-    return f === 'chat_completions' ? 'Chat' : f === 'responses' ? 'Responses' : f === 'anthropic_messages' ? 'Anthropic' : f === 'google_gemini' ? 'Gemini' : f === 'systemone' ? 'Decision' : f;
+    // i18n-ok: protocol names
+    return f === 'chat_completions' ? 'Chat' : f === 'responses' ? 'Responses' : f === 'anthropic_messages' ? 'Anthropic' : f === 'google_gemini' ? 'Gemini' : f === 'systemone' ? m.llm_format_decision() : f;
   }
 
   const MODEL_TYPES = ['text', 'embedding', 'audio', 'image', 'video'] as const;
@@ -586,14 +618,14 @@
     providerError = '';
     try {
       const { error: err } = await adminApi.POST('/api/v1/admin/downstream-providers', { body: { name: newProviderName.trim(), description: newProviderDesc.trim() || undefined, icon: newProviderIcon || undefined } });
-      if (err) { providerError = extractError(err, 'Failed to create provider'); creatingProvider = false; return; }
+      if (err) { providerError = extractError(err, m.llm_provider_create_failed()); creatingProvider = false; return; }
       newProviderName = '';
       newProviderDesc = '';
       newProviderIcon = '';
       showNewProvider = false;
       await loadDownstreamProviders();
     } catch (e) {
-      providerError = String(e).replace('Error: ', '');
+      providerError = thrownText(e);
     } finally {
       creatingProvider = false;
     }
@@ -605,24 +637,24 @@
     const { data: impact } = await adminApi.DELETE('/api/v1/admin/downstream-providers/{id}', { params: { path: { id }, query: { dry_run: true } } });
     impactModal = {
       open: true,
-      title: 'Delete Provider',
-      message: `Delete "${provider?.name ?? id}" and its ${routeCount} route(s)?`,
+      title: m.llm_provider_delete_title(),
+      message: m.llm_provider_delete_confirm({ name: provider?.name ?? id, routes: routeCountText(routeCount) }),
       affectedKeys: impact?.affected_keys ?? 0,
       affectedUsers: impact?.affected_users ?? 0,
-      confirmLabel: 'Delete',
+      confirmLabel: m.common_delete(),
       onconfirm: async () => {
         impactModal.open = false;
         providerError = '';
         try {
           const { error: err } = await adminApi.DELETE('/api/v1/admin/downstream-providers/{id}', { params: { path: { id } } });
-          if (err) { providerError = extractError(err, 'Failed to delete provider'); return; }
+          if (err) { providerError = extractError(err, m.llm_provider_delete_failed()); return; }
           const next = new Set(expandedProviderIds);
           next.delete(id);
           expandedProviderIds = next;
           // A pass-through's provider takes its server with it.
           await Promise.all([loadDownstreamProviders(), loadConfig()]);
         } catch (e) {
-          providerError = String(e).replace('Error: ', '');
+          providerError = thrownText(e);
         }
       },
     };
@@ -637,19 +669,28 @@
     const { data: preview, error: previewErr } = await adminApi.DELETE('/api/v1/admin/servers/{id}', {
       params: { path: { id: server.id }, query: { dry_run: true } },
     });
-    if (previewErr || !preview) { toast.error(extractError(previewErr, 'Cannot delete the pass-through')); return; }
+    if (previewErr || !preview) { toast.error(extractError(previewErr, m.llm_passthrough_cannot_delete())); return; }
     impactModal = {
       open: true,
-      title: 'Delete pass-through',
-      message: `Delete "${provider.name}"? ${preview.message ?? ''}`,
+      title: m.llm_passthrough_delete_title(),
+      message: [
+        m.llm_passthrough_delete_confirm({
+          name: provider.name,
+          overrides: preview.impact?.overrides_removed ?? 0,
+          workspaces: preview.impact?.workspaces_ungranted ?? 0,
+        }),
+        orphanedRoutesText(preview),
+      ].filter(Boolean).join(' '),
       affectedKeys: preview.impact?.keys_revoked ?? 0,
       affectedUsers: 0,
-      confirmLabel: 'Delete',
+      confirmLabel: m.common_delete(),
       onconfirm: async () => {
         impactModal.open = false;
         const { data, error: err } = await adminApi.DELETE('/api/v1/admin/servers/{id}', { params: { path: { id: server.id } } });
-        if (err) { toast.error(extractError(err, 'Failed to delete the pass-through')); return; }
-        toast.success(data?.message ?? 'Pass-through deleted.');
+        if (err) { toast.error(extractError(err, m.llm_passthrough_delete_failed())); return; }
+        const left = serverDeleteText(data);
+        if (left.orphaned) toast.warning(m.llm_server_routes_orphaned(), left.text);
+        else toast.success(m.llm_passthrough_deleted(), left.text);
         const next = new Set(expandedPassthroughIds);
         next.delete(provider.id);
         expandedPassthroughIds = next;
@@ -678,11 +719,11 @@
           icon: editProviderIcon || null,
         },
       });
-      if (err) { providerError = extractError(err, 'Failed to update provider'); savingProvider = false; return; }
+      if (err) { providerError = extractError(err, m.llm_provider_update_failed()); savingProvider = false; return; }
       editingProviderId = null;
       await loadDownstreamProviders();
     } catch (e) {
-      providerError = String(e).replace('Error: ', '');
+      providerError = thrownText(e);
     } finally {
       savingProvider = false;
     }
@@ -753,15 +794,15 @@
   // Drop every cached response for this alias across the fleet. Non-destructive
   // — the worst case is a recomputation — so no confirmation step.
   async function handleFlushRouteCache(providerId: string, routeId: string) {
-    const { data, error: err } = await adminApi.POST(
+    const { error: err } = await adminApi.POST(
       '/api/v1/admin/downstream-providers/{id}/routes/{route_id}/actions/flush-cache',
       { params: { path: { id: providerId, route_id: routeId } } },
     );
     if (err) {
-      toast.error(extractError(err, 'Failed to flush cached responses'));
+      toast.error(extractError(err, m.llm_cache_flush_failed()));
       return;
     }
-    toast.success(data?.message ?? 'Cached responses dropped');
+    toast.success(m.llm_cache_flushed());
   }
 
   // Load the selected model's presets for the route modal's preset picker.
@@ -791,11 +832,13 @@
     presetsLoading = false;
   }
 
-  const POSTURE_SUMMARY: Record<PresetResponse['client_posture'], string> = {
-    enforced: 'All parameters enforced',
-    listed: 'Users may set',
-    all: 'Users set everything (values are defaults)',
-  };
+  function postureSummary(preset: PresetResponse): string {
+    switch (preset.client_posture) {
+      case 'enforced': return m.llm_preset_posture_enforced();
+      case 'listed': return m.llm_posture_listed({ params: preset.client_params.join(', ') });
+      case 'all': return m.llm_posture_all();
+    }
+  }
 
   function openAddPreset() {
     editingPreset = null;
@@ -811,7 +854,7 @@
     showPresetForm = false;
     editingPreset = null;
     await loadPresets();
-    toast.success('Preset saved');
+    toast.success(m.llm_preset_saved());
   }
 
   async function setDefaultPreset(preset: PresetResponse) {
@@ -819,9 +862,9 @@
     const { error: err } = await adminApi.POST('/api/v1/admin/upstream-models/{model_id}/presets/{preset_id}/actions/set-default', {
       params: { path: { model_id: presetsModel.id, preset_id: preset.id } },
     });
-    if (err) { toast.error(extractError(err, 'Failed to set default')); return; }
+    if (err) { toast.error(extractError(err, m.llm_preset_default_failed())); return; }
     await loadPresets();
-    toast.success(`"${preset.name}" is now the default preset`);
+    toast.success(m.llm_preset_default_set({ name: preset.name }));
   }
 
   async function deletePreset(preset: PresetResponse) {
@@ -829,15 +872,15 @@
     const { error: err } = await adminApi.DELETE('/api/v1/admin/upstream-models/{model_id}/presets/{preset_id}', {
       params: { path: { model_id: presetsModel.id, preset_id: preset.id } },
     });
-    if (err) { toast.error(extractError(err, 'Failed to delete preset')); return; }
+    if (err) { toast.error(extractError(err, m.llm_preset_delete_failed())); return; }
     await loadPresets();
-    toast.success('Preset deleted');
+    toast.success(m.llm_preset_deleted());
   }
 
   // Short human summary of a preset's set fields for the list row — flattens the
   // Gemini generationConfig group and renders scalar fields as `key=value`.
   function presetSummary(settings: unknown): string {
-    if (!settings || typeof settings !== 'object') return 'passthrough';
+    if (!settings || typeof settings !== 'object') return m.llm_preset_empty();
     const parts: string[] = [];
     const walk = (obj: Record<string, unknown>) => {
       for (const [k, v] of Object.entries(obj)) {
@@ -847,7 +890,7 @@
       }
     };
     walk(settings as Record<string, unknown>);
-    return parts.length ? parts.join(' · ') : 'passthrough';
+    return parts.length ? parts.join(' · ') : m.llm_preset_empty();
   }
 
   async function handleSaveRoute(reassign = false) {
@@ -858,7 +901,7 @@
     // A route points at a model: an edit never saves without one (the edit's
     // PATCH would read an absent model as "unchanged" and keep the old one).
     if (!routeModel) {
-      routeError = 'Pick a server and a model.';
+      routeError = m.llm_route_pick();
       savingRoute = false;
       return;
     }
@@ -869,7 +912,7 @@
       const defaultForTags = parseTags(routeDefaultForTags);
       const orphan = defaultForTags.find((t) => !tags.includes(t));
       if (orphan) {
-        routeError = `Default-for-tag "${orphan}" is not in this route's tag list.`;
+        routeError = m.llm_route_tag_orphan({ tag: orphan });
         savingRoute = false;
         return;
       }
@@ -897,11 +940,11 @@
         });
         if (err) {
           if (extractErrorCode(err) === 'route_default_tag_conflict') {
-            routeConflictMsg = extractError(err, 'Another route already owns that default.');
+            routeConflictMsg = extractError(err, m.llm_route_default_taken());
             savingRoute = false;
             return;
           }
-          routeError = extractError(err, 'Failed to update route'); savingRoute = false; return;
+          routeError = extractError(err, m.llm_route_update_failed()); savingRoute = false; return;
         }
       } else {
         const { error: err } = await adminApi.POST('/api/v1/admin/downstream-providers/{id}/routes', {
@@ -921,11 +964,11 @@
         });
         if (err) {
           if (extractErrorCode(err) === 'route_default_tag_conflict') {
-            routeConflictMsg = extractError(err, 'Another route already owns that default.');
+            routeConflictMsg = extractError(err, m.llm_route_default_taken());
             savingRoute = false;
             return;
           }
-          routeError = extractError(err, 'Failed to create route'); savingRoute = false; return;
+          routeError = extractError(err, m.llm_route_create_failed()); savingRoute = false; return;
         }
       }
       showRouteModal = false;
@@ -942,7 +985,7 @@
       }
       await loadDownstreamProviders();
     } catch (e) {
-      routeError = String(e).replace('Error: ', '');
+      routeError = thrownText(e);
     } finally {
       savingRoute = false;
     }
@@ -961,20 +1004,20 @@
   function askDeleteRoute(provider: DownstreamProvider, route: DownstreamRoute) {
     const alias = route.alias || '--';
     pendingDelete = {
-      title: provider.byok ? 'Delete override' : 'Delete route',
+      title: provider.byok ? m.llm_override_delete_title() : m.llm_route_delete_title(),
       message: provider.byok
-        ? `Delete the override "${alias}" of "${provider.name}"? Its settings are lost, and it no longer redirects the model to your own upstream.`
-        : `Delete the route "${alias}" to ${route.upstream_model || 'no model'} from "${provider.name}"? Its settings are lost, and requests for the alias no longer reach this model through it.`,
-      confirmLabel: 'Delete',
+        ? m.llm_override_delete_confirm({ alias, provider: provider.name })
+        : m.llm_route_delete_confirm({ alias, model: route.upstream_model || m.llm_no_model(), provider: provider.name }),
+      confirmLabel: m.common_delete(),
       run: () => handleDeleteRoute(provider.id, route.id),
     };
   }
 
   function askDeletePassthrough(provider: DownstreamProvider, policy: RoutePolicyRow) {
     pendingDelete = {
-      title: 'Remove forwarded path',
-      message: `Remove the forwarded path "${policy.path_pattern}" from "${provider.name}"? Requests to it are no longer forwarded by this rule.`,
-      confirmLabel: 'Remove',
+      title: m.llm_path_remove_title(),
+      message: m.llm_path_remove_confirm({ path: policy.path_pattern, provider: provider.name }),
+      confirmLabel: m.common_remove(),
       run: () => handleDeletePassthrough(provider.id, policy.id),
     };
   }
@@ -983,10 +1026,10 @@
     routeError = '';
     try {
       const { error: err } = await adminApi.DELETE('/api/v1/admin/downstream-providers/{id}/routes/{route_id}', { params: { path: { id: providerId, route_id: routeId } } });
-      if (err) { routeError = extractError(err, 'Failed to delete route'); return; }
+      if (err) { routeError = extractError(err, m.llm_route_delete_failed()); return; }
       await loadDownstreamProviders();
     } catch (e) {
-      routeError = String(e).replace('Error: ', '');
+      routeError = thrownText(e);
     }
   }
 
@@ -997,12 +1040,12 @@
         params: { path: { id: providerId, route_id: route.id } },
         body: { enabled: !route.enabled },
       });
-      if (err) { routeError = extractError(err, 'Failed to toggle route'); return; }
+      if (err) { routeError = extractError(err, m.llm_route_toggle_failed()); return; }
       route.enabled = !route.enabled;
       // Another alias may be the clients' model now.
       await loadDownstreamProviders();
     } catch (e) {
-      routeError = String(e).replace('Error: ', '');
+      routeError = thrownText(e);
     }
   }
 
@@ -1031,7 +1074,7 @@
         }));
       passthroughPolicies = { ...passthroughPolicies, [providerId]: items };
     } catch (err) {
-      passthroughError = { ...passthroughError, [providerId]: extractError(err, 'Failed to load') };
+      passthroughError = { ...passthroughError, [providerId]: extractError(err, m.common_load_failed()) };
       passthroughPolicies = { ...passthroughPolicies, [providerId]: [] };
     } finally {
       passthroughLoading = { ...passthroughLoading, [providerId]: false };
@@ -1046,7 +1089,7 @@
       body: { downstream_id: providerId, path_pattern: pathVal, enabled: true },
     });
     if (err) {
-      passthroughError = { ...passthroughError, [providerId]: extractError(err, 'Failed to create') };
+      passthroughError = { ...passthroughError, [providerId]: extractError(err, m.llm_create_failed()) };
       return;
     }
     passthroughNewPath = { ...passthroughNewPath, [providerId]: '' };
@@ -1063,7 +1106,7 @@
       body: { enabled: !policy.enabled },
     });
     if (err) {
-      passthroughError = { ...passthroughError, [providerId]: extractError(err, 'Failed to toggle') };
+      passthroughError = { ...passthroughError, [providerId]: extractError(err, m.llm_toggle_failed()) };
       return;
     }
     const policies = passthroughPolicies[providerId] ?? [];
@@ -1079,7 +1122,7 @@
       params: { path: { id: policyId } },
     });
     if (err) {
-      passthroughError = { ...passthroughError, [providerId]: extractError(err, 'Failed to delete') };
+      passthroughError = { ...passthroughError, [providerId]: extractError(err, m.common_delete_failed()) };
       return;
     }
       const policies = passthroughPolicies[providerId] ?? [];
@@ -1134,7 +1177,7 @@
       params: { path: { id: server.id } },
       body: { auto_sync_enabled: next, force: true },
     });
-    if (err || !data) { toast.error(extractError(err, 'Failed to update autosync')); return; }
+    if (err || !data) { toast.error(extractError(err, m.llm_autosync_failed())); return; }
     // A read in flight is older than this save: it must not land after it.
     ++configGen;
     configLoading = false;
@@ -1150,7 +1193,7 @@
       params: { path: { id: server.id } },
       body: { enabled: next, force: true },
     });
-    if (err || !data) { toast.error(extractError(err, next ? 'Failed to enable the server' : 'Failed to disable the server')); return; }
+    if (err || !data) { toast.error(extractError(err, next ? m.llm_gw_server_enable_failed() : m.llm_gw_server_disable_failed())); return; }
     // Reads in flight are older than this save: they must not land after it.
     ++configGen;
     ++downstreamGen;
@@ -1165,17 +1208,17 @@
     syncingNowId = server.id;
     try {
       const { data, error: err } = await adminApi.POST('/api/v1/admin/servers/{id}/actions/sync-now', { params: { path: { id: server.id } } });
-      if (err || !data) { toast.error(extractError(err, 'Sync failed')); return; }
+      if (err || !data) { toast.error(extractError(err, m.llm_sync_failed())); return; }
       const parts: string[] = [];
-      if (data.added) parts.push(`${data.added} added`);
-      if (data.refreshed) parts.push(`${data.refreshed} refreshed`);
-      if (data.models_removed) parts.push(`${data.models_removed} removed`);
-      if (data.routes_disabled) parts.push(`${data.routes_disabled} routes disabled`);
+      if (data.added) parts.push(m.llm_sync_added({ count: data.added }));
+      if (data.refreshed) parts.push(m.llm_sync_refreshed({ count: data.refreshed }));
+      if (data.models_removed) parts.push(m.llm_sync_removed({ count: data.models_removed }));
+      if (data.routes_disabled) parts.push(m.llm_sync_routes_disabled({ count: data.routes_disabled }));
       // An endpoint that did not answer changed nothing — say so, or a sync
       // that removed less than expected reads as a bug.
       const silent = data.endpoints.filter((e) => !e.answered);
-      if (silent.length) parts.push(`${silent.length} endpoint${silent.length === 1 ? '' : 's'} did not answer (their models were kept)`);
-      toast.success(`Synced ${server.name}`, parts.length ? parts.join(', ') : 'Already up to date');
+      if (silent.length) parts.push(silent.length === 1 ? m.llm_sync_silent_one() : m.llm_sync_silent_other({ count: silent.length }));
+      toast.success(m.llm_synced({ server: server.name }), parts.length ? parts.join(', ') : m.llm_sync_up_to_date());
       await loadConfig();
     } finally {
       syncingNowId = null;
@@ -1195,7 +1238,7 @@
     syncLoading = true;
     try {
       const { data, error: err } = await adminApi.POST('/api/v1/admin/servers/{id}/actions/sync', { params: { path: { id: server.id } }});
-      if (err || !data) { syncError = extractError(err, 'Sync failed'); syncLoading = false; return; }
+      if (err || !data) { syncError = extractError(err, m.llm_sync_failed()); syncLoading = false; return; }
       syncResult = data;
       // Pre-select all new models
       for (const m of syncResult.new_models || []) {
@@ -1203,7 +1246,7 @@
       }
       syncSelectedNew = new Set(syncSelectedNew);
     } catch (e) {
-      syncError = String(e).replace('Error: ', '');
+      syncError = thrownText(e);
     } finally {
       syncLoading = false;
     }
@@ -1254,7 +1297,7 @@
         // they must stay refreshable — pinning them here would freeze an imported
         // model at the price it happened to carry on the day it was reviewed.
         const { error: addErr } = await adminApi.POST('/api/v1/admin/servers/{id}/models', { params: { path: { id: syncServerId } }, body: { models: newModels, from_discovery: true } });
-        if (addErr) { syncError = extractError(addErr, 'Failed to add models'); syncApplying = false; return; }
+        if (addErr) { syncError = extractError(addErr, m.llm_sync_add_failed()); syncApplying = false; return; }
       }
 
       // Delete removed models
@@ -1263,14 +1306,14 @@
         .map((m: RemovedModelInfo) => m.id);
       if (removeIds.length > 0) {
         const { data: delData, error: delErr } = await adminApi.DELETE('/api/v1/admin/servers/{id}/models', { params: { path: { id: syncServerId } }, body: { ids: removeIds } });
-        if (delErr) { syncError = extractError(delErr, 'Failed to remove models'); syncApplying = false; return; }
+        if (delErr) { syncError = extractError(delErr, m.llm_sync_remove_failed()); syncApplying = false; return; }
         notifyOrphanImpact(delData);
       }
 
       showSyncModal = false;
       await loadConfig();
     } catch (e) {
-      syncError = String(e).replace('Error: ', '');
+      syncError = thrownText(e);
     } finally {
       syncApplying = false;
     }
@@ -1304,7 +1347,7 @@
   );
   const reasoningInheritHint = $derived(
     modelModalForm.supports_reasoning === '' && !catalogKnown
-      ? 'Unless a catalog entry matches this model, a request translated from another protocol still asks it to reason. Choose Off to stop it.'
+      ? m.llm_reasoning_hint()
       : undefined,
   );
 
@@ -1468,7 +1511,7 @@
             ...pricing,
           },
         });
-        if (err) { modelError = extractError(err, 'Unknown error'); savingModel = false; return; }
+        if (err) { modelError = extractError(err, m.common_unknown_error()); savingModel = false; return; }
       } else if (modelModalServerId) {
         const { error: err } = await adminApi.POST('/api/v1/admin/servers/{id}/models', {
           params: { path: { id: modelModalServerId } },
@@ -1483,13 +1526,13 @@
             ...pricing,
           }] },
         });
-        if (err) { modelError = extractError(err, 'Unknown error'); savingModel = false; return; }
+        if (err) { modelError = extractError(err, m.common_unknown_error()); savingModel = false; return; }
       }
       showModelModal = false;
       editingModelData = null;
       await loadConfig();
     } catch (e) {
-      modelError = String(e).replace('Error: ', '');
+      modelError = thrownText(e);
     } finally {
       savingModel = false;
     }
@@ -1502,10 +1545,10 @@
         params: { path: { id: model.id } },
         body: { enabled: !model.enabled },
       });
-      if (err) { modelError = extractError(err, 'Failed to toggle model'); return; }
+      if (err) { modelError = extractError(err, m.llm_model_toggle_failed()); return; }
       model.enabled = !model.enabled;
     } catch (e) {
-      modelError = String(e).replace('Error: ', '');
+      modelError = thrownText(e);
     }
   }
 
@@ -1537,7 +1580,7 @@
       body: { server_id: serverId, enabled },
     });
     if (err) {
-      bulkModelError = extractError(err, 'Failed');
+      bulkModelError = extractError(err, m.common_failed());
     } else {
       bulkModelConfirm = null;
       await loadConfig();
@@ -1554,14 +1597,14 @@
         ? await adminApi.POST('/api/v1/admin/catalog/actions/remove-seeded', {})
         : await adminApi.POST('/api/v1/admin/catalog/actions/reset', {});
       if (err) {
-        catalogBulkError = extractError(err, 'Failed');
+        catalogBulkError = extractError(err, m.common_failed());
         return;
       }
       catalogBulkAction = null;
       // A removal unlinks the models pinned to its entries: reload them too.
       await Promise.all([loadCatalog(), loadConfig()]);
     } catch (e: unknown) {
-      catalogBulkError = e instanceof Error ? e.message : 'Network error';
+      catalogBulkError = e instanceof Error ? e.message : m.llm_network_error();
     } finally {
       catalogBulkLoading = false;
     }
@@ -1644,7 +1687,7 @@
           params: { path: { id: editingCatalogData.id } },
           body: { ...catalogPatch(editingCatalogData, catalogModalForm), rates: catRates },
         });
-        if (err) { catalogError = extractError(err, 'Unknown error'); return; }
+        if (err) { catalogError = extractError(err, m.common_unknown_error()); return; }
         savedId = editingCatalogData.id;
       } else {
         const { data: created, error: err } = await adminApi.POST('/api/v1/admin/catalog', {
@@ -1660,7 +1703,7 @@
             ...catCaps,
           },
         });
-        if (err) { catalogError = extractError(err, 'Unknown error'); return; }
+        if (err) { catalogError = extractError(err, m.common_unknown_error()); return; }
         savedId = created?.id ?? null;
       }
       showCatalogModal = false;
@@ -1668,14 +1711,14 @@
       await loadCatalog();
       showCatalogEntry(savedId);
     } catch (e) {
-      catalogError = String(e).replace('Error: ', '');
+      catalogError = thrownText(e);
     }
   }
 
   // -- Delete --
   function confirmDeleteServer(server: ServerResponse) {
     const modelCount = (modelsByServer[server.id] || []).length;
-    deleteTarget = { type: 'server', id: server.id, label: `${server.name} (${modelCount} models)` };
+    deleteTarget = { type: 'server', id: server.id, label: `${server.name} (${modelCountText(modelCount)})` };
   }
 
   function confirmDeleteModel(model: ModelResponse) {
@@ -1692,8 +1735,9 @@
 
   // Surface the orphaned-route fallout of a delete (model/server) so the operator
   // knows which downstreams now hold a dead route to clean up.
-  function notifyOrphanImpact(data: { message?: string | null; impact?: components['schemas']['ActionImpact'] | null } | undefined) {
-    if (orphanedRoutes(data) > 0 && data?.message) toast.warning('Routes orphaned', data.message);
+  function notifyOrphanImpact(data: { impact?: components['schemas']['ActionImpact'] | null } | undefined) {
+    const left = serverDeleteText(data);
+    if (left.orphaned) toast.warning(m.llm_server_routes_orphaned(), left.text);
   }
 
   async function executeDelete() {
@@ -1702,18 +1746,18 @@
     deleteError = '';
     if (deleteTarget.type === 'server') {
       const { data, error: err } = await adminApi.DELETE('/api/v1/admin/servers/{id}', { params: { path: { id: deleteTarget.id } } });
-      if (err) { deleteError = extractError(err, 'Failed to delete server'); deleting = false; return; }
+      if (err) { deleteError = extractError(err, m.llm_gw_server_delete_failed()); deleting = false; return; }
       notifyOrphanImpact(data);
       // A server delete may drop its downstream (a mirror, a pass-through).
       await Promise.all([loadConfig(), loadDownstreamProviders()]);
     } else if (deleteTarget.type === 'model') {
       const { data, error: err } = await adminApi.DELETE('/api/v1/admin/models/{id}', { params: { path: { id: deleteTarget.id } } });
-      if (err) { deleteError = extractError(err, 'Failed to delete model'); deleting = false; return; }
+      if (err) { deleteError = extractError(err, m.llm_model_delete_failed()); deleting = false; return; }
       notifyOrphanImpact(data);
       await loadConfig();
     } else {
       const { error: err } = await adminApi.DELETE('/api/v1/admin/catalog/{id}', { params: { path: { id: deleteTarget.id } } });
-      if (err) { deleteError = extractError(err, 'Failed to delete catalog entry'); deleting = false; return; }
+      if (err) { deleteError = extractError(err, m.llm_catalog_delete_failed()); deleting = false; return; }
       // A removal unlinks the models pinned to the entry: reload them too.
       await Promise.all([loadCatalog(), loadConfig()]);
     }
@@ -1727,34 +1771,36 @@
 {#if deleteTarget}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="fixed inset-0 z-50 flex items-center justify-center p-4" onkeydown={(e) => { if (e.key === 'Escape') cancelDelete(); }}>
-    <button class="absolute inset-0 bg-(--bg-scrim-strong) backdrop-blur-xs cursor-default" onclick={cancelDelete} tabindex="-1" aria-label="Close dialog"></button>
+    <button class="absolute inset-0 bg-(--bg-scrim-strong) backdrop-blur-xs cursor-default" onclick={cancelDelete} tabindex="-1" aria-label={m.llm_close_dialog()}></button>
     <div class="relative bg-(--bg-secondary) border border-(--border) rounded-2xl shadow-(--shadow-pop) max-w-sm w-full p-6 animate-dialog-in" role="dialog" aria-modal="true" tabindex="-1" {@attach fromAction(focusTrap, () => ({ autoFocus: 'close-button' as const }))}>
       <div class="w-12 h-12 rounded-full bg-(--error)/10 flex items-center justify-center mx-auto mb-4">
         <Icon name="triangleAlert" size="lg" tone="error" />
       </div>
       <h3 class="text-lg font-semibold text-(--text-primary) text-center">
-        Delete {deleteTarget.type === 'server' ? 'Server' : deleteTarget.type === 'model' ? 'Model' : 'Catalog Entry'}?
+        {deleteTarget.type === 'server' ? m.llm_delete_server_q() : deleteTarget.type === 'model' ? m.llm_delete_model_q() : m.llm_delete_catalog_q()}
       </h3>
-      <p class="text-sm text-(--text-secondary) text-center mt-2">This will permanently remove:</p>
+      <p class="text-sm text-(--text-secondary) text-center mt-2">{m.llm_delete_will_remove()}</p>
       <p class="text-center mt-1">
         <code class="text-sm font-mono text-(--text-primary) bg-(--bg-primary) px-2 py-0.5 rounded-sm">{deleteTarget.label}</code>
       </p>
       {#if deleteTarget.type === 'server'}
-        <p class="text-xs text-(--error) text-center mt-2">All models on this server will also be deleted.</p>
+        <p class="text-xs text-(--error) text-center mt-2">{m.llm_delete_all_models()}</p>
       {/if}
       {#if deleteTarget.type === 'server' || deleteTarget.type === 'model'}
         <p class="text-xs text-(--text-secondary) text-center mt-2">
-          Any custom downstream route using {deleteTarget.type === 'server' ? 'these models' : 'this model'} will be
-          <span class="text-(--warning)">disabled (orphaned)</span> for you to clean up — never silently removed.
+          <RichText
+            text={deleteTarget.type === 'server' ? m.llm_delete_routes_server() : m.llm_delete_routes_model()}
+            strongClass="font-normal text-(--warning)"
+          />
         </p>
       {/if}
-      <p class="text-xs text-(--error) text-center mt-3">This action cannot be undone.</p>
+      <p class="text-xs text-(--error) text-center mt-3">{m.llm_cannot_undo()}</p>
       <FormError message={deleteError} class="mt-3" />
       <div class="flex gap-3 mt-6">
-        <button onclick={cancelDelete} class="flex-1 px-4 py-2.5 rounded-lg border border-(--border) text-sm font-medium text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors">Cancel</button>
+        <button onclick={cancelDelete} class="flex-1 px-4 py-2.5 rounded-lg border border-(--border) text-sm font-medium text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors">{m.common_cancel()}</button>
         <button onclick={executeDelete} disabled={deleting} class="flex-1 px-4 py-2.5 rounded-lg bg-(--error) hover:bg-(--error)/85 text-(--error-fg) text-sm font-medium transition-colors disabled:opacity-50 flex items-center justify-center gap-2">
           {#if deleting}<Spinner />{/if}
-          Delete
+          {m.common_delete()}
         </button>
       </div>
     </div>
@@ -1765,20 +1811,20 @@
 {#if bulkModelConfirm}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="fixed inset-0 z-50 flex items-center justify-center p-4" onkeydown={(e) => { if (e.key === 'Escape') bulkModelConfirm = null; }}>
-    <button class="absolute inset-0 bg-(--bg-scrim-strong) backdrop-blur-xs cursor-default" onclick={() => bulkModelConfirm = null} tabindex="-1" aria-label="Close dialog"></button>
+    <button class="absolute inset-0 bg-(--bg-scrim-strong) backdrop-blur-xs cursor-default" onclick={() => bulkModelConfirm = null} tabindex="-1" aria-label={m.llm_close_dialog()}></button>
     <div class="relative bg-(--bg-secondary) border border-(--border) rounded-2xl shadow-(--shadow-pop) max-w-sm w-full p-6 animate-dialog-in" role="dialog" aria-modal="true" tabindex="-1" {@attach fromAction(focusTrap, () => ({ autoFocus: 'close-button' as const }))}>
       <div class="w-12 h-12 rounded-full bg-(--error)/10 flex items-center justify-center mx-auto mb-4">
         <Icon name="triangleAlert" size="lg" tone="error" />
       </div>
-      <h3 class="text-lg font-semibold text-(--text-primary) text-center">Disable All Models?</h3>
-      <p class="text-sm text-(--text-secondary) text-center mt-2">This will disable all <strong>{bulkModelConfirm.modelCount}</strong> models on <strong>{bulkModelConfirm.serverName}</strong>.</p>
-      <p class="text-xs text-(--error) text-center mt-2">No traffic will be routed to this server until models are re-enabled.</p>
+      <h3 class="text-lg font-semibold text-(--text-primary) text-center">{m.llm_disable_all_q()}</h3>
+      <p class="text-sm text-(--text-secondary) text-center mt-2">{m.llm_disable_all_text({ count: bulkModelConfirm.modelCount, server: bulkModelConfirm.serverName })}</p>
+      <p class="text-xs text-(--error) text-center mt-2">{m.llm_disable_all_effect()}</p>
       <FormError message={bulkModelError} class="mt-3" />
       <div class="flex gap-3 mt-6">
-        <button onclick={() => bulkModelConfirm = null} class="flex-1 px-4 py-2.5 rounded-lg border border-(--border) text-sm font-medium text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors">Cancel</button>
+        <button onclick={() => bulkModelConfirm = null} class="flex-1 px-4 py-2.5 rounded-lg border border-(--border) text-sm font-medium text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors">{m.common_cancel()}</button>
         <button onclick={() => { if (bulkModelConfirm) handleBulkUpdateModels(bulkModelConfirm.serverId, false); }} disabled={bulkModelUpdating} class="flex-1 px-4 py-2.5 rounded-lg bg-(--error) hover:bg-(--error)/85 text-(--error-fg) text-sm font-medium transition-colors disabled:opacity-50 flex items-center justify-center gap-2">
           {#if bulkModelUpdating}<Spinner />{/if}
-          Disable All
+          {m.llm_disable_all()}
         </button>
       </div>
     </div>
@@ -1789,26 +1835,26 @@
 {#if catalogBulkAction}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="fixed inset-0 z-50 flex items-center justify-center p-4" onkeydown={(e) => { if (e.key === 'Escape') catalogBulkAction = null; }}>
-    <button class="absolute inset-0 bg-(--bg-scrim-strong) backdrop-blur-xs cursor-default" onclick={() => catalogBulkAction = null} tabindex="-1" aria-label="Close dialog"></button>
+    <button class="absolute inset-0 bg-(--bg-scrim-strong) backdrop-blur-xs cursor-default" onclick={() => catalogBulkAction = null} tabindex="-1" aria-label={m.llm_close_dialog()}></button>
     <div class="relative bg-(--bg-secondary) border border-(--border) rounded-2xl shadow-(--shadow-pop) max-w-sm w-full p-6 animate-dialog-in" role="dialog" aria-modal="true" tabindex="-1" {@attach fromAction(focusTrap, () => ({ autoFocus: 'close-button' as const }))}>
       <div class="w-12 h-12 rounded-full bg-(--error)/10 flex items-center justify-center mx-auto mb-4">
         <Icon name="triangleAlert" size="lg" tone="error" />
       </div>
       {#if catalogBulkAction === 'remove-seeded'}
-        <h3 class="text-lg font-semibold text-(--text-primary) text-center">Remove All Seeded Entries?</h3>
-        <p class="text-sm text-(--text-secondary) text-center mt-2">This will remove all <strong>{seededCount}</strong> built-in catalog entries. Custom entries will be kept.</p>
-        <p class="text-xs text-(--text-secondary) text-center mt-2">Removed entries will not reappear on restart.</p>
+        <h3 class="text-lg font-semibold text-(--text-primary) text-center">{m.llm_remove_seeded_q()}</h3>
+        <p class="text-sm text-(--text-secondary) text-center mt-2"><RichText text={m.llm_remove_seeded_text({ count: seededCount })} /></p>
+        <p class="text-xs text-(--text-secondary) text-center mt-2">{m.llm_remove_seeded_final()}</p>
       {:else}
-        <h3 class="text-lg font-semibold text-(--text-primary) text-center">Reset Entire Catalog?</h3>
-        <p class="text-sm text-(--text-secondary) text-center mt-2">This will remove all <strong>{catalog.length}</strong> entries (built-in and custom), then re-seed from the default model database.</p>
-        <p class="text-xs text-(--error) text-center mt-2">Custom pricing and manually added entries will be lost.</p>
+        <h3 class="text-lg font-semibold text-(--text-primary) text-center">{m.llm_reset_catalog_q()}</h3>
+        <p class="text-sm text-(--text-secondary) text-center mt-2"><RichText text={m.llm_reset_catalog_text({ count: catalog.length })} /></p>
+        <p class="text-xs text-(--error) text-center mt-2">{m.llm_reset_catalog_lost()}</p>
       {/if}
       <FormError message={catalogBulkError} class="mt-3" />
       <div class="flex gap-3 mt-6">
-        <button onclick={() => catalogBulkAction = null} class="flex-1 px-4 py-2.5 rounded-lg border border-(--border) text-sm font-medium text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors">Cancel</button>
+        <button onclick={() => catalogBulkAction = null} class="flex-1 px-4 py-2.5 rounded-lg border border-(--border) text-sm font-medium text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors">{m.common_cancel()}</button>
         <button onclick={handleCatalogBulkAction} disabled={catalogBulkLoading} class="flex-1 px-4 py-2.5 rounded-lg bg-(--error) hover:bg-(--error)/85 text-(--error-fg) text-sm font-medium transition-colors disabled:opacity-50 flex items-center justify-center gap-2">
           {#if catalogBulkLoading}<Spinner />{/if}
-          {catalogBulkAction === 'remove-seeded' ? 'Remove Seeded' : 'Reset Catalog'}
+          {catalogBulkAction === 'remove-seeded' ? m.llm_remove_seeded() : m.llm_reset_catalog()}
         </button>
       </div>
     </div>
@@ -1827,13 +1873,13 @@
 />
 
 <!-- ===== Sync Models Modal ===== -->
-<Modal open={showSyncModal} title="Sync Models" onclose={() => showSyncModal = false}>
-  <p class="text-sm text-(--text-secondary) mb-4">Discover models on <span class="font-medium text-(--text-primary)">{syncServerName}</span></p>
+<Modal open={showSyncModal} title={m.llm_sync_title()} onclose={() => showSyncModal = false}>
+  <p class="text-sm text-(--text-secondary) mb-4">{m.llm_sync_discover_on()} <span class="font-medium text-(--text-primary)">{syncServerName}</span></p>
 
   {#if syncLoading}
     <div class="flex items-center gap-3 py-12 justify-center text-(--text-secondary)">
       <div class="w-5 h-5 border-2 border-(--accent) border-t-transparent rounded-full animate-spin"></div>
-      Discovering models...
+      {m.llm_sync_discovering()}
     </div>
   {:else if syncError && !syncResult}
     <FormError message={syncError} />
@@ -1841,16 +1887,16 @@
     {const sync = $derived(syncResult)}
     {#if sync.endpoints.length > 1 || sync.endpoints.some((e) => !e.answered || e.kept)}
       <div class="mb-6 space-y-1" data-testid="sync-endpoints">
-        <h4 class="text-sm font-semibold text-(--text-secondary) mb-1">Endpoints</h4>
+        <h4 class="text-sm font-semibold text-(--text-secondary) mb-1">{m.llm_server_endpoints()}</h4>
         {#each sync.endpoints as ep (ep.endpoint_id)}
           <p class="text-xs text-(--text-secondary)">
             <span class="font-mono text-(--text-primary)">{ep.url}</span> —
             {#if !ep.answered}
-              did not answer ({ep.reason ?? 'no reason given'}): its models were kept, nothing removed
+              {m.llm_sync_no_answer({ reason: ep.reason ?? m.llm_sync_no_reason() })}
             {:else if ep.kept}
-              listed {ep.listed}; the ones it omitted were kept ({ep.kept.replaceAll('_', ' ')})
+              {m.llm_sync_listed_kept({ count: ep.listed, reason: keptReason(ep.kept) })}
             {:else}
-              listed {ep.listed}
+              {m.llm_sync_listed({ count: ep.listed })}
             {/if}
           </p>
         {/each}
@@ -1860,7 +1906,7 @@
     {#if (sync.new_models || []).length > 0}
       <div class="mb-6">
         <div class="flex items-center justify-between mb-2">
-          <h4 class="text-sm font-semibold text-(--success)">New Models ({sync.new_models.length})</h4>
+          <h4 class="text-sm font-semibold text-(--success)">{m.llm_sync_new({ count: sync.new_models.length })}</h4>
           <button onclick={() => {
             if (syncSelectedNew.size === sync.new_models.length) {
               syncSelectedNew = new Set();
@@ -1868,7 +1914,7 @@
               syncSelectedNew = new Set(sync.new_models.map((m: DiscoveredModel) => m.id));
             }
           }} class="text-xs text-(--accent) hover:text-(--accent-hover)">
-            {syncSelectedNew.size === sync.new_models.length ? 'Select None' : 'Select All'}
+            {syncSelectedNew.size === sync.new_models.length ? m.llm_select_none() : m.llm_select_all()}
           </button>
         </div>
         <div class="space-y-1.5">
@@ -1877,10 +1923,10 @@
               <input type="checkbox" checked={syncSelectedNew.has(model.id)} onchange={() => toggleSyncNew(model.id)} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" />
               <span class="font-mono text-sm text-(--text-primary) flex-1">{model.id}</span>
               {#if model.decision_model}
-                <span class="text-xs text-(--text-secondary)">Decision model</span>
+                <span class="text-xs text-(--text-secondary)">{m.llm_decision_model()}</span>
               {/if}
               {#if model.context_window}
-                <span class="text-xs text-(--text-secondary)">{(model.context_window / 1000).toFixed(0)}k ctx</span>
+                <span class="text-xs text-(--text-secondary)">{m.llm_ctx({ size: (model.context_window / 1000).toFixed(0) })}</span>
               {/if}
             </label>
           {/each}
@@ -1891,7 +1937,7 @@
     <!-- Existing models -->
     {#if (sync.existing || []).length > 0}
       <div class="mb-6">
-        <h4 class="text-sm font-semibold text-(--text-secondary) mb-2">Existing Models ({sync.existing.length})</h4>
+        <h4 class="text-sm font-semibold text-(--text-secondary) mb-2">{m.llm_sync_existing({ count: sync.existing.length })}</h4>
         <div class="space-y-1">
           {#each sync.existing as model}
             <div class="flex items-center gap-3 px-3 py-2 rounded-lg opacity-60">
@@ -1907,16 +1953,14 @@
     {#if (sync.removed || []).length > 0}
       {#if sync.unattended_refuses}
         <div class="mb-4" data-testid="sync-unattended-refuses">
-          <Callout severity="warning" title="The server's list is much shorter than before">
-            Sync now would not make all of these removals, and may refuse the sync altogether: the
-            server's list is implausibly short against what it listed before. If it is still starting or was only briefly unreachable, close this and review
-            again once it is fully up. Remove them only if the server really serves fewer models now.
+          <Callout severity="warning" title={m.llm_sync_short_title()}>
+            {m.llm_sync_short_text()}
           </Callout>
         </div>
       {/if}
       <div class="mb-6">
         <div class="flex items-center justify-between mb-2">
-          <h4 class="text-sm font-semibold text-(--warning)">Removed Models ({sync.removed.length})</h4>
+          <h4 class="text-sm font-semibold text-(--warning)">{m.llm_sync_removed_title({ count: sync.removed.length })}</h4>
           <button onclick={() => {
             if (syncSelectedRemoved.size === sync.removed.length) {
               syncSelectedRemoved = new Set();
@@ -1924,7 +1968,7 @@
               syncSelectedRemoved = new Set(sync.removed.map((m: RemovedModelInfo) => m.id));
             }
           }} class="text-xs text-(--accent) hover:text-(--accent-hover)">
-            {syncSelectedRemoved.size === sync.removed.length ? 'Select None' : 'Select All'}
+            {syncSelectedRemoved.size === sync.removed.length ? m.llm_select_none() : m.llm_select_all()}
           </button>
         </div>
         <div class="space-y-1.5">
@@ -1933,9 +1977,9 @@
               <input type="checkbox" checked={syncSelectedRemoved.has(model.id)} onchange={() => toggleSyncRemoved(model.id)} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" />
               <span class="font-mono text-sm text-(--text-primary) flex-1">{model.upstream_model}</span>
               {#if model.in_use}
-                <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-(--error)/15 text-(--error)" title="This model has hand-built routes — removing it keeps them as orphaned (disabled, flagged) for you to clean up, never deleted">
+                <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-(--error)/15 text-(--error)" title={m.llm_sync_in_use_title()}>
                   <Icon name="triangleAlert" size="sm" tone="warning" />
-                  In use{#if model.route_count} ({model.route_count} {model.route_count === 1 ? 'route' : 'routes'}){/if}
+                  {model.route_count ? m.llm_sync_in_use_routes({ routes: routeCountText(model.route_count) }) : m.llm_sync_in_use()}
                 </span>
               {/if}
             </label>
@@ -1948,7 +1992,7 @@
     {#if (sync.new_models || []).length === 0 && (sync.removed || []).length === 0}
       <div class="py-8 text-center">
         <div class="mx-auto mb-2 inline-block"><Icon name="check" size="lg" tone="success" /></div>
-        <p class="text-(--text-secondary)">All models are in sync</p>
+        <p class="text-(--text-secondary)">{m.llm_sync_all()}</p>
       </div>
     {/if}
 
@@ -1959,10 +2003,10 @@
     {#if syncResult && (syncSelectedNew.size > 0 || syncSelectedRemoved.size > 0)}
       <button onclick={applySyncChanges} disabled={syncApplying} class="btn-primary px-5 flex items-center gap-2">
         {#if syncApplying}<Spinner />{/if}
-        Apply Changes ({syncSelectedNew.size} add, {syncSelectedRemoved.size} remove)
+        {m.llm_sync_apply({ added: syncSelectedNew.size, removed: syncSelectedRemoved.size })}
       </button>
     {/if}
-    <button onclick={() => showSyncModal = false} class="px-5 py-2 border border-(--border) rounded-lg text-(--text-secondary) text-sm hover:text-(--text-primary) transition-colors">Close</button>
+    <button onclick={() => showSyncModal = false} class="px-5 py-2 border border-(--border) rounded-lg text-(--text-secondary) text-sm hover:text-(--text-primary) transition-colors">{m.common_close()}</button>
   </div>
 </Modal>
 
@@ -1970,7 +2014,7 @@
   <div class="px-6 pt-4">
     <Callout
       severity="warning"
-      title={`${collisions.length} model alias${collisions.length === 1 ? '' : 'es'} resolve to different upstream models across providers`}
+      title={collisions.length === 1 ? m.llm_collisions_one() : m.llm_collisions_other({ count: collisions.length })}
     >
       {#snippet children()}
         <ul class="mt-1 space-y-1 text-xs">
@@ -1983,10 +2027,7 @@
           {/each}
         </ul>
         <p class="mt-1.5 text-xs text-(--text-tertiary)">
-          A request for one of these aliases load-balances across the listed models. Each
-          conversation is automatically pinned to one model for its whole session so the
-          provider's prompt cache keeps hitting across turns; distinct conversations are spread by
-          weight. If that's unintended, give the routes distinct aliases.
+          {m.llm_collisions_text()}
         </p>
       {/snippet}
     </Callout>
@@ -2004,21 +2045,21 @@
               <div class="border-t border-(--border)">
                   {#if provider.byok}
                     <p class="px-5 py-3 text-xs text-(--text-secondary) border-b border-(--border)">
-                      BYOK pass-through. Every model not listed here passes through to the provider with the client's own credential.
-                      {visibleRoutes.length > 0 ? 'The routes below override specific models with your own upstream.' : 'Add a route to override a single model (e.g. point a fast-tier model at an on-prem upstream) — the rest still pass through.'}
+                      {m.llm_byok_intro()}
+                      {visibleRoutes.length > 0 ? m.llm_byok_intro_routes() : m.llm_byok_intro_none()}
                     </p>
                   {/if}
                   {#if visibleRoutes.length > 0}
                     <table class="w-full text-sm">
                       <thead>
                         <tr class="border-b border-(--border) bg-(--bg-primary)/30">
-                          <th class="px-5 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Alias</th>
-                          <th class="px-5 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Upstream Model</th>
-                          <th class="px-5 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Server</th>
-                          <th class="px-5 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">CW</th>
-                          <th class="px-5 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">P/W</th>
-                          <th class="px-5 py-2.5 text-center text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Status</th>
-                          <th class="px-5 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Actions</th>
+                          <th class="px-5 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_alias()}</th>
+                          <th class="px-5 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_upstream_model()}</th>
+                          <th class="px-5 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_server()}</th>
+                          <th class="px-5 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_col_cw()}</th>
+                          <th class="px-5 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_col_pw()}</th>
+                          <th class="px-5 py-2.5 text-center text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_status()}</th>
+                          <th class="px-5 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_actions()}</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -2027,19 +2068,19 @@
                             <td class="px-5 py-2.5 font-medium text-(--text-primary) font-mono">
                               {route.alias || '--'}
                               {#if route.model_type && route.model_type !== 'text'}
-                                <span class="ml-1.5 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium {modelTypeBadgeClass(route.model_type)}">{route.model_type}</span>
+                                <span class="ml-1.5 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium {modelTypeBadgeClass(route.model_type)}">{modelTypeLabel(route.model_type)}</span>
                               {/if}
-                              {#if route.resolved_supports_vision}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-teal-bg) text-(--success)">vision</span>{/if}
-                              {#if route.resolved_supports_function_calling}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--warning-bg) text-(--warning)">tools</span>{/if}
-                              {#if route.resolved_supports_reasoning}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-violet-bg) text-(--tag-violet-text)">reasoning</span>{/if}
-                              {#if route.resolved_supports_caching}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-blue-bg) text-(--tag-blue-text)">cache</span>{/if}
-                              {#if route.resolved_supports_audio_input}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-cyan-bg) text-(--tag-cyan-text)">audio-in</span>{/if}
-                              {#if route.resolved_supports_audio_output}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-cyan-bg) text-(--tag-cyan-text)">audio-out</span>{/if}
-                              {#if route.resolved_supports_video_input}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-pink-bg) text-(--tag-pink-text)">video</span>{/if}
-                              {#if route.resolved_supports_pdf_input}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-orange-bg) text-(--tag-orange-text)">pdf</span>{/if}
-                              {#if route.resolved_supports_response_schema}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-teal-bg) text-(--tag-teal-text)">schema</span>{/if}
-                              {#if !route.resolved_supports_system_messages}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--error-bg) text-(--error)">no-system</span>{/if}
-                              {#if route.cache_preset_name}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-violet-bg) text-(--tag-violet-text)" title="Responses on this alias are served from the &quot;{route.cache_preset_name}&quot; cache preset.">cached</span>{/if}
+                              {#if route.resolved_supports_vision}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-teal-bg) text-(--success)">{m.llm_cap_vision()}</span>{/if}
+                              {#if route.resolved_supports_function_calling}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--warning-bg) text-(--warning)">{m.llm_cap_tools()}</span>{/if}
+                              {#if route.resolved_supports_reasoning}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-violet-bg) text-(--tag-violet-text)">{m.llm_cap_reasoning()}</span>{/if}
+                              {#if route.resolved_supports_caching}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-blue-bg) text-(--tag-blue-text)">{m.llm_cap_cache()}</span>{/if}
+                              {#if route.resolved_supports_audio_input}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-cyan-bg) text-(--tag-cyan-text)">{m.llm_cap_audio_in()}</span>{/if}
+                              {#if route.resolved_supports_audio_output}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-cyan-bg) text-(--tag-cyan-text)">{m.llm_cap_audio_out()}</span>{/if}
+                              {#if route.resolved_supports_video_input}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-pink-bg) text-(--tag-pink-text)">{m.llm_type_video()}</span>{/if}
+                              {#if route.resolved_supports_pdf_input}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-orange-bg) text-(--tag-orange-text)">{m.llm_cap_pdf()}</span>{/if}
+                              {#if route.resolved_supports_response_schema}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-teal-bg) text-(--tag-teal-text)">{m.llm_cap_schema()}</span>{/if}
+                              {#if !route.resolved_supports_system_messages}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--error-bg) text-(--error)">{m.llm_cap_no_system()}</span>{/if}
+                              {#if route.cache_preset_name}<span class="ml-1 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-violet-bg) text-(--tag-violet-text)" title={m.llm_cached_title({ preset: route.cache_preset_name })}>{m.llm_cached()}</span>{/if}
                               {#each route.client_models as use (`${use.client}:${use.role}`)}<span class="ml-1"><TagBadge color="teal" title={clientModelTitle(use)}>{use.client}:{use.role}</TagBadge></span>{/each}
                             </td>
                             <td class="px-5 py-2.5 text-(--text-secondary) font-mono">{route.upstream_model || '--'}</td>
@@ -2056,25 +2097,25 @@
                                 <Switch
                                   size="sm"
                                   checked={route.enabled}
-                                  label="Enable {route.alias || 'route'}"
+                                  label={m.llm_enable_name({ name: route.alias || '--' })}
                                   save={() => handleToggleRouteEnabled(provider.id, route)}
                                   disabled={route.model_id === null}
-                                  title={route.model_id === null ? 'Orphaned — its model was deleted. Repoint (Edit) or delete this route.' : (route.enabled ? 'Enabled' : 'Disabled')}
+                                  title={route.model_id === null ? m.llm_route_orphaned_title() : (route.enabled ? m.llm_route_on() : m.llm_route_off())}
                                 />
                                 {#if route.auto_synced}
-                                  <span class="text-[9px] text-(--tag-blue-text)" title="Auto-synced from upstream">S</span>
+                                  <span class="text-[9px] text-(--tag-blue-text)" title={m.llm_route_synced_title()}>S</span>
                                 {/if}
                                 {#if route.disabled_reason === 'upstream_model_deleted' || route.model_id === null}
-                                  <span class="inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--error-bg) text-(--error)" title="The upstream model was deleted — this route is orphaned. Delete it or repoint it to another model.">orphaned</span>
+                                  <span class="inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--error-bg) text-(--error)" title={m.llm_route_model_deleted_title()}>{m.llm_route_orphaned()}</span>
                                 {:else if route.disabled_reason === 'upstream_model_vanished'}
-                                  <span class="inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-orange-bg) text-(--tag-orange-text)" title="The upstream model vanished from the provider — this route is re-enabled automatically if it returns.">unavailable</span>
+                                  <span class="inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-orange-bg) text-(--tag-orange-text)" title={m.llm_route_vanished_title()}>{m.llm_route_unavailable()}</span>
                                 {/if}
                               </div>
                             </td>
                             <td class="px-5 py-2.5 text-right">
                               <div class="flex items-center justify-end gap-3">
-                                <button onclick={() => openEditRoute(provider.id, route)} class="text-xs text-(--accent) hover:underline font-medium">Edit</button>
-                                <button onclick={() => askDeleteRoute(provider, route)} class="text-xs text-(--error) hover:underline font-medium">Delete</button>
+                                <button onclick={() => openEditRoute(provider.id, route)} class="text-xs text-(--accent) hover:underline font-medium">{m.common_edit()}</button>
+                                <button onclick={() => askDeleteRoute(provider, route)} class="text-xs text-(--error) hover:underline font-medium">{m.common_delete()}</button>
                               </div>
                             </td>
                           </tr>
@@ -2083,7 +2124,7 @@
                     </table>
                   {:else}
                     <div class="px-6 py-6 text-center text-sm text-(--text-secondary)">
-                      No routes configured. Add a route to map model aliases to upstream servers.
+                      {m.llm_no_routes()}
                     </div>
                   {/if}
                   <FormError message={routeError} class="mx-4 mb-3" />
@@ -2096,7 +2137,7 @@
                       class="flex items-center gap-2 w-full px-5 py-3 text-left hover:bg-(--bg-elevated) transition-colors"
                     >
                       <span class="inline-flex transition-transform {ptExpanded ? 'rotate-90' : ''}"><Icon name="chevronRight" size="sm" tone="neutral" /></span>
-                      <span class="text-xs font-medium text-(--text-secondary) uppercase tracking-wider">Forwarded paths</span>
+                      <span class="text-xs font-medium text-(--text-secondary) uppercase tracking-wider">{m.llm_forwarded_paths()}</span>
                       <span class="px-1.5 py-0.5 text-[10px] font-mono rounded-full bg-(--bg-primary) text-(--text-secondary) border border-(--border)">{ptPolicies.length}</span>
                     </button>
 
@@ -2109,9 +2150,9 @@
                             <table class="w-full text-sm mb-3">
                               <thead>
                                 <tr class="border-b border-(--border) bg-(--bg-primary)/30">
-                                  <th class="px-4 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Path</th>
-                                  <th class="px-4 py-2 text-center text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Status</th>
-                                  <th class="px-4 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Actions</th>
+                                  <th class="px-4 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_col_path()}</th>
+                                  <th class="px-4 py-2 text-center text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_status()}</th>
+                                  <th class="px-4 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_actions()}</th>
                                 </tr>
                               </thead>
                               <tbody>
@@ -2122,20 +2163,20 @@
                                       <Switch
                                         size="sm"
                                         checked={policy.enabled}
-                                        label="Enable {policy.path_pattern}"
+                                        label={m.llm_enable_name({ name: policy.path_pattern })}
                                         save={() => handleTogglePassthrough(provider.id, policy)}
-                                        title={policy.enabled ? 'Enabled' : 'Disabled'}
+                                        title={policy.enabled ? m.common_enabled() : m.common_disabled()}
                                       />
                                     </td>
                                     <td class="px-4 py-2 text-right">
-                                      <button onclick={() => askDeletePassthrough(provider, policy)} class="text-xs text-(--error) hover:underline font-medium">Remove</button>
+                                      <button onclick={() => askDeletePassthrough(provider, policy)} class="text-xs text-(--error) hover:underline font-medium">{m.common_remove()}</button>
                                     </td>
                                   </tr>
                                 {/each}
                               </tbody>
                             </table>
                           {:else}
-                            <p class="text-sm text-(--text-secondary) py-2">No forwarded paths. Add a path to forward it as-is through this downstream provider (no analysis or filtering).</p>
+                            <p class="text-sm text-(--text-secondary) py-2">{m.llm_no_paths()}</p>
                           {/if}
 
                           <FormError message={ptError} class="mb-3" />
@@ -2153,13 +2194,13 @@
                                 disabled={!(passthroughNewPath[provider.id] ?? '').trim()}
                                 class="btn-primary px-3 py-1.5 text-xs"
                               >
-                                Save
+                                {m.common_save()}
                               </button>
                               <button
                                 onclick={() => { const next = new Set(passthroughShowAdd); next.delete(provider.id); passthroughShowAdd = next; passthroughNewPath = { ...passthroughNewPath, [provider.id]: '' }; }}
                                 class="px-3 py-1.5 bg-(--bg-secondary) border border-(--border) rounded-lg text-(--text-primary) text-xs font-medium transition-colors"
                               >
-                                Cancel
+                                {m.common_cancel()}
                               </button>
                             </div>
                           {:else}
@@ -2167,7 +2208,7 @@
                               onclick={() => { const next = new Set(passthroughShowAdd); next.add(provider.id); passthroughShowAdd = next; }}
                               class="mt-2 text-xs text-(--accent) hover:underline font-medium"
                             >
-                              + Add Path
+                              {m.llm_add_path()}
                             </button>
                           {/if}
                         {/if}
@@ -2178,17 +2219,17 @@
 {/snippet}
 
 <TabbedPage
-  title="LLM Gateway"
-  tabs={[{ id: 'downstream', label: 'Downstream' }, { id: 'upstream', label: 'Upstream' }, { id: 'passthrough', label: 'Pass-through' }]}
+  title={m.gateways_llm_title()}
+  tabs={[{ id: 'downstream', label: m.llm_tab_downstream() }, { id: 'upstream', label: m.llm_tab_upstream() }, { id: 'passthrough', label: m.llm_tab_passthrough() }]}
   activeTab={tab.current}
   onTabChange={switchLlmTab}
 >
   {#snippet actions()}
     {#if tab.current === 'upstream' || tab.current === 'passthrough'}
-      <button onclick={() => (showWizard = true)} data-testid="add-server" class="btn-primary">+ Add Server</button>
+      <button onclick={() => (showWizard = true)} data-testid="add-server" class="btn-primary">{m.llm_add_server()}</button>
     {:else if tab.current === 'downstream'}
       <button onclick={() => showNewProvider = !showNewProvider} class="btn-primary">
-        {showNewProvider ? 'Cancel' : '+ New Downstream'}
+        {showNewProvider ? m.common_cancel() : m.llm_new_downstream()}
       </button>
     {/if}
   {/snippet}
@@ -2199,20 +2240,21 @@
     {#if showNewProvider}
       <div class="card p-5">
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
-          <label class="block text-xs text-(--text-secondary) mb-1.5 uppercase tracking-wider">Provider Name <span class="text-(--error)">*</span>
-            <input bind:value={newProviderName} placeholder="e.g. Internal API" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
+          <label class="block text-xs text-(--text-secondary) mb-1.5 uppercase tracking-wider">{m.llm_provider_name()} <span class="text-(--error)">*</span>
+            <input bind:value={newProviderName} placeholder={m.llm_provider_name_placeholder()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
           </label>
-          <label class="block text-xs text-(--text-secondary) mb-1.5 uppercase tracking-wider">Description
-            <input bind:value={newProviderDesc} placeholder="Optional description" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
+          <label class="block text-xs text-(--text-secondary) mb-1.5 uppercase tracking-wider">{m.common_description()}
+            <input bind:value={newProviderDesc} placeholder={m.llm_description_placeholder()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
           </label>
         </div>
         <div class="mb-4">
-          <span class="block text-xs text-(--text-secondary) mb-1.5 uppercase tracking-wider">Icon</span>
+          <span class="block text-xs text-(--text-secondary) mb-1.5 uppercase tracking-wider">{m.llm_icon()}</span>
           <div class="flex flex-wrap gap-1.5">
             {#each Object.entries(PROVIDER_ICONS) as [key, pi]}
               <button
                 type="button"
                 onclick={() => newProviderIcon = newProviderIcon === key ? '' : key}
+                aria-pressed={newProviderIcon === key}
                 class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors border {newProviderIcon === key ? 'bg-(--accent)/15 border-(--accent) text-(--accent)' : 'bg-(--bg-primary) border-(--border) text-(--text-secondary) hover:text-(--text-primary)'}"
               >
                 <ProviderIcon name={key} size="md" className="shrink-0" />
@@ -2223,7 +2265,7 @@
         </div>
         <FormError message={providerError} class="mb-4" />
         <button onclick={handleCreateProvider} disabled={creatingProvider || !newProviderName.trim()} class="btn-primary px-5">
-          {creatingProvider ? 'Creating…' : 'Create Downstream'}
+          {creatingProvider ? m.common_creating() : m.llm_create_downstream()}
         </button>
       </div>
     {/if}
@@ -2235,20 +2277,20 @@
 
     {#if passthroughProviders.length > 0}
       <p class="text-xs text-(--text-secondary)" data-testid="passthrough-pointer">
-        {passthroughProviders.length} pass-through provider{passthroughProviders.length === 1 ? '' : 's'} — clients bring their own key — on the
-        <button type="button" onclick={() => switchLlmTab('passthrough')} class="text-(--accent) hover:underline font-medium">Pass-through tab</button>.
+        {passthroughProviders.length === 1 ? m.llm_passthrough_pointer_one() : m.llm_passthrough_pointer_other({ count: passthroughProviders.length })}
+        <button type="button" onclick={() => switchLlmTab('passthrough')} class="text-(--accent) hover:underline font-medium">{m.llm_passthrough_tab()}</button>.
       </p>
     {/if}
     {#if downstreamView.skeleton}
       <Skeleton height="4rem" rounded="rounded-xl" />
     {:else if visibleDownstreamProviders.length === 0}
       <div class="card py-12 text-center">
-        <p class="text-(--text-secondary)">No downstream providers configured</p>
-        <p class="text-sm text-(--text-secondary) mt-1">Use “+ New Downstream” above to define model routing policies for clients</p>
+        <p class="text-(--text-secondary)">{m.llm_no_downstream()}</p>
+        <p class="text-sm text-(--text-secondary) mt-1">{m.llm_no_downstream_text()}</p>
       </div>
     {:else}
       <div class="max-w-sm">
-        <FilterInput bind:value={downstreamFilter} placeholder="Filter providers..." matchInfo={downstreamFilterInfo} />
+        <FilterInput bind:value={downstreamFilter} placeholder={m.llm_filter_providers()} matchInfo={downstreamFilterInfo} />
       </div>
       <div class="space-y-4">
         {#each filteredDownstreamProviders as provider (provider.id)}
@@ -2268,15 +2310,15 @@
                     <span class="text-xs text-(--text-secondary) ml-2">{provider.description}</span>
                   {/if}
                 </div>
-                <span class="ml-2 px-2 py-0.5 text-[10px] font-mono rounded-full bg-(--bg-primary) text-(--text-secondary) border border-(--border)">{provider.route_count ?? 0} routes</span>
+                <span class="ml-2 px-2 py-0.5 text-[10px] font-mono rounded-full bg-(--bg-primary) text-(--text-secondary) border border-(--border)">{routeCountText(provider.route_count ?? 0)}</span>
                 {#if provider.upstream_server_id}
-                  <span class="ml-1 px-2 py-0.5 text-[10px] font-medium rounded-full bg-(--tag-blue-bg) text-(--tag-blue-text)">mirror</span>
+                  <span class="ml-1 px-2 py-0.5 text-[10px] font-medium rounded-full bg-(--tag-blue-bg) text-(--tag-blue-text)">{m.llm_mirror()}</span>
                 {/if}
               </button>
               <div class="flex items-center gap-2">
-                <button onclick={() => openEditProvider(provider)} class="px-3 py-1.5 text-xs text-(--accent) hover:underline font-medium">Edit</button>
-                <button onclick={() => openAddRoute(provider.id)} class="btn-primary px-3 py-1.5 text-xs">+ Add Route</button>
-                <button onclick={() => handleDeleteProvider(provider.id)} class="px-3 py-1.5 text-xs text-(--error) hover:underline font-medium">Delete</button>
+                <button onclick={() => openEditProvider(provider)} class="px-3 py-1.5 text-xs text-(--accent) hover:underline font-medium">{m.common_edit()}</button>
+                <button onclick={() => openAddRoute(provider.id)} class="btn-primary px-3 py-1.5 text-xs">{m.llm_add_route_plus()}</button>
+                <button onclick={() => handleDeleteProvider(provider.id)} class="px-3 py-1.5 text-xs text-(--error) hover:underline font-medium">{m.common_delete()}</button>
               </div>
             </div>
 
@@ -2293,8 +2335,7 @@
   <!-- ===== Pass-through Tab ===== -->
   {#if active === 'passthrough'}
     <p class="text-sm text-(--text-secondary)">
-      Clients bring their own provider key: a BYOK (<span class="font-mono">vk-</span>) key passes every model not overridden here
-      straight to the provider with the client's own credential. Switch a provider on here, then grant it from a workspace's Access tab.
+      <RichText text={m.llm_passthrough_intro()} />
     </p>
     {#if providerError && !editingProviderId}
       <FormError message={providerError} />
@@ -2304,8 +2345,8 @@
       <Skeleton variant="card" rounded="rounded-xl" />
     {:else if passthroughProviders.length === 0}
       <div class="card py-12 text-center">
-        <p class="text-(--text-secondary)">No pass-through providers</p>
-        <p class="text-sm text-(--text-secondary) mt-1">Use “+ Add Server” above and choose BYOK pass-through.</p>
+        <p class="text-(--text-secondary)">{m.llm_no_passthrough()}</p>
+        <p class="text-sm text-(--text-secondary) mt-1">{m.llm_no_passthrough_text()}</p>
       </div>
     {:else}
       <div class="space-y-4">
@@ -2319,42 +2360,42 @@
                 <span class="text-sm font-semibold text-(--text-primary)">{provider.name}</span>
                 <ByokBadge />
                 {#if provider.is_builtin}
-                  <span class="px-2 py-0.5 text-[10px] font-medium rounded-full bg-(--bg-primary) text-(--text-secondary) border border-(--border)" title="Shipped with the product: switch it on or off and repoint it, but it cannot be renamed or deleted">built-in</span>
+                  <span class="px-2 py-0.5 text-[10px] font-medium rounded-full bg-(--bg-primary) text-(--text-secondary) border border-(--border)" title={m.llm_builtin_title()}>{m.llm_builtin()}</span>
                 {/if}
-                <span class="px-2 py-0.5 text-[10px] font-mono rounded-full bg-(--bg-primary) text-(--text-secondary) border border-(--border)">{provider.route_count ?? 0} override{provider.route_count === 1 ? '' : 's'}</span>
+                <span class="px-2 py-0.5 text-[10px] font-mono rounded-full bg-(--bg-primary) text-(--text-secondary) border border-(--border)">{provider.route_count === 1 ? m.llm_count_overrides_one() : m.llm_count_overrides_other({ count: provider.route_count ?? 0 })}</span>
               </button>
               <div class="flex items-center gap-3">
                 {#if server}
                   <Switch
                     size="sm"
                     checked={server.enabled}
-                    label="Enable {provider.name}"
+                    label={m.llm_enable_name({ name: provider.name })}
                     save={() => toggleServerEnabled(server)}
                     data-testid="toggle-server-enabled"
-                    title={server.enabled ? 'On — turn off: the gateway stops passing traffic through, and workspaces can no longer be granted it' : 'Off — turn on: it can then be granted to workspaces (including Inline AI, to intercept it)'}
+                    title={server.enabled ? m.llm_passthrough_on_title() : m.llm_passthrough_off_title()}
                   />
-                  <a href={thref(tenantSlug, `/gateways/llm/servers/${server.id}?tab=server`)} class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium" data-testid="edit-server" title="Endpoint, API format and the server's other settings">Server</a>
+                  <a href={thref(tenantSlug, `/gateways/llm/servers/${server.id}?tab=server`)} class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium" data-testid="edit-server" title={m.llm_server_link_title()}>{m.common_server()}</a>
                 {/if}
                 {#if !provider.is_builtin}
-                  <button onclick={() => openEditProvider(provider)} class="text-xs text-(--accent) hover:underline font-medium" title="Name, description and icon">Edit</button>
+                  <button onclick={() => openEditProvider(provider)} class="text-xs text-(--accent) hover:underline font-medium" title={m.llm_provider_edit_title()}>{m.common_edit()}</button>
                 {/if}
-                <button onclick={() => openAddRoute(provider.id)} class="btn-primary px-3 py-1.5 text-xs">+ Override a model</button>
+                <button onclick={() => openAddRoute(provider.id)} class="btn-primary px-3 py-1.5 text-xs">{m.llm_override_model_plus()}</button>
                 {#if !provider.is_builtin}
-                  <button onclick={() => deletePassThroughUnit(provider, server)} class="px-3 py-1.5 text-xs text-(--error) hover:underline font-medium" data-testid="delete-passthrough" title="Delete the pass-through and its server, with its overrides and grants; keys bound to it are revoked">Delete</button>
+                  <button onclick={() => deletePassThroughUnit(provider, server)} class="px-3 py-1.5 text-xs text-(--error) hover:underline font-medium" data-testid="delete-passthrough" title={m.llm_passthrough_delete_hint()}>{m.common_delete()}</button>
                 {/if}
               </div>
             </div>
             <dl class="grid grid-cols-1 md:grid-cols-[auto_1fr] gap-x-6 gap-y-1.5 px-6 pb-4 text-xs">
-              <dt class="text-(--text-secondary)">Endpoint</dt>
+              <dt class="text-(--text-secondary)">{m.llm_server_col_endpoint()}</dt>
               <dd class="font-mono text-(--text-primary) break-all">{server?.upstream_url ?? '--'}</dd>
-              <dt class="text-(--text-secondary)">API format</dt>
+              <dt class="text-(--text-secondary)">{m.llm_api_format()}</dt>
               <dd>{#if server}<span class="px-1.5 py-0.5 rounded-sm font-medium bg-(--accent)/10 text-(--accent)">{formatUpstreamApiFormat(server.upstream_api_format)}</span>{:else}--{/if}</dd>
-              <dt class="text-(--text-secondary)">Granted to</dt>
+              <dt class="text-(--text-secondary)">{m.llm_granted_to()}</dt>
               <dd class="flex flex-wrap gap-1.5" data-testid="granted-to">
                 {#each provider.granted_workspaces as w (w.id)}
                   <a href={thref(tenantSlug, `/workspaces/${w.id}?tab=access`)} class="px-2 py-0.5 rounded-full bg-(--bg-primary) border border-(--border) text-(--text-primary) hover:border-(--accent)">{w.name}</a>
                 {:else}
-                  <span class="text-(--text-secondary)">No workspace — grant it from a workspace's Access tab.</span>
+                  <span class="text-(--text-secondary)">{m.llm_granted_none()}</span>
                 {/each}
               </dd>
             </dl>
@@ -2374,39 +2415,39 @@
     {:else}
 
       <div class="max-w-sm">
-        <FilterInput bind:value={upstreamFilter} placeholder="Filter servers, models, catalog..." matchInfo={upstreamFilterInfo} />
+        <FilterInput bind:value={upstreamFilter} placeholder={m.llm_filter_upstream()} matchInfo={upstreamFilterInfo} />
       </div>
 
       <!-- ===== Section 1: Servers ===== -->
       <section>
         <div class="mb-4">
-          <h3 class="text-lg font-semibold text-(--text-primary)">Servers</h3>
-          <p class="text-sm text-(--text-secondary) mt-1">Upstream server connections and credentials</p>
+          <h3 class="text-lg font-semibold text-(--text-primary)">{m.common_servers()}</h3>
+          <p class="text-sm text-(--text-secondary) mt-1">{m.llm_servers_subtitle()}</p>
           {#if servers.length > orderedServers.length}
             <p class="text-xs text-(--text-secondary) mt-1">
-              Pass-through servers are on the
-              <button type="button" onclick={() => switchLlmTab('passthrough')} class="text-(--accent) hover:underline font-medium">Pass-through tab</button>.
+              {m.llm_passthrough_servers_on()}
+              <button type="button" onclick={() => switchLlmTab('passthrough')} class="text-(--accent) hover:underline font-medium">{m.llm_passthrough_tab()}</button>.
             </p>
           {/if}
         </div>
 
         {#if orderedServers.length === 0}
           <div class="card py-12 text-center">
-            <p class="text-(--text-secondary)">No servers configured</p>
-            <p class="text-sm text-(--text-secondary) mt-1">Add a server to start routing requests to upstream LLM providers</p>
+            <p class="text-(--text-secondary)">{m.llm_no_servers()}</p>
+            <p class="text-sm text-(--text-secondary) mt-1">{m.llm_no_servers_text()}</p>
           </div>
         {:else}
           <div class="card overflow-hidden">
             <table class="w-full">
               <thead>
                 <tr class="border-b border-(--border) bg-(--bg-primary)/50">
-                  <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Name</th>
-                  <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Provider</th>
+                  <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_name()}</th>
+                  <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_provider()}</th>
                   <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">URL</th>
-                  <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Format</th>
-                  <th class="px-5 py-3 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Models</th>
-                  <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Auto-sync</th>
-                  <th class="px-5 py-3 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Actions</th>
+                  <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_col_format()}</th>
+                  <th class="px-5 py-3 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_models()}</th>
+                  <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_col_autosync()}</th>
+                  <th class="px-5 py-3 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_actions()}</th>
                 </tr>
               </thead>
               <tbody>
@@ -2419,10 +2460,10 @@
                       <div class="flex items-center gap-2">
                         <a href={thref(tenantSlug, `/gateways/llm/servers/${server.id}`)} class="font-semibold text-(--text-primary) hover:text-(--accent)" data-testid="server-link">{server.name}</a>
                         {#if !server.enabled}
-                          <span class="px-1.5 py-0.5 rounded-sm text-xs font-medium bg-(--text-secondary)/15 text-(--text-secondary)">Disabled</span>
+                          <span class="px-1.5 py-0.5 rounded-sm text-xs font-medium bg-(--text-secondary)/15 text-(--text-secondary)">{m.common_disabled()}</span>
                         {/if}
                         {#if server.has_credential}
-                          <span class="text-(--success) text-xs" title="Credential configured">&#10003;</span>
+                          <span class="text-(--success) text-xs" title={m.llm_credential_configured()}>&#10003;</span>
                         {/if}
                       </div>
                     </td>
@@ -2434,12 +2475,12 @@
                     </td>
                     <td class="px-5 py-3.5">
                       <span class="font-mono text-xs text-(--text-secondary)">
-                        {#if server.upstream_url}{server.upstream_url}{:else}<span class="italic">default</span>{/if}
+                        {#if server.upstream_url}{server.upstream_url}{:else}<span class="italic">{m.llm_url_default()}</span>{/if}
                       </span>
                       <!-- Always shown: a server HAS endpoints from the moment
                            it exists, and a link that appears only past the
                            second one keeps replicas a feature nobody finds. -->
-                      <a href={thref(tenantSlug, `/gateways/llm/servers/${server.id}?tab=endpoints`)} class="ml-1 text-[10px] font-medium text-(--accent)" title="Replica endpoints of this server">{server.endpoint_count} endpoint{server.endpoint_count === 1 ? '' : 's'}</a>
+                      <a href={thref(tenantSlug, `/gateways/llm/servers/${server.id}?tab=endpoints`)} class="ml-1 text-[10px] font-medium text-(--accent)" title={m.llm_replicas_title()}>{server.endpoint_count === 1 ? m.llm_count_endpoints_one() : m.llm_count_endpoints_other({ count: server.endpoint_count })}</a>
                       {#if server.health === 'degraded' || server.health === 'down'}
                         <span class="ml-1">
                           <StatusChip
@@ -2464,9 +2505,9 @@
                           <Switch
                             size="sm"
                             checked={server.auto_sync_enabled}
-                            label="Enable auto-sync of {server.name}"
+                            label={m.llm_autosync_enable({ name: server.name })}
                             save={() => toggleAutoSync(server)}
-                            title={server.auto_sync_enabled ? 'Auto-sync on — discovers models + keeps the mirror downstream in sync; click to disable (freezes the mirror)' : 'Auto-sync off — manual server (no discovery, no mirror); click to enable'}
+                            title={server.auto_sync_enabled ? m.llm_autosync_on_title() : m.llm_autosync_off_title()}
                           />
                           {#if st}
                             <span class="text-[10px] {st.ok ? 'text-(--text-tertiary)' : 'text-(--error-text)'}" title={st.detail}>{st.label}</span>
@@ -2481,19 +2522,19 @@
                     <td class="px-5 py-3.5 text-right">
                       <div class="flex items-center justify-end gap-3">
                         {#if canAskForModels(server)}
-                          <button onclick={() => syncNow(server)} disabled={syncingNowId === server.id} class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) bg-(--accent)/5 hover:bg-(--accent)/10 px-2.5 py-1 rounded-md transition-colors disabled:opacity-50">{syncingNowId === server.id ? 'Syncing…' : 'Sync now'}</button>
-                          <button onclick={() => openSync(server)} class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) transition-colors">Review</button>
+                          <button onclick={() => syncNow(server)} disabled={syncingNowId === server.id} class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) whitespace-nowrap bg-(--accent)/5 hover:bg-(--accent)/10 px-2.5 py-1 rounded-md transition-colors disabled:opacity-50">{syncingNowId === server.id ? m.llm_syncing() : m.llm_sync_now()}</button>
+                          <button onclick={() => openSync(server)} class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) transition-colors">{m.llm_review()}</button>
                         {/if}
                         {#if !server.enabled}
                           <button
                             onclick={() => toggleServerEnabled(server)}
                             data-testid="toggle-server-enabled"
-                            title="Turn on: its models serve traffic again"
+                            title={m.llm_server_turn_on_title()}
                             class="text-xs font-medium px-2.5 py-1 rounded-md transition-colors text-(--accent) hover:text-(--accent-hover) bg-(--accent)/5 hover:bg-(--accent)/10"
-                          >Enable</button>
+                          >{m.common_enable()}</button>
                         {/if}
-                        <a href={thref(tenantSlug, `/gateways/llm/servers/${server.id}?tab=server`)} class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium transition-colors" data-testid="edit-server">Edit</a>
-                        <button onclick={() => confirmDeleteServer(server)} class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm font-medium transition-colors">Delete</button>
+                        <a href={thref(tenantSlug, `/gateways/llm/servers/${server.id}?tab=server`)} class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium transition-colors" data-testid="edit-server">{m.common_edit()}</a>
+                        <button onclick={() => confirmDeleteServer(server)} class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm font-medium transition-colors">{m.common_delete()}</button>
                       </div>
                     </td>
                   </tr>
@@ -2507,14 +2548,14 @@
       <!-- ===== Section 2: Models (grouped by server) ===== -->
       <section>
         <div class="mb-4">
-          <h3 class="text-lg font-semibold text-(--text-primary)">Models</h3>
-          <p class="text-sm text-(--text-secondary) mt-1">Upstream model registrations. Models must exist here before downstream routes can point to them.</p>
+          <h3 class="text-lg font-semibold text-(--text-primary)">{m.common_models()}</h3>
+          <p class="text-sm text-(--text-secondary) mt-1">{m.llm_models_subtitle()}</p>
         </div>
 
         {#if allModels.length === 0}
           <div class="card py-12 text-center">
-            <p class="text-(--text-secondary)">No models configured</p>
-            <p class="text-sm text-(--text-secondary) mt-1">Use Sync on a server to discover models, or add them manually</p>
+            <p class="text-(--text-secondary)">{m.llm_no_models()}</p>
+            <p class="text-sm text-(--text-secondary) mt-1">{m.llm_no_models_text()}</p>
           </div>
         {:else}
           <div class="space-y-4">
@@ -2532,14 +2573,14 @@
                       <ProviderIcon name={server.provider} size="sm" className="shrink-0" />
                       {msPi.name}
                     </span>
-                    <span class="text-xs text-(--text-secondary) ml-auto">{#if upstreamQuery}{shownModels.length} of {/if}{models.length} model{models.length !== 1 ? 's' : ''}</span>
+                    <span class="text-xs text-(--text-secondary) ml-auto">{upstreamQuery ? m.llm_shown_of({ shown: shownModels.length, total: modelCountText(models.length) }) : modelCountText(models.length)}</span>
                     <!-- svelte-ignore a11y_click_events_have_key_events -->
                     <div onclick={(e: MouseEvent) => e.stopPropagation()} role="none" class="flex items-center gap-2">
                       {#if models.length > 0}
-                        <button onclick={() => { bulkModelConfirm = { serverId: server.id, serverName: server.name, modelCount: models.length }; bulkModelError = ''; }} disabled={bulkModelUpdating} class="text-[10px] font-medium text-(--text-secondary) hover:text-(--error) px-2 py-1 rounded-sm border border-(--border) transition-colors disabled:opacity-50">Disable All</button>
-                        <button onclick={() => handleBulkUpdateModels(server.id, true)} disabled={bulkModelUpdating} class="text-[10px] font-medium text-(--text-secondary) hover:text-(--success) px-2 py-1 rounded-sm border border-(--border) transition-colors disabled:opacity-50">Enable All</button>
+                        <button onclick={() => { bulkModelConfirm = { serverId: server.id, serverName: server.name, modelCount: models.length }; bulkModelError = ''; }} disabled={bulkModelUpdating} class="text-[10px] font-medium text-(--text-secondary) hover:text-(--error) px-2 py-1 rounded-sm border border-(--border) transition-colors disabled:opacity-50">{m.llm_disable_all()}</button>
+                        <button onclick={() => handleBulkUpdateModels(server.id, true)} disabled={bulkModelUpdating} class="text-[10px] font-medium text-(--text-secondary) hover:text-(--success) px-2 py-1 rounded-sm border border-(--border) transition-colors disabled:opacity-50">{m.llm_enable_all()}</button>
                       {/if}
-                      <button onclick={() => openAddModel(server.id)} class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium transition-colors ml-1">+ Add Model</button>
+                      <button onclick={() => openAddModel(server.id)} class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium transition-colors ml-1">{m.llm_add_model_plus()}</button>
                     </div>
                   </div>
 
@@ -2551,13 +2592,13 @@
                       <table class="w-full">
                         <thead>
                           <tr class="border-b border-(--border) bg-(--bg-primary)/20">
-                            <th class="px-5 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Upstream Model</th>
-                            <th class="px-5 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Context</th>
-                            <th class="px-5 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Max Output</th>
-                            <th class="px-5 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Format</th>
-                            <th class="px-5 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Capabilities</th>
-                            <th class="px-5 py-2.5 text-center text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Enabled</th>
-                            <th class="px-5 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Actions</th>
+                            <th class="px-5 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_upstream_model()}</th>
+                            <th class="px-5 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_context()}</th>
+                            <th class="px-5 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_max_output()}</th>
+                            <th class="px-5 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_col_format()}</th>
+                            <th class="px-5 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_capabilities()}</th>
+                            <th class="px-5 py-2.5 text-center text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_enabled()}</th>
+                            <th class="px-5 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_actions()}</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -2566,7 +2607,7 @@
                                 <td class="px-5 py-2.5">
                                   <span class="font-mono text-sm text-(--text-primary)">{model.upstream_model}</span>
                                   {#if model.model_type && model.model_type !== 'text'}
-                                    <span class="ml-1.5 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium {modelTypeBadgeClass(model.model_type)}">{model.model_type}</span>
+                                    <span class="ml-1.5 inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium {modelTypeBadgeClass(model.model_type)}">{modelTypeLabel(model.model_type)}</span>
                                   {/if}
                                 </td>
                                 <td class="px-5 py-2.5 text-right">
@@ -2582,32 +2623,32 @@
                                 </td>
                                 <td class="px-5 py-2.5">
                                   <div class="flex flex-wrap gap-1">
-                                    {#if model.resolved_supports_vision}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-teal-bg) text-(--success)">vision</span>{/if}
-                                    {#if model.resolved_supports_function_calling}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--warning-bg) text-(--warning)">tools</span>{/if}
-                                    {#if model.resolved_supports_reasoning}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-violet-bg) text-(--tag-violet-text)">reasoning</span>{/if}
-                                    {#if model.resolved_supports_caching}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-blue-bg) text-(--tag-blue-text)">cache</span>{/if}
-                                    {#if model.resolved_supports_audio_input}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-cyan-bg) text-(--tag-cyan-text)">audio-in</span>{/if}
-                                    {#if model.resolved_supports_audio_output}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-cyan-bg) text-(--tag-cyan-text)">audio-out</span>{/if}
-                                    {#if model.resolved_supports_video_input}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-pink-bg) text-(--tag-pink-text)">video</span>{/if}
-                                    {#if model.resolved_supports_pdf_input}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-orange-bg) text-(--tag-orange-text)">pdf</span>{/if}
-                                    {#if model.resolved_supports_response_schema}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-teal-bg) text-(--tag-teal-text)">schema</span>{/if}
-                                    {#if !model.resolved_supports_system_messages}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--error-bg) text-(--error)">no-system</span>{/if}
+                                    {#if model.resolved_supports_vision}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-teal-bg) text-(--success)">{m.llm_cap_vision()}</span>{/if}
+                                    {#if model.resolved_supports_function_calling}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--warning-bg) text-(--warning)">{m.llm_cap_tools()}</span>{/if}
+                                    {#if model.resolved_supports_reasoning}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-violet-bg) text-(--tag-violet-text)">{m.llm_cap_reasoning()}</span>{/if}
+                                    {#if model.resolved_supports_caching}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-blue-bg) text-(--tag-blue-text)">{m.llm_cap_cache()}</span>{/if}
+                                    {#if model.resolved_supports_audio_input}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-cyan-bg) text-(--tag-cyan-text)">{m.llm_cap_audio_in()}</span>{/if}
+                                    {#if model.resolved_supports_audio_output}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-cyan-bg) text-(--tag-cyan-text)">{m.llm_cap_audio_out()}</span>{/if}
+                                    {#if model.resolved_supports_video_input}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-pink-bg) text-(--tag-pink-text)">{m.llm_type_video()}</span>{/if}
+                                    {#if model.resolved_supports_pdf_input}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-orange-bg) text-(--tag-orange-text)">{m.llm_cap_pdf()}</span>{/if}
+                                    {#if model.resolved_supports_response_schema}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-teal-bg) text-(--tag-teal-text)">{m.llm_cap_schema()}</span>{/if}
+                                    {#if !model.resolved_supports_system_messages}<span class="inline-block px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--error-bg) text-(--error)">{m.llm_cap_no_system()}</span>{/if}
                                   </div>
                                 </td>
                                 <td class="px-5 py-2.5 text-center">
                                   <Switch
                                     size="sm"
                                     checked={model.enabled}
-                                    label="Enable {model.upstream_model}"
+                                    label={m.llm_enable_name({ name: model.upstream_model })}
                                     save={() => handleToggleModelEnabled(model)}
-                                    title={model.enabled ? 'Enabled' : 'Disabled'}
+                                    title={model.enabled ? m.common_enabled() : m.common_disabled()}
                                   />
                                 </td>
                                 <td class="px-5 py-2.5 text-right">
                                   <div class="flex items-center justify-end gap-3">
-                                    <button onclick={() => openPresetsModal(model)} class="text-xs text-(--text-secondary) hover:text-(--text-primary) font-medium transition-colors">Presets</button>
-                                    <button onclick={() => openEditModel(model)} class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium transition-colors">Edit</button>
-                                    <button onclick={() => confirmDeleteModel(model)} class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm font-medium transition-colors">Delete</button>
+                                    <button onclick={() => openPresetsModal(model)} class="text-xs text-(--text-secondary) hover:text-(--text-primary) font-medium transition-colors">{m.llm_presets()}</button>
+                                    <button onclick={() => openEditModel(model)} class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium transition-colors">{m.common_edit()}</button>
+                                    <button onclick={() => confirmDeleteModel(model)} class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm font-medium transition-colors">{m.common_delete()}</button>
                                   </div>
                                 </td>
                               </tr>
@@ -2622,14 +2663,14 @@
                       {/if}
                     {:else if models.length > 0}
                       <div class="py-6 text-center text-sm text-(--text-secondary)">
-                        No model on this server matches "{upstreamFilter.trim()}".
+                        {m.llm_no_model_matches({ filter: upstreamFilter.trim() })}
                       </div>
                     {:else}
                       <div class="py-6 text-center text-sm text-(--text-secondary)">
-                        No models on this server.
-                        <button onclick={() => openAddModel(server.id)} class="text-(--accent) hover:text-(--accent-hover) font-medium ml-1">Add one</button>
-                        or
-                        <button onclick={() => openSync(server)} class="text-(--accent) hover:text-(--accent-hover) font-medium">Sync</button>
+                        {m.llm_gw_server_no_models()}
+                        <button onclick={() => openAddModel(server.id)} class="text-(--accent) hover:text-(--accent-hover) font-medium ml-1">{m.llm_add_one()}</button>
+                        {m.llm_or()}
+                        <button onclick={() => openSync(server)} class="text-(--accent) hover:text-(--accent-hover) font-medium">{m.llm_sync()}</button>
                       </div>
                     {/if}
                   {/if}
@@ -2644,15 +2685,15 @@
       <section>
         <div class="flex justify-between items-center mb-6">
           <div>
-            <h3 class="text-lg font-semibold text-(--text-primary)">Model Catalog</h3>
-            <p class="text-sm text-(--text-secondary) mt-1">Reference capabilities and prices every upstream model inherits from</p>
+            <h3 class="text-lg font-semibold text-(--text-primary)">{m.llm_catalog()}</h3>
+            <p class="text-sm text-(--text-secondary) mt-1">{m.llm_catalog_subtitle()}</p>
           </div>
           <div class="flex gap-2 shrink-0">
             {#if seededCount > 0}
-              <button onclick={() => { catalogBulkAction = 'remove-seeded'; catalogBulkError = ''; }} disabled={catalogBulkLoading} class="text-xs font-medium text-(--text-secondary) hover:text-(--text-primary) bg-(--bg-primary) hover:bg-(--bg-elevated) px-3 py-1.5 rounded-lg border border-(--border) transition-colors disabled:opacity-50">Remove Seeded</button>
+              <button onclick={() => { catalogBulkAction = 'remove-seeded'; catalogBulkError = ''; }} disabled={catalogBulkLoading} class="text-xs font-medium text-(--text-secondary) hover:text-(--text-primary) bg-(--bg-primary) hover:bg-(--bg-elevated) px-3 py-1.5 rounded-lg border border-(--border) transition-colors disabled:opacity-50">{m.llm_remove_seeded()}</button>
             {/if}
-            <button onclick={() => { catalogBulkAction = 'reset'; catalogBulkError = ''; }} disabled={catalogBulkLoading} class="text-xs font-medium text-(--warning) hover:text-(--error) bg-(--bg-primary) hover:bg-(--bg-elevated) px-3 py-1.5 rounded-lg border border-(--border) transition-colors disabled:opacity-50">Reset</button>
-            <button onclick={openAddCatalog} class="btn-primary">+ New Entry</button>
+            <button onclick={() => { catalogBulkAction = 'reset'; catalogBulkError = ''; }} disabled={catalogBulkLoading} class="text-xs font-medium text-(--warning) hover:text-(--error) bg-(--bg-primary) hover:bg-(--bg-elevated) px-3 py-1.5 rounded-lg border border-(--border) transition-colors disabled:opacity-50">{m.common_reset()}</button>
+            <button onclick={openAddCatalog} class="btn-primary">{m.llm_new_entry()}</button>
           </div>
         </div>
 
@@ -2663,14 +2704,14 @@
             <table class="w-full">
               <thead>
                 <tr class="border-b border-(--border) bg-(--bg-primary)/50">
-                  <th class="px-4 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Provider</th>
-                  <th class="px-4 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Model</th>
-                  <th class="px-4 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Applies to</th>
-                  <th class="px-4 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Prices</th>
-                  <th class="px-4 py-3 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Context</th>
-                  <th class="px-4 py-3 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Max Output</th>
-                  <th class="px-4 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Capabilities</th>
-                  <th class="px-4 py-3 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Actions</th>
+                  <th class="px-4 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_provider()}</th>
+                  <th class="px-4 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_model()}</th>
+                  <th class="px-4 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_applies_to()}</th>
+                  <th class="px-4 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_prices()}</th>
+                  <th class="px-4 py-3 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_context()}</th>
+                  <th class="px-4 py-3 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_max_output()}</th>
+                  <th class="px-4 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.llm_capabilities()}</th>
+                  <th class="px-4 py-3 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_actions()}</th>
                 </tr>
               </thead>
               <tbody>
@@ -2686,15 +2727,15 @@
                     <td class="px-4 py-3"><span class="font-mono text-sm text-(--text-primary)">{entry.model}</span></td>
                     <td class="px-4 py-3">
                       <span class="text-xs {entry.server_id ? 'text-(--text-primary)' : 'text-(--text-secondary)'}">
-                        {entry.server_id ? (entry.server_name ?? 'Unknown server') : 'All servers'}
+                        {entry.server_id ? (entry.server_name ?? m.llm_unknown_server()) : m.llm_all_servers()}
                       </span>
                     </td>
                     <td class="px-4 py-3 max-w-md">
                       {#if ratesAreEmpty(entry.rates)}
                         <span
                           class="text-xs text-(--warning-text)"
-                          title="No rate is on file, so requests against this model record a cost of zero and are flagged. That is not the same as a price of 0, which means the model is genuinely free."
-                        >No price on file</span>
+                          title={m.llm_no_price_title()}
+                        >{m.llm_no_price()}</span>
                       {:else}
                         <span class="font-mono text-xs text-(--text-primary)">{formatRatesInline(entry.rates)}</span>
                       {/if}
@@ -2703,22 +2744,22 @@
                     <td class="px-4 py-3 text-right"><span class="font-mono text-sm text-(--text-secondary)">{entry.max_output_tokens != null ? formatTokens(entry.max_output_tokens) : '--'}</span></td>
                     <td class="px-4 py-3">
                       <div class="flex flex-wrap gap-1">
-                        {#if entry.supports_vision}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-teal-bg) text-(--success)">vision</span>{/if}
-                        {#if entry.supports_function_calling}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--warning-bg) text-(--warning)">tools</span>{/if}
-                        {#if entry.supports_reasoning}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-violet-bg) text-(--tag-violet-text)">reasoning</span>{/if}
-                        {#if entry.supports_caching}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-blue-bg) text-(--tag-blue-text)">cache</span>{/if}
-                        {#if entry.supports_audio_input}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-cyan-bg) text-(--tag-cyan-text)">audio-in</span>{/if}
-                        {#if entry.supports_audio_output}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-cyan-bg) text-(--tag-cyan-text)">audio-out</span>{/if}
-                        {#if entry.supports_video_input}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-pink-bg) text-(--tag-pink-text)">video</span>{/if}
-                        {#if entry.supports_pdf_input}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-orange-bg) text-(--tag-orange-text)">pdf</span>{/if}
-                        {#if entry.supports_response_schema}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-teal-bg) text-(--tag-teal-text)">schema</span>{/if}
-                        {#if entry.supports_system_messages === false}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--error-bg) text-(--error)">no-system</span>{/if}
+                        {#if entry.supports_vision}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-teal-bg) text-(--success)">{m.llm_cap_vision()}</span>{/if}
+                        {#if entry.supports_function_calling}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--warning-bg) text-(--warning)">{m.llm_cap_tools()}</span>{/if}
+                        {#if entry.supports_reasoning}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-violet-bg) text-(--tag-violet-text)">{m.llm_cap_reasoning()}</span>{/if}
+                        {#if entry.supports_caching}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-blue-bg) text-(--tag-blue-text)">{m.llm_cap_cache()}</span>{/if}
+                        {#if entry.supports_audio_input}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-cyan-bg) text-(--tag-cyan-text)">{m.llm_cap_audio_in()}</span>{/if}
+                        {#if entry.supports_audio_output}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-cyan-bg) text-(--tag-cyan-text)">{m.llm_cap_audio_out()}</span>{/if}
+                        {#if entry.supports_video_input}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-pink-bg) text-(--tag-pink-text)">{m.llm_type_video()}</span>{/if}
+                        {#if entry.supports_pdf_input}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-orange-bg) text-(--tag-orange-text)">{m.llm_cap_pdf()}</span>{/if}
+                        {#if entry.supports_response_schema}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-teal-bg) text-(--tag-teal-text)">{m.llm_cap_schema()}</span>{/if}
+                        {#if entry.supports_system_messages === false}<span class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--error-bg) text-(--error)">{m.llm_cap_no_system()}</span>{/if}
                       </div>
                     </td>
                     <td class="px-4 py-3 text-right">
                       <div class="flex items-center justify-end gap-3">
-                        <button onclick={() => openEditCatalog(entry)} class="text-xs text-(--accent) hover:text-(--accent-hover) transition-colors font-medium">Edit</button>
-                        <button onclick={() => confirmDeleteCatalog(entry)} class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm transition-colors font-medium">Delete</button>
+                        <button onclick={() => openEditCatalog(entry)} class="text-xs text-(--accent) hover:text-(--accent-hover) transition-colors font-medium">{m.common_edit()}</button>
+                        <button onclick={() => confirmDeleteCatalog(entry)} class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm transition-colors font-medium">{m.common_delete()}</button>
                       </div>
                     </td>
                   </tr>
@@ -2727,12 +2768,12 @@
             </table>
             {#if filteredCatalog.length === 0 && catalog.length > 0}
               <div class="py-12 text-center">
-                <p class="text-(--text-secondary)">No models matching "{upstreamFilter}"</p>
+                <p class="text-(--text-secondary)">{m.llm_catalog_no_match({ filter: upstreamFilter })}</p>
               </div>
             {:else if catalog.length === 0}
               <div class="py-12 text-center">
-                <p class="text-(--text-secondary)">No catalog entries configured</p>
-                <p class="text-sm text-(--text-secondary) mt-1">Add catalog entries to enable cost tracking in audit logs</p>
+                <p class="text-(--text-secondary)">{m.llm_catalog_empty()}</p>
+                <p class="text-sm text-(--text-secondary) mt-1">{m.llm_catalog_empty_text()}</p>
               </div>
             {/if}
           </div>
@@ -2750,21 +2791,22 @@
 
 <!-- Edit Provider Modal (Downstream and Pass-through cards) -->
 {#if editingProviderId}
-  <Modal open={true} title="Edit Provider" onclose={() => editingProviderId = null}>
+  <Modal open={true} title={m.llm_provider_edit()} onclose={() => editingProviderId = null}>
     <div class="space-y-4">
-      <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">Provider Name <span class="text-(--error)">*</span>
+      <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">{m.llm_provider_name()} <span class="text-(--error)">*</span>
         <input bind:value={editProviderName} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
       </label>
-      <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">Description
-        <input bind:value={editProviderDesc} placeholder="Optional description" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
+      <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">{m.common_description()}
+        <input bind:value={editProviderDesc} placeholder={m.llm_description_placeholder()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
       </label>
       <div>
-        <span class="block text-xs text-(--text-secondary) mb-1.5 uppercase tracking-wider">Icon</span>
+        <span class="block text-xs text-(--text-secondary) mb-1.5 uppercase tracking-wider">{m.llm_icon()}</span>
         <div class="flex flex-wrap gap-1.5">
           {#each Object.entries(PROVIDER_ICONS) as [key, pi]}
             <button
               type="button"
               onclick={() => editProviderIcon = editProviderIcon === key ? '' : key}
+              aria-pressed={editProviderIcon === key}
               class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors border {editProviderIcon === key ? 'bg-(--accent)/15 border-(--accent) text-(--accent)' : 'bg-(--bg-primary) border-(--border) text-(--text-secondary) hover:text-(--text-primary)'}"
             >
               <ProviderIcon name={key} size="md" className="shrink-0" />
@@ -2776,9 +2818,9 @@
       <FormError message={providerError} />
       <div class="flex gap-2 pt-2">
         <button onclick={handleSaveProvider} disabled={savingProvider || !editProviderName.trim()} class="btn-primary px-5">
-          {savingProvider ? 'Saving…' : 'Save'}
+          {savingProvider ? m.common_saving() : m.common_save()}
         </button>
-        <button onclick={() => editingProviderId = null} class="px-5 py-2 bg-(--bg-secondary) border border-(--border) rounded-lg text-(--text-primary) text-sm font-medium">Cancel</button>
+        <button onclick={() => editingProviderId = null} class="px-5 py-2 bg-(--bg-secondary) border border-(--border) rounded-lg text-(--text-primary) text-sm font-medium">{m.common_cancel()}</button>
       </div>
     </div>
   </Modal>
@@ -2788,22 +2830,22 @@
 {#if showRouteModal}
   <Modal
     open={showRouteModal}
-    title={routeIsOverride ? (editingRouteId ? 'Edit Override' : 'Override a Model') : editingRouteId ? 'Edit Route' : 'Add Route'}
+    title={routeIsOverride ? (editingRouteId ? m.llm_override_edit() : m.llm_override_add()) : editingRouteId ? m.llm_route_edit() : m.llm_route_add()}
     onclose={() => { showRouteModal = false; editingRouteId = null; }}
   >
     <div class="space-y-4">
       {#if routeIsOverride}
         <p class="text-xs text-(--text-secondary)">
-          Requests for this exact model name go to one of your own servers instead of passing through. Every other model still passes through.
+          {m.llm_override_text()}
         </p>
       {/if}
-      <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">{routeIsOverride ? 'Model the client asks for' : 'Alias'}
-        <input bind:value={routeAlias} placeholder="e.g. gpt-4o" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
+      <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">{routeIsOverride ? m.llm_override_model() : m.llm_alias()}
+        <input bind:value={routeAlias} placeholder={m.llm_model_placeholder()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
       </label>
       {#if routeIsOverride}
-        <p class="-mt-2 text-xs text-(--text-secondary)">An exact match — no wildcard.</p>
+        <p class="-mt-2 text-xs text-(--text-secondary)">{m.llm_override_exact()}</p>
       {/if}
-      <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">{routeIsOverride ? 'Send it to' : 'Server'}
+      <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">{routeIsOverride ? m.llm_override_target() : m.common_server()}
         <SelectInput bind:value={routeServerId} class="mt-1"
           onchange={() => {
             // A model belongs to one server: a pick on another one goes.
@@ -2811,124 +2853,124 @@
               routeModel = ''; routePresetId = ''; routePresets = [];
             }
           }}>
-          <option value="">-- Select server --</option>
+          <option value="">{m.llm_select_server()}</option>
           {#each routeDestinationServers as s}
             {const sPi = $derived(getProviderIcon(s.provider))}
             <option value={s.id}>{s.name} ({sPi.name})</option>
           {/each}
         </SelectInput>
       </label>
-      <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">Model
+      <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">{m.common_model()}
         <SelectInput bind:value={routeModel} class="mt-1" disabled={!routeServerId}
           onchange={() => { routePresetId = ''; routePresets = []; if (routeModel) void loadRoutePresets(routeModel); }}>
-          <option value="">-- Select model --</option>
+          <option value="">{m.llm_select_model()}</option>
           {#each allModels.filter(m => m.server_id === routeServerId) as m}
             <option value={m.id}>{m.upstream_model}</option>
           {/each}
         </SelectInput>
       </label>
       {#if routeDestinationKeyless}
-        <Callout severity="warning" title="This server holds no key">
-          <p class="text-xs" data-testid="override-keyless-warning">The member's own provider key is forwarded to it with the request.</p>
+        <Callout severity="warning" title={m.llm_keyless()}>
+          <p class="text-xs" data-testid="override-keyless-warning">{m.llm_keyless_text()}</p>
         </Callout>
       {/if}
       <div class="grid grid-cols-2 gap-4">
-        <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">Priority
+        <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">{m.common_priority()}
           <input bind:value={routePriority} type="number" min="0" max="1000" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
         </label>
-        <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">Weight
+        <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">{m.llm_server_weight()}
           <input bind:value={routeWeight} type="number" min="0" max="100" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
         </label>
       </div>
       <div class="grid grid-cols-2 gap-4">
-        <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">Preset
+        <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">{m.llm_preset()}
           <SelectInput bind:value={routePresetId} class="mt-1" disabled={!routeModel}>
-            <option value="">Default preset</option>
+            <option value="">{m.llm_default_preset()}</option>
             {#each routePresets.filter(p => !p.is_default) as p}
               <option value={p.id}>{p.name}</option>
             {/each}
           </SelectInput>
-          <span class="text-[10px] text-(--text-secondary) font-normal normal-case tracking-normal mt-0.5 block">How this model is invoked (sampling, reasoning, …). Manage presets on the model in the Upstream tab. Empty = the model's default preset.</span>
+          <span class="text-[10px] text-(--text-secondary) font-normal normal-case tracking-normal mt-0.5 block">{m.llm_preset_help()}</span>
         </label>
-        <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">Client Context Window
-          <input bind:value={routeClientCw} type="number" min="0" placeholder="Defaults to upstream model's context window" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary)" />
-          <span class="text-[10px] text-(--text-secondary) font-normal normal-case tracking-normal mt-0.5 block">Advertised window for client-side compaction. Capabilities, real window, protocol and media type are the model's — edit them on the model.</span>
+        <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">{m.llm_client_window()}
+          <input bind:value={routeClientCw} type="number" min="0" placeholder={m.llm_client_window_placeholder()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary)" />
+          <span class="text-[10px] text-(--text-secondary) font-normal normal-case tracking-normal mt-0.5 block">{m.llm_client_window_help()}</span>
         </label>
       </div>
       <div class="grid grid-cols-2 gap-4">
-        <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">Cache Preset
+        <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">{m.llm_cache_preset()}
           <SelectInput bind:value={routeCachePresetId} class="mt-1">
-            <option value="">No cache</option>
+            <option value="">{m.llm_no_cache()}</option>
             {#each cachePresets as cp}
-              <option value={cp.id}>{cp.name} ({cp.mode})</option>
+              <option value={cp.id}>{cp.name} ({cacheModeLabel(cp.mode)})</option>
             {/each}
           </SelectInput>
-          <span class="text-[10px] text-(--text-secondary) font-normal normal-case tracking-normal mt-0.5 block">Serve repeated requests on this alias from a stored response. Modes, TTL and sharing scope live on the preset — manage them under Settings → Response cache.</span>
+          <span class="text-[10px] text-(--text-secondary) font-normal normal-case tracking-normal mt-0.5 block">{m.llm_cache_preset_help()}</span>
           {#if semanticNeedsEmbedding}
             <span class="mt-1 flex items-start gap-1.5 text-[10px] text-(--warning) font-normal normal-case tracking-normal">
               <Icon name="triangleAlert" size="xs" tone="warning" />
-              <span>This preset compares questions by meaning, but no embedding model is configured — so it cannot. Set one under Settings → Response cache.</span>
+              <span>{m.llm_semantic_warning()}</span>
             </span>
           {/if}
         </label>
         <div class="block text-xs text-(--text-secondary) uppercase tracking-wider">
           {#if editingRouteId && routeCachePresetId}
-            <span>Cached Responses</span>
+            <span>{m.llm_cached_responses()}</span>
             <button type="button"
               onclick={() => editingRouteId && routeProviderId && handleFlushRouteCache(routeProviderId, editingRouteId)}
               class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-sm transition-colors">
-              Flush now
+              {m.llm_flush_now()}
             </button>
-            <span class="text-[10px] text-(--text-secondary) font-normal normal-case tracking-normal mt-0.5 block">Drops this alias's stored responses on every edge. Safe at any time — the next request recomputes.</span>
+            <span class="text-[10px] text-(--text-secondary) font-normal normal-case tracking-normal mt-0.5 block">{m.llm_flush_help()}</span>
           {/if}
         </div>
       </div>
       {#if editingRouteId && qosClasses.length > 0}
         <div>
-          <span class="block text-xs text-(--text-secondary) uppercase tracking-wider">Allowed Classes</span>
+          <span class="block text-xs text-(--text-secondary) uppercase tracking-wider">{m.llm_allowed_classes()}</span>
           <ChipMultiSelect options={qosClasses.map((c) => ({ value: c.id, label: c.name }))} bind:selected={routeQosClassIds} />
           <span class="text-[10px] text-(--text-secondary) font-normal normal-case tracking-normal mt-1 block">
             {routeQosClassIds.length === 0
-              ? 'Every class may be served by this target. Pick some to restrict it — for example to keep background work off a paid fallback while your own pool is busy.'
-              : 'Only the selected classes may be served by this target. Clear them all to accept every class again.'}
+              ? m.llm_classes_all()
+              : m.llm_classes_some()}
           </span>
         </div>
       {/if}
       <div class="grid grid-cols-2 gap-4">
-        <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">Client Tags
-          <input bind:value={routeTags} type="text" placeholder="opencode, claude-code  (or *)" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary)" />
-          <span class="text-[10px] text-(--text-secondary) font-normal normal-case tracking-normal mt-0.5 block">Which clients this route is <strong>offered to</strong>. Comma-separated client ids; quickstart shows the route in those clients' configs. Use <code>*</code> for every client (empty also means all, but prefer <code>*</code>).</span>
+        <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">{m.llm_client_tags()}
+          <input bind:value={routeTags} type="text" placeholder={m.llm_tags_placeholder()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary)" />
+          <span class="text-[10px] text-(--text-secondary) font-normal normal-case tracking-normal mt-0.5 block"><RichText text={m.llm_client_tags_help()} codeClass="" /></span>
         </label>
-        <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">Default For Tags
-          <input bind:value={routeDefaultForTags} oninput={() => (routeConflictMsg = '')} type="text" placeholder="opencode, claude-code  (or *)" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary)" />
-          <span class="text-[10px] text-(--text-secondary) font-normal normal-case tracking-normal mt-0.5 block">Among the clients above, which get this route as their <strong>default model</strong> (fills the generated config's top-level model). Must be within Tags. Use <code>*</code> for the global default (any client without a more specific one); a specific client tag overrides <code>*</code>.</span>
+        <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">{m.llm_default_tags()}
+          <input bind:value={routeDefaultForTags} oninput={() => (routeConflictMsg = '')} type="text" placeholder={m.llm_tags_placeholder()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary)" />
+          <span class="text-[10px] text-(--text-secondary) font-normal normal-case tracking-normal mt-0.5 block"><RichText text={m.llm_default_tags_help()} codeClass="" /></span>
         </label>
       </div>
       {#if editingRouteId}
       <div>
-        <span class="block text-xs text-(--text-secondary) uppercase tracking-wider">Client Slots</span>
+        <span class="block text-xs text-(--text-secondary) uppercase tracking-wider">{m.llm_client_slots()}</span>
         <ChipMultiSelect options={CLIENT_SLOTS} bind:selected={routeClientSlots} />
         <span class="text-[10px] text-(--text-secondary) font-normal normal-case tracking-normal mt-1 block">
-          Clients with more than one model setting use this alias as their <strong>fast</strong> model (titles, search, commit messages) and/or their <strong>plan</strong> model (planning). A slot no route fills uses the default model. One route per slot in this downstream: choosing a slot here takes it off the route that holds it{#each slotHolders as h (h.slot)}{' '}(<code>{h.alias}</code> holds {h.slot}){/each}.
-          Pair it with a preset to offer the same model two ways, for example thinking off for fast and reasoning high for plan.
+          <RichText text={m.llm_client_slots_help()} />{#each slotHolders as h (h.slot)}{' '}(<code>{h.alias}</code> {m.llm_slot_holds({ slot: h.slot })}){/each}.
+          {m.llm_client_slots_pair()}
         </span>
       </div>
       {/if}
       <FormError message={routeError} />
       {#if routeConflictMsg}
-        <Callout severity="warning" title="Default already assigned">
-          {routeConflictMsg} Reassigning moves the default to this route and clears it from the other.
+        <Callout severity="warning" title={m.llm_default_taken()}>
+          {routeConflictMsg} {m.llm_default_reassign_text()}
         </Callout>
       {/if}
       <div class="flex justify-end gap-2 pt-2">
-        <button onclick={() => { showRouteModal = false; routeConflictMsg = ''; }} class="px-4 py-2 border border-(--border) rounded-lg text-sm text-(--text-secondary) hover:text-(--text-primary) transition-colors">Cancel</button>
+        <button onclick={() => { showRouteModal = false; routeConflictMsg = ''; }} class="px-4 py-2 border border-(--border) rounded-lg text-sm text-(--text-secondary) hover:text-(--text-primary) transition-colors">{m.common_cancel()}</button>
         {#if routeConflictMsg}
           <button onclick={() => handleSaveRoute(true)} disabled={savingRoute} class="px-4 py-2 bg-(--warning) hover:bg-(--warning)/85 rounded-lg text-(--warning-fg) text-sm font-medium disabled:opacity-50 transition-colors">
-            {savingRoute ? 'Saving…' : 'Reassign default & save'}
+            {savingRoute ? m.common_saving() : m.llm_default_reassign()}
           </button>
         {:else}
           <button onclick={() => handleSaveRoute()} disabled={savingRoute} class="btn-primary">
-            {savingRoute ? 'Saving…' : editingRouteId ? 'Update' : 'Create'}
+            {savingRoute ? m.common_saving() : editingRouteId ? m.llm_update() : m.common_create()}
           </button>
         {/if}
       </div>
@@ -2938,13 +2980,10 @@
 
 <!-- ===== Model Presets Modal ===== -->
 {#if showPresetsModal && presetsModel}
-  <Modal open={showPresetsModal} title="Presets — {presetsModel.upstream_model}" onclose={() => { showPresetsModal = false; presetsModel = null; }} maxWidth="max-w-6xl">
+  <Modal open={showPresetsModal} title={m.llm_presets_of({ model: presetsModel.upstream_model })} onclose={() => { showPresetsModal = false; presetsModel = null; }} maxWidth="max-w-6xl">
     <div class="space-y-4">
       <p class="text-xs text-(--text-secondary)">
-        A preset is how this model is invoked: the values it states for each tuning parameter
-        (reasoning, sampling, output cap) and which of them the client may set. The gateway applies it
-        to each request just before it leaves for the upstream — a parameter the client may not set
-        is replaced or removed. Bind a preset to an alias in the Downstream tab.
+        {m.llm_presets_intro()}
       </p>
 
       {#if showPresetForm}
@@ -2959,14 +2998,14 @@
         {/key}
       {:else}
         <div class="flex justify-end">
-          <button onclick={openAddPreset} class="btn-primary px-3 py-1.5">+ Add preset</button>
+          <button onclick={openAddPreset} class="btn-primary px-3 py-1.5">{m.llm_add_preset_plus()}</button>
         </div>
       {/if}
 
       {#if presetsLoading}
         <Skeleton height="3.5rem" rounded="rounded-lg" />
       {:else if presetsList.length === 0}
-        <div class="py-6 text-center text-sm text-(--text-secondary)">No presets yet.</div>
+        <div class="py-6 text-center text-sm text-(--text-secondary)">{m.llm_no_presets()}</div>
       {:else}
         <div class="border border-(--border) rounded-lg divide-y divide-(--border)">
           {#each presetsList as preset}
@@ -2974,18 +3013,18 @@
               <div class="min-w-0 flex-1">
                 <div class="flex items-center gap-2">
                   <span class="text-sm font-medium text-(--text-primary) truncate">{preset.name}</span>
-                  {#if preset.is_default}<TagBadge color="teal">default</TagBadge>{/if}
+                  {#if preset.is_default}<TagBadge color="teal">{m.llm_url_default()}</TagBadge>{/if}
                 </div>
                 <span class="text-[11px] text-(--text-secondary) font-mono truncate block">{presetSummary(preset.settings)}</span>
-                <span class="text-[11px] text-(--text-tertiary) block">{POSTURE_SUMMARY[preset.client_posture]}{#if preset.client_posture === 'listed'}: {preset.client_params.join(', ')}{/if}</span>
+                <span class="text-[11px] text-(--text-tertiary) block">{postureSummary(preset)}</span>
               </div>
               <div class="flex items-center gap-3 shrink-0">
                 {#if !preset.is_default}
-                  <button onclick={() => setDefaultPreset(preset)} class="text-xs text-(--text-secondary) hover:text-(--text-primary) font-medium transition-colors">Set default</button>
+                  <button onclick={() => setDefaultPreset(preset)} class="text-xs text-(--text-secondary) hover:text-(--text-primary) font-medium transition-colors">{m.llm_set_default()}</button>
                 {/if}
-                <button onclick={() => openEditPreset(preset)} class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium transition-colors">Edit</button>
+                <button onclick={() => openEditPreset(preset)} class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium transition-colors">{m.common_edit()}</button>
                 {#if !preset.is_default}
-                  <button onclick={() => deletePreset(preset)} class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm font-medium transition-colors">Delete</button>
+                  <button onclick={() => deletePreset(preset)} class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm font-medium transition-colors">{m.common_delete()}</button>
                 {/if}
               </div>
             </div>
@@ -2997,62 +3036,62 @@
 {/if}
 
 <!-- ===== Model Modal (Add / Edit) ===== -->
-<Modal open={showModelModal} title={editingModelData ? 'Edit Model' : 'Add Model'} onclose={() => { showModelModal = false; editingModelData = null; }} maxWidth="max-w-2xl">
+<Modal open={showModelModal} title={editingModelData ? m.llm_model_edit() : m.llm_model_add()} onclose={() => { showModelModal = false; editingModelData = null; }} maxWidth="max-w-2xl">
   <div class="space-y-5">
     <!-- General section -->
     <div class="space-y-4">
-      <h4 class="text-xs font-medium text-(--text-secondary) uppercase tracking-wider">General</h4>
+      <h4 class="text-xs font-medium text-(--text-secondary) uppercase tracking-wider">{m.llm_general()}</h4>
       <div class="grid grid-cols-2 gap-4">
         <div class="col-span-2">
-          <label class="block text-xs text-(--text-secondary)">Upstream Model {#if !editingModelData}<span class="text-(--error)">*</span>{/if}
-            <input bind:value={modelModalForm.upstream_model} disabled={!!editingModelData} placeholder="e.g. gpt-4o" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary) focus:outline-hidden focus:border-(--accent) transition-colors disabled:opacity-50" />
+          <label class="block text-xs text-(--text-secondary)">{m.llm_upstream_model()} {#if !editingModelData}<span class="text-(--error)">*</span>{/if}
+            <input bind:value={modelModalForm.upstream_model} disabled={!!editingModelData} placeholder={m.llm_model_placeholder()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary) focus:outline-hidden focus:border-(--accent) transition-colors disabled:opacity-50" />
           </label>
         </div>
-        <label class="block text-xs text-(--text-secondary)">Context Window
-          <input bind:value={modelModalForm.context_window} type="number" placeholder="e.g. 128000" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary) focus:outline-hidden focus:border-(--accent)" />
+        <label class="block text-xs text-(--text-secondary)">{m.llm_context_window()}
+          <input bind:value={modelModalForm.context_window} type="number" placeholder={m.llm_window_placeholder()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary) focus:outline-hidden focus:border-(--accent)" />
         </label>
-        <label class="block text-xs text-(--text-secondary)">Max Output Tokens
-          <input bind:value={modelModalForm.max_output_tokens} type="number" placeholder="e.g. 16384" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary) focus:outline-hidden focus:border-(--accent)" />
+        <label class="block text-xs text-(--text-secondary)">{m.llm_max_output_tokens()}
+          <input bind:value={modelModalForm.max_output_tokens} type="number" placeholder={m.llm_max_output_placeholder()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary) focus:outline-hidden focus:border-(--accent)" />
         </label>
-        <label class="block text-xs text-(--text-secondary)">Upstream Protocol
+        <label class="block text-xs text-(--text-secondary)">{m.llm_model_protocol()}
           <SelectInput bind:value={modelModalForm.upstream_api_format} class="mt-1">
-            <option value="">Same as the server</option>
+            <option value="">{m.llm_same_as_server()}</option>
             {#each UPSTREAM_FORMATS as f}<option value={f.value}>{f.label}</option>{/each}
           </SelectInput>
           {#if modelModalForm.upstream_api_format === '' && modelServerFormat}
-            <span class="block mt-1">The server uses {modelServerFormat}.</span>
+            <span class="block mt-1">{m.llm_server_uses({ protocol: modelServerFormat })}</span>
           {/if}
         </label>
-        <label class="block text-xs text-(--text-secondary)">Media Type
+        <label class="block text-xs text-(--text-secondary)">{m.llm_media_type()}
           <SelectInput bind:value={modelModalForm.model_type} class="mt-1">
-            <option value="">Auto</option>
-            {#each MODEL_TYPES as mt}<option value={mt}>{mt}</option>{/each}
+            <option value="">{m.common_auto()}</option>
+            {#each MODEL_TYPES as mt}<option value={mt}>{modelTypeLabel(mt)}</option>{/each}
           </SelectInput>
         </label>
       </div>
       <label class="inline-flex items-center gap-2 text-xs text-(--text-secondary) cursor-pointer">
         <input type="checkbox" bind:checked={modelModalForm.enabled} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" />
-        Enabled
+        {m.common_enabled()}
       </label>
       <!-- Inherited catalog entry — capabilities/pricing left to "Inherit" resolve
            from this entry (explicit link, else auto-matched by name). -->
       <div class="space-y-1.5">
         <span class="flex items-center gap-1.5 text-xs text-(--text-secondary)">
-          Inherited catalog model
-          <HelpTooltip body="Capabilities and pricing left to “Inherit” are taken from this catalog entry. It is matched automatically from the model name; pick one to override the match, or clear it to fall back to auto-match." />
+          {m.llm_inherited_model()}
+          <HelpTooltip body={m.llm_inherited_model_help()} />
           {#if editingModelData}
             {#if editingModelData.catalog_model_id}
-              <TagBadge color="violet" title="Linked to a catalog entry you chose">Linked</TagBadge>
+              <TagBadge color="violet" title={m.llm_linked_title()}>{m.llm_linked()}</TagBadge>
             {:else if editingModelData.resolved_catalog_model_id}
-              <TagBadge color="teal" title="Auto-matched from the model name">Auto-matched</TagBadge>
+              <TagBadge color="teal" title={m.llm_auto_matched_title()}>{m.llm_auto_matched()}</TagBadge>
             {:else}
-              <TagBadge color="neutral" title="No catalog entry matches — capabilities and pricing fall back to defaults">No match</TagBadge>
+              <TagBadge color="neutral" title={m.llm_no_match_title()}>{m.llm_no_match()}</TagBadge>
             {/if}
           {/if}
         </span>
-        <EntityPicker label="Inherited catalog model" search={searchCatalog} value={selectedCatalog} onselect={onSelectCatalog} placeholder="Search the catalog…" emptyText="No catalog entries" />
+        <EntityPicker label={m.llm_inherited_model()} search={searchCatalog} value={selectedCatalog} onselect={onSelectCatalog} placeholder={m.llm_catalog_search()} emptyText={m.llm_catalog_none()} />
         {#if selectedCatalog}
-          <p class="text-[10px] text-(--text-secondary)">Inheriting from <span class="font-mono text-(--text-tertiary)">{selectedCatalog.label}</span></p>
+          <p class="text-[10px] text-(--text-secondary)">{m.llm_inheriting_from()} <span class="font-mono text-(--text-tertiary)">{selectedCatalog.label}</span></p>
         {/if}
       </div>
     </div>
@@ -3062,10 +3101,10 @@
       <!-- svelte-ignore a11y_click_events_have_key_events -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div class="flex items-center gap-2 w-full px-4 py-2.5 text-left hover:bg-(--bg-elevated) transition-colors cursor-pointer" onclick={() => modelPricingOpen = !modelPricingOpen}>
-        <button type="button" aria-expanded={modelPricingOpen} aria-label="Toggle Pricing" onclick={(e) => { e.stopPropagation(); modelPricingOpen = !modelPricingOpen; }} class="-m-1 p-1 rounded-sm text-(--text-secondary) hover:text-(--text-primary)">
+        <button type="button" aria-expanded={modelPricingOpen} aria-label={m.llm_toggle_pricing()} onclick={(e) => { e.stopPropagation(); modelPricingOpen = !modelPricingOpen; }} class="-m-1 p-1 rounded-sm text-(--text-secondary) hover:text-(--text-primary)">
           <span class="inline-flex transition-transform {modelPricingOpen ? 'rotate-90' : ''}"><Icon name="chevronRight" size="sm" tone="neutral" /></span>
         </button>
-        <span class="text-xs font-medium text-(--text-secondary) uppercase tracking-wider">Pricing</span>
+        <span class="text-xs font-medium text-(--text-secondary) uppercase tracking-wider">{m.llm_pricing()}</span>
       </div>
       {#if modelPricingOpen}
         <div class="px-4 pb-4">
@@ -3084,40 +3123,40 @@
       <!-- svelte-ignore a11y_click_events_have_key_events -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div class="flex items-center gap-2 w-full px-4 py-2.5 text-left hover:bg-(--bg-elevated) transition-colors cursor-pointer" onclick={() => modelCapabilitiesOpen = !modelCapabilitiesOpen}>
-        <button type="button" aria-expanded={modelCapabilitiesOpen} aria-label="Toggle Capabilities" onclick={(e) => { e.stopPropagation(); modelCapabilitiesOpen = !modelCapabilitiesOpen; }} class="-m-1 p-1 rounded-sm text-(--text-secondary) hover:text-(--text-primary)">
+        <button type="button" aria-expanded={modelCapabilitiesOpen} aria-label={m.llm_toggle_capabilities()} onclick={(e) => { e.stopPropagation(); modelCapabilitiesOpen = !modelCapabilitiesOpen; }} class="-m-1 p-1 rounded-sm text-(--text-secondary) hover:text-(--text-primary)">
           <span class="inline-flex transition-transform {modelCapabilitiesOpen ? 'rotate-90' : ''}"><Icon name="chevronRight" size="sm" tone="neutral" /></span>
         </button>
-        <span class="text-xs font-medium text-(--text-secondary) uppercase tracking-wider">Capabilities</span>
+        <span class="text-xs font-medium text-(--text-secondary) uppercase tracking-wider">{m.llm_capabilities()}</span>
       </div>
       {#if modelCapabilitiesOpen}
         <div class="px-4 pb-4 space-y-4">
-          <p class="text-[10px] text-(--text-secondary)">Each capability inherits the catalog's value unless you set it to On or Off. An explicit choice is pinned, so later catalog updates and provider sync will not overwrite it; switch back to “Inherit” to release the override.</p>
+          <p class="text-[10px] text-(--text-secondary)">{m.llm_capabilities_help()}</p>
           <div>
-            <h5 class="text-[10px] font-medium text-(--text-secondary) uppercase tracking-wider mb-2">Content Modalities</h5>
+            <h5 class="text-[10px] font-medium text-(--text-secondary) uppercase tracking-wider mb-2">{m.llm_modalities()}</h5>
             <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
-              <CapabilityInheritSelect label="Vision" bind:value={modelModalForm.supports_vision} inheritedOn={editingModelData?.resolved_supports_vision} source={modelSource('supports_vision')} />
-              <CapabilityInheritSelect label="Audio Input" bind:value={modelModalForm.supports_audio_input} inheritedOn={editingModelData?.resolved_supports_audio_input} source={modelSource('supports_audio_input')} />
-              <CapabilityInheritSelect label="Audio Output" bind:value={modelModalForm.supports_audio_output} inheritedOn={editingModelData?.resolved_supports_audio_output} source={modelSource('supports_audio_output')} />
-              <CapabilityInheritSelect label="Video Input" bind:value={modelModalForm.supports_video_input} inheritedOn={editingModelData?.resolved_supports_video_input} source={modelSource('supports_video_input')} />
-              <CapabilityInheritSelect label="PDF Input" bind:value={modelModalForm.supports_pdf_input} inheritedOn={editingModelData?.resolved_supports_pdf_input} source={modelSource('supports_pdf_input')} />
+              <CapabilityInheritSelect label={m.llm_vision()} bind:value={modelModalForm.supports_vision} inheritedOn={editingModelData?.resolved_supports_vision} source={modelSource('supports_vision')} />
+              <CapabilityInheritSelect label={m.llm_audio_input()} bind:value={modelModalForm.supports_audio_input} inheritedOn={editingModelData?.resolved_supports_audio_input} source={modelSource('supports_audio_input')} />
+              <CapabilityInheritSelect label={m.llm_audio_output()} bind:value={modelModalForm.supports_audio_output} inheritedOn={editingModelData?.resolved_supports_audio_output} source={modelSource('supports_audio_output')} />
+              <CapabilityInheritSelect label={m.llm_video_input()} bind:value={modelModalForm.supports_video_input} inheritedOn={editingModelData?.resolved_supports_video_input} source={modelSource('supports_video_input')} />
+              <CapabilityInheritSelect label={m.llm_pdf_input()} bind:value={modelModalForm.supports_pdf_input} inheritedOn={editingModelData?.resolved_supports_pdf_input} source={modelSource('supports_pdf_input')} />
             </div>
           </div>
           <div>
-            <h5 class="text-[10px] font-medium text-(--text-secondary) uppercase tracking-wider mb-2">Features</h5>
+            <h5 class="text-[10px] font-medium text-(--text-secondary) uppercase tracking-wider mb-2">{m.llm_features()}</h5>
             <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
-              <CapabilityInheritSelect label="Function Calling" bind:value={modelModalForm.supports_function_calling} inheritedOn={editingModelData?.resolved_supports_function_calling} source={modelSource('supports_function_calling')} />
-              <CapabilityInheritSelect label="Reasoning" bind:value={modelModalForm.supports_reasoning} inheritedOn={editingModelData?.resolved_supports_reasoning} source={modelSource('supports_reasoning')} hint={reasoningInheritHint} />
-              <CapabilityInheritSelect label="Caching" bind:value={modelModalForm.supports_caching} inheritedOn={editingModelData?.resolved_supports_caching} source={modelSource('supports_caching')} />
-              <CapabilityInheritSelect label="Response Schema" bind:value={modelModalForm.supports_response_schema} inheritedOn={editingModelData?.resolved_supports_response_schema} source={modelSource('supports_response_schema')} />
-              <CapabilityInheritSelect label="System Messages" bind:value={modelModalForm.supports_system_messages} inheritedOn={editingModelData?.resolved_supports_system_messages} source={modelSource('supports_system_messages')} />
+              <CapabilityInheritSelect label={m.llm_function_calling()} bind:value={modelModalForm.supports_function_calling} inheritedOn={editingModelData?.resolved_supports_function_calling} source={modelSource('supports_function_calling')} />
+              <CapabilityInheritSelect label={m.llm_preset_knob_reasoning()} bind:value={modelModalForm.supports_reasoning} inheritedOn={editingModelData?.resolved_supports_reasoning} source={modelSource('supports_reasoning')} hint={reasoningInheritHint} />
+              <CapabilityInheritSelect label={m.llm_caching()} bind:value={modelModalForm.supports_caching} inheritedOn={editingModelData?.resolved_supports_caching} source={modelSource('supports_caching')} />
+              <CapabilityInheritSelect label={m.llm_response_schema()} bind:value={modelModalForm.supports_response_schema} inheritedOn={editingModelData?.resolved_supports_response_schema} source={modelSource('supports_response_schema')} />
+              <CapabilityInheritSelect label={m.llm_system_messages()} bind:value={modelModalForm.supports_system_messages} inheritedOn={editingModelData?.resolved_supports_system_messages} source={modelSource('supports_system_messages')} />
             </div>
           </div>
           <div>
-            <h5 class="text-[10px] font-medium text-(--text-secondary) uppercase tracking-wider mb-2">Reliability</h5>
+            <h5 class="text-[10px] font-medium text-(--text-secondary) uppercase tracking-wider mb-2">{m.dash_card_reliability()}</h5>
             <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
-              <CapabilityInheritSelect label="Self-healing" bind:value={modelModalForm.healing_enabled} />
+              <CapabilityInheritSelect label={m.llm_self_healing()} bind:value={modelModalForm.healing_enabled} />
             </div>
-            <p class="text-[10px] text-(--text-secondary) mt-1.5">Overrides the tenant self-healing setting for this model only. “Inherit” follows the tenant default.</p>
+            <p class="text-[10px] text-(--text-secondary) mt-1.5">{m.llm_self_healing_help()}</p>
           </div>
         </div>
       {/if}
@@ -3127,59 +3166,58 @@
     <div class="flex gap-3">
       <button onclick={handleSaveModel} disabled={savingModel || (!editingModelData && !modelModalForm.upstream_model)} class="btn-primary px-5 flex items-center gap-2">
         {#if savingModel}<Spinner />{/if}
-        {editingModelData ? 'Update Model' : 'Add Model'}
+        {editingModelData ? m.llm_model_update() : m.llm_model_add()}
       </button>
-      <button onclick={() => { showModelModal = false; editingModelData = null; }} class="px-5 py-2 border border-(--border) rounded-lg text-(--text-secondary) text-sm hover:text-(--text-primary) transition-colors">Cancel</button>
+      <button onclick={() => { showModelModal = false; editingModelData = null; }} class="px-5 py-2 border border-(--border) rounded-lg text-(--text-secondary) text-sm hover:text-(--text-primary) transition-colors">{m.common_cancel()}</button>
     </div>
   </div>
 </Modal>
 
 <!-- ===== Catalog Modal (Add / Edit) ===== -->
-<Modal open={showCatalogModal} title={editingCatalogData ? 'Edit Catalog Entry' : 'Add Catalog Entry'} onclose={() => { showCatalogModal = false; editingCatalogData = null; }} maxWidth="max-w-3xl">
+<Modal open={showCatalogModal} title={editingCatalogData ? m.llm_entry_edit() : m.llm_entry_add()} onclose={() => { showCatalogModal = false; editingCatalogData = null; }} maxWidth="max-w-3xl">
   <div class="space-y-5">
     <!-- Identity -->
     <div>
-      <h4 class="text-xs font-medium text-(--text-secondary) uppercase tracking-wider mb-3">Identity</h4>
+      <h4 class="text-xs font-medium text-(--text-secondary) uppercase tracking-wider mb-3">{m.llm_identity()}</h4>
       <div class="grid grid-cols-4 gap-4">
-        <label class="block text-xs text-(--text-secondary)">Applies to
+        <label class="block text-xs text-(--text-secondary)">{m.llm_applies_to()}
           <SelectInput bind:value={catalogModalForm.server_id} disabled={!!editingCatalogData} class="mt-1">
-            <option value="">All servers</option>
+            <option value="">{m.llm_all_servers()}</option>
             {#each servers as s}<option value={s.id}>{s.name}</option>{/each}
           </SelectInput>
         </label>
-        <label class="block text-xs text-(--text-secondary)">Provider
+        <label class="block text-xs text-(--text-secondary)">{m.common_provider()}
           <SelectInput bind:value={catalogModalForm.provider} disabled={!!editingCatalogData} class="mt-1">
             {#each PROVIDER_DEFAULTS as p}<option value={p.value}>{p.label}</option>{/each}
           </SelectInput>
         </label>
-        <label class="block text-xs text-(--text-secondary)">Model
-          <input bind:value={catalogModalForm.model} disabled={!!editingCatalogData} placeholder="e.g. gpt-4o" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm disabled:opacity-50 placeholder:text-(--text-secondary)" />
+        <label class="block text-xs text-(--text-secondary)">{m.common_model()}
+          <input bind:value={catalogModalForm.model} disabled={!!editingCatalogData} placeholder={m.llm_model_placeholder()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm disabled:opacity-50 placeholder:text-(--text-secondary)" />
         </label>
-        <label class="block text-xs text-(--text-secondary)">Type
+        <label class="block text-xs text-(--text-secondary)">{m.common_type()}
           <SelectInput bind:value={catalogModalForm.model_type} class="mt-1">
-            <option value="">Auto</option>
-            {#each MODEL_TYPES as mt}<option value={mt}>{mt}</option>{/each}
+            <option value="">{m.common_auto()}</option>
+            {#each MODEL_TYPES as mt}<option value={mt}>{modelTypeLabel(mt)}</option>{/each}
           </SelectInput>
         </label>
       </div>
       <p class="text-[10px] text-(--text-secondary) mt-2">
-        An entry for one server wins over the all-servers entry for the same model — that is where a
-        self-hosted deployment's real cost or a region's own price belongs.
+        {m.llm_entry_scope_help()}
       </p>
     </div>
 
     <!-- Context -->
     <div>
-      <h4 class="text-xs font-medium text-(--text-secondary) uppercase tracking-wider mb-3">Context</h4>
+      <h4 class="text-xs font-medium text-(--text-secondary) uppercase tracking-wider mb-3">{m.llm_context()}</h4>
       <div class="grid grid-cols-3 gap-4">
-        <label class="block text-xs text-(--text-secondary)">Context Window
-          <input bind:value={catalogModalForm.context_window} type="number" placeholder="e.g. 128000" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary)" />
+        <label class="block text-xs text-(--text-secondary)">{m.llm_context_window()}
+          <input bind:value={catalogModalForm.context_window} type="number" placeholder={m.llm_window_placeholder()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary)" />
         </label>
-        <label class="block text-xs text-(--text-secondary)">Max Output Tokens
-          <input bind:value={catalogModalForm.max_output_tokens} type="number" placeholder="e.g. 16384" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary)" />
+        <label class="block text-xs text-(--text-secondary)">{m.llm_max_output_tokens()}
+          <input bind:value={catalogModalForm.max_output_tokens} type="number" placeholder={m.llm_max_output_placeholder()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary)" />
         </label>
-        <label class="block text-xs text-(--text-secondary)">Output Vector Size
-          <input bind:value={catalogModalForm.output_vector_size} type="number" placeholder="e.g. 1536" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary)" />
+        <label class="block text-xs text-(--text-secondary)">{m.llm_vector_size()}
+          <input bind:value={catalogModalForm.output_vector_size} type="number" placeholder={m.llm_vector_placeholder()} class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm placeholder:text-(--text-secondary)" />
         </label>
       </div>
     </div>
@@ -3189,52 +3227,51 @@
     <div>
       <RatesEditor bind:form={catalogRates} inheritable={false} idPrefix="catalog-rates" />
       <p class="text-[10px] text-(--text-secondary) mt-2">
-        Every upstream model bound to this entry bills at these prices unless it states a price list
-        of its own.
+        {m.llm_entry_prices_help()}
       </p>
     </div>
 
     <!-- Capabilities -->
     <div>
-      <h4 class="text-xs font-medium text-(--text-secondary) uppercase tracking-wider mb-3">Capabilities</h4>
+      <h4 class="text-xs font-medium text-(--text-secondary) uppercase tracking-wider mb-3">{m.llm_capabilities()}</h4>
       <div class="grid grid-cols-2 sm:grid-cols-5 gap-x-4 gap-y-2">
         <label class="inline-flex items-center gap-2 text-xs text-(--text-secondary) cursor-pointer">
-          <input type="checkbox" bind:checked={catalogModalForm.supports_vision} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> Vision
+          <input type="checkbox" bind:checked={catalogModalForm.supports_vision} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> {m.llm_vision()}
         </label>
         <label class="inline-flex items-center gap-2 text-xs text-(--text-secondary) cursor-pointer">
-          <input type="checkbox" bind:checked={catalogModalForm.supports_function_calling} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> Tools
+          <input type="checkbox" bind:checked={catalogModalForm.supports_function_calling} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> {m.common_tools()}
         </label>
         <label class="inline-flex items-center gap-2 text-xs text-(--text-secondary) cursor-pointer">
-          <input type="checkbox" bind:checked={catalogModalForm.supports_reasoning} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> Reasoning
+          <input type="checkbox" bind:checked={catalogModalForm.supports_reasoning} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> {m.llm_preset_knob_reasoning()}
         </label>
         <label class="inline-flex items-center gap-2 text-xs text-(--text-secondary) cursor-pointer">
-          <input type="checkbox" bind:checked={catalogModalForm.supports_caching} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> Caching
+          <input type="checkbox" bind:checked={catalogModalForm.supports_caching} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> {m.llm_caching()}
         </label>
         <label class="inline-flex items-center gap-2 text-xs text-(--text-secondary) cursor-pointer">
-          <input type="checkbox" bind:checked={catalogModalForm.supports_response_schema} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> Schema
+          <input type="checkbox" bind:checked={catalogModalForm.supports_response_schema} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> {m.llm_schema()}
         </label>
         <label class="inline-flex items-center gap-2 text-xs text-(--text-secondary) cursor-pointer">
-          <input type="checkbox" bind:checked={catalogModalForm.supports_system_messages} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> System Msgs
+          <input type="checkbox" bind:checked={catalogModalForm.supports_system_messages} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> {m.llm_system_msgs()}
         </label>
         <label class="inline-flex items-center gap-2 text-xs text-(--text-secondary) cursor-pointer">
-          <input type="checkbox" bind:checked={catalogModalForm.supports_audio_input} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> Audio In
+          <input type="checkbox" bind:checked={catalogModalForm.supports_audio_input} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> {m.llm_audio_in()}
         </label>
         <label class="inline-flex items-center gap-2 text-xs text-(--text-secondary) cursor-pointer">
-          <input type="checkbox" bind:checked={catalogModalForm.supports_audio_output} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> Audio Out
+          <input type="checkbox" bind:checked={catalogModalForm.supports_audio_output} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> {m.llm_audio_out()}
         </label>
         <label class="inline-flex items-center gap-2 text-xs text-(--text-secondary) cursor-pointer">
-          <input type="checkbox" bind:checked={catalogModalForm.supports_video_input} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> Video In
+          <input type="checkbox" bind:checked={catalogModalForm.supports_video_input} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> {m.llm_video_in()}
         </label>
         <label class="inline-flex items-center gap-2 text-xs text-(--text-secondary) cursor-pointer">
-          <input type="checkbox" bind:checked={catalogModalForm.supports_pdf_input} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> PDF In
+          <input type="checkbox" bind:checked={catalogModalForm.supports_pdf_input} class="rounded-sm border-(--border) text-(--accent) focus:ring-(--accent)" /> {m.llm_pdf_in()}
         </label>
       </div>
     </div>
 
     <FormError message={catalogError} />
     <div class="flex gap-3">
-      <button onclick={handleSaveCatalog} disabled={!editingCatalogData && !catalogModalForm.model} class="btn-primary px-5">{editingCatalogData ? 'Update Entry' : 'Create Entry'}</button>
-      <button onclick={() => { showCatalogModal = false; editingCatalogData = null; }} class="px-5 py-2 border border-(--border) rounded-lg text-(--text-secondary) text-sm hover:text-(--text-primary) transition-colors">Cancel</button>
+      <button onclick={handleSaveCatalog} disabled={!editingCatalogData && !catalogModalForm.model} class="btn-primary px-5">{editingCatalogData ? m.llm_entry_update() : m.llm_entry_create()}</button>
+      <button onclick={() => { showCatalogModal = false; editingCatalogData = null; }} class="px-5 py-2 border border-(--border) rounded-lg text-(--text-secondary) text-sm hover:text-(--text-primary) transition-colors">{m.common_cancel()}</button>
     </div>
   </div>
 </Modal>

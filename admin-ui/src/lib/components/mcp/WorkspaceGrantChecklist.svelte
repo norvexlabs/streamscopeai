@@ -4,6 +4,7 @@
   `selected` holds the picked workspace ids.
 -->
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import type { components } from '#lib/generated/api-types.js';
@@ -30,7 +31,7 @@
     const { data, error } = await adminApi.GET('/api/v1/admin/workspaces', {
       params: { query: { limit: 200 } },
     });
-    if (error) loadError = extractError(error, 'Failed to load workspaces');
+    if (error) loadError = extractError(error, m.mcp_grant_load_failed());
     else if (data) {
       workspaces = data.items;
     }
@@ -46,13 +47,13 @@
 </script>
 
 <div class="space-y-1" data-testid="adopt-workspaces">
-  <span class="block text-xs uppercase tracking-wide text-(--text-secondary)">Grant to workspaces</span>
+  <span class="block text-xs uppercase tracking-wide text-(--text-secondary)">{m.mcp_grant_title()}</span>
   {#if loading}
     <div class="py-2"><Spinner /></div>
   {:else if loadError}
     <FormError message={loadError} />
   {:else if workspaces.length === 0}
-    <p class="text-xs text-(--text-secondary)">No workspaces yet. You can grant access later.</p>
+    <p class="text-xs text-(--text-secondary)">{m.mcp_grant_empty()}</p>
   {:else}
     <div class="max-h-40 space-y-1 overflow-y-auto rounded-lg border border-(--border) p-2">
       {#each workspaces as ws (ws.id)}
@@ -65,7 +66,7 @@
           />
           <span class="text-(--text-primary)">{ws.name}</span>
           {#if ws.role === 'default'}
-            <span class="text-xs text-(--text-secondary)">(default)</span>
+            <span class="text-xs text-(--text-secondary)">{m.common_default_suffix()}</span>
           {/if}
         </label>
       {/each}

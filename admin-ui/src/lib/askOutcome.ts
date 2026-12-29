@@ -14,17 +14,17 @@ const LABELS: Record<AskOutcome, () => string> = {
 };
 
 /** The badge's text: the outcome in two or three words. */
-const CHIPS: Record<AskOutcome, string> = {
-  pending: 'Asking user',
-  approved: 'User approved',
-  refused: 'User refused',
-  cancelled: 'User gave no answer',
-  cannot_ask: 'Could not ask user',
-  not_applied: 'Would ask user',
+const CHIPS: Record<AskOutcome, () => string> = {
+  pending: m.ask_chip_pending,
+  approved: m.ask_chip_approved,
+  refused: m.ask_chip_refused,
+  cancelled: m.ask_chip_cancelled,
+  cannot_ask: m.ask_chip_cannot_ask,
+  not_applied: m.ask_chip_not_applied,
 };
 
 export function askOutcomeChip(outcome: AskOutcome): string {
-  return CHIPS[outcome];
+  return CHIPS[outcome]();
 }
 
 export function askOutcomeLabel(outcome: AskOutcome): string {

@@ -6,7 +6,7 @@
   // grouped by family; each says what it means. A token no choice has is shown as
   // typed: the list sends it, and the server refuses it (`sentBadgeFilter`).
   import FilterField from '#lib/components/filter/FilterField.svelte';
-  import { badgeFilterGroups, cycleBadgeFilter, filterEntry, offeredBadgeFilter, type BadgeSurface, type FilterCode } from '#lib/badges.js';
+  import { badgeFilterGroups, badgeFilterWords, cycleBadgeFilter, filterEntry, offeredBadgeFilter, type BadgeSurface, type FilterCode } from '#lib/badges.js';
   import { m } from '#lib/paraglide/messages.js';
 
   let {
@@ -56,12 +56,7 @@
       .filter((g) => g.codes.length > 0);
   });
 
-  /** Everything asked, in words. */
-  const words = $derived([
-    ...asked.with.map((c) => filterEntry(c).label),
-    ...asked.without.map((c) => m.browse_badge_without({ badge: filterEntry(c).label })),
-    ...asked.unknown,
-  ]);
+  const words = $derived(badgeFilterWords(value, surfaces));
   const label = $derived(
     asked.unknown.length > 0
       ? asked.unknown.join(', ')

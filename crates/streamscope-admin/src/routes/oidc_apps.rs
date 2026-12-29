@@ -27,7 +27,7 @@ use streamscope_core::auth::provenance::SandboxRequirement;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
-use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
+use super::{ActionImpact, ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
 use crate::AdminState;
 use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use crate::oidc::admission::{self, TokenCheck};
@@ -801,7 +801,11 @@ pub async fn refresh_oidc_app_keys(
     let tenant = db.tenant_id();
     drop(db);
     let keys = issuer_keys::refresh_tenant(&state.db, tenant).await.map_err(refresh_error)?;
-    Ok(Json(ActionResponse::ok().with_message(format!("the provider's keys are up to date ({keys} signing keys)"))))
+    Ok(Json(
+        ActionResponse::ok()
+            .with_message(format!("the provider's keys are up to date ({keys} signing keys)"))
+            .with_impact(ActionImpact { signing_keys: Some(keys), ..ActionImpact::default() }),
+    ))
 }
 
 #[utoipa::path(

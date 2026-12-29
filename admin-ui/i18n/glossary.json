@@ -1,0 +1,1425 @@
+{
+  "about": "The words of the French interface. `keep`: technical words common in the domain, never translated; each has its French gender (or the way it is used) and the French words refused for it. `translate`: the one French word chosen for each other term of the product, and the synonyms refused for it: the same thing has the same name on every page. `names`: names of products, companies, systems and API formats, the same everywhere. `same`: ordinary words spelled alike in both languages, so a message made only of them may be identical.",
+  "keep": {
+    "access token": {
+      "use": "l’access token",
+      "refuse": []
+    },
+    "agent card": {
+      "use": "l’agent card",
+      "refuse": []
+    },
+    "alias": {
+      "use": "l’alias",
+      "refuse": []
+    },
+    "app ID": {
+      "use": "l’app ID",
+      "refuse": []
+    },
+    "args": {
+      "use": "args",
+      "refuse": []
+    },
+    "auto-membership": {
+      "use": "l’auto-membership",
+      "refuse": []
+    },
+    "auto-provisioning": {
+      "use": "l’auto-provisioning",
+      "refuse": []
+    },
+    "backend": {
+      "use": "le backend",
+      "refuse": []
+    },
+    "backoff": {
+      "use": "le backoff",
+      "refuse": []
+    },
+    "backpressure": {
+      "use": "la backpressure",
+      "refuse": []
+    },
+    "backslash": {
+      "use": "le backslash",
+      "refuse": []
+    },
+    "badge": {
+      "use": "le badge",
+      "refuse": []
+    },
+    "base URL": {
+      "use": "la base URL",
+      "refuse": []
+    },
+    "baseline": {
+      "use": "la baseline",
+      "refuse": []
+    },
+    "batch": {
+      "use": "le batch",
+      "refuse": []
+    },
+    "bearer": {
+      "use": "bearer; le bearer token",
+      "refuse": []
+    },
+    "blob": {
+      "use": "le blob",
+      "refuse": []
+    },
+    "bootstrap": {
+      "use": "le bootstrap",
+      "refuse": []
+    },
+    "breaker": {
+      "use": "le breaker",
+      "refuse": []
+    },
+    "buffer": {
+      "use": "le buffer",
+      "refuse": []
+    },
+    "bug": {
+      "use": "le bug",
+      "refuse": []
+    },
+    "bundle": {
+      "use": "le bundle",
+      "refuse": []
+    },
+    "BYOK": {
+      "use": "BYOK",
+      "refuse": []
+    },
+    "bypass": {
+      "use": "le bypass",
+      "refuse": []
+    },
+    "CA": {
+      "use": "la CA",
+      "refuse": []
+    },
+    "cache": {
+      "use": "le cache; cache hit = le hit de cache",
+      "refuse": [
+        "antémémoire"
+      ]
+    },
+    "callback": {
+      "use": "le callback",
+      "refuse": []
+    },
+    "catch-all": {
+      "use": "le catch-all",
+      "refuse": []
+    },
+    "chunk": {
+      "use": "le chunk",
+      "refuse": []
+    },
+    "CIMD": {
+      "use": "CIMD",
+      "refuse": []
+    },
+    "circuit breaker": {
+      "use": "le circuit breaker",
+      "refuse": [
+        "disjoncteur",
+        "coupe-circuit"
+      ]
+    },
+    "claim": {
+      "use": "le claim",
+      "refuse": []
+    },
+    "client ID": {
+      "use": "le client ID",
+      "refuse": []
+    },
+    "client scope": {
+      "use": "le client scope",
+      "refuse": []
+    },
+    "client secret": {
+      "use": "le client secret",
+      "refuse": []
+    },
+    "cluster": {
+      "use": "le cluster",
+      "refuse": [
+        "grappe"
+      ]
+    },
+    "completion token": {
+      "use": "le completion token",
+      "refuse": []
+    },
+    "control plane": {
+      "use": "le control plane",
+      "refuse": []
+    },
+    "DCR": {
+      "use": "DCR",
+      "refuse": []
+    },
+    "debug": {
+      "use": "debug",
+      "refuse": []
+    },
+    "diff": {
+      "use": "le diff",
+      "refuse": []
+    },
+    "discovery": {
+      "use": "la discovery (OAuth, OIDC)",
+      "refuse": []
+    },
+    "downstream": {
+      "use": "le downstream, le fournisseur downstream",
+      "refuse": [
+        "en aval"
+      ]
+    },
+    "edge": {
+      "use": "le nœud edge",
+      "refuse": [
+        "nœud périphérique",
+        "nœuds périphériques"
+      ]
+    },
+    "egress": {
+      "use": "l’egress",
+      "refuse": []
+    },
+    "elicitation": {
+      "use": "l’elicitation",
+      "refuse": []
+    },
+    "embedding": {
+      "use": "l’embedding, les embeddings",
+      "refuse": [
+        "plongement",
+        "plongements"
+      ]
+    },
+    "encode": {
+      "use": "encode",
+      "refuse": []
+    },
+    "endpoint": {
+      "use": "l’endpoint (masculin)",
+      "refuse": [
+        "point de terminaison",
+        "points de terminaison"
+      ]
+    },
+    "enforcement point": {
+      "use": "l’enforcement point",
+      "refuse": []
+    },
+    "exact-only": {
+      "use": "exact-only",
+      "refuse": []
+    },
+    "fail mode": {
+      "use": "le fail mode",
+      "refuse": []
+    },
+    "fail-closed": {
+      "use": "fail-closed",
+      "refuse": []
+    },
+    "fail-open": {
+      "use": "fail-open",
+      "refuse": []
+    },
+    "failover": {
+      "use": "le failover",
+      "refuse": []
+    },
+    "fallback": {
+      "use": "le fallback",
+      "refuse": []
+    },
+    "fast path": {
+      "use": "le fast path",
+      "refuse": []
+    },
+    "fetch": {
+      "use": "fetch (the web tool)",
+      "refuse": []
+    },
+    "finish reason": {
+      "use": "le finish reason",
+      "refuse": []
+    },
+    "flow": {
+      "use": "le flow (OAuth)",
+      "refuse": []
+    },
+    "FQDN": {
+      "use": "le FQDN",
+      "refuse": []
+    },
+    "framework": {
+      "use": "le framework",
+      "refuse": []
+    },
+    "frequency penalty": {
+      "use": "frequency penalty",
+      "refuse": []
+    },
+    "function calling": {
+      "use": "le function calling",
+      "refuse": []
+    },
+    "glob": {
+      "use": "le glob",
+      "refuse": []
+    },
+    "grant": {
+      "use": "le grant (OAuth)",
+      "refuse": []
+    },
+    "guardrail": {
+      "use": "le guardrail",
+      "refuse": [
+        "garde-fou",
+        "garde-fous"
+      ]
+    },
+    "handler": {
+      "use": "le handler",
+      "refuse": []
+    },
+    "hash": {
+      "use": "le hash",
+      "refuse": [
+        "empreinte de hachage"
+      ]
+    },
+    "health check": {
+      "use": "le health check",
+      "refuse": []
+    },
+    "heartbeat": {
+      "use": "le heartbeat",
+      "refuse": []
+    },
+    "hit": {
+      "use": "le hit",
+      "refuse": []
+    },
+    "hook": {
+      "use": "le hook",
+      "refuse": []
+    },
+    "hub": {
+      "use": "le hub",
+      "refuse": []
+    },
+    "ID token": {
+      "use": "l’ID token",
+      "refuse": []
+    },
+    "IdP": {
+      "use": "l’IdP",
+      "refuse": []
+    },
+    "inline": {
+      "use": "inline",
+      "refuse": []
+    },
+    "issuer": {
+      "use": "l’issuer",
+      "refuse": []
+    },
+    "issuer URL": {
+      "use": "l’issuer URL",
+      "refuse": []
+    },
+    "jailbreak": {
+      "use": "le jailbreak",
+      "refuse": [
+        "débridage"
+      ]
+    },
+    "job": {
+      "use": "le job",
+      "refuse": []
+    },
+    "layered": {
+      "use": "Layered",
+      "refuse": []
+    },
+    "legacy": {
+      "use": "legacy",
+      "refuse": []
+    },
+    "link-local": {
+      "use": "link-local",
+      "refuse": []
+    },
+    "liveness probe": {
+      "use": "la liveness probe",
+      "refuse": []
+    },
+    "load balancing": {
+      "use": "le load balancing",
+      "refuse": []
+    },
+    "lookup": {
+      "use": "le lookup",
+      "refuse": []
+    },
+    "loopback": {
+      "use": "loopback",
+      "refuse": []
+    },
+    "mapper": {
+      "use": "le mapper",
+      "refuse": []
+    },
+    "mapping": {
+      "use": "le mapping",
+      "refuse": []
+    },
+    "MCP": {
+      "use": "MCP",
+      "refuse": []
+    },
+    "metadata document": {
+      "use": "le metadata document",
+      "refuse": []
+    },
+    "min-p": {
+      "use": "Min-P",
+      "refuse": []
+    },
+    "mixed-pending": {
+      "use": "mixed-pending",
+      "refuse": []
+    },
+    "moderation": {
+      "use": "moderation (the OpenAI endpoint)",
+      "refuse": []
+    },
+    "mount": {
+      "use": "le mount",
+      "refuse": []
+    },
+    "namespace": {
+      "use": "le namespace",
+      "refuse": []
+    },
+    "no-op": {
+      "use": "no-op",
+      "refuse": []
+    },
+    "nudge": {
+      "use": "le nudge",
+      "refuse": []
+    },
+    "OIDC": {
+      "use": "OIDC",
+      "refuse": []
+    },
+    "on-prem": {
+      "use": "on-prem",
+      "refuse": []
+    },
+    "outbox": {
+      "use": "l’outbox",
+      "refuse": []
+    },
+    "overflow": {
+      "use": "l’overflow",
+      "refuse": []
+    },
+    "override": {
+      "use": "l’override",
+      "refuse": []
+    },
+    "package": {
+      "use": "le package",
+      "refuse": []
+    },
+    "pass-through": {
+      "use": "le pass-through",
+      "refuse": []
+    },
+    "pattern": {
+      "use": "le pattern",
+      "refuse": []
+    },
+    "payload": {
+      "use": "le payload",
+      "refuse": [
+        "charge utile"
+      ]
+    },
+    "PDF": {
+      "use": "le PDF",
+      "refuse": []
+    },
+    "pipe": {
+      "use": "le pipe",
+      "refuse": []
+    },
+    "placeholder": {
+      "use": "le placeholder",
+      "refuse": []
+    },
+    "pool": {
+      "use": "le pool",
+      "refuse": []
+    },
+    "prefix cache": {
+      "use": "le prefix cache",
+      "refuse": []
+    },
+    "presence penalty": {
+      "use": "presence penalty",
+      "refuse": []
+    },
+    "preset": {
+      "use": "le preset",
+      "refuse": []
+    },
+    "primary SID": {
+      "use": "Primary SID",
+      "refuse": []
+    },
+    "prompt": {
+      "use": "le prompt; system prompt = le system prompt; prompt injection = l’injection de prompt",
+      "refuse": [
+        "invite système",
+        "invites système",
+        "invite du système"
+      ]
+    },
+    "prompt cache": {
+      "use": "le prompt cache",
+      "refuse": []
+    },
+    "proxy": {
+      "use": "le proxy",
+      "refuse": [
+        "mandataire",
+        "serveur mandataire"
+      ]
+    },
+    "QoS": {
+      "use": "la QoS",
+      "refuse": [
+        "qualité de service"
+      ]
+    },
+    "query string": {
+      "use": "la query string",
+      "refuse": []
+    },
+    "queue timeout": {
+      "use": "le queue timeout",
+      "refuse": []
+    },
+    "rank": {
+      "use": "le rank",
+      "refuse": []
+    },
+    "realm": {
+      "use": "le realm",
+      "refuse": []
+    },
+    "redirect URI": {
+      "use": "la redirect URI",
+      "refuse": []
+    },
+    "referer": {
+      "use": "le Referer",
+      "refuse": []
+    },
+    "regex": {
+      "use": "la regex",
+      "refuse": []
+    },
+    "registry": {
+      "use": "le registry",
+      "refuse": []
+    },
+    "remote": {
+      "use": "le remote (rclone)",
+      "refuse": []
+    },
+    "replay": {
+      "use": "le replay",
+      "refuse": []
+    },
+    "response mode": {
+      "use": "le response mode",
+      "refuse": []
+    },
+    "response schema": {
+      "use": "le response schema",
+      "refuse": []
+    },
+    "rollback": {
+      "use": "le rollback",
+      "refuse": []
+    },
+    "rootless": {
+      "use": "rootless",
+      "refuse": []
+    },
+    "round-robin": {
+      "use": "le round-robin",
+      "refuse": [
+        "tourniquet"
+      ]
+    },
+    "route": {
+      "use": "la route",
+      "refuse": []
+    },
+    "route tag": {
+      "use": "le route tag",
+      "refuse": []
+    },
+    "router advertisements": {
+      "use": "les router advertisements",
+      "refuse": []
+    },
+    "runner": {
+      "use": "le runner",
+      "refuse": []
+    },
+    "runtime": {
+      "use": "le runtime",
+      "refuse": []
+    },
+    "sampling": {
+      "use": "le sampling",
+      "refuse": []
+    },
+    "sandbox": {
+      "use": "la sandbox",
+      "refuse": [
+        "bac à sable",
+        "bacs à sable"
+      ]
+    },
+    "scope": {
+      "use": "le scope (OAuth)",
+      "refuse": []
+    },
+    "search": {
+      "use": "search (the web tool)",
+      "refuse": []
+    },
+    "seed": {
+      "use": "le seed",
+      "refuse": []
+    },
+    "self-healing": {
+      "use": "le self-healing",
+      "refuse": []
+    },
+    "self-hosted": {
+      "use": "self-hosted",
+      "refuse": []
+    },
+    "service tier": {
+      "use": "le service tier",
+      "refuse": []
+    },
+    "shed": {
+      "use": "shed (a request the queue drops)",
+      "refuse": []
+    },
+    "single sign-on": {
+      "use": "le single sign-on",
+      "refuse": []
+    },
+    "skill": {
+      "use": "le skill, les skills",
+      "refuse": []
+    },
+    "slot": {
+      "use": "le slot",
+      "refuse": []
+    },
+    "slug": {
+      "use": "le slug",
+      "refuse": []
+    },
+    "snippet": {
+      "use": "le snippet",
+      "refuse": [
+        "extrait de code"
+      ]
+    },
+    "span": {
+      "use": "le span",
+      "refuse": []
+    },
+    "speech": {
+      "use": "speech (the modality)",
+      "refuse": []
+    },
+    "spotlighting": {
+      "use": "le spotlighting",
+      "refuse": []
+    },
+    "SSRF": {
+      "use": "SSRF",
+      "refuse": []
+    },
+    "standalone": {
+      "use": "Standalone",
+      "refuse": []
+    },
+    "standby": {
+      "use": "standby",
+      "refuse": []
+    },
+    "stdio": {
+      "use": "stdio",
+      "refuse": []
+    },
+    "streaming": {
+      "use": "le streaming, en streaming",
+      "refuse": [
+        "diffusion en continu",
+        "en flux continu"
+      ]
+    },
+    "substring": {
+      "use": "substring",
+      "refuse": []
+    },
+    "superseded": {
+      "use": "superseded",
+      "refuse": []
+    },
+    "system prompt": {
+      "use": "le system prompt",
+      "refuse": []
+    },
+    "tag": {
+      "use": "le tag",
+      "refuse": []
+    },
+    "template": {
+      "use": "le template (« modèle » is the word for a model)",
+      "refuse": [
+        "gabarit",
+        "gabarits"
+      ]
+    },
+    "tenant": {
+      "use": "le tenant",
+      "refuse": [
+        "locataire",
+        "locataires"
+      ]
+    },
+    "text to speech": {
+      "use": "text to speech",
+      "refuse": []
+    },
+    "thinking": {
+      "use": "thinking (the block of a model)",
+      "refuse": []
+    },
+    "timeout": {
+      "use": "le timeout",
+      "refuse": []
+    },
+    "token": {
+      "use": "le token, les tokens",
+      "refuse": [
+        "jeton",
+        "jetons"
+      ]
+    },
+    "top-k": {
+      "use": "Top-K",
+      "refuse": []
+    },
+    "top-p": {
+      "use": "Top-P",
+      "refuse": []
+    },
+    "tuning": {
+      "use": "le tuning",
+      "refuse": []
+    },
+    "UPN": {
+      "use": "l’UPN",
+      "refuse": []
+    },
+    "upstream": {
+      "use": "l’upstream, le serveur upstream",
+      "refuse": [
+        "en amont",
+        "serveur amont",
+        "serveurs amont"
+      ]
+    },
+    "user-agent": {
+      "use": "le User-Agent",
+      "refuse": []
+    },
+    "verdict-only": {
+      "use": "verdict-only",
+      "refuse": []
+    },
+    "webhook": {
+      "use": "le webhook",
+      "refuse": []
+    },
+    "wildcard": {
+      "use": "le wildcard",
+      "refuse": []
+    },
+    "wire": {
+      "use": "le wire",
+      "refuse": []
+    },
+    "workspace": {
+      "use": "le workspace",
+      "refuse": [
+        "espace de travail",
+        "espaces de travail"
+      ]
+    },
+    "zero completion": {
+      "use": "le zero completion",
+      "refuse": []
+    },
+    "metadata": {
+      "use": "les metadata (the level of an export, the document of a client)",
+      "refuse": []
+    }
+  },
+  "translate": {
+    "access request": {
+      "use": "demande d’accès",
+      "refuse": [
+        "requête d’accès",
+        "requêtes d’accès"
+      ]
+    },
+    "account": {
+      "use": "le compte",
+      "refuse": []
+    },
+    "alert": {
+      "use": "l’alerte",
+      "refuse": []
+    },
+    "allowlist": {
+      "use": "la liste d’autorisation",
+      "refuse": [
+        "liste blanche",
+        "listes blanches",
+        "liste autorisée"
+      ]
+    },
+    "analysis": {
+      "use": "l’analyse",
+      "refuse": []
+    },
+    "answer": {
+      "use": "la réponse",
+      "refuse": []
+    },
+    "appliance": {
+      "use": "l’appliance",
+      "refuse": [
+        "appareil virtuel"
+      ]
+    },
+    "approve / approval": {
+      "use": "approuver, l’approbation",
+      "refuse": [
+        "homologuer",
+        "homologation"
+      ]
+    },
+    "audit log": {
+      "use": "le journal d’audit",
+      "refuse": [
+        "log d’audit",
+        "logs d’audit",
+        "piste d’audit"
+      ]
+    },
+    "automation key": {
+      "use": "la clé d’automatisation",
+      "refuse": [
+        "clé d’automation",
+        "clés d’automation"
+      ]
+    },
+    "backup": {
+      "use": "la sauvegarde",
+      "refuse": [
+        "copie de secours"
+      ]
+    },
+    "block (a mode)": {
+      "use": "Bloquer; blocked = bloqué",
+      "refuse": []
+    },
+    "budget": {
+      "use": "le budget",
+      "refuse": []
+    },
+    "built-in": {
+      "use": "intégré",
+      "refuse": [
+        "prédéfini",
+        "prédéfinis",
+        "prédéfinie",
+        "prédéfinies"
+      ]
+    },
+    "check (of the guardrail or of an expert)": {
+      "use": "le contrôle; the verb: contrôler; to check a setting or a connection: vérifier",
+      "refuse": []
+    },
+    "classifier": {
+      "use": "le classifieur",
+      "refuse": [
+        "classificateur",
+        "classificateurs"
+      ]
+    },
+    "client": {
+      "use": "le client (the AI tool of a person)",
+      "refuse": []
+    },
+    "container": {
+      "use": "le conteneur",
+      "refuse": [
+        "container",
+        "containers"
+      ]
+    },
+    "cost": {
+      "use": "le coût",
+      "refuse": []
+    },
+    "credential": {
+      "use": "les identifiants (plural)",
+      "refuse": [
+        "crédential",
+        "informations d’identification",
+        "justificatif",
+        "justificatifs"
+      ]
+    },
+    "dashboard": {
+      "use": "le tableau de bord",
+      "refuse": [
+        "dashboard",
+        "dashboards"
+      ]
+    },
+    "decision model": {
+      "use": "le modèle de décision",
+      "refuse": [
+        "modèle décisionnel"
+      ]
+    },
+    "default": {
+      "use": "par défaut",
+      "refuse": []
+    },
+    "detector": {
+      "use": "le détecteur",
+      "refuse": []
+    },
+    "device (that runs the CLI)": {
+      "use": "l’appareil",
+      "refuse": [
+        "périphérique",
+        "périphériques"
+      ]
+    },
+    "disabled / enabled": {
+      "use": "désactivé / activé",
+      "refuse": []
+    },
+    "email": {
+      "use": "l’e-mail; the label of a field: Adresse e-mail",
+      "refuse": [
+        "courriel",
+        "courriels",
+        "email",
+        "emails"
+      ]
+    },
+    "enforce (a mode)": {
+      "use": "Appliquer; the sandbox requirement: Exiger",
+      "refuse": []
+    },
+    "expert": {
+      "use": "l’expert",
+      "refuse": []
+    },
+    "expired": {
+      "use": "expiré",
+      "refuse": [
+        "périmé",
+        "périmée",
+        "périmés",
+        "périmées"
+      ]
+    },
+    "finding": {
+      "use": "le constat",
+      "refuse": [
+        "trouvaille",
+        "trouvailles"
+      ]
+    },
+    "gateway": {
+      "use": "la passerelle",
+      "refuse": [
+        "gateway",
+        "gateways"
+      ]
+    },
+    "header": {
+      "use": "l’en-tête",
+      "refuse": [
+        "entête",
+        "entêtes",
+        "header",
+        "headers"
+      ]
+    },
+    "invalid": {
+      "use": "non valide",
+      "refuse": [
+        "invalide",
+        "invalides"
+      ]
+    },
+    "key": {
+      "use": "la clé",
+      "refuse": [
+        "clef",
+        "clefs"
+      ]
+    },
+    "latency": {
+      "use": "la latence",
+      "refuse": []
+    },
+    "limit": {
+      "use": "la limite; no limit = aucune limite",
+      "refuse": [
+        "plafonnement"
+      ]
+    },
+    "log": {
+      "use": "le journal; log level = le niveau de log",
+      "refuse": []
+    },
+    "manager": {
+      "use": "le manager",
+      "refuse": [
+        "gestionnaire",
+        "gestionnaires"
+      ]
+    },
+    "member": {
+      "use": "le membre",
+      "refuse": []
+    },
+    "model": {
+      "use": "le modèle",
+      "refuse": []
+    },
+    "notification": {
+      "use": "la notification",
+      "refuse": []
+    },
+    "observe (a mode)": {
+      "use": "Observer",
+      "refuse": []
+    },
+    "organisation / organization": {
+      "use": "l’organisation",
+      "refuse": []
+    },
+    "policy": {
+      "use": "la politique",
+      "refuse": [
+        "stratégie",
+        "stratégies"
+      ]
+    },
+    "price": {
+      "use": "le prix",
+      "refuse": []
+    },
+    "profile": {
+      "use": "le profil",
+      "refuse": []
+    },
+    "provider": {
+      "use": "le fournisseur",
+      "refuse": [
+        "prestataire",
+        "prestataires",
+        "provider",
+        "providers"
+      ]
+    },
+    "purge": {
+      "use": "la purge",
+      "refuse": []
+    },
+    "quickstart": {
+      "use": "le démarrage rapide",
+      "refuse": [
+        "prise en main"
+      ]
+    },
+    "rate limit": {
+      "use": "la limite de débit",
+      "refuse": [
+        "limitation de débit",
+        "limite de taux"
+      ]
+    },
+    "reasoning": {
+      "use": "le raisonnement; the thinking block of a model stays thinking",
+      "refuse": []
+    },
+    "redacted": {
+      "use": "masqué",
+      "refuse": [
+        "expurgé",
+        "expurgée",
+        "expurgés",
+        "expurgées",
+        "caviardé",
+        "caviardée"
+      ]
+    },
+    "replica": {
+      "use": "le réplica",
+      "refuse": [
+        "réplique",
+        "répliques"
+      ]
+    },
+    "request": {
+      "use": "la requête (LLM, HTTP); la demande (what a person asks for)",
+      "refuse": []
+    },
+    "required": {
+      "use": "obligatoire (a field, a value); requis for what an action needs (authentification requise)",
+      "refuse": []
+    },
+    "retention": {
+      "use": "la conservation",
+      "refuse": [
+        "rétention"
+      ]
+    },
+    "revoke / revoked": {
+      "use": "révoquer, révoqué",
+      "refuse": []
+    },
+    "role": {
+      "use": "le rôle",
+      "refuse": []
+    },
+    "rule": {
+      "use": "la règle",
+      "refuse": []
+    },
+    "run": {
+      "use": "l’exécution; the verb: lancer",
+      "refuse": []
+    },
+    "score": {
+      "use": "le score",
+      "refuse": []
+    },
+    "server": {
+      "use": "le serveur",
+      "refuse": []
+    },
+    "service account": {
+      "use": "le compte de service",
+      "refuse": []
+    },
+    "session": {
+      "use": "la session",
+      "refuse": []
+    },
+    "settings": {
+      "use": "les paramètres",
+      "refuse": [
+        "réglage",
+        "réglages"
+      ]
+    },
+    "sign in / sign out": {
+      "use": "se connecter / se déconnecter",
+      "refuse": [
+        "s’identifier",
+        "identifiez-vous"
+      ]
+    },
+    "spend": {
+      "use": "les dépenses",
+      "refuse": []
+    },
+    "status": {
+      "use": "l’état",
+      "refuse": [
+        "statut",
+        "statuts"
+      ]
+    },
+    "super-admin": {
+      "use": "le super-admin",
+      "refuse": [
+        "super-administrateur",
+        "super-administrateurs",
+        "super administrateur"
+      ]
+    },
+    "threshold": {
+      "use": "le seuil",
+      "refuse": []
+    },
+    "tool": {
+      "use": "l’outil",
+      "refuse": []
+    },
+    "tool call": {
+      "use": "l’appel d’outil; plural: les appels d’outils",
+      "refuse": [
+        "appels d’outil"
+      ]
+    },
+    "transform": {
+      "use": "la transformation",
+      "refuse": []
+    },
+    "update": {
+      "use": "la mise à jour",
+      "refuse": []
+    },
+    "upgrade": {
+      "use": "la mise à niveau",
+      "refuse": []
+    },
+    "usage": {
+      "use": "l’utilisation",
+      "refuse": []
+    },
+    "user": {
+      "use": "l’utilisateur",
+      "refuse": [
+        "usager",
+        "usagers"
+      ]
+    },
+    "handle": {
+      "use": "l’identifiant",
+      "refuse": []
+    },
+    "scope (of a rule or a script)": {
+      "use": "la portée; an OAuth scope stays scope",
+      "refuse": []
+    },
+    "model discovery": {
+      "use": "la découverte des modèles",
+      "refuse": []
+    },
+    "create a key (mint)": {
+      "use": "créer une clé",
+      "refuse": []
+    }
+  },
+  "same": [
+    "action",
+    "active",
+    "admin",
+    "agent",
+    "appliance",
+    "args",
+    "argument",
+    "arguments",
+    "audience",
+    "audio",
+    "audit",
+    "auto",
+    "budget",
+    "classes",
+    "client",
+    "clients",
+    "code",
+    "configuration",
+    "console",
+    "conversation",
+    "cyan",
+    "danger",
+    "description",
+    "destination",
+    "destinations",
+    "dimension",
+    "dimensions",
+    "doc",
+    "document",
+    "exact",
+    "exception",
+    "expert",
+    "experts",
+    "export",
+    "extension",
+    "extensions",
+    "finance",
+    "format",
+    "france",
+    "glob",
+    "global",
+    "image",
+    "indigo",
+    "info",
+    "injection",
+    "instruction",
+    "instructions",
+    "interface",
+    "maintenance",
+    "manager",
+    "message",
+    "messages",
+    "min",
+    "minute",
+    "mode",
+    "no-op",
+    "note",
+    "notification",
+    "notifications",
+    "nudge",
+    "ok",
+    "orange",
+    "organisation",
+    "original",
+    "package",
+    "page",
+    "parent",
+    "phase",
+    "pipeline",
+    "production",
+    "question",
+    "score",
+    "script",
+    "scripts",
+    "secret",
+    "session",
+    "solo",
+    "source",
+    "span",
+    "stable",
+    "standard",
+    "stop",
+    "strict",
+    "substitution",
+    "super-admin",
+    "surface",
+    "test",
+    "total",
+    "transcription",
+    "transport",
+    "type",
+    "variable",
+    "variables",
+    "variation",
+    "version",
+    "via",
+    "violet",
+    "vision",
+    "web",
+    "wire"
+  ],
+  "names": [
+    "Streamable HTTP",
+    "Anthropic Messages",
+    "Microsoft Entra ID",
+    "Chat Completions",
+    "Google Vertex AI",
+    "OpenAI Responses",
+    "Amazon Bedrock",
+    "Streamscope AI",
+    "Google Gemini",
+    "OpenTelemetry",
+    "Azure OpenAI",
+    "Hugging Face",
+    "Claude Code",
+    "Streamscope",
+    "WebAssembly",
+    "Kubernetes",
+    "Mattermost",
+    "PostgreSQL",
+    "Prometheus",
+    "System One",
+    "Anthropic",
+    "Inline AI",
+    "Microsoft",
+    "Vertex AI",
+    "Entra ID",
+    "JSON-RPC",
+    "Keycloak",
+    "OpenCode",
+    "Postgres",
+    "Presidio",
+    "Bedrock",
+    "ChatGPT",
+    "FreeBSD",
+    "Grafana",
+    "Mistral",
+    "OpenAPI",
+    "Phoenix",
+    "SearXNG",
+    "Windows",
+    "Claude",
+    "Docker",
+    "Gemini",
+    "GitHub",
+    "GitLab",
+    "Google",
+    "Kairos",
+    "OpenAI",
+    "Podman",
+    "Python",
+    "Tavily",
+    "Azure",
+    "Brave",
+    "Codex",
+    "Linux",
+    "OAuth",
+    "Slack",
+    "Staan",
+    "macOS",
+    "Okta",
+    "PyPI",
+    "vLLM",
+    "npm",
+    "Email verified",
+    "France"
+  ]
+}

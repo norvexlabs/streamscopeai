@@ -20,7 +20,7 @@ export function auditKindLabel(k: AuditKind): string {
     case 'llm': return 'LLM';
     case 'decision': return m.browse_kind_decision();
     case 'mcp': return 'MCP';
-    case 'web': return 'Web';
+    case 'web': return m.browse_kind_web();
     case 'a2a': return 'A2A';
   }
 }

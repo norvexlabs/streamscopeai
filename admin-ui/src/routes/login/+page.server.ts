@@ -1,4 +1,5 @@
 import { redirect } from '@sveltejs/kit';
+import { m } from '#lib/paraglide/messages.js';
 import type { Actions, PageServerLoad } from './$types';
 import { getSetupStatus } from '#lib/server/tenant-auth.js';
 import { safeSlug } from '#lib/server/slug.js';
@@ -30,7 +31,7 @@ export const actions: Actions = {
     const slug = safeSlug(formData.get('slug')?.toString()?.trim().toLowerCase() || '');
 
     if (!slug) {
-      return { error: 'Please enter your organization identifier' };
+      return { error: m.login_err_slug() };
     }
 
     // Redirect to slug-specific login page.

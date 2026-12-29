@@ -1,5 +1,6 @@
 <script lang="ts">
   import HelpTooltip from '#lib/components/HelpTooltip.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   /**
    * Labelled number input for settings forms. Used by every operator-facing
@@ -84,7 +85,7 @@
       <span class="text-xs text-(--text-secondary) shrink-0">{unit}</span>
     {/if}
     {#if saved}
-      <span class="text-xs text-(--success) animate-pulse shrink-0">Saved</span>
+      <span class="text-xs text-(--success) animate-pulse shrink-0">{m.common_saved()}</span>
     {/if}
   </div>
 </label>

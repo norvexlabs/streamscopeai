@@ -686,7 +686,7 @@ pub async fn mint_service_account_key(
         && (req.key_type != "admin" || req.admin_scope.as_deref() != Some(admin_scope::SUPER_ADMIN))
     {
         return Err(ApiError::bad_request(
-            "the SYSTEM tenant mints only Operator (super_admin) automation keys",
+            "in the SYSTEM tenant, only Operator (super_admin) automation keys can be created",
         )
         .code(ApiErrorCode::ValidationFailed));
     }
@@ -716,7 +716,7 @@ pub async fn mint_service_account_key(
                 && !(ctx.is_super_admin && db.tenant_id() == TenantId::SYSTEM)
             {
                 return Err(ApiError::forbidden(
-                    "super_admin keys can only be minted by a super-admin in the SYSTEM tenant",
+                    "only a super-admin of the SYSTEM tenant can create super_admin keys",
                 )
                 .code(ApiErrorCode::PermissionDenied));
             }
@@ -743,7 +743,7 @@ pub async fn mint_service_account_key(
             .await
             .map_err(|e| {
                 tracing::error!("mint admin key: {e}");
-                ApiError::internal("failed to mint key")
+                ApiError::internal("failed to create key")
             })?;
 
             let tenant_uuid = db.tenant_uuid();
@@ -799,7 +799,7 @@ pub async fn mint_service_account_key(
             // without the key it was added for (or vice versa).
             let mut tx = db.conn().begin().await.map_err(|e| {
                 tracing::error!("mint gateway key begin tx: {e}");
-                ApiError::internal("failed to mint key")
+                ApiError::internal("failed to create key")
             })?;
             // The SA must be a member of the target workspace to hold a key in it.
             ensure_workspace_membership(&mut tx, tenant_uuid, id, workspace_id)
@@ -840,11 +840,11 @@ pub async fn mint_service_account_key(
             .await
             .map_err(|e| {
                 tracing::error!("mint gateway key: {e}");
-                ApiError::internal("failed to mint key")
+                ApiError::internal("failed to create key")
             })?;
             tx.commit().await.map_err(|e| {
                 tracing::error!("mint gateway key commit: {e}");
-                ApiError::internal("failed to mint key")
+                ApiError::internal("failed to create key")
             })?;
 
             // Every gateway key is exercised against the proxy origin — standard on
@@ -979,7 +979,7 @@ pub async fn rotate_service_account_key(
     })?;
     if is_agent {
         return Err(ApiError::bad_request(
-            "the built-in agent's key rotates via the rotate-agent-key action",
+            "the key of the built-in agent cannot be rotated here: use \"Rotate key\" on its service account",
         )
         .code(ApiErrorCode::ValidationFailed));
     }
@@ -997,7 +997,7 @@ pub async fn rotate_service_account_key(
             })?;
     if is_inline_ai {
         return Err(ApiError::bad_request(
-            "the built-in inline-AI key rotates via the rotate-inline-ai-key action",
+            "the built-in inline-AI key cannot be rotated here: use \"Rotate key\" on its service account",
         )
         .code(ApiErrorCode::ValidationFailed));
     }

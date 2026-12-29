@@ -154,7 +154,7 @@ pub fn primary_sid(issuer: &str, claim: Option<&serde_json::Value>) -> Result<Op
     primary_sid(ProviderKind::of_issuer(issuer), claim).map_err(|_| {
         tracing::warn!("oidc provisioning: refused a `primarysid` claim that is not one account SID");
         ApiError::bad_request(
-            "the identity provider released a `primarysid` claim that is not one account SID — cannot sign in",
+            "you cannot sign in: the `primarysid` claim from the identity provider is not the SID of one account. Ask your administrator",
         )
         .code(ApiErrorCode::OidcExchangeFailed)
     })
@@ -350,7 +350,7 @@ pub async fn provision_admin(
                     received = %issuer,
                     "oidc provisioning: issuer mismatch with tenant config"
                 );
-                return Err(ApiError::forbidden("OIDC issuer mismatch")
+                return Err(ApiError::forbidden("this sign-in does not come from the identity provider set up for this tenant")
                     .code(ApiErrorCode::OidcExchangeFailed));
             }
         }
@@ -536,7 +536,7 @@ pub async fn provision_admin(
     };
     let link_held = || {
         tracing::warn!(%email, "console provisioning: account linked at another provider or client, and the console groups do not give its role");
-        ApiError::forbidden("account already linked to different OIDC identity").code(ApiErrorCode::OidcIdentityConflict)
+        ApiError::forbidden("this account is linked to another sign-in: an administrator can unlink it").code(ApiErrorCode::OidcIdentityConflict)
     };
     if moves_a_link && desired_role.is_none() {
         return Err(link_held());
@@ -597,7 +597,7 @@ pub async fn provision_admin(
                         commit_provisioning(tx).await?;
                         tracing::info!(email = %acct.email, "oidc provisioning: revoked console access — no matching console group");
                         return Err(ApiError::forbidden(
-                            "admin console access revoked — no matching console group",
+                            "you no longer have access to the console: you are in none of the groups that give it. Ask your administrator",
                         ));
                     }
                 }
@@ -610,7 +610,7 @@ pub async fn provision_admin(
             None => {
                 tracing::warn!(%email, "console provisioning: admin auto-provisioning blocked — no matching console group");
                 return Err(ApiError::forbidden(
-                    "admin auto-provisioning blocked — pre-existing admin row required, or admin_group/readonly_group must be set and matched in IdP claims",
+                    "you have no access to the console: ask an administrator to create an account for you, or to add you to a group that gives access (admin_group or readonly_group)",
                 ));
             }
         }
@@ -680,7 +680,7 @@ pub async fn provision_admin(
         .map_err(|e| {
             if crate::routes::is_unique_violation(&e) {
                 tracing::warn!("console provisioning update: {e}");
-                return ApiError::forbidden("account conflict").code(ApiErrorCode::OidcIdentityConflict);
+                return ApiError::forbidden("another account already uses this email address or this sign-in: ask your administrator").code(ApiErrorCode::OidcIdentityConflict);
             }
             tracing::error!("console provisioning update: {e}");
             crate::routes::db_read_error(&e, "account could not be checked")
@@ -689,7 +689,7 @@ pub async fn provision_admin(
             // WHERE clause rejected: the account is bound to a different
             // identity (a race, or an attempt to reach a linked account).
             tracing::warn!(email = %acct.email, "console provisioning: account already linked to a different identity");
-            return Err(ApiError::forbidden("account already linked to different OIDC identity").code(ApiErrorCode::OidcIdentityConflict));
+            return Err(ApiError::forbidden("this account is linked to another sign-in: an administrator can unlink it").code(ApiErrorCode::OidcIdentityConflict));
         }
         if !was_already_linked && matches!(source, IdentitySource::Oidc { .. }) {
             tracing::info!(email = %acct.email, "oidc provisioning: auto-linked OIDC identity to existing admin account");
@@ -758,7 +758,7 @@ pub async fn provision_admin(
         .map_err(|e| {
             if crate::routes::is_unique_violation(&e) {
                 tracing::warn!("console provisioning: {e}");
-                ApiError::forbidden("account conflict").code(ApiErrorCode::OidcIdentityConflict)
+                ApiError::forbidden("another account already uses this email address or this sign-in: ask your administrator").code(ApiErrorCode::OidcIdentityConflict)
             } else {
                 tracing::error!("console provisioning: {e}");
                 crate::routes::db_read_error(&e, "account could not be checked")
@@ -786,7 +786,7 @@ pub async fn provision_admin(
             return Err(ApiError::forbidden("account disabled").code(ApiErrorCode::PermissionDenied));
         }
         tracing::warn!(%email, auth_source, "console provisioning: account exists with a different identity");
-        return Err(ApiError::forbidden("account exists with different OIDC identity")
+        return Err(ApiError::forbidden("this account is linked to another sign-in: an administrator can unlink it")
             .code(ApiErrorCode::OidcIdentityConflict));
     };
 
@@ -818,7 +818,7 @@ async fn commit_provisioning(tx: crate::db::tenant::TenantTx<'_>) -> Result<(), 
 pub(crate) fn require_usable_subject(subject: &str) -> Result<(), ApiError> {
     if subject.is_empty() || subject.chars().any(char::is_control) {
         tracing::warn!("oidc provisioning: refused a subject that is empty or carries a control character");
-        return Err(ApiError::bad_request("the identity provider released an unusable subject — cannot sign in")
+        return Err(ApiError::bad_request("you cannot sign in: the identity provider sent no user ID (`sub`) that can be used. Ask your administrator")
             .code(ApiErrorCode::OidcExchangeFailed));
     }
     Ok(())

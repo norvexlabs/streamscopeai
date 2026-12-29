@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import { isSelfScoped, portalWorkspace } from '#lib/selfScoped.js';
   import { fetchToolDefinition } from '#lib/toolDefinitions.js';
   import { m } from '#lib/paraglide/messages.js';
@@ -75,7 +76,7 @@
 {#if expanded}
   <div class="rounded-lg border border-dashed border-(--accent) bg-(--accent)/5 overflow-hidden">
     {#if loading}
-      <p class="px-3 py-2 text-xs text-(--text-secondary)">{m.event_loading_tool_defs()}</p>
+      <div class="px-3 py-2"><Skeleton variant="text" count={2} /></div>
     {:else if error}
       <p class="px-3 py-2 text-xs text-(--error)">{error}</p>
     {:else}

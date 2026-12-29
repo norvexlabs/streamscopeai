@@ -57,6 +57,13 @@ pub struct PurgeSummary {
     pub edge_stats_deleted: u64,
     pub load_samples_deleted: u64,
     pub partitions_dropped: Vec<String>,
+    /// Organisations whose own purge failed (logged), so the run is not
+    /// counted as a success. For the worker alone: no answer carries it.
+    #[serde(skip)]
+    pub organisations_failed: u64,
+    /// Partitions whose drop failed (logged), for the worker alone too.
+    #[serde(skip)]
+    pub partitions_failed: u64,
 }
 
 /// The longest the live per-endpoint load samples are kept. A replica writes
@@ -118,7 +125,7 @@ pub async fn run_purge_with_override(
     let dk = dead_keys.clone();
     let ls = load_samples.clone();
 
-    for_each_tenant(pool, |mut db| {
+    let organisations_failed = for_each_tenant(pool, |mut db| {
         let s = s.clone();
         let a = a.clone();
         let t = t.clone();
@@ -171,7 +178,7 @@ pub async fn run_purge_with_override(
         None => load_max_retention_days(pool).await?,
     };
     let partition_cutoff = chrono::Utc::now() - chrono::Duration::days(partition_days);
-    let partitions_dropped = drop_old_partitions(pool, &partition_cutoff).await?;
+    let (partitions_dropped, partitions_failed) = drop_old_partitions(pool, &partition_cutoff).await?;
     let edge_stats_deleted = purge_old_edge_stats(pool, &cutoff).await?;
     let edge_instances_reaped = reap_stale_edge_instances(pool, &cutoff).await?;
     if edge_instances_reaped > 0 {
@@ -204,6 +211,8 @@ pub async fn run_purge_with_override(
         edge_stats_deleted,
         load_samples_deleted: load_samples.load(Ordering::Relaxed),
         partitions_dropped,
+        partitions_failed,
+        organisations_failed,
     };
 
     info!(?summary, "data retention purge complete");
@@ -426,10 +435,18 @@ async fn load_setting_conn(conn: &mut Scoped, key: &str) -> Option<i64> {
     .and_then(|v| v.as_i64())
 }
 
-/// Ensure hourly partitions for `mcp_sse_events` cover the current + next
-/// 4 hours. Hourly cadence (vs. the weekly pattern for audit) keeps
+/// How many hours ahead the hourly partitions are made: past the next sweep, with
+/// an hour to spare. A row of an hour with none lands in the default partition, and
+/// that hour's can then no longer be made.
+fn sse_hours_ahead(sweep: std::time::Duration) -> i64 {
+    i64::try_from(sweep.as_secs().div_ceil(3600)).unwrap_or(i64::MAX).clamp(3, 14 * 24) + 1
+}
+
+/// Ensure hourly partitions for `mcp_sse_events` cover the current hour and those
+/// until after the next sweep ([`sse_hours_ahead`]). Hourly cadence (vs. the weekly pattern for audit) keeps
 /// partition retention granular for the `Last-Event-ID` replay window
-/// (configurable via `MCP_SSE_RETENTION_SECS`, default 1h).
+/// (configurable via `MCP_SSE_RETENTION_SECS`, default 1h). The error of one that
+/// could not be made, once every other was tried.
 pub async fn ensure_future_sse_event_partitions(pool: &Db) -> Result<(), sqlx::Error> {
     let mut conn = pool.maintenance(Maintenance::PartitionDdl).await?;
     use chrono::Timelike;
@@ -440,7 +457,8 @@ pub async fn ensure_future_sse_event_partitions(pool: &Db) -> Result<(), sqlx::E
         .and_then(|d| d.with_nanosecond(0))
         .unwrap_or(now);
 
-    for offset_hours in 0..=4i64 {
+    let mut failed = None;
+    for offset_hours in 0..=sse_hours_ahead(crate::settings::admin_settings().retention_cycle_interval) {
         let start_dt = now_hour_start + chrono::Duration::hours(offset_hours);
         let end_dt = start_dt + chrono::Duration::hours(1);
         let suffix = start_dt.format("%Y_%m_%d_%H").to_string();
@@ -461,26 +479,27 @@ pub async fn ensure_future_sse_event_partitions(pool: &Db) -> Result<(), sqlx::E
             );
             match sqlx::query(sqlx::AssertSqlSafe(&*sql)).execute(&mut *conn).await {
                 Ok(_) => info!(partition = %partition_name, "created hourly partition for mcp_sse_events"),
-                Err(e) => warn!(
-                    partition = %partition_name,
-                    "failed to create hourly partition (data in DEFAULT?): {e}"
-                ),
+                Err(e) => {
+                    warn!(partition = %partition_name, "failed to create hourly partition (data in DEFAULT?): {e}");
+                    failed = Some(e);
+                }
             }
         }
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
 /// Drop hourly `mcp_sse_events` partitions older than `cutoff`. Mirrors the
 /// pattern in `drop_old_partitions` but with hourly granularity — kept
 /// separate so the daily mcp_audit cadence isn't conflated with the hourly
-/// SSE-event cadence.
+/// SSE-event cadence. The error of a drop that failed, once every other was tried.
 pub async fn drop_old_sse_event_partitions(
     pool: &Db,
     cutoff: &chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<String>, sqlx::Error> {
     let mut conn = pool.maintenance(Maintenance::PartitionDdl).await?;
     let mut dropped = Vec::new();
+    let mut failed = None;
     let parent = "mcp_sse_events";
     let default_name = format!("{parent}_default");
     let partitions: Vec<(String,)> = sqlx::query_as(
@@ -526,15 +545,14 @@ pub async fn drop_old_sse_event_partitions(
         );
         if to_dt < *cutoff {
             let is_ref = is_referenced(&mut conn, parent).await;
-            if matches!(
-                drop_partition(&mut conn, parent, is_ref, &partition_name).await,
-                PartitionDrop::Dropped
-            ) {
-                dropped.push(partition_name);
+            match drop_partition(&mut conn, parent, is_ref, &partition_name).await {
+                PartitionDrop::Dropped => dropped.push(partition_name),
+                PartitionDrop::AlreadyGone | PartitionDrop::Busy => {}
+                PartitionDrop::Failed(e) => failed = Some(e),
             }
         }
     }
-    Ok(dropped)
+    failed.map_or(Ok(dropped), Err)
 }
 
 /// The longest a partition drop waits for its locks before giving way.
@@ -567,8 +585,10 @@ enum PartitionDrop {
     /// It was already gone — a concurrent sweep removed it (a platform purge
     /// runs outside the retention leader lock).
     AlreadyGone,
-    /// Left for the next sweep: busy, or refused.
-    Left,
+    /// Left for the next sweep: something else holds it now.
+    Busy,
+    /// Left, and the next sweep will meet the same: the drop itself failed.
+    Failed(sqlx::Error),
 }
 
 /// Drop one expired partition of `parent`, giving way to whatever holds the
@@ -669,11 +689,11 @@ async fn drop_partition(
                 partition = %partition_name,
                 "partition busy, drop left for the next retention sweep: {e}"
             );
-            PartitionDrop::Left
+            PartitionDrop::Busy
         }
         Err(e) => {
             error!(partition = %partition_name, "failed to drop partition: {e}");
-            PartitionDrop::Left
+            PartitionDrop::Failed(e)
         }
     }
 }
@@ -711,11 +731,13 @@ async fn is_referenced(conn: &mut MaintenanceConn, parent: &'static str) -> bool
 }
 
 /// Ensure the weekly partitions exist for the current week and the next
-/// [`PARTITION_WEEKS_AHEAD`].
+/// [`PARTITION_WEEKS_AHEAD`]. The error of one that could not be made, once every
+/// other was tried.
 pub async fn ensure_future_partitions(pool: &Db) -> Result<(), sqlx::Error> {
     let mut conn = pool.maintenance(Maintenance::PartitionDdl).await?;
     let this_week = week_start(chrono::Utc::now().date_naive());
 
+    let mut failed = None;
     for offset_weeks in 0..=PARTITION_WEEKS_AHEAD {
         let start = this_week + chrono::Days::new(7 * offset_weeks);
         let end = start + chrono::Days::new(7);
@@ -741,16 +763,15 @@ pub async fn ensure_future_partitions(pool: &Db) -> Result<(), sqlx::Error> {
                 );
                 match sqlx::query(sqlx::AssertSqlSafe(&*sql)).execute(&mut *conn).await {
                     Ok(_) => info!(table, partition = %partition_name, "created weekly partition"),
-                    Err(e) => warn!(
-                        table,
-                        partition = %partition_name,
-                        "failed to create partition (data in DEFAULT?): {e}"
-                    ),
+                    Err(e) => {
+                        warn!(table, partition = %partition_name, "failed to create partition (data in DEFAULT?): {e}");
+                        failed = Some(e);
+                    }
                 }
             }
         }
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
 /// The tables partitioned by week (Monday 00:00 UTC to the next Monday), in
@@ -904,13 +925,15 @@ async fn purge_old_security_audit(
 
 /// Drop weekly partitions whose upper bound is before the cutoff. A partition
 /// that cannot be dropped now ([`drop_partition`]) is left for the next sweep,
-/// with the same week of every table after it.
+/// with the same week of every table after it. The names dropped, and how many
+/// drops failed (one that something else holds has not).
 async fn drop_old_partitions(
     pool: &Db,
     cutoff: &chrono::DateTime<chrono::Utc>,
-) -> Result<Vec<String>, sqlx::Error> {
+) -> Result<(Vec<String>, u64), sqlx::Error> {
     let mut conn = pool.maintenance(Maintenance::PartitionDdl).await?;
     let mut dropped = Vec::new();
+    let mut failed = 0;
     // Weeks a partition of was left in place (busy or failed): the same
     // week's partitions of the tables after it are left too, since a
     // `gateway_audit` partition cannot go while a child's rows reference it.
@@ -967,12 +990,16 @@ async fn drop_old_partitions(
             match drop_partition(&mut conn, parent_table, is_ref, &partition_name).await {
                 PartitionDrop::Dropped => dropped.push(partition_name),
                 PartitionDrop::AlreadyGone => {}
-                PartitionDrop::Left => weeks_left.push(week),
+                PartitionDrop::Busy => weeks_left.push(week),
+                PartitionDrop::Failed(_) => {
+                    failed += 1;
+                    weeks_left.push(week);
+                }
             }
         }
     }
 
-    Ok(dropped)
+    Ok((dropped, failed))
 }
 
 #[cfg(test)]
@@ -985,6 +1012,15 @@ mod tests {
     /// cutoff. Both sides of the skew bound: inside it every kept turn's bodies
     /// survive, one day past it they do not — the margin is exactly what it
     /// claims, no more.
+    #[test]
+    fn hourly_partitions_reach_past_the_next_sweep() {
+        let ahead = |secs| sse_hours_ahead(std::time::Duration::from_secs(secs));
+        assert_eq!(ahead(6 * 3600), 7);
+        assert_eq!(ahead(6 * 3600 + 1), 8);
+        assert_eq!(ahead(60), 4);
+        assert_eq!(ahead(u64::MAX), 14 * 24 + 1);
+    }
+
     #[test]
     fn a_stamped_body_survives_every_turn_still_in_the_window() {
         let renew = i64::from(STAMP_RENEW_DAYS);

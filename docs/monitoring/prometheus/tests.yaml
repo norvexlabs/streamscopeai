@@ -4,316 +4,498 @@ rule_files:
   - rules.yaml
 evaluation_interval: 1m
 tests:
-  - name: "gateway symptoms"
+  - name: "audit and configuration"
     interval: 1m
     input_series:
-      - series: "streamscope_proxy_build_info{job=\"gw\",instance=\"gw-1:9464\",version=\"v\"}"
-        values: "1x40"
-      - series: "streamscope_proxy_build_info{job=\"gw\",instance=\"gw-2:9464\",version=\"v\"}"
-        values: "1x40"
-      - series: "streamscope_proxy_build_info{job=\"gw\",instance=\"gw-3:9464\",version=\"v\"}"
-        values: "1x40"
-      - series: "streamscope_proxy_outbox_evicted_records_total{job=\"gw\",instance=\"gw-1:9464\"}"
-        values: "0x10 1+1x20"
-      - series: "streamscope_proxy_outbox_evicted_records_total{job=\"gw\",instance=\"gw-2:9464\"}"
-        values: "0x30"
-      - series: "streamscope_proxy_audit_dropped_records_total{job=\"gw\",instance=\"gw-1:9464\"}"
-        values: "0x30"
-      - series: "streamscope_proxy_audit_dropped_records_total{job=\"gw\",instance=\"gw-2:9464\"}"
-        values: "0x30"
+      - series: "streamscope_proxy_audit_records_lost_total{job=\"gw\",instance=\"gw-1:9464\",cause=\"buffer_full\"}"
+        values: "0x10 1+1x40"
+      - series: "streamscope_proxy_audit_records_lost_total{job=\"gw\",instance=\"gw-2:9464\",cause=\"queue_full\"}"
+        values: "7x60"
       - series: "streamscope_proxy_outbox_bytes{job=\"gw\",instance=\"gw-1:9464\"}"
-        values: "85x30"
-      - series: "streamscope_proxy_outbox_bytes{job=\"gw\",instance=\"gw-2:9464\"}"
-        values: "50x30"
-      - series: "streamscope_proxy_outbox_bytes{job=\"gw\",instance=\"gw-3:9464\"}"
-        values: "97x30"
+        values: "97x60"
       - series: "streamscope_proxy_outbox_max_bytes{job=\"gw\",instance=\"gw-1:9464\"}"
-        values: "100x30"
+        values: "100x60"
+      - series: "streamscope_proxy_outbox_bytes{job=\"gw\",instance=\"gw-2:9464\"}"
+        values: "94x60"
       - series: "streamscope_proxy_outbox_max_bytes{job=\"gw\",instance=\"gw-2:9464\"}"
-        values: "100x30"
+        values: "100x60"
+      # A buffer with no ceiling (EDGE_OUTBOX_MAX_MB=0) is never full.
+      - series: "streamscope_proxy_outbox_bytes{job=\"gw\",instance=\"gw-3:9464\"}"
+        values: "97x60"
       - series: "streamscope_proxy_outbox_max_bytes{job=\"gw\",instance=\"gw-3:9464\"}"
-        values: "100x30"
-      # A buffer with no ceiling (EDGE_OUTBOX_MAX_MB=0) is never near it.
-      - series: "streamscope_proxy_outbox_bytes{job=\"gw\",instance=\"gw-4:9464\"}"
-        values: "97x30"
-      - series: "streamscope_proxy_outbox_max_bytes{job=\"gw\",instance=\"gw-4:9464\"}"
-        values: "0x30"
-      - series: "streamscope_proxy_pending_audit_records{job=\"gw\",instance=\"gw-1:9464\"}"
-        values: "5x40"
-      - series: "streamscope_proxy_pending_audit_records{job=\"gw\",instance=\"gw-2:9464\"}"
-        values: "5x40"
-      - series: "streamscope_proxy_outbox_shipped_records_total{job=\"gw\",instance=\"gw-1:9464\"}"
-        values: "100x40"
-      - series: "streamscope_proxy_outbox_shipped_records_total{job=\"gw\",instance=\"gw-2:9464\"}"
-        values: "100+10x40"
+        values: "0x60"
+      - series: "streamscope_proxy_outbox_oldest_record_age_seconds{job=\"gw\",instance=\"gw-1:9464\"}"
+        values: "0+60x60"
+      - series: "streamscope_proxy_outbox_oldest_record_age_seconds{job=\"gw\",instance=\"gw-2:9464\"}"
+        values: "900x60"
+      # gw-1 last synced at 60 s; gw-2 keeps up; gw-3 has not synced since it started, 40 minutes in.
       - series: "streamscope_proxy_config_synced_timestamp_seconds{job=\"gw\",instance=\"gw-1:9464\"}"
-        values: "0x30"
+        values: "60x60"
       - series: "streamscope_proxy_config_synced_timestamp_seconds{job=\"gw\",instance=\"gw-2:9464\"}"
-        values: "0+60x30"
-      - series: "streamscope_proxy_upstream_breakers{job=\"gw\",instance=\"gw-1:9464\",state=\"open\"}"
-        values: "1x20"
-      - series: "streamscope_proxy_upstream_breakers{job=\"gw\",instance=\"gw-1:9464\",state=\"half_open\"}"
-        values: "1x20"
-      - series: "streamscope_proxy_upstream_breakers{job=\"gw\",instance=\"gw-2:9464\",state=\"open\"}"
-        values: "0x20"
-      - series: "streamscope_proxy_upstream_breakers{job=\"gw\",instance=\"gw-2:9464\",state=\"half_open\"}"
-        values: "2x20"
-      - series: "streamscope_proxy_requests_total{job=\"gw\",instance=\"gw-1:9464\",surface=\"llm\"}"
-        values: "0+600x30"
-      - series: "streamscope_proxy_requests_total{job=\"gw\",instance=\"gw-2:9464\",surface=\"llm\"}"
-        values: "0+600x30"
-      - series: "streamscope_proxy_requests_total{job=\"gw\",instance=\"gw-2:9464\",surface=\"mcp\"}"
-        values: "0+6000x30"
-      - series: "streamscope_proxy_dispatch_refused_total{job=\"gw\",instance=\"gw-1:9464\",reason=\"shed\"}"
-        values: "0+60x30"
-      - series: "streamscope_proxy_dispatch_refused_total{job=\"gw\",instance=\"gw-2:9464\",reason=\"shed\"}"
-        values: "0+6x30"
-      - series: "streamscope_proxy_dispatch_refused_total{job=\"gw\",instance=\"gw-2:9464\",reason=\"shutting_down\"}"
-        values: "0+120x30"
-      - series: "streamscope_proxy_engine_quiet_endpoints{job=\"gw\",instance=\"gw-1:9464\"}"
-        values: "2x20"
-      - series: "streamscope_proxy_engine_quiet_endpoints{job=\"gw\",instance=\"gw-2:9464\"}"
-        values: "0x20"
-      - series: "streamscope_proxy_mcp_session_cap_drops_total{job=\"gw\",instance=\"gw-1:9464\",map=\"sessions\"}"
-        values: "0x5 1+1x20"
-      - series: "streamscope_proxy_mcp_session_cap_drops_total{job=\"gw\",instance=\"gw-2:9464\",map=\"sessions\"}"
-        values: "0x25"
-      - series: "streamscope_proxy_request_memory_refusals_total{job=\"gw\",instance=\"gw-1:9464\",reason=\"busy\"}"
-        values: "0+1x30"
-      - series: "streamscope_proxy_request_memory_refusals_total{job=\"gw\",instance=\"gw-2:9464\",reason=\"busy\"}"
-        values: "0+0.2x30"
-      - series: "streamscope_proxy_web_fetch_memory_refusals_total{job=\"gw\",instance=\"gw-1:9464\",reason=\"busy\"}"
-        values: "0+1x30"
-      - series: "streamscope_proxy_web_fetch_memory_refusals_total{job=\"gw\",instance=\"gw-2:9464\",reason=\"busy\"}"
-        values: "0+0.2x30"
-      - series: "streamscope_proxy_mcp_programs_total{job=\"gw\",instance=\"gw-1:9464\",result=\"busy\"}"
-        values: "0+1x30"
-      - series: "streamscope_proxy_mcp_programs_total{job=\"gw\",instance=\"gw-2:9464\",result=\"busy\"}"
-        values: "0+0.2x30"
-      - series: "streamscope_proxy_mcp_programs_total{job=\"gw\",instance=\"gw-2:9464\",result=\"program_error\"}"
-        values: "0+9x30"
-      - series: "streamscope_proxy_vendor_channel_requests_total{job=\"gw\",instance=\"gw-1:9464\",channel=\"chatgpt\",outcome=\"unmatched\"}"
-        values: "0x5 1+1x20"
-      - series: "streamscope_proxy_vendor_channel_requests_total{job=\"gw\",instance=\"gw-2:9464\",channel=\"chatgpt\",outcome=\"unmatched\"}"
-        values: "0x25"
-      - series: "streamscope_proxy_vendor_channel_requests_total{job=\"gw\",instance=\"gw-2:9464\",channel=\"chatgpt\",outcome=\"forwarded\"}"
-        values: "0+5x25"
-      - series: "streamscope_proxy_vendor_channel_requests_total{job=\"gw\",instance=\"gw-2:9464\",channel=\"chatgpt\",outcome=\"refused\"}"
-        values: "0+1x25"
-      - series: "streamscope_proxy_memory_working_set_bytes{job=\"gw\",instance=\"gw-1:9464\"}"
-        values: "95x20"
-      - series: "streamscope_proxy_memory_working_set_bytes{job=\"gw\",instance=\"gw-2:9464\"}"
-        values: "50x20"
-      - series: "streamscope_proxy_memory_limit_bytes{job=\"gw\",instance=\"gw-1:9464\"}"
-        values: "100x20"
-      - series: "streamscope_proxy_memory_limit_bytes{job=\"gw\",instance=\"gw-2:9464\"}"
-        values: "100x20"
+        values: "0+60x60"
+      - series: "streamscope_proxy_config_synced_timestamp_seconds{job=\"gw\",instance=\"gw-3:9464\"}"
+        values: "0x60"
       - series: "process_start_time_seconds{job=\"gw\",instance=\"gw-1:9464\"}"
-        values: "0x3 180x3 360x30"
+        values: "0x60"
       - series: "process_start_time_seconds{job=\"gw\",instance=\"gw-2:9464\"}"
-        values: "0x3 180x33"
-      - series: "process_start_time_seconds{job=\"node\",instance=\"node-1:9100\"}"
-        values: "0 60 120 180x33"
+        values: "0x60"
+      - series: "process_start_time_seconds{job=\"gw\",instance=\"gw-3:9464\"}"
+        values: "2400x60"
+      - series: "streamscope_proxy_config_refused_bodies_total{job=\"gw\",instance=\"gw-1:9464\"}"
+        values: "0x10 1+1x40"
+      - series: "streamscope_proxy_config_refused_bodies_total{job=\"gw\",instance=\"gw-2:9464\"}"
+        values: "3x60"
     alert_rule_test:
       - eval_time: 5m
         alertname: StreamscopeAuditRecordsLost
         exp_alerts: []
-      - eval_time: 20m
+      - eval_time: 25m
         alertname: StreamscopeAuditRecordsLost
         exp_alerts:
           - exp_labels:
+              cause: "buffer_full"
               instance: "gw-1:9464"
               job: "gw"
               severity: "critical"
             exp_annotations:
-              description: "10 audit records will never reach the control plane: evicted at the gateway's audit buffer ceiling, or dropped with AUDIT_FAIL_MODE=open."
+              description: "10 audit records will never reach the control plane. Cause buffer_full: the gateway's audit buffer is full. Cause queue_full: AUDIT_FAIL_MODE=open let requests pass with no record."
+              panel: "Audit records lost"
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditrecordslost"
               summary: "Audit records lost on gw-1:9464"
-      - eval_time: 5m
-        alertname: StreamscopeAuditOutboxNearCeiling
+      - eval_time: 3m
+        alertname: StreamscopeAuditOutboxFull
         exp_alerts: []
-      - eval_time: 15m
-        alertname: StreamscopeAuditOutboxNearCeiling
-        exp_alerts:
-          - exp_labels:
-              instance: "gw-1:9464"
-              job: "gw"
-              severity: "warning"
-            exp_annotations:
-              description: "The gateway's audit buffer is near its ceiling (EDGE_OUTBOX_MAX_MB); past it the oldest records are evicted and lost."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditoutboxnearceiling"
-              summary: "Audit buffer on gw-1:9464 is 85% full"
-          - exp_labels:
-              instance: "gw-3:9464"
-              job: "gw"
-              severity: "warning"
-            exp_annotations:
-              description: "The gateway's audit buffer is near its ceiling (EDGE_OUTBOX_MAX_MB); past it the oldest records are evicted and lost."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditoutboxnearceiling"
-              summary: "Audit buffer on gw-3:9464 is 97% full"
       - eval_time: 15m
         alertname: StreamscopeAuditOutboxFull
         exp_alerts:
           - exp_labels:
+              instance: "gw-1:9464"
+              job: "gw"
+              severity: "critical"
+            exp_annotations:
+              description: "The gateway's audit buffer (EDGE_OUTBOX_MAX_MB) is almost full. When it is full, the oldest records are lost."
+              panel: "Audit buffer used"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditoutboxfull"
+              summary: "Audit buffer on gw-1:9464 is 97% full"
+      - eval_time: 19m
+        alertname: StreamscopeAuditDeliveryLate
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: StreamscopeAuditDeliveryLate
+        exp_alerts:
+          - exp_labels:
+              instance: "gw-1:9464"
+              job: "gw"
+              severity: "warning"
+            exp_annotations:
+              description: "The gateway holds audit records it cannot hand to the control plane: it does not reach the admin API, or the admin API refuses them. Nothing is lost until the audit buffer is full."
+              panel: "Audit delay"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditdeliverylate"
+              summary: "Audit records on gw-1:9464 are 30m 0s late"
+      - eval_time: 6m
+        alertname: StreamscopeConfigSyncStale
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: StreamscopeConfigSyncStale
+        exp_alerts:
+          - exp_labels:
+              instance: "gw-1:9464"
+              job: "gw"
+              severity: "critical"
+            exp_annotations:
+              description: "For over 5 minutes the gateway has not been told it holds everything the control plane has for it: revoked keys and removed providers may still be served."
+              panel: "Configuration age"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeconfigsyncstale"
+              summary: "Gateway gw-1:9464 has not held current configuration for 39m 0s"
+      - eval_time: 55m
+        alertname: StreamscopeConfigSyncStale
+        exp_alerts:
+          - exp_labels:
+              instance: "gw-1:9464"
+              job: "gw"
+              severity: "critical"
+            exp_annotations:
+              description: "For over 5 minutes the gateway has not been told it holds everything the control plane has for it: revoked keys and removed providers may still be served."
+              panel: "Configuration age"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeconfigsyncstale"
+              summary: "Gateway gw-1:9464 has not held current configuration for 54m 0s"
+          - exp_labels:
               instance: "gw-3:9464"
               job: "gw"
               severity: "critical"
             exp_annotations:
-              description: "The gateway's audit buffer is at its ceiling: the oldest records are about to be evicted."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditoutboxnearceiling"
-              summary: "Audit buffer on gw-3:9464 is 97% full"
-      - eval_time: 4m
-        alertname: StreamscopeAuditOutboxNotDraining
-        exp_alerts: []
-      - eval_time: 25m
-        alertname: StreamscopeAuditOutboxNotDraining
-        exp_alerts:
-          - exp_labels:
-              instance: "gw-1:9464"
-              job: "gw"
-              severity: "warning"
-            exp_annotations:
-              description: "Audit records have waited in the gateway's buffer for 20 minutes while the control plane answered for none: the gateway cannot reach the admin API, or every share is refused."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditoutboxnotdraining"
-              summary: "Audit records on gw-1:9464 have not been delivered for 20 minutes"
-      - eval_time: 6m
-        alertname: StreamscopeConfigSyncStale
-        exp_alerts: []
-      - eval_time: 20m
-        alertname: StreamscopeConfigSyncStale
-        exp_alerts:
-          - exp_labels:
-              instance: "gw-1:9464"
-              job: "gw"
-              severity: "critical"
-            exp_annotations:
-              description: "For over 5 minutes (or since it started) the gateway has not been told it holds everything the control plane has for it: revoked keys and removed providers may still be served."
+              description: "For over 5 minutes the gateway has not been told it holds everything the control plane has for it: revoked keys and removed providers may still be served."
+              panel: "Configuration age"
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeconfigsyncstale"
-              summary: "Gateway gw-1:9464 has not held current configuration for 20m 0s"
+              summary: "Gateway gw-3:9464 has not held current configuration for 15m 0s"
+      - eval_time: 8m
+        alertname: StreamscopeConfigRefused
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: StreamscopeConfigRefused
+        exp_alerts:
+          - exp_labels:
+              instance: "gw-1:9464"
+              job: "gw"
+              severity: "warning"
+            exp_annotations:
+              description: "15 parts of the configuration could not be read by this gateway in 15 minutes, and are not applied there."
+              panel: "Configuration age"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeconfigrefused"
+              summary: "Gateway gw-1:9464 refused configuration it could not read"
+  - name: "providers"
+    interval: 1m
+    input_series:
+      # anthropic: one call in five is overloaded. openai: as many fail, by the client's own request.
+      - series: "gen_ai_client_inference_duration_seconds_count{job=\"gw\",instance=\"gw-1:9464\",gen_ai_operation_name=\"chat\",gen_ai_provider_name=\"anthropic\"}"
+        values: "0+80x40"
+      - series: "gen_ai_client_inference_duration_seconds_count{job=\"gw\",instance=\"gw-1:9464\",gen_ai_operation_name=\"chat\",gen_ai_provider_name=\"anthropic\",error_type=\"529\"}"
+        values: "0+20x40"
+      - series: "gen_ai_client_inference_duration_seconds_count{job=\"gw\",instance=\"gw-1:9464\",gen_ai_operation_name=\"chat\",gen_ai_provider_name=\"openai\"}"
+        values: "0+80x40"
+      - series: "gen_ai_client_inference_duration_seconds_count{job=\"gw\",instance=\"gw-1:9464\",gen_ai_operation_name=\"chat\",gen_ai_provider_name=\"openai\",error_type=\"400\"}"
+        values: "0+20x40"
+      # mistral: one call in twenty. vllm: every call, but four in ten minutes is too few to say.
+      - series: "gen_ai_client_inference_duration_seconds_count{job=\"gw\",instance=\"gw-1:9464\",gen_ai_operation_name=\"chat\",gen_ai_provider_name=\"mistral\"}"
+        values: "0+95x40"
+      - series: "gen_ai_client_inference_duration_seconds_count{job=\"gw\",instance=\"gw-1:9464\",gen_ai_operation_name=\"chat\",gen_ai_provider_name=\"mistral\",error_type=\"500\"}"
+        values: "0+5x40"
+      - series: "gen_ai_client_inference_duration_seconds_count{job=\"gw\",instance=\"gw-1:9464\",gen_ai_operation_name=\"chat\",gen_ai_provider_name=\"vllm\",error_type=\"connection_error\"}"
+        values: "0+0.4x40"
+      # Embeddings are calls to the provider too.
+      - series: "gen_ai_client_embeddings_duration_seconds_count{job=\"gw\",instance=\"gw-1:9464\",gen_ai_operation_name=\"embeddings\",gen_ai_provider_name=\"groq\",error_type=\"timeout\"}"
+        values: "0+10x40"
+      - series: "streamscope_proxy_upstream_breakers{job=\"gw\",instance=\"gw-1:9464\",gen_ai_provider_name=\"vllm\",state=\"open\"}"
+        values: "0x5 2x35"
+      - series: "streamscope_proxy_upstream_breakers{job=\"gw\",instance=\"gw-2:9464\",gen_ai_provider_name=\"openai\",state=\"half_open\"}"
+        values: "1x40"
+    alert_rule_test:
       - eval_time: 3m
+        alertname: StreamscopeProviderFailing
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: StreamscopeProviderFailing
+        exp_alerts:
+          - exp_labels:
+              gen_ai_provider_name: "anthropic"
+              job: "gw"
+              severity: "warning"
+            exp_annotations:
+              description: "More than 10% of the calls to this provider failed in 10 minutes: errors of the provider, no answer in time, or a refusal of your account (key, quota, payment). Requests with a fallback may still succeed."
+              panel: "Failed calls by provider"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeproviderfailing"
+              summary: "20% of the calls to anthropic fail"
+          - exp_labels:
+              gen_ai_provider_name: "groq"
+              job: "gw"
+              severity: "warning"
+            exp_annotations:
+              description: "More than 10% of the calls to this provider failed in 10 minutes: errors of the provider, no answer in time, or a refusal of your account (key, quota, payment). Requests with a fallback may still succeed."
+              panel: "Failed calls by provider"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeproviderfailing"
+              summary: "100% of the calls to groq fail"
+      - eval_time: 8m
         alertname: StreamscopeUpstreamBreakersOpen
         exp_alerts: []
-      - eval_time: 10m
+      - eval_time: 20m
         alertname: StreamscopeUpstreamBreakersOpen
         exp_alerts:
           - exp_labels:
+              gen_ai_provider_name: "vllm"
               instance: "gw-1:9464"
               job: "gw"
               severity: "warning"
             exp_annotations:
-              description: "The gateway has taken upstream targets out of rotation after repeated failures: a provider, server or engine is down."
+              description: "The gateway stopped sending requests to these servers because they do not answer. It tries them again by itself."
+              panel: "Failed calls by provider"
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeupstreambreakersopen"
-              summary: "1 upstream target(s) out of rotation on gw-1:9464"
-      - eval_time: 20m
-        alertname: StreamscopeDispatchRefusalsRising
+              summary: "2 vllm server(s) out of rotation on gw-1:9464"
+  - name: "capacity, limits, overhead and guardrail"
+    interval: 1m
+    input_series:
+      # gw-hot refuses one model request in ten. gw refuses one in fifty. MCP traffic is not counted.
+      - series: "streamscope_proxy_request_outcomes_total{job=\"gw-hot\",instance=\"h\",surface=\"llm\",class=\"2xx\",origin=\"none\",reason=\"ok\"}"
+        values: "0+90x60"
+      - series: "streamscope_proxy_request_outcomes_total{job=\"gw-hot\",instance=\"h\",surface=\"llm\",class=\"5xx\",origin=\"gateway\",reason=\"shed\"}"
+        values: "0+10x60"
+      - series: "streamscope_proxy_dispatch_refused_total{job=\"gw-hot\",instance=\"h\",reason=\"shed\"}"
+        values: "0+10x60"
+      - series: "streamscope_proxy_request_outcomes_total{job=\"gw-hot\",instance=\"h\",surface=\"mcp\",class=\"2xx\",origin=\"none\",reason=\"ok\"}"
+        values: "0+900x60"
+      - series: "streamscope_proxy_request_outcomes_total{job=\"gw\",instance=\"gw-1:9464\",surface=\"llm\",class=\"2xx\",origin=\"none\",reason=\"ok\"}"
+        values: "0+98x60"
+      - series: "streamscope_proxy_request_outcomes_total{job=\"gw\",instance=\"gw-1:9464\",surface=\"llm\",class=\"5xx\",origin=\"gateway\",reason=\"queue_timeout\"}"
+        values: "0+2x60"
+      - series: "streamscope_proxy_request_outcomes_total{job=\"gw\",instance=\"gw-1:9464\",surface=\"mcp\",class=\"2xx\",origin=\"none\",reason=\"ok\"}"
+        values: "0+900x60"
+      # gw-fallback: half of its requests found no room at the first server, and a fallback answered each.
+      - series: "streamscope_proxy_request_outcomes_total{job=\"gw-fallback\",instance=\"f\",surface=\"llm\",class=\"2xx\",origin=\"none\",reason=\"ok\"}"
+        values: "0+100x60"
+      - series: "streamscope_proxy_dispatch_refused_total{job=\"gw-fallback\",instance=\"f\",reason=\"shed\"}"
+        values: "0+50x60"
+      - series: "streamscope_proxy_dispatch_refused_total{job=\"gw\",instance=\"gw-1:9464\",reason=\"shed\"}"
+        values: "0+2x60"
+      # A gateway that stops refuses what waits in it: no want of capacity.
+      - series: "streamscope_proxy_dispatch_refused_total{job=\"gw\",instance=\"gw-1:9464\",reason=\"shutting_down\"}"
+        values: "0+90x60"
+      # gw-slow: one request in ten waits between 30 s and 60 s. gw: all are sent within 30 s.
+      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"gw-slow\",instance=\"s\",outcome=\"dispatched\",le=\"30\"}"
+        values: "0+90x60"
+      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"gw-slow\",instance=\"s\",outcome=\"dispatched\",le=\"60\"}"
+        values: "0+100x60"
+      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"gw-slow\",instance=\"s\",outcome=\"dispatched\",le=\"+Inf\"}"
+        values: "0+100x60"
+      - series: "streamscope_proxy_dispatch_wait_seconds_count{job=\"gw-slow\",instance=\"s\",outcome=\"dispatched\"}"
+        values: "0+100x60"
+      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"gw\",instance=\"gw-1:9464\",outcome=\"dispatched\",le=\"30\"}"
+        values: "0+100x60"
+      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"gw\",instance=\"gw-1:9464\",outcome=\"dispatched\",le=\"60\"}"
+        values: "0+100x60"
+      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"gw\",instance=\"gw-1:9464\",outcome=\"dispatched\",le=\"+Inf\"}"
+        values: "0+100x60"
+      - series: "streamscope_proxy_limit_reached_total{job=\"gw\",instance=\"gw-1:9464\",limit=\"request_memory\"}"
+        values: "0+1x60"
+      - series: "streamscope_proxy_limit_reached_total{job=\"gw\",instance=\"gw-2:9464\",limit=\"request_memory\"}"
+        values: "0+0.2x60"
+      # gw-slow: 5 % of the requests are slow in the gateway. gw: 0.5 %.
+      - series: "streamscope_proxy_overhead_seconds_bucket{job=\"gw-slow\",instance=\"s\",le=\"0.065536\"}"
+        values: "0+95x120"
+      - series: "streamscope_proxy_overhead_seconds_count{job=\"gw-slow\",instance=\"s\"}"
+        values: "0+100x120"
+      - series: "streamscope_proxy_overhead_seconds_bucket{job=\"gw\",instance=\"gw-1:9464\",le=\"0.065536\"}"
+        values: "0+995x120"
+      - series: "streamscope_proxy_overhead_seconds_count{job=\"gw\",instance=\"gw-1:9464\"}"
+        values: "0+1000x120"
+      - series: "streamscope_proxy_guardrail_scan_seconds_count{job=\"gw-hot\",instance=\"h\",outcome=\"read\"}"
+        values: "0+80x60"
+      - series: "streamscope_proxy_guardrail_scan_seconds_count{job=\"gw-hot\",instance=\"h\",outcome=\"unread\"}"
+        values: "0+20x60"
+      - series: "streamscope_proxy_guardrail_scan_seconds_count{job=\"gw\",instance=\"gw-1:9464\",outcome=\"read\"}"
+        values: "0+95x60"
+      - series: "streamscope_proxy_guardrail_scan_seconds_count{job=\"gw\",instance=\"gw-1:9464\",outcome=\"unread\"}"
+        values: "0+5x60"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: StreamscopeCapacityShort
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: StreamscopeCapacityShort
         exp_alerts:
           - exp_labels:
-              instance: "gw-1:9464"
-              job: "gw"
+              job: "gw-hot"
               severity: "warning"
             exp_annotations:
-              description: "The dispatch gate is shedding, timing out or refusing requests because every endpoint that could serve them is busy."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopedispatchrefusalsrising"
-              summary: "10% of requests on gw-1:9464 refused for capacity"
-      - eval_time: 15m
-        alertname: StreamscopeEngineQuiet
-        exp_alerts:
+              description: "For 10 minutes, more than 5% of the model requests were refused because every server was busy or the gateway was full, or the slowest 5 % waited more than 30 seconds for a free one."
+              panel: "Refused, no capacity"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopecapacityshort"
+              summary: "Not enough capacity for the model requests of gw-hot"
           - exp_labels:
-              instance: "gw-1:9464"
-              job: "gw"
+              job: "gw-slow"
               severity: "warning"
             exp_annotations:
-              description: "The gateway reads no fresh load from these engines, so their waiting-queue bound is not applied."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeenginequiet"
-              summary: "2 inference endpoint(s) quiet on gw-1:9464"
-      - eval_time: 20m
-        alertname: StreamscopeMcpSessionCapDrops
-        exp_alerts:
-          - exp_labels:
-              instance: "gw-1:9464"
-              job: "gw"
-              map: "sessions"
-              severity: "warning"
-            exp_annotations:
-              description: "15 entries were refused at the map's limit in 15 minutes (MCP_SESSION_MAX_ENTRIES): calls still succeed, some slower."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopemcpsessioncapdrops"
-              summary: "MCP sessions map full on gw-1:9464"
-      - eval_time: 20m
-        alertname: StreamscopeRequestMemoryRefusals
-        exp_alerts:
-          - exp_labels:
-              instance: "gw-1:9464"
-              job: "gw"
-              reason: "busy"
-              severity: "warning"
-            exp_annotations:
-              description: "15 requests were refused in 15 minutes because the request memory budget was busy (429) or smaller than the body (413)."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscoperequestmemoryrefusals"
-              summary: "Requests refused for memory on gw-1:9464 (busy)"
-      - eval_time: 20m
-        alertname: StreamscopeWebFetchMemoryRefusals
-        exp_alerts:
-          - exp_labels:
-              instance: "gw-1:9464"
-              job: "gw"
-              reason: "busy"
-              severity: "warning"
-            exp_annotations:
-              description: "15 web fetches were refused in 15 minutes because the fetch memory budget (WEB_FETCH_MEMORY_MIB) was busy or too small for the page."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopewebfetchmemoryrefusals"
-              summary: "Web fetches refused for memory on gw-1:9464 (busy)"
-      - eval_time: 20m
-        alertname: StreamscopeProgramsRefused
-        exp_alerts:
-          - exp_labels:
-              instance: "gw-1:9464"
-              job: "gw"
-              result: "busy"
-              severity: "warning"
-            exp_annotations:
-              description: "15 programs of models were refused (busy) or stopped (memory) in 15 minutes: the gateway or one person had as many as they can, or held all the memory programs may."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeprogramsrefused"
-              summary: "Models' programs refused or stopped on gw-1:9464 (busy)"
+              description: "For 10 minutes, more than 5% of the model requests were refused because every server was busy or the gateway was full, or the slowest 5 % waited more than 30 seconds for a free one."
+              panel: "Refused, no capacity"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopecapacityshort"
+              summary: "Not enough capacity for the model requests of gw-slow"
       - eval_time: 4m
-        alertname: StreamscopeVendorChannelUnmatched
+        alertname: StreamscopeLimitReached
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: StreamscopeLimitReached
+        exp_alerts:
+          - exp_labels:
+              instance: "gw-1:9464"
+              job: "gw"
+              limit: "request_memory"
+              severity: "warning"
+            exp_annotations:
+              description: "In the last 15 minutes the gateway met this limit again and again. It protects the gateway's memory: requests or tool calls were refused, or run slower."
+              panel: "Limits reached"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopelimitreached"
+              summary: "Limit request_memory reached 15 times on gw-1:9464"
+      - eval_time: 10m
+        alertname: StreamscopeGatewayOverheadSlow
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: StreamscopeGatewayOverheadSlow
+        exp_alerts:
+          - exp_labels:
+              job: "gw-slow"
+              severity: "warning"
+            exp_annotations:
+              description: "In the last hour, more than 1% of the requests spent over 65 ms in gw-slow itself. The provider's time is not counted."
+              panel: "Slowed by the gateway"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayoverheadslow"
+              summary: "5% of the requests are slowed by the gateway"
+      - eval_time: 5m
+        alertname: StreamscopeGuardrailScansUnread
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: StreamscopeGuardrailScansUnread
+        exp_alerts:
+          - exp_labels:
+              job: "gw-hot"
+              severity: "warning"
+            exp_annotations:
+              description: "A detector fails or does not answer in time: messages go to the model unchecked, or are withheld where a guardrail profile says so."
+              panel: "Guardrail checks with no answer"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeguardrailscansunread"
+              summary: "20% of the guardrail checks get no answer"
+  - name: "a share of almost nothing"
+    interval: 1m
+    input_series:
+      # night: every request, call and check fails, but there are four in an hour or in ten minutes: too few to say.
+      - series: "streamscope_proxy_request_outcomes_total{job=\"night\",instance=\"n\",surface=\"llm\",class=\"5xx\",origin=\"gateway\",reason=\"shed\"}"
+        values: "0+0.36x120"
+      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"night\",instance=\"n\",outcome=\"dispatched\",le=\"30\"}"
+        values: "0x120"
+      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"night\",instance=\"n\",outcome=\"dispatched\",le=\"60\"}"
+        values: "0+0.36x120"
+      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"night\",instance=\"n\",outcome=\"dispatched\",le=\"+Inf\"}"
+        values: "0+0.36x120"
+      - series: "streamscope_proxy_dispatch_wait_seconds_count{job=\"night\",instance=\"n\",outcome=\"dispatched\"}"
+        values: "0+0.36x120"
+      - series: "streamscope_proxy_overhead_seconds_bucket{job=\"night\",instance=\"n\",le=\"0.065536\"}"
+        values: "0x120"
+      - series: "streamscope_proxy_overhead_seconds_count{job=\"night\",instance=\"n\"}"
+        values: "0+0.06x120"
+      - series: "streamscope_proxy_guardrail_scan_seconds_count{job=\"night\",instance=\"n\",outcome=\"unread\"}"
+        values: "0+0.36x120"
+      - series: "streamscope_admin_http_responses_total{job=\"night\",instance=\"n\",class=\"5xx\"}"
+        values: "0+0.36x120"
+      - series: "streamscope_admin_agent_calls_total{job=\"night\",instance=\"n\",result=\"failed\"}"
+        values: "0+0.06x120"
+    alert_rule_test:
+      - eval_time: 110m
+        alertname: StreamscopeCapacityShort
+        exp_alerts: []
+      - eval_time: 110m
+        alertname: StreamscopeGatewayOverheadSlow
+        exp_alerts: []
+      - eval_time: 110m
+        alertname: StreamscopeGuardrailScansUnread
+        exp_alerts: []
+      - eval_time: 110m
+        alertname: StreamscopeAdminServerErrors
+        exp_alerts: []
+      - eval_time: 110m
+        alertname: StreamscopeAgentCallsFailing
+        exp_alerts: []
+  - name: "processes"
+    interval: 1m
+    input_series:
+      - series: "up{job=\"gw\",instance=\"gw-1:9464\"}"
+        values: "1x20 0x40"
+      - series: "up{job=\"gw\",instance=\"gw-2:9464\"}"
+        values: "1x60"
+      - series: "up{job=\"node\",instance=\"node-1:9100\"}"
+        values: "0x60"
+      - series: "streamscope_proxy_build_info{job=\"gw\",instance=\"gw-1:9464\",version=\"v\"}"
+        values: "1x20 _x40"
+      - series: "streamscope_proxy_build_info{job=\"gw\",instance=\"gw-2:9464\",version=\"v\"}"
+        values: "1x60"
+      # A replica that started again after 30 minutes with a new version is one replica, not two.
+      - series: "up{job=\"api\",instance=\"api-1:9464\"}"
+        values: "1x60"
+      - series: "streamscope_admin_build_info{job=\"api\",instance=\"api-1:9464\",version=\"v1\"}"
+        values: "1x30 _x30"
+      - series: "streamscope_admin_build_info{job=\"api\",instance=\"api-1:9464\",version=\"v2\"}"
+        values: "_x30 1x30"
+      - series: "streamscope_proxy_memory_working_set_bytes{job=\"gw\",instance=\"gw-2:9464\"}"
+        values: "95x60"
+      - series: "streamscope_proxy_memory_limit_bytes{job=\"gw\",instance=\"gw-2:9464\"}"
+        values: "100x60"
+      - series: "streamscope_proxy_memory_working_set_bytes{job=\"gw\",instance=\"gw-1:9464\"}"
+        values: "90x60"
+      - series: "streamscope_proxy_memory_limit_bytes{job=\"gw\",instance=\"gw-1:9464\"}"
+        values: "100x60"
+      - series: "streamscope_admin_memory_working_set_bytes{job=\"api\",instance=\"api-1:9464\"}"
+        values: "92x60"
+      - series: "streamscope_admin_memory_limit_bytes{job=\"api\",instance=\"api-1:9464\"}"
+        values: "100x60"
+      - series: "process_start_time_seconds{job=\"gw\",instance=\"gw-2:9464\"}"
+        values: "0x3 180x3 360x54"
+      - series: "process_start_time_seconds{job=\"api\",instance=\"api-1:9464\"}"
+        values: "0x3 180x57"
+      - series: "process_start_time_seconds{job=\"node\",instance=\"node-1:9100\"}"
+        values: "0 60 120 180x57"
+    alert_rule_test:
+      - eval_time: 22m
+        alertname: StreamscopeReplicaDown
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: StreamscopeReplicaDown
+        exp_alerts:
+          - exp_labels:
+              instance: "gw-1:9464"
+              job: "gw"
+              severity: "warning"
+            exp_annotations:
+              description: "This replica answered in the last 6 hours and has not answered for 5 minutes. The others still serve. A replica you removed on purpose is silent after it leaves the scrape configuration."
+              panel: "Gateways"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopereplicadown"
+              summary: "gw gw-1:9464 is down"
+      - eval_time: 5m
+        alertname: StreamscopeMemoryNearLimit
         exp_alerts: []
       - eval_time: 20m
-        alertname: StreamscopeVendorChannelUnmatched
+        alertname: StreamscopeMemoryNearLimit
         exp_alerts:
           - exp_labels:
-              channel: "chatgpt"
-              instance: "gw-1:9464"
+              instance: "gw-2:9464"
               job: "gw"
               severity: "warning"
             exp_annotations:
-              description: "15 calls on the chatgpt vendor side channel named a path the gateway does not list, in 15 minutes: a client release calls its vendor for something new. They were refused (403)."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopevendorchannelunmatched"
-              summary: "Unlisted chatgpt vendor calls on gw-1:9464"
-      - eval_time: 15m
-        alertname: StreamscopeGatewayMemoryNearLimit
-        exp_alerts:
-          - exp_labels:
-              instance: "gw-1:9464"
-              job: "gw"
-              severity: "warning"
-            exp_annotations:
-              description: "The gateway's working set is near its container limit; past it the container is killed."
+              description: "The process is near its container's memory limit; past it the container is killed."
+              panel: "Fullest memory"
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopememorynearlimit"
-              summary: "Gateway gw-1:9464 uses 95% of its memory limit"
+              summary: "gw gw-2:9464 uses 95% of its memory limit"
+          - exp_labels:
+              instance: "api-1:9464"
+              job: "api"
+              severity: "warning"
+            exp_annotations:
+              description: "The process is near its container's memory limit; past it the container is killed."
+              panel: "Fullest memory"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopememorynearlimit"
+              summary: "api api-1:9464 uses 92% of its memory limit"
+      - eval_time: 4m
+        alertname: StreamscopeProcessRestarting
+        exp_alerts: []
       - eval_time: 20m
         alertname: StreamscopeProcessRestarting
         exp_alerts:
           - exp_labels:
-              instance: "gw-1:9464"
+              instance: "gw-2:9464"
               job: "gw"
               severity: "warning"
             exp_annotations:
-              description: "The process started again at least twice in the last hour: it is crashing, or being killed (memory limit, failed liveness)."
+              description: "The process started again at least twice in the last hour: it crashes, or it is killed (memory limit, failed liveness check)."
+              panel: "Memory, share of limit"
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeprocessrestarting"
-              summary: "gw gw-1:9464 restarted 2 times in an hour"
-      - eval_time: 15m
+              summary: "gw gw-2:9464 restarted 2 times in an hour"
+      - eval_time: 40m
         alertname: StreamscopeGatewayMetricsAbsent
         exp_alerts: []
+      - eval_time: 20m
+        alertname: StreamscopeAdminMetricsAbsent
+        exp_alerts: []
+  - name: "no service is scraped"
+    interval: 1m
+    input_series:
+      - series: "up{job=\"node\",instance=\"node-1:9100\"}"
+        values: "1x30"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: StreamscopeGatewayMetricsAbsent
+        exp_alerts:
+          - exp_labels:
+              severity: "critical"
+            exp_annotations:
+              description: "Prometheus has scraped no gateway for 10 minutes: every gateway is down, or none is scraped."
+              panel: "Gateways"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopemetricsabsent"
+              summary: "No gateway is reporting metrics"
       - eval_time: 15m
         alertname: StreamscopeAdminMetricsAbsent
         exp_alerts:
@@ -321,76 +503,52 @@ tests:
               severity: "critical"
             exp_annotations:
               description: "Prometheus has scraped no admin API for 10 minutes: every replica is down, or none is scraped."
+              panel: "Control plane"
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopemetricsabsent"
               summary: "No admin API is reporting metrics"
   - name: "control plane"
     interval: 1m
     input_series:
-      - series: "streamscope_admin_build_info{job=\"api\",instance=\"api-1:9464\",version=\"v\"}"
-        values: "1x40"
       - series: "streamscope_admin_degraded{job=\"api\",instance=\"api-1:9464\"}"
-        values: "1x10"
+        values: "1x90"
       - series: "streamscope_admin_degraded{job=\"api\",instance=\"api-2:9464\"}"
-        values: "0x10"
+        values: "0x90"
       - series: "streamscope_admin_http_responses_total{job=\"api\",instance=\"api-1:9464\",class=\"5xx\"}"
-        values: "0+60x30"
+        values: "0+10x90"
       - series: "streamscope_admin_http_responses_total{job=\"api\",instance=\"api-1:9464\",class=\"2xx\"}"
-        values: "0+600x30"
-      - series: "streamscope_admin_http_responses_total{job=\"api\",instance=\"api-2:9464\",class=\"5xx\"}"
-        values: "0+6x30"
-      - series: "streamscope_admin_http_responses_total{job=\"api\",instance=\"api-2:9464\",class=\"2xx\"}"
-        values: "0+600x30"
+        values: "0+90x90"
+      - series: "streamscope_admin_http_responses_total{job=\"api-b\",instance=\"b-1:9464\",class=\"5xx\"}"
+        values: "0+4x90"
+      - series: "streamscope_admin_http_responses_total{job=\"api-b\",instance=\"b-1:9464\",class=\"2xx\"}"
+        values: "0+96x90"
+      - series: "streamscope_admin_auth_attempts_total{job=\"api\",instance=\"api-1:9464\",method=\"console_password\",result=\"refused\"}"
+        values: "0+120x90"
+      - series: "streamscope_admin_auth_attempts_total{job=\"api-b\",instance=\"b-1:9464\",method=\"console_password\",result=\"ok\"}"
+        values: "0+600x90"
+      - series: "streamscope_admin_auth_attempts_total{job=\"api-b\",instance=\"b-1:9464\",method=\"console_password\",result=\"rate_limited\"}"
+        values: "0+30x90"
+      - series: "streamscope_admin_auth_attempts_total{job=\"api\",instance=\"api-1:9464\",method=\"oidc\",result=\"error\"}"
+        values: "0x10 1+1x80"
+      - series: "streamscope_admin_auth_attempts_total{job=\"api-b\",instance=\"b-1:9464\",method=\"oidc\",result=\"error\"}"
+        values: "4x90"
       - series: "streamscope_admin_db_pool_acquire_timeouts_total{job=\"api\",instance=\"api-1:9464\",pool=\"tenant\"}"
-        values: "0x5 1+1x20"
+        values: "0x10 1+1x80"
       - series: "streamscope_admin_db_pool_acquire_timeouts_total{job=\"api\",instance=\"api-2:9464\",pool=\"global\"}"
-        values: "0x30"
+        values: "5x90"
+      # One row of the console's own trail and one share of a gateway a minute; api-b lost its last long ago.
       - series: "streamscope_admin_audit_rows_lost_total{job=\"api\",instance=\"api-1:9464\",trail=\"admin\"}"
-        values: "0x5 1+1x20"
-      - series: "streamscope_admin_audit_rows_lost_total{job=\"api\",instance=\"api-2:9464\",trail=\"security\"}"
-        values: "0x30"
-      - series: "streamscope_admin_db_pool_connections{job=\"api\",instance=\"api-1:9464\"}"
-        values: "50x20"
-      - series: "streamscope_admin_db_pool_idle_connections{job=\"api\",instance=\"api-1:9464\"}"
-        values: "0x20"
-      - series: "streamscope_admin_db_pool_max_connections{job=\"api\",instance=\"api-1:9464\"}"
-        values: "50x20"
-      - series: "streamscope_admin_db_pool_connections{job=\"api\",instance=\"api-2:9464\"}"
-        values: "40x20"
-      - series: "streamscope_admin_db_pool_idle_connections{job=\"api\",instance=\"api-2:9464\"}"
-        values: "5x20"
-      - series: "streamscope_admin_db_pool_max_connections{job=\"api\",instance=\"api-2:9464\"}"
-        values: "50x20"
+        values: "0x10 1+1x80"
       - series: "streamscope_admin_edge_ingest_shares_total{job=\"api\",instance=\"api-1:9464\",outcome=\"rejected\"}"
-        values: "0x5 1+1x20"
+        values: "0x10 1+1x80"
       - series: "streamscope_admin_edge_ingest_shares_total{job=\"api\",instance=\"api-1:9464\",outcome=\"committed\"}"
-        values: "0+100x30"
-      - series: "streamscope_admin_edge_ingest_shares_total{job=\"api\",instance=\"api-2:9464\",outcome=\"rejected\"}"
-        values: "0x30"
-      - series: "streamscope_admin_edge_instances{job=\"api\",instance=\"api-1:9464\",state=\"live\"}"
-        values: "4x20"
-      - series: "streamscope_admin_edge_instances{job=\"api\",instance=\"api-1:9464\",state=\"synced\"}"
-        values: "3x20"
-      - series: "streamscope_admin_edge_instances{job=\"api\",instance=\"api-2:9464\",state=\"live\"}"
-        values: "4x20"
-      - series: "streamscope_admin_edge_instances{job=\"api\",instance=\"api-2:9464\",state=\"synced\"}"
-        values: "3x20"
-      - series: "streamscope_admin_edge_instances{job=\"api-b\",instance=\"b-1:9464\",state=\"live\"}"
-        values: "2x20"
-      - series: "streamscope_admin_edge_instances{job=\"api-b\",instance=\"b-1:9464\",state=\"synced\"}"
-        values: "2x20"
-      - series: "streamscope_admin_memory_working_set_bytes{job=\"api\",instance=\"api-1:9464\"}"
-        values: "950x20"
-      - series: "streamscope_admin_memory_limit_bytes{job=\"api\",instance=\"api-1:9464\"}"
-        values: "1000x20"
-      - series: "streamscope_admin_memory_working_set_bytes{job=\"api\",instance=\"api-2:9464\"}"
-        values: "500x20"
-      - series: "streamscope_admin_memory_limit_bytes{job=\"api\",instance=\"api-2:9464\"}"
-        values: "1000x20"
+        values: "0+20x90"
+      - series: "streamscope_admin_audit_rows_lost_total{job=\"api-b\",instance=\"b-1:9464\",trail=\"security\"}"
+        values: "2x90"
     alert_rule_test:
       - eval_time: 1m
         alertname: StreamscopeAdminDegraded
         exp_alerts: []
-      - eval_time: 5m
+      - eval_time: 10m
         alertname: StreamscopeAdminDegraded
         exp_alerts:
           - exp_labels:
@@ -399,23 +557,56 @@ tests:
               severity: "critical"
             exp_annotations:
               description: "A start-up step failed (a migration, most often): the replica answers every request 503 MIGRATION_FAILED."
+              panel: "Control plane"
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeadmindegraded"
-              summary: "Admin API api-1:9464 booted degraded"
-      - eval_time: 20m
+              summary: "Admin API api-1:9464 started degraded"
+      - eval_time: 5m
+        alertname: StreamscopeAdminServerErrors
+        exp_alerts: []
+      - eval_time: 30m
         alertname: StreamscopeAdminServerErrors
         exp_alerts:
           - exp_labels:
-              instance: "api-1:9464"
               job: "api"
               severity: "warning"
             exp_annotations:
-              description: "The admin API answers more than 5 % of its requests with a 5xx."
+              description: "The admin API answers more than 5% of its requests with a 5xx."
+              panel: "Responses by class"
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeadminservererrors"
-              summary: "9.091% of admin API responses on api-1:9464 are server errors"
-      - eval_time: 3m
+              summary: "10% of the admin API's answers are server errors"
+      - eval_time: 5m
+        alertname: StreamscopeSignInFailuresHigh
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: StreamscopeSignInFailuresHigh
+        exp_alerts:
+          - exp_labels:
+              job: "api"
+              severity: "warning"
+            exp_annotations:
+              description: "More than one sign-in attempt a second has been refused or rate-limited for 10 minutes: someone guesses credentials, or a client repeats a revoked one."
+              panel: "Sign-ins that did not succeed"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopesigninfailureshigh"
+              summary: "2 refused sign-in attempts per second"
+      - eval_time: 8m
+        alertname: StreamscopeSignInErrors
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: StreamscopeSignInErrors
+        exp_alerts:
+          - exp_labels:
+              job: "api"
+              method: "oidc"
+              severity: "warning"
+            exp_annotations:
+              description: "10 sign-in attempts in 10 minutes failed because the server could not check them: the database or the identity provider did not answer."
+              panel: "Sign-ins that did not succeed"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopesigninerrors"
+              summary: "Sign-in (oidc) could not be checked"
+      - eval_time: 8m
         alertname: StreamscopeDbPoolAcquireTimeouts
         exp_alerts: []
-      - eval_time: 20m
+      - eval_time: 30m
         alertname: StreamscopeDbPoolAcquireTimeouts
         exp_alerts:
           - exp_labels:
@@ -424,345 +615,256 @@ tests:
               pool: "tenant"
               severity: "warning"
             exp_annotations:
-              description: "10 requests gave up waiting for a database connection in 10 minutes: every connection was busy, or the database was unreachable."
+              description: "10 requests gave up waiting for a database connection in 10 minutes: every connection was busy, or the database did not answer."
+              panel: "Database waits failed"
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopedbpoolacquiretimeouts"
-              summary: "Database connection waits timing out on api-1:9464 (tenant pool)"
-      - eval_time: 3m
-        alertname: StreamscopeAuditRowsLost
+              summary: "No free database connection on api-1:9464 (tenant pool)"
+      - eval_time: 8m
+        alertname: StreamscopeAuditRowsRefused
         exp_alerts: []
-      - eval_time: 20m
-        alertname: StreamscopeAuditRowsLost
-        exp_alerts:
-          - exp_labels:
-              instance: "api-1:9464"
-              job: "api"
-              trail: "admin"
-              severity: "warning"
-            exp_annotations:
-              description: "10 changes or sign-in attempts of the last 10 minutes are missing from this audit trail: the database refused their rows, or did not take them for a minute."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditrowslost"
-              summary: "Audit rows lost on api-1:9464 (admin trail)"
-      - eval_time: 15m
-        alertname: StreamscopeDbPoolExhausted
+      - eval_time: 40m
+        alertname: StreamscopeAuditRowsRefused
         exp_alerts:
           - exp_labels:
               instance: "api-1:9464"
               job: "api"
               severity: "warning"
             exp_annotations:
-              description: "Every connection of the admin API's pool has been in use for 10 minutes."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopedbpoolacquiretimeouts"
-              summary: "Database pool on api-1:9464 fully checked out"
-      - eval_time: 20m
-        alertname: StreamscopeEdgeIngestRejected
-        exp_alerts:
-          - exp_labels:
-              instance: "api-1:9464"
-              job: "api"
-              severity: "warning"
-            exp_annotations:
-              description: "15 audit shares from the gateways were refused in 15 minutes; the console's notifications name what was refused."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeedgeingestrejected"
-              summary: "Audit shares refused by api-1:9464"
-      - eval_time: 5m
-        alertname: StreamscopeGatewaysNotSynced
-        exp_alerts: []
-      - eval_time: 15m
-        alertname: StreamscopeGatewaysNotSynced
-        exp_alerts:
-          - exp_labels:
-              job: "api"
-              severity: "warning"
-            exp_annotations:
-              description: "Fewer gateway replicas hold the current configuration than are live, for 10 minutes."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewaysnotsynced"
-              summary: "Live gateways not holding the current configuration"
-      - eval_time: 15m
-        alertname: StreamscopeAdminMemoryNearLimit
-        exp_alerts:
-          - exp_labels:
-              instance: "api-1:9464"
-              job: "api"
-              severity: "warning"
-            exp_annotations:
-              description: "The admin API's working set is near its container limit; past it the container is killed."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopememorynearlimit"
-              summary: "Admin API api-1:9464 uses 95% of its memory limit"
-      - eval_time: 15m
-        alertname: StreamscopeAdminMetricsAbsent
-        exp_alerts: []
-      - eval_time: 15m
-        alertname: StreamscopeGatewayMetricsAbsent
-        exp_alerts:
-          - exp_labels:
-              severity: "critical"
-            exp_annotations:
-              description: "Prometheus has scraped no gateway for 10 minutes: every gateway is down, or none is scraped."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopemetricsabsent"
-              summary: "No gateway is reporting metrics"
-  - name: "background workers"
-    interval: 5m
-    input_series:
-      - series: "process_start_time_seconds{job=\"api\",instance=\"api-1:9464\"}"
-        values: "0x300"
-      - series: "process_start_time_seconds{job=\"api\",instance=\"api-2:9464\"}"
-        values: "0x300"
-      - series: "streamscope_admin_leader_last_release_timestamp_seconds{job=\"api\",instance=\"api-1:9464\",lock=\"retention\"}"
-        values: "0x300"
-      - series: "streamscope_admin_leader_last_release_timestamp_seconds{job=\"api\",instance=\"api-2:9464\",lock=\"retention\"}"
-        values: "0x300"
-      - series: "streamscope_admin_worker_interval_seconds{job=\"api\",instance=\"api-1:9464\",lock=\"retention\"}"
-        values: "21600x300"
-      - series: "streamscope_admin_leader_last_release_timestamp_seconds{job=\"api\",instance=\"api-1:9464\",lock=\"alerts\"}"
-        values: "0x11 3600x290"
-      - series: "streamscope_admin_leader_last_release_timestamp_seconds{job=\"api\",instance=\"api-2:9464\",lock=\"alerts\"}"
-        values: "0x300"
-      - series: "streamscope_admin_worker_interval_seconds{job=\"api\",instance=\"api-1:9464\",lock=\"alerts\"}"
-        values: "300x300"
-      - series: "streamscope_admin_worker_interval_seconds{job=\"api\",instance=\"api-2:9464\",lock=\"alerts\"}"
-        values: "300x300"
-      - series: "streamscope_admin_leader_last_release_timestamp_seconds{job=\"api\",instance=\"api-1:9464\",lock=\"agent\"}"
-        values: "0x11 3600x290"
-      - series: "streamscope_admin_worker_interval_seconds{job=\"api\",instance=\"api-1:9464\",lock=\"agent\"}"
-        values: "86400x300"
-      - series: "streamscope_admin_leader_last_release_timestamp_seconds{job=\"api\",instance=\"api-2:9464\",lock=\"mcp_oauth_cleanup\"}"
-        values: "0+300x300"
-      - series: "streamscope_admin_worker_interval_seconds{job=\"api\",instance=\"api-2:9464\",lock=\"mcp_oauth_cleanup\"}"
-        values: "300x300"
-      - series: "streamscope_admin_leader_last_release_timestamp_seconds{job=\"api\",instance=\"api-1:9464\",lock=\"model_autosync\"}"
-        values: "69200x300"
-      - series: "streamscope_admin_worker_interval_seconds{job=\"api\",instance=\"api-1:9464\",lock=\"model_autosync\"}"
-        values: "900x300"
-      - series: "streamscope_admin_leader_last_release_timestamp_seconds{job=\"api\",instance=\"api-1:9464\",lock=\"usage_janitor\"}"
-        values: "69500x300"
-      - series: "streamscope_admin_worker_interval_seconds{job=\"api\",instance=\"api-1:9464\",lock=\"usage_janitor\"}"
-        values: "1000x300"
-      - series: "streamscope_admin_leader_last_release_timestamp_seconds{job=\"api\",instance=\"api-1:9464\",lock=\"appliance_upgrade\"}"
-        values: "0x300"
-      - series: "streamscope_admin_leader_last_release_timestamp_seconds{job=\"api\",instance=\"api-1:9464\",lock=\"seed_sync\"}"
-        values: "60x300"
-      - series: "process_start_time_seconds{job=\"api-young\",instance=\"y-1:9464\"}"
-        values: "60000x300"
-      - series: "streamscope_admin_leader_last_release_timestamp_seconds{job=\"api-young\",instance=\"y-1:9464\",lock=\"retention\"}"
-        values: "0x300"
-      - series: "streamscope_admin_worker_interval_seconds{job=\"api-young\",instance=\"y-1:9464\",lock=\"retention\"}"
-        values: "21600x300"
-    alert_rule_test:
-      - eval_time: 10m
-        alertname: StreamscopeWorkerStalled
-        exp_alerts: []
-      - eval_time: 2h
-        alertname: StreamscopeWorkerStalled
-        exp_alerts:
-          - exp_labels:
-              job: "api"
-              lock: "alerts"
-              severity: "warning"
-            exp_annotations:
-              description: "No admin API replica has released the alerts lock after a run for 3 times the wait its loop chose: the worker is stuck or not running."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeworkerstalled"
-              summary: "Background worker alerts has not completed a run for 1h 0m 0s"
-      - eval_time: 20h
-        alertname: StreamscopeWorkerStalled
-        exp_alerts:
-          - exp_labels:
-              job: "api"
-              lock: "retention"
-              severity: "warning"
-            exp_annotations:
-              description: "No admin API replica has released the retention lock after a run for 3 times the wait its loop chose: the worker is stuck or not running."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeworkerstalled"
-              summary: "Background worker retention has not completed a run for 20h 0m 0s"
-          - exp_labels:
-              job: "api"
-              lock: "alerts"
-              severity: "warning"
-            exp_annotations:
-              description: "No admin API replica has released the alerts lock after a run for 3 times the wait its loop chose: the worker is stuck or not running."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeworkerstalled"
-              summary: "Background worker alerts has not completed a run for 19h 0m 0s"
-          - exp_labels:
-              job: "api"
-              lock: "model_autosync"
-              severity: "warning"
-            exp_annotations:
-              description: "No admin API replica has released the model_autosync lock after a run for 3 times the wait its loop chose: the worker is stuck or not running."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeworkerstalled"
-              summary: "Background worker model_autosync has not completed a run for 46m 40s"
-  - name: "SLO burn rates"
+              description: "In 15 minutes, audit rows did not reach the database: a change or a sign-in in the console whose row was refused, or a gateway's records that were refused. The console's notifications and the admin API's log name them."
+              panel: "Audit records lost"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditrowsrefused"
+              summary: "Audit rows refused on api-1:9464"
+  - name: "background work"
     interval: 1m
     input_series:
-      - series: "streamscope_proxy_request_outcomes_total{job=\"gw-hot\",instance=\"i\",surface=\"llm\",class=\"2xx\",origin=\"none\",reason=\"ok\"}"
-        values: "0+600x200"
-      - series: "streamscope_proxy_request_outcomes_total{job=\"gw-hot\",instance=\"i\",surface=\"llm\",class=\"5xx\",origin=\"gateway\",reason=\"internal\"}"
-        values: "0+12x70 840x130"
-      - series: "streamscope_proxy_overhead_seconds_count{job=\"gw-hot\",instance=\"i\"}"
-        values: "0+600x200"
-      - series: "streamscope_proxy_overhead_seconds_bucket{job=\"gw-hot\",instance=\"i\",le=\"0.065536\"}"
-        values: "0+480x200"
-      - series: "streamscope_proxy_request_outcomes_total{job=\"gw-warm\",instance=\"i\",surface=\"llm\",class=\"2xx\",origin=\"none\",reason=\"ok\"}"
-        values: "0+600x200"
-      - series: "streamscope_proxy_request_outcomes_total{job=\"gw-warm\",instance=\"i\",surface=\"llm\",class=\"5xx\",origin=\"gateway\",reason=\"internal\"}"
-        values: "0+6x200"
-      - series: "streamscope_proxy_overhead_seconds_count{job=\"gw-warm\",instance=\"i\"}"
-        values: "0+600x200"
-      - series: "streamscope_proxy_overhead_seconds_bucket{job=\"gw-warm\",instance=\"i\",le=\"0.065536\"}"
-        values: "0+555x200"
-      - series: "streamscope_proxy_request_outcomes_total{job=\"gw-cool\",instance=\"i\",surface=\"llm\",class=\"2xx\",origin=\"none\",reason=\"ok\"}"
-        values: "0+600x200"
-      - series: "streamscope_proxy_request_outcomes_total{job=\"gw-cool\",instance=\"i\",surface=\"llm\",class=\"5xx\",origin=\"gateway\",reason=\"internal\"}"
-        values: "0+0.3x200"
-      - series: "streamscope_proxy_overhead_seconds_count{job=\"gw-cool\",instance=\"i\"}"
-        values: "0+600x200"
-      - series: "streamscope_proxy_overhead_seconds_bucket{job=\"gw-cool\",instance=\"i\",le=\"0.065536\"}"
-        values: "0+597x200"
-      - series: "streamscope_proxy_request_outcomes_total{job=\"gw-cool\",instance=\"i\",surface=\"llm\",class=\"4xx\",origin=\"gateway\",reason=\"rate_limit\"}"
-        values: "0+300x200"
-      - series: "streamscope_proxy_request_outcomes_total{job=\"gw-cool\",instance=\"i\",surface=\"llm\",class=\"5xx\",origin=\"upstream\",reason=\"upstream_error\"}"
-        values: "0+300x200"
+      # retention: api-1 last succeeded at 0 s, api-2 at 600 s; the later one counts.
+      - series: "streamscope_admin_worker_last_success_timestamp_seconds{job=\"api\",instance=\"api-1:9464\",worker=\"retention\"}"
+        values: "0x120"
+      - series: "streamscope_admin_worker_last_success_timestamp_seconds{job=\"api\",instance=\"api-2:9464\",worker=\"retention\"}"
+        values: "600x120"
+      - series: "streamscope_admin_worker_interval_seconds{job=\"api\",instance=\"api-1:9464\",worker=\"retention\"}"
+        values: "600x120"
+      - series: "streamscope_admin_worker_interval_seconds{job=\"api\",instance=\"api-2:9464\",worker=\"retention\"}"
+        values: "600x120"
+      # alerts: the replicas take turns, so one of them is always recent.
+      - series: "streamscope_admin_worker_last_success_timestamp_seconds{job=\"api\",instance=\"api-1:9464\",worker=\"alerts\"}"
+        values: "0x120"
+      - series: "streamscope_admin_worker_last_success_timestamp_seconds{job=\"api\",instance=\"api-2:9464\",worker=\"alerts\"}"
+        values: "0+60x120"
+      - series: "streamscope_admin_worker_interval_seconds{job=\"api\",instance=\"api-1:9464\",worker=\"alerts\"}"
+        values: "60x120"
+      # seed_sync has no interval: it runs once, at start.
+      - series: "streamscope_admin_worker_last_success_timestamp_seconds{job=\"api\",instance=\"api-1:9464\",worker=\"seed_sync\"}"
+        values: "0x120"
+      - series: "streamscope_admin_agent_calls_total{job=\"api\",instance=\"api-1:9464\",result=\"failed\"}"
+        values: "0+6x120"
+      - series: "streamscope_admin_agent_calls_total{job=\"api\",instance=\"api-1:9464\",result=\"ok\"}"
+        values: "0+4x120"
+      - series: "streamscope_admin_agent_calls_total{job=\"api-b\",instance=\"b-1:9464\",result=\"failed\"}"
+        values: "0+5x120"
+      - series: "streamscope_admin_agent_calls_total{job=\"api-b\",instance=\"b-1:9464\",result=\"ok\"}"
+        values: "0+5x120"
+      - series: "streamscope_admin_notifications_dispatched_total{job=\"api\",instance=\"api-1:9464\",result=\"failed\"}"
+        values: "0x10 1+1x110"
+      - series: "streamscope_admin_export_deliveries_total{job=\"api\",instance=\"api-1:9464\",result=\"given_up\"}"
+        values: "0x10 1+1x110"
+      - series: "streamscope_admin_notifications_dispatched_total{job=\"api-b\",instance=\"b-1:9464\",result=\"delivered\"}"
+        values: "0+3x120"
+      - series: "streamscope_admin_export_deliveries_total{job=\"api-b\",instance=\"b-1:9464\",result=\"retried\"}"
+        values: "0+3x120"
     alert_rule_test:
-      - eval_time: 65m
+      - eval_time: 40m
+        alertname: StreamscopeWorkerFailing
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: StreamscopeWorkerFailing
+        exp_alerts:
+          - exp_labels:
+              job: "api"
+              severity: "warning"
+              worker: "retention"
+            exp_annotations:
+              description: "No admin API replica has completed this job for 3 times its own interval: it fails each time, or does not run."
+              panel: "Time since each job last succeeded"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeworkerfailing"
+              summary: "Background job retention has not succeeded for 50m 0s"
+      - eval_time: 10m
+        alertname: StreamscopeAgentCallsFailing
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: StreamscopeAgentCallsFailing
+        exp_alerts:
+          - exp_labels:
+              job: "api"
+              severity: "warning"
+            exp_annotations:
+              description: "Most calls of the experts to their model failed in the last hour: sessions are not analysed."
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeagentcallsfailing"
+              summary: "60% of the calls to the experts' model fail"
+      - eval_time: 8m
+        alertname: StreamscopeDeliveriesFailing
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: StreamscopeDeliveriesFailing
+        exp_alerts:
+          - exp_labels:
+              job: "api"
+              severity: "warning"
+            exp_annotations:
+              description: "120 notifications could not be delivered, or sessions and security events were given up, in an hour. The console names the channel or the destination."
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopedeliveriesfailing"
+              summary: "Notifications or exports do not reach their destination"
+  - name: "burn rates of the availability objective"
+    interval: 1m
+    input_series:
+      # hot fails 2 % of its requests, warm 1 %, cool 0.2 %, calm 0.05 %.
+      - series: "streamscope_proxy_request_outcomes_total{job=\"hot\",instance=\"i\",surface=\"llm\",class=\"2xx\",origin=\"none\",reason=\"ok\"}"
+        values: "0+980x1100"
+      - series: "streamscope_proxy_request_outcomes_total{job=\"hot\",instance=\"i\",surface=\"llm\",class=\"5xx\",origin=\"gateway\",reason=\"internal\"}"
+        values: "0+20x1100"
+      - series: "streamscope_proxy_request_outcomes_total{job=\"warm\",instance=\"i\",surface=\"llm\",class=\"2xx\",origin=\"none\",reason=\"ok\"}"
+        values: "0+990x1100"
+      - series: "streamscope_proxy_request_outcomes_total{job=\"warm\",instance=\"i\",surface=\"llm\",class=\"5xx\",origin=\"gateway\",reason=\"internal\"}"
+        values: "0+10x1100"
+      - series: "streamscope_proxy_request_outcomes_total{job=\"cool\",instance=\"i\",surface=\"llm\",class=\"2xx\",origin=\"none\",reason=\"ok\"}"
+        values: "0+998x1100"
+      - series: "streamscope_proxy_request_outcomes_total{job=\"cool\",instance=\"i\",surface=\"llm\",class=\"5xx\",origin=\"gateway\",reason=\"internal\"}"
+        values: "0+2x1100"
+      - series: "streamscope_proxy_request_outcomes_total{job=\"calm\",instance=\"i\",surface=\"llm\",class=\"2xx\",origin=\"none\",reason=\"ok\"}"
+        values: "0+9995x1100"
+      - series: "streamscope_proxy_request_outcomes_total{job=\"calm\",instance=\"i\",surface=\"llm\",class=\"5xx\",origin=\"gateway\",reason=\"internal\"}"
+        values: "0+5x1100"
+      # quiet fails one request in ten, but has one request every 40 minutes: too few errors to page.
+      - series: "streamscope_proxy_request_outcomes_total{job=\"quiet\",instance=\"i\",surface=\"llm\",class=\"2xx\",origin=\"none\",reason=\"ok\"}"
+        values: "0+0.0225x1100"
+      - series: "streamscope_proxy_request_outcomes_total{job=\"quiet\",instance=\"i\",surface=\"llm\",class=\"5xx\",origin=\"gateway\",reason=\"internal\"}"
+        values: "0+0.0025x1100"
+      # others: what a provider, a client or a policy ends spends no budget.
+      - series: "streamscope_proxy_request_outcomes_total{job=\"others\",instance=\"i\",surface=\"llm\",class=\"2xx\",origin=\"none\",reason=\"ok\"}"
+        values: "0+900x1100"
+      - series: "streamscope_proxy_request_outcomes_total{job=\"others\",instance=\"i\",surface=\"llm\",class=\"5xx\",origin=\"upstream\",reason=\"upstream_error\"}"
+        values: "0+100x1100"
+      - series: "streamscope_proxy_request_outcomes_total{job=\"others\",instance=\"i\",surface=\"llm\",class=\"4xx\",origin=\"gateway\",reason=\"rate_limit\"}"
+        values: "0+100x1100"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: StreamscopeGatewayAvailabilityBurnFast
+        exp_alerts: []
+      - eval_time: 1000m
         alertname: StreamscopeGatewayAvailabilityBurnFast
         exp_alerts:
           - exp_labels:
-              job: "gw-hot"
+              job: "hot"
               severity: "critical"
               slo: "gateway-availability"
             exp_annotations:
-              description: "Over the last 1h and 5m, gw-hot spent its availability error budget at 14.4 times the rate the objective allows (1.961% of requests over the last 1h against a budget of 0.10%)."
+              description: "Over the last 1h and the last 5m, hot itself failed requests at 14.4 times the rate the objective allows (0.1% of the requests). Provider errors and refusals by policy are not counted."
+              panel: "Gateway errors, 1 h"
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayavailabilityburn"
-              summary: "Gateway availability error budget burning at 14.4x the sustainable rate"
-      - eval_time: 80m
-        alertname: StreamscopeGatewayAvailabilityBurnFast
-        exp_alerts: []
-      - eval_time: 65m
+              summary: "The gateway fails 2% of its requests"
+      - eval_time: 1000m
         alertname: StreamscopeGatewayAvailabilityBurnMedium
         exp_alerts:
           - exp_labels:
-              job: "gw-hot"
+              job: "hot"
               severity: "critical"
               slo: "gateway-availability"
             exp_annotations:
-              description: "Over the last 6h and 30m, gw-hot spent its availability error budget at 6 times the rate the objective allows (1.961% of requests over the last 6h against a budget of 0.10%)."
+              description: "Over the last 6h and the last 30m, hot itself failed requests at 6 times the rate the objective allows (0.1% of the requests). Provider errors and refusals by policy are not counted."
+              panel: "Gateway errors, 1 h"
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayavailabilityburn"
-              summary: "Gateway availability error budget burning at 6x the sustainable rate"
+              summary: "The gateway fails 2% of its requests"
           - exp_labels:
-              job: "gw-warm"
+              job: "warm"
               severity: "critical"
               slo: "gateway-availability"
             exp_annotations:
-              description: "Over the last 6h and 30m, gw-warm spent its availability error budget at 6 times the rate the objective allows (0.9901% of requests over the last 6h against a budget of 0.10%)."
+              description: "Over the last 6h and the last 30m, warm itself failed requests at 6 times the rate the objective allows (0.1% of the requests). Provider errors and refusals by policy are not counted."
+              panel: "Gateway errors, 1 h"
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayavailabilityburn"
-              summary: "Gateway availability error budget burning at 6x the sustainable rate"
-      - eval_time: 65m
+              summary: "The gateway fails 1% of its requests"
+      - eval_time: 5m
+        alertname: StreamscopeGatewayAvailabilityBurnMedium
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: StreamscopeGatewayAvailabilityBurnSlow
+        exp_alerts: []
+      - eval_time: 1000m
         alertname: StreamscopeGatewayAvailabilityBurnSlow
         exp_alerts:
           - exp_labels:
-              job: "gw-hot"
+              job: "hot"
               severity: "warning"
               slo: "gateway-availability"
             exp_annotations:
-              description: "Over the last 3d and 6h, gw-hot spent its availability error budget at 1 times the rate the objective allows (1.961% of requests over the last 3d against a budget of 0.10%)."
+              description: "Over the last 3d and the last 6h, hot itself failed requests at 1 times the rate the objective allows (0.1% of the requests). Provider errors and refusals by policy are not counted."
+              panel: "Gateway errors, 1 h"
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayavailabilityburn"
-              summary: "Gateway availability error budget burning at 1x the sustainable rate"
+              summary: "The gateway fails 2% of its requests"
           - exp_labels:
-              job: "gw-warm"
+              job: "warm"
               severity: "warning"
               slo: "gateway-availability"
             exp_annotations:
-              description: "Over the last 3d and 6h, gw-warm spent its availability error budget at 1 times the rate the objective allows (0.9901% of requests over the last 3d against a budget of 0.10%)."
+              description: "Over the last 3d and the last 6h, warm itself failed requests at 1 times the rate the objective allows (0.1% of the requests). Provider errors and refusals by policy are not counted."
+              panel: "Gateway errors, 1 h"
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayavailabilityburn"
-              summary: "Gateway availability error budget burning at 1x the sustainable rate"
-      - eval_time: 65m
-        alertname: StreamscopeGatewayOverheadBurnFast
-        exp_alerts:
+              summary: "The gateway fails 1% of its requests"
           - exp_labels:
-              job: "gw-hot"
-              severity: "critical"
-              slo: "gateway-overhead"
-            exp_annotations:
-              description: "Over the last 1h and 5m, gw-hot spent its overhead error budget at 14.4 times the rate the objective allows (20% of requests over the last 1h against a budget of 1.00%)."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayoverheadburn"
-              summary: "Gateway overhead error budget burning at 14.4x the sustainable rate"
-      - eval_time: 65m
-        alertname: StreamscopeGatewayOverheadBurnMedium
-        exp_alerts:
-          - exp_labels:
-              job: "gw-hot"
-              severity: "critical"
-              slo: "gateway-overhead"
-            exp_annotations:
-              description: "Over the last 6h and 30m, gw-hot spent its overhead error budget at 6 times the rate the objective allows (20% of requests over the last 6h against a budget of 1.00%)."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayoverheadburn"
-              summary: "Gateway overhead error budget burning at 6x the sustainable rate"
-          - exp_labels:
-              job: "gw-warm"
-              severity: "critical"
-              slo: "gateway-overhead"
-            exp_annotations:
-              description: "Over the last 6h and 30m, gw-warm spent its overhead error budget at 6 times the rate the objective allows (7.5% of requests over the last 6h against a budget of 1.00%)."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayoverheadburn"
-              summary: "Gateway overhead error budget burning at 6x the sustainable rate"
-      - eval_time: 65m
-        alertname: StreamscopeGatewayOverheadBurnSlow
-        exp_alerts:
-          - exp_labels:
-              job: "gw-hot"
+              job: "cool"
               severity: "warning"
-              slo: "gateway-overhead"
+              slo: "gateway-availability"
             exp_annotations:
-              description: "Over the last 3d and 6h, gw-hot spent its overhead error budget at 1 times the rate the objective allows (20% of requests over the last 3d against a budget of 1.00%)."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayoverheadburn"
-              summary: "Gateway overhead error budget burning at 1x the sustainable rate"
-          - exp_labels:
-              job: "gw-warm"
-              severity: "warning"
-              slo: "gateway-overhead"
-            exp_annotations:
-              description: "Over the last 3d and 6h, gw-warm spent its overhead error budget at 1 times the rate the objective allows (7.5% of requests over the last 3d against a budget of 1.00%)."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayoverheadburn"
-              summary: "Gateway overhead error budget burning at 1x the sustainable rate"
+              description: "Over the last 3d and the last 6h, cool itself failed requests at 1 times the rate the objective allows (0.1% of the requests). Provider errors and refusals by policy are not counted."
+              panel: "Gateway errors, 1 h"
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayavailabilityburn"
+              summary: "The gateway fails 0.2% of its requests"
   - name: "postgres exporters"
     interval: 1m
     input_series:
       - series: "cnpg_collector_up{job=\"pg\",instance=\"pg-1:9187\"}"
-        values: "0x20"
+        values: "0x120"
       - series: "cnpg_collector_up{job=\"pg\",instance=\"pg-2:9187\"}"
-        values: "1x20"
+        values: "1x120"
       - series: "cnpg_backends_total{job=\"pg\",instance=\"pg-1:9187\",datname=\"streamscope\",state=\"active\"}"
-        values: "70x20"
+        values: "50x120"
       - series: "cnpg_backends_total{job=\"pg\",instance=\"pg-1:9187\",datname=\"streamscope\",state=\"idle\"}"
-        values: "20x20"
+        values: "40x120"
       - series: "cnpg_pg_settings_setting{job=\"pg\",instance=\"pg-1:9187\",name=\"max_connections\"}"
-        values: "100x20"
+        values: "100x120"
       - series: "cnpg_backends_total{job=\"pg\",instance=\"pg-2:9187\",datname=\"streamscope\",state=\"active\"}"
-        values: "30x20"
+        values: "50x120"
       - series: "cnpg_pg_settings_setting{job=\"pg\",instance=\"pg-2:9187\",name=\"max_connections\"}"
-        values: "100x20"
+        values: "100x120"
       - series: "cnpg_pg_replication_lag{job=\"pg\",instance=\"pg-1:9187\"}"
-        values: "60x20"
+        values: "60x120"
       - series: "cnpg_pg_replication_lag{job=\"pg\",instance=\"pg-2:9187\"}"
-        values: "1x20"
+        values: "1x120"
       - series: "cnpg_pg_stat_archiver_failed_count{job=\"pg\",instance=\"pg-1:9187\"}"
-        values: "0x5 1+1x20"
+        values: "0x10 1+1x110"
       - series: "cnpg_pg_stat_archiver_failed_count{job=\"pg\",instance=\"pg-2:9187\"}"
-        values: "3x25"
+        values: "4x120"
       - series: "cnpg_pg_database_xid_age{job=\"pg\",instance=\"pg-1:9187\",datname=\"streamscope\"}"
-        values: "1500000000x90"
+        values: "1200000000x120"
       - series: "cnpg_pg_database_xid_age{job=\"pg\",instance=\"pg-2:9187\",datname=\"streamscope\"}"
-        values: "200000000x90"
+        values: "200000000x120"
       - series: "pg_up{job=\"pgx\",instance=\"db:9187\"}"
-        values: "0x20"
+        values: "0x120"
       - series: "pg_up{job=\"pgx\",instance=\"db2:9187\"}"
-        values: "1x20"
+        values: "1x120"
       - series: "pg_stat_activity_count{job=\"pgx\",instance=\"db2:9187\",datname=\"streamscope\",state=\"active\"}"
-        values: "90x20"
+        values: "85x120"
       - series: "pg_settings_max_connections{job=\"pgx\",instance=\"db2:9187\"}"
-        values: "100x20"
-      - series: "pg_stat_database_deadlocks{job=\"pgx\",instance=\"db2:9187\",datname=\"streamscope\"}"
-        values: "0x5 1x20"
+        values: "100x120"
+      - series: "pg_stat_activity_count{job=\"pgx\",instance=\"db:9187\",datname=\"streamscope\",state=\"active\"}"
+        values: "20x120"
+      - series: "pg_settings_max_connections{job=\"pgx\",instance=\"db:9187\"}"
+        values: "100x120"
     alert_rule_test:
-      - eval_time: 5m
+      - eval_time: 1m
+        alertname: StreamscopeCnpgInstanceDown
+        exp_alerts: []
+      - eval_time: 15m
         alertname: StreamscopeCnpgInstanceDown
         exp_alerts:
           - exp_labels:
@@ -773,6 +875,9 @@ tests:
               description: "CloudNativePG's exporter cannot reach its PostgreSQL instance. Requires CloudNativePG's metrics exporter, scraped through its PodMonitor."
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#postgresql-alerts"
               summary: "PostgreSQL instance pg-1:9187 is down"
+      - eval_time: 5m
+        alertname: StreamscopeCnpgConnectionsNearMax
+        exp_alerts: []
       - eval_time: 15m
         alertname: StreamscopeCnpgConnectionsNearMax
         exp_alerts:
@@ -784,7 +889,10 @@ tests:
               description: "Connections are near max_connections; new ones will be refused. Requires CloudNativePG's metrics exporter, scraped through its PodMonitor."
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#postgresql-alerts"
               summary: "PostgreSQL pg-1:9187 uses 90% of max_connections"
-      - eval_time: 10m
+      - eval_time: 3m
+        alertname: StreamscopeCnpgReplicationLag
+        exp_alerts: []
+      - eval_time: 15m
         alertname: StreamscopeCnpgReplicationLag
         exp_alerts:
           - exp_labels:
@@ -795,7 +903,10 @@ tests:
               description: "A standby replays the primary's WAL more than 30 seconds late; a failover now would lose recent writes. Requires CloudNativePG's metrics exporter, scraped through its PodMonitor."
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#postgresql-alerts"
               summary: "Replica pg-1:9187 is 1m 0s behind"
-      - eval_time: 15m
+      - eval_time: 8m
+        alertname: StreamscopeCnpgArchivingFailing
+        exp_alerts: []
+      - eval_time: 20m
         alertname: StreamscopeCnpgArchivingFailing
         exp_alerts:
           - exp_labels:
@@ -809,7 +920,7 @@ tests:
       - eval_time: 30m
         alertname: StreamscopeCnpgXidAgeHigh
         exp_alerts: []
-      - eval_time: 80m
+      - eval_time: 90m
         alertname: StreamscopeCnpgXidAgeHigh
         exp_alerts:
           - exp_labels:
@@ -819,8 +930,11 @@ tests:
             exp_annotations:
               description: "A database approaches transaction ID wraparound: vacuum is not freezing. Requires CloudNativePG's metrics exporter, scraped through its PodMonitor."
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#postgresql-alerts"
-              summary: "Transaction ID age 1.5G on pg-1:9187"
-      - eval_time: 5m
+              summary: "Transaction ID age 1.2G on pg-1:9187"
+      - eval_time: 1m
+        alertname: StreamscopePostgresDown
+        exp_alerts: []
+      - eval_time: 15m
         alertname: StreamscopePostgresDown
         exp_alerts:
           - exp_labels:
@@ -831,6 +945,9 @@ tests:
               description: "postgres_exporter cannot connect to the database. Requires the Prometheus community postgres_exporter, scraped beside the services."
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#postgresql-alerts"
               summary: "PostgreSQL behind db:9187 is unreachable"
+      - eval_time: 5m
+        alertname: StreamscopePostgresConnectionsNearMax
+        exp_alerts: []
       - eval_time: 15m
         alertname: StreamscopePostgresConnectionsNearMax
         exp_alerts:
@@ -841,217 +958,4 @@ tests:
             exp_annotations:
               description: "Connections are near max_connections; new ones will be refused. Requires the Prometheus community postgres_exporter, scraped beside the services."
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#postgresql-alerts"
-              summary: "PostgreSQL db2:9187 uses 90% of max_connections"
-      - eval_time: 15m
-        alertname: StreamscopePostgresDeadlocks
-        exp_alerts:
-          - exp_labels:
-              instance: "db2:9187"
-              job: "pgx"
-              severity: "warning"
-            exp_annotations:
-              description: "1 deadlocks in 15 minutes; each aborted a transaction. Requires the Prometheus community postgres_exporter, scraped beside the services."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#postgresql-alerts"
-              summary: "Deadlocks on PostgreSQL db2:9187"
-  - name: "configuration and control-plane work"
-    interval: 1m
-    input_series:
-      - series: "streamscope_proxy_config_refused_bodies_total{job=\"gw\",instance=\"gw-1:9464\"}"
-        values: "0x10 1x70"
-      - series: "streamscope_proxy_config_refused_bodies_total{job=\"gw\",instance=\"gw-2:9464\"}"
-        values: "0x80"
-      - series: "streamscope_proxy_config_restart_pending{job=\"gw\",instance=\"gw-1:9464\"}"
-        values: "1x80"
-      - series: "streamscope_proxy_config_restart_pending{job=\"gw\",instance=\"gw-2:9464\"}"
-        values: "0x80"
-      - series: "streamscope_admin_auth_attempts_total{job=\"api\",instance=\"api-1:9464\",method=\"console_password\",result=\"refused\"}"
-        values: "0+120x70"
-      - series: "streamscope_admin_auth_attempts_total{job=\"api\",instance=\"api-1:9464\",method=\"console_password\",result=\"ok\"}"
-        values: "0+600x70"
-      - series: "streamscope_admin_auth_attempts_total{job=\"api-b\",instance=\"b-1:9464\",method=\"console_password\",result=\"rate_limited\"}"
-        values: "0+30x70"
-      - series: "streamscope_admin_auth_attempts_total{job=\"api\",instance=\"api-1:9464\",method=\"oidc\",result=\"error\"}"
-        values: "0x5 1+1x60"
-      - series: "streamscope_admin_auth_attempts_total{job=\"api\",instance=\"api-1:9464\",method=\"console_password\",result=\"error\"}"
-        values: "2x70"
-      - series: "streamscope_admin_worker_interval_seconds{job=\"api\",instance=\"api-1:9464\",lock=\"agent\"}"
-        values: "3600x70"
-      - series: "streamscope_admin_worker_interval_seconds{job=\"api-b\",instance=\"b-1:9464\",lock=\"agent\"}"
-        values: "3600x70"
-      - series: "streamscope_admin_worker_interval_seconds{job=\"api-c\",instance=\"c-1:9464\",lock=\"agent\"}"
-        values: "86400x70"
-      - series: "streamscope_admin_agent_calls_total{job=\"api\",instance=\"api-1:9464\",result=\"failed\"}"
-        values: "0+10x70"
-      - series: "streamscope_admin_agent_calls_total{job=\"api\",instance=\"api-1:9464\",result=\"ok\"}"
-        values: "0+2x70"
-      - series: "streamscope_admin_agent_calls_total{job=\"api-b\",instance=\"b-1:9464\",result=\"failed\"}"
-        values: "0+1x70"
-      - series: "streamscope_admin_agent_calls_total{job=\"api-b\",instance=\"b-1:9464\",result=\"ok\"}"
-        values: "0+10x70"
-      - series: "streamscope_admin_export_deliveries_total{job=\"api\",instance=\"api-1:9464\",result=\"given_up\"}"
-        values: "0x10 0+1x30"
-      - series: "streamscope_admin_export_deliveries_total{job=\"api-b\",instance=\"b-1:9464\",result=\"retried\"}"
-        values: "0+1x40"
-      - series: "streamscope_admin_notifications_dispatched_total{job=\"api\",instance=\"api-1:9464\",result=\"failed\"}"
-        values: "0x10 1+1x60"
-      - series: "streamscope_admin_notifications_dispatched_total{job=\"api-b\",instance=\"b-1:9464\",result=\"failed\"}"
-        values: "0x70"
-      - series: "streamscope_admin_notifications_dispatched_total{job=\"api-b\",instance=\"b-1:9464\",result=\"delivered\"}"
-        values: "0+5x70"
-    alert_rule_test:
-      - eval_time: 5m
-        alertname: StreamscopeConfigRefused
-        exp_alerts: []
-      - eval_time: 15m
-        alertname: StreamscopeConfigRefused
-        exp_alerts:
-          - exp_labels:
-              instance: "gw-1:9464"
-              job: "gw"
-              severity: "warning"
-            exp_annotations:
-              description: "1 configuration bodies from the control plane did not parse on this gateway in 15 minutes: the configuration they carry is not applied here."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeconfigrefused"
-              summary: "Gateway gw-1:9464 refused configuration it could not read"
-      - eval_time: 30m
-        alertname: StreamscopeConfigRestartPending
-        exp_alerts: []
-      - eval_time: 65m
-        alertname: StreamscopeConfigRestartPending
-        exp_alerts:
-          - exp_labels:
-              instance: "gw-1:9464"
-              job: "gw"
-              severity: "warning"
-            exp_annotations:
-              description: "Central settings changed since this gateway started take effect only when it restarts."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeconfigrestartpending"
-              summary: "Gateway gw-1:9464 has settings waiting for a restart"
-      - eval_time: 20m
-        alertname: StreamscopeSignInFailuresHigh
-        exp_alerts:
-          - exp_labels:
-              job: "api"
-              severity: "warning"
-            exp_annotations:
-              description: "More than one sign-in attempt a second has been refused or rate-limited for 10 minutes: a credential-guessing run, or a client retrying a revoked credential."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopesigninfailureshigh"
-              summary: "2 refused sign-in attempts per second"
-      - eval_time: 3m
-        alertname: StreamscopeSignInErrors
-        exp_alerts: []
-      - eval_time: 20m
-        alertname: StreamscopeSignInErrors
-        exp_alerts:
-          - exp_labels:
-              job: "api"
-              method: "oidc"
-              severity: "warning"
-            exp_annotations:
-              description: "10 sign-in attempts in 10 minutes failed because the server could not check them: the database or the identity provider did not answer."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopesigninerrors"
-              summary: "Sign-in (oidc) could not be checked"
-      - eval_time: 40m
-        alertname: StreamscopeAgentCallsFailing
-        exp_alerts:
-          - exp_labels:
-              job: "api"
-              severity: "warning"
-            exp_annotations:
-              description: "Most of the agent's calls to the LLM of the experts failed or found the model unavailable in the last hour; sessions are not being analysed."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeagentcallsfailing"
-              summary: "83.33% of the calls to the LLM of the experts fail"
-      - eval_time: 5m
-        alertname: StreamscopeNotificationsFailing
-        exp_alerts: []
-      - eval_time: 20m
-        alertname: StreamscopeNotificationsFailing
-        exp_alerts:
-          - exp_labels:
-              job: "api"
-              severity: "warning"
-            exp_annotations:
-              description: "10 notifications could not be delivered to their channel in 30 minutes."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopenotificationsfailing"
-              summary: "Notifications failed to reach their channel"
-      - eval_time: 5m
-        alertname: StreamscopeSessionExportsGivenUp
-        exp_alerts: []
-      - eval_time: 20m
-        alertname: StreamscopeSessionExportsGivenUp
-        exp_alerts:
-          - exp_labels:
-              job: "api"
-              severity: "warning"
-            exp_annotations:
-              description: "9 sessions or security events were given up in an hour: their destination failed for 24 hours or refuses them."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopesessionexportsgivenup"
-              summary: "Sessions could not be sent to an organisation's destination"
-  - name: "dispatch wait"
-    interval: 1m
-    input_series:
-      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"gw\",instance=\"gw-1:9464\",outcome=\"dispatched\",le=\"1\"}"
-        values: "0+2x40"
-      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"gw\",instance=\"gw-1:9464\",outcome=\"dispatched\",le=\"10\"}"
-        values: "0+8x40"
-      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"gw\",instance=\"gw-1:9464\",outcome=\"dispatched\",le=\"30\"}"
-        values: "0+8x40"
-      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"gw\",instance=\"gw-1:9464\",outcome=\"dispatched\",le=\"60\"}"
-        values: "0+10x40"
-      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"gw\",instance=\"gw-1:9464\",outcome=\"dispatched\",le=\"+Inf\"}"
-        values: "0+10x40"
-      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"gw\",instance=\"gw-2:9464\",outcome=\"dispatched\",le=\"1\"}"
-        values: "0+10x40"
-      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"gw\",instance=\"gw-2:9464\",outcome=\"dispatched\",le=\"10\"}"
-        values: "0+10x40"
-      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"gw\",instance=\"gw-2:9464\",outcome=\"dispatched\",le=\"30\"}"
-        values: "0+10x40"
-      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"gw\",instance=\"gw-2:9464\",outcome=\"dispatched\",le=\"60\"}"
-        values: "0+10x40"
-      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"gw\",instance=\"gw-2:9464\",outcome=\"dispatched\",le=\"+Inf\"}"
-        values: "0+10x40"
-      - series: "streamscope_proxy_dispatch_wait_seconds_bucket{job=\"gw\",instance=\"gw-2:9464\",outcome=\"refused\",le=\"+Inf\"}"
-        values: "0+10x40"
-    alert_rule_test:
-      - eval_time: 10m
-        alertname: StreamscopeDispatchWaitHigh
-        exp_alerts: []
-      - eval_time: 30m
-        alertname: StreamscopeDispatchWaitHigh
-        exp_alerts:
-          - exp_labels:
-              instance: "gw-1:9464"
-              job: "gw"
-              severity: "warning"
-            exp_annotations:
-              description: "The slowest 5 % of the requests the dispatch gate sent upstream waited more than 30 seconds for a free slot, for 15 minutes: the capacity in front of the models is the bottleneck."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopedispatchwaithigh"
-              summary: "Requests on gw-1:9464 wait 52.5s for capacity (p95)"
-  - name: "guardrail checks"
-    interval: 1m
-    input_series:
-      - series: "streamscope_proxy_guardrail_scan_seconds_count{job=\"gw\",instance=\"gw-1:9464\",outcome=\"read\"}"
-        values: "0+8x40"
-      - series: "streamscope_proxy_guardrail_scan_seconds_count{job=\"gw\",instance=\"gw-1:9464\",outcome=\"unread\"}"
-        values: "0+2x40"
-      - series: "streamscope_proxy_guardrail_scan_seconds_count{job=\"gw\",instance=\"gw-2:9464\",outcome=\"read\"}"
-        values: "0+19x40"
-      - series: "streamscope_proxy_guardrail_scan_seconds_count{job=\"gw\",instance=\"gw-2:9464\",outcome=\"unread\"}"
-        values: "0+1x40"
-      - series: "streamscope_proxy_guardrail_scan_seconds_count{job=\"gw\",instance=\"gw-3:9464\",outcome=\"read\"}"
-        values: "0+10x40"
-    alert_rule_test:
-      - eval_time: 5m
-        alertname: StreamscopeGuardrailScansUnread
-        exp_alerts: []
-      - eval_time: 30m
-        alertname: StreamscopeGuardrailScansUnread
-        exp_alerts:
-          - exp_labels:
-              instance: "gw-1:9464"
-              job: "gw"
-              severity: "warning"
-            exp_annotations:
-              description: "The prompt-injection classifier fails or does not answer in time: messages go to the model unchecked, or are withheld where a guardrail profile says so."
-              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeguardrailscansunread"
-              summary: "20% of guardrail checks on gw-1:9464 not completed"
+              summary: "PostgreSQL db2:9187 uses 85% of max_connections"

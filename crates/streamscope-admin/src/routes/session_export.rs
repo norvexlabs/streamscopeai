@@ -207,7 +207,7 @@ async fn export_portal(
 
 /// The refusal of a full replica.
 fn busy() -> ApiError {
-    ApiError::service_unavailable("as many session exports as this server builds at once are under way; retry shortly")
+    ApiError::service_unavailable("too many session exports are running now: try again in a moment")
         .code(ApiErrorCode::SessionExportBusy)
 }
 
@@ -215,12 +215,12 @@ fn busy() -> ApiError {
 /// named only where one can help: `metadata` carries no content.
 fn too_large(level: ExportLevel, max_bytes: usize) -> ApiError {
     let mut msg = format!(
-        "the session's export at the {} level is over the {} MiB limit, its linked sessions included",
+        "the export of this session and its linked sessions, at the {} level, is larger than the limit of {} MiB",
         level.as_str(),
         max_bytes / (1024 * 1024)
     );
     if level != ExportLevel::Metadata {
-        msg.push_str("; the metadata level, which carries no content, may fit");
+        msg.push_str("; the metadata level, which has no content, may fit");
     }
     ApiError::payload_too_large(msg).code(ApiErrorCode::SessionExportTooLarge)
 }

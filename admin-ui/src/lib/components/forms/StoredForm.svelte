@@ -5,6 +5,7 @@
   import type { Snippet } from 'svelte';
   import Callout from '#lib/components/Callout.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   interface Props {
     loading: boolean;
@@ -19,14 +20,14 @@
 {#if loading}
   <Skeleton variant="card" count={1} />
 {:else if error}
-  <Callout severity="error" title="Could not read the stored settings">
+  <Callout severity="error" title={m.form_stored_unread()}>
     {error}
     {#snippet action()}
       <button
         type="button"
         onclick={onretry}
         class="px-3 py-1.5 border border-(--border) rounded-lg text-xs text-(--text-secondary) hover:text-(--text-primary) transition-colors"
-      >Try again</button>
+      >{m.common_retry()}</button>
     {/snippet}
   </Callout>
 {:else}

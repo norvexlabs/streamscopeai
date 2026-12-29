@@ -8,6 +8,8 @@
   // test: an address that does not answer, or a credential the provider
   // refuses, sends the operator back to Connection with the reason, and
   // "Create anyway" is the deliberate override.
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode, isOverridableUpstreamError } from '#lib/api-helpers.js';
   import { providerSeeds } from '#lib/provider-seeds.js';
@@ -51,9 +53,9 @@
   const STEPS = ['provider', 'connection', 'discovery'] as const;
   type Step = (typeof STEPS)[number];
   const STEP_TITLE: Record<Step, string> = {
-    provider: 'Provider',
-    connection: 'Connection',
-    discovery: 'Discovery',
+    provider: m.common_provider(),
+    connection: m.llm_wizard_step_connection(),
+    discovery: m.llm_wizard_step_discovery(),
   };
 
   let step = $state<Step>('provider');
@@ -177,7 +179,7 @@
     });
     creating = false;
     if (err || !data) {
-      error = extractError(err, 'Failed to create the server');
+      error = extractError(err, m.llm_wizard_create_failed());
       errorCode = extractErrorCode(err);
       // A check the upstream failed — nothing answered, or it refused the key
       // — is a Connection problem. Show it there, beside the two fields that
@@ -189,7 +191,7 @@
   }
 </script>
 
-<Modal {open} title="Add server" {onclose} maxWidth="max-w-xl">
+<Modal {open} title={m.llm_wizard_title()} {onclose} maxWidth="max-w-xl">
   <ol class="flex items-center gap-2 mb-5 text-xs">
     {#each STEPS as s, i (s)}
       <li class="flex items-center gap-2">
@@ -213,10 +215,10 @@
     <Skeleton height="3.5rem" />
   {:else if step === 'provider'}
     <div class="space-y-4">
-      <FormField label="Name" for="wiz-name" help="How this server is named across the console — not the model names it serves.">
-        <TextInput id="wiz-name" bind:value={form.name} placeholder="e.g. vllm-prod" />
+      <FormField label={m.common_name()} for="wiz-name" help={m.llm_wizard_name_help()}>
+        <TextInput id="wiz-name" bind:value={form.name} placeholder={m.llm_wizard_name_placeholder()} />
       </FormField>
-      <FormField label="Provider" for="wiz-provider">
+      <FormField label={m.common_provider()} for="wiz-provider">
         <SelectInput id="wiz-provider" value={form.provider} onchange={(e) => pickProvider((e.currentTarget as HTMLSelectElement).value)}>
           {#each PROVIDER_DEFAULTS as p (p.value)}<option value={p.value}>{p.label}</option>{/each}
         </SelectInput>
@@ -224,15 +226,15 @@
       <div class="flex items-start gap-2 px-3 py-2 rounded-lg border border-(--border) bg-(--bg-primary)/50 text-xs text-(--text-secondary)">
         <ProviderIcon name={form.provider} size="lg" className="mt-0.5 shrink-0" />
         <span>
-          {providerLabel} speaks <span class="text-(--text-primary)">{formatLabel}</span>.
+          <RichText text={m.llm_wizard_speaks({ provider: providerLabel, protocol: formatLabel })} strongClass="font-normal text-(--text-primary)" />
           {#if seed.url}
-            The next step starts from <span class="font-mono text-(--text-primary)">{seed.url}</span>.
+            <RichText text={m.llm_wizard_starts_from({ url: seed.url })} codeClass="font-mono text-(--text-primary)" />
           {:else}
-            It has no standard address, so the next step asks for one.
+            {m.llm_wizard_no_address()}
           {/if}
         </span>
       </div>
-      <FormField label="Authentication">
+      <FormField label={m.llm_wizard_authentication()}>
         <div class="flex items-center gap-1">
           <button
             type="button"
@@ -240,19 +242,18 @@
             class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {authMode === 'managed'
               ? 'bg-(--accent) text-(--accent-fg) border border-(--accent)'
               : 'bg-(--bg-primary) text-(--text-secondary) border border-(--border) hover:text-(--text-primary)'}"
-          >API key (managed)</button>
+          >{m.llm_wizard_auth_managed()}</button>
           <button
             type="button"
             onclick={() => { authMode = 'byok'; form.api_key = ''; }}
             class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {authMode === 'byok'
               ? 'bg-(--warning) text-(--warning-fg) border border-(--warning)'
               : 'bg-(--bg-primary) text-(--text-secondary) border border-(--border) hover:text-(--text-primary)'}"
-          >BYOK pass-through</button>
+          >{m.llm_wizard_auth_byok()}</button>
         </div>
         {#if byok}
           <p class="mt-1.5 text-xs text-(--text-secondary)">
-            Keyless pass-through — the client forwards its own credential; unconfigured models pass through to
-            the upstream URL. Creates an empty pass-through provider, and nothing is discovered.
+            {m.llm_wizard_byok_help()}
           </p>
         {/if}
       </FormField>
@@ -260,48 +261,48 @@
   {:else if step === 'connection'}
     <div class="space-y-4">
       <FormField
-        label="First endpoint"
+        label={m.llm_wizard_first_endpoint()}
         for="wiz-url"
-        help="Where this server answers. It becomes the server's first endpoint — add replicas of the same engine on the server's Endpoints tab afterwards."
+        help={m.llm_wizard_first_endpoint_help()}
       >
         <TextInput
           id="wiz-url"
           bind:value={form.upstream_url}
-          placeholder={needsUrl ? 'e.g. http://vllm:8000' : seed.url}
+          placeholder={needsUrl ? m.llm_wizard_url_placeholder() : seed.url}
           mono
         />
       </FormField>
       {#if !byok}
-        <FormField label={isEntra ? 'Entra credential' : 'API key'} for="wiz-key">
+        <FormField label={isEntra ? m.llm_wizard_entra_credential() : m.common_api_key()} for="wiz-key">
           <TextInput
             id="wiz-key"
             bind:value={form.api_key}
             type="password"
-            placeholder={isEntra ? '{"tenant_id":"…","client_id":"…","client_secret":"…"}' : 'Provider API key'}
+            placeholder={isEntra ? '{"tenant_id":"…","client_id":"…","client_secret":"…"}' : m.llm_wizard_key_placeholder()}
           />
         </FormField>
       {:else}
         <div class="flex items-center gap-2 text-xs text-(--text-secondary)">
-          <ByokBadge title="BYOK pass-through — keyless upstream; the client forwards its own credential." />
-          No credential is stored — each client forwards its own.
+          <ByokBadge title={m.llm_wizard_byok_badge()} />
+          {m.llm_wizard_no_credential()}
         </div>
       {/if}
-      <FormField label="Transport" for="wiz-transport">
+      <FormField label={m.common_transport()} for="wiz-transport">
         <SelectInput id="wiz-transport" value={form.transport} onchange={(e) => pickTransport((e.currentTarget as HTMLSelectElement).value)}>
           {#each UPSTREAM_TRANSPORTS as t (t.value)}<option value={t.value} disabled={!byok && transportPassThroughOnly(t.value)}>{t.label}</option>{/each}
         </SelectInput>
         <TransportHelp transport={form.transport} />
       </FormField>
-      <FormField label="Upstream protocol" for="wiz-format" help={form.upstream_api_format === DECISION_FORMAT ? 'It answers questions about a text with probabilities. Clients call it at /v1/systemone; no chat request reaches it.' : 'The wire this server speaks natively. The gateway translates every client protocol onto it.'}>
+      <FormField label={m.llm_wizard_protocol()} for="wiz-format" help={form.upstream_api_format === DECISION_FORMAT ? m.llm_wizard_protocol_decision_help() : m.llm_wizard_protocol_help()}>
         <SelectInput id="wiz-format" bind:value={form.upstream_api_format}>
           {#each UPSTREAM_FORMATS as f (f.value)}<option value={f.value}>{f.label}</option>{/each}
         </SelectInput>
       </FormField>
       {#if !ownsUrl && form.upstream_api_format !== DECISION_FORMAT}
         <FormField
-          label="Chat endpoint path"
+          label={m.llm_wizard_chat_path()}
           for="wiz-path"
-          help="Appended to the URL for OpenAI-compatible chat requests. Blank uses the provider default (usually /v1/chat/completions)."
+          help={m.llm_wizard_chat_path_help()}
         >
           <TextInput id="wiz-path" bind:value={form.chat_endpoint_path} placeholder="/v1/chat/completions" mono />
         </FormField>
@@ -310,28 +311,25 @@
   {:else}
     <div class="space-y-4">
       {#if byok}
-        <Callout severity="info" title="A pass-through discovers nothing">
-          A keyless server has no credential to ask with, so its models are not discovered. Add the models
-          you want routed by name, or let unconfigured ones pass through.
+        <Callout severity="info" title={m.llm_wizard_byok_no_discovery()}>
+          {m.llm_wizard_byok_no_discovery_text()}
         </Callout>
       {:else if !discoverable}
-        <Callout severity="info" title="This upstream publishes no model list">
+        <Callout severity="info" title={m.llm_wizard_no_list()}>
           {#if !providerPublishesModelList(form.provider)}
-            {providerLabel} serves no model list the gateway can read, so there is nothing to discover.
+            {m.llm_wizard_no_list_provider({ provider: providerLabel })}
           {:else}
-            A {UPSTREAM_TRANSPORTS.find((t) => t.value === form.transport)?.label ?? form.transport} endpoint
-            serves no model list the gateway can read, so there is nothing to discover.
+            {m.llm_wizard_no_list_transport({ transport: UPSTREAM_TRANSPORTS.find((t) => t.value === form.transport)?.label ?? form.transport })}
           {/if}
-          Add its models by name once the server exists.
+          {m.llm_wizard_add_by_name()}
         </Callout>
       {:else}
         <label class="flex items-start gap-2.5 cursor-pointer">
           <input type="checkbox" bind:checked={autoSync} class="mt-0.5 accent-(--accent)" />
           <span class="text-sm text-(--text-primary)">
-            Discover and mirror this server's models
+            {m.llm_wizard_discover()}
             <span class="block text-xs text-(--text-secondary)">
-              Reads the model list now and keeps a same-named mirror downstream in sync. Turn off for a manual
-              server — no discovery, and you build the downstream yourself.
+              {m.llm_wizard_discover_help()}
             </span>
           </span>
         </label>
@@ -344,11 +342,11 @@
             <dd class="text-(--text-primary) break-all {mono ? 'font-mono text-xs' : ''}">{value}</dd>
           </div>
         {/snippet}
-        {@render row('Name', form.name.trim() || '--', false)}
-        {@render row('Provider', `${providerLabel} · ${formatLabel}`, false)}
-        {@render row('First endpoint', form.upstream_url.trim() || seed.url || '--', true)}
-        {@render row('Transport', UPSTREAM_TRANSPORTS.find((t) => t.value === form.transport)?.label ?? form.transport, false)}
-        {@render row('Authentication', byok ? 'BYOK pass-through (keyless)' : form.api_key ? 'API key (managed)' : 'API key (managed) — none given', false)}
+        {@render row(m.common_name(), form.name.trim() || '--', false)}
+        {@render row(m.common_provider(), `${providerLabel} · ${formatLabel}`, false)}
+        {@render row(m.llm_wizard_first_endpoint(), form.upstream_url.trim() || seed.url || '--', true)}
+        {@render row(m.common_transport(), UPSTREAM_TRANSPORTS.find((t) => t.value === form.transport)?.label ?? form.transport, false)}
+        {@render row(m.llm_wizard_authentication(), byok ? m.llm_wizard_auth_byok_keyless() : form.api_key ? m.llm_wizard_auth_managed() : m.llm_wizard_auth_managed_none(), false)}
       </dl>
     </div>
   {/if}
@@ -358,7 +356,7 @@
       <UpstreamWriteError
         message={error}
         code={errorCode}
-        retryLabel="Create anyway"
+        retryLabel={m.llm_wizard_create_anyway()}
         busy={creating}
         onretry={() => create({ force: true })}
       />
@@ -372,7 +370,7 @@
       <button
         onclick={stepIndex === 0 ? onclose : back}
         class="px-4 py-2 text-sm text-(--text-secondary) hover:text-(--text-primary) transition-colors"
-      >{stepIndex === 0 ? 'Cancel' : 'Back'}</button>
+      >{stepIndex === 0 ? m.common_cancel() : m.llm_wizard_back()}</button>
       {#if step === 'discovery'}
         <button
           onclick={() => create()}
@@ -381,7 +379,7 @@
           class="btn-primary inline-flex items-center gap-2"
         >
           {#if creating}<Spinner />{/if}
-          Create server
+          {m.llm_wizard_create()}
         </button>
       {:else}
         <button
@@ -389,7 +387,7 @@
           disabled={!canAdvance}
           data-testid="wizard-next"
           class="btn-primary"
-        >Continue</button>
+        >{m.llm_wizard_continue()}</button>
       {/if}
     </div>
   {/snippet}

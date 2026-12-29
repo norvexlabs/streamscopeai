@@ -4,6 +4,9 @@
   // same table the proxy applies); each row's result and the sample request
   // come from the gateway's preview action. Nothing here decides what a
   // parameter becomes — the badges show the preview's answer.
+  import Skeleton from '#lib/components/Skeleton.svelte';
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import { onMount } from 'svelte';
   import { adminApi } from '#lib/api-client.js';
@@ -35,29 +38,29 @@
   let { modelId, preset, vllm = false, onsaved, oncancel }: Props = $props();
 
   const KNOB_LABELS: Record<Knob, string> = {
-    reasoning: 'Reasoning',
-    reasoning_display: 'Reasoning display',
-    temperature: 'Temperature',
-    top_p: 'Top-P',
-    top_k: 'Top-K',
-    min_p: 'Min-P',
-    frequency_penalty: 'Frequency penalty',
-    presence_penalty: 'Presence penalty',
-    max_output: 'Max output',
-    seed: 'Seed',
-    verbosity: 'Verbosity',
-    service_tier: 'Service tier',
+    reasoning: m.llm_preset_knob_reasoning(),
+    reasoning_display: m.llm_preset_knob_reasoning_display(),
+    temperature: m.llm_preset_knob_temperature(),
+    top_p: m.llm_preset_knob_top_p(),
+    top_k: m.llm_preset_knob_top_k(),
+    min_p: m.llm_preset_knob_min_p(),
+    frequency_penalty: m.llm_preset_knob_frequency_penalty(),
+    presence_penalty: m.llm_preset_knob_presence_penalty(),
+    max_output: m.llm_preset_knob_max_output(),
+    seed: m.llm_preset_knob_seed(),
+    verbosity: m.llm_preset_knob_verbosity(),
+    service_tier: m.llm_preset_knob_service_tier(),
   };
   const OUTCOME: Record<Outcome, { label: string; color: TagColor }> = {
-    enforced: { label: 'Enforced', color: 'blue' },
-    removed: { label: 'Removed', color: 'amber' },
-    default: { label: 'Default', color: 'teal' },
-    user: { label: "User's", color: 'neutral' },
+    enforced: { label: m.llm_preset_outcome_enforced(), color: 'blue' },
+    removed: { label: m.llm_preset_outcome_removed(), color: 'amber' },
+    default: { label: m.common_default(), color: 'teal' },
+    user: { label: m.llm_preset_outcome_user(), color: 'neutral' },
   };
   const POSTURES: { value: Posture; title: string; text: string }[] = [
-    { value: 'enforced', title: 'All parameters enforced', text: 'The upstream receives only what this preset states. Every other tuning parameter the client sends is removed.' },
-    { value: 'listed', title: 'Let users set some', text: 'Tick the parameters the client may set. A value you give becomes a default the client can change.' },
-    { value: 'all', title: 'Users set everything', text: 'The client may set every parameter, now and future ones. Values you give are defaults.' },
+    { value: 'enforced', title: m.llm_preset_posture_enforced(), text: m.llm_preset_posture_enforced_text() },
+    { value: 'listed', title: m.llm_preset_posture_listed(), text: m.llm_preset_posture_listed_text() },
+    { value: 'all', title: m.llm_preset_posture_all(), text: m.llm_preset_posture_all_text() },
   ];
 
   let parameters = $state<PresetParameters | null>(null);
@@ -84,7 +87,7 @@
       params: { path: { model_id: modelId } },
     });
     if (err || !data) {
-      loadError = extractError(err, 'Failed to load the model’s parameters');
+      loadError = extractError(err, m.llm_preset_load_failed());
       return;
     }
     parameters = data;
@@ -101,10 +104,10 @@
     if (t) {
       try {
         const parsed: unknown = JSON.parse(t);
-        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { error: 'Advanced must be a JSON object.' };
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { error: m.llm_preset_advanced_not_object() };
         extras = parsed as Record<string, unknown>;
       } catch {
-        return { error: 'Advanced must be valid JSON.' };
+        return { error: m.llm_preset_advanced_not_json() };
       }
     }
     return settingsFromDraft(rows, values, extras);
@@ -119,7 +122,7 @@
     // A list with nothing ticked is not a preset yet: wait for the first tick
     // rather than ask the gateway to refuse it.
     if (posture === 'listed' && allowed.length === 0) {
-      previewError = 'Tick at least one parameter the client may set.';
+      previewError = m.llm_preset_tick_one();
       return;
     }
     const draft = draftSettings();
@@ -134,7 +137,7 @@
     });
     if (gen !== previewGen) return;
     if (err || !data) {
-      previewError = extractError(err, 'Preview failed');
+      previewError = extractError(err, m.llm_preset_preview_failed());
       return;
     }
     previewError = '';
@@ -171,7 +174,7 @@
         });
     saving = false;
     if (err) {
-      error = extractError(err, 'Failed to save the preset');
+      error = extractError(err, m.llm_preset_save_failed());
       return;
     }
     onsaved();
@@ -184,8 +187,8 @@
   };
   const developerNote = $derived(
     preview?.reasoning_control === 'client'
-      ? 'OpenCode and Pi show their reasoning choice, and it reaches the model.'
-      : 'OpenCode and Pi show no reasoning choice: this preset decides it. Other clients’ own setting is replaced, and the audit shows it.',
+      ? m.llm_preset_dev_client()
+      : m.llm_preset_dev_preset(),
   );
 </script>
 
@@ -193,24 +196,22 @@
   {#if loadError}
     <FormError message={loadError} />
   {:else if !parameters}
-    <p class="text-sm text-(--text-secondary)">Loading parameters…</p>
+    <Skeleton />
   {:else}
     <div class="flex flex-wrap items-end gap-3">
-      <FormField label="Name" for="preset-name" class="flex-1 min-w-60">
-        <TextInput id="preset-name" bind:value={name} placeholder="e.g. think" />
+      <FormField label={m.common_name()} for="preset-name" class="flex-1 min-w-60">
+        <TextInput id="preset-name" bind:value={name} placeholder={m.llm_preset_name_placeholder()} />
       </FormField>
       <div class="pb-2"><TagBadge color="neutral">{parameters.protocol}</TagBadge></div>
     </div>
     {#if vllm}
       <p class="text-[11px] text-(--text-secondary)">
-        vLLM fills a parameter the request leaves out from the model's own <code>generation_config.json</code>
-        unless the server was started with <code>--generation-config vllm</code>. A removed parameter therefore
-        takes the model creator's value.
+        <RichText text={m.llm_preset_vllm_note()} />
       </p>
     {/if}
 
     <fieldset class="space-y-2">
-      <legend class="text-xs font-medium text-(--text-secondary)">What may the client set?</legend>
+      <legend class="text-xs font-medium text-(--text-secondary)">{m.llm_preset_what_client_sets()}</legend>
       <div class="grid grid-cols-1 md:grid-cols-3 gap-2">
         {#each POSTURES as p (p.value)}
           <button
@@ -234,10 +235,10 @@
         <table class="w-full text-sm">
           <thead class="bg-(--bg-secondary) text-[11px] uppercase tracking-wider text-(--text-tertiary)">
             <tr>
-              <th class="text-left font-semibold px-3 py-2">Parameter</th>
-              <th class="text-left font-semibold px-3 py-2">Preset value</th>
-              <th class="text-left font-semibold px-3 py-2">User may set</th>
-              <th class="text-left font-semibold px-3 py-2">Result</th>
+              <th class="text-left font-semibold px-3 py-2">{m.llm_preset_col_parameter()}</th>
+              <th class="text-left font-semibold px-3 py-2">{m.llm_preset_col_value()}</th>
+              <th class="text-left font-semibold px-3 py-2">{m.llm_preset_col_user_may_set()}</th>
+              <th class="text-left font-semibold px-3 py-2">{m.llm_preset_col_result()}</th>
             </tr>
           </thead>
           <tbody>
@@ -246,7 +247,7 @@
               <tr class="border-t border-(--border) align-top" data-testid="preset-row-{row.knob}">
                 <td class="px-3 py-2.5">
                   <span class="font-medium text-(--text-primary)">{KNOB_LABELS[row.knob]}</span>
-                  {#if row.required}<span class="block text-[11px] text-(--text-tertiary)">required by the API</span>{/if}
+                  {#if row.required}<span class="block text-[11px] text-(--text-tertiary)">{m.llm_preset_required_by_api()}</span>{/if}
                 </td>
                 <td class="px-3 py-2">
                   <div class="flex flex-wrap gap-2">
@@ -255,12 +256,12 @@
                         <span class="text-[11px] text-(--text-tertiary) font-mono">{fieldLabel(field.path)}</span>
                         {#if field.kind.type === 'choice'}
                           <SelectInput bind:value={values[field.path]} onchange={runPreview} aria-label={field.path}>
-                            <option value="">Not stated</option>
+                            <option value="">{m.llm_preset_not_stated()}</option>
                             {#each field.kind.options as o (o)}<option value={o}>{o}</option>{/each}
                           </SelectInput>
                         {:else if field.kind.type === 'boolean'}
                           <SelectInput bind:value={values[field.path]} onchange={runPreview} aria-label={field.path}>
-                            <option value="">Not stated</option>
+                            <option value="">{m.llm_preset_not_stated()}</option>
                             <option value="true">true</option>
                             <option value="false">false</option>
                           </SelectInput>
@@ -270,7 +271,7 @@
                             onchange={runPreview}
                             inputmode="decimal"
                             aria-label={field.path}
-                            placeholder={field.kind.type === 'number' ? `${field.kind.min} – ${field.kind.max}` : row.knob === 'max_output' && parameters.max_output_ceiling ? `≤ ${parameters.max_output_ceiling}` : 'Not stated'}
+                            placeholder={field.kind.type === 'number' ? `${field.kind.min} – ${field.kind.max}` : row.knob === 'max_output' && parameters.max_output_ceiling ? `≤ ${parameters.max_output_ceiling}` : m.llm_preset_not_stated()}
                           />
                         {/if}
                       </label>
@@ -287,10 +288,10 @@
                         onchange={(e) => toggleAllowed(row.knob, e.currentTarget.checked)}
                         data-testid="preset-allow-{row.knob}"
                       />
-                      Allowed
+                      {m.llm_preset_allowed()}
                     </label>
                   {:else}
-                    <span class="text-xs text-(--text-tertiary)">{posture === 'all' ? 'Yes' : 'No'}</span>
+                    <span class="text-xs text-(--text-tertiary)">{posture === 'all' ? m.common_yes() : m.common_no()}</span>
                   {/if}
                 </td>
                 <td class="px-3 py-2.5">
@@ -302,14 +303,14 @@
         </table>
       </div>
 
-      <aside class="space-y-3" aria-label="Preview">
+      <aside class="space-y-3" aria-label={m.llm_preset_preview()}>
         <div class="rounded-lg border border-(--border) bg-(--bg-secondary) p-3 space-y-2">
-          <h3 class="text-sm font-semibold text-(--text-primary)">Preview on a sample request</h3>
+          <h3 class="text-sm font-semibold text-(--text-primary)">{m.llm_preset_preview_sample()}</h3>
           {#if previewError}
             <p class="text-xs text-(--warning)">{previewError}</p>
           {:else if preview}
             <div class="grid grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
-              <span class="text-(--text-tertiary)">Parameter</span><span class="text-(--text-tertiary)">Client sends</span><span class="text-(--text-tertiary)">Upstream gets</span>
+              <span class="text-(--text-tertiary)">{m.llm_preset_col_parameter()}</span><span class="text-(--text-tertiary)">{m.llm_preset_client_sends()}</span><span class="text-(--text-tertiary)">{m.llm_preset_upstream_gets()}</span>
               {#each preview.parameters as p (p.knob)}
                 <span class="text-(--text-secondary)">{KNOB_LABELS[p.knob]}</span>
                 <span class="font-mono text-(--text-secondary) truncate">{shown(p.sent)}</span>
@@ -325,9 +326,9 @@
         </div>
         {#if preview}
           <div class="rounded-lg border border-(--border) bg-(--bg-secondary) p-3 space-y-1">
-            <h3 class="text-sm font-semibold text-(--text-primary)">What developers see</h3>
+            <h3 class="text-sm font-semibold text-(--text-primary)">{m.llm_preset_dev_title()}</h3>
             <p class="text-xs text-(--text-secondary)">{developerNote}</p>
-            <p class="text-[11px] text-(--text-tertiary)">Client configs update on the next <code>ssai sync</code>.</p>
+            <p class="text-[11px] text-(--text-tertiary)"><RichText text={m.llm_preset_dev_sync()} /></p>
           </div>
         {/if}
       </aside>
@@ -335,21 +336,21 @@
 
     <details class="border-t border-(--border) pt-3" open={extrasText !== ''}>
       <summary class="cursor-pointer text-xs text-(--text-secondary) hover:text-(--text-primary) select-none">
-        Advanced — vendor fields outside these parameters (raw JSON)
+        {m.llm_preset_advanced()}
       </summary>
       <div class="mt-2 space-y-1">
         <TextArea bind:value={extrasText} rows={4} mono onchange={runPreview} placeholder={'{\n  "stop": ["###"]\n}'} />
         <span class="text-[10px] text-(--text-secondary) block">
-          Always written, in this model's protocol. A field of a parameter above is refused here.
+          {m.llm_preset_advanced_help()}
         </span>
       </div>
     </details>
 
     <FormError message={error} />
     <div class="flex justify-end gap-2">
-      <button type="button" onclick={oncancel} class="px-3 py-1.5 border border-(--border) rounded-lg text-sm text-(--text-secondary) hover:text-(--text-primary) transition-colors">Cancel</button>
+      <button type="button" onclick={oncancel} class="px-3 py-1.5 border border-(--border) rounded-lg text-sm text-(--text-secondary) hover:text-(--text-primary) transition-colors">{m.common_cancel()}</button>
       <button type="button" onclick={save} disabled={saving} data-testid="preset-save" class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium disabled:opacity-50 transition-colors">
-        {saving ? 'Saving…' : preset ? 'Update preset' : 'Add preset'}
+        {saving ? m.common_saving() : preset ? m.llm_preset_update() : m.llm_preset_add()}
       </button>
     </div>
   {/if}

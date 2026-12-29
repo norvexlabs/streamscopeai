@@ -4,6 +4,8 @@
   // <name>`). Edited as drafts and saved whole; the server checks each name
   // and document. The parent re-mounts this component when the stored value
   // changes.
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import { untrack } from 'svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
@@ -43,27 +45,23 @@
 
 <div class="rounded-lg border border-(--border) bg-(--bg-card) p-5 space-y-4" data-testid="client-access-presets">
   <div>
-    <h3 class="text-sm font-semibold text-(--text-primary)">Network presets</h3>
+    <h3 class="text-sm font-semibold text-(--text-primary)">{m.client_net_preset_title()}</h3>
     <p class="text-xs text-(--text-secondary)">
-      Named network profiles a developer picks for a run (<code>ssai run --network &lt;name&gt;</code>, or
-      <code>network</code> in a project's <code>sandbox.json</code>) instead of the workspace's above. Each one either
-      <strong>inherits</strong> — <code>"extends": "workspace"</code> or another preset: its base's allowed and blocked
-      lists plus its own, a block always winning — or is <strong>standalone</strong>, with only what it says. It names
-      lists by handle (<code>allow_lists</code>, <code>block_lists</code>) and may add its own entries
-      (<code>allow</code>, <code>block</code>) and a <code>description</code>.
+      <RichText text={m.client_net_preset_help()} codeClass="" />
     </p>
   </div>
   {#each drafts as d, i (i)}
     <div class="space-y-2 border-t border-(--border) pt-3" data-testid="client-access-preset">
       <div class="flex items-center gap-2">
-        <TextInput mono bind:value={d.name} placeholder="corp-dev" {disabled} class="max-w-xs" aria-label="Preset name" />
+        <!-- i18n-ok: an example of a preset's name -->
+        <TextInput mono bind:value={d.name} placeholder="corp-dev" {disabled} class="max-w-xs" aria-label={m.client_net_preset_name()} />
         <button
           onclick={() => drafts.splice(i, 1)}
           {disabled}
           class="text-xs text-(--error) hover:underline disabled:opacity-50"
-        >Remove</button>
+        >{m.common_remove()}</button>
       </div>
-      <TextArea mono rows={6} bind:value={d.text} {disabled} aria-label="Preset document" />
+      <TextArea mono rows={6} bind:value={d.text} {disabled} aria-label={m.client_net_preset_document()} />
     </div>
   {/each}
   <FormError message={error} />
@@ -72,12 +70,12 @@
       onclick={add}
       {disabled}
       class="px-3 py-1.5 text-xs border border-(--border) text-(--text-secondary) hover:text-(--text-primary) rounded-lg transition-colors disabled:opacity-50"
-    >Add a preset</button>
+    >{m.client_net_preset_add()}</button>
     <button
       onclick={save}
       disabled={disabled || !changed}
       data-testid="client-access-presets-save"
       class="px-3 py-1.5 text-xs rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) transition-colors disabled:opacity-50"
-    >Save presets</button>
+    >{m.client_net_preset_save()}</button>
   </div>
 </div>

@@ -107,8 +107,9 @@ impl PendingRow {
 
     /// An attempt is about to be sent: from here the request has a row. The
     /// forward itself says when its bytes go out (`dispatch.in_flight`).
-    pub fn sending(&mut self) {
+    pub fn sending(&mut self, sent: &super::provider_call::Sent) {
         self.dispatch.sent = true;
+        self.meta.calls.sent(sent);
     }
 
     /// The attempt sent last failed: the provider holds nothing of it.
@@ -269,6 +270,10 @@ pub(crate) mod tests {
         }
     }
 
+    fn sent_now() -> super::super::provider_call::Sent {
+        super::super::provider_call::Sent::after(Default::default(), super::super::provider_call::Operation::Chat, false)
+    }
+
     pub(crate) fn state(audit_capacity: usize) -> (Arc<AppState>, AuditReceiver<AuditRecord>) {
         let (audit_tx, audit_rx) = crate::audit::counted_channel(audit_capacity);
         let state = AppState {
@@ -317,7 +322,7 @@ pub(crate) mod tests {
 
     /// Sent, its bytes out: a provider is working on it.
     fn sent(row: &mut PendingRow) {
-        row.sending();
+        row.sending(&sent_now());
         row.dispatch.in_flight.sending();
     }
 
@@ -423,7 +428,7 @@ pub(crate) mod tests {
         let (state, mut rx) = state(8);
         drop(row(&state, priced_meta()));
         let mut written_elsewhere = row(&state, priced_meta());
-        written_elsewhere.sending();
+        written_elsewhere.sending(&sent_now());
         written_elsewhere.hand_over();
         drop(written_elsewhere);
         let mut between = row(&state, priced_meta());
@@ -458,7 +463,7 @@ pub(crate) mod tests {
     async fn a_request_no_provider_is_working_on_is_charged_nothing() {
         let (state, mut rx) = state(8);
         let mut minting = row(&state, priced_meta());
-        minting.sending();
+        minting.sending(&sent_now());
         drop(minting);
         let record = written(&state, &mut rx).await.expect("the row");
         assert_eq!((record.status_code, record.cost), (Some(499), 0.0));

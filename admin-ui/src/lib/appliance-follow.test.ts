@@ -80,7 +80,7 @@ describe('what the operator is told, from the journal', () => {
 		expect(noticesFor([judged('went_back')])[0].tone).toBe('error');
 		expect(noticesFor([judged('kept_unhealthy')])[0]).toEqual({
 			tone: 'warning',
-			text: '1.1 did not come up healthy (not ready) and keeps running: the database moved on.',
+			text: '1.1 failed its health check (not ready) and keeps running: the database moved on.',
 		});
 		// Off trial nobody upgraded: nothing to tell.
 		expect(noticesFor([ev('boot.judged', { on_trial: false, verdict: 'healthy' })])).toEqual([]);

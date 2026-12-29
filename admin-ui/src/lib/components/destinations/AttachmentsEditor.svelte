@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   // The destination lists one consumer attaches, each once, as allow or
   // block. Shared by a Portal & clients profile's Sandbox tab and the Web settings tab;
   // the host owns saving (`onchange` hands it the whole new set).
+  import RichText from '#lib/components/RichText.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import { attach, detach, unattached, type Attachment, type DestinationMode } from '#lib/destinationAttachments.js';
   import { thref } from '#lib/tenant.js';
@@ -51,23 +53,23 @@
         <div class="px-3 py-2 flex items-center gap-3" data-testid="attached-list">
           <span class="text-sm text-(--text-primary) truncate flex-1">{list?.name ?? a.list_id}</span>
           {#if list}
-            <span class="text-xs text-(--text-tertiary)">{list.entries.length} entr{list.entries.length === 1 ? 'y' : 'ies'}</span>
+            <span class="text-xs text-(--text-tertiary)">{list.entries.length === 1 ? m.destinations_entries_one() : m.destinations_entries_other({ count: list.entries.length })}</span>
           {/if}
           <SelectInput
             value={a.mode}
             fluid={false}
             {disabled}
-            aria-label="Mode for {list?.name ?? a.list_id}"
+            aria-label={m.destinations_mode_for({ name: list?.name ?? a.list_id })}
             onchange={(e: Event) => onchange(attach(value, a.list_id, (e.currentTarget as HTMLSelectElement).value as DestinationMode))}
           >
-            <option value="allow">Allow</option>
-            <option value="block">Block</option>
+            <option value="allow">{m.destinations_allow()}</option>
+            <option value="block">{m.common_block()}</option>
           </SelectInput>
           <button
             class="text-xs text-(--error) hover:underline disabled:opacity-50"
             {disabled}
             onclick={() => onchange(detach(value, a.list_id))}
-          >Detach</button>
+          >{m.destinations_detach()}</button>
         </div>
       {/each}
     </div>
@@ -75,24 +77,24 @@
 
   {#if free.length > 0}
     <div class="flex items-center gap-2">
-      <SelectInput bind:value={pickId} fluid={false} {disabled} aria-label="Destination list to attach">
-        <option value="">Attach a list…</option>
+      <SelectInput bind:value={pickId} fluid={false} {disabled} aria-label={m.destinations_pick()}>
+        <option value="">{m.destinations_attach_a()}</option>
         {#each free as l (l.id)}
           <option value={l.id}>{l.name}</option>
         {/each}
       </SelectInput>
-      <SelectInput bind:value={pickMode} fluid={false} {disabled} aria-label="Attach as">
-        <option value="allow">as allow</option>
-        <option value="block">as block</option>
+      <SelectInput bind:value={pickMode} fluid={false} {disabled} aria-label={m.destinations_attach_as()}>
+        <option value="allow">{m.destinations_as_allow()}</option>
+        <option value="block">{m.destinations_as_block()}</option>
       </SelectInput>
       <button
         class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors disabled:opacity-50"
         disabled={disabled || !pickId}
         onclick={add}
-      >Attach</button>
+      >{m.destinations_attach()}</button>
     </div>
   {/if}
   <p class="text-xs text-(--text-tertiary)">
-    Lists are edited under <a class="text-(--accent) hover:underline" href={thref(slug, '/destinations')}>Destinations</a>.
+    <RichText text={m.destinations_edited_under()} links={{ destinations: thref(slug, '/destinations') }} />
   </p>
 </div>

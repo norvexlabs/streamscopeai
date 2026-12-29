@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
@@ -152,7 +154,7 @@
     formError = '';
     registerMsg = null;
     if (finishedUrl === '') {
-      formError = 'Enter the server URL first.';
+      formError = m.mcp_upstream_url_first();
       return;
     }
     registering = true;
@@ -174,7 +176,7 @@
       if (error || !data) {
         formError = extractError(
           error,
-          'Automatic registration failed — enter the Client ID and Secret manually.',
+          m.mcp_upstream_register_failed(),
         );
         return;
       }
@@ -183,8 +185,8 @@
       registerMsg = {
         kind: 'ok',
         text: data.client_secret
-          ? 'Registered an OAuth client. Review and save to store it.'
-          : 'Registered a public OAuth client (no secret). Review and save to store it.',
+          ? m.mcp_upstream_registered()
+          : m.mcp_upstream_registered_public(),
       };
     } finally {
       registering = false;
@@ -195,7 +197,7 @@
     formError = '';
     discoverMsg = null;
     if (finishedUrl === '') {
-      formError = 'Enter the server URL first.';
+      formError = m.mcp_upstream_url_first();
       return;
     }
     discovering = true;
@@ -210,7 +212,7 @@
         },
       );
       if (error || !data) {
-        formError = extractError(error, 'Discovery failed — enter the endpoints manually.');
+        formError = extractError(error, m.mcp_upstream_discovery_failed());
         return;
       }
       form.oauth_issuer_url = data.issuer_url;
@@ -231,21 +233,21 @@
       const warnings: string[] = [];
       if (!discovered.dcr) {
         warnings.push(
-          'the server does not offer automatic client registration — create an OAuth app there and paste its Client ID and Secret below',
+          m.mcp_upstream_warn_no_dcr(),
         );
       }
       if (data.issuer_host_mismatch) {
         warnings.push(
-          `the login server (${data.issuer_url}) is on a different domain than the MCP server — verify this is expected`,
+          m.mcp_upstream_warn_issuer({ issuer: data.issuer_url }),
         );
       }
       if (!data.pkce_s256_supported) {
-        warnings.push('the server did not advertise PKCE S256');
+        warnings.push(m.mcp_upstream_warn_pkce());
       }
       discoverMsg =
         warnings.length > 0
-          ? { kind: 'warn', text: `Discovered, but ${warnings.join('; ')}. Review before saving.` }
-          : { kind: 'ok', text: 'Discovered the OAuth endpoints. Review and save.' };
+          ? { kind: 'warn', text: m.mcp_upstream_discovered_but({ warnings: warnings.join('; ') }) }
+          : { kind: 'ok', text: m.mcp_upstream_discovered() };
     } finally {
       discovering = false;
     }
@@ -353,11 +355,11 @@
   async function save() {
     formError = '';
     if (form.name.trim() === '') {
-      formError = 'Name is required.';
+      formError = m.skills_server_name_required();
       return;
     }
     if (!/^https?:\/\//.test(form.url.trim())) {
-      formError = 'The URL must start with http:// or https://.';
+      formError = m.mcp_upstream_url_scheme();
       return;
     }
     const isOauth = form.auth_mode === 'per_user_oauth';
@@ -368,7 +370,7 @@
         : (plain[id] ?? '') !== '',
     );
     if (missing.length > 0) {
-      formError = `Enter a value for ${missing.join(', ')} — it is filled by the administrator and required.`;
+      formError = m.mcp_value_missing({ names: missing.join(', ') });
       return;
     }
     const oauth_client_secret =
@@ -443,29 +445,27 @@
 </script>
 
 {#if open}
-  <Modal {open} title={editing ? 'Edit Upstream Server' : 'New Upstream Server'} {onclose} onCloseRequest={dirty.confirmDiscard}>
+  <Modal {open} title={editing ? m.mcp_upstream_edit_title() : m.mcp_upstream_new_title()} {onclose} onCloseRequest={dirty.confirmDiscard}>
     <FormError message={formError} class="mb-3" />
     <div class="space-y-3">
       <label class="block">
-        <span class="text-sm font-medium text-(--text-primary)">Name</span>
+        <span class="text-sm font-medium text-(--text-primary)">{m.common_name()}</span>
         <TextInput bind:value={form.name} />
       </label>
       <label class="block">
-        <span class="text-sm font-medium text-(--text-primary)">Description</span>
+        <span class="text-sm font-medium text-(--text-primary)">{m.common_description()}</span>
         <TextInput bind:value={form.description} />
       </label>
       <label class="block">
-        <span class="text-sm font-medium text-(--text-primary)">Server URL</span>
+        <span class="text-sm font-medium text-(--text-primary)">{m.mcp_upstream_url()}</span>
         <TextInput mono placeholder="https://example.com/mcp" bind:value={form.url} data-testid="upstream-url" />
       </label>
       {#if urlVars.length > 0}
         <div class="space-y-2 rounded-lg border border-(--border) p-3" data-testid="url-variables">
-          <div class="text-xs uppercase tracking-wide text-(--text-secondary)">URL variables</div>
+          <div class="text-xs uppercase tracking-wide text-(--text-secondary)">{m.mcp_upstream_url_vars()}</div>
           {#if editing}
             <p class="text-xs text-(--text-secondary)">
-              Current URL: <code class="font-mono text-(--text-primary)">{editing.upstream_url}</code>. Each
-              variable shows the value it was built from; change one to rebuild the URL (a blank field keeps its
-              stored value; one with no stored value must be filled — its default is not used on an edit).
+              {m.mcp_upstream_current_url()} <code class="font-mono text-(--text-primary)">{editing.upstream_url}</code>. {m.mcp_upstream_url_vars_help()}
             </p>
           {/if}
           {#each urlVars as v (v.name)}
@@ -478,24 +478,24 @@
                 placeholder={editing
                   ? Object.hasOwn(storedUrlValues, v.name)
                     ? ''
-                    : 'no stored value — enter one'
+                    : m.mcp_upstream_no_stored_value()
                   : (v.input.default ?? v.input.placeholder ?? '')} />
             </label>
           {/each}
-          <p class="text-xs text-(--text-secondary)">Requests go to <code class="font-mono">{finishedUrl}</code></p>
+          <p class="text-xs text-(--text-secondary)">{m.mcp_requests_go_to()} <code class="font-mono">{finishedUrl}</code></p>
         </div>
       {/if}
       <div class="grid grid-cols-2 gap-3">
         <label class="block">
-          <span class="text-sm font-medium text-(--text-primary)">Transport</span>
+          <span class="text-sm font-medium text-(--text-primary)">{m.common_transport()}</span>
           <SelectInput bind:value={form.type}>
-            <option value="streamable-http">Streamable HTTP</option>
+            <option value="streamable-http">{'Streamable HTTP' /* i18n-ok: the name of a transport */}</option>
             <option value="sse">HTTP+SSE</option>
           </SelectInput>
         </label>
         <label class="block">
           <span class="text-sm font-medium text-(--text-primary)">
-            User sign-in{#if editing}<span class="text-xs text-(--text-secondary) ml-2 font-normal">(locked — re-create the server to switch)</span>{/if}
+            {m.mcp_sign_in()}{#if editing}<span class="text-xs text-(--text-secondary) ml-2 font-normal">{m.mcp_sign_in_locked()}</span>{/if}
           </span>
           {#if editing}
             <!-- Raw input, not <TextInput>: a muted, read-only mirror of the
@@ -503,13 +503,13 @@
             <input
               data-testid="auth-mode"
               readonly
-              value={form.auth_mode === 'per_user_oauth' ? 'Per-user OAuth' : 'None (headers only)'}
+              value={form.auth_mode === 'per_user_oauth' ? m.mcp_sign_in_oauth() : m.mcp_sign_in_none()}
               class="w-full px-2.5 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-sm text-(--text-secondary) cursor-not-allowed"
             />
           {:else}
             <SelectInput bind:value={form.auth_mode} data-testid="auth-mode">
-              <option value="headers">None (headers only)</option>
-              <option value="per_user_oauth">Per-user OAuth</option>
+              <option value="headers">{m.mcp_sign_in_none()}</option>
+              <option value="per_user_oauth">{m.mcp_sign_in_oauth()}</option>
             </SelectInput>
           {/if}
         </label>
@@ -522,25 +522,21 @@
         storedSecrets={editing?.secret_input_ids ?? []} />
       {#if form.auth_mode === 'per_user_oauth'}
         <div class="border border-(--info-border) bg-(--info-bg) rounded-sm p-3 space-y-3">
-          <div class="text-sm font-semibold text-(--text-primary)">Per-user OAuth client config</div>
+          <div class="text-sm font-semibold text-(--text-primary)">{m.mcp_upstream_oauth_title()}</div>
           <p class="text-xs text-(--text-secondary)">
-            Required for <code>per_user_oauth</code>. Each portal user does the OAuth dance once
-            against the upstream IdP; the proxy stores their tokens encrypted and refreshes
-            transparently. Register this redirect URI at the upstream IdP:
+            <RichText text={m.mcp_upstream_oauth_help()} codeClass="" />
           </p>
           <div data-testid="oauth-redirect-uri" class="bg-(--bg-primary) border border-(--info-border) rounded-sm p-2 text-xs break-all">
             {#if oauthRedirectUri}
               <Copyable value={oauthRedirectUri} />
             {:else}
               <span class="text-(--text-secondary)">
-                Configure your tenant's public URLs (Settings → Defaults) to see the redirect URI.
+                {m.mcp_upstream_redirect_missing()}
               </span>
             {/if}
           </div>
           <p class="text-xs text-(--text-secondary)">
-            Built from your tenant's API origin (<code>api_public_url</code>, else
-            <code>admin_public_url</code> — Settings → Defaults). Changing those
-            settings changes this URI; re-register it at the IdP if it does.
+            <RichText text={m.mcp_upstream_redirect_help()} codeClass="" />
           </p>
           <div class="flex items-center gap-2">
             <button
@@ -549,10 +545,10 @@
               onclick={() => void discoverEndpoints()}
               disabled={discovering}
               class="px-3 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors disabled:opacity-60">
-              {discovering ? 'Discovering…' : 'Discover endpoints'}
+              {discovering ? m.mcp_upstream_discovering() : m.mcp_upstream_discover()}
             </button>
             <span class="text-xs text-(--text-secondary)">
-              Fill the URLs below automatically from the server URL (spec-OAuth servers).
+              {m.mcp_upstream_discover_help()}
             </span>
           </div>
           {#if discoverMsg}
@@ -571,15 +567,13 @@
               onclick={() => void registerClient()}
               disabled={registering || dcrUnsupported}
               class="px-3 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors disabled:opacity-60">
-              {registering ? 'Registering…' : 'Register client automatically'}
+              {registering ? m.mcp_registering() : m.mcp_register_auto()}
             </button>
             <span class="text-xs text-(--text-secondary)">
               {#if dcrUnsupported}
-                This server does not offer automatic registration — create an OAuth app there
-                and paste its Client ID and Secret below.
+                {m.mcp_upstream_register_unsupported()}
               {:else}
-                Self-register an OAuth client (DCR) and fill the Client ID/Secret. Providers
-                without DCR (e.g. GitHub) need a manually-registered app.
+                {m.mcp_upstream_register_help()}
               {/if}
             </span>
           </div>
@@ -599,7 +593,7 @@
             homepage={oauthHomepage}
             onfillScopes={(scopes) => (form.oauth_default_scopes_csv = scopes.join(', '))} />
           <label class="block">
-            <span class="text-xs font-medium text-(--text-secondary)">Issuer URL <span class="text-(--text-secondary)">(optional — used to discover endpoints)</span></span>
+            <span class="text-xs font-medium text-(--text-secondary)">{m.mcp_oauth_issuer_url()} <span class="text-(--text-secondary)">{m.mcp_oauth_issuer_note()}</span></span>
             <TextInput
               mono
               placeholder="https://idp.example.com"
@@ -607,14 +601,14 @@
           </label>
           <div class="grid grid-cols-2 gap-2">
             <label class="block">
-              <span class="text-xs font-medium text-(--text-secondary)">Authorization URL</span>
+              <span class="text-xs font-medium text-(--text-secondary)">{m.mcp_oauth_authorization_url()}</span>
               <TextInput
                 mono
                 placeholder="https://idp.example.com/oauth/authorize"
                 bind:value={form.oauth_authorization_url} />
             </label>
             <label class="block">
-              <span class="text-xs font-medium text-(--text-secondary)">Token URL</span>
+              <span class="text-xs font-medium text-(--text-secondary)">{m.mcp_oauth_token_url()}</span>
               <TextInput
                 mono
                 placeholder="https://idp.example.com/oauth/token"
@@ -622,7 +616,7 @@
             </label>
           </div>
           <label class="block">
-            <span class="text-xs font-medium text-(--text-secondary)">Revocation URL <span class="text-(--text-secondary)">(optional, RFC 7009)</span></span>
+            <span class="text-xs font-medium text-(--text-secondary)">{m.mcp_oauth_revocation_url()} <span class="text-(--text-secondary)">{m.mcp_oauth_revocation_note()}</span></span>
             <TextInput
               mono
               placeholder="https://idp.example.com/oauth/revoke"
@@ -630,63 +624,63 @@
           </label>
           <div class="grid grid-cols-2 gap-2">
             <label class="block">
-              <span class="text-xs font-medium text-(--text-secondary)">Client ID</span>
+              <span class="text-xs font-medium text-(--text-secondary)">{m.mcp_oauth_client_id()}</span>
               <TextInput mono bind:value={form.oauth_client_id} />
             </label>
             <label class="block">
               <span class="text-xs font-medium text-(--text-secondary)">
-                Client Secret
+                {m.mcp_oauth_client_secret()}
                 {#if editing && editing.has_oauth_client_secret}
-                  <span class="text-(--text-secondary) ml-1">(set — leave blank to keep)</span>
+                  <span class="text-(--text-secondary) ml-1">{m.mcp_oauth_client_secret_set()}</span>
                 {/if}
               </span>
               <TextInput
                 type="password"
                 mono
                 placeholder={editing && editing.has_oauth_client_secret
-                  ? '•••••••• (stored, encrypted at rest)'
+                  ? m.mcp_oauth_client_secret_stored()
                   : ''}
                 autocomplete="off"
                 bind:value={form.oauth_client_secret} />
             </label>
           </div>
           <label class="block">
-            <span class="text-xs font-medium text-(--text-secondary)">Default Scopes <span class="text-(--text-secondary)">(comma- or space-separated)</span></span>
+            <span class="text-xs font-medium text-(--text-secondary)">{m.mcp_oauth_scopes()} <span class="text-(--text-secondary)">{m.mcp_oauth_scopes_note()}</span></span>
             <TextInput
               mono
-              placeholder="read:user, repo"
+              placeholder={'read:user, repo' /* i18n-ok: example scopes */}
               bind:value={form.oauth_default_scopes_csv} />
           </label>
         </div>
       {/if}
       <div class="grid grid-cols-2 gap-3">
         <label class="block">
-          <span class="text-sm font-medium text-(--text-primary)">Connect Timeout (ms)</span>
+          <span class="text-sm font-medium text-(--text-primary)">{m.mcp_upstream_connect_timeout()}</span>
           <NumberInput bind:value={form.connect_timeout_ms} />
         </label>
         <label class="block">
-          <span class="text-sm font-medium text-(--text-primary)">Request Timeout (ms)</span>
+          <span class="text-sm font-medium text-(--text-primary)">{m.mcp_upstream_request_timeout()}</span>
           <NumberInput bind:value={form.request_timeout_ms} />
         </label>
       </div>
       <label class="flex items-center gap-2">
         <input type="checkbox" bind:checked={form.enabled} />
-        <span class="text-sm">Enabled</span>
+        <span class="text-sm">{m.common_enabled()}</span>
       </label>
     </div>
     <div class="flex justify-end gap-2 mt-4">
-      <button type="button" class="px-3 py-1 rounded-lg border border-(--border) text-sm text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors" onclick={async () => { if (await dirty.confirmDiscard()) onclose(); }}>Cancel</button>
-      <button type="button" class="btn-primary px-3 py-1" onclick={save}>Save</button>
+      <button type="button" class="px-3 py-1 rounded-lg border border-(--border) text-sm text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors" onclick={async () => { if (await dirty.confirmDiscard()) onclose(); }}>{m.common_cancel()}</button>
+      <button type="button" class="btn-primary px-3 py-1" onclick={save}>{m.common_save()}</button>
     </div>
   </Modal>
 {/if}
 
 <ConfirmDialog
   open={dirty.confirmOpen}
-  title="Discard changes?"
-  message="You have unsaved edits. Discard them?"
-  confirmLabel="Discard"
-  cancelLabel="Keep editing"
+  title={m.common_discard_title()}
+  message={m.common_discard_body()}
+  confirmLabel={m.common_discard()}
+  cancelLabel={m.common_keep_editing()}
   destructive
   onconfirm={dirty.acceptDiscard}
   oncancel={dirty.rejectDiscard}

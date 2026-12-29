@@ -34,6 +34,7 @@ export function portalKeySnippet(
 
 /** How a program uses its `ak-` key: `ssai` in a pipeline. */
 export function automationKeySnippet(key: string, slug: string): string {
+  // i18n-ok: shell commands
   return `export STREAMSCOPE_URL=${consoleOrigin()}/portal/t/${slug}\nexport STREAMSCOPE_AK=${key}\nssai provision`;
 }
 
@@ -41,7 +42,7 @@ export function gatewayKeySnippet(key: string, proxyBaseUrl?: string | null): st
   const base = proxyBaseUrl || consoleOrigin();
   return (
     `curl -H "Authorization: Bearer ${key}" \\\n` +
-    `     -H "Content-Type: application/json" \\\n` +
+    `     -H "Content-Type: application/json" \\\n` + // i18n-ok: a command
     `     "${base}/v1/chat/completions" \\\n` +
     `     -d '{"model": "<alias>", "messages": [{"role": "user", "content": "ping"}]}'`
   );
@@ -53,7 +54,7 @@ export function byokKeySnippet(key: string, proxyBaseUrl?: string | null): strin
   const base = proxyBaseUrl || consoleOrigin();
   return (
     `curl -H "Content-Type: application/json" \\\n` +
-    `     -H "Authorization: Bearer <your-upstream-credential>" \\\n` +
+    `     -H "Authorization: Bearer <your-upstream-credential>" \\\n` + // i18n-ok: a command
     `     "${base}/fwd/${key}/v1/chat/completions" \\\n` +
     `     -d '{"model": "<alias>", "messages": [{"role": "user", "content": "ping"}]}'`
   );

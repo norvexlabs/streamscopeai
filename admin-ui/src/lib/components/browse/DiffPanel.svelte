@@ -43,9 +43,6 @@
         {#if diff.transform}
           <span class="px-2 py-0.5 text-[10px] font-medium rounded-sm bg-(--tag-teal-bg) text-(--tag-teal-text) border border-(--success-border)">{diff.transform}</span>
         {/if}
-        {#if diff.phase}
-          <span class="text-[10px] text-(--text-secondary)">{diff.phase} · {diff.scope}</span>
-        {/if}
       </div>
       <button aria-label={m.browse_close()} onclick={onclose} class="p-1.5 rounded-sm hover:bg-(--bg-elevated) text-(--text-secondary)">
         <Icon name="close" size="sm" tone="neutral" />

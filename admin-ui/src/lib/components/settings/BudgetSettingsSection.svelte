@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   // Settings → Budget: the organisation's ceiling, one cap across every
   // workspace (a workspace's own budget is set on the workspace), and the default
   // agent loop guard, what every workspace runs unless it sets its own. The Agent
@@ -10,12 +11,12 @@
   import StoredForm from '#lib/components/forms/StoredForm.svelte';
   import LoopGuardFields from '#lib/components/limits/LoopGuardFields.svelte';
   import { accountingCurrency } from '#lib/currency.svelte.js';
-  import { LOOP_GUARD_DEFAULT, LOOP_GUARD_HELP, loopGuardProblem, type LoopGuardSettings } from '#lib/loop-guard.js';
+  import { LOOP_GUARD_DEFAULT, loopGuardHelp, loopGuardProblem, type LoopGuardSettings } from '#lib/loop-guard.js';
   import { useSettingsForm } from '#lib/settingsForm.svelte.js';
   import { onMount } from 'svelte';
 
   const form = useSettingsForm(
-    'budget settings',
+    m.settings_budget_name(),
     {
       tenant_daily_budget: 0,
       tenant_monthly_budget: 0,
@@ -40,7 +41,7 @@
 
   const uncapped = $derived(form.value.tenant_daily_budget <= 0 && form.value.tenant_monthly_budget <= 0);
   const problem = $derived(
-    loopGuardProblem(guard) ? 'Correct the value marked above.' : form.draft.blank ? 'Enter a number in every field.' : null,
+    loopGuardProblem(guard) ? m.common_correct_marked() : form.draft.blank ? m.settings_number_everywhere() : null,
   );
 
   onMount(form.load);
@@ -48,52 +49,48 @@
 
 <div class="space-y-4">
   <div>
-    <h3 class="text-lg font-semibold text-(--text-primary)">Organisation Ceiling</h3>
+    <h3 class="text-lg font-semibold text-(--text-primary)">{m.settings_budget_title()}</h3>
     <p class="text-sm text-(--text-secondary) mt-1">
-      A single cap across every workspace. Each workspace's spend counts toward it, so it bounds
-      total spend even when no individual workspace is over its own budget. Set either window to 0
-      to leave it uncapped.
+      {m.settings_budget_intro()}
     </p>
     <p class="text-sm text-(--text-secondary) mt-1">
-      Questions to a decision model spend the budget of the Agent workspace: those of the experts and
-      those of the guardrail. When that budget or this ceiling refuses requests, they are not asked any
-      more, and each guardrail profile decides what happens without an answer.
+      {m.settings_budget_intro_decision()}
     </p>
   </div>
 
   <StoredForm loading={form.loading} error={form.loadError} onretry={form.load}>
   <div class="card p-6">
     <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-      <FormField label="Daily ceiling ({accountingCurrency()})" for="tenant-daily-budget" help="0 = uncapped">
+      <FormField label={m.settings_budget_daily({ currency: accountingCurrency() })} for="tenant-daily-budget" help={m.settings_budget_zero()}>
         <NumberInput id="tenant-daily-budget" bind:value={form.value.tenant_daily_budget} min="0" step="1" mono />
       </FormField>
-      <FormField label="Monthly ceiling ({accountingCurrency()})" for="tenant-monthly-budget" help="0 = uncapped">
+      <FormField label={m.settings_budget_monthly({ currency: accountingCurrency() })} for="tenant-monthly-budget" help={m.settings_budget_zero()}>
         <NumberInput id="tenant-monthly-budget" bind:value={form.value.tenant_monthly_budget} min="0" step="1" mono />
       </FormField>
       <FormField
-        label="When over cap"
+        label={m.settings_budget_over()}
         for="tenant-budget-mode"
-        help="Alert only keeps serving requests and still raises the crossing alert."
+        help={m.settings_budget_over_help()}
       >
         <SelectInput id="tenant-budget-mode" bind:value={form.value.tenant_budget_mode}>
-          <option value="enforce">Reject requests</option>
-          <option value="alert_only">Alert only</option>
+          <option value="enforce">{m.settings_budget_reject()}</option>
+          <option value="alert_only">{m.settings_budget_alert_only()}</option>
         </SelectInput>
       </FormField>
     </div>
 
     {#if uncapped}
       <p class="text-xs text-(--text-secondary) mt-4">
-        No organisation ceiling — only per-workspace, per-user and per-key budgets apply.
+        {m.settings_budget_uncapped()}
       </p>
     {/if}
   </div>
 
   <div class="pt-4">
-    <h3 class="text-lg font-semibold text-(--text-primary)">Agent Loop Guard</h3>
-    <p class="text-sm text-(--text-secondary) mt-1">{LOOP_GUARD_HELP}</p>
+    <h3 class="text-lg font-semibold text-(--text-primary)">{m.settings_loop_guard_title()}</h3>
+    <p class="text-sm text-(--text-secondary) mt-1">{loopGuardHelp()}</p>
     <p class="text-sm text-(--text-secondary) mt-1">
-      This is the organisation default; a workspace can set its own on its Limits tab. The Agent workspace is never guarded.
+      {m.settings_loop_guard_scope()}
     </p>
   </div>
   <div class="card p-6">

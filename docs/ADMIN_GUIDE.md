@@ -136,6 +136,12 @@ The console is dark at first. To change it, press the small icon at the bottom o
 dark, a sun is light, and a screen follows your device. This browser remembers your choice, for the
 portal too.
 
+The console is in English and in French. Choose the language in the header, or on the sign-in page.
+This browser remembers your choice, for the portal too. Before you choose, the console uses the language
+of your browser. Technical words such as *token*, *prompt* and *workspace* are the same in both. Names and
+descriptions that come with the product, such as those of a tool rule, a model or a system
+setting, are in English, and so are detailed error messages.
+
 Use Chrome or Edge 111 or later, Safari 16.4 or later, or Firefox 128 or later.
 Older browsers may display incorrect colours or omit styles.
 
@@ -250,7 +256,7 @@ Open **Platform** in SYSTEM. Choose the page for the task you need.
   the database, but is refused, with the reason shown, when the previous version could not start
   against the database as it stands (see the Operator Guide's *Updates & rollback*).
 
-  When a new version does not come up healthy, the appliance goes back to the previous one on its
+  When a new version fails its health check, the appliance goes back to the previous one on its
   own, and the tab says which version failed and why. Until the new version's health check has
   passed, the tab says it is on trial.
 
@@ -1118,7 +1124,7 @@ The editor's **Inherited catalog model** picker shows which catalog entry a mode
 matched automatically from the model name, or pick one yourself to override the match (and clear it
 to return to automatic matching).
 
-Deleting a catalog entry — on its own, with **Remove seeded**, or by a **Reset** — returns every
+Deleting a catalog entry — on its own, with **Remove Built-in**, or by a **Reset** — returns every
 model picked onto it to automatic matching; a deleted entry cannot be picked. A shipped entry you
 delete — edited first or not — stays deleted across restarts and upgrades; only a list's own reset
 of its built-ins, where it has one, brings shipped entries back.
@@ -3509,7 +3515,7 @@ This is about the page. A developer who tries the address of an MCP server can s
 
 **Example.** Dana's build needs a download server. She runs `ssai request network downloads.example.com --reason "the build downloads its tools there"`. You approve it for the workspace. Her next `ssai run` reaches it.
 
-Open **Governance → Access requests**: **Pending** shows the requests that wait for you. The dashboard **Overview** has an **Access requests** tile with their number and the age of the oldest one; select it to open the page. Administrators also get one notification a day while requests wait.
+Open **Governance → Access requests**: **Pending** shows the requests that wait for you. The dashboard **Overview** shows **Access requests**, with their number and the age of the oldest one; select it to open the page. Administrators also get one notification a day while requests wait.
 
 | Request | What you can approve |
 |---|---|
@@ -3709,7 +3715,7 @@ test never sends a header to a host you did not configure.
   If the detector answers but has no time to read the whole card, the card is refused in both modes:
   try again, or raise the classifier's **Longest wait**.
 - The agent's **advertised skills** (from its card) are shown on its entry — skills are
-  the agent's own description of what it can do. **Refresh card** re-fetches the card
+  the agent's own description of what it can do. **Refresh card**, in the **…** menu of the agent, re-fetches the card
   when the remote agent changes. If the new card gives an address on another host, the console shows
   it and asks for the credential again before using it ([why](#a-stored-credential-stays-with-its-host)).
 - **Upstream auth**: agents that need no credential, or a **service account** credential
@@ -4658,13 +4664,13 @@ requests.
 | **Audit Log**, a request | **What was found**, and **Every detector’s result**, which also lists those that found nothing, with the score and its limit |
 | **Audit Log**, the kind **Decision** | Each call to a decision model, with the question and the text. It belongs to the Agent workspace |
 | **Audit Log**, the filter **Found by** | The requests in which a detector found something: **Any detector**, or the one you choose. For the requests that it stopped or could not check, click the number in **Dashboard → Guardrail** |
-| The **Overview** | The **Guardrail** tile: in how many requests something was found, and below it how many were blocked and how many could not be checked |
+| The **Overview** | **Guardrail**: in how many requests something was found, and below it how many were blocked and how many could not be checked |
 | A notification | For a detector with **Notify** on: at most one a day for each detector. It says in how many requests it found something, and opens the latest one |
 
-- **A text that was not read is no finding.** It has no badge in the lists. The details of the request and the tile say it.
-- **The tile shows both** because a text that was not read reaches the model just like one with a problem. A tile
-  with findings alone would look calm while pages pass unread.
-- **The tile follows the period and the workspace filter** of the Overview, which leaves out the Agent
+- **A text that was not read is no finding.** It has no badge in the lists. The details of the request and the Overview say it.
+- **The Overview shows both** because a text that was not read reaches the model just like one with a problem. Findings
+  alone would look calm while pages pass unread.
+- **This number follows the period and the workspace filter** of the Overview, which leaves out the Agent
   workspace at the start. **A notification does not**: an injection in a page that the platform's own agent fetched
   is a security event too.
 - **A page is no problem?** The session shows which one. Give the detector a higher limit, or put the detector
@@ -5410,7 +5416,14 @@ change only when you refresh.
 A headline figure that moved in the latest refresh shows ↑ or ↓ before it; changing the period, the
 workspace or the page never shows an arrow.
 
-The Overview's attention tiles include **Upstream health**: red while an LLM server can serve
+**What needs you comes first.** The first line of the Overview shows what needs an action, the most serious first; click one to
+go where you act. What has no problem is counted at the end of the line (*3 OK*): click it to see the list.
+
+**A card shows one line of details.** When there is more, a button such as **+2** at the end of the line shows all of them. The
+small curve beside a figure is that figure over the period. A mark such as *now* or *<7d* means that the figure does not follow
+the period chosen in the header.
+
+The first line of the Overview can show **Upstream health**: red while an LLM server can serve
 nothing (every gateway that sends to it has taken every enabled replica out of rotation — a gateway
 that has not sent to the server in the last ten minutes has no say), amber while one is degraded
 (some gateway has some replica out, or does not hear an engine its bound reads, and the rest carry
@@ -5419,7 +5432,7 @@ fallback then absorbed included), or an engine whose queue bound depends on its 
 reporting (an engine read only for its charts shows as *Silent* on its server's page instead); it
 opens the server that is down, or the Servers view.
 
-A breaker opening also posts a notification — the tile is the state now, the notification the
+A breaker opening also posts a notification — the Overview shows the state now, the notification the
 history.
 
 **Servers** (Dashboard → Servers) lists every LLM upstream server: its health, its **Attempts** (the
@@ -5550,7 +5563,13 @@ column.
   **Slowest** on any one kind, **Most expensive** and **Most tokens** on LLM requests or decisions (cost is
   compared as recorded, whatever its currency), over a period of 31 days at most.
 
-  With **All** kinds, a longer period, or while a search term is set, the list stays newest first.
+  **Filters** holds the filters that are not on the first line, **Sort** included. Each filter that is set is shown under the line in words: click
+  its **×** to remove it, or **Clear all**.
+
+  **Click a request to read it beside the list.** The arrow keys ↑ and ↓ go to the request before or after, and Esc closes it. **Open
+  the page** shows the request on its own page, whose address you can send to a colleague.
+
+  With **All kinds**, a longer period, or while a search term is set, the list stays newest first.
   Content (request/response bodies) appears only when **Content Logging** is enabled. A row badged
   **Record Stripped** was too large for its gateway to deliver whole: who, when, status, tokens
   and cost are recorded; its structured payloads (parameters, results, diffs) are not, and long
@@ -6141,7 +6160,7 @@ all public sites except those blocked by other rules.
 - A custom list releases its handle when deleted. If you reuse it, developers' profiles that
   refer to that handle will use the new list.
 - Editing a supplied list preserves your changes across upgrades. **Reset** restores the original.
-  Deleting it hides it and reserves the handle. **Restore seeded lists** brings hidden lists
+  Deleting it hides it and reserves the handle. **Restore built-in lists** brings hidden lists
   back and reports any name or handle conflicts.
 
 **Portal & clients** decides what the portal and the CLI offer, per workspace. The page lists the
@@ -6273,7 +6292,7 @@ Open a profile to edit it:
   allows, `ssai network check <host>` the verdict on one destination. **Use the developer
   defaults** attaches, in one step, Docker Hub, GitHub Container Registry, GitHub, npm and Yarn,
   PyPI, crates.io, Go modules, Maven Central and Gradle and Ubuntu packages as allow, and the
-  paste sites as block — each stays detachable; the other seeded lists (GitLab.com, Debian and
+  paste sites as block — each stays detachable; the other built-in lists (GitLab.com, Debian and
   Alpine packages, Microsoft and Quay registries, Kubernetes, Dev Container features) are yours to
   attach.
 

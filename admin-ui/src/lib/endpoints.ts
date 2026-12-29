@@ -4,6 +4,7 @@
 // cell says, and how a removal preview reads.
 import type { components } from '#lib/generated/api-types.js';
 import type { IconName, Tone } from '#lib/icons.js';
+import { m } from '#lib/paraglide/messages.js';
 
 type Endpoint = components['schemas']['EndpointResponse'];
 type Cell = components['schemas']['MembershipCell'];
@@ -28,12 +29,12 @@ export function endpointStatus(e: Pick<Endpoint, 'enabled' | 'health' | 'last_di
 
 /** How each status reads: an icon AND a word AND a tone, never colour alone. */
 export const ENDPOINT_STATUS: Record<EndpointStatus, { label: string; icon: IconName; tone: Tone }> = {
-  healthy: { label: 'Healthy', icon: 'checkCircle', tone: 'success' },
-  breaker_open: { label: 'Breaker open', icon: 'errorCircle', tone: 'error' },
-  breaker_trial: { label: 'Trial request', icon: 'triangleAlert', tone: 'warning' },
-  engine_silent: { label: 'Engine not answering', icon: 'triangleAlert', tone: 'warning' },
-  discovery_failed: { label: 'Discovery failed', icon: 'triangleAlert', tone: 'warning' },
-  disabled: { label: 'Disabled', icon: 'blocked', tone: 'neutral' },
+  healthy: { get label() { return m.llm_endpoint_healthy(); }, icon: 'checkCircle', tone: 'success' },
+  breaker_open: { get label() { return m.llm_endpoint_breaker_open(); }, icon: 'errorCircle', tone: 'error' },
+  breaker_trial: { get label() { return m.llm_endpoint_breaker_trial(); }, icon: 'triangleAlert', tone: 'warning' },
+  engine_silent: { get label() { return m.llm_endpoint_engine_silent(); }, icon: 'triangleAlert', tone: 'warning' },
+  discovery_failed: { get label() { return m.llm_endpoint_discovery_failed(); }, icon: 'triangleAlert', tone: 'warning' },
+  disabled: { get label() { return m.common_disabled(); }, icon: 'blocked', tone: 'neutral' },
 };
 
 type ServerHealth = components['schemas']['ServerHealth'];
@@ -41,10 +42,10 @@ type AttentionUpstreams = components['schemas']['AttentionUpstreams'];
 
 /** How a server's health reads, as the connected gateways report it. */
 export const SERVER_HEALTH: Record<ServerHealth, { label: string; icon: IconName; tone: Tone }> = {
-  healthy: { label: 'Healthy', icon: 'checkCircle', tone: 'success' },
-  degraded: { label: 'Degraded', icon: 'triangleAlert', tone: 'warning' },
-  down: { label: 'Down', icon: 'errorCircle', tone: 'error' },
-  disabled: { label: 'Disabled', icon: 'blocked', tone: 'neutral' },
+  healthy: { get label() { return m.llm_endpoint_healthy(); }, icon: 'checkCircle', tone: 'success' },
+  degraded: { get label() { return m.llm_endpoint_degraded(); }, icon: 'triangleAlert', tone: 'warning' },
+  down: { get label() { return m.llm_endpoint_down(); }, icon: 'errorCircle', tone: 'error' },
+  disabled: { get label() { return m.common_disabled(); }, icon: 'blocked', tone: 'neutral' },
 };
 
 /** Fleet order: the servers an operator must act on first — down, then
@@ -70,19 +71,19 @@ export function isOffPassthrough(x: { byok: boolean; enabled: boolean }): boolea
 export function serverHealthReason(s: { health: ServerHealth; endpoints_down: number; engines_silent: number }): string | null {
   switch (s.health) {
     case 'down':
-      return 'Every enabled endpoint is out of rotation on every gateway that routes to it';
+      return m.llm_endpoint_reason_down();
     case 'degraded': {
       const parts: string[] = [];
       if (s.endpoints_down > 0) {
-        parts.push(`${s.endpoints_down} endpoint${s.endpoints_down === 1 ? '' : 's'} out of rotation on a connected gateway`);
+        parts.push(s.endpoints_down === 1 ? m.llm_endpoint_reason_endpoints_one() : m.llm_endpoint_reason_endpoints_other({ count: s.endpoints_down }));
       }
       if (s.engines_silent > 0) {
-        parts.push(`${s.engines_silent} engine${s.engines_silent === 1 ? '' : 's'} not answering the metrics read its bound depends on — restarting, or unreachable`);
+        parts.push(s.engines_silent === 1 ? m.llm_endpoint_reason_engines_one() : m.llm_endpoint_reason_engines_other({ count: s.engines_silent }));
       }
-      return `${parts.join('; ')} — the others carry the traffic`;
+      return m.llm_endpoint_reason_degraded({ reasons: parts.join(' · ') });
     }
     case 'disabled':
-      return 'Turned off by an operator';
+      return m.llm_endpoint_reason_disabled();
     case 'healthy':
       return null;
   }
@@ -96,11 +97,14 @@ export function isOutOfRotation(s: EndpointStatus): boolean {
 
 /** The tooltip of an endpoint a breaker holds out. */
 export function breakerTitle(h: Pick<Endpoint['health'], 'down_gateways' | 'trial_gateways' | 'reason'>, since: string): string {
-  const trial =
-    h.trial_gateways > 0
-      ? `; ${h.trial_gateways === h.down_gateways ? 'every one' : h.trial_gateways} trying one request whose answer puts it back`
-      : '';
-  return `Out of rotation on ${h.down_gateways} gateway(s) since ${since}${trial}${h.reason ? ` — ${h.reason}` : ''}`;
+  const count = h.down_gateways;
+  const out =
+    h.trial_gateways === 0
+      ? m.llm_endpoint_breaker_since({ count, since })
+      : h.trial_gateways === count
+        ? m.llm_endpoint_breaker_since_trial_all({ count, since })
+        : m.llm_endpoint_breaker_since_trial({ count, since, trying: h.trial_gateways });
+  return h.reason ? `${out} — ${h.reason}` : out;
 }
 
 /** What a server — or one of its endpoints — was actually sent: its attempts
@@ -128,14 +132,16 @@ export function upstreamAttention(u: AttentionUpstreams): {
   const severity: AttentionSeverity =
     u.down > 0 ? 'critical' : u.degraded > 0 || u.refused > 0 || u.engines_silent > 0 ? 'warning' : 'ok';
   const parts: string[] = [];
-  if (u.down > 0) parts.push(`${u.down} down`);
-  if (u.degraded > 0) parts.push(`${u.degraded} degraded`);
-  if (u.refused > 0) parts.push(`${u.refused} refused in the period`);
-  if (u.engines_silent > 0) parts.push(`${u.engines_silent} engine${u.engines_silent === 1 ? '' : 's'} silent`);
+  if (u.down > 0) parts.push(m.llm_endpoint_count_down({ count: u.down }));
+  if (u.degraded > 0) parts.push(m.llm_endpoint_count_degraded({ count: u.degraded }));
+  if (u.refused > 0) parts.push(m.llm_endpoint_count_refused({ count: u.refused }));
+  if (u.engines_silent > 0) parts.push(u.engines_silent === 1 ? m.llm_endpoint_count_silent_one() : m.llm_endpoint_count_silent_other({ count: u.engines_silent }));
   const subtitle =
     parts.length > 0
       ? parts.join(' · ')
-      : `${u.servers_total} server${u.servers_total === 1 ? '' : 's'} healthy`;
+      : u.servers_total === 1
+        ? m.llm_endpoint_count_healthy_one()
+        : m.llm_endpoint_count_healthy_other({ count: u.servers_total });
   const href = u.down_server_id ? `/dashboard/servers/${u.down_server_id}` : '/dashboard/servers';
   return { count: u.down + u.degraded, severity, subtitle, href };
 }
@@ -161,18 +167,32 @@ export function cellGlyph(c: Pick<Cell, 'state' | 'model_missing_reports'>): Cel
   return c.state;
 }
 
+/** Why the discovery kept the models an endpoint did not list. */
+export function keptReason(reason: string): string {
+  switch (reason) {
+    case 'first_answer':
+      return m.llm_endpoint_kept_first_answer();
+    case 'server_first_sync':
+      return m.llm_endpoint_kept_first_sync();
+    case 'short_answer':
+      return m.llm_endpoint_kept_short_answer();
+    default:
+      return reason.replaceAll('_', ' ');
+  }
+}
+
 /** The sentence a removal preview shows. */
 export function removalSummary(r: Pick<Removal, 'retired_models' | 'routes_deleted' | 'routes_disabled'>, url: string): string {
   if (r.retired_models.length === 0) {
-    return `Remove ${url}? Every model it serves is also served by another endpoint, so nothing is retired.`;
+    return m.llm_endpoint_remove_nothing_retired({ url });
   }
   const names = r.retired_models.join(', ');
-  const parts = [`Remove ${url}? It is the only endpoint serving ${names}, which will be retired`];
+  const parts = [m.llm_endpoint_remove_retires({ url, names })];
   if (r.routes_disabled > 0) {
-    parts.push(`${r.routes_disabled} hand-built route${r.routes_disabled === 1 ? '' : 's'} will be disabled and flagged`);
+    parts.push(r.routes_disabled === 1 ? m.llm_endpoint_remove_routes_disabled_one() : m.llm_endpoint_remove_routes_disabled_other({ count: r.routes_disabled }));
   }
   if (r.routes_deleted > 0) {
-    parts.push(`${r.routes_deleted} automatic route${r.routes_deleted === 1 ? '' : 's'} removed`);
+    parts.push(r.routes_deleted === 1 ? m.llm_endpoint_remove_routes_deleted_one() : m.llm_endpoint_remove_routes_deleted_other({ count: r.routes_deleted }));
   }
-  return `${parts.join('; ')}.`;
+  return `${parts.join('. ')}.`;
 }

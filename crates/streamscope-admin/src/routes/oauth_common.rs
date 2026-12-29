@@ -408,10 +408,10 @@ pub async fn require_portal_session(
             ApiError::unauthorized("invalid portal token").code(ApiErrorCode::InvalidCredentials)
         })?;
     if claims.role != "user" {
-        return Err(ApiError::forbidden("admin token cannot consent on behalf of user"));
+        return Err(ApiError::forbidden("a console session cannot give this consent: sign in to the portal"));
     }
     if claims.scope != SCOPE_PORTAL {
-        return Err(ApiError::forbidden("an interactive portal session is required to consent")
+        return Err(ApiError::forbidden("sign in to the portal in your browser to give this consent")
             .code(ApiErrorCode::ProvisionScopeForbidden));
     }
 

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import FormModal from '#lib/components/forms/FormModal.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
@@ -9,6 +11,7 @@
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
+  import { RISKS, RULE_ACTIONS } from '#lib/toolRuleWords.js';
   import type { components } from '#lib/generated/api-types.js';
 
   type Rule = components['schemas']['Rule'];
@@ -106,7 +109,7 @@
       const re = new RegExp(replaceRegex, 'g');
       return sampleText.replace(re, repl);
     } catch (e) {
-      return `(invalid regex: ${(e as Error).message})`;
+      return m.tool_rule_invalid_regex({ error: (e as Error).message });
     }
   });
 
@@ -263,7 +266,7 @@
         },
       );
       if (err) {
-        inventoryMatchError = extractError(err, 'Test failed');
+        inventoryMatchError = extractError(err, m.common_test_failed());
         inventoryMatchCount = null;
       } else if (data) {
         inventoryMatchCount = data.matches.filter((m) => m.matched).length;
@@ -499,7 +502,7 @@
         },
       );
       if (err) {
-        error = extractError(err, 'Failed to save');
+        error = extractError(err, m.common_save_failed());
       } else if (data) {
         form.markClean();
         onsaved(data);
@@ -528,7 +531,7 @@
         },
       });
       if (err) {
-        error = extractError(err, 'Failed to create');
+        error = extractError(err, m.tool_rule_create_failed());
       } else if (data) {
         form.markClean();
         onsaved(data);
@@ -541,34 +544,34 @@
   let actionHelp = $derived.by(() => {
     if (actionKind === 'block') {
       if (scope === 'tool_definitions') {
-        return 'Request-side block: matching tool definitions are stripped from the request before it reaches the upstream model.';
+        return m.tool_rule_help_block_request();
       }
-      return 'Response-side block: matching tool calls are suppressed after the model emits them; client sees a notice in their place.';
+      return m.tool_rule_help_block_response();
     }
     if (actionKind === 'ask') {
-      return 'Ask first: the user sees the tool and its arguments in their own client, and the call runs only if they choose "Allow once". This works for the MCP servers behind this gateway, with a client that supports MCP 2026-07-28 and its form questions. Every other matching call is blocked: a tool the client runs itself, a call from a program, a client that cannot ask. A block rule that matches the same call wins, whatever the priorities.';
+      return m.tool_rule_help_ask();
     }
     if (actionKind === 'replace') {
       if (scope === 'tool_results') {
         return replaceDrop
-          ? 'The tool_result body will be replaced with an empty string before the upstream LLM sees it.'
+          ? m.tool_rule_help_result_drop()
           : replaceRegex
-            ? 'The regex will be applied to the tool_result body; matches are rewritten with the replacement text.'
-            : 'The entire tool_result body will be replaced with the replacement text (default "[redacted]").';
+            ? m.tool_rule_help_result_regex()
+            : m.tool_rule_help_result_whole();
       }
       return replaceDrop
-        ? 'The tool_call args object will be cleared to `{}` (effectively a no-op call). Use sparingly.'
+        ? m.tool_rule_help_args_drop({ empty: '{}' })
         : replaceRegex
-          ? 'The regex applies to the serialised args JSON; matches are rewritten with the replacement text. Per-field diffs are tracked in the session.'
-          : 'The entire args object will be replaced with the literal text (default "[redacted]"). Probably not what you want — set a regex to target the leaking value.';
+          ? m.tool_rule_help_args_regex()
+          : m.tool_rule_help_args_whole();
     }
     if (actionKind === 'substitute') {
-      return 'Replace the matched tool definition wholesale and bind the in-proxy handler. The model sees the new tool def; calls to it are answered by the handler instead of being forwarded upstream.';
+      return m.tool_rule_help_substitute();
     }
     if (actionKind === 'intercept_only') {
-      return 'Leave the matched tool definition untouched on the wire but bind the in-proxy handler. The model sees the original tool; calls to it are answered locally.';
+      return m.tool_rule_help_intercept();
     }
-    return 'Classify-only: assigns a risk level. No enforcement action.';
+    return m.tool_rule_help_classify();
   });
 
   // True when at least one condition has a `tool_id` target — required for
@@ -579,13 +582,13 @@
 
 <FormModal
   {open}
-  title={initial?.id ? 'Edit Rule' : 'New Rule'}
+  title={initial?.id ? m.tool_rule_edit() : m.tool_rule_new()}
   {form}
   {error}
   {saving}
-  saveLabel={initial?.id ? 'Save' : 'Create rule'}
+  saveLabel={initial?.id ? m.common_save() : m.tool_rule_create()}
   saveDisabled={!toolDefValid}
-  saveDisabledHint="Fix the raw-JSON parse error before saving."
+  saveDisabledHint={m.tool_rule_fix_json()}
   maxWidth="max-w-3xl"
   {onclose}
   onsave={save}
@@ -593,48 +596,48 @@
     <!-- Identity -->
     <div class="grid grid-cols-3 gap-3">
       <FormField
-        label="Rule ID"
+        label={m.tool_rule_id()}
         for="rule-id"
         class="col-span-1"
-        help={initial?.is_builtin ? 'Builtin rule IDs are immutable.' : undefined}
+        help={initial?.is_builtin ? m.tool_rule_id_builtin() : undefined}
       >
         <TextInput
           id="rule-id"
           bind:value={idField}
-          placeholder={initial?.id ? initial.id : 'auto-UUID if empty'}
+          placeholder={initial?.id ? initial.id : m.tool_rule_id_auto()}
           readonly={!!initial?.is_builtin}
           mono
           class="read-only:opacity-60"
         />
       </FormField>
-      <FormField label="Title" for="rule-title" class="col-span-2">
-        <TextInput id="rule-title" bind:value={title} placeholder="Human-readable name" />
+      <FormField label={m.tool_rule_title()} for="rule-title" class="col-span-2">
+        <TextInput id="rule-title" bind:value={title} placeholder={m.tool_rule_title_placeholder()} />
       </FormField>
     </div>
 
-    <FormField label="Description" for="rule-desc">
-      <TextInput id="rule-desc" bind:value={description} placeholder="Shown in tooltips and banners" />
+    <FormField label={m.common_description()} for="rule-desc">
+      <TextInput id="rule-desc" bind:value={description} placeholder={m.tool_rule_description_placeholder()} />
     </FormField>
 
     <!-- Phase / Scope / Action -->
     <div class="grid grid-cols-3 gap-3">
-      <FormField label="Phase" for="rule-phase">
+      <FormField label={m.tool_rule_phase()} for="rule-phase">
         <SelectInput id="rule-phase" bind:value={phase}>
-          <option value="request">Request</option>
-          <option value="response">Response</option>
+          <option value="request">{m.common_request()}</option>
+          <option value="response">{m.tool_rule_phase_response()}</option>
         </SelectInput>
       </FormField>
-      <FormField label="Scope" for="rule-scope">
+      <FormField label={m.tool_rule_scope()} for="rule-scope">
         <SelectInput id="rule-scope" bind:value={scope}>
           {#each SCOPES_BY_PHASE[phase] as s}
             <option value={s}>{s}</option>
           {/each}
         </SelectInput>
       </FormField>
-      <FormField label="Action" for="rule-action">
+      <FormField label={m.tool_rule_action()} for="rule-action">
         <SelectInput id="rule-action" bind:value={actionKind}>
           {#each scopeActions as a}
-            <option value={a}>{a}</option>
+            <option value={a}>{RULE_ACTIONS[a]}</option>
           {/each}
         </SelectInput>
       </FormField>
@@ -642,48 +645,45 @@
 
     <!-- Risk + Priority + Model filter + Enabled -->
     <div class="grid grid-cols-4 gap-3">
-      <FormField label="Risk" for="rule-risk">
+      <FormField label={m.tool_rule_risk()} for="rule-risk">
         <SelectInput id="rule-risk" bind:value={risk}>
-          <option value="safe">Safe</option>
-          <option value="caution">Caution</option>
-          <option value="danger">Danger</option>
-          <option value="unknown">Unknown</option>
+          {#each RISKS as r (r.value)}<option value={r.value}>{r.label}</option>{/each}
         </SelectInput>
       </FormField>
-      <FormField label="Priority" for="rule-priority" help="Lower wins. Default 100.">
+      <FormField label={m.common_priority()} for="rule-priority" help={m.tool_rule_priority_help()}>
         <NumberInput id="rule-priority" bind:value={priority} mono />
       </FormField>
       {#if actionKind !== 'ask'}
-        <FormField label="Model filter" for="rule-model">
-          <TextInput id="rule-model" bind:value={modelFilter} placeholder="claude-* (optional)" mono />
+        <FormField label={m.tool_rule_model_filter()} for="rule-model">
+          <TextInput id="rule-model" bind:value={modelFilter} placeholder={m.tool_rule_model_filter_placeholder()} mono />
         </FormField>
       {/if}
-      <FormField label="Enabled">
+      <FormField label={m.tool_rule_enabled()}>
         <label class="flex items-center gap-2 py-1.5 cursor-pointer">
           <input type="checkbox" bind:checked={enabled} class="w-4 h-4" />
-          <span class="text-sm">{enabled ? 'Active' : 'Disabled'}</span>
+          <span class="text-sm">{enabled ? m.tool_rule_active() : m.tool_rule_disabled()}</span>
         </label>
       </FormField>
     </div>
 
     {#if actionKind !== 'ask'}
-      <FormField label="App filter" for="rule-app">
-        {#snippet hint()}<span class="text-[10px] normal-case opacity-60">(optional — restricts to specific clients)</span>{/snippet}
-        <TextInput id="rule-app" bind:value={appFilter} placeholder="cursor-* | opencode | claude*" mono />
-        {#snippet help()}Pipe-separated glob over the request <code>app_id</code>. Empty = any app.{/snippet}
+      <FormField label={m.tool_rule_app_filter()} for="rule-app">
+        {#snippet hint()}<span class="text-[10px] normal-case opacity-60">{m.tool_rule_app_filter_hint()}</span>{/snippet}
+        <TextInput id="rule-app" bind:value={appFilter} placeholder={/* i18n-ok: example globs */ 'cursor-* | opencode | claude*'} mono />
+        {#snippet help()}<RichText text={m.tool_rule_app_filter_help()} />{/snippet}
       </FormField>
     {/if}
 
     <!-- Upstream pivots. Each confines the rule to one protocol's traffic: a rule
          with an MCP server filter never fires on an agent call, and vice versa. -->
     <div class="grid grid-cols-2 gap-3">
-      <FormField label="MCP server filter" for="rule-mcp">
-        <TextInput id="rule-mcp" bind:value={mcpServerFilter} placeholder="notion-prod | internal-*" mono />
-        {#snippet help()}Pipe-separated glob over the MCP server name: a gateway tool's upstream server, or the server in a model's call named mcp__&lt;server&gt;__&lt;tool&gt;; a web search or fetch the gateway runs for a substitution rule counts as builtin-web's. Empty = any server.{/snippet}
+      <FormField label={m.tool_rule_mcp_filter()} for="rule-mcp">
+        <TextInput id="rule-mcp" bind:value={mcpServerFilter} placeholder={/* i18n-ok: example globs */ 'notion-prod | internal-*'} mono />
+        {#snippet help()}{m.tool_rule_mcp_filter_help()}{/snippet}
       </FormField>
-      <FormField label="A2A agent filter" for="rule-a2a">
-        <TextInput id="rule-a2a" bind:value={a2aAgentFilter} placeholder="partner-* | research-prod" mono />
-        {#snippet help()}Pipe-separated glob over the A2A agent slug — the pivot of the <code>agent_calls</code> scope. Empty = any agent.{/snippet}
+      <FormField label={m.tool_rule_a2a_filter()} for="rule-a2a">
+        <TextInput id="rule-a2a" bind:value={a2aAgentFilter} placeholder={/* i18n-ok: example globs */ 'partner-* | research-prod'} mono />
+        {#snippet help()}<RichText text={m.tool_rule_a2a_filter_help()} />{/snippet}
       </FormField>
     </div>
 
@@ -692,12 +692,10 @@
         <label class="flex items-center gap-2 cursor-pointer" for="rule-outside-sandbox">
           <input id="rule-outside-sandbox" type="checkbox" bind:checked={outsideSandboxOnly} class="w-4 h-4" aria-describedby="rule-outside-sandbox-help" />
           <Icon name="sandboxOff" size="sm" />
-          <span class="text-sm">Only outside the sandbox</span>
+          <span class="text-sm">{m.tool_rule_outside_only()}</span>
         </label>
         <p id="rule-outside-sandbox-help" class="mt-1.5 text-xs text-(--text-secondary)">
-          Block a request only when it comes from outside the sandbox. It needs the workspace's Sandbox setting on Observe
-          or Enforce: where it is Off, this rule blocks nothing. Service accounts and MCP sign-ins never count as outside;
-          pass-through keys (<code>vk-</code>) always do, even in a sandboxed run.
+          <RichText text={m.tool_rule_outside_only_help()} />
         </p>
       </div>
     {/if}
@@ -709,22 +707,18 @@
     <!-- Match conditions -->
     <div class="border border-(--border) rounded-lg p-3">
       <div class="flex items-center justify-between mb-2">
-        <span class="text-xs uppercase tracking-wider text-(--text-secondary)">Match conditions (AND)</span>
-        <button type="button" onclick={addCondition} class="text-xs text-(--accent) hover:underline">+ Add condition</button>
+        <span class="text-xs uppercase tracking-wider text-(--text-secondary)">{m.tool_rule_conditions()}</span>
+        <button type="button" onclick={addCondition} class="text-xs text-(--accent) hover:underline">{m.tool_rule_condition_add()}</button>
       </div>
       <p class="text-[10px] text-(--text-secondary) leading-relaxed mb-2">
-        All conditions must succeed. Available targets for <code>{scope}</code>:
-        {#each TARGETS_BY_SCOPE[scope] as t, i}
-          <code class="font-mono">{t}</code>{#if i < TARGETS_BY_SCOPE[scope].length - 1}, {/if}
-        {/each}.
-        Empty list = catch-all (every item in scope).
+        <RichText text={m.tool_rule_conditions_help({ scope: `\`${scope}\``, targets: TARGETS_BY_SCOPE[scope].map((t) => `\`${t}\``).join(', ') })} />
       </p>
       <div class="space-y-2">
         {#each conditions as cond, i}
           <div class="flex flex-col gap-1 p-2 rounded-sm bg-(--bg-primary)/40 border border-(--border)">
             <div class="flex gap-2 items-center">
               <TextInput value={cond.target} oninput={(e) => setTarget(i, (e.currentTarget as HTMLInputElement).value)}
-                placeholder="target (e.g. tool_id, arg.command)"
+                placeholder={m.tool_rule_target_placeholder()}
                 mono
                 class="min-w-0 text-xs" />
               <SelectInput value={cond.op} onchange={(e) => setOp(i, (e.currentTarget as HTMLSelectElement).value as ConditionOp)}
@@ -733,7 +727,7 @@
                   <option value={op}>{op}</option>
                 {/each}
               </SelectInput>
-              <button type="button" onclick={() => removeCondition(i)} aria-label="Remove condition"
+              <button type="button" onclick={() => removeCondition(i)} aria-label={m.tool_rule_condition_remove()}
                 class="ml-auto p-1 text-(--text-secondary) hover:text-(--error) text-xs">✕</button>
             </div>
             {#if cond.op === 'contains_any' || cond.op === 'contains_word_any' || cond.op === 'in'}
@@ -741,15 +735,15 @@
                 {#each (Array.isArray(cond.value) ? cond.value : []) as v, idx (idx)}
                   <div class="flex gap-2 items-center">
                     <TextInput value={v} oninput={(e) => setArrayValue(i, idx, (e.currentTarget as HTMLInputElement).value)}
-                      placeholder="substring"
+                      placeholder={m.tool_rule_substring()}
                       mono
                       class="flex-1 text-xs" />
-                    <button type="button" onclick={() => removeArrayItem(i, idx)} aria-label="Remove substring"
+                    <button type="button" onclick={() => removeArrayItem(i, idx)} aria-label={m.tool_rule_substring_remove()}
                       class="p-1 text-(--text-secondary) hover:text-(--error) text-xs">✕</button>
                   </div>
                 {/each}
                 <button type="button" onclick={() => addArrayItem(i)}
-                  class="text-xs text-(--accent) hover:underline self-start">+ Add substring</button>
+                  class="text-xs text-(--accent) hover:underline self-start">{m.tool_rule_substring_add()}</button>
               </div>
             {:else if cond.op === 'detector'}
               {const selectedName = $derived(typeof cond.value === 'string' ? cond.value : '')}
@@ -771,14 +765,14 @@
               <TextInput
                 value={typeof cond.value === 'string' ? cond.value : ''}
                 oninput={(e) => setStringValue(i, (e.currentTarget as HTMLInputElement).value)}
-                placeholder={cond.op === 'glob' ? 'Bash|*execute*' : 'sk-[A-Za-z0-9]+'}
+                placeholder={/* i18n-ok: example patterns */ cond.op === 'glob' ? 'Bash|*execute*' : 'sk-[A-Za-z0-9]+'}
                 mono
                 class="text-xs" />
             {/if}
           </div>
         {/each}
         {#if conditions.length === 0}
-          <p class="text-[10px] text-(--text-secondary) italic">No conditions — this rule is a catch-all.</p>
+          <p class="text-[10px] text-(--text-secondary) italic">{m.tool_rule_no_conditions()}</p>
         {/if}
       </div>
       {#if scope === 'tool_definitions' && hasToolIdTarget && inventory.length > 0}
@@ -786,7 +780,7 @@
           {#if inventoryMatchError}
             <span class="text-(--error)">— {inventoryMatchError}</span>
           {:else if inventoryMatchCount !== null}
-            <span class="text-(--accent)">name-matches {inventoryMatchCount} of your {inventory.length} tracked tools</span>
+            <span class="text-(--accent)">{m.tool_rule_inventory_match({ count: inventoryMatchCount, total: inventory.length })}</span>
           {/if}
         </p>
       {/if}
@@ -795,7 +789,7 @@
     {#if actionKind === 'substitute'}
       <details class="border border-(--border) rounded-lg p-3" open>
         <summary class="text-xs uppercase tracking-wider text-(--text-secondary) cursor-pointer">
-          Replacement tool definition <span class="normal-case text-[10px]">(what the model sees)</span>
+          {m.tool_rule_replacement_def()} <span class="normal-case text-[10px]">{m.tool_rule_replacement_def_note()}</span>
         </summary>
         <div class="mt-3">
           <ToolDefEditor initial={toolDef} onchange={(v) => toolDef = v} onvalidchange={(v) => toolDefValid = v} />
@@ -806,7 +800,7 @@
     {#if actionKind === 'substitute' || actionKind === 'intercept_only'}
       <details class="border border-(--border) rounded-lg p-3" open>
         <summary class="text-xs uppercase tracking-wider text-(--text-secondary) cursor-pointer">
-          Intercept handler <span class="normal-case text-[10px]">(what answers when the model calls the tool)</span>
+          {m.tool_rule_intercept_handler()} <span class="normal-case text-[10px]">{m.tool_rule_intercept_handler_note()}</span>
         </summary>
         <div class="mt-3">
           <InterceptKindEditor initial={interceptKind} onchange={(v) => interceptKind = v} />
@@ -818,35 +812,35 @@
     {#if actionKind === 'replace'}
       <details class="border border-(--border) rounded-lg p-3" open>
         <summary class="text-xs uppercase tracking-wider text-(--text-secondary) cursor-pointer">
-          Replace details <span class="normal-case text-[10px] text-(--text-secondary)">(regex applies to the serialised content / args string)</span>
+          {m.tool_rule_replace_details()} <span class="normal-case text-[10px] text-(--text-secondary)">{m.tool_rule_replace_details_note()}</span>
         </summary>
         <div class="mt-3 space-y-3">
-          <FormField label="Regex" for="rule-regex">
-            {#snippet hint()}<span class="normal-case text-[10px] text-(--text-secondary)">(optional — empty = wholesale rewrite)</span>{/snippet}
+          <FormField label={m.tool_rule_regex()} for="rule-regex">
+            {#snippet hint()}<span class="normal-case text-[10px] text-(--text-secondary)">{m.tool_rule_regex_hint()}</span>{/snippet}
             <TextInput id="rule-regex" bind:value={replaceRegex} placeholder="sk-[A-Za-z0-9]+"
               disabled={replaceDrop} mono class="disabled:opacity-40" />
-            {#snippet help()}Validated server-side. Supports <code>$1</code>-style capture references in the replacement.{/snippet}
+            {#snippet help()}<RichText text={m.tool_rule_regex_help()} />{/snippet}
           </FormField>
-          <FormField label="Replacement" for="rule-with">
-            <TextInput id="rule-with" bind:value={replaceWith} placeholder="[redacted]"
+          <FormField label={m.tool_rule_replacement()} for="rule-with">
+            <TextInput id="rule-with" bind:value={replaceWith} placeholder={/* i18n-ok: the text the server writes by default */ '[redacted]'}
               disabled={replaceDrop} mono class="disabled:opacity-40" />
           </FormField>
           <label class="flex items-center gap-2 cursor-pointer">
             <input type="checkbox" bind:checked={replaceDrop} class="w-4 h-4" />
-            <span class="text-sm">Drop content entirely (ignores regex / replacement)</span>
+            <span class="text-sm">{m.tool_rule_drop()}</span>
           </label>
 
           <!-- Sandbox preview -->
           <div class="pt-2 border-t border-(--border)">
-            <FormField label="Try it" for="rule-sample">
+            <FormField label={m.tool_rule_try()} for="rule-sample">
               <TextArea id="rule-sample" bind:value={sampleText}
-                placeholder="Paste a sample tool_result body or args JSON to see the replace applied"
+                placeholder={m.tool_rule_try_placeholder()}
                 rows={2}
                 mono />
             </FormField>
             {#if sampleText}
-              <p class="text-[10px] uppercase tracking-wider text-(--text-secondary) mt-2">Result</p>
-              <pre class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-xs font-mono whitespace-pre-wrap">{replacePreview || '(empty)'}</pre>
+              <p class="text-[10px] uppercase tracking-wider text-(--text-secondary) mt-2">{m.tool_rule_result()}</p>
+              <pre class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-xs font-mono whitespace-pre-wrap">{replacePreview || m.tool_rule_empty()}</pre>
             {/if}
           </div>
         </div>

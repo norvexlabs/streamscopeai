@@ -20,8 +20,9 @@
  *      green → yellow → red on the underlying error rate.
  */
 
-import { formatDuration, formatCount } from './formatters';
+import { formatDuration, formatCount, formatPercent } from './formatters';
 import { rateChange } from './periodChange';
+import { m } from './paraglide/messages.js';
 
 /** Reliability score color — green/yellow/red based on error rate (%). */
 function reliabilityColor(errorRatePct: number): string {
@@ -51,14 +52,14 @@ export type LatencyInput = {
 
 export function latencyCard(input: LatencyInput) {
   return {
-    label: 'Latency P50',
+    label: m.dash_card_latency_p50(),
     value: input.measured > 0 ? formatDuration(input.p50_ms ?? 0) : '--',
-    subtitle: input.measured > 0 ? `P95 ${formatDuration(input.p95_ms ?? 0)} · P99 ${formatDuration(input.p99_ms ?? 0)}` : 'No request measured',
+    subtitle: input.measured > 0 ? `P95 ${formatDuration(input.p95_ms ?? 0)} · P99 ${formatDuration(input.p99_ms ?? 0)}` : m.dash_card_no_request_measured(),
     subtitle2: input.subtitle2,
     icon: 'clock' as const,
     // The chip sits beside the P50 figure, so it follows P50.
     trendValue: input.measured > 0 ? (input.p50_ms ?? undefined) : undefined,
-    period: input.periodDays != null ? `${input.periodDays}d` : undefined,
+    period: input.periodDays != null ? m.period_days({ days: input.periodDays }) : undefined,
   };
 }
 
@@ -84,13 +85,13 @@ export function reliabilityCard(input: ReliabilityInput) {
     ? (input.errorCount / input.totalRequests) * 100
     : 0;
   const successRate = input.totalRequests > 0 ? 100 - errorRate : 100;
-  const subtitleParts = [`${formatCount(input.errorCount)} failed for good`];
+  const subtitleParts: string[] = [m.dash_card_failed_for_good({ count: formatCount(input.errorCount) })];
   if (input.slowCount != null && input.slowLabel) {
     subtitleParts.push(`${formatCount(input.slowCount)} ${input.slowLabel}`);
   }
   return {
-    label: 'Reliability',
-    value: input.totalRequests > 0 ? `${successRate.toFixed(1)}%` : '--',
+    label: m.dash_card_reliability(),
+    value: input.totalRequests > 0 ? formatPercent(successRate) : '--',
     subtitle: subtitleParts.join(' · '),
     subtitle2: input.subtitle2,
     icon: 'reliability' as const,
@@ -104,6 +105,6 @@ export function reliabilityCard(input: ReliabilityInput) {
       { part: input.totalRequests - input.errorCount, whole: input.totalRequests },
       input.previous && { part: input.previous.requests - input.previous.errors, whole: input.previous.requests },
     ),
-    period: input.periodDays != null ? `${input.periodDays}d` : undefined,
+    period: input.periodDays != null ? m.period_days({ days: input.periodDays }) : undefined,
   };
 }

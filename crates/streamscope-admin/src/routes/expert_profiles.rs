@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse};
+use super::{ActionImpact, ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse};
 use crate::db::tenant::{Scoped, TenantConn};
 
 /// Response for `GET /api/v1/admin/profiles/{id}/expert`.
@@ -128,16 +128,12 @@ pub async fn set_analysis_start(
     })?;
     let members = scanning_expert_ids(db.conn(), id).await?;
     if members.is_empty() {
-        return Ok(Json(ActionResponse::ok().with_message(
-            "This profile runs no expert that reads sessions, so there is nothing to restart.",
-        )));
+        return Ok(Json(restarted(0, "This profile runs no expert that reads sessions, so there is nothing to restart.")));
     }
     // Nothing reads this profile's cursors, and a workspace assigned later must
     // start from then, not from a date set long before it.
     if !is_default && covered_workspaces(db.conn(), id, false).await?.is_empty() {
-        return Ok(Json(ActionResponse::ok().with_message(
-            "No workspace uses this profile, so there is nothing to restart.",
-        )));
+        return Ok(Json(restarted(0, "No workspace uses this profile, so there is nothing to restart.")));
     }
     let failed = |e: sqlx::Error| {
         tracing::error!("set analysis start: {e}");
@@ -221,7 +217,13 @@ pub async fn set_analysis_start(
     tx.commit().await.map_err(failed)?;
 
     audit_sink.record(Some(&before), Some(&serde_json::json!({ "from": from, "expert_ids": members })));
-    Ok(Json(ActionResponse::ok().with_message("Analysis restarts from this date at its next cycle.")))
+    Ok(Json(restarted(members.len(), "Analysis restarts from this date at its next cycle.")))
+}
+
+fn restarted(experts: usize, message: &str) -> ActionResponse {
+    ActionResponse::ok()
+        .with_message(message)
+        .with_impact(ActionImpact { experts_restarted: Some(experts), ..ActionImpact::default() })
 }
 
 

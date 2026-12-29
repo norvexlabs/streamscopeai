@@ -4,6 +4,7 @@
   import DetectionSection from '#lib/components/clients/DetectionSection.svelte';
   import ProfilesSection from '#lib/components/clients/ProfilesSection.svelte';
   import CliSessionsSection from '#lib/components/clients/CliSessionsSection.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   type ClientsTab = 'detection' | 'profiles' | 'cli-sessions';
   const CLIENTS_TABS = ['detection', 'profiles', 'cli-sessions'] as const satisfies readonly ClientsTab[];
@@ -11,12 +12,12 @@
 </script>
 
 <TabbedPage
-  title="Clients"
-  subtitle="Identify the AI clients hitting the gateway and serve them per-app quickstart config."
+  title={m.clients_page_title()}
+  subtitle={m.clients_page_subtitle()}
   tabs={[
-    { id: 'detection', label: 'Detection' },
-    { id: 'profiles', label: 'Profiles' },
-    { id: 'cli-sessions', label: 'CLI Sessions' },
+    { id: 'detection', label: m.clients_tab_detection() },
+    { id: 'profiles', label: m.common_profiles() },
+    { id: 'cli-sessions', label: m.clients_tab_cli_sessions() },
   ]}
   activeTab={clientsTab.current}
   onTabChange={(t: ClientsTab) => (clientsTab.current = t)}

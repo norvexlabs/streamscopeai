@@ -3,6 +3,7 @@
   // Pointing at a name fades the others; clicking it takes the series out, and
   // the value axis fits what is left. A rule of the plot (`references`) is named
   // after them; it is no switch.
+  import { m } from '#lib/paraglide/messages.js';
   import type { ChartReference, ChartSeries } from '#lib/chartSeries.js';
 
   let {
@@ -32,7 +33,7 @@
           { 'opacity-50 line-through': hidden.has(s.key) },
         ]}
         aria-pressed={!hidden.has(s.key)}
-        title={hidden.has(s.key) ? `Show ${s.label}` : `Hide ${s.label}`}
+        title={hidden.has(s.key) ? m.chart_series_show({ name: s.label }) : m.chart_series_hide({ name: s.label })}
         onclick={() => {
           onToggle(s.key);
           active = null;

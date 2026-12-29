@@ -5,6 +5,7 @@
   // (e.g. a cross-session issue's `source_session_ids`), it renders each as a
   // short chip linking to that session, tenant-scoped for the active plane.
   import { page } from '$app/state';
+  import { m } from '#lib/paraglide/messages.js';
 
   interface Props {
     /** Resolved session ids to render as links. */
@@ -27,7 +28,7 @@
       <a
         href={sessionHref(slug, page.url.pathname, sid, viewedWorkspace())}
         class="font-mono text-[11px] px-1.5 py-0.5 rounded-sm bg-(--bg-elevated) border border-(--border) text-(--accent) hover:border-(--accent) transition-colors"
-        title={`Open session ${sid}`}
+        title={m.session_open({ id: sid })}
       >{sid.slice(0, 8)}…</a>
     {/each}
   </div>

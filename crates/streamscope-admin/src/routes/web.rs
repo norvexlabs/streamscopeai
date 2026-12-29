@@ -305,7 +305,7 @@ fn normalize_credential(plain: &str) -> Result<String, ApiError> {
         return Err(ApiError::bad_request("credential must not be blank — send \"\" to clear it"));
     }
     if !key.chars().all(|c| c.is_ascii_graphic()) {
-        return Err(ApiError::bad_request("credential must be visible ASCII characters only"));
+        return Err(ApiError::bad_request("credential must contain only plain letters, digits and symbols (ASCII), with no spaces"));
     }
     Ok(key.to_string())
 }
@@ -439,7 +439,7 @@ pub async fn test_web(
     );
     if !settings.is_configured() {
         return Err(ApiError::bad_request(
-            "no backend configured — set web.backend and its endpoint before running a test",
+            "no search backend is set: choose one and save it, then run the test",
         )
         .code(ApiErrorCode::WebBackendUnconfigured));
     }
@@ -570,7 +570,7 @@ pub async fn test_web(
                 _ => String::new(),
             };
             let public = format!(
-                "test search failed ({category}){reason}; see web_audit for the row"
+                "the test search failed ({category}){reason}. The Web audit log has the details"
             );
             // Operator-config issues (no backend, missing credential, invalid
             // config / URL, scheme refused, filter denied) → 400. Upstream
@@ -710,7 +710,7 @@ async fn rotate_builtin_credential(
         // tenant hasn't completed first-startup seeding. Surface so the UI
         // can suggest a retry rather than silently swallow.
         return Err(ApiError::service_unavailable(
-            "builtin-web upstream row not found — tenant seeding incomplete",
+            "the built-in Web server of this tenant is not ready yet: try again in a moment",
         )
         .code(ApiErrorCode::TenantSeedingIncomplete));
     }

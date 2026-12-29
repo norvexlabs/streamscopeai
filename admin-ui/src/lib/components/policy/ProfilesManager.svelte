@@ -1,4 +1,7 @@
 <script lang="ts">
+  import Skeleton from '#lib/components/Skeleton.svelte';
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import { untrack } from 'svelte';
   import { adminApi } from '#lib/api-client.js';
@@ -13,6 +16,9 @@
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
   import { page } from '$app/state';
+  import { goto } from '$app/navigation';
+  import { Popover } from 'bits-ui';
+  import RowMenu from '#lib/components/menu/RowMenu.svelte';
   import { scopeHref } from '#lib/tenant.js';
   import { fetchAllPages } from '#lib/api-helpers.js';
   import { profileUsage, usedByLabel } from '#lib/profileUsage.js';
@@ -74,7 +80,7 @@
       params: { query: { kind, offset: 0, limit: 200 } },
     });
     if (error) {
-      loadError = extractError(error, `Failed to load ${noun}s`);
+      loadError = extractError(error, m.profile_load_failed({ nouns: info.nouns }));
     } else {
       profiles = data?.items ?? [];
       // Keep the shared profile list (drives the workspace pickers) in sync.
@@ -164,13 +170,13 @@
     if (error) {
       const code = extractErrorCode(error);
       if (code === 'profile_name_taken') {
-        toast.error('Name already in use', { body: 'Pick a different name for this profile.' });
+        toast.error(m.profile_name_taken(), { body: m.profile_name_taken_body() });
       } else {
-        toast.error('Failed to create profile', { body: extractError(error), code: code ?? undefined });
+        toast.error(m.profile_create_failed(), { body: extractError(error), code: code ?? undefined });
       }
       return;
     }
-    toast.success('Profile created');
+    toast.success(m.profile_created());
     showCreate = false;
     await load();
   }
@@ -192,8 +198,8 @@
       params: { path: { id: editId } },
       body: { name: editName.trim(), description: editDescription.trim() || null },
     });
-    if (error) { toast.error('Failed to save', { body: extractError(error) }); return; }
-    toast.success('Profile updated');
+    if (error) { toast.error(m.common_save_failed(), { body: extractError(error) }); return; }
+    toast.success(m.profile_updated());
     showEdit = false;
     await load();
   }
@@ -212,6 +218,11 @@
     return base;
   }
   const promotionMode = $derived(confirmDefault ? modeChangeOnPromotion(confirmDefault) : null);
+  const promotionMessage = $derived.by(() => {
+    const name = confirmDefault?.name ?? m.profile_this();
+    if (isClientAccess) return m.profile_promote_clients({ name });
+    return promotionMode === 'observe' ? m.profile_promote_observe({ name }) : m.profile_promote_block({ name });
+  });
   function askDefault(p: Profile) {
     if (isClientAccess || modeChangeOnPromotion(p)) confirmDefault = p;
     else void setDefault(p);
@@ -221,8 +232,8 @@
     const { error } = await adminApi.POST('/api/v1/admin/profiles/{id}/actions/set-default', {
       params: { path: { id: p.id } },
     });
-    if (error) { toast.error('Failed to set default', { body: extractError(error) }); return; }
-    toast.success(`${p.name} is now the default`);
+    if (error) { toast.error(m.profile_set_default_failed(), { body: extractError(error) }); return; }
+    toast.success(m.profile_now_default({ name: p.name }));
     await load();
   }
 
@@ -240,13 +251,13 @@
     if (error) {
       const code = extractErrorCode(error);
       if (code === 'profile_default_protected') {
-        toast.error('Cannot delete the default', { body: 'Set another profile as default first.' });
+        toast.error(m.profile_delete_default(), { body: m.profile_delete_default_body() });
       } else {
-        toast.error('Failed to delete', { body: extractError(error) });
+        toast.error(m.common_delete_failed(), { body: extractError(error) });
       }
       return;
     }
-    toast.success('Profile deleted');
+    toast.success(m.profile_deleted());
     await load();
   }
 
@@ -255,51 +266,48 @@
   }
 </script>
 
-<div class="flex items-start justify-between mb-4 gap-4">
-  {#if isClientAccess}
-  <p class="text-sm text-(--text-secondary) max-w-2xl">
-    The <strong>Default</strong> applies to every workspace with no profile of its own. Another
-    profile is an independent copy: assign it to a workspace (Workspaces → Access) to give that team
-    its own {info.distinct}. An edit to the Default does not reach it.
-    {info.openHint}
+<div class="mb-3 flex items-center justify-between gap-4">
+  <p class="text-sm text-(--text-secondary)">
+    {isClientAccess ? m.profile_intro_short_copies() : m.profile_intro_short_layers()}
+    <Popover.Root>
+      <Popover.Trigger class="ml-1 text-(--accent) hover:underline">{m.profile_how()}</Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Content align="start" sideOffset={6} aria-label={m.profile_how()} class="z-50 w-96 max-w-[calc(100vw-2rem)] rounded-xl border border-(--border) bg-(--bg-secondary) p-4 text-sm text-(--text-secondary) shadow-(--shadow-pop)">
+          <RichText text={isClientAccess ? m.profile_intro_copies({ distinct: info.distinct }) : m.profile_intro_layers({ nothing: info.offRuns })} />
+          {info.openHint}
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
   </p>
-  {:else}
-  <p class="text-sm text-(--text-secondary) max-w-2xl">
-    The <strong>Default</strong> is the shared base. <strong>Layered</strong> profiles build on it
-    (no duplication); <strong>Standalone</strong> profiles are independent (forked from the built-in
-    defaults, or blank). A workspace assigned <strong>Off</strong> runs {info.offRuns}.
-    {info.openHint}
-  </p>
-  {/if}
-  <button onclick={openCreate} class="px-3 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) shrink-0">+ New profile</button>
+  <button onclick={openCreate} class="btn-primary shrink-0">{m.profile_new_button()}</button>
 </div>
 
 {#if loading}
-  <div class="text-sm text-(--text-secondary)">Loading…</div>
+  <Skeleton />
 {:else if loadError}
   <FormError message={loadError} />
 {:else}
   {#if profiles.length === 0}
-    <EmptyState title={`No ${noun}s`} body={`Create one to apply a distinct ${info.distinct} to a workspace.`} />
+    <EmptyState title={m.profile_empty_title({ nouns: info.nouns })} body={m.profile_empty_body({ distinct: info.distinct })} />
   {:else}
     <div class="card divide-y divide-(--border)">
       {#each profiles as p (p.id)}
-        <div class="px-5 py-3 flex items-center justify-between gap-4" data-testid="profile-row" data-profile={p.name}>
-          <a href={manageLink(p.id)} class="min-w-0 group">
+        <div class="px-4 py-2 flex items-center justify-between gap-4 hover:bg-(--bg-elevated)" data-testid="profile-row" data-profile={p.name}>
+          <a href={manageLink(p.id)} class="min-w-0 flex-1 group">
             <div class="flex items-center gap-2">
               <span class="text-sm text-(--text-primary) group-hover:text-(--accent) truncate">{p.name}</span>
               {#if p.is_default}
-                <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--accent)/10 text-(--accent)">Default</span>
+                <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--accent)/10 text-(--accent)">{m.common_default()}</span>
               {:else if isClientAccess}
                 <!-- Every profile of the kind is an independent copy: no mode to tell apart. -->
               {:else if p.standalone}
-                <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--bg-secondary) text-(--text-secondary)">Standalone</span>
+                <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--bg-secondary) text-(--text-secondary)">{m.profile_standalone()}</span>
               {:else}
-                <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--bg-secondary) text-(--text-secondary)">Layered</span>
+                <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--bg-secondary) text-(--text-secondary)">{m.profile_layered()}</span>
               {/if}
               {#if p.effective_tool_enforcement === 'observe'}
                 <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--tag-blue-bg) text-(--tag-blue-text)" data-testid="profile-observe"
-                  title="Block, ask and rewrite rules are recorded, not applied">{!p.tool_enforcement && !p.is_default && !p.standalone ? 'Observe (Default)' : 'Observe'}</span>
+                  title={m.tool_policy_observe_chip_hint()}>{!p.tool_enforcement && !p.is_default && !p.standalone ? m.tool_policy_observe_default() : m.common_observe()}</span>
               {/if}
             </div>
             {#if p.description}<p class="text-xs text-(--text-secondary) truncate">{p.description}</p>{/if}
@@ -310,16 +318,14 @@
           <div class="flex items-center gap-4 shrink-0">
             {#if profileCount(info, p)}
               {const count = $derived(profileCount(info, p))}
-              <span class="text-xs font-mono text-(--text-secondary)" title={count?.title}>{count?.text}</span>
+              <span class="text-xs tabular-nums text-(--text-secondary)" title={count?.title}>{count?.text}</span>
             {/if}
-            <a href={manageLink(p.id)} class="text-xs text-(--accent) hover:underline">Edit →</a>
-            <button onclick={() => openEdit(p)} class="text-xs text-(--text-secondary) hover:text-(--text-primary)">Rename</button>
-            {#if !p.is_default}
-              {#if !p.ready_made}
-                <button onclick={() => askDefault(p)} class="text-xs text-(--text-secondary) hover:text-(--text-primary)">Set as default</button>
-              {/if}
-              <button onclick={() => askDelete(p)} class="text-xs text-(--error) hover:underline">Delete</button>
-            {/if}
+            <RowMenu name={p.name} actions={[
+              { label: m.common_edit(), run: () => void goto(manageLink(p.id)) },
+              { label: m.profile_rename(), run: () => openEdit(p) },
+              p.is_default || p.ready_made ? null : { label: m.profile_set_default(), run: () => askDefault(p) },
+              p.is_default ? null : { label: m.common_delete(), run: () => askDelete(p), danger: true },
+            ]} />
           </div>
         </div>
       {/each}
@@ -328,75 +334,75 @@
 {/if}
 
 <!-- Create -->
-<Modal open={showCreate} title={`New ${noun}`} onclose={() => (showCreate = false)} maxWidth="max-w-md">
+<Modal open={showCreate} title={m.profile_new_title({ noun })} onclose={() => (showCreate = false)} maxWidth="max-w-md">
   <div class="space-y-4">
-    <FormField label="Name"><TextInput bind:value={newName} placeholder={info.placeholder} /></FormField>
-    <FormField label="Description"><TextInput bind:value={newDescription} placeholder="Optional" /></FormField>
+    <FormField label={m.common_name()}><TextInput bind:value={newName} placeholder={info.placeholder} /></FormField>
+    <FormField label={m.common_description()}><TextInput bind:value={newDescription} placeholder={m.common_optional()} /></FormField>
     {#if isClientAccess}
-    <FormField label="Start from" help="The new profile is an independent copy: later edits to its source do not reach it.">
+    <FormField label={m.profile_start_from()} help={m.profile_start_from_help()}>
       <SelectInput bind:value={startSource}>
         {#each profiles as p (p.id)}
-          <option value={p.id}>Copy {p.name}{p.is_default ? ' (default)' : ''}</option>
+          <option value={p.id}>{p.is_default ? m.profile_copy_of_default({ name: p.name }) : m.profile_copy_of({ name: p.name })}</option>
         {/each}
         <option value="seed">{info.seedOption}</option>
       </SelectInput>
     </FormField>
     {:else}
-    <FormField label="Relationship to the Default" help={newMode === 'layered'
-      ? 'Builds on the Default and adds only its own — no duplication; tracks Default edits.'
-      : 'Independent of the Default — owns its full content.'}>
+    <FormField label={m.profile_relationship()} help={newMode === 'layered'
+      ? m.profile_relationship_layered()
+      : m.profile_relationship_standalone()}>
       <SelectInput bind:value={newMode}>
-        <option value="layered">Layered — build on the Default</option>
-        <option value="standalone">Standalone — independent copy</option>
+        <option value="layered">{m.profile_option_layered()}</option>
+        <option value="standalone">{m.profile_option_standalone()}</option>
       </SelectInput>
     </FormField>
-    <FormField label="Start from">
+    <FormField label={m.profile_start_from()}>
       <SelectInput bind:value={startSource}>
         {#if newMode === 'standalone'}
           <option value="seed">{info.seedOption}</option>
         {/if}
-        <option value="blank">{info.blankOption ?? (newMode === 'layered' ? 'Blank — just the Default' : 'Blank — empty')}</option>
+        <option value="blank">{info.blankOption ?? (newMode === 'layered' ? m.profile_blank_layered() : m.profile_blank_standalone())}</option>
         {#each profiles as p (p.id)}
-          <option value={p.id}>Copy {p.name}{p.is_default ? ' (default)' : ''}</option>
+          <option value={p.id}>{p.is_default ? m.profile_copy_of_default({ name: p.name }) : m.profile_copy_of({ name: p.name })}</option>
         {/each}
       </SelectInput>
     </FormField>
     {#if isTools}
-    <FormField label="Mode" help="Observe records what block, ask and rewrite rules would do, without applying them.">
+    <FormField label={m.common_mode()} help={m.tool_policy_observe_help()}>
       <SelectInput bind:value={newEnforcement} onchange={() => (enforcementForced = false)}>
         {#if newMode === 'layered'}
-          <option value="follow">Follow the Default</option>
+          <option value="follow">{m.tool_policy_follow_default()}</option>
         {/if}
-        <option value="observe">Observe — record only, change nothing</option>
-        <option value="enforce">Block — apply the block, ask and rewrite rules</option>
+        <option value="observe">{m.tool_policy_option_observe()}</option>
+        <option value="enforce">{m.tool_policy_option_block()}</option>
       </SelectInput>
     </FormField>
     {/if}
     {/if}
     <div class="flex justify-end gap-2">
-      <button onclick={() => (showCreate = false)} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary)">Cancel</button>
-      <button onclick={create} disabled={creating || !newName.trim()} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">{creating ? 'Creating…' : 'Create'}</button>
+      <button onclick={() => (showCreate = false)} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary)">{m.common_cancel()}</button>
+      <button onclick={create} disabled={creating || !newName.trim()} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">{creating ? m.common_creating() : m.common_create()}</button>
     </div>
   </div>
 </Modal>
 
 <!-- Rename -->
-<Modal open={showEdit} title={`Edit ${noun}`} onclose={() => (showEdit = false)} maxWidth="max-w-md">
+<Modal open={showEdit} title={m.profile_edit_title({ noun })} onclose={() => (showEdit = false)} maxWidth="max-w-md">
   <div class="space-y-4">
-    <FormField label="Name"><TextInput bind:value={editName} /></FormField>
-    <FormField label="Description"><TextInput bind:value={editDescription} placeholder="Optional" /></FormField>
+    <FormField label={m.common_name()}><TextInput bind:value={editName} /></FormField>
+    <FormField label={m.common_description()}><TextInput bind:value={editDescription} placeholder={m.common_optional()} /></FormField>
     <div class="flex justify-end gap-2">
-      <button onclick={() => (showEdit = false)} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary)">Cancel</button>
-      <button onclick={saveEdit} disabled={!editName.trim()} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">Save</button>
+      <button onclick={() => (showEdit = false)} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary)">{m.common_cancel()}</button>
+      <button onclick={saveEdit} disabled={!editName.trim()} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">{m.common_save()}</button>
     </div>
   </div>
 </Modal>
 
 <ConfirmDialog
   open={!!confirmId}
-  title={`Delete ${noun}`}
-  message={'Delete this profile? Its own content is removed and any workspace using it falls back to the Default.'}
-  confirmLabel="Delete"
+  title={m.profile_delete_title({ noun })}
+  message={m.profile_delete_body()}
+  confirmLabel={m.common_delete()}
   destructive
   onconfirm={doDelete}
   oncancel={() => (confirmId = '')}
@@ -404,11 +410,9 @@
 
 <ConfirmDialog
   open={!!confirmDefault}
-  title="Set as default"
-  message={isClientAccess
-    ? `Make ${confirmDefault?.name ?? 'this profile'} the Default? Every workspace with no profile of its own, and the Agent and Inline AI workspaces, follow its clients and sandbox rules at their developers' next provision, sync or run; the portal Quickstart follows on its next load.`
-    : `Make ${confirmDefault?.name ?? 'this profile'} the Default? The Default keeps its mode, so ${confirmDefault?.name ?? 'this profile'} will run in ${promotionMode === 'observe' ? 'Observe — its block, ask and rewrite rules recorded, not applied' : 'Block — its block, ask and rewrite rules applied'} in the workspaces that use it.`}
-  confirmLabel="Set as default"
+  title={m.profile_set_default()}
+  message={promotionMessage}
+  confirmLabel={m.profile_set_default()}
   onconfirm={() => confirmDefault && setDefault(confirmDefault)}
   oncancel={() => (confirmDefault = null)}
 />

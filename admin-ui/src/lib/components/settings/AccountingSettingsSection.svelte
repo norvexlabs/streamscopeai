@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   // Accounting — the currency every budget cap, spend aggregate and audit total
   // is reported in, plus the conversion table that gets a provider's own quote
   // into it. A model priced in a currency with no usable rate records NO spend
@@ -8,6 +9,7 @@
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { setAccountingCurrency } from '#lib/currency.svelte.js';
+  import RichText from '#lib/components/RichText.svelte';
   import Callout from '#lib/components/Callout.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import NumberInput from '#lib/components/forms/NumberInput.svelte';
@@ -119,7 +121,7 @@
     });
     saving = false;
     if (err) {
-      toast.error('Failed to save accounting settings', {
+      toast.error(m.settings_acc_save_failed(), {
         body: extractError(err),
         code: extractErrorCode(err) ?? undefined,
       });
@@ -129,7 +131,7 @@
       draft.savedChanges(sent, { currency: data.accounting_currency, rows: toRows(data.fx) });
       showStored(data);
     }
-    toast.success('Accounting settings saved');
+    toast.success(m.settings_acc_saved());
   }
 
   onMount(load);
@@ -137,23 +139,21 @@
 
 <div class="space-y-4">
   <div>
-    <h3 class="text-lg font-semibold text-(--text-primary)">Accounting</h3>
+    <h3 class="text-lg font-semibold text-(--text-primary)">{m.settings_tab_accounting()}</h3>
     <p class="text-sm text-(--text-secondary) mt-1">
-      The currency this tenant's budgets, spend figures and audit totals are stated in, and the
-      rates that convert a provider's own quote into it. An audit row keeps the currency it was
-      written in — changing the setting restates nothing that has already been reported.
+      {m.settings_acc_intro()}
     </p>
   </div>
 
   <StoredForm {loading} error={loadError} onretry={load}>
     {#if unconvertible.length > 0}
-      <Callout severity="error" title="Some models are being billed as unstated">
+      <Callout severity="error" title={m.settings_acc_unstated_title()}>
         <p>
-          No usable rate converts <span class="font-mono">{unconvertible.join(', ')}</span> into
-          <span class="font-mono">{savedCurrency}</span>. Every request against a model priced in
-          {unconvertible.length === 1 ? 'that currency' : 'those currencies'} records
-          <strong>no spend</strong> and is flagged, so budgets covering those models do not enforce.
-          Add a conversion rate below, or reprice the models.
+          <RichText
+            text={unconvertible.length === 1
+              ? m.settings_acc_unstated_one({ codes: unconvertible[0], currency: savedCurrency })
+              : m.settings_acc_unstated_other({ codes: unconvertible.join(', '), currency: savedCurrency })}
+          />
         </p>
       </Callout>
     {/if}
@@ -161,19 +161,19 @@
     <div class="card p-6 space-y-4">
       <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <FormField
-          label="Accounting currency"
+          label={m.settings_acc_currency()}
           for="accounting-currency"
-          help="Three-letter ISO 4217 code."
+          help={m.settings_acc_currency_help()}
         >
           <CurrencyInput id="accounting-currency" bind:value={draft.value.currency} />
         </FormField>
         <div class="sm:col-span-2">
           <span class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1">
-            Currencies in use
+            {m.settings_acc_in_use()}
           </span>
           {#if currenciesInUse.length === 0}
             <p class="text-xs text-(--text-secondary)">
-              No model in this tenant carries a price yet.
+              {m.settings_acc_none_priced()}
             </p>
           {:else}
             <div class="flex flex-wrap gap-1.5">
@@ -185,29 +185,24 @@
                       ? 'teal'
                       : 'neutral'}
                   title={unconvertible.includes(code)
-                    ? 'No usable rate into the accounting currency — spend against these models is not recorded'
+                    ? m.settings_acc_tip_no_rate()
                     : code === savedCurrency
-                      ? 'The accounting currency — no conversion needed'
-                      : 'Converted through the table below'}
+                      ? m.settings_acc_tip_own()
+                      : m.settings_acc_tip_converted()}
                 >{code}</TagBadge>
               {/each}
             </div>
             <p class="text-[10px] text-(--text-secondary) mt-1.5">
-              Currencies this tenant's own models are priced in, across its catalog and its per-model
-              overrides.
+              {m.settings_acc_in_use_help()}
             </p>
           {/if}
         </div>
       </div>
 
       {#if currencyChanged}
-        <Callout severity="warning" title="Changing the currency restarts the open spend windows">
+        <Callout severity="warning" title={m.settings_acc_change_title()}>
           <p>
-            The running daily and monthly totals are denominated in
-            <span class="font-mono">{savedCurrency}</span>, so they cannot be carried over —
-            saving restarts both windows at zero in
-            <span class="font-mono">{draft.value.currency.trim().toUpperCase()}</span>. Rows already written
-            keep the currency they were written in.
+            <RichText text={m.settings_acc_change_body({ old: savedCurrency, new: draft.value.currency.toUpperCase().replace(/[^A-Z]/g, '') })} />
           </p>
         </Callout>
       {/if}
@@ -216,42 +211,39 @@
     <div class="card p-6 space-y-3">
       <div class="flex items-start justify-between gap-4">
         <div>
-          <h4 class="text-sm font-semibold text-(--text-primary)">Conversion table</h4>
+          <h4 class="text-sm font-semibold text-(--text-primary)">{m.settings_acc_table()}</h4>
           <p class="text-xs text-(--text-secondary) mt-1">
-            One multiplier per pair: 1 <span class="font-mono">from</span> buys this many
-            <span class="font-mono">to</span>. A pair configured in one direction serves both — the
-            inverse is exact, so there is no need to enter it twice.
+            <RichText text={m.settings_acc_table_help()} />
           </p>
         </div>
         <button
           type="button"
           onclick={addRow}
           class="shrink-0 px-3 py-1.5 rounded-lg border border-(--border) text-xs font-medium text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors"
-        >+ Add pair</button>
+        >{m.settings_acc_add()}</button>
       </div>
 
       {#if draft.value.rows.length === 0}
         <p class="text-xs text-(--text-secondary) py-2">
-          No conversion rates configured. Only models already priced in
-          <span class="font-mono">{savedCurrency}</span> can be billed.
+          <RichText text={m.settings_acc_no_rates({ currency: savedCurrency })} />
         </p>
       {:else}
         <div class="space-y-2">
           {#each draft.value.rows as row, i (row)}
             {const dupe = $derived(duplicatePairs.has(`${row.from.toUpperCase()}>${row.to.toUpperCase()}`))}
             <div class="flex items-center gap-2">
-              <div class="w-24"><CurrencyInput bind:value={row.from} placeholder="From" /></div>
+              <div class="w-24"><CurrencyInput bind:value={row.from} placeholder={m.settings_acc_from()} /></div>
               <Icon name="chevronRight" size="sm" tone="neutral" />
-              <div class="w-24"><CurrencyInput bind:value={row.to} placeholder="To" /></div>
+              <div class="w-24"><CurrencyInput bind:value={row.to} placeholder={m.settings_acc_to()} /></div>
               <div class="w-36">
-                <NumberInput bind:value={row.rate} step="any" min="0" placeholder="Rate" mono />
+                <NumberInput bind:value={row.rate} step="any" min="0" placeholder={m.settings_acc_rate()} mono />
               </div>
               {#if dupe}
-                <span class="text-[10px] text-(--error-text)">Duplicate pair</span>
+                <span class="text-[10px] text-(--error-text)">{m.settings_acc_dupe()}</span>
               {/if}
               <button
                 type="button"
-                aria-label="Remove this pair"
+                aria-label={m.settings_acc_remove()}
                 onclick={() => removeRow(i)}
                 class="ml-auto p-1.5 rounded-sm text-(--error) hover:bg-(--error-bg) transition-colors"
               >
@@ -264,7 +256,7 @@
 
       {#if incompleteRows}
         <p class="text-xs text-(--text-secondary)">
-          Rows missing a currency or a positive rate are dropped on save.
+          {m.settings_acc_incomplete()}
         </p>
       {/if}
     </div>
@@ -272,7 +264,7 @@
     {#if draft.dirty}
       <SaveBar
         {saving}
-        problem={duplicatePairs.size > 0 ? 'Two rows describe the same pair — remove one before saving.' : null}
+        problem={duplicatePairs.size > 0 ? m.settings_acc_dupe_problem() : null}
         data-testid="settings-save-bar"
         ondiscard={() => draft.discard()}
         onsave={handleSave}

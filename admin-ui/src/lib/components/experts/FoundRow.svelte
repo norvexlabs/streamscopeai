@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   /** A finished session in which experts found something: the badge, what the first
    *  finding is, and the way to it. */
   import { page } from '$app/state';
@@ -20,11 +21,11 @@
   <span class="min-w-0 flex-1">
     {#if first}
       <span class="block truncate text-sm text-(--text-primary)">
-        {[whatText(first), whereText(first), scoreText(first)].filter(Boolean).join(' · ')}{#if found.findings.length > 1}<span class="text-(--text-secondary)">, and {found.findings.length - 1} more</span>{/if}
+        {[whatText(first), whereText(first), scoreText(first)].filter(Boolean).join(' · ')}{#if found.findings.length > 1}<span class="text-(--text-secondary)">{m.expert_found_more({ count: found.findings.length - 1 })}</span>{/if}
       </span>
     {/if}
     <span class="mt-0.5 block truncate text-xs text-(--text-secondary)">
-      {[found.title ?? 'Session', found.user_email, found.workspace].filter(Boolean).join(' · ')}
+      {[found.title ?? m.common_session(), found.user_email, found.workspace].filter(Boolean).join(' · ')}
     </span>
   </span>
   <span class="shrink-0 pt-0.5 text-xs text-(--text-secondary)">{formatTimeAgo(found.at)}</span>

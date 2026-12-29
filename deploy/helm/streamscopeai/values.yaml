@@ -182,17 +182,16 @@ metrics:
     # Extra labels for the ServiceMonitor objects (e.g. release: prometheus).
     labels: {}
   # Prometheus Operator PrometheusRule with the product's recording rules and
-  # alerts (SLO burn rates, audit loss, configuration sync, degraded boot,
-  # background workers, PostgreSQL). Requires the PrometheusRule CRD. Each
+  # alerts (gateway errors and delay, providers, capacity, audit loss,
+  # configuration, control plane, background jobs, PostgreSQL). Requires the PrometheusRule CRD. Each
   # alert's runbook is a section of the Operator Guide.
   prometheusRule:
     enabled: false
     # Extra labels, the ones your Prometheus selects rules by (e.g. release: prometheus).
     labels: {}
-  # The Essential, Gateway and Control plane Grafana dashboards, one ConfigMap
-  # each, for Grafana's dashboard sidecar (kube-prometheus-stack's
-  # sidecar.dashboards). Each picks its Prometheus data source itself. Two
-  # Essential tiles read the recording rules of prometheusRule above.
+  # The Grafana dashboard, a ConfigMap for Grafana's dashboard sidecar
+  # (kube-prometheus-stack's sidecar.dashboards). It has a control to choose
+  # the Prometheus data source.
   grafanaDashboards:
     enabled: false
     # The label the sidecar watches (its `label` / `labelValue` settings).

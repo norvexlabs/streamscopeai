@@ -8,6 +8,8 @@
 
 import { redirect } from '@sveltejs/kit';
 
+import { m } from '#lib/paraglide/messages.js';
+import { serverErrorText } from '#lib/server-errors.js';
 import { getTenantAuthInfo } from '#lib/server/tenant-auth.js';
 import { adminFetch } from '#lib/server/admin-fetch.js';
 
@@ -40,10 +42,10 @@ export function isValidSlug(slug: string): boolean {
 export async function redirectToLogin(slug: string, returnTo: string): Promise<string> {
   const tenant = await getTenantAuthInfo(slug);
   if (tenant === 'unavailable') {
-    return 'Sign-in is temporarily unavailable — try again in a moment';
+    return m.oidc_err_unavailable();
   }
   if (tenant === 'not_found') {
-    return 'Tenant not found';
+    return m.login_tenant_not_found();
   }
   const target =
     tenant.mcp_oauth_delegate_to_oidc && tenant.auth_mode === 'oidc'
@@ -74,7 +76,7 @@ export function redirectToClient(
   slug: string,
 ): { error: string; slug: string } {
   if (!redirectTo.startsWith(expectedPrefix)) {
-    return { error: 'Authorization server returned mismatched redirect URI', slug };
+    return { error: m.consent_err_redirect(), slug };
   }
   // The client's redirect URI is its own origin (a loopback port, a custom
   // scheme), which a redirect takes only when told so.
@@ -119,12 +121,12 @@ export async function postAuthorize<T>(
       return {
         outcome: 'error',
         status: res.status,
-        message: data.error?.message || `${action} failed (${res.status})`,
+        message: serverErrorText(data.error?.code, data.error?.message) || m.consent_err_step({ action, status: res.status }),
         code: data.error?.code,
       };
     }
     return { outcome: 'ok', data: (await res.json()) as T };
   } catch {
-    return { outcome: 'error', status: 502, message: 'Failed to contact authorization server' };
+    return { outcome: 'error', status: 502, message: m.consent_err_unreachable() };
   }
 }

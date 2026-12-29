@@ -56,7 +56,7 @@ pub(crate) async fn verify_workspace_manager(
     if let Some(bound) = user.key_workspace_id
         && bound != workspace_id
     {
-        return Err(ApiError::forbidden("this key is scoped to a different workspace")
+        return Err(ApiError::forbidden("this key belongs to another workspace")
             .code(ApiErrorCode::WorkspaceManagerRequired));
     }
     let role = crate::routes::workspaces::member_role(db, workspace_id, user.user_id).await?;
@@ -80,7 +80,7 @@ pub(crate) fn confine_to_key_workspace(
     workspace_id: Uuid,
 ) -> Result<(), ApiError> {
     key_confined_to(user, workspace_id, || {
-        ApiError::forbidden("this key is scoped to a different workspace").code(ApiErrorCode::WorkspaceManagerRequired)
+        ApiError::forbidden("this key belongs to another workspace").code(ApiErrorCode::WorkspaceManagerRequired)
     })
 }
 

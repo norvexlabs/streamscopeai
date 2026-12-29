@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractSettings } from '#lib/api-helpers.js';
   import { thref } from '#lib/tenant.js';
@@ -54,55 +55,55 @@
   const totalErrors = $derived(stats?.transforms.reduce((s, t) => s + t.error_count, 0) ?? 0);
 </script>
 
-<DashboardScaffold {error} title="Transforms" subtitle="Programs applied to requests and responses, hit rates, errors">
+<DashboardScaffold {error} title={m.common_transforms()} subtitle={m.dash_tr_subtitle()}>
   {#snippet filters()}
     {#if failMode}
       <a
         href={thref(slug, '/settings?tab=scripts')}
-        title="Configure script fail mode"
+        title={m.dash_tr_configure()}
         class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs border transition-colors {failMode === 'closed'
           ? 'border-(--warning-border) bg-(--warning-bg) text-(--warning-text) hover:bg-(--bg-elevated)'
           : 'border-(--border) text-(--text-secondary) hover:bg-(--bg-elevated)'}"
       >
         <span class="w-1.5 h-1.5 rounded-full {failMode === 'closed' ? 'bg-(--warning)' : 'bg-(--success)'}"></span>
-        Fail mode: {failMode}
+        {failMode === 'closed' ? m.dash_tr_fail_closed() : m.dash_tr_fail_open()}
       </a>
     {/if}
   {/snippet}
-  <MetricGrid class="mb-8">
+  <MetricGrid class="mb-4">
     <MetricCard
       {loading}
-      label="Total requests"
-      period={`${consoleScope.periodDays}d`}
+      label={m.dash_tr_total()}
+      period={m.period_days({ days: consoleScope.periodDays })}
       value={stats ? formatCount(stats.total_requests) : '--'}
       icon="requests"
       trendValue={stats?.total_requests}
     />
     <MetricCard
       {loading}
-      label="Modified requests"
-      period={`${consoleScope.periodDays}d`}
+      label={m.dash_tr_modified()}
+      period={m.period_days({ days: consoleScope.periodDays })}
       value={stats ? formatCount(stats.requests_with_transforms) : '--'}
       subtitle={stats && stats.total_requests > 0
-        ? `${Math.round((stats.requests_with_transforms / stats.total_requests) * 100)}% of requests`
+        ? m.dash_tr_of_requests({ pct: formatShare(stats.requests_with_transforms, stats.total_requests) })
         : undefined}
       icon="bolt"
       trendValue={stats?.requests_with_transforms}
     />
     <MetricCard
       {loading}
-      label="Programs that ran"
-      period={`${consoleScope.periodDays}d`}
+      label={m.dash_tr_ran()}
+      period={m.period_days({ days: consoleScope.periodDays })}
       value={stats ? stats.transforms.length : '--'}
       icon="settings"
       trendValue={stats?.transforms.length}
     />
     <MetricCard
       {loading}
-      label="Failed runs"
-      period={`${consoleScope.periodDays}d`}
+      label={m.dash_tr_failed_runs()}
+      period={m.period_days({ days: consoleScope.periodDays })}
       value={stats ? formatCount(totalErrors) : '--'}
-      subtitle={totalRuns > 0 ? `${formatShare(totalErrors, totalRuns)} of runs` : undefined}
+      subtitle={totalRuns > 0 ? m.dash_tr_of_runs({ pct: formatShare(totalErrors, totalRuns) }) : undefined}
       icon="errorCircle"
       valueColor={totalErrors > 0 ? 'var(--error)' : 'var(--text-primary)'}
       trendValue={stats ? totalErrors : undefined}
@@ -111,21 +112,21 @@
 
   <Panel
     flush
-    title="Programs"
-    subtitle="Failing first, then busiest. One request can run several."
+    title={m.dash_tr_programs()}
+    subtitle={m.dash_tr_programs_sub()}
     {loading}
     empty={!loading && programs.length === 0}
-    emptyMessage="No transform ran in this period."
+    emptyMessage={m.dash_tr_none()}
   >
     {#snippet headerExtra()}<PeriodBadge period={consoleScope.periodDays} />{/snippet}
     <DataTable
       columns={[
-        { key: 'name', label: 'Program' },
-        { key: 'runs', label: 'Runs', numeric: true },
-        { key: 'modified', label: 'Changed the request', numeric: true },
-        { key: 'passed', label: 'Left it as is', numeric: true },
-        { key: 'errors', label: 'Failed', numeric: true },
-        { key: 'last', label: 'Last run', numeric: true },
+        { key: 'name', label: m.dash_tr_program() },
+        { key: 'runs', label: m.dash_tr_runs(), numeric: true },
+        { key: 'modified', label: m.dash_tr_changed(), numeric: true },
+        { key: 'passed', label: m.dash_tr_left(), numeric: true },
+        { key: 'errors', label: m.dash_failed(), numeric: true },
+        { key: 'last', label: m.dash_tr_last(), numeric: true },
       ]}
       items={programs}
       getKey={(t) => t.name}
@@ -133,7 +134,7 @@
     >
       {#snippet cell(t, column)}
         {#if column === 'name'}
-          <span class={t.id ? 'font-medium' : 'text-(--text-secondary)'} title={t.id ? undefined : 'This program no longer exists'}>{t.name}</span>
+          <span class={t.id ? 'font-medium' : 'text-(--text-secondary)'} title={t.id ? undefined : m.dash_tr_gone()}>{t.name}</span>
         {:else if column === 'runs'}{formatCount(t.total)}
         {:else if column === 'modified'}{formatCount(t.modify_count)} <span class="text-xs">({formatShare(t.modify_count, t.total)})</span>
         {:else if column === 'passed'}{formatCount(t.pass_count)}

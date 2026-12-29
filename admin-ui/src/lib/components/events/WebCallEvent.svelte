@@ -1,8 +1,9 @@
 <script lang="ts">
   import type { components } from '#lib/generated/api-types.js';
-  import { formatBytes, formatDuration } from '#lib/formatters.js';
+  import { formatBytes, formatDuration, formatNumber } from '#lib/formatters.js';
   import { formatArgValue, parseArgs } from './tool-helpers';
   import { m } from '#lib/paraglide/messages.js';
+  import { formatErrorCategory } from '#lib/failures.js';
 
   type WebAuditLogEntry = components['schemas']['WebAuditLogEntry'];
   type WebProviderResponse = components['schemas']['WebProviderResponse'];
@@ -52,6 +53,12 @@
   );
   let stripped = $derived(isStripped(providerResponse));
 
+  const results = $derived.by(() => {
+    const count = row.result_count ?? 0;
+    if (row.operation === 'fetch') return count === 1 ? m.web_docs_one() : m.web_docs_other({ count: formatNumber(count) });
+    return count === 1 ? m.web_hits_one() : m.web_hits_other({ count: formatNumber(count) });
+  });
+
   let isError = $derived(
     row.error_category != null
       || (row.status_code != null && row.status_code >= 400),
@@ -85,11 +92,11 @@
         style="color: var(--error); background: var(--error-bg)"
         title={row.error_detail ?? ''}
       >
-        {row.error_category ?? m.event_error()}
+        {row.error_category ? formatErrorCategory(row.error_category) : m.event_error()}
       </span>
     {/if}
     <span class="ml-auto text-[10px] font-mono text-(--text-secondary)">
-      {row.result_count ?? 0} {row.operation === 'fetch' ? m.event_doc() : m.event_hits()}
+      {results}
       {#if row.upstream_latency_ms != null}
         · {formatDuration(row.upstream_latency_ms)}
       {/if}
@@ -153,10 +160,10 @@
           <div class="px-4 py-3 bg-(--warning)/10 border-t border-(--warning)/30 text-[11px] text-(--text-primary)">
             <span class="font-semibold text-(--warning)">{m.event_response_oversized()}</span>
             <span class="text-(--text-secondary)">
-              {m.event_stripped_at({ size: formatBytes(s.size_bytes), reason: s.reason })}
+              {m.event_response_not_kept({ size: formatBytes(s.size_bytes) })}
             </span>
             <div class="mt-1 text-[10px] text-(--text-secondary)">
-              {m.event_raise_cap_before()}<code class="font-mono">audit_provider_response_max_kb</code>{m.event_raise_cap_after()}
+              {m.event_raise_cap({ setting: m.mcp_web_audit_max() })}
             </div>
           </div>
         {:else if providerResponse}
@@ -183,7 +190,7 @@
                   <span
                     class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[9px] font-medium uppercase {verdict === 'allow' ? 'bg-(--success)/10 text-(--success) border border-(--success)/30' : 'bg-(--error)/10 text-(--error) border border-(--error)/30'}"
                   >
-                    {verdict}
+                    {verdict === 'allow' ? m.web_verdict_allowed() : verdict === 'deny' ? m.web_verdict_blocked() : verdict}
                   </span>
                   <span class="font-mono text-(--text-primary) break-all flex-1">{url}</span>
                   {#if reason}

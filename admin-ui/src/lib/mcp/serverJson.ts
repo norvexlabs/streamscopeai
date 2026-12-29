@@ -7,6 +7,7 @@
  * toolCount, OAuth hints). The API types `_meta` as an open object, so the
  * namespace is read through `catalogMeta`, which keeps only well-typed fields.
  */
+import { m } from '#lib/paraglide/messages.js';
 import type { components } from '../generated/api-types';
 import { declaredInputs, type Remote, type Input } from './headerInputs';
 
@@ -116,14 +117,14 @@ export function parseServerJson(text: string): { doc: ServerJson } | { error: st
   try {
     raw = JSON.parse(text);
   } catch (e: unknown) {
-    return { error: `Not valid JSON: ${e instanceof Error ? e.message : String(e)}` };
+    return { error: m.mcp_json_invalid({ error: e instanceof Error ? e.message : String(e) }) };
   }
-  if (!isObject(raw)) return { error: 'A server.json document is a JSON object.' };
+  if (!isObject(raw)) return { error: m.mcp_json_not_object() };
   for (const k of ['name', 'description', 'version'] as const) {
-    if (typeof raw[k] !== 'string') return { error: `"${k}" must be a string.` };
+    if (typeof raw[k] !== 'string') return { error: m.mcp_json_not_string({ field: k }) };
   }
-  if (raw.remotes !== undefined && !Array.isArray(raw.remotes)) return { error: '"remotes" must be an array.' };
-  if (raw._meta !== undefined && !isObject(raw._meta)) return { error: '"_meta" must be an object.' };
+  if (raw.remotes !== undefined && !Array.isArray(raw.remotes)) return { error: m.mcp_json_remotes() };
+  if (raw._meta !== undefined && !isObject(raw._meta)) return { error: m.mcp_json_meta() };
   // The fields checked above are the type's required ones; the rest is
   // validated by the server, which answers with the precise rule a field breaks.
   return { doc: raw as ServerJson };

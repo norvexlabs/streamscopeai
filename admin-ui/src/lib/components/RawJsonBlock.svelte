@@ -3,6 +3,9 @@
   // unknown media endpoints. Renders inert inside <pre> so rogue payloads
   // can't inject HTML. Collapsible over 200 characters with a byte-count label.
 
+  import { formatNumber } from '#lib/formatters.js';
+  import { m } from '#lib/paraglide/messages.js';
+
   let { value, label = '' }: { value: unknown; label?: string } = $props();
 
   function stringify(v: unknown): string {
@@ -28,7 +31,7 @@
   <pre class="json">{displayText}</pre>
   {#if isLong}
     <button type="button" class="toggle" aria-expanded={expanded} onclick={() => (expanded = !expanded)}>
-      {expanded ? 'Collapse' : `Expand (${byteLen} bytes)`}
+      {expanded ? m.raw_json_collapse() : m.raw_json_expand({ bytes: formatNumber(byteLen) })}
     </button>
   {/if}
 </div>

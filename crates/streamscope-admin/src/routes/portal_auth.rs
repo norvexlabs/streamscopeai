@@ -209,7 +209,7 @@ pub async fn portal_auth(
             req.headers(),
         ) {
             count(AuthResult::RateLimited);
-            return Err(ApiError::too_many_requests("automation key rate limit exceeded"));
+            return Err(ApiError::too_many_requests("too many requests with this automation key: try again later"));
         }
         // A database that does not answer is a 503, never a 401: automation
         // reading a 401 treats a live key as revoked.

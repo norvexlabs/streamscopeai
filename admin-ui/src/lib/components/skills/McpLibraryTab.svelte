@@ -2,6 +2,7 @@
   // The MCP library: the local MCP servers the organisation has, then those the
   // catalogue proposes. Being here approves nothing: a server is opened, read,
   // then approved in a profile, as a skill is.
+  import { m } from '#lib/paraglide/messages.js';
   import { onMount } from 'svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode, fetchAllPages } from '#lib/api-helpers.js';
@@ -57,7 +58,7 @@
       // A package that does not read as one starts nothing: there is nothing to propose.
       entries = catalogue.filter((e) => e.packages.length > 0);
     } catch (e: unknown) {
-      if (read === reads) loadError = extractError(e, 'Failed to load the servers');
+      if (read === reads) loadError = extractError(e, m.skills_servers_load_failed());
     } finally {
       if (read === reads) loading = false;
     }
@@ -103,47 +104,46 @@
       ? await adminApi.DELETE('/api/v1/admin/local-mcp-servers/{id}', { params: { path: { id: item.server.id } } })
       : await adminApi.DELETE('/api/v1/admin/mcp/catalog/{id}', { params: { path: { id: item.entry.id } } });
     if (error) {
-      toast.error('Failed to remove the server', { body: extractError(error), code: extractErrorCode(error) ?? undefined });
+      toast.error(m.skills_server_remove_failed(), { body: extractError(error), code: extractErrorCode(error) ?? undefined });
       return;
     }
-    toast.success(`${titleOf(item)} removed`);
+    toast.success(m.skills_removed_toast({ name: titleOf(item) }));
     await load();
   }
 
   function removalText(item: Item): string {
     const name = titleOf(item);
     if (!item.server) {
-      const remote = (item.entry.server_json.remotes ?? []).length > 0 ? ' It also leaves the catalog of remote servers, under Gateways → MCP.' : '';
-      return `Remove "${name}" from the library?${remote} A proposed entry comes back when you reset the catalog there.`;
+      const remote = (item.entry.server_json.remotes ?? []).length > 0 ? m.skills_server_remove_remote() : '';
+      return [m.skills_remove_body({ name }), remote, m.skills_server_remove_reset()].filter(Boolean).join(' ');
     }
     const profiles = item.server.profiles.map((p) => p.name).join(', ');
-    return (
-      `Remove "${name}"?` +
-      (profiles ? ` It leaves the profiles that approve it: ${profiles}.` : '') +
-      " The next ssai sync takes it out of the developers' tools." +
-      (item.entry ? ' It is then proposed here again.' : '')
-    );
+    return [
+      m.skills_server_remove_body({ name }),
+      profiles ? m.skills_remove_profiles({ names: profiles }) : '',
+      m.skills_server_remove_sync(),
+      item.entry ? m.skills_server_remove_proposed() : '',
+    ].filter(Boolean).join(' ');
   }
 </script>
 
 <p class="text-xs text-(--text-secondary) mb-4 max-w-3xl">
-  Local MCP servers run on the developer's machine. Here are yours, then widely used ones to choose from. None is approved in
-  advance: open one, read the command it starts, then approve it in a profile. Servers at an address are under Gateways → MCP.
+  {m.skills_servers_help()}
 </p>
 
 <div class="rounded-lg border border-(--border) bg-(--bg-card) overflow-hidden">
   <div class="flex flex-wrap items-center gap-3 px-6 py-4 border-b border-(--border)">
     <div class="min-w-[16rem] flex-1">
-      <FilterInput bind:value={query} placeholder="Search servers…" matchInfo={`${filtered.length} of ${items.length}`} />
+      <FilterInput bind:value={query} placeholder={m.skills_servers_search()} matchInfo={m.mcp_catalog_matches({ shown: filtered.length, total: items.length })} />
     </div>
-    <SelectInput bind:value={category} fluid={false} aria-label="Category">
-      <option value="">All categories</option>
+    <SelectInput bind:value={category} fluid={false} aria-label={m.mcp_entry_category()}>
+      <option value="">{m.mcp_catalog_all_categories()}</option>
       {#each categories as c (c)}<option value={c}>{c}</option>{/each}
     </SelectInput>
-    <SelectInput bind:value={approval} fluid={false} aria-label="Approval">
-      <option value="">Approved or not</option>
-      <option value="approved">Approved in a profile</option>
-      <option value="none">Not approved</option>
+    <SelectInput bind:value={approval} fluid={false} aria-label={m.skills_approval()}>
+      <option value="">{m.skills_approval_any()}</option>
+      <option value="approved">{m.skills_approval_yes()}</option>
+      <option value="none">{m.skills_approval_no()}</option>
     </SelectInput>
   </div>
 
@@ -155,8 +155,8 @@
     </div>
   {:else if filtered.length === 0}
     <EmptyState
-      title={items.length === 0 ? 'No servers yet' : 'No server matches'}
-      body={items.length === 0 ? 'Add one by its command line.' : 'Try another word or clear the filters.'}
+      title={items.length === 0 ? m.skills_servers_none() : m.skills_servers_no_match()}
+      body={items.length === 0 ? m.skills_servers_none_help() : m.skills_no_match_help()}
     />
   {:else}
     <div class="grid grid-cols-1 gap-3 p-6 sm:grid-cols-2 lg:grid-cols-3">
@@ -173,12 +173,12 @@
         >
           {#snippet badges()}
             {#if i.server && i.server.profiles.length > 0}
-              <span title="Approved in {i.server.profiles.map((p) => p.name).join(', ')}"><TagBadge color="indigo">Approved</TagBadge></span>
+              <span title={m.skills_approved_in({ names: i.server.profiles.map((p) => p.name).join(', ') })}><TagBadge color="indigo">{m.skills_approved()}</TagBadge></span>
             {/if}
-            {#if i.server}<span title="It is one of your servers"><TagBadge color="teal">Yours</TagBadge></span>{/if}
-            {#if i.server && !i.server.enabled}<span title="Nobody gets it while it is off"><TagBadge color="neutral">Off</TagBadge></span>{/if}
+            {#if i.server}<span title={m.skills_server_yours_help()}><TagBadge color="teal">{m.skills_server_yours()}</TagBadge></span>{/if}
+            {#if i.server && !i.server.enabled}<span title={m.skills_server_off_help()}><TagBadge color="neutral">{m.common_off()}</TagBadge></span>{/if}
             {#if facts?.category}<TagBadge color="cyan">{facts.category}</TagBadge>{/if}
-            {#if facts?.warning}<span title={facts.warning}><TagBadge color="amber">Read first</TagBadge></span>{/if}
+            {#if facts?.warning}<span title={facts.warning}><TagBadge color="amber">{m.skills_read_first()}</TagBadge></span>{/if}
           {/snippet}
         </CatalogCard>
       {/each}
@@ -232,16 +232,16 @@
   onclose={() => (entryForm = null)}
   onsaved={() => {
     entryForm = null;
-    toast.success('Entry saved', 'It is listed here when it declares a package, and under Gateways → MCP when it has an address');
+    toast.success(m.skills_entry_saved(), m.skills_entry_saved_body());
     void load();
   }}
 />
 
 <ConfirmDialog
   open={removing !== null}
-  title="Remove the server"
+  title={m.skills_server_remove_title()}
   message={removing ? removalText(removing) : ''}
-  confirmLabel="Remove"
+  confirmLabel={m.common_remove()}
   destructive
   onconfirm={remove}
   oncancel={() => (removing = null)}

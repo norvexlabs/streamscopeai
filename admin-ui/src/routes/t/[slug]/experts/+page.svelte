@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   /** The experts: what each looks for in a finished session, the prompts they
    *  share, and the profiles that choose which ones a workspace has. */
   import Callout from '#lib/components/Callout.svelte';
@@ -16,9 +18,9 @@
   import { usePeriodicLoad, useTabState } from '#lib/hooks.svelte.js';
 
   const TABS = [
-    { id: 'profiles', label: 'Profiles' },
-    { id: 'experts', label: 'Definitions' },
-    { id: 'prompts', label: 'Prompts' },
+    { id: 'profiles', label: m.common_profiles() },
+    { id: 'experts', label: m.guardrail_tab_definitions() },
+    { id: 'prompts', label: m.expert_tab_prompts() },
   ] as const;
   const tab = useTabState(TABS.map((t) => t.id), 'profiles');
 
@@ -71,7 +73,7 @@
         adminApi.GET('/api/v1/admin/experts/prompt-snippets', { params: { query: { offset, limit } } }));
       snippetError = '';
     } catch (e: unknown) {
-      snippetError = `The prompts could not be read: ${e instanceof Error ? e.message : String(e)}`;
+      snippetError = m.expert_prompts_failed({ error: e instanceof Error ? e.message : String(e) });
     } finally {
       snippetsLoading = false;
     }
@@ -85,8 +87,8 @@
 </script>
 
 <TabbedPage
-  title="Experts"
-  subtitle="Read finished sessions and report what they find. They stop nothing."
+  title={m.common_experts()}
+  subtitle={m.expert_subtitle()}
   tabs={[...TABS]}
   activeTab={tab.current}
   onTabChange={(id) => {
@@ -96,14 +98,14 @@
 >
   {#if !readsFinished}
     <div class="mb-6">
-      <Callout severity="warning" title="No expert runs">
-        The agent is switched off. <a href={thref(page.params.slug ?? '', '/settings?tab=agents')} class="underline">Switch it on in Settings</a>.
+      <Callout severity="warning" title={m.expert_none_runs()}>
+        <RichText text={m.expert_agent_off()} links={{ settings: thref(page.params.slug ?? '', '/settings?tab=agents') }} linkClass="underline" />
       </Callout>
     </div>
   {/if}
   {#if tab.current === 'experts'}
     {#if loadError}
-      <div class="mb-6"><Callout severity="error" title={`The experts could not be read: ${loadError}`} /></div>
+      <div class="mb-6"><Callout severity="error" title={m.expert_load_failed({ error: loadError })} /></div>
     {/if}
     {#if experts}
       <ExpertDefinitions {experts} {models} {defaults} onchange={loadExperts} />
@@ -119,15 +121,15 @@
 
   <div class="card">
     <div class="px-6 py-4 border-b border-(--border)">
-      <h3 class="text-sm font-semibold text-(--text-primary)">Feature Prompts</h3>
-      <p class="text-xs text-(--text-secondary) mt-0.5">Each input and output feature has a prompt snippet automatically included for experts that use it. Edit the content to customize expert behavior.</p>
+      <h3 class="text-sm font-semibold text-(--text-primary)">{m.expert_prompts_title()}</h3>
+      <p class="text-xs text-(--text-secondary) mt-0.5">{m.expert_prompts_help()}</p>
     </div>
 
     {#if snippetsLoading && snippets.length === 0}
       <div class="px-6 py-4"><Skeleton variant="row" /></div>
     {:else if snippets.length === 0}
       <div class="px-6 py-12 text-center">
-        <p class="text-sm text-(--text-secondary)">No prompt snippets found</p>
+        <p class="text-sm text-(--text-secondary)">{m.expert_prompts_none()}</p>
       </div>
     {:else}
       {const inputSnippets = $derived(snippets.filter(s => EXPERT_INPUT_TYPES.includes(s.key)))}
@@ -151,10 +153,10 @@
               <span class="font-medium text-sm text-(--text-primary)">{snippet.label}</span>
               <span class="text-xs text-(--text-secondary) font-mono">{snippet.key}</span>
               {#if usedBy > 0}
-                <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--bg-primary) text-(--text-secondary)">Used by {usedBy} expert{usedBy !== 1 ? 's' : ''}</span>
+                <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--bg-primary) text-(--text-secondary)">{usedBy === 1 ? m.expert_prompt_used_one() : m.expert_prompt_used_other({ count: usedBy })}</span>
               {/if}
               {#if !snippet.is_builtin}
-                <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--warning-bg) text-(--warning)" title="Edited here: new releases leave it as it is">Edited</span>
+                <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--warning-bg) text-(--warning)" title={m.expert_prompt_edited_hint()}>{m.expert_prompt_edited()}</span>
               {/if}
             </div>
             <button
@@ -165,7 +167,7 @@
               }}
               aria-expanded={isExpanded}
               class="text-(--accent) hover:underline text-xs"
-            >{isExpanded ? 'Collapse' : 'Expand'}</button>
+            >{isExpanded ? m.expert_collapse() : m.expert_expand()}</button>
           </div>
 
           {#if !isExpanded}
@@ -173,7 +175,7 @@
           {:else}
             <textarea
               value={editedContent}
-              oninput={(ev) => { const m = new Map(snippetEdits); m.set(snippet.key, (ev.target as HTMLTextAreaElement).value); snippetEdits = m; }}
+              oninput={(ev) => { const edits = new Map(snippetEdits); edits.set(snippet.key, (ev.target as HTMLTextAreaElement).value); snippetEdits = edits; }}
               class="w-full h-48 px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm font-mono resize-y mt-2"
               spellcheck="false"
             ></textarea>
@@ -184,28 +186,28 @@
                     savingSnippet = snippet.key;
                     const { error: err } = await adminApi.POST('/api/v1/admin/experts/prompt-snippets/{key}/actions/restore-default', { params: { path: { key: snippet.key } } });
                     savingSnippet = null;
-                    if (err) { snippetError = extractError(err, 'Failed to restore the snippet'); return; }
-                    const m = new Map(snippetEdits); m.delete(snippet.key); snippetEdits = m;
+                    if (err) { snippetError = extractError(err, m.expert_prompt_restore_failed()); return; }
+                    const edits = new Map(snippetEdits); edits.delete(snippet.key); snippetEdits = edits;
                     await loadSnippets();
                   }}
                   disabled={savingSnippet === snippet.key}
-                  title="Replace this text with the shipped one; new releases then update it again"
+                  title={m.expert_prompt_restore_hint()}
                   class="px-4 py-1.5 text-sm border border-(--border) text-(--text-primary) rounded-lg hover:bg-(--bg-elevated) disabled:opacity-50"
-                >Restore default</button>
+                >{m.expert_prompt_restore()}</button>
               {/if}
               <button
                 onclick={async () => {
                   savingSnippet = snippet.key;
                   const { error: err } = await adminApi.PUT('/api/v1/admin/experts/prompt-snippets/{key}', { params: { path: { key: snippet.key } }, body: { content: editedContent } });
                   savingSnippet = null;
-                  if (err) { snippetError = extractError(err, 'Failed to save the snippet'); return; }
-                  const m = new Map(snippetEdits); m.delete(snippet.key); snippetEdits = m;
+                  if (err) { snippetError = extractError(err, m.expert_prompt_save_failed()); return; }
+                  const edits = new Map(snippetEdits); edits.delete(snippet.key); snippetEdits = edits;
                   await loadSnippets();
                 }}
                 disabled={savingSnippet === snippet.key}
                 class="btn-primary py-1.5"
               >
-                {savingSnippet === snippet.key ? 'Saving…' : 'Save'}
+                {savingSnippet === snippet.key ? m.common_saving() : m.common_save()}
               </button>
             </div>
           {/if}
@@ -214,7 +216,7 @@
 
       {#if inputSnippets.length > 0}
         <div class="px-6 pt-4 pb-2">
-          <h4 class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">Input Features</h4>
+          <h4 class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">{m.expert_prompts_input()}</h4>
         </div>
         <div class="divide-y divide-(--border)">
           {#each inputSnippets as snippet (snippet.key)}
@@ -225,7 +227,7 @@
 
       {#if outputSnippets.length > 0}
         <div class="px-6 pt-4 pb-2 {inputSnippets.length > 0 ? 'border-t border-(--border)' : ''}">
-          <h4 class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">Output Features</h4>
+          <h4 class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">{m.expert_prompts_output()}</h4>
         </div>
         <div class="divide-y divide-(--border)">
           {#each outputSnippets as snippet (snippet.key)}
@@ -236,7 +238,7 @@
 
       {#if otherSnippets.length > 0}
         <div class="px-6 pt-4 pb-2 border-t border-(--border)">
-          <h4 class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">Other</h4>
+          <h4 class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">{m.pii_group_other()}</h4>
         </div>
         <div class="divide-y divide-(--border)">
           {#each otherSnippets as snippet (snippet.key)}
@@ -252,10 +254,9 @@
   {#if tab.current === 'profiles'}
     <section>
       <div class="mb-4">
-        <h3 class="text-sm font-semibold text-(--text-primary)">Expert profiles</h3>
+        <h3 class="text-sm font-semibold text-(--text-primary)">{m.expert_profiles_title()}</h3>
         <p class="text-xs text-(--text-secondary) mt-0.5">
-          A profile chooses which experts read the finished sessions of a workspace. Assign it in
-          Workspaces → Access.
+          {m.expert_profiles_help()}
         </p>
       </div>
       <ProfilesManager kind="expert" activate />

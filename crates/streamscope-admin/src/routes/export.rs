@@ -25,7 +25,7 @@ use streamscope_core::config::ProfileKind;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
-use super::{stored_secret, ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
+use super::{stored_secret, ActionImpact, ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
 use crate::audit_store::exports::{self, ExportSession};
 use crate::conversation::export::{ExportLevel, SESSION_EXPORT_MAX_BYTES};
 use crate::db::tenant::{Scoped, TenantConn};
@@ -252,7 +252,7 @@ fn valid_url(raw: &str) -> Result<String, ApiError> {
         })
     })?;
     if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
-        return Err(invalid("the address takes no user, query or fragment: put a key in a header"));
+        return Err(invalid("the address must not contain a user name, a query or a fragment: put a key in a header"));
     }
     let url = url.as_str().trim_end_matches('/');
     for signal in ["/v1/traces", "/v1/logs"] {
@@ -568,7 +568,11 @@ pub async fn test_destination(
 pub async fn retry_failed(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<ActionResponse>, ApiError> {
     load(db.conn(), id).await?;
     let n = queue::retry(db.conn(), Retry::Destination(id)).await.map_err(failed("failed to retry"))?;
-    Ok(Json(ActionResponse::ok().with_message(format!("{n} failed deliveries wait again"))))
+    Ok(Json(
+        ActionResponse::ok()
+            .with_message(format!("{n} failed deliveries wait again"))
+            .with_impact(ActionImpact { deliveries_retried: Some(n), ..ActionImpact::default() }),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -765,7 +769,7 @@ pub async fn replace_profile_rules(
         if let Some(rule_id) = rule.id
             && (!own.contains(&rule_id) || !named.insert(rule_id))
         {
-            return Err(bad_rule("a rule's id is one of this profile's, once; leave it out for a new rule"));
+            return Err(bad_rule("a rule's id must be the id of a rule of this profile, and be used only once: leave it out for a new rule"));
         }
     }
     let same = |rule: &&ExportRule| {
@@ -939,7 +943,7 @@ pub struct ExportOffersQuery {
 /// The level `session` may be sent to `destination` at by hand.
 fn by_hand(rules: &TenantRules, session: &ExportSession, destination: Uuid) -> Result<(ExportLevel, Vec<String>), ApiError> {
     (!session.by_agent).then(|| rules.level(session.workspace_id, destination, &[], true)).flatten().ok_or_else(|| {
-        ApiError::forbidden("the export profile of the session's workspace offers no send by hand to this product")
+        ApiError::forbidden("the export profile of the session's workspace does not let you send a session to this product by hand")
             .code(ApiErrorCode::ExportNotOffered)
     })
 }
@@ -1063,7 +1067,7 @@ pub async fn send_request(
     Path(request_id): Path<Uuid>,
     Json(req): Json<SendExportRequest>,
 ) -> Result<Json<ActionResponse>, ApiError> {
-    let no_session_here = || ApiError::bad_request("the request is of no session, so there is nothing to send").code(ApiErrorCode::ExportRequestHasNoSession);
+    let no_session_here = || ApiError::bad_request("this request belongs to no session, so there is nothing to send").code(ApiErrorCode::ExportRequestHasNoSession);
     let tenant_id = db.tenant_uuid();
     let session = session_to_send(db.conn(), request_id).await?.ok_or_else(no_session_here)?;
     let rules = rules(db.conn()).await?;

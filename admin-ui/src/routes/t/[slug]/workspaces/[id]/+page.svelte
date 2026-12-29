@@ -7,7 +7,7 @@
   import { profileLists } from '#lib/scope.svelte.js';
   import { kindTakesOff } from '#lib/profileUsage.js';
   import { offRefusal } from '#lib/guardrailPolicy.js';
-  import { formatAmount } from '#lib/formatters.js';
+  import { formatAmount, formatNumber } from '#lib/formatters.js';
   import { accountingCurrency } from '#lib/currency.svelte.js';
   import WorkspaceProfilePicker from '#lib/components/workspaces/WorkspaceProfilePicker.svelte';
   import WorkspaceApps from '#lib/components/workspaces/WorkspaceApps.svelte';
@@ -48,12 +48,14 @@
   import EffectiveLimitStack from '#lib/components/limits/EffectiveLimitStack.svelte';
   import MemberExceptionModal from '#lib/components/limits/MemberExceptionModal.svelte';
   import LoopGuardFields from '#lib/components/limits/LoopGuardFields.svelte';
-  import { LOOP_GUARD_DEFAULT, LOOP_GUARD_HELP, describeLoopGuard, loopGuardProblem, type LoopGuardSettings } from '#lib/loop-guard.js';
+  import { LOOP_GUARD_DEFAULT, describeLoopGuard, loopGuardHelp, loopGuardProblem, type LoopGuardSettings } from '#lib/loop-guard.js';
   import { compareToDefault, decodeLimit, effectiveCap, encodeLimit, isValidLimit, type LimitEncoding, type LimitState } from '#lib/limits.js';
   import { formatTokens } from '#lib/formatters.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
   import { untrack } from 'svelte';
   import type { PageProps } from './$types';
+  import RichText from '#lib/components/RichText.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   let { params }: PageProps = $props();
 
@@ -98,7 +100,7 @@
   async function loadDetail() {
     const { data, error } = await adminApi.GET('/api/v1/admin/workspaces/{id}', { params: { path: { id } } });
     if (error) {
-      loadError = extractError(error, 'Failed to load workspace');
+      loadError = extractError(error, m.ws_err_load());
       return;
     }
     detail = data ?? null;
@@ -125,7 +127,7 @@
     } catch (e: unknown) {
       if (gen !== membersGen || forId !== id) return;
       members = [];
-      toast.error('Failed to load members', { body: e instanceof Error ? e.message : String(e) });
+      toast.error(m.ws_err_members(), { body: e instanceof Error ? e.message : String(e) });
     }
   }
 
@@ -158,7 +160,7 @@
       overrides = [];
       overridesComplete = false;
       overridesFailed = true;
-      toast.error('Failed to load member exceptions', { body: e instanceof Error ? e.message : String(e) });
+      toast.error(m.ws_err_exceptions(), { body: e instanceof Error ? e.message : String(e) });
     }
   }
 
@@ -188,7 +190,7 @@
     // may predate a save the later one reflects.
     if (gen !== limitsGen || forId !== id) return;
     if (error) {
-      toast.error('Failed to load limits', { body: extractError(error) });
+      toast.error(m.ws_err_limits(), { body: extractError(error) });
       return;
     }
     limits = data ?? null;
@@ -236,7 +238,7 @@
     const forId = id;
     const { error } = await adminApi.PATCH('/api/v1/admin/workspaces/{id}', { params: { path: { id: forId } }, body });
     if (error) {
-      toast.error('Failed to save', { body: extractError(error) });
+      toast.error(m.common_save_failed(), { body: extractError(error) });
       return false;
     }
     toast.success(done);
@@ -278,14 +280,14 @@
   const overLimit = useDraft<{ choice: 'refuse' | 'spare' }>({ choice: 'refuse' });
   let savingOverLimit = $state(false);
   const OVER_LIMIT_CHOICES = [
-    { value: 'refuse', label: 'Refuse the request', description: 'The client is told which limit it reached, and when the minute ends.' },
-    { value: 'spare', label: 'Use spare capacity', description: 'A request over its requests or tokens per minute is still served when the model has room: after everyone within their limit, whatever their class, and only on a server whose QoS mode is Gateway-managed. With no room it is refused as above.' },
+    { value: 'refuse', label: m.ws_over_refuse(), description: m.ws_over_refuse_desc() },
+    { value: 'spare', label: m.ws_over_spare(), description: m.ws_over_spare_desc() },
   ] satisfies { value: 'refuse' | 'spare'; label: string; description: string }[];
 
   async function saveOverLimit() {
     savingOverLimit = true;
     const sent = overLimit.snapshot();
-    if (await patchWorkspace({ use_spare_capacity: sent.choice === 'spare' }, 'Rate limit choice saved')) overLimit.saved(sent);
+    if (await patchWorkspace({ use_spare_capacity: sent.choice === 'spare' }, m.ws_over_saved())) overLimit.saved(sent);
     savingOverLimit = false;
   }
 
@@ -304,7 +306,7 @@
     savingQos = true;
     const sent = qos.snapshot();
     const body = { qos_class_id: sent.classId === '' ? null : sent.classId, fairness_weight: sent.weight };
-    if (await patchWorkspace(body, 'Priority saved')) qos.saved(sent);
+    if (await patchWorkspace(body, m.ws_priority_saved())) qos.saved(sent);
     savingQos = false;
   }
 
@@ -323,20 +325,20 @@
     savingOverview = true;
     const sent = overview.snapshot();
     const stored = { name: sent.name.trim(), description: sent.description.trim() };
-    if (await patchWorkspace({ name: stored.name, description: stored.description || null }, 'Workspace updated')) overview.saved(sent, stored);
+    if (await patchWorkspace({ name: stored.name, description: stored.description || null }, m.ws_updated())) overview.saved(sent, stored);
     savingOverview = false;
   }
 
   const saveMemberVisibility = (next: boolean) =>
     patchWorkspace(
       { member_visibility: next ? 'members' : 'private' },
-      next ? 'Members can now see this workspace\u2019s activity' : 'Activity is private to each member again',
+      next ? m.ws_shared_on() : m.ws_shared_off(),
     );
 
   const saveTenantBudgetFlag = (next: boolean) =>
     patchWorkspace(
       { counts_toward_tenant_budget: next },
-      next ? 'This workspace now counts against the organisation budget' : 'This workspace no longer counts against the organisation budget',
+      next ? m.ws_budget_counts() : m.ws_budget_not_counts(),
     );
 
   let confirmDelete = $state(false);
@@ -345,10 +347,10 @@
     const from = page.url.pathname;
     const { error } = await adminApi.DELETE('/api/v1/admin/workspaces/{id}', { params: { path: { id } } });
     if (error) {
-      toast.error('Failed to delete', { body: extractError(error) });
+      toast.error(m.ws_err_delete(), { body: extractError(error) });
       return;
     }
-    toast.success('Workspace deleted');
+    toast.success(m.ws_deleted());
     // Another page may be open by now: its edits are not this workspace's.
     if (page.url.pathname !== from) return;
     // Its unsaved edits went with it: leaving asks nothing.
@@ -377,7 +379,7 @@
       params: { path: { id } },
       body: { user_id: pickedUser.id, role: addMemberRole },
     });
-    if (error) toast.error('Failed to add member', { body: extractError(error) });
+    if (error) toast.error(m.ws_err_add_member(), { body: extractError(error) });
     else {
       pickedUser = null;
       addMemberRole = 'member';
@@ -390,7 +392,7 @@
       params: { path: { id, user_id: userId } },
       body: { role },
     });
-    if (error) { toast.error('Failed to update role', { body: extractError(error) }); await loadMembers(); }
+    if (error) { toast.error(m.ws_err_role(), { body: extractError(error) }); await loadMembers(); }
   }
 
   // The apps whose requests this workspace serves. One that adds people brings a
@@ -406,7 +408,7 @@
       );
       if (forId === id) apps = all;
     } catch (e: unknown) {
-      toast.error('Failed to load the apps', { body: e instanceof Error ? e.message : String(e) });
+      toast.error(m.ws_err_apps(), { body: e instanceof Error ? e.message : String(e) });
     }
   }
 
@@ -414,10 +416,10 @@
     const { data, error } = await adminApi.DELETE('/api/v1/admin/workspaces/{id}/members/{user_id}', {
       params: { path: { id, user_id: userId } },
     });
-    if (error) toast.error('Failed to remove member', { body: extractError(error) });
+    if (error) toast.error(m.ws_err_remove_member(), { body: extractError(error) });
     else {
       const revoked = keysRevoked(data);
-      if (revoked > 0) toast.success(`Member removed — ${revoked} key${revoked === 1 ? '' : 's'} revoked`);
+      if (revoked > 0) toast.success(revoked === 1 ? m.ws_member_removed_one() : m.ws_member_removed_other({ count: revoked }));
       // A removed member takes their exception with them: every limits view
       // re-reads, and an expanded row lets go of them.
       if (openMemberId === userId) void loadTestStack('');
@@ -429,13 +431,13 @@
   // OIDC auto-membership (lives under Members).
   // A pattern must match a WHOLE claim value — the server anchors it.
   const OIDC_PATTERN_EXAMPLES: { want: string; pattern: string; joins: string; not: string }[] = [
-    { want: 'One group', pattern: 'RD', joins: 'RD', not: 'RD-ext, CARD' },
-    { want: 'Any of several', pattern: 'RD|IT|Sales', joins: 'RD, IT, Sales', not: 'IT-Admins' },
-    { want: 'Starts with', pattern: 'eng-.*', joins: 'eng-web', not: 'old-eng-web' },
-    { want: 'Ends with', pattern: '.*-admins', joins: 'it-admins', not: 'admins-ro' },
-    { want: 'Contains', pattern: '.*IT.*', joins: 'IT-Admins, SECURITY', not: 'It-support' },
-    { want: 'Special characters', pattern: 'R&D \\(Paris\\)', joins: 'R&D (Paris)', not: 'R&D Paris' },
-    { want: 'Anyone with the claim', pattern: '.*', joins: 'any value', not: 'no claim' },
+    { want: m.ws_oidc_one(), pattern: 'RD', joins: 'RD', not: 'RD-ext, CARD' }, // i18n-ok: example claim values
+    { want: m.ws_oidc_several(), pattern: 'RD|IT|Sales', joins: 'RD, IT, Sales', not: 'IT-Admins' }, // i18n-ok: example claim values
+    { want: m.ws_oidc_starts(), pattern: 'eng-.*', joins: 'eng-web', not: 'old-eng-web' },
+    { want: m.ws_oidc_ends(), pattern: '.*-admins', joins: 'it-admins', not: 'admins-ro' },
+    { want: m.ws_oidc_contains(), pattern: '.*IT.*', joins: 'IT-Admins, SECURITY', not: 'It-support' }, // i18n-ok: example claim values
+    { want: m.ws_oidc_special(), pattern: 'R&D \\(Paris\\)', joins: 'R&D (Paris)', not: 'R&D Paris' },
+    { want: m.ws_oidc_anyone(), pattern: '.*', joins: m.ws_oidc_any_value(), not: m.ws_oidc_no_claim() },
   ];
   const oidc = useDraft({ claim: '', pattern: '' });
   let savingOidc = $state(false);
@@ -446,7 +448,7 @@
     // A blank pattern turns the rule off: both fields are cleared together.
     const stored = pattern ? { claim: sent.claim.trim(), pattern } : { claim: '', pattern: '' };
     const body = { oidc_claim_name: stored.claim || null, oidc_claim_pattern: stored.pattern || null };
-    if (await patchWorkspace(body, pattern ? 'OIDC mapping saved' : 'OIDC auto-membership turned off')) oidc.saved(sent, stored);
+    if (await patchWorkspace(body, pattern ? m.ws_oidc_saved() : m.ws_oidc_off())) oidc.saved(sent, stored);
     savingOidc = false;
   }
 
@@ -460,7 +462,7 @@
   const providerCandidates = $derived<GrantEntry[]>(
     allProviders
       .filter((p) => !allowedProviderIds.has(p.id) && !isOffPassthrough(p))
-      .map((p) => ({ id: p.id, label: p.name, sublabel: p.byok ? 'pass-through' : undefined, byok: p.byok })),
+      .map((p) => ({ id: p.id, label: p.name, sublabel: p.byok ? m.ws_pass_through() : undefined, byok: p.byok })),
   );
   const offPassthroughsHidden = $derived(
     allProviders.filter((p) => !allowedProviderIds.has(p.id) && isOffPassthrough(p)).length,
@@ -472,7 +474,7 @@
       sublabel: s.slug,
       choice: s.mode,
       warning: allMcp.find((vs) => vs.id === s.id)?.oauth_incomplete
-        ? 'OAuth client incomplete — set the Client ID and Secret on the upstream; members cannot connect until then.'
+        ? m.ws_oauth_incomplete()
         : undefined,
     })),
   );
@@ -497,13 +499,14 @@
     const p = providers.find((x) => x.id === entry.id);
     // Nothing bound, nothing refused: removed at once, like any grant.
     if (!p?.byok || p.bound_keys === 0) return null;
-    const keys = p.bound_keys === 1 ? 'The 1 key' : `The ${p.bound_keys} keys`;
-    return `Remove "${p.name}" from this workspace? ${keys} bound to this pass-through will be refused until it is granted again.`;
+    return p.bound_keys === 1
+      ? m.ws_remove_pass_through_one({ name: p.name })
+      : m.ws_remove_pass_through_other({ name: p.name, count: p.bound_keys });
   }
 
   async function grantChange(req: Promise<{ error?: unknown }>): Promise<boolean> {
     const { error } = await req;
-    if (error) toast.error('Failed to update access', { body: extractError(error) });
+    if (error) toast.error(m.ws_err_access(), { body: extractError(error) });
     await loadDetail();
     return !error;
   }
@@ -517,8 +520,8 @@
   const removeMcp = (serverId: string) =>
     grantChange(adminApi.DELETE('/api/v1/admin/workspaces/{id}/mcp-servers/{server_id}', { params: { path: { id, server_id: serverId } } }));
   const mcpModes: { value: WorkspaceMcpServer['mode']; label: string }[] = [
-    { value: 'all', label: 'All tools' },
-    { value: 'search', label: 'Search and call' },
+    { value: 'all', label: m.ws_mcp_all() },
+    { value: 'search', label: m.ws_mcp_search() },
   ];
   const setMcpMode = (serverId: string, mode: string) => {
     const chosen = mcpModes.find((m) => m.value === mode);
@@ -536,7 +539,7 @@
   const saveRunsCode = (next: boolean) =>
     patchWorkspace(
       { mcp_run_code: next },
-      next ? 'Models can now run code with these tools' : 'Models no longer run code with these tools',
+      next ? m.ws_code_on() : m.ws_code_off(),
     );
   const addA2a = (agentId: string) =>
     grantChange(adminApi.POST('/api/v1/admin/workspaces/{id}/a2a-agents', { params: { path: { id } }, body: { agent_id: agentId } }));
@@ -577,7 +580,7 @@
   const guard = useDraft<{ inherit: boolean; own: LoopGuardSettings }>({ inherit: true, own: { ...LOOP_GUARD_DEFAULT } });
   let savingLoopGuard = $state(false);
 
-  const WRONG_VALUE = 'Correct the value marked above.';
+  const WRONG_VALUE = m.ws_wrong_value();
   const limitsProblem = (f: LimitFields) => ([f.rpm, f.rpmMcp, f.rpmA2a, f.tpm, f.daily, f.monthly].every(isValidLimit) ? null : WRONG_VALUE);
   const guardProblem = $derived(!guard.value.inherit && loopGuardProblem(guard.value.own) ? WRONG_VALUE : null);
 
@@ -610,9 +613,9 @@
   }
 
   const money = (n: number) => formatAmount(n);
-  const count = (n: number) => n.toLocaleString();
+  const count = (n: number) => formatNumber(n);
   // What an unset pool budget resolves to: the tenant default, or unlimited.
-  const tenantDefaultLabel = (v: number | undefined) => (v && v > 0 ? money(v) : 'Unlimited');
+  const tenantDefaultLabel = (v: number | undefined) => (v && v > 0 ? money(v) : m.limits_state_unlimited());
 
   // The pool's EFFECTIVE caps (what the gateway enforces), for the meters and
   // the exception modal's "the pool still applies" note.
@@ -634,9 +637,9 @@
       params: { path: { id: forId } },
       body: limitBody(sent, 'pool_rate', 'pool_budget'),
     });
-    if (error) toast.error('Failed to save the workspace pool', { body: extractError(error) });
+    if (error) toast.error(m.ws_err_pool(), { body: extractError(error) });
     else {
-      toast.success('Workspace pool saved');
+      toast.success(m.ws_pool_saved());
       if (forId === id) pool.saved(sent);
       await Promise.all([loadDetail(), loadLimits()]);
       refreshTestStack();
@@ -653,9 +656,9 @@
       params: { path: { id: forId } },
       body: limitBody(sent, 'member_default', 'member_default'),
     });
-    if (error) toast.error('Failed to save the member default', { body: extractError(error) });
+    if (error) toast.error(m.ws_err_member_default(), { body: extractError(error) });
     else {
-      toast.success('Member default saved');
+      toast.success(m.ws_member_default_saved());
       if (forId === id) memberDefault.saved(sent);
       await loadLimits();
       refreshTestStack();
@@ -675,11 +678,11 @@
     if (error) {
       const code = extractErrorCode(error);
       toast.error(
-        code === 'loop_guard_not_allowed' ? 'The Agent workspace is never guarded' : 'Failed to save the agent loop guard',
+        code === 'loop_guard_not_allowed' ? m.ws_guard_agent_never() : m.ws_err_guard(),
         { body: extractError(error), code: code ?? undefined },
       );
     } else {
-      toast.success('Agent loop guard saved');
+      toast.success(m.ws_guard_saved());
       if (forId === id) {
         guard.saved(sent, data ? { inherit: data.loop_guard == null, own: { ...(data.loop_guard ?? data.tenant_default) } } : sent);
       }
@@ -714,7 +717,7 @@
     });
     savingException = false;
     if (error) {
-      exceptionError = extractError(error, 'Failed to save the exception');
+      exceptionError = extractError(error, m.portal_team_err_exception());
       return;
     }
     exceptionForm.markClean();
@@ -730,7 +733,7 @@
     const { error } = await adminApi.DELETE('/api/v1/admin/workspaces/{id}/rate-limit-overrides/{user_id}', {
       params: { path: { id, user_id: userId } },
     });
-    if (error) toast.error('Failed to remove the exception', { body: extractError(error) });
+    if (error) toast.error(m.portal_team_err_remove_exception(), { body: extractError(error) });
     else {
       await Promise.all([loadOverrides(), loadLimits()]);
       refreshTestStack();
@@ -741,7 +744,7 @@
   function cell(stored: number | null | undefined, def: number | null | undefined, fmt: (n: number) => string) {
     const state = decodeLimit(stored, 'exception');
     const cap = effectiveCap(state, def);
-    return { text: cap == null ? 'Unlimited' : fmt(cap), relation: compareToDefault(state, def) };
+    return { text: cap == null ? m.limits_state_unlimited() : fmt(cap), relation: compareToDefault(state, def) };
   }
 
   // What actually limits one member, as the gateway sees it — read under that
@@ -769,7 +772,7 @@
       params: { path: { id, user_id: userId } },
     });
     if (gen !== testGen) return;
-    if (error) toast.error('Failed to load the member\'s limits', { body: extractError(error) });
+    if (error) toast.error(m.ws_err_member_limits(), { body: extractError(error) });
     else testStack = data ?? null;
   }
 
@@ -779,26 +782,26 @@
 </script>
 
 <div class="mb-4">
-  <a href={thref(slug, '/workspaces')} class="text-xs text-(--text-secondary) hover:text-(--text-primary)">‹ All workspaces</a>
+  <a href={thref(slug, '/workspaces')} class="text-xs text-(--text-secondary) hover:text-(--text-primary)">{m.ws_back()}</a>
 </div>
 
 {#if loading}
   <Skeleton variant="card" count={1} />
 {:else if loadError}
-  <Callout severity="error" title="Could not read the workspace">{loadError}</Callout>
+  <Callout severity="error" title={m.ws_unreadable()}>{loadError}</Callout>
 {:else if detail}
   <TabbedPage
     title={detail.name}
     subtitle={isAgent
-      ? 'Agent workspace — the internal analysis agent runs here. Grant it the providers its model needs; tool policy, guardrail, transforms, and expert analysis are off so it sees and forwards raw content.'
+      ? m.ws_agent_subtitle()
       : isInlineAi
-        ? 'Inline AI workspace — external content analyzers authenticate here with the built-in inline-AI key (rotate it on the service account to reveal it). Grant the pass-through providers to intercept (turn them on in the LLM gateway first); the guardrail, tool-policy, and transform profiles assigned here are the inline analysis policy.'
-        : detail.description || 'Workspace'}
+        ? m.ws_inline_subtitle()
+        : detail.description || m.common_workspace()}
     tabs={[
-      { id: 'overview', label: 'Overview' },
-      { id: 'members', label: 'Members' },
-      { id: 'access', label: 'Access' },
-      { id: 'limits', label: 'Limits' },
+      { id: 'overview', label: m.common_overview() },
+      { id: 'members', label: m.ws_list_members() },
+      { id: 'access', label: m.ws_tab_access() },
+      { id: 'limits', label: m.portal_team_limits() },
     ]}
     activeTab={wsTab.current}
     onTabChange={(t: WsTab) => (wsTab.current = t)}
@@ -807,19 +810,19 @@
       {#if active === 'overview'}
         <div class="max-w-xl space-y-4">
           <section class="card p-4 space-y-4" data-testid="overview-form">
-            <FormField label="Name" for="ws-name">
+            <FormField label={m.common_name()} for="ws-name">
               <TextInput id="ws-name" bind:value={overview.value.name} />
             </FormField>
-            <FormField label="Description" for="ws-description">
-              <TextInput id="ws-description" bind:value={overview.value.description} placeholder="Optional" />
+            <FormField label={m.common_description()} for="ws-description">
+              <TextInput id="ws-description" bind:value={overview.value.description} placeholder={m.common_optional()} />
             </FormField>
-            <SaveRow draft={overview} saving={savingOverview} onsave={saveOverview} problem={overview.value.name.trim() ? null : 'Enter a name.'} />
+            <SaveRow draft={overview} saving={savingOverview} onsave={saveOverview} problem={overview.value.name.trim() ? null : m.ws_enter_name()} />
           </section>
           <section class="card p-4">
             <ToggleSetting
-              label="Share activity between members"
-              description="Members see each other's usage, sessions and audit for this workspace in the portal. Off by default — each member sees only their own."
-              warningWhenOn="Every member can read every other member's prompts and responses in this workspace."
+              label={m.ws_share()}
+              description={m.ws_share_desc()}
+              warningWhenOn={m.ws_share_warning()}
               bind:value={sharesWithMembers}
               save={saveMemberVisibility}
             />
@@ -829,7 +832,7 @@
               <button
                 onclick={() => (confirmDelete = true)}
                 class="px-4 py-1.5 text-sm rounded-lg text-(--error) hover:bg-(--error-bg) border border-(--error)/20"
-              >Delete workspace</button>
+              >{m.ws_delete()}</button>
             </div>
           {/if}
         </div>
@@ -838,72 +841,72 @@
           <!-- Add member: searchable picker (scales past a long native select). -->
           <div class="flex flex-col sm:flex-row gap-2 sm:items-end max-w-2xl">
             <div class="flex-1">
-              <FormField label="Add member">
-                <EntityPicker label="Add member" search={searchUsers} bind:value={pickedUser} placeholder="Search users by email or name…" emptyText="No matching users" />
+              <FormField label={m.ws_add_member()}>
+                <EntityPicker label={m.ws_add_member()} search={searchUsers} bind:value={pickedUser} placeholder={m.ws_add_member_search()} emptyText={m.ws_add_member_none()} />
               </FormField>
             </div>
             <div class="w-40">
-              <FormField label="Role">
+              <FormField label={m.tenants_role()}>
                 <SelectInput bind:value={addMemberRole}>
-                  <option value="member">member</option>
-                  <option value="manager">manager</option>
+                  <option value="member">{m.ws_role_member()}</option>
+                  <option value="manager">{m.ws_role_manager()}</option>
                 </SelectInput>
               </FormField>
             </div>
-            <button onclick={addMember} disabled={!pickedUser} class="btn-primary">Add</button>
+            <button onclick={addMember} disabled={!pickedUser} class="btn-primary">{m.common_add()}</button>
           </div>
 
           {#if members.length === 0}
-            <EmptyState title="No members" body="Add a user to this workspace." />
+            <EmptyState title={m.ws_no_members()} body={m.ws_no_members_body()} />
           {:else}
             <div class="card overflow-hidden">
               <table class="w-full text-sm">
                 <thead><tr class="border-b border-(--border) bg-(--bg-primary)/30">
-                  <th class="px-6 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider">Email</th>
-                  <th class="px-6 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider">Role</th>
-                  <th class="px-6 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider">Actions</th>
+                  <th class="px-6 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider">{m.common_email()}</th>
+                  <th class="px-6 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider">{m.tenants_role()}</th>
+                  <th class="px-6 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{m.common_actions()}</th>
                 </tr></thead>
                 <tbody>
-                  {#each members as m (m.user_id)}
-                    {const exception = $derived(memberException(m.user_id))}
+                  {#each members as member (member.user_id)}
+                    {const exception = $derived(memberException(member.user_id))}
                     <tr class="border-b border-(--border) hover:bg-(--bg-elevated)">
                       <td class="px-6 py-3 text-(--text-primary)">
                         <!-- Expanding a member is how you find out why they
                              were throttled: the whole stack, under the person
                              it is about. -->
                         <button
-                          onclick={() => toggleMember(m.user_id)}
+                          onclick={() => toggleMember(member.user_id)}
                           class="inline-flex items-center gap-1.5 hover:text-(--accent)"
-                          aria-expanded={openMemberId === m.user_id}
+                          aria-expanded={openMemberId === member.user_id}
                           data-testid="member-expand"
                         >
-                          <span class="inline-flex transition-transform {openMemberId === m.user_id ? 'rotate-90' : ''}"><Icon name="chevronRight" size="sm" tone="neutral" /></span>
-                          {m.email}
+                          <span class="inline-flex transition-transform {openMemberId === member.user_id ? 'rotate-90' : ''}"><Icon name="chevronRight" size="sm" tone="neutral" /></span>
+                          {member.email}
                         </button>
-                        {#if m.display_name}<span class="text-(--text-secondary) text-xs ml-1">({m.display_name})</span>{/if}
-                        {#if exception}<TagBadge color="teal" class="ml-1.5" title="This member has a limit exception">exception</TagBadge>{/if}
+                        {#if member.display_name}<span class="text-(--text-secondary) text-xs ml-1">({member.display_name})</span>{/if}
+                        {#if exception}<TagBadge color="teal" class="ml-1.5" title={m.ws_has_exception()}>{m.limits_source_exception()}</TagBadge>{/if}
                       </td>
                       <td class="px-6 py-3 w-40">
-                        <SelectInput value={m.role} onchange={(e) => changeMemberRole(m.user_id, (e.currentTarget as HTMLSelectElement).value)}>
-                          <option value="member">member</option>
-                          <option value="manager">manager</option>
+                        <SelectInput value={member.role} onchange={(e) => changeMemberRole(member.user_id, (e.currentTarget as HTMLSelectElement).value)}>
+                          <option value="member">{m.ws_role_member()}</option>
+                          <option value="manager">{m.ws_role_manager()}</option>
                         </SelectInput>
                       </td>
                       <td class="px-6 py-3 text-right whitespace-nowrap">
-                        <a href={thref(slug, `/users?owner=${m.user_id}`)} class="text-xs text-(--accent) hover:underline mr-3" title="View this member's keys">Keys</a>
-                        <button onclick={() => (returning ? (leaving = m.user_id) : removeMember(m.user_id))} class="text-xs text-(--error) hover:underline">Remove</button>
+                        <a href={thref(slug, `/users?owner=${member.user_id}`)} class="text-xs text-(--accent) hover:underline mr-3" title={m.ws_view_keys()}>{m.common_keys()}</a>
+                        <button onclick={() => (returning ? (leaving = member.user_id) : removeMember(member.user_id))} class="text-xs text-(--error) hover:underline">{m.common_remove()}</button>
                       </td>
                     </tr>
-                    {#if openMemberId === m.user_id}
+                    {#if openMemberId === member.user_id}
                       <tr class="border-b border-(--border) bg-(--bg-primary)/20">
                         <td colspan="3" class="px-6 py-4" data-testid="member-limits">
                           <div class="flex items-center justify-between mb-2">
-                            <span class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">What limits this member here</span>
+                            <span class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">{m.ws_what_limits()}</span>
                             <button
-                              onclick={() => openException(m.user_id)}
+                              onclick={() => openException(member.user_id)}
                               disabled={!overridesComplete || !limits}
                               class="text-xs text-(--accent) hover:underline disabled:opacity-50"
-                            >{exception ? 'Edit exception' : 'Add exception'}</button>
+                            >{exception ? m.ws_edit_exception() : m.ws_add_exception()}</button>
                           </div>
                           {#if testStack}
                             <EffectiveLimitStack stack={testStack} />
@@ -922,23 +925,23 @@
           <!-- OIDC auto-membership: about who joins, so it lives with Members. -->
           <section class="card p-4 space-y-4 max-w-xl" data-testid="oidc-membership">
             <div>
-              <h3 class="text-sm font-semibold text-(--text-primary)">OIDC auto-membership</h3>
-              <p class="text-xs text-(--text-secondary)">Auto-add users to this workspace when their IdP claim matches the pattern at login.</p>
+              <h3 class="text-sm font-semibold text-(--text-primary)">{m.ws_oidc_title()}</h3>
+              <p class="text-xs text-(--text-secondary)">{m.ws_oidc_intro()}</p>
             </div>
-            <FormField label="OIDC claim name" for="ws-oidc-claim" help="The ID-token claim to match — one value or a list: groups on most providers, group on AD FS unless a claim rule renames it; under proxy (header) sign-in always groups. Required with a pattern. Name a claim your directory sets, never one users can edit.">
-              <TextInput id="ws-oidc-claim" bind:value={oidc.value.claim} placeholder="groups" mono />
+            <FormField label={m.ws_oidc_claim()} for="ws-oidc-claim" help={m.ws_oidc_claim_help()}>
+              <TextInput id="ws-oidc-claim" bind:value={oidc.value.claim} placeholder={/* i18n-ok: a claim name */ 'groups'} mono />
             </FormField>
-            <FormField label="OIDC claim pattern" for="ws-oidc-pattern" help="A POSIX regular expression that must match a whole value, case-sensitively. A user joins at their next sign-in when any one of their values matches. Checked when you save.">
-              <TextInput id="ws-oidc-pattern" bind:value={oidc.value.pattern} placeholder="eng-.*" mono />
+            <FormField label={m.ws_oidc_pattern()} for="ws-oidc-pattern" help={m.ws_oidc_pattern_help()}>
+              <TextInput id="ws-oidc-pattern" bind:value={oidc.value.pattern} placeholder={/* i18n-ok: an example pattern */ 'eng-.*'} mono />
             </FormField>
             <div data-testid="oidc-pattern-examples">
               <table class="w-full text-[11px]">
                 <thead>
                   <tr class="border-b border-(--border)">
-                    <th class="py-1 pr-3 text-left font-normal text-(--text-secondary)">To join</th>
-                    <th class="py-1 pr-3 text-left font-normal text-(--text-secondary)">Pattern</th>
-                    <th class="py-1 pr-3 text-left font-normal text-(--text-secondary)">Joins</th>
-                    <th class="py-1 text-left font-normal text-(--text-secondary)">Does not join</th>
+                    <th class="py-1 pr-3 text-left font-normal text-(--text-secondary)">{m.ws_oidc_to_join()}</th>
+                    <th class="py-1 pr-3 text-left font-normal text-(--text-secondary)">{m.ws_oidc_col_pattern()}</th>
+                    <th class="py-1 pr-3 text-left font-normal text-(--text-secondary)">{m.ws_oidc_joins()}</th>
+                    <th class="py-1 text-left font-normal text-(--text-secondary)">{m.ws_oidc_not_joins()}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -952,7 +955,7 @@
                   {/each}
                 </tbody>
               </table>
-              <p class="text-[10px] text-(--text-secondary) mt-1">Put a backslash before <code class="font-mono">. ( ) [ ] {'{'} {'}'} + * ? | ^ $ \</code> to match it literally. Leave the pattern blank to turn the rule off. A pattern cannot exclude a group: any other group the user has would still match.</p>
+              <p class="text-[10px] text-(--text-secondary) mt-1"><RichText text={m.ws_oidc_escape({ chars: '. ( ) [ ] { } + * ? | ^ $ \\' })} codeClass="font-mono" /></p>
             </div>
             <SaveRow draft={oidc} saving={savingOidc} onsave={saveOidc} />
           </section>
@@ -960,64 +963,63 @@
       {:else if active === 'access'}
         <div class="space-y-8">
           <GrantList
-            title="LLM providers"
+            title={m.ws_grant_llm()}
             testid="grants-providers"
-            emptyTitle="No LLM providers granted"
+            emptyTitle={m.ws_grant_llm_empty()}
             granted={grantedProviders}
             candidates={providerCandidates}
-            emptyText="Members of this workspace reach no LLM provider."
-            addPlaceholder="Search providers to grant…"
+            emptyText={m.ws_grant_llm_none()}
+            addPlaceholder={m.ws_grant_llm_search()}
             unavailableNote={offPassthroughsHidden > 0
-              ? `${offPassthroughsHidden} pass-through provider${offPassthroughsHidden === 1 ? ' is' : 's are'} not offered: ${offPassthroughsHidden === 1 ? 'its server is' : 'their servers are'} off in the LLM gateway.`
+              ? offPassthroughsHidden === 1 ? m.ws_grant_llm_off_one() : m.ws_grant_llm_off_other({ count: offPassthroughsHidden })
               : ''}
             onadd={addProvider}
             onremove={removeProvider}
             confirmRemove={confirmProviderRemoval}
           />
           <GrantList
-            title="MCP servers"
+            title={m.ws_grant_mcp()}
             testid="grants-mcp"
-            emptyTitle="No MCP servers granted"
+            emptyTitle={m.ws_grant_mcp_empty()}
             granted={grantedMcp}
             candidates={mcpCandidates}
-            emptyText="Members of this workspace reach no MCP server."
-            addPlaceholder="Search MCP servers to grant…"
+            emptyText={m.ws_grant_mcp_none()}
+            addPlaceholder={m.ws_grant_mcp_search()}
             unavailableNote={mcpOauthIncomplete > 0
-              ? `${mcpOauthIncomplete} server${mcpOauthIncomplete === 1 ? ' is' : 's are'} not offered: the OAuth client is incomplete — set the Client ID and Secret on the upstream first.`
+              ? mcpOauthIncomplete === 1 ? m.ws_grant_mcp_off_one() : m.ws_grant_mcp_off_other({ count: mcpOauthIncomplete })
               : ''}
             onadd={addMcp}
             onremove={removeMcp}
             choices={mcpModes}
-            choicesLabel="How AI clients reach"
-            choicesHelp="All tools: the AI client gets a connection to this server and sees every tool. Search and call: the servers set to this share one connection with two tools, search and call, so many tools do not fill the model's context. Members set up their AI client again after a change (ssai sync)."
+            choicesLabel={m.ws_mcp_how()}
+            choicesHelp={m.ws_mcp_how_help()}
             onchoose={setMcpMode}
           />
           <section class="card p-4 space-y-2" data-testid="mcp-run-code">
             <ToggleSetting
-              label="Let models run code with these tools"
-              description="For the servers set to Search and call. The model writes one small program that calls many tools, and gets only the program's result. This helps with loops, large answers and calculations. A person who approves a program approves every call it makes; the tool rules still check each call."
+              label={m.ws_code()}
+              description={m.ws_code_desc()}
               bind:value={runsCode}
               disabled={!hasSearchedMcp && !runsCode}
               save={saveRunsCode}
             />
             <p class="text-xs text-(--text-secondary)" data-testid="mcp-run-code-memory">
-              Memory: programs share at most 20% of each gateway's memory, so other requests keep theirs. Give each gateway 1 GB for up to 250
-              people, 4 GB for 1,000. Below 1 GB it runs no programs. More in the Operator Guide, "Memory for models' programs".
+              {m.ws_code_memory()}
             </p>
             {#if !hasSearchedMcp}
               <p class="text-xs text-(--text-secondary)" data-testid="mcp-run-code-idle">
-                {runsCode ? 'This has no effect now' : 'Not available now'}: no MCP server above is set to Search and call.
+                {runsCode ? m.ws_code_no_effect() : m.ws_code_unavailable()}
               </p>
             {/if}
           </section>
           <GrantList
-            title="A2A agents"
+            title={m.settings_egress_a2a()}
             testid="grants-a2a"
-            emptyTitle="No A2A agents granted"
+            emptyTitle={m.ws_grant_a2a_empty()}
             granted={grantedA2a}
             candidates={a2aCandidates}
-            emptyText="Members of this workspace reach no A2A agent."
-            addPlaceholder="Search agents to grant…"
+            emptyText={m.ws_grant_a2a_none()}
+            addPlaceholder={m.ws_grant_a2a_search()}
             onadd={addA2a}
             onremove={removeA2a}
           />
@@ -1030,7 +1032,7 @@
           <!-- Per-kind profile assignment -->
           <WorkspaceProfilePicker
             kind="tools"
-            label="Tool policy"
+            label={m.profile_tools_label()}
             workspaceId={id}
             current={assignmentState('tools')}
             profiles={profileLists.tools}
@@ -1039,7 +1041,7 @@
           />
           <WorkspaceProfilePicker
             kind="guardrail"
-            label="Guardrail"
+            label={m.profile_guardrail_label()}
             workspaceId={id}
             current={assignmentState('guardrail')}
             profiles={profileLists.guardrail}
@@ -1049,7 +1051,7 @@
           />
           <WorkspaceProfilePicker
             kind="transform"
-            label="Transforms"
+            label={m.common_transforms()}
             workspaceId={id}
             current={assignmentState('transform')}
             profiles={profileLists.transform}
@@ -1058,7 +1060,7 @@
           />
           <WorkspaceProfilePicker
             kind="expert"
-            label="Experts"
+            label={m.common_experts()}
             workspaceId={id}
             current={assignmentState('expert')}
             profiles={profileLists.expert}
@@ -1069,11 +1071,11 @@
           {#if !isAgent}
             <WorkspaceProfilePicker
               kind="export"
-              label="Session export"
+              label={m.nav_admin_session_export()}
               workspaceId={id}
               current={assignmentState('export')}
               profiles={profileLists.sessionExport}
-              help="Which of this workspace's sessions are sent to a destination, and how much of them."
+              help={m.ws_export_help()}
               manageHref={(pid) => `/export/profiles/${pid}`}
               onchanged={loadDetail}
             />
@@ -1083,23 +1085,23 @@
           {#if !isAgent && !isInlineAi}
             <WorkspaceProfilePicker
               kind="client_access"
-              label="Portal & clients"
+              label={m.profile_clients_label()}
               workspaceId={id}
               current={assignmentState('client_access')}
               profiles={profileLists.clientAccess}
               allowOff={kindTakesOff('client_access')}
-              help="Sets the AI clients offered, the sandbox and its network, personal API keys and the portal pages. A change in a profile reaches every workspace that uses it."
+              help={m.ws_clients_help()}
               manageHref={(pid) => `/client-access/profiles/${pid}`}
               onchanged={loadDetail}
             />
             <WorkspaceProfilePicker
               kind="skills_mcp"
-              label="Skills & local MCP"
+              label={m.profile_skills_label()}
               workspaceId={id}
               current={assignmentState('skills_mcp')}
               profiles={profileLists.skillsMcp}
               allowOff={kindTakesOff('skills_mcp')}
-              help="Sets which skills and local MCP servers developers are given, and which they may run. A change in a profile reaches every workspace that uses it."
+              help={m.ws_skills_help()}
               manageHref={(pid) => `/skills/profiles/${pid}`}
               onchanged={loadDetail}
             />
@@ -1108,7 +1110,7 @@
       {:else if active === 'limits'}
         <div class="space-y-5 max-w-3xl">
           <p class="text-xs text-(--text-secondary) px-3 py-2 rounded-lg border border-(--border) bg-(--bg-card)">
-            <strong class="text-(--text-primary)">Organisation → Workspace pool → Member → Key</strong> — every limit applies; the tightest one stops a request first.
+            <RichText text={m.ws_limits_order()} strongClass="text-(--text-primary)" />
           </p>
 
           <!-- The pool, member default and exceptions need the limits read; the
@@ -1118,28 +1120,28 @@
           <!-- Workspace pool: shared by all members -->
           <section class="card p-4 space-y-4" data-testid="limits-pool">
             <div class="flex items-baseline justify-between">
-              <h3 class="text-sm font-semibold text-(--text-primary)">Workspace pool</h3>
-              <span class="text-xs text-(--text-secondary)">shared by all members</span>
+              <h3 class="text-sm font-semibold text-(--text-primary)">{m.limits_bucket_workspace()}</h3>
+              <span class="text-xs text-(--text-secondary)">{m.ws_pool_shared()}</span>
             </div>
             <div class="grid grid-cols-1 md:grid-cols-2 gap-x-4 gap-y-3">
-              <LimitField label="LLM requests / minute" bind:limit={pool.value.rpm} encoding="pool_rate" />
-              <LimitField label="MCP requests / minute" bind:limit={pool.value.rpmMcp} encoding="pool_rate" />
-              <LimitField label="A2A requests / minute" bind:limit={pool.value.rpmA2a} encoding="pool_rate" />
-              <LimitField label="Tokens / minute" bind:limit={pool.value.tpm} encoding="pool_rate" />
-              <LimitField label="Daily budget ({accountingCurrency()})" bind:limit={pool.value.daily} encoding="pool_budget" step={0.01} inheritedLabel={`tenant default: ${tenantDefaultLabel(l.tenant_default_daily_budget)}`} />
-              <LimitField label="Monthly budget ({accountingCurrency()})" bind:limit={pool.value.monthly} encoding="pool_budget" step={0.01} inheritedLabel={`tenant default: ${tenantDefaultLabel(l.tenant_default_monthly_budget)}`} />
+              <LimitField label={m.limits_rpm()} bind:limit={pool.value.rpm} encoding="pool_rate" />
+              <LimitField label={m.limits_rpm_mcp()} bind:limit={pool.value.rpmMcp} encoding="pool_rate" />
+              <LimitField label={m.limits_rpm_a2a()} bind:limit={pool.value.rpmA2a} encoding="pool_rate" />
+              <LimitField label={m.limits_tpm()} bind:limit={pool.value.tpm} encoding="pool_rate" />
+              <LimitField label={m.limits_daily({ currency: accountingCurrency() })} bind:limit={pool.value.daily} encoding="pool_budget" step={0.01} inheritedLabel={m.ws_tenant_default({ value: tenantDefaultLabel(l.tenant_default_daily_budget) })} />
+              <LimitField label={m.limits_monthly({ currency: accountingCurrency() })} bind:limit={pool.value.monthly} encoding="pool_budget" step={0.01} inheritedLabel={m.ws_tenant_default({ value: tenantDefaultLabel(l.tenant_default_monthly_budget) })} />
             </div>
-            <FormField label="Budget mode">
+            <FormField label={m.limits_budget_mode()}>
               <BudgetModeToggle bind:mode={pool.value.mode} />
-              <p class="text-[10px] text-(--text-secondary) mt-1">{pool.value.mode === 'alert_only' ? 'Over the budget, a notification fires but nothing is refused.' : 'Over the budget, requests are refused.'}</p>
+              <p class="text-[10px] text-(--text-secondary) mt-1">{pool.value.mode === 'alert_only' ? m.limits_mode_alert_hint() : m.limits_mode_enforce_hint()}</p>
               {#if isAgent}
-                <p class="text-xs text-(--text-secondary) mt-1">The questions of the experts and of the guardrail spend this budget. When it refuses requests, they are not asked any more, and each guardrail profile decides what happens without an answer.</p>
+                <p class="text-xs text-(--text-secondary) mt-1">{m.ws_agent_budget()}</p>
               {/if}
             </FormField>
             {#if detail?.usage && (poolCaps.daily != null || poolCaps.monthly != null)}
               <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <LimitMeter label="Daily spend" used={detail.usage.daily_spent} cap={poolCaps.daily} fmt={money} />
-                <LimitMeter label="Monthly spend" used={detail.usage.monthly_spent} cap={poolCaps.monthly} fmt={money} />
+                <LimitMeter label={m.ws_daily_spend()} used={detail.usage.daily_spent} cap={poolCaps.daily} fmt={money} />
+                <LimitMeter label={m.ws_monthly_spend()} used={detail.usage.monthly_spent} cap={poolCaps.monthly} fmt={money} />
               </div>
             {/if}
             <SaveRow draft={pool} saving={savingPool} onsave={savePool} problem={limitsProblem(pool.value)} />
@@ -1148,26 +1150,26 @@
           <!-- Each member: default -->
           <section class="card p-4 space-y-4" data-testid="limits-member-default">
             <div class="flex items-baseline justify-between">
-              <h3 class="text-sm font-semibold text-(--text-primary)">Each member — default</h3>
-              <span class="text-xs text-(--text-secondary)">applies to every member separately</span>
+              <h3 class="text-sm font-semibold text-(--text-primary)">{m.portal_team_member_default()}</h3>
+              <span class="text-xs text-(--text-secondary)">{m.ws_default_each()}</span>
             </div>
             {#if !l.member_defaults_allowed}
-              <Callout severity="info" title="No member default here">
-                One service member carries all of this workspace's traffic, so a per-member limit would throttle all of it at once. Use the workspace pool.
+              <Callout severity="info" title={m.ws_no_member_default()}>
+                {m.ws_no_member_default_body()}
               </Callout>
             {:else}
               <div class="grid grid-cols-1 md:grid-cols-2 gap-x-4 gap-y-3">
-                <LimitField label="LLM requests / minute" bind:limit={memberDefault.value.rpm} encoding="member_default" />
-                <LimitField label="MCP requests / minute" bind:limit={memberDefault.value.rpmMcp} encoding="member_default" />
-                <LimitField label="A2A requests / minute" bind:limit={memberDefault.value.rpmA2a} encoding="member_default" />
-                <LimitField label="Tokens / minute" bind:limit={memberDefault.value.tpm} encoding="member_default" />
-                <LimitField label="Daily budget ({accountingCurrency()})" bind:limit={memberDefault.value.daily} encoding="member_default" step={0.01} />
-                <LimitField label="Monthly budget ({accountingCurrency()})" bind:limit={memberDefault.value.monthly} encoding="member_default" step={0.01} />
+                <LimitField label={m.limits_rpm()} bind:limit={memberDefault.value.rpm} encoding="member_default" />
+                <LimitField label={m.limits_rpm_mcp()} bind:limit={memberDefault.value.rpmMcp} encoding="member_default" />
+                <LimitField label={m.limits_rpm_a2a()} bind:limit={memberDefault.value.rpmA2a} encoding="member_default" />
+                <LimitField label={m.limits_tpm()} bind:limit={memberDefault.value.tpm} encoding="member_default" />
+                <LimitField label={m.limits_daily({ currency: accountingCurrency() })} bind:limit={memberDefault.value.daily} encoding="member_default" step={0.01} />
+                <LimitField label={m.limits_monthly({ currency: accountingCurrency() })} bind:limit={memberDefault.value.monthly} encoding="member_default" step={0.01} />
               </div>
-              <FormField label="Budget mode">
+              <FormField label={m.limits_budget_mode()}>
                 <BudgetModeToggle bind:mode={memberDefault.value.mode} />
               </FormField>
-              <p class="text-xs text-(--text-secondary)">{l.member_count} member{l.member_count === 1 ? '' : 's'} · {l.exception_count} with an exception. A value above the pool changes nothing — the pool still applies.</p>
+              <p class="text-xs text-(--text-secondary)">{l.member_count === 1 ? m.ws_default_reach_one({ exceptions: l.exception_count }) : m.ws_default_reach_other({ count: l.member_count, exceptions: l.exception_count })}</p>
               <SaveRow draft={memberDefault} saving={savingDefaults} onsave={saveMemberDefaults} problem={limitsProblem(memberDefault.value)} />
             {/if}
           </section>
@@ -1175,40 +1177,39 @@
           <!-- What an LLM request over a rate limit does -->
           <section class="card p-4 space-y-3" data-testid="limits-over-limit">
             <div class="flex items-baseline justify-between">
-              <h3 class="text-sm font-semibold text-(--text-primary)">When an LLM rate limit is reached</h3>
-              <span class="text-xs text-(--text-secondary)">pool and members</span>
+              <h3 class="text-sm font-semibold text-(--text-primary)">{m.ws_over_title()}</h3>
+              <span class="text-xs text-(--text-secondary)">{m.ws_over_scope()}</span>
             </div>
-            <ScopePicker label="A request over the limit" options={OVER_LIMIT_CHOICES} bind:value={overLimit.value.choice} />
+            <ScopePicker label={m.ws_over_request()} options={OVER_LIMIT_CHOICES} bind:value={overLimit.value.choice} />
             {#if overLimit.value.choice === 'spare'}
               {#if l.spare_capacity_model_count > 0}
                 <p class="text-xs text-(--text-secondary)" data-testid="over-limit-reach">
-                  Applies to {l.spare_capacity_model_count} of the {l.model_count} chat model{l.model_count === 1 ? '' : 's'} this workspace can use. Requests for the others are still refused over the limit.
+                  {l.model_count === 1 ? m.ws_over_reach_one() : m.ws_over_reach_other({ count: l.spare_capacity_model_count, total: l.model_count })}
                 </p>
               {:else}
-                <div data-testid="over-limit-reach"><Callout severity="warning" title="No model this applies to">
-                  None of this workspace's chat models is on a Gateway-managed server, so every request over a limit is still refused. Set the mode on a server's QoS tab, under
-                  <a href={thref(slug, '/gateways/llm?tab=upstream')} class="text-(--accent) hover:underline">LLM servers</a>.
+                <div data-testid="over-limit-reach"><Callout severity="warning" title={m.ws_over_none()}>
+                  <RichText text={m.ws_over_none_body()} links={{ servers: thref(slug, '/gateways/llm?tab=upstream') }} linkClass="text-(--accent) hover:underline" />
                 </Callout></div>
               {/if}
             {/if}
-            <p class="text-xs text-(--text-secondary)">Budgets always refuse. MCP, A2A, media and <code>/v1/analyze</code> requests over their limit are always refused.</p>
+            <p class="text-xs text-(--text-secondary)"><RichText text={m.ws_over_always()} codeClass="" /></p>
             <SaveRow draft={overLimit} saving={savingOverLimit} onsave={saveOverLimit} />
           </section>
 
           <!-- Agent loop guard: inherit the organisation default, or own -->
           <section class="card p-4 space-y-4" data-testid="limits-loop-guard">
             <div class="flex items-baseline justify-between">
-              <h3 class="text-sm font-semibold text-(--text-primary)">Agent loop guard</h3>
-              <span class="text-xs text-(--text-secondary)">repeated tool calls</span>
+              <h3 class="text-sm font-semibold text-(--text-primary)">{m.ws_guard_title()}</h3>
+              <span class="text-xs text-(--text-secondary)">{m.ws_guard_scope()}</span>
             </div>
-            <p class="text-xs text-(--text-secondary)">{LOOP_GUARD_HELP}</p>
+            <p class="text-xs text-(--text-secondary)">{loopGuardHelp()}</p>
             {#if !l.loop_guard_allowed}
-              <Callout severity="info" title="Never guarded here">
-                This workspace carries the gateway's own analysis traffic, which the loop guard never acts on.
+              <Callout severity="info" title={m.ws_guard_never()}>
+                {m.ws_guard_never_body()}
               </Callout>
             {:else}
               <ToggleSetting
-                label={`Inherit organisation default (${describeLoopGuard(l.tenant_default_loop_guard)})`}
+                label={m.ws_guard_inherit({ value: describeLoopGuard(l.tenant_default_loop_guard) })}
                 bind:value={guard.value.inherit}
               />
               {#if !guard.value.inherit}
@@ -1221,33 +1222,31 @@
           <!-- Member exceptions -->
           <section class="card p-4 space-y-3" data-testid="limits-exceptions">
             <div class="flex items-center justify-between">
-              <h3 class="text-sm font-semibold text-(--text-primary)">Member exceptions</h3>
-              <button onclick={() => openException(null)} disabled={!overridesComplete} class="btn-primary px-3 py-1.5">+ Add exception</button>
+              <h3 class="text-sm font-semibold text-(--text-primary)">{m.portal_team_exceptions()}</h3>
+              <button onclick={() => openException(null)} disabled={!overridesComplete} class="btn-primary px-3 py-1.5">{m.portal_team_add_exception()}</button>
             </div>
             <p class="text-xs text-(--text-secondary)">
-              An exception replaces the member default for one member — higher or lower. The pool and the
-              organisation budget still apply. To see why one person was throttled, open them on the
-              <button onclick={() => (wsTab.current = 'members')} class="text-(--accent) hover:underline">Members</button>
-              tab: every limit that applies to them is listed there, with the one that binds.
+              {m.ws_exceptions_intro_before()}
+              <button onclick={() => (wsTab.current = 'members')} class="text-(--accent) hover:underline">{m.ws_list_members()}</button> {m.ws_exceptions_intro_after()}
             </p>
             {#if overridesFailed}
               <p class="text-sm text-(--text-secondary)">
-                The exceptions could not be loaded.
-                <button onclick={loadOverrides} class="text-(--accent) hover:underline">Retry</button>
+                {m.ws_exceptions_unread()}
+                <button onclick={loadOverrides} class="text-(--accent) hover:underline">{m.pers_keys_retry()}</button>
               </p>
             {:else if overrides.length === 0}
-              <p class="text-sm text-(--text-secondary)">No exceptions — every member is on the default.</p>
+              <p class="text-sm text-(--text-secondary)">{m.portal_team_no_exceptions()}</p>
             {:else}
               <div class="overflow-x-auto rounded-lg border border-(--border)">
                 <table class="w-full text-sm">
                   <thead><tr class="border-b border-(--border) bg-(--bg-primary)/30">
-                    <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider">Member</th>
-                    <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider">LLM req/min</th>
-                    <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider">MCP req/min</th>
-                    <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider">A2A req/min</th>
-                    <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider">Tokens/min</th>
-                    <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider">Daily</th>
-                    <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider">Monthly</th>
+                    <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider">{m.limits_member()}</th>
+                    <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{m.limits_rpm_short()}</th>
+                    <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{m.limits_rpm_mcp_short()}</th>
+                    <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{m.limits_rpm_a2a_short()}</th>
+                    <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{m.limits_tpm_short()}</th>
+                    <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{m.limits_daily_short()}</th>
+                    <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{m.limits_monthly_short()}</th>
                     <th class="px-3 py-2"></th>
                   </tr></thead>
                   <tbody>
@@ -1262,20 +1261,20 @@
                       ])}
                       <tr class="border-b border-(--border) last:border-0">
                         <td class="px-3 py-2 text-(--text-primary)">
-                          {memberEmail(o.user_id)}{#if o.budget_mode === 'alert_only'} <TagBadge color="amber">alert only</TagBadge>{/if}
-                          {#if o.set_via}<div class="text-[10px] text-(--text-secondary)">set by {o.set_by_email ?? 'an administrator'}{o.set_via === 'manager' ? ' · workspace manager' : ''}</div>{/if}
+                          {memberEmail(o.user_id)}{#if o.budget_mode === 'alert_only'} <TagBadge color="amber">{m.limits_alert_only()}</TagBadge>{/if}
+                          {#if o.set_via}<div class="text-[10px] text-(--text-secondary)">{o.set_via === 'manager' ? m.ws_set_by_manager({ who: o.set_by_email ?? m.ws_an_administrator() }) : m.ws_set_by({ who: o.set_by_email ?? m.ws_an_administrator() })}</div>{/if}
                         </td>
                         {#each cells as c, i (i)}
                           <td class="px-3 py-2 text-right font-mono text-(--text-secondary) whitespace-nowrap">
                             {c.text}
-                            {#if c.relation === 'inherits'}<span class="text-[10px] text-(--text-secondary)"> (default)</span>
-                            {:else if c.relation === 'raised'}<TagBadge color="teal" title="Raised above the default">▲ raised</TagBadge>
-                            {:else if c.relation === 'lowered'}<TagBadge color="amber" title="Lowered below the default">▼ lowered</TagBadge>{/if}
+                            {#if c.relation === 'inherits'}<span class="text-[10px] text-(--text-secondary)"> {m.ws_cell_default()}</span>
+                            {:else if c.relation === 'raised'}<TagBadge color="teal" title={m.ws_raised_help()}>▲ {m.limits_raised()}</TagBadge>
+                            {:else if c.relation === 'lowered'}<TagBadge color="amber" title={m.ws_lowered_help()}>▼ {m.limits_lowered()}</TagBadge>{/if}
                           </td>
                         {/each}
                         <td class="px-3 py-2 text-right whitespace-nowrap">
-                          <button onclick={() => openException(o.user_id)} disabled={!overridesComplete} class="text-xs text-(--accent) hover:underline mr-3 disabled:opacity-50">Edit</button>
-                          <button onclick={() => (removeTarget = o.user_id)} disabled={!overridesComplete} class="text-xs text-(--error) hover:underline disabled:opacity-50">Remove</button>
+                          <button onclick={() => openException(o.user_id)} disabled={!overridesComplete} class="text-xs text-(--accent) hover:underline mr-3 disabled:opacity-50">{m.common_edit()}</button>
+                          <button onclick={() => (removeTarget = o.user_id)} disabled={!overridesComplete} class="text-xs text-(--error) hover:underline disabled:opacity-50">{m.common_remove()}</button>
                         </td>
                       </tr>
                     {/each}
@@ -1287,30 +1286,29 @@
 
           {:else}
           <p class="text-sm text-(--text-secondary)">
-            The workspace limits could not be loaded.
-            <button onclick={loadLimits} class="text-(--accent) hover:underline">Retry</button>
+            {m.ws_limits_unread()}
+            <button onclick={loadLimits} class="text-(--accent) hover:underline">{m.pers_keys_retry()}</button>
           </p>
           {/if}
 
           <!-- Priority under load -->
           <section class="card p-4 space-y-3" data-testid="limits-qos">
-            <h3 class="text-sm font-semibold text-(--text-primary)">Priority under load</h3>
+            <h3 class="text-sm font-semibold text-(--text-primary)">{m.settings_qos_title()}</h3>
             <p class="text-xs text-(--text-secondary)">
-              Limits decide what this workspace may use; priority decides who goes first when a model
-              has nothing free. It changes nothing while an upstream has capacity to spare.
+              {m.ws_qos_intro()}
             </p>
-            <FormField label="Class this workspace's keys run as" for="ws-qos-class">
+            <FormField label={m.ws_qos_class()} for="ws-qos-class">
               <SelectInput id="ws-qos-class" bind:value={qos.value.classId}>
-                <option value="">Inherit the tenant default</option>
+                <option value="">{m.ws_qos_inherit()}</option>
                 {#each qosClasses as c (c.id)}
                   <option value={c.id}>{c.name}</option>
                 {/each}
               </SelectInput>
             </FormField>
             <FormField
-              label="Share of a busy model"
+              label={m.ws_qos_share()}
               for="ws-qos-weight"
-              help="Against the other workspaces waiting on the same model. 1 is an equal share; 4 means this workspace is served roughly four times as much while both are backlogged."
+              help={m.ws_qos_share_help()}
             >
               <NumberInput id="ws-qos-weight" bind:value={qos.value.weight} min={1} max={100} />
             </FormField>
@@ -1319,16 +1317,15 @@
 
           <!-- Organisation budget -->
           <section class="card p-4 space-y-3">
-            <h3 class="text-sm font-semibold text-(--text-primary)">Organisation budget</h3>
+            <h3 class="text-sm font-semibold text-(--text-primary)">{m.ws_org_budget()}</h3>
             <ToggleSetting
-              label="Count this workspace's spend against the organisation budget"
-              description="On by default. Turn it off for traffic the organisation does not pay for — inline AI, where each call is funded on the end user's own provider account, or any workspace you bill elsewhere."
+              label={m.ws_org_count()}
+              description={m.ws_org_count_desc()}
               bind:value={countsTowardTenantBudget}
               save={saveTenantBudgetFlag}
             />
             <p class="text-xs text-(--text-secondary)">
-              Off removes the workspace from the organisation ceiling entirely: its requests neither
-              add to it nor are blocked by it. The workspace's own limits above still apply.
+              {m.ws_org_off()}
             </p>
           </section>
         </div>
@@ -1361,9 +1358,9 @@
 
 <ConfirmDialog
   open={removeTarget !== null}
-  title="Remove exception"
-  message={removeTarget ? `${memberEmail(removeTarget)} goes back to the member default.` : ''}
-  confirmLabel="Remove"
+  title={m.limits_confirm_remove_title()}
+  message={removeTarget ? m.ws_exception_remove_body({ email: memberEmail(removeTarget) }) : ''}
+  confirmLabel={m.common_remove()}
   destructive
   onconfirm={removeException}
   oncancel={() => (removeTarget = null)}
@@ -1371,9 +1368,9 @@
 
 <ConfirmDialog
   open={leaving !== null}
-  title="Remove member"
-  message={leaving ? `Remove ${memberEmail(leaving)} from this workspace? ${returning ?? ''}` : ''}
-  confirmLabel="Remove"
+  title={m.ws_remove_member()}
+  message={leaving ? `${m.ws_remove_member_body({ email: memberEmail(leaving) })} ${returning ?? ''}` : ''}
+  confirmLabel={m.common_remove()}
   destructive
   onconfirm={() => {
     const userId = leaving;
@@ -1385,9 +1382,13 @@
 
 <ConfirmDialog
   open={confirmDelete}
-  title="Delete workspace"
-  message={`Delete this workspace? Its keys are revoked and members lose access.${apps.length > 0 ? ` ${apps.map((a) => a.name).join(', ')} ${apps.length === 1 ? 'is deleted with it and its' : 'are deleted with it and their'} requests are refused.` : ''} This cannot be undone.`}
-  confirmLabel="Delete"
+  title={m.ws_delete()}
+  message={apps.length === 0
+    ? m.ws_delete_body()
+    : apps.length === 1
+      ? m.ws_delete_body_app_one({ app: apps[0].name })
+      : m.ws_delete_body_app_other({ apps: apps.map((a) => a.name).join(', ') })}
+  confirmLabel={m.common_delete()}
   destructive
   onconfirm={deleteWorkspace}
   oncancel={() => (confirmDelete = false)}

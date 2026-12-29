@@ -20,7 +20,7 @@
   import { scopeHref } from '#lib/tenant.js';
   import { setPortalWorkspace, setSelfScoped } from '#lib/selfScoped.js';
   import { activityAroundHref, activityHref, auditHref, sessionsHref, type ActivityKey } from '#lib/deeplinks.js';
-  import { appName, formatDateTime, formatTimeSpan } from '#lib/formatters.js';
+  import { appName, formatDateTime, formatNumber, formatTimeSpan } from '#lib/formatters.js';
   import { COLUMN_IDS, COLUMNS, columnOfStart, openingColumns, openingLimits, type ColumnId } from '#lib/activity/columns.js';
   import { KIND_ORDER, KINDS } from '#lib/activity/kinds.js';
   import { buildGraph, matcher, sessionNode, toActivity, toLanes, type Ev, type NodeInfo, hasSignal, signalCounts } from '#lib/activity/model.js';
@@ -301,7 +301,7 @@
       {:else}
         {#if cut}
           <p class="rounded-lg border border-(--warning-border) bg-(--warning-bg) px-3 py-2 text-xs text-(--warning-text)" data-testid="activity-cut">
-            {cut} {m.activity_cut_counts({ count: all.events.length.toLocaleString() })}
+            {cut} {m.activity_cut_counts({ count: formatNumber(all.events.length) })}
           </p>
         {/if}
         {#if origin && !all.events.some((e) => e.id === origin)}
@@ -319,7 +319,7 @@
             <div class="{narrowed ? '' : 'ml-auto'} flex flex-wrap gap-1" role="group" aria-label={m.activity_signals()}>
               {#each SIGNAL_IDS.filter((s) => counts[s] > 0 || wanted.has(s)) as s (s)}
                 <button type="button" aria-pressed={wanted.has(s)} title={m.activity_signal_hint()} onclick={() => toggleSignal(s)} data-testid="activity-signal" data-signal={s} class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] hover:bg-(--bg-elevated) {wanted.has(s) ? 'border-(--accent) bg-(--accent)/15 text-(--text-primary)' : 'border-(--border) text-(--text-secondary)'}">
-                  <Icon name={SIGNALS[s].icon} size="xs" tone={SIGNALS[s].tone} />{SIGNALS[s].label()} <span class="font-mono">{counts[s].toLocaleString()}</span>
+                  <Icon name={SIGNALS[s].icon} size="xs" tone={SIGNALS[s].tone} />{SIGNALS[s].label()} <span class="font-mono">{formatNumber(counts[s])}</span>
                 </button>
               {/each}
             </div>

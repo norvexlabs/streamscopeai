@@ -25,6 +25,8 @@
   import PresetsEditor from '#lib/components/clients/PresetsEditor.svelte';
   import type { Attachment } from '#lib/destinationAttachments.js';
   import type { components } from '#lib/generated/api-types.js';
+  import RichText from '#lib/components/RichText.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   type Content = components['schemas']['ClientAccessResponse'];
   type DestinationList = components['schemas']['DestinationList'];
@@ -43,21 +45,21 @@
   const PAGES: { page: PortalPage; label: string; description: string }[] = [
     {
       page: 'sessions',
-      label: 'Hide conversations',
+      label: m.client_access_hide_sessions(),
       description:
-        'The Sessions page and all conversation content: request details, media and tool definitions. The Requests page, unless hidden too, then lists each request with its model, tokens, cost and status only, and a request does not open.',
+        m.client_access_hide_sessions_desc(),
     },
     {
       page: 'requests',
-      label: 'Hide the Requests page',
+      label: m.client_access_hide_requests(),
       description:
-        'The list of requests (model, tokens, cost, status). Conversations stay readable on the Sessions page unless they are hidden too.',
+        m.client_access_hide_requests_desc(),
     },
     {
       page: 'activity',
-      label: 'Hide the activity explorer',
+      label: m.client_access_hide_activity(),
       description:
-        'The page that shows what a member did around one session or request, as a graph and a timeline, and the Explore links that open it.',
+        m.client_access_hide_activity_desc(),
     },
   ];
   /** Why a page is not available whatever its own switch says; `null` when its
@@ -65,9 +67,9 @@
   function withheld(page: PortalPage, hidden: readonly PortalPage[]): string | null {
     if (page !== 'activity') return null;
     const [conversations, requests] = [hidden.includes('sessions'), hidden.includes('requests')];
-    if (!conversations && !requests) return null;
-    const what = conversations && requests ? 'conversations and the Requests page are' : conversations ? 'conversations are' : 'the Requests page is';
-    return `Not available while ${what} hidden: it shows both.`;
+    if (conversations && requests) return m.client_access_withheld_both();
+    if (conversations) return m.client_access_withheld_sessions();
+    return requests ? m.client_access_withheld_requests() : null;
   }
   const tab = useTabState<AccessTab>(TABS, 'clients');
 
@@ -98,7 +100,7 @@
     if (!shown.land(visit, access.data ?? null)) return;
     loading = false;
     if (access.error) {
-      toast.error('Failed to load the profile', { body: extractError(access.error), code: extractErrorCode(access.error) ?? undefined });
+      toast.error(m.client_access_err_load(), { body: extractError(access.error), code: extractErrorCode(access.error) ?? undefined });
     }
     lists = all.data?.items ?? [];
   }
@@ -117,7 +119,7 @@
     // The view has moved on: this answer is an earlier visit's content.
     if (!shown.isCurrent(visit)) return !error;
     if (error) {
-      toast.error('Failed to save the profile', { body: extractError(error), code: extractErrorCode(error) ?? undefined });
+      toast.error(m.client_access_err_save(), { body: extractError(error), code: extractErrorCode(error) ?? undefined });
       return false;
     }
     if (data) shown.land(visit, data);
@@ -128,7 +130,7 @@
   function setOffered(id: string, on: boolean): Promise<boolean> {
     if (!content) return Promise.resolve(false);
     const ids = content.clients.filter((c) => (c.id === id ? on : c.offered)).map((c) => c.id);
-    return update({ clients: ids }, on ? 'Client enabled' : 'Client disabled');
+    return update({ clients: ids }, on ? m.client_access_client_on() : m.client_access_client_off());
   }
 
   /** Hide or show one page; the others stay as they are. */
@@ -136,13 +138,13 @@
     if (!content) return Promise.resolve(false);
     const pages = content.hidden_pages.filter((p) => p !== page);
     if (hide) pages.push(page);
-    return update({ hidden_pages: pages }, hide ? 'Hidden in the portal' : 'Shown in the portal');
+    return update({ hidden_pages: pages }, hide ? m.client_access_hidden() : m.client_access_shown());
   }
 
   /** Show or hide the experts' alerts on this profile's workspaces' sessions. */
   function setAlertsShown(shown: boolean): Promise<boolean> {
     if (!content) return Promise.resolve(false);
-    return update({ alerts_shown: shown }, shown ? 'Alerts shown in the portal' : 'Alerts hidden in the portal');
+    return update({ alerts_shown: shown }, shown ? m.client_access_alerts_on() : m.client_access_alerts_off());
   }
 
   /** Let this profile's members download their sessions, or not. */
@@ -150,7 +152,7 @@
     if (!content) return Promise.resolve(false);
     return update(
       { allow_session_export: allowed },
-      allowed ? 'Session export allowed in the portal' : 'Session export not allowed in the portal',
+      allowed ? m.client_access_export_on() : m.client_access_export_off(),
     );
   }
 
@@ -159,7 +161,7 @@
     if (!content) return Promise.resolve(false);
     return update(
       { cli_auto_update: on },
-      on ? 'The CLI updates itself' : 'The CLI asks before it updates',
+      on ? m.client_access_cli_auto() : m.client_access_cli_asks(),
     );
   }
 
@@ -168,14 +170,14 @@
     if (!content) return Promise.resolve(false);
     return update(
       { names_shown: on },
-      on ? 'My access names what members can ask for' : 'My access no longer names what members can ask for',
+      on ? m.client_access_names_on() : m.client_access_names_off(),
     );
   }
 
   /** Offer every client, or none, in one save. */
   function setAll(on: boolean) {
     if (!content) return;
-    void update({ clients: on ? content.clients.map((c) => c.id) : [] }, on ? 'Every client offered' : 'No client offered');
+    void update({ clients: on ? content.clients.map((c) => c.id) : [] }, on ? m.client_access_all_offered() : m.client_access_none_offered());
   }
 
   async function developerDefaults() {
@@ -189,10 +191,10 @@
     saving = false;
     if (!shown.isCurrent(visit)) return;
     if (error) {
-      toast.error('Failed to attach the developer defaults', { body: extractError(error), code: extractErrorCode(error) ?? undefined });
+      toast.error(m.client_access_err_defaults(), { body: extractError(error), code: extractErrorCode(error) ?? undefined });
       return;
     }
-    toast.success('Developer defaults attached');
+    toast.success(m.client_access_defaults_attached());
     await load(id);
   }
 
@@ -205,9 +207,9 @@
 
 <Tabs
   tabs={[
-    { id: 'clients', label: 'Clients' },
-    { id: 'sandbox', label: 'Sandbox' },
-    { id: 'pages', label: 'Portal pages' },
+    { id: 'clients', label: m.clients_page_title() },
+    { id: 'sandbox', label: m.client_access_tab_sandbox() },
+    { id: 'pages', label: m.client_access_tab_pages() },
   ]}
   active={tab.current}
   onchange={(t: string) => (tab.current = t as AccessTab)}
@@ -217,26 +219,24 @@
   {#if loading}
     <div class="rounded-lg border border-(--border) bg-(--bg-card) p-4"><Skeleton variant="row" /></div>
   {:else if !content}
-    <EmptyState title="Profile not loaded" body="The profile's clients and sandbox could not be read. Reload the page to try again." />
+    <EmptyState title={m.client_access_not_loaded()} body={m.client_access_not_loaded_body()} />
   {:else if tab.current === 'clients'}
     <div class="rounded-lg border border-(--border) bg-(--bg-card)">
       <div class="px-5 py-3 flex items-start justify-between gap-4 text-xs text-(--text-secondary) border-b border-(--border)">
         <span>
-          {offered} of {content.clients.length} clients offered. A client marked <strong>new</strong> was added
-          after this profile was created and is not offered yet: one a later release ships, on every profile
-          that existed before it; one you create, on every profile but the Default of that moment, which offers it.
+          <RichText text={m.client_access_offered({ offered, total: content.clients.length })} />
         </span>
         <span class="shrink-0 flex items-center gap-3">
           <button
             onclick={() => setAll(true)}
             disabled={saving || offered === content.clients.length}
             class="text-(--accent) hover:underline disabled:opacity-50 disabled:no-underline"
-          >Offer all</button>
+          >{m.client_access_offer_all()}</button>
           <button
             onclick={() => setAll(false)}
             disabled={saving || offered === 0}
             class="text-(--accent) hover:underline disabled:opacity-50 disabled:no-underline"
-          >Offer none</button>
+          >{m.client_access_offer_none()}</button>
         </span>
       </div>
       <SettingRows>
@@ -251,7 +251,7 @@
             >
               {#snippet labelSuffix()}
                 {#if c.is_new}
-                  <span class="ml-2 px-1.5 py-0.5 text-[10px] rounded-sm bg-(--info-bg) text-(--info-text) border border-(--info-border)">new</span>
+                  <span class="ml-2 px-1.5 py-0.5 text-[10px] rounded-sm bg-(--info-bg) text-(--info-text) border border-(--info-border)">{m.client_access_new()}</span>
                 {/if}
               {/snippet}
             </ToggleSetting>
@@ -262,10 +262,7 @@
   {:else if tab.current === 'pages'}
     <div class="rounded-lg border border-(--border) bg-(--bg-card)" data-testid="client-access-pages">
       <div class="px-5 py-3 text-xs text-(--text-secondary) border-b border-(--border)">
-        Each is hidden for a member only when <strong>every</strong> workspace they belong to is on a profile
-        that hides it: someone in a workspace that shows it keeps it. A member of no workspace follows the
-        Default. The gateway withholds what is hidden, not only the portal's entry for it; usage figures —
-        counts, tokens, spend — stay.
+        <RichText text={m.client_access_pages_intro()} />
       </div>
       <SettingRows>
         {#each PAGES as p (p.page)}
@@ -282,14 +279,13 @@
         {/each}
       </SettingRows>
       <div class="px-5 py-3 text-xs text-(--text-secondary) border-y border-(--border)">
-        This one follows the workspace of each session. Members do not see these alerts on the sessions of a workspace
-        with this profile, even when another of their workspaces shows them.
+        {m.client_access_alerts_scope()}
       </div>
       <SettingRows>
         <div data-testid="client-access-alerts">
           <ToggleSetting
-            label="Show expert alerts"
-            description="The level of a session and of its sub-agents counts what the experts found and what an administrator flagged. Members never see an expert's name, score or note. Off: only what the guardrail and the tool rules found counts."
+            label={m.client_access_alerts()}
+            description={m.client_access_alerts_desc()}
             value={content.alerts_shown}
             disabled={saving}
             save={(v) => setAlertsShown(v)}
@@ -297,8 +293,8 @@
         </div>
         <div data-testid="client-access-allow-session-export">
           <ToggleSetting
-            label="Allow session export"
-            description="Members may download their sessions as JSON, at any redaction level. Like the pages, decided by every workspace a member belongs to: allowed only where all of them allow it."
+            label={m.client_access_export()}
+            description={m.client_access_export_desc()}
             value={content.allow_session_export}
             disabled={saving}
             save={(v) => setSessionExport(v)}
@@ -306,8 +302,8 @@
         </div>
         <div data-testid="client-access-cli-auto-update">
           <ToggleSetting
-            label="Update the CLI automatically"
-            description="Members' ssai installs each newer version the gateway ships on its next provision, its daily sync, or after a run on a day nothing else checked, without asking, and when the gateway no longer supports it, updates and runs the command again. Like the pages, decided by every workspace a member belongs to: on only where all of them turn it on."
+            label={m.client_access_cli_update()}
+            description={m.client_access_cli_update_desc()}
             value={content.cli_auto_update}
             disabled={saving}
             save={(v) => setCliAutoUpdate(v)}
@@ -315,8 +311,8 @@
         </div>
         <div data-testid="client-access-names-shown">
           <ToggleSetting
-            label="Name what members can ask for"
-            description="My access in the portal names the models, MCP servers and AI clients a member's workspace does not have, and members choose from them in Ask for access. Off: it names none of them and gives no number, and members ask by name."
+            label={m.client_access_names()}
+            description={m.client_access_names_desc()}
             value={content.names_shown}
             disabled={saving}
             save={(v) => setNamesShown(v)}
@@ -328,94 +324,90 @@
     <div class="rounded-lg border border-(--border) bg-(--bg-card) p-5 space-y-3">
       <div class="flex items-start justify-between gap-3">
         <div>
-          <h3 class="text-sm font-semibold text-(--text-primary)">Workspace network profile</h3>
+          <h3 class="text-sm font-semibold text-(--text-primary)">{m.client_access_network()}</h3>
           <p class="text-xs text-(--text-secondary)">
-            What the developers' sandbox may reach besides the gateway, unless a run picks another profile. A
-            destination passes when an allowed list names it and no blocked list does; anything else is refused, and
-            the gateway is always reachable. The Internet list, allowed on a new profile, is every public address and
-            nothing private: a list naming an internal host beside it reaches that host. A list is shared: editing its
-            entries reaches every profile that attaches it.
+            {m.client_access_network_desc()}
           </p>
         </div>
         <button
           onclick={developerDefaults}
           disabled={saving}
           class="shrink-0 px-3 py-1.5 text-xs border border-(--border) text-(--text-secondary) hover:text-(--text-primary) rounded-lg transition-colors disabled:opacity-50"
-        >Use the developer defaults</button>
+        >{m.client_access_use_defaults()}</button>
       </div>
       <AttachmentsEditor
         {lists}
         value={attachments}
         disabled={saving}
-        emptyText="Nothing attached: the sandbox reaches the gateway only. The developer defaults allow the package and container registries and GitHub, and block paste sites."
-        onchange={(next: Attachment[]) => update({ destinations: next }, 'Sandbox destinations saved')}
+        emptyText={m.client_access_nothing_attached()}
+        onchange={(next: Attachment[]) => update({ destinations: next }, m.client_access_destinations_saved())}
       />
     </div>
     {#key `${shown.key}:${JSON.stringify(content.presets)}`}
       <PresetsEditor
         value={content.presets}
         disabled={saving}
-        onsave={(next) => update({ presets: next }, 'Network presets saved')}
+        onsave={(next) => update({ presets: next }, m.client_access_presets_saved())}
       />
     {/key}
     {#key `${shown.key}:${JSON.stringify(content.settings)}`}
       <SandboxRequirementEditor
         settings={content.settings}
         disabled={saving}
-        onsave={(settings) => update({ settings }, 'Sandbox setting saved')}
+        onsave={(settings) => update({ settings }, m.client_access_sandbox_saved())}
       />
     {/key}
     <div class="rounded-lg border border-(--border) bg-(--bg-card)">
       <SettingRows>
         <ToggleSetting
-          label="Let developers add their own network profiles"
-          description="On: a developer can write network profiles on their computer and choose one for a run. One that builds on a profile of yours keeps your blocks; one that stands alone can open more. Off: developers use only the profiles you offer."
+          label={m.client_access_own_profiles()}
+          description={m.client_access_own_profiles_desc()}
           value={content.settings.local_profiles}
           disabled={saving}
-          save={(v) => update({ settings: { local_profiles: v } }, 'Sandbox setting saved')}
+          save={(v) => update({ settings: { local_profiles: v } }, m.client_access_sandbox_saved())}
         />
         <ToggleSetting
-          label="Show me the network profiles developers make"
-          description="When a run uses one that opens more than the workspace's profile, the audit trail records its name and what it opens. The developer is told. Needs the setting above."
+          label={m.client_access_show_profiles()}
+          description={m.client_access_show_profiles_desc()}
           value={content.settings.own_profiles_shown}
           disabled={saving || !content.settings.local_profiles}
-          save={(v) => update({ settings: { own_profiles_shown: v } }, 'Sandbox setting saved')}
+          save={(v) => update({ settings: { own_profiles_shown: v } }, m.client_access_sandbox_saved())}
         >
           {#snippet labelSuffix()}
             {#if content.settings.local_profiles && content.settings.own_profiles_shown}
               <a
                 class="shrink-0 text-xs font-normal text-(--accent) hover:underline"
                 href={thref(page.params.slug ?? '', '/admin-audit?tab=portal&action=portal_network_profile.use')}
-              >See the ones used</a>
+              >{m.client_access_see_profiles()}</a>
             {/if}
           {/snippet}
         </ToggleSetting>
         <ToggleSetting
-          label="Refuse ssai run --sandbox off"
-          description="On: ssai run starts a tool only in the sandbox. Off: a developer can turn the sandbox off for a run. Always on while “Ask for the sandbox” is at Enforce. On Windows, a developer first runs ssai sandbox setup once. This prevents mistakes; it does not stop the owner of the computer."
+          label={m.client_access_require_sandbox()}
+          description={m.client_access_require_sandbox_desc()}
           value={content.settings.require_sandbox}
           disabled={saving || content.settings.requirement === 'enforce'}
-          save={(v) => update({ settings: { require_sandbox: v } }, 'Sandbox setting saved')}
+          save={(v) => update({ settings: { require_sandbox: v } }, m.client_access_sandbox_saved())}
         />
         <ToggleSetting
-          label="Allow the container sandbox"
-          description="On: on Linux, developers can run the agent in a container, with ssai run --sandbox docker. It needs rootless Podman, and its network is limited as in the native sandbox. Off: only the native sandbox runs."
+          label={m.client_access_container()}
+          description={m.client_access_container_desc()}
           value={content.settings.docker_tier}
           disabled={saving}
-          save={(v) => update({ settings: { docker_tier: v } }, 'Sandbox setting saved')}
+          save={(v) => update({ settings: { docker_tier: v } }, m.client_access_sandbox_saved())}
         />
       </SettingRows>
     </div>
     <div class="rounded-lg border border-(--border) bg-(--bg-card)">
       <SettingRows>
         <ToggleSetting
-          label="No personal API keys"
+          label={m.client_access_no_keys()}
           description={content.settings.requirement === 'enforce'
-            ? 'On: nobody makes an API key for themselves in the portal, and no manager makes one for a member. ssai gets the keys that tools need. Keys made before work until you revoke them. Service accounts do not change.'
-            : 'First set “Ask for the sandbox”, above, to Enforce. Without it, a key taken from ssai would work anywhere.'}
+            ? m.client_access_no_keys_desc()
+            : m.client_access_no_keys_first()}
           value={content.settings.no_personal_keys}
           disabled={saving || content.settings.requirement !== 'enforce'}
-          save={(v) => update({ settings: { no_personal_keys: v } }, 'API key setting saved')}
+          save={(v) => update({ settings: { no_personal_keys: v } }, m.client_access_keys_saved())}
         />
         {#if content.settings.no_personal_keys && shown.key}
           <PersonalKeys profileId={shown.key} version={content} />
@@ -428,7 +420,7 @@
           value={content.settings.default_image ?? null}
           disabled={saving}
           onsave={(next) =>
-            update({ settings: { default_image: next } }, next ? 'Default image saved' : 'Default image removed')}
+            update({ settings: { default_image: next } }, next ? m.client_access_image_saved() : m.client_access_image_removed())}
         />
       {/key}
     {/if}

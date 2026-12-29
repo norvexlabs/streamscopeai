@@ -5,6 +5,7 @@
  * document is a JSON object.
  */
 import type { components } from '#lib/generated/api-types.js';
+import { m } from '#lib/paraglide/messages.js';
 
 type Preset = components['schemas']['Preset'];
 type ProfileDocument = components['schemas']['ProfileDocument'];
@@ -31,14 +32,14 @@ export function presetsOf(drafts: PresetDraft[]): { presets: Preset[] } | { erro
   const presets: Preset[] = [];
   for (const [i, d] of drafts.entries()) {
     const name = d.name.trim();
-    const shown = name || `preset ${i + 1}`;
+    const shown = name || m.network_preset_unnamed({ number: i + 1 });
     let doc: unknown;
     try {
       doc = JSON.parse(d.text.trim() || '{}');
     } catch {
-      return { error: `${shown}: the document is not JSON` };
+      return { error: m.network_preset_not_json({ name: shown }) };
     }
-    if (!isObject(doc)) return { error: `${shown}: the document is a JSON object, {…}` };
+    if (!isObject(doc)) return { error: m.network_preset_not_object({ name: shown, shape: '{…}' }) };
     presets.push({ name, document: doc });
   }
   return { presets };

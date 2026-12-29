@@ -5,6 +5,67 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.91]
+
+### Before you upgrade
+
+- **BREAKING: the dashboards, the alerts and the metrics for your monitoring are new.** Import the new dashboard and the new alert
+  rules when you upgrade, and delete the old ones: they read metrics that no longer exist. On Kubernetes, the chart replaces them
+  itself where you had enabled them. Dashboards and alerts of your own must use the new names, listed in `docs/monitoring/metrics.json`.
+  With Elastic Agent or Metricbeat, set the label `job` as the new Kibana README says: the old way drew each line twice.
+  Your audit data and the pages of the console do not change.
+
+### Added
+
+- **The admin console is in French.** Choose the language in the header, or on the sign-in page. Without a choice, the console follows
+  the language of your browser, as the portal does: if your browser asks for French first, the console opens in French. Technical words
+  such as token, prompt and workspace stay in English. The names and descriptions that the product ships (rules, profiles,
+  models, system settings) are still in English, and so are the detailed error messages.
+- **Go to a page by its name.** Press Ctrl K (⌘ K on a Mac), or choose **Go to…** in the menu, in the console and in the portal.
+- **A request opens beside its list.** Click a request in the audit log, or in **Requests** in the portal: the list, its filters and its
+  page stay in place. The arrow keys go to the request before or after. Its own page is one click away.
+
+### Changed
+
+- **One dashboard that says what needs attention.** It replaces the three dashboards for Grafana, and those for Kibana and Zabbix. At the top, the
+  alerts that fire now, and twelve tiles with a figure and its limit: a plain tile is healthy, amber means "look today" and red "act
+  now". Below, 24 charts show why. The panels and the limits are
+  the same in Grafana, Kibana and Zabbix.
+- **Fewer alerts, each with a clear action.** An alert on a share of requests also needs a minimum number of failures, so one failed
+  request at night wakes nobody. Each alert names the section of the Operator Guide that says
+  what to do, and the panel that shows the problem if there is one. There are 35 alerts instead of 49. Three watch something that no alert did: the calls to a provider fail, a background
+  job runs but fails each time, and one replica of several does not answer.
+- **The standard names of OpenTelemetry** for the calls to AI providers and to MCP tools (`gen_ai_client_…`, `mcp_server_…`): number,
+  time, errors, tokens, time to the first piece of an answer. A call is counted for each provider that a request was sent to, so you
+  see that a provider fails even when another one answers in its place.
+- **Two metrics pages.** `/metrics` has only what the dashboard and the alerts read. The detailed figures for support are on
+  `/metrics/debug`, on the same port. Metrics that nobody needed are gone.
+- **The console and the portal are more compact and easier to read.** The figures of a dashboard are in one card, with their trend beside
+  them. The Overview starts with what needs you, the most serious first. The media dashboard is one table.
+- **The filters of a list are on one line.** The others are in **Filters**, and each filter that is set is shown in words, with a button to
+  remove it. This includes the filters that a link from a dashboard sets, which were not always shown.
+- **The other actions of a profile, an agent or an edge node are in a … menu** at the end of its row.
+- **My access in the portal**: click the name of something you do not have to ask for it.
+- **My limits in the portal** is a table: one line for each limit, one column for each level.
+- **The error messages of the console and the portal are simpler.** They say what happened, then what to do. The error codes of the API
+  are the same.
+- **The French of the portal uses the usual technical words**: token, prompt, sandbox, guardrail and workspace are no longer translated.
+  Numbers, durations and amounts are written the French way.
+- **Dates and numbers follow the language of the interface**, not the one of the browser: in English, a date is written the US way.
+- **Users dashboard: revoking a key that is no longer used asks for a confirmation**, and shows the error if it fails.
+
+### Fixed
+
+- **Clients → Profiles: Reset is shown only for a profile that a release ships.** On a profile you created, it always failed.
+- **Authentication settings: when the settings could not be read, the page showed a form with default values**, and saving it would have
+  replaced yours. It now shows the error.
+- **A link to one tool call, or to one record of the administration log, opened the whole list.** The list now shows that record alone, and says
+  so: click **×** to see the others.
+- **MCP request details: the color of a risk follows its level.** Every level had the same color.
+- **A list that could not be loaded no longer looks empty**: tenants and automation accounts show the error.
+- **Transforms: a program that runs on the response offers the scopes of a response.** It offered those of a request.
+- **Activity period: a custom period shows the days you chose.** In some time zones it was one day off.
+
 ## [2026.12.90]
 
 ### Before you upgrade

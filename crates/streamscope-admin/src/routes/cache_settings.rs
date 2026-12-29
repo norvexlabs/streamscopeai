@@ -273,8 +273,8 @@ async fn probe_one_target(
             false,
             "byok_passthrough".into(),
             Some(
-                "This alias resolves through a pass-through provider, which forwards the caller's \
-                 own credential. The cache has no caller to borrow from, so it can never embed here."
+                "This alias uses a pass-through provider, which needs the caller's own credential. \
+                 The cache has none, so it cannot use this alias. Choose another one."
                     .into(),
             ),
             None,
@@ -286,8 +286,8 @@ async fn probe_one_target(
             false,
             "provider_protocol_unsupported".into(),
             Some(format!(
-                "The gateway's embedding call speaks only the OpenAI embeddings shape, and this \
-                 server is {}. Point the alias at an OpenAI-compatible embeddings endpoint.",
+                "The cache can call only an OpenAI-compatible embeddings endpoint, and this server \
+                 is {}. Choose an alias that uses such an endpoint.",
                 row.api_format
             )),
             None,
@@ -604,8 +604,8 @@ pub async fn probe_embedding_alias(
         // exact-only matching.
         if ok && u128::from(elapsed_ms) * 5 >= timeout.as_millis() * 4 {
             warnings.push(format!(
-                "{} answered in {elapsed_ms} ms, close to the {} ms limit — raise the embedding \
-                 timeout or expect intermittent misses.",
+                "{} answered in {elapsed_ms} ms, close to the limit of {} ms. Raise the embedding \
+                 timeout, or the cache will sometimes miss.",
                 row.upstream_model,
                 timeout.as_millis()
             ));
@@ -647,8 +647,8 @@ pub async fn probe_embedding_alias(
         let distinct = group.iter().map(|r| r.model_id).collect::<std::collections::HashSet<_>>();
         if distinct.len() > 1 {
             warnings.push(format!(
-                "Under {}, this alias is load-balanced across several embedding models. Each keeps \
-                 its own vector space, so cached answers are split between them.",
+                "Under {}, this alias uses several embedding models. An answer cached with one \
+                 model is not found with another, so the cache is used less often.",
                 group[0].provider_name
             ));
         }

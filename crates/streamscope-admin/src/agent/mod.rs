@@ -37,6 +37,11 @@ pub const DEFAULT_AGENT_INTERVAL_SECS: u64 = 3600;
 /// already constrains the per-tenant interval to >= 60s.)
 pub const AGENT_MIN_INTERVAL_SECS: u64 = 30;
 
+/// How long after a cycle the database failed the tenant is tried again, where
+/// its interval is longer: well inside the three intervals
+/// `StreamscopeWorkerFailing` allows, so one failure that passes raises nothing.
+const RETRY_FAILED_SECS: u64 = 120;
+
 /// Resolve the global inter-cycle sleep from the `fetch_min` accumulator. The
 /// sentinel `u64::MAX` (no enabled tenant set an interval) falls back to the
 /// default; otherwise the shortest configured interval wins, floored at
@@ -78,6 +83,8 @@ pub struct AgentConfig {
     /// When this tenant's last cycle ended (`agent_last_cycle_at`), on any
     /// admin-api replica.
     pub last_cycle_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// That cycle failed (`agent_last_cycle_failed`).
+    pub last_cycle_failed: bool,
 }
 
 impl AgentConfig {
@@ -90,9 +97,14 @@ impl AgentConfig {
     /// time catches up. Replicas whose clocks differ by more than the interval
     /// therefore each find the other's stamp due and run the tenant in turn:
     /// the gate assumes clocks kept within an interval of each other (NTP).
+    ///
+    /// A cycle the database failed is tried again after [`RETRY_FAILED_SECS`] if
+    /// the interval is longer: no pass is a success until it is, so a day's wait
+    /// after one lost connection would report the worker as failing all day.
     pub fn secs_until_due(&self, now: chrono::DateTime<chrono::Utc>) -> u64 {
         let Some(last) = self.last_cycle_at else { return 0 };
-        let interval = i64::try_from(self.interval_secs).unwrap_or(i64::MAX);
+        let interval = if self.last_cycle_failed { self.interval_secs.min(RETRY_FAILED_SECS) } else { self.interval_secs };
+        let interval = i64::try_from(interval).unwrap_or(i64::MAX);
         let elapsed = now.signed_duration_since(last).num_seconds();
         if elapsed < -interval {
             return 0;
@@ -125,15 +137,17 @@ impl RunWindow {
 
 impl AgentConfig {
     /// Read agent config from system_settings using a tenant-scoped connection.
-    /// Returns `None` if disabled.
-    pub async fn from_conn(conn: &mut Scoped) -> Option<Self> {
+    /// Returns `None` if disabled, or if its key cannot be used.
+    pub async fn from_conn(conn: &mut Scoped) -> Result<Option<Self>, sqlx::Error> {
         let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
             "SELECT key, value FROM system_settings WHERE key LIKE 'agent_%'",
         )
         .fetch_all(&mut *conn)
-        .await
-        .ok()?;
+        .await?;
+        Ok(Self::from_rows(&rows))
+    }
 
+    fn from_rows(rows: &[(String, serde_json::Value)]) -> Option<Self> {
         let get = |key: &str| -> Option<String> {
             rows.iter()
                 .find(|(k, _)| k == key)
@@ -216,6 +230,7 @@ impl AgentConfig {
             last_cycle_at: get("agent_last_cycle_at")
                 .and_then(|v| chrono::DateTime::parse_from_rfc3339(&v).ok())
                 .map(|t| t.with_timezone(&chrono::Utc)),
+            last_cycle_failed: get_bool("agent_last_cycle_failed"),
         })
     }
 }
@@ -524,6 +539,10 @@ pub fn spawn_agent_task(
             // Seeded with the sentinel so "no enabled tenant" falls back to the
             // default below.
             let min_interval = Arc::new(AtomicU64::new(u64::MAX));
+            // The shortest wait before a tenant is due again: how long this loop
+            // sleeps, when shorter than the interval. Never published as the
+            // interval, which the age of the last success is judged against.
+            let next_due = Arc::new(AtomicU64::new(u64::MAX));
 
             // Try to acquire leader lock. Non-leaders sleep and retry.
             // Hold the connection only during the analysis work, not during inter-cycle sleep.
@@ -543,13 +562,21 @@ pub fn spawn_agent_task(
                     triggers.into_iter().collect();
                 let triggered_tenants = std::sync::Arc::new(triggered_tenants);
 
-                // Run per-tenant analysis cycle
-                let _ = for_each_tenant(&state.db, |mut db| {
+                // Run per-tenant analysis cycle.
+                //
+                // INVARIANT: a pass that skips a tenant whose last cycle failed and
+                // is about to be tried again is no success: it would hide the
+                // failure. Outside its run window nothing is tried, so nothing is
+                // held against the worker.
+                let still_failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let ran = for_each_tenant(&state.db, |mut db| {
                     let state = state.clone();
                     let client = client.clone();
                     let any_enabled = any_enabled.clone();
                     let min_interval = min_interval.clone();
+                    let next_due = next_due.clone();
                     let triggered_tenants = triggered_tenants.clone();
+                    let still_failing = still_failing.clone();
                     async move {
                         let tenant_id = db.tenant_uuid();
 
@@ -559,7 +586,7 @@ pub fn spawn_agent_task(
                         }
 
                         // Re-read config from DB each cycle (tenant-scoped via RLS)
-                        let config = match AgentConfig::from_conn(db.conn()).await {
+                        let config = match AgentConfig::from_conn(db.conn()).await? {
                             Some(c) => c,
                             None => {
                                 // Agent disabled for this tenant
@@ -579,7 +606,8 @@ pub fn spawn_agent_task(
                             let wait = config.secs_until_due(chrono::Utc::now());
                             if wait > 0 {
                                 // Wake when it is due, not a whole interval later.
-                                min_interval.fetch_min(wait, Ordering::Relaxed);
+                                next_due.fetch_min(wait, Ordering::Relaxed);
+                                still_failing.fetch_or(config.last_cycle_failed, Ordering::Relaxed);
                                 tracing::debug!(%tenant_id, wait, "agent skipping tenant — its interval has not passed since its last cycle");
                                 return Ok(());
                             }
@@ -606,34 +634,36 @@ pub fn spawn_agent_task(
                         drop(db);
                         tracing::info!(%tenant_id, "starting agent analysis cycle");
 
-                        if let Err(e) = analysis::run_analysis_cycle(&state, &client, &config, tenant_id).await {
-                            tracing::error!(%tenant_id, "agent analysis cycle failed: {e}");
+                        let cycle = analysis::run_analysis_cycle(&state, &client, &config, tenant_id).await;
+                        if cycle.is_err() {
+                            next_due.fetch_min(RETRY_FAILED_SECS, Ordering::Relaxed);
                         }
-
-                        // Record last cycle time
+                        // Recorded whether it worked or not: one that failed is tried
+                        // again on the tenant's own clock, not at the fastest's.
                         let mut db = TenantConn::acquire_again(&state.db, TenantId::from_row(tenant_id))
                             .await
                             .map_err(|e| anyhow::anyhow!("record the cycle: {}", e.message))?;
-                        let _ = sqlx::query(
-                            "INSERT INTO system_settings (key, value, tenant_id) VALUES ('agent_last_cycle_at', $1, $2) \
+                        sqlx::query(
+                            "INSERT INTO system_settings (key, value, tenant_id) \
+                             VALUES ('agent_last_cycle_at', $1, $3), ('agent_last_cycle_failed', $2, $3) \
                              ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
                         )
                         .bind(serde_json::json!(chrono::Utc::now().to_rfc3339()))
+                        .bind(serde_json::json!(cycle.is_err()))
                         .bind(db.tenant_uuid())
                         .execute(db.conn())
-                        .await;
-
-                        Ok(())
+                        .await?;
+                        cycle.map_err(|e| anyhow::anyhow!("the analysis cycle: {e:#}"))
                     }
                 }).await;
 
                 // Explicitly release the advisory lock before inter-cycle sleep.
-                crate::leader::release_leader(leader_conn).await;
+                crate::leader::release_leader(leader_conn, matches!(ran, Ok(0)) && !still_failing.load(Ordering::Relaxed)).await;
             }
 
             if !any_enabled.load(Ordering::Relaxed) {
                 // No tenant has agent enabled — check for DB trigger or poll.
-                crate::leader::LEADER_METRICS.set_interval(crate::leader::WorkerLock::Agent, AGENT_DISABLED_POLL);
+                crate::leader::WORKER_METRICS.set_interval(crate::leader::WorkerLock::Agent, AGENT_DISABLED_POLL);
                 let mut waited = 0u64;
                 let mut cancelled = false;
                 while waited < AGENT_DISABLED_POLL.as_secs() {
@@ -658,13 +688,14 @@ pub fn spawn_agent_task(
             // A `for_each_tenant` analysis cycle already in flight is not
             // interrupted mid-tenant — cancellation is observed here, at the
             // inter-cycle boundary; the shutdown drain timeout is the backstop.
-            let interval_secs =
-                resolve_interval_secs(min_interval.load(std::sync::atomic::Ordering::Relaxed));
-            crate::leader::LEADER_METRICS
+            let shortest = min_interval.load(Ordering::Relaxed);
+            let interval_secs = resolve_interval_secs(shortest);
+            let sleep_secs = resolve_interval_secs(shortest.min(next_due.load(Ordering::Relaxed)));
+            crate::leader::WORKER_METRICS
                 .set_interval(crate::leader::WorkerLock::Agent, Duration::from_secs(interval_secs));
             let mut waited = 0u64;
             let mut cancelled = false;
-            while waited < interval_secs {
+            while waited < sleep_secs {
                 if crate::leader::has_agent_triggers(&state.db).await {
                     tracing::info!("agent cycle triggered manually");
                     break;
@@ -748,8 +779,14 @@ mod run_window_tests {
             session_cooldown_mins: 0,
             run_window: None,
             last_cycle_at,
+            last_cycle_failed: false,
         };
+        let failed = |interval_secs| super::AgentConfig { last_cycle_failed: true, interval_secs, ..config(Some(last)) };
         let at = |secs| last + chrono::TimeDelta::seconds(secs);
+        // A failed cycle is tried again sooner, never later.
+        assert_eq!(failed(3600).secs_until_due(at(119)), 1);
+        assert_eq!(failed(3600).secs_until_due(at(120)), 0);
+        assert_eq!(failed(60).secs_until_due(at(59)), 1);
         // Never run: due.
         assert_eq!(config(None).secs_until_due(at(0)), 0);
         // Both sides of the interval.

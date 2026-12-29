@@ -28,7 +28,9 @@ fn kept_for_secs(kind: UsageWindowKind) -> f64 {
 
 /// Delete `usage_counters` (per tenant, FORCE RLS) and `usage_counter_watermarks`
 /// (global) rows whose window is past [`UsageWindowKind::kept_for_ms`].
-pub async fn gc_elapsed_windows(pool: &Db) {
+///
+/// Whether every delete ran.
+pub async fn gc_elapsed_windows(pool: &Db) -> bool {
     // usage_counters is tenant-scoped + FORCE RLS, so a raw-pool DELETE without
     // `app.tenant_id` set would match zero rows. Run it under each tenant's GUC.
     let res = crate::db::tenant::for_each_tenant(pool, |mut db| async move {
@@ -37,15 +39,14 @@ pub async fn gc_elapsed_windows(pool: &Db) {
             .bind(kept_for_secs(UsageWindowKind::Daily))
             .bind(kept_for_secs(UsageWindowKind::Monthly))
             .execute(db.conn())
-            .await;
-        if let Ok(r) = r
-            && r.rows_affected() > 0
-        {
+            .await?;
+        if r.rows_affected() > 0 {
             tracing::debug!(deleted = r.rows_affected(), "usage janitor: pruned counters");
         }
         Ok(())
     })
     .await;
+    let mut succeeded = matches!(res, Ok(0));
     if let Err(e) = res {
         tracing::warn!("usage janitor: counter GC iterate tenants failed: {e}");
     }
@@ -59,5 +60,7 @@ pub async fn gc_elapsed_windows(pool: &Db) {
         .await
     {
         tracing::warn!("usage janitor: watermark GC failed: {e}");
+        succeeded = false;
     }
+    succeeded
 }

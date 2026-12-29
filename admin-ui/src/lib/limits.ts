@@ -48,7 +48,7 @@ export function encodeLimit(state: LimitState, enc: LimitEncoding): number | nul
     case 'unlimited':
       return allowsInherit(enc) ? 0 : null;
     case 'value':
-      if (!isValidLimit(state)) throw new Error(`invalid limit value: ${state.value}`);
+      if (!isValidLimit(state)) throw new Error(`invalid limit value: ${state.value}`); // i18n-ok: a programming error, never shown
       return state.value;
   }
 }
@@ -153,4 +153,23 @@ export function limitBucketLabel(bucket: LimitBucket, keyName?: string | null, k
     case 'member': return m.limits_bucket_member();
     case 'key': return m.limits_bucket_key({ name: formatKeyLabel(keyName, keyPrefix) });
   }
+}
+
+/** Where the caps of a layer come from. */
+export function limitSourceLabel(source: string): string {
+  switch (source) {
+    case 'tenant_default': return m.limits_source_tenant_default();
+    case 'member_default': return m.limits_source_member_default();
+    case 'exception': return m.limits_source_exception();
+    default: return m.limits_source_own();
+  }
+}
+
+/** Where one meter of a layer comes from, when the layer mixes its own caps with
+ *  its default's; a layer wholly from its default says so in its heading. */
+export function inheritedNote(layer: { bucket: string; source: string }, meter: { inherited: boolean }): string | undefined {
+  if (!meter.inherited) return undefined;
+  if (layer.bucket === 'workspace' && layer.source !== 'tenant_default') return m.limits_source_tenant_default();
+  if (layer.bucket === 'member' && layer.source !== 'member_default') return m.limits_source_member_default();
+  return undefined;
 }

@@ -537,8 +537,9 @@ async fn while_busy<T, F: Future<Output = Result<T, sqlx::Error>>>(acquire: impl
 /// For each tenant, a `TenantConn` connection is acquired (SETs `app.tenant_id`),
 /// the closure runs, and the connection returns to the pool (RESET via callback).
 ///
-/// Errors in individual tenants are logged but do not abort the iteration.
-pub async fn for_each_tenant<F, Fut>(db: &Db, f: F) -> Result<(), sqlx::Error>
+/// Errors in individual tenants are logged but do not abort the iteration; the
+/// answer is how many tenants failed.
+pub async fn for_each_tenant<F, Fut>(db: &Db, f: F) -> Result<u64, sqlx::Error>
 where
     F: Fn(TenantConn) -> Fut,
     Fut: Future<Output = Result<(), anyhow::Error>>,
@@ -547,13 +548,15 @@ where
         .fetch_all(db.global(Global::TenantIteration))
         .await?;
 
+    let mut failed = 0;
     for (tid,) in tenants {
         let db = TenantConn::acquire(db, TenantId::from_row(tid)).await?;
         if let Err(e) = f(db).await {
-            tracing::error!(tenant_id = %tid, "for_each_tenant error: {e}");
+            tracing::error!(tenant_id = %tid, "for_each_tenant error: {e:#}");
+            failed += 1;
         }
     }
-    Ok(())
+    Ok(failed)
 }
 
 #[cfg(test)]

@@ -376,10 +376,9 @@ impl McpMethod {
     }
 }
 
-/// How an MCP operation ended. Index order is `catalog::MCP_ERROR_TYPES`.
+/// How an MCP operation failed. Index order is `catalog::MCP_ERROR_TYPES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpErrorType {
-    None,
     JsonRpcError,
     ToolError,
     Upstream,
@@ -389,8 +388,7 @@ pub enum McpErrorType {
 }
 
 impl McpErrorType {
-    pub const ALL: [McpErrorType; 7] = [
-        Self::None,
+    pub const ALL: [McpErrorType; 6] = [
         Self::JsonRpcError,
         Self::ToolError,
         Self::Upstream,
@@ -399,12 +397,12 @@ impl McpErrorType {
         Self::Cancelled,
     ];
 
-    /// The error type of an operation that ended on `reason` — one reading
-    /// of the request's outcome, so the histogram and the outcome counter
+    /// The error type of an operation that ended on `reason`, `None` when it
+    /// succeeded — one reading of the request's outcome, so the histogram and the outcome counter
     /// never disagree.
-    pub const fn of(reason: Reason) -> Self {
-        match reason {
-            Reason::Ok => Self::None,
+    pub const fn of(reason: Reason) -> Option<Self> {
+        Some(match reason {
+            Reason::Ok => return None,
             Reason::ToolError => Self::ToolError,
             Reason::UpstreamTimeout => Self::Timeout,
             Reason::UpstreamError | Reason::UpstreamUnreachable => Self::Upstream,
@@ -424,7 +422,7 @@ impl McpErrorType {
             Reason::Internal | Reason::Unclassified | Reason::BadRequest | Reason::ModelNotFound => {
                 Self::JsonRpcError
             }
-        }
+        })
     }
 
     pub const fn index(self) -> usize {
@@ -443,6 +441,8 @@ pub struct ProviderLabel(u8);
 
 impl ProviderLabel {
     pub const COUNT: usize = c::PROVIDERS.len();
+    /// Any provider the metrics do not name.
+    pub const OTHER: Self = Self(Self::COUNT as u8 - 1);
 
     /// The label of a configured provider string (an audit row's `provider`):
     /// the [`Provider`](crate::config::model_map::Provider) it parses to, and
@@ -465,7 +465,7 @@ impl ProviderLabel {
             P::AwsBedrock => 12,
             P::GoogleVertex => 13,
             P::GoogleGemini => 14,
-            P::Custom => 15,
+            P::Custom => return Self::OTHER,
         };
         Self(index)
     }

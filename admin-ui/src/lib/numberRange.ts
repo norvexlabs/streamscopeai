@@ -1,3 +1,5 @@
+import { m } from '#lib/paraglide/messages.js';
+
 export interface NumberRange {
 	min: number;
 	/** Left out when the server takes any number from `min` up. */
@@ -10,5 +12,5 @@ export interface NumberRange {
 export function outOfRange(value: number | null | undefined, { min, max }: NumberRange): string | null {
 	const ok = typeof value === 'number' && Number.isInteger(value) && value >= min && (max === undefined || value <= max);
 	if (ok) return null;
-	return max === undefined ? `Enter a whole number, ${min} or more.` : `Enter a whole number from ${min} to ${max}.`;
+	return max === undefined ? m.number_whole_min({ min }) : m.number_whole_range({ min, max });
 }

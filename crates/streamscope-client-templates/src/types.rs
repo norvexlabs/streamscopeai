@@ -568,4 +568,8 @@ pub struct ClientProfile {
     /// (`false` when an admin overrides the profile on a tenant).
     #[serde(default)]
     pub builtin: bool,
+    /// Whether a release ships this profile, changed here or not: only such a
+    /// profile can be reset. Set by the server; what a request says is ignored.
+    #[serde(default)]
+    pub seeded: bool,
 }

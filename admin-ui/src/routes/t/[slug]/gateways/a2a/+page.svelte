@@ -1,4 +1,7 @@
 <script lang="ts">
+  import Skeleton from '#lib/components/Skeleton.svelte';
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import Callout from '#lib/components/Callout.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode, extractInheritedDefaults } from '#lib/api-helpers.js';
@@ -8,12 +11,14 @@
   import { drillTargetHref } from '#lib/deeplinks.js';
   import { consoleScope, workspaceIdsQuery } from '#lib/scope.svelte.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
-  import { formatCount, formatDateTime, formatDuration } from '#lib/formatters.js';
+  import { formatCount, formatDateTime, formatDuration, formatTimeAgo } from '#lib/formatters.js';
   import type { A2aAgentRow } from '#lib/api-types.js';
   import type { components } from '#lib/generated/api-types.js';
+  import Icon from '#lib/components/Icon.svelte';
   import Page from '#lib/components/page/Page.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import RowMenu from '#lib/components/menu/RowMenu.svelte';
   import Switch from '#lib/components/forms/Switch.svelte';
   import Modal from '#lib/components/Modal.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
@@ -38,6 +43,7 @@
   let editing = $state<A2aAgentRow | null>(null);
   let pendingDelete = $state<A2aAgentRow | null>(null);
   let refreshingId = $state<string | null>(null);
+  let openRow = $state<string | null>(null);
   let expandedCard = $state<string | null>(null);
   /// Recent traffic per agent slug — a registry entry with no signal of whether
   /// anything is actually reaching the agent tells an admin only half the story.
@@ -45,6 +51,8 @@
   /// The gateway origin clients point at. Without it there is nothing to hand a
   /// user, and the mount is unreachable anyway (the card cannot be rewritten).
   let proxyUrl = $state('');
+  // Known only once the settings are read: a failed read is not a missing URL.
+  let settingsRead = $state(false);
 
   let slug = $derived(params.slug);
 
@@ -74,7 +82,10 @@
     }
     // A failed read keeps what was shown.
     if (panel.data) traffic = Object.fromEntries(panel.data.items.map((i) => [i.key, i]));
-    if (settings.data) proxyUrl = (extractInheritedDefaults(settings.data).proxy_public_url ?? '').replace(/\/$/, '');
+    if (settings.data) {
+      proxyUrl = (extractInheritedDefaults(settings.data).proxy_public_url ?? '').replace(/\/$/, '');
+      settingsRead = true;
+    }
     loading = false;
     loaded = true;
   }
@@ -128,7 +139,7 @@
       body: { enabled },
     });
     if (error) {
-      reportError(`Failed to ${enabled ? 'enable' : 'disable'} agent`, error);
+      reportError(enabled ? m.a2a_enable_failed() : m.a2a_disable_failed(), error);
       return false;
     }
     // Shown at once: the read below can take a while, or fail.
@@ -156,10 +167,10 @@
     }
     movedAgent = null;
     if (error) {
-      reportError(`Failed to refresh card for "${row.name}"`, error);
+      reportError(m.a2a_refresh_failed({ name: row.name }), error);
       return;
     }
-    toast.success('Agent card refreshed');
+    toast.success(m.a2a_refreshed());
     void loadAgents();
   }
 
@@ -179,137 +190,107 @@
       params: { path: { id: row.id } },
     });
     if (error) {
-      reportError(`Failed to delete agent "${row.name}"`, error);
+      reportError(m.a2a_delete_failed({ name: row.name }), error);
       return;
     }
     void loadAgents();
   }
 </script>
 
-<Page title="A2A Gateway">
+<Page title={m.a2a_title()}>
   {#snippet description()}
-    Remote A2A agents exposed at
-    <code class="bg-(--bg-primary) px-1.5 py-0.5 rounded-sm text-(--text-primary)">/a2a/&lt;slug&gt;</code>.
-    The gateway serves a rewritten agent card at the mount's well-known path, terminates client
-    auth with gateway keys, and forwards to the upstream agent with its stored credential.
-    Grant workspaces access from each workspace's Access tab.
+    <RichText text={m.a2a_help()} codeClass="bg-(--bg-primary) px-1.5 py-0.5 rounded-sm text-(--text-primary)" />
   {/snippet}
   {#snippet actions()}
     <button
       onclick={openNew}
-      class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover)"
-    >Register agent</button>
+      class="btn-primary"
+    >{m.a2a_register_agent()}</button>
   {/snippet}
 
 {#if loading}
-  <div class="text-sm text-(--text-secondary) py-8 text-center">Loading…</div>
+  <Skeleton />
 {:else if loadError}
   <Callout severity="error" title={loadError} />
 {:else if agents.length === 0}
   <EmptyState
-    title="No A2A agents"
-    body="Register a remote agent by its card URL to expose it through the gateway."
+    title={m.a2a_none()}
+    body={m.a2a_none_help()}
   />
 {:else}
-  <div class="space-y-4">
+  {#if settingsRead && !proxyUrl}
+    <Callout severity="warning" title={m.a2a_no_url()} />
+  {/if}
+  <div class="card divide-y divide-(--border)">
     {#each agents as row (row.id)}
       {const t = $derived(traffic[row.slug])}
-      <div class="card p-4 space-y-3">
-        <div class="flex items-start justify-between gap-4">
-          <div class="min-w-0">
-            <div class="flex items-center gap-2 flex-wrap">
-              <h3 class="text-sm font-semibold text-(--text-primary)">{row.name}</h3>
-              <code class="text-xs bg-(--bg-primary) px-1.5 py-0.5 rounded-sm text-(--text-secondary)">/a2a/{row.slug}</code>
-              {#if !row.enabled}
-                <span class="px-2 py-0.5 text-[11px] rounded-full bg-(--bg-primary) border border-(--border) text-(--text-secondary)">disabled</span>
-              {/if}
-              {#if cardStreaming(row)}
-                <span class="px-2 py-0.5 text-[11px] rounded-full bg-(--bg-primary) border border-(--border) text-(--text-secondary)">streaming</span>
-              {/if}
-              {#if row.auth_mode === 'service_account'}
-                <span class="px-2 py-0.5 text-[11px] rounded-full bg-(--bg-primary) border border-(--border) text-(--text-secondary)">service account</span>
-              {/if}
-              {#if cardProtocol(row)}
-                <span class="px-2 py-0.5 text-[11px] rounded-full bg-(--bg-primary) border border-(--border) text-(--text-secondary)">A2A {cardProtocol(row)}</span>
-              {/if}
-              {#if cardString(row, 'version')}
-                <span class="px-2 py-0.5 text-[11px] rounded-full bg-(--bg-primary) border border-(--border) text-(--text-secondary)">v{cardString(row, 'version')}</span>
-              {/if}
-            </div>
-            {#if row.description}
-              <p class="text-xs text-(--text-secondary) mt-1">{row.description}</p>
-            {/if}
-            <p class="text-xs text-(--text-secondary) mt-1 font-mono truncate">{row.agent_url}</p>
-          </div>
-          <div class="flex items-center gap-2 shrink-0">
-            <Switch label="Enable {row.name}" checked={row.enabled} save={(v) => toggleEnabled(row, v)} />
-            <button
-              onclick={() => refreshCard(row)}
-              disabled={refreshingId === row.id}
-              class="px-2.5 py-1 text-xs rounded-lg border border-(--border) text-(--text-primary) hover:bg-(--bg-primary) disabled:opacity-50"
-            >{refreshingId === row.id ? 'Refreshing…' : 'Refresh card'}</button>
-            <button
-              onclick={() => openEdit(row)}
-              class="px-2.5 py-1 text-xs rounded-lg border border-(--border) text-(--text-primary) hover:bg-(--bg-primary)"
-            >Edit</button>
-            <button
-              onclick={() => (pendingDelete = row)}
-              class="px-2.5 py-1 text-xs rounded-lg border border-(--error-border) text-(--error-text) hover:bg-(--error-bg)"
-            >Delete</button>
-          </div>
+      {const open = $derived(openRow === row.id)}
+      <div>
+        <div class="grid grid-cols-[1fr_auto] items-center gap-x-6 px-4 py-2 hover:bg-(--bg-elevated) lg:grid-cols-[minmax(0,1fr)_7rem_6rem_6rem_9rem_auto]">
+          <button type="button" class="flex min-w-0 items-center gap-3 text-left" aria-expanded={open} onclick={() => (openRow = open ? null : row.id)}>
+            <span class="shrink-0 transition-transform {open ? 'rotate-90' : ''}"><Icon name="chevronRight" size="xs" color="var(--text-tertiary)" /></span>
+            <span class="min-w-0">
+              <span class="flex items-center gap-2"><span class="shrink-0 text-sm font-medium text-(--text-primary)">{row.name}</span><code class="truncate text-xs text-(--text-secondary)">/a2a/{row.slug}</code></span>
+              {#if row.description}<span class="block truncate text-xs text-(--text-secondary)" title={row.description}>{row.description}</span>{/if}
+            </span>
+          </button>
+          {#snippet figure(value: string, label: string, bad = false, title?: string)}
+            <span {title} class="hidden text-right lg:block"><span class="block text-sm font-medium tabular-nums {bad ? 'text-(--error-text)' : 'text-(--text-primary)'}">{value}</span><span class="block text-[11px] text-(--text-tertiary)">{label}</span></span>
+          {/snippet}
+          {@render figure(formatCount(t?.call_count ?? 0), `${m.common_calls()} · ${m.period_days({ days: 7 })}`)}
+          {@render figure(formatCount(t?.error_count ?? 0), m.common_errors(), (t?.error_count ?? 0) > 0)}
+          {@render figure(t?.p95_latency_ms != null ? formatDuration(t.p95_latency_ms) : '--', /* i18n-ok: the name of a percentile */ 'P95')}
+          {@render figure(t ? formatTimeAgo(t.last_used) : '--', m.common_last_used(), false, t ? formatDateTime(t.last_used) : undefined)}
+          <span class="flex items-center gap-2">
+            <Switch label={m.mcp_enable_name({ name: row.name })} checked={row.enabled} save={(v) => toggleEnabled(row, v)} />
+            <RowMenu name={row.name} busy={refreshingId === row.id ? m.a2a_refreshing() : undefined} actions={[
+              { label: m.common_edit(), run: () => openEdit(row) },
+              { label: m.a2a_refresh(), run: () => void refreshCard(row), disabled: refreshingId === row.id },
+              { label: m.common_delete(), run: () => (pendingDelete = row), danger: true },
+            ]} />
+          </span>
         </div>
-
+        {#if open}<div class="space-y-3 border-t border-(--border) bg-(--bg-primary)/40 py-3 pr-4 pl-10">
+          <p class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-(--text-secondary)">
+            <span class="font-mono text-(--text-primary)">{row.agent_url}</span>
+            {#if cardProtocol(row)}<span>A2A {cardProtocol(row)}</span>{/if}
+            {#if cardString(row, 'version')}<span>v{cardString(row, 'version')}</span>{/if}
+            {#if cardStreaming(row)}<span>{m.a2a_streaming()}</span>{/if}
+            {#if row.auth_mode === 'service_account'}<span>{m.a2a_service_account()}</span>{/if}
+            {#if !t}
+              <span>{m.a2a_no_calls()}</span>
+            {:else if t.drill_down}
+              <a href={scopeHref(slug, page.url.pathname, drillTargetHref(t.drill_down))} class="text-(--accent) hover:underline">{t.call_count === 1 ? m.a2a_calls_one() : m.a2a_calls_other({ count: formatCount(t.call_count) })} · {m.period_days({ days: 7 })}</a>
+            {:else}
+              <span>{t.call_count === 1 ? m.a2a_calls_one() : m.a2a_calls_other({ count: formatCount(t.call_count) })} · {m.period_days({ days: 7 })}</span>
+            {/if}
+            {#if t}
+              <!-- The figures of the row, which has no room for them on a narrow screen. -->
+              <span class="flex flex-wrap gap-x-4 tabular-nums lg:hidden">
+                <span class={t.error_count > 0 ? 'text-(--error-text)' : ''}>{m.common_errors()} {formatCount(t.error_count)}</span>
+                <span>{/* i18n-ok: the name of a percentile */ 'P95'} {t.p95_latency_ms != null ? formatDuration(t.p95_latency_ms) : '--'}</span>
+                <span title={formatDateTime(t.last_used)}>{m.common_last_used()} {formatTimeAgo(t.last_used)}</span>
+              </span>
+            {/if}
+            <a href={scopeHref(slug, page.url.pathname, '/dashboard/a2a')} class="ml-auto text-(--accent) hover:underline">{m.a2a_dashboard()}</a>
+          </p>
         <!-- ── What clients use ─────────────────────────────────────────────
              The two URLs an admin hands to a user. Nobody can reach this agent
              without them, and neither is derivable from anything else on screen. -->
         {#if mountUrl(row)}
           <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
             <div class="flex items-center gap-2 px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border) min-w-0">
-              <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary) shrink-0">Endpoint</span>
+              <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary) shrink-0">{m.mcp_endpoint()}</span>
               <code class="text-xs font-mono text-(--text-primary) truncate" title={mountUrl(row)}>{mountUrl(row)}</code>
               <span class="ml-auto shrink-0"><CopyButton text={mountUrl(row)} /></span>
             </div>
             <div class="flex items-center gap-2 px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border) min-w-0">
-              <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary) shrink-0">Card</span>
+              <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary) shrink-0">{m.a2a_card()}</span>
               <code class="text-xs font-mono text-(--text-primary) truncate" title={cardUrl(row)}>{cardUrl(row)}</code>
               <span class="ml-auto shrink-0"><CopyButton text={cardUrl(row)} /></span>
             </div>
           </div>
-        {:else}
-          <p class="text-xs text-(--warning)">
-            Set the gateway's public URL under Settings → Defaults — until then this agent has no
-            reachable mount and its card cannot be published.
-          </p>
         {/if}
-
-        <!-- ── Recent traffic ───────────────────────────────────────────────
-             A registry entry says what an agent IS; this says whether anything is
-             actually reaching it, and whether it is answering. -->
-        <div class="flex items-center gap-4 text-xs text-(--text-secondary) flex-wrap">
-          {#if t}
-            {#if t.drill_down}
-              <a
-                href={scopeHref(slug, page.url.pathname, drillTargetHref(t.drill_down))}
-                class="text-(--accent) hover:text-(--accent-hover)"
-              >{formatCount(t.call_count)} {t.call_count === 1 ? 'call' : 'calls'} · 7d</a>
-            {:else}
-              <span>{formatCount(t.call_count)} {t.call_count === 1 ? 'call' : 'calls'} · 7d</span>
-            {/if}
-            {#if t.error_count > 0}
-              <span class="text-(--error)">{formatCount(t.error_count)} errors</span>
-            {/if}
-            {#if t.p95_latency_ms != null}
-              <span>P95 {formatDuration(t.p95_latency_ms)}</span>
-            {/if}
-            <span>last used {formatDateTime(t.last_used)}</span>
-          {:else}
-            <span>No calls in the last 7 days</span>
-          {/if}
-          <a
-            href={scopeHref(slug, page.url.pathname, '/dashboard/a2a')}
-            class="ml-auto text-(--accent) hover:text-(--accent-hover)"
-          >A2A dashboard →</a>
-        </div>
 
         <!-- ── What the agent says it can do ────────────────────────────────
              Skills are discovery metadata (there is no "invoke skill" operation on
@@ -317,7 +298,7 @@
              description is the part worth reading, so it is not hidden in a tooltip. -->
         {#if skills(row).length > 0}
           <div>
-            <h4 class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wide mb-1.5">Skills</h4>
+            <h4 class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wide mb-1.5">{m.a2a_skills()}</h4>
             <div class="space-y-1">
               {#each skills(row) as skill, i (i)}
                 <div class="flex items-baseline gap-2 min-w-0">
@@ -341,22 +322,23 @@
         <div class="flex items-center gap-3 text-xs text-(--text-secondary) flex-wrap">
           {#if row.card_fetched_at}
             <span>
-              Card fetched {formatDateTime(row.card_fetched_at)} from
+              {m.a2a_card_fetched({ date: formatDateTime(row.card_fetched_at) })}
               <span class="font-mono">{row.card_url}</span>
             </span>
           {/if}
           <button
             onclick={() => (expandedCard = expandedCard === row.id ? null : row.id)}
             class="text-(--accent) hover:text-(--accent-hover)"
-          >{expandedCard === row.id ? 'Hide card' : 'View card'}</button>
+          >{expandedCard === row.id ? m.a2a_card_hide() : m.a2a_card_view()}</button>
         </div>
 
         <!-- The agent's own card, verbatim: what it advertises about itself —
              capabilities, provider, security schemes, extensions. The gateway
              republishes a rewritten version; this is the original. -->
         {#if expandedCard === row.id}
-          <RawJsonBlock label="agent card (as published by the agent)" value={row.agent_card} />
+          <RawJsonBlock label={m.a2a_card_label()} value={row.agent_card} />
         {/if}
+        </div>{/if}
       </div>
     {/each}
   </div>
@@ -370,28 +352,28 @@
   onsaved={() => { showModal = false; void loadAgents(); }}
 />
 
-<Modal open={movedAgent !== null} title="The agent moved to another host" onclose={() => (movedAgent = null)} maxWidth="max-w-lg">
+<Modal open={movedAgent !== null} title={m.a2a_moved()} onclose={() => (movedAgent = null)} maxWidth="max-w-lg">
   <div class="space-y-4">
     <p class="text-sm text-(--text-secondary)">{movedAgent?.message}</p>
-    <FormField label="Credential" for="moved-credential">
+    <FormField label={m.mcp_web_credential()} for="moved-credential">
       <TextInput id="moved-credential" type="password" bind:value={movedCredential} />
     </FormField>
   </div>
   {#snippet footer()}
-    <button onclick={() => (movedAgent = null)} class="px-4 py-2 text-sm text-(--text-secondary)">Cancel</button>
+    <button onclick={() => (movedAgent = null)} class="px-4 py-2 text-sm text-(--text-secondary)">{m.common_cancel()}</button>
     <button
       onclick={() => movedAgent && refreshCard(movedAgent.row, movedCredential)}
       disabled={!movedCredential || refreshingId !== null}
       class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium disabled:opacity-50"
-    >Use this address</button>
+    >{m.a2a_moved_use()}</button>
   {/snippet}
 </Modal>
 
 <ConfirmDialog
   open={pendingDelete !== null}
-  title="Delete A2A agent"
-  message={pendingDelete ? `Delete agent "${pendingDelete.name}" (/a2a/${pendingDelete.slug})? Workspace grants and the mount disappear immediately; audit history is retained.` : ''}
-  confirmLabel="Delete"
+  title={m.a2a_delete_title()}
+  message={pendingDelete ? m.a2a_delete_body({ name: pendingDelete.name, path: `/a2a/${pendingDelete.slug}` }) : ''}
+  confirmLabel={m.common_delete()}
   destructive
   requireText={pendingDelete?.slug}
   onconfirm={confirmDelete}

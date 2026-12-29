@@ -12,6 +12,7 @@
  * The reads themselves, the waits and the notices are injected (`ReaderIO`), so
  * every interleaving is asserted directly.
  */
+import { m } from '#lib/paraglide/messages.js';
 import { follow, START, type FollowInput, type FollowState, type FollowStep, type Notice } from '#lib/appliance-follow.js';
 
 export interface ReaderIO {
@@ -108,7 +109,7 @@ export class ApplianceReader {
 		this.#running = true;
 		void this.#loop()
 			.catch((e: unknown) => {
-				if (!this.#destroyed) this.#take({ kind: 'crashed', reason: e instanceof Error ? e.message : 'the page lost track of it' });
+				if (!this.#destroyed) this.#take({ kind: 'crashed', reason: e instanceof Error ? e.message : m.appliance_lost_track() });
 			})
 			.finally(() => {
 				this.#running = false;

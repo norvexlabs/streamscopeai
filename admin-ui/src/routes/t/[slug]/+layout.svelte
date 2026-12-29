@@ -13,16 +13,22 @@
   import { consoleScope, profileLists, reconcileWorkspace } from '#lib/scope.svelte.js';
   import { adminApi, setApiSlug } from '#lib/api-client.js';
   import { setAccountingCurrency } from '#lib/currency.svelte.js';
+  import CommandPalette from '#lib/components/nav/CommandPalette.svelte';
   import SidebarNav from '#lib/components/nav/SidebarNav.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import BrandMark from '#lib/components/BrandMark.svelte';
   import ThemeButton from '#lib/components/ThemeButton.svelte';
   import { adminNav, breadcrumbFor, filterNavForViewer, scopeNav } from '#lib/nav.js';
   import { thref, untenant } from '#lib/tenant.js';
+  import { m } from '#lib/paraglide/messages.js';
+  import LocaleSelector from '#lib/components/LocaleSelector.svelte';
+  import type { Theme } from '#lib/theme.js';
 
   let { children, data, params }: LayoutProps = $props();
 
   let slug = $derived(params.slug);
+
+  const themeName: Record<Theme, () => string> = { dark: m.theme_dark, light: m.theme_light, system: m.theme_system };
 
   // The path-scoped session cookie lives at /t/<slug>; the admin API client must
   // prefix its requests with it. Set synchronously at script init so the first
@@ -143,6 +149,9 @@
   let breadcrumbs = $derived(
     breadcrumbFor(adminNav, untenant(page.url.pathname), page.route.id?.replace(/^\/t\/\[slug\]/, '') || null),
   );
+  // The header is one line: below a page's group, its section (which the sidebar
+  // shows) is left out where the screen has no room for it.
+  const narrowed = $derived(breadcrumbs.length > 2 || showHeaderScope ? 'max-2xl:hidden' : undefined);
 </script>
 
 <ChangelogModal />
@@ -157,25 +166,26 @@
       <button
         onclick={toggleSidebar}
         class="w-8 h-8 rounded-lg bg-(--logo-tile) flex items-center justify-center shrink-0 hover:bg-(--logo-tile-hover) transition-all"
-        title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+        title={collapsed ? m.portal_layout_expand_sidebar() : m.portal_layout_collapse_sidebar()}
       >
         <BrandMark />
       </button>
       {#if !collapsed}
         <div class="overflow-hidden whitespace-nowrap flex-1">
           <h1 class="text-lg font-bold text-(--text-primary) leading-tight">Streamscope AI</h1>
-          <p class="text-[10px] text-(--text-secondary) leading-tight">Admin Console</p>
+          <p class="text-[10px] text-(--text-secondary) leading-tight">{m.console_layout_subtitle()}</p>
         </div>
       {/if}
     </div>
 
     <!-- Scrollable body: nav tree, over a footer that stays in sight -->
     <div class="flex-1 min-h-0 flex flex-col overflow-y-auto overflow-x-visible">
+      <CommandPalette nav={filteredNav} {collapsed} />
       <SidebarNav nav={filteredNav} {collapsed} />
     </div>
     <div class="border-t border-(--border) p-3 shrink-0 flex items-center justify-center gap-2">
       {#if !collapsed}<div class="flex-1 min-w-0"><SourceLink /></div>{/if}
-      <ThemeButton theme={data.theme} describe={(now, next) => `Theme: ${now}. Switch to ${next}.`} />
+      <ThemeButton theme={data.theme} describe={(now, next) => m.theme_button({ now: themeName[now](), next: themeName[next]() })} />
     </div>
   </nav>
 
@@ -187,12 +197,12 @@
       <nav class="flex items-center gap-2 text-sm">
         {#each breadcrumbs as crumb, i (crumb.href)}
           {#if i > 0}
-            <Icon name="chevronRight" size="sm" tone="neutral" />
+            <span class={i === 1 ? narrowed : undefined}><Icon name="chevronRight" size="sm" tone="neutral" /></span>
           {/if}
           {#if i === breadcrumbs.length - 1}
             <span class="text-(--text-primary) font-medium">{crumb.label}</span>
           {:else}
-            <a href={crumb.href ? thref(slug, crumb.href) : crumb.href} class="text-(--text-secondary) hover:text-(--text-primary) transition-colors">
+            <a href={crumb.href ? thref(slug, crumb.href) : crumb.href} class={['text-(--text-secondary) hover:text-(--text-primary) transition-colors', i === 0 && narrowed]}>
               {crumb.label}
             </a>
           {/if}
@@ -201,17 +211,17 @@
 
       <!-- The two selectors say what they are by their values: their captions are
            for a screen with room to spare, and for a screen reader. -->
-      <div class="flex flex-wrap items-center gap-2 max-2xl:**:data-scope-caption:sr-only">
+      <div class="flex flex-wrap items-center gap-2 max-[115rem]:**:data-scope-caption:sr-only">
         {#if data.user?.role === 'read_only'}
-          <span class="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[10px] font-medium text-(--warning-text) bg-(--warning-bg) border border-(--warning-border)" title="Your account is read-only — changes are disabled.">
+          <span class="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[10px] font-medium text-(--warning-text) bg-(--warning-bg) border border-(--warning-border)" title={m.console_layout_read_only_title()}>
             <Icon name="lock" size="sm" tone="warning" />
-            Read-only
+            {m.common_read_only()}
           </span>
         {/if}
         {#if syncStatus}
-          <span class="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[10px] font-medium {syncStatus.all_synced ? 'text-(--success)' : 'text-(--warning)'}" title="Config sync: whether every live proxy holds this tenant's current config">
+          <span class="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[10px] font-medium {syncStatus.all_synced ? 'text-(--success)' : 'text-(--warning)'}" title={m.console_layout_sync_title()}>
             <span class="w-1.5 h-1.5 rounded-full bg-current"></span>
-            {syncStatus.all_synced ? 'Synced' : 'Syncing…'}
+            <span class={{ 'max-[115rem]:sr-only': syncStatus.all_synced }}>{syncStatus.all_synced ? m.console_layout_synced() : m.console_layout_syncing()}</span>
           </span>
         {/if}
         {#if showHeaderScope}
@@ -219,24 +229,25 @@
           <PeriodSelector selected={consoleScope.period} onchange={(v) => (consoleScope.period = v)} />
         {/if}
         <RefreshButton
-          label="Refresh"
-          title="Refresh now (R)"
+          label={m.portal_layout_refresh()}
+          title={m.console_layout_refresh_title()}
           autoRefresh={{
             live: isLiveView(page.route.id),
-            label: 'auto',
-            name: 'Auto-refresh (Shift+R)',
-            startLabel: 'Auto-refresh every 30 s for an hour (Shift+R)',
-            stopLabel: 'Stop auto-refresh (Shift+R)',
-            pausedLabel: 'paused',
-            pausedTitle: 'Auto-refresh waits while a dialog is open or a field has the cursor (click to stop it)',
-            manualTitle: 'Auto-refresh runs on viewing pages only; on this page ↻ refreshes once',
-            heldHereTitle: 'Auto-refresh holds on this page and resumes on a viewing page; its hour keeps counting (click to stop it)',
+            label: m.common_auto().toLowerCase(),
+            name: m.console_layout_refresh_name(),
+            startLabel: m.console_layout_refresh_start(),
+            stopLabel: m.console_layout_refresh_stop(),
+            pausedLabel: m.console_layout_refresh_paused(),
+            pausedTitle: m.console_layout_refresh_paused_title(),
+            manualTitle: m.console_layout_refresh_manual_title(),
+            heldHereTitle: m.console_layout_refresh_held_title(),
           }}
         />
       </div>
 
       {#if data?.user}
         <div class="flex items-center gap-2">
+          <LocaleSelector compact />
           <!-- User avatar + name -->
           <div class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg">
             <div class="w-7 h-7 rounded-full bg-(--accent)/15 flex items-center justify-center shrink-0">
@@ -258,10 +269,10 @@
             <button
               type="submit"
               class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-(--text-secondary) hover:text-(--error) hover:bg-(--error-bg) transition-all text-sm"
-              title="Sign out"
+              title={m.portal_layout_sign_out()}
             >
               <Icon name="signOut" size="sm" tone="neutral" />
-              <span>Sign out</span>
+              <span class="max-2xl:sr-only">{m.portal_layout_sign_out()}</span>
             </button>
           </form>
         </div>
@@ -271,7 +282,7 @@
     <!-- Page content, mounted afresh for each tenant: nothing a page set up
          for one tenant (its filters, the remembered lens it seeded) carries
          over to the next. -->
-    <main class="flex-1 p-8 overflow-x-clip">
+    <main class="flex-1 px-8 py-5 overflow-x-clip">
       {#key slug}
         {@render children()}
       {/key}

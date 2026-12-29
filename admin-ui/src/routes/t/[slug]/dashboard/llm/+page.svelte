@@ -32,9 +32,11 @@
   import { amountBeside } from '#lib/spend.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import { LatestRead, readFailure } from '#lib/latestRead.js';
+  import { trailingIncomplete } from '#lib/chartHelpers.js';
   import TimeSeriesChart from '#lib/components/charts/TimeSeriesChart.svelte';
   import { measuredOver, type ChartRow, type ChartSeries } from '#lib/chartSeries.js';
   import DashboardScaffold from '#lib/components/dashboard/DashboardScaffold.svelte';
+  import type { StatSpark } from '#lib/components/dashboard/statCard.js';
   import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
   import FailurePanel from '#lib/components/dashboard/FailurePanel.svelte';
@@ -89,8 +91,8 @@
   // One order for every list of the page: what drives the spend, or the traffic.
   type Sort = 'cost' | 'requests';
   const SORTS: { value: Sort; label: string }[] = [
-    { value: 'cost', label: 'Cost' },
-    { value: 'requests', label: 'Requests' },
+    { value: 'cost', label: m.common_cost() },
+    { value: 'requests', label: m.common_requests() },
   ];
   let sortBy = $state<Sort>('cost');
   function sortLists(by: Sort) {
@@ -113,7 +115,7 @@
     soleSpend
       ? (spendUnitSummary(soleSpend) ?? m.spend_reported_in({ currency: soleSpend.currency }))
       : stats.spend.length > 1
-        ? `${m.spend_mixed_currency()}: ${stats.spend.map((s) => formatSpend(s)).join(' · ')}`
+        ? m.text_with_names({ text: m.spend_mixed_currency(), names: stats.spend.map((s) => formatSpend(s)).join(' · ') })
         : m.spend_reported_in({ currency: accountingCurrency() }),
   );
 
@@ -122,70 +124,8 @@
     Math.max(0, stats.total_prompt_tokens - stats.total_cache_read_tokens - stats.total_cache_creation_tokens),
   );
 
-  // No "Activity" card here — total requests / sessions live on the Overview.
-  // This page keeps the LLM-shaped metrics that the Overview deliberately drops.
-  const metricCards = $derived([
-    {
-      label: 'Tokens',
-      period: `${consoleScope.periodDays}d`,
-      value: usage ? formatTokens(stats.total_prompt_tokens + stats.total_completion_tokens) : '--',
-      // The input is stated in the parts the Cost card prices: what a cache
-      // served, and the rest. "In" alone would name the whole here and the
-      // uncached part there.
-      subtitle: `${formatTokens(uncachedInput)} uncached in · ${formatTokens(stats.total_completion_tokens)} out`,
-      subtitle2:
-        [
-          stats.total_cache_read_tokens > 0 ? `${formatTokens(stats.total_cache_read_tokens)} cache read` : '',
-          stats.total_cache_creation_tokens > 0 ? `${formatTokens(stats.total_cache_creation_tokens)} cache write` : '',
-          stats.total_reasoning_tokens > 0 ? `${formatTokens(stats.total_reasoning_tokens)} of out reasoning` : '',
-        ]
-          .filter(Boolean)
-          .join(' · ') || undefined,
-      change: periodChange(stats.total_prompt_tokens + stats.total_completion_tokens, stats.previous?.tokens),
-      icon: 'tokens' as const,
-      trendValue: usage ? stats.total_prompt_tokens + stats.total_completion_tokens : undefined,
-    },
-    {
-      label: 'Cost',
-      period: `${consoleScope.periodDays}d`,
-      value: usage ? formatSpendList(stats.spend) : '--',
-      // Per pricing unit, not "input vs output": a second of audio is an input
-      // unit for transcription and an output unit for speech, so that split no
-      // longer names one thing.
-      subtitle: spendSubtitle,
-      subtitle2:
-        stats.total_cache_read_tokens > 0 ? `${formatShare(stats.total_cache_read_tokens, stats.total_prompt_tokens)} of input from cache` : undefined,
-      change:
-        soleSpend && stats.previous?.spend?.currency === soleSpend.currency
-          ? periodChange(soleSpend.amount, stats.previous.spend.amount)
-          : null,
-      icon: 'cost' as const,
-      // Trend needs one comparable number, which a window spanning two
-      // denominations does not have.
-      trendValue: soleSpend?.amount,
-    },
-    latencyCard({
-      // A failed request records no latency.
-      measured: stats.total_requests - stats.failed_count,
-      p50_ms: stats.p50_latency_ms,
-      p95_ms: stats.p95_latency_ms,
-      p99_ms: stats.p99_latency_ms,
-      subtitle2:
-        stats.p50_ttft_ms > 0
-          ? `TTFT P50 ${formatDuration(stats.p50_ttft_ms)} · P95 ${formatDuration(stats.p95_ttft_ms)}`
-          : undefined,
-      periodDays: consoleScope.periodDays,
-    }),
-    reliabilityCard({
-      href: stats.error_count > 0 ? drillLink(stats.errors_drill_down) : undefined,
-      totalRequests: stats.total_requests,
-      errorCount: stats.error_count,
-      slowCount: stats.high_latency_count,
-      slowLabel: 'slow TTFT (>10s)',
-      periodDays: consoleScope.periodDays,
-      previous: stats.previous,
-    }),
-  ]);
+  const partialLast = $derived(trailingIncomplete(timeseriesBuckets.map((b) => b.timestamp), (timeseriesBucketSecs ?? 86_400) / 3600));
+  const trendOf = (values: (number | null)[]): StatSpark => ({ values, partialLast });
 
   // The latest currency the period spent in: an idle bucket states today's, which
   // may be none the period used.
@@ -207,6 +147,73 @@
     })),
   );
 
+  // No "Activity" card here — total requests / sessions live on the Overview.
+  // This page keeps the LLM-shaped metrics that the Overview deliberately drops.
+  const metricCards = $derived([
+    {
+      label: m.dash_llm_tokens(),
+      period: m.period_days({ days: consoleScope.periodDays }),
+      value: usage ? formatTokens(stats.total_prompt_tokens + stats.total_completion_tokens) : '--',
+      // The input is stated in the parts the Cost card prices: what a cache
+      // served, and the rest. "In" alone would name the whole here and the
+      // uncached part there.
+      subtitle: m.dash_llm_in_out({ input: formatTokens(uncachedInput), output: formatTokens(stats.total_completion_tokens) }),
+      subtitle2:
+        [
+          stats.total_cache_read_tokens > 0 ? m.dash_llm_cache_read({ count: formatTokens(stats.total_cache_read_tokens) }) : '',
+          stats.total_cache_creation_tokens > 0 ? m.dash_llm_cache_write({ count: formatTokens(stats.total_cache_creation_tokens) }) : '',
+          stats.total_reasoning_tokens > 0 ? m.dash_llm_reasoning({ count: formatTokens(stats.total_reasoning_tokens) }) : '',
+        ]
+          .filter(Boolean)
+          .join(' · ') || undefined,
+      change: periodChange(stats.total_prompt_tokens + stats.total_completion_tokens, stats.previous?.tokens),
+      icon: 'tokens' as const,
+      trendValue: usage ? stats.total_prompt_tokens + stats.total_completion_tokens : undefined,
+      spark: trendOf(timeseriesBuckets.map((b) => b.prompt_tokens + b.completion_tokens)),
+    },
+    {
+      label: m.common_cost(),
+      period: m.period_days({ days: consoleScope.periodDays }),
+      value: usage ? formatSpendList(stats.spend) : '--',
+      // Per pricing unit, not "input vs output": a second of audio is an input
+      // unit for transcription and an output unit for speech, so that split no
+      // longer names one thing.
+      subtitle: spendSubtitle,
+      subtitle2:
+        stats.total_cache_read_tokens > 0 ? m.dash_llm_input_cached({ pct: formatShare(stats.total_cache_read_tokens, stats.total_prompt_tokens) }) : undefined,
+      change:
+        soleSpend && stats.previous?.spend?.currency === soleSpend.currency
+          ? periodChange(soleSpend.amount, stats.previous.spend.amount)
+          : null,
+      icon: 'cost' as const,
+      // Trend needs one comparable number, which a window spanning two
+      // denominations does not have.
+      trendValue: soleSpend?.amount,
+      spark: trendOf(chartRows.map((r) => r.cost as number | null)),
+    },
+    { ...latencyCard({
+      // A failed request records no latency.
+      measured: stats.total_requests - stats.failed_count,
+      p50_ms: stats.p50_latency_ms,
+      p95_ms: stats.p95_latency_ms,
+      p99_ms: stats.p99_latency_ms,
+      subtitle2:
+        stats.p50_ttft_ms > 0
+          ? `TTFT P50 ${formatDuration(stats.p50_ttft_ms)} / P95 ${formatDuration(stats.p95_ttft_ms)}`
+          : undefined,
+      periodDays: consoleScope.periodDays,
+    }), spark: trendOf(chartRows.map((r) => r.p50_latency_ms as number | null)) },
+    reliabilityCard({
+      href: stats.error_count > 0 ? drillLink(stats.errors_drill_down) : undefined,
+      totalRequests: stats.total_requests,
+      errorCount: stats.error_count,
+      slowCount: stats.high_latency_count,
+      slowLabel: m.dash_llm_slow_ttft(),
+      periodDays: consoleScope.periodDays,
+      previous: stats.previous,
+    }),
+  ]);
+
   /** The figure the API orders the aliases by, in the list's one currency. An
    *  observing alias saved nothing: what it would have is no bar beside a saving. */
   function cacheSaved(a: components['schemas']['CacheAliasStat']): number | null {
@@ -217,12 +224,12 @@
 
   const REQUEST_SERIES: ChartSeries[] = [
     // At the bottom: on the axis itself, few failures stay readable.
-    { key: 'error_count', label: 'Failed for good', color: 'var(--error)', mark: 'column' },
-    { key: 'passed', label: 'Retried or stopped', color: 'var(--chart-3)', mark: 'column' },
-    { key: 'answered', label: 'Answered', color: 'var(--chart-1)', mark: 'column' },
-    { key: 'request_count', label: 'All requests', color: 'var(--text-secondary)', tooltipOnly: true },
+    { key: 'error_count', label: m.activity_failed(), color: 'var(--error)', mark: 'column' },
+    { key: 'passed', label: m.dash_llm_retried_stopped(), color: 'var(--chart-3)', mark: 'column' },
+    { key: 'answered', label: m.dash_llm_answered(), color: 'var(--chart-1)', mark: 'column' },
+    { key: 'request_count', label: m.dash_all_requests(), color: 'var(--text-secondary)', tooltipOnly: true },
   ];
-  const COST_SERIES: ChartSeries[] = [{ key: 'cost', label: 'Cost', color: 'var(--chart-1)', mark: 'column' }];
+  const COST_SERIES: ChartSeries[] = [{ key: 'cost', label: m.common_cost(), color: 'var(--chart-1)', mark: 'column' }];
   const LATENCY_SERIES: ChartSeries[] = [
     { key: 'p50_latency_ms', label: 'P50', color: 'var(--chart-level-1)' },
     { key: 'p95_latency_ms', label: 'P95', color: 'var(--chart-level-2)' },
@@ -233,15 +240,15 @@
    *  chips. The same chips on every list, so two lists can be compared. */
   function listRow(e: BreakdownEntry) {
     const spend = formatSpend(e.spend);
-    const requests = `${formatCount(e.requests)} req`;
+    const requests = m.dash_req({ count: formatCount(e.requests) });
     const meta: RowMeta[] = [
       // A row with no one figure is a warning, not a number: tinting it stops
       // "mixed" from reading as a currency code.
       sortBy === 'cost' ? { text: requests } : { text: spend, accent: e.spend ? undefined : 'var(--warning)' },
-      { text: `${formatTokens(e.prompt_tokens + e.completion_tokens)} tok` },
-      { text: e.prompt_tokens > 0 ? `${formatShare(e.cache_read_tokens, e.prompt_tokens)} from cache` : '' },
+      { text: m.dash_tok({ count: formatTokens(e.prompt_tokens + e.completion_tokens) }) },
+      { text: e.prompt_tokens > 0 ? m.dash_llm_from_cache({ pct: formatShare(e.cache_read_tokens, e.prompt_tokens) }) : '' },
       { text: `P95 ${formatDuration(e.p95_latency_ms)}` },
-      { text: e.error_count > 0 ? `${formatShare(e.error_count, e.requests)} failed for good` : '', accent: 'var(--error)' },
+      { text: e.error_count > 0 ? m.activity_failed_count({ count: formatShare(e.error_count, e.requests) }) : '', accent: 'var(--error)' },
     ];
     return { value: sortBy === 'cost' ? spend : requests, meta, mono: true };
   }
@@ -276,15 +283,15 @@
   const cacheSubtitle = $derived.by(() => {
     if (!cache) return '';
     const parts = [
-      `${formatCount(cache.hits)} of ${formatCount(cache.lookups)} served from cache`,
-      `${(cache.hit_rate * 100).toFixed(0)}% hit rate`,
+      m.dash_llm_cache_served({ hits: formatCount(cache.hits), lookups: formatCount(cache.lookups) }),
+      m.dash_llm_cache_rate({ pct: (cache.hit_rate * 100).toFixed(0) }),
     ];
     // Only surfaced while an observe alias is running: it is the number that
     // answers "should I enforce this?", and noise on every other tenant.
     if (cache.observe_hits > 0) {
-      parts.push(`${formatCount(cache.observe_hits)} observed · ${cacheMoney(cache.savings, (s) => s.would_avoid)} would be saved`);
+      parts.push(m.dash_llm_cache_observed({ count: formatCount(cache.observe_hits), amount: cacheMoney(cache.savings, (s) => s.would_avoid) }));
     }
-    if (cache.bypassed > 0) parts.push(`${formatCount(cache.bypassed)} bypassed by client`);
+    if (cache.bypassed > 0) parts.push(m.dash_llm_cache_bypassed({ count: formatCount(cache.bypassed) }));
     return parts.join(' · ');
   });
 
@@ -303,23 +310,23 @@
    *  added later must still reach the operator. */
   const SKIP_LABELS: Record<string, string> = {
     // Responses that can never be cached, whatever the settings.
-    tool_calls: 'tool calls',
-    generated_media: 'generated media',
-    error_status: 'upstream errors',
-    incomplete_response: 'incomplete responses',
-    paused_turn: 'paused turns',
-    several_calls: 'answers made in several calls',
-    empty_response: 'empty responses',
-    zero_completion: 'no completion',
+    tool_calls: m.dash_llm_skip_tool_calls(),
+    generated_media: m.dash_llm_skip_media(),
+    error_status: m.dash_llm_skip_errors(),
+    incomplete_response: m.dash_llm_skip_incomplete(),
+    paused_turn: m.dash_llm_skip_paused(),
+    several_calls: m.dash_llm_skip_several(),
+    empty_response: m.dash_llm_skip_empty(),
+    zero_completion: m.dash_llm_skip_no_completion(),
     // Responses the cache had no room for — these ARE actionable.
-    entry_too_large: 'over the entry size limit',
-    cache_full: 'cache full',
-    client_bypass: 'client sent no-cache',
+    entry_too_large: m.dash_llm_skip_large(),
+    cache_full: m.dash_llm_skip_full(),
+    client_bypass: m.dash_llm_skip_bypass(),
     // Semantic matching could not run.
-    no_embedding_alias: 'no embedding alias set',
-    embedding_alias_unresolved: 'embedding alias unresolved',
-    embedding_failed: 'embedding call failed',
-    embedding_timeout: 'embedding timed out',
+    no_embedding_alias: m.dash_llm_skip_no_alias(),
+    embedding_alias_unresolved: m.dash_llm_skip_unresolved(),
+    embedding_failed: m.dash_llm_skip_embed_failed(),
+    embedding_timeout: m.dash_llm_skip_embed_timeout(),
   };
   const skipLabel = (reason: string) => SKIP_LABELS[reason] ?? reason;
 
@@ -327,19 +334,22 @@
    *  differently: they saved nothing, so showing them a "net saved" would be a
    *  lie — their spend is tuning, reported as such. */
   function cacheRowMeta(a: components['schemas']['CacheAliasStat']): RowMeta[] {
-    const m: RowMeta[] = [{ text: a.mode }, { text: `${formatCount(a.lookups)} lookups` }];
+    const chips: RowMeta[] = [
+      { text: a.mode === 'observe' ? m.dash_llm_mode_observe() : m.dash_llm_mode_enforce() },
+      { text: m.dash_llm_lookups({ count: formatCount(a.lookups) }) },
+    ];
     const sv = a.savings;
     // A window straddling a currency change has no single figure for this
     // alias: say so, rather than leaving its money chips out.
-    if (!sv) m.push({ text: formatSpend(null), accent: 'var(--text-secondary)' });
+    if (!sv) chips.push({ text: formatSpend(null), accent: 'var(--text-secondary)' });
     if (a.mode === 'observe') {
-      m.push({ text: `${formatCount(a.observe_hits)} would hit` });
-      if (sv && sv.embedding_cost > 0) m.push({ text: `${formatCost(sv.embedding_cost, sv.currency)} tuning` });
+      chips.push({ text: m.dash_llm_would_hit({ count: formatCount(a.observe_hits) }) });
+      if (sv && sv.embedding_cost > 0) chips.push({ text: m.dash_llm_tuning({ amount: formatCost(sv.embedding_cost, sv.currency) }) });
     } else {
-      m.push({ text: `${(a.hit_rate * 100).toFixed(0)}% hit` });
-      if (sv) m.push({ text: `${formatCost(sv.gross_avoided, sv.currency)} avoided` });
+      chips.push({ text: m.dash_llm_hit({ pct: (a.hit_rate * 100).toFixed(0) }) });
+      if (sv) chips.push({ text: m.dash_llm_avoided({ amount: formatCost(sv.gross_avoided, sv.currency) }) });
       if (sv && sv.embedding_cost > 0) {
-        m.push({ text: `${formatCost(sv.embedding_cost, sv.currency)} embeddings`, accent: 'var(--warning)' });
+        chips.push({ text: m.dash_llm_embeddings({ amount: formatCost(sv.embedding_cost, sv.currency) }), accent: 'var(--warning)' });
       }
     }
     // Why this alias isn't caching, next to the hit rate that raised the
@@ -347,16 +357,16 @@
     // chips enumerating every cause would bury the one that dominates.
     const [store] = a.store_skips;
     if (store) {
-      m.push({ text: `${formatCount(store.count)} not stored: ${skipLabel(store.reason)}` });
+      chips.push({ text: m.dash_llm_not_stored({ count: formatCount(store.count), reason: skipLabel(store.reason) }) });
     }
     const [sem] = a.semantic_skips;
     if (sem) {
-      m.push({
-        text: `${formatCount(sem.count)} exact-only: ${skipLabel(sem.reason)}`,
+      chips.push({
+        text: m.dash_llm_exact_only({ count: formatCount(sem.count), reason: skipLabel(sem.reason) }),
         accent: 'var(--warning)',
       });
     }
-    return m;
+    return chips;
   }
 
   // The lists are read together: one order, one window.
@@ -430,29 +440,29 @@
   usePeriodicLoad(loadData);
 </script>
 
-<DashboardScaffold error={figuresError || listsError} title="LLM" subtitle="What model requests cost, who and what drives it, and whether they succeed">
+<DashboardScaffold error={figuresError || listsError} title={m.dash_llm_title()} subtitle={m.dash_llm_subtitle()}>
   <!-- Metric cards: Tokens · Cost · Latency · Reliability (no Activity here — Overview owns it) -->
-  <MetricGrid class="mb-8">
+  <MetricGrid class="mb-4">
     {#each metricCards as card (card.label)}
       <MetricCard {loading} {...card} />
     {/each}
   </MetricGrid>
 
   <!-- Trends -->
-  <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-6">
+  <div class="grid grid-cols-1 lg:grid-cols-3 gap-4 mb-4">
     <TimeSeriesChart
-      title="Cost"
+      title={m.common_cost()}
       {loading}
-      emptyText={timeseriesBuckets.some((b) => !b.spend) ? m.spend_mixed_currency() : 'Nothing spent in this period'}
+      emptyText={timeseriesBuckets.some((b) => !b.spend) ? m.spend_mixed_currency() : m.dash_llm_nothing_spent()}
       rows={chartRows}
       series={COST_SERIES}
       formatY={(v) => formatCost(v, chartCurrency)}
       bucketSecs={timeseriesBucketSecs}
     />
     <TimeSeriesChart
-      title="Requests and Errors"
+      title={m.dash_llm_req_errors()}
       {loading}
-      emptyText="No model requests in this period"
+      emptyText={m.dash_no_model_requests()}
       rows={chartRows}
       series={REQUEST_SERIES}
       formatY={formatCount}
@@ -460,9 +470,9 @@
       bucketSecs={timeseriesBucketSecs}
     />
     <TimeSeriesChart
-      title="Latency"
+      title={m.common_latency()}
       {loading}
-      emptyText="No request measured in this period"
+      emptyText={m.dash_llm_none_measured()}
       rows={chartRows}
       series={LATENCY_SERIES}
       formatY={formatDuration}
@@ -475,11 +485,11 @@
        adds up to them; Servers alone leaves some out, and says which. -->
   <RankedLists sortOptions={SORTS} {sortBy} onSort={sortLists}>
     <BreakdownPanel
-      title="Top Models"
-      action="Providers"
+      title={m.dash_llm_top_models()}
+      action={m.dash_llm_providers()}
       actionHref="/gateways/llm?tab=upstream"
       {loading}
-      emptyMessage="No model requests in this period"
+      emptyMessage={m.dash_no_model_requests()}
       skeletonCount={5}
       items={modelBreakdown}
       limit={5}
@@ -487,19 +497,19 @@
       getKey={(e) => e.key}
       getValue={listValue(modelBreakdown)}
       getRow={(e) => ({
-        label: e.key || 'No model',
+        label: e.key || m.dash_llm_no_model(),
         href: drillLink(e.drill_down),
-        title: `Requests served by ${e.key}`,
+        title: e.key ? m.dash_llm_served_by({ model: e.key }) : m.dash_llm_served_no_model(),
         barColor: 'var(--accent)',
         ...listRow(e),
       })}
     />
     <BreakdownPanel
-      title="Top Users"
-      action="Manage"
+      title={m.dash_top_users()}
+      action={m.dash_manage()}
       actionHref="/users"
       {loading}
-      emptyMessage="No model requests in this period"
+      emptyMessage={m.dash_no_model_requests()}
       skeletonCount={5}
       items={userBreakdown}
       limit={5}
@@ -509,18 +519,18 @@
       getRow={(e) => ({
         label: e.key,
         href: drillLink(e.drill_down),
-        title: `Requests of ${e.key}`,
+        title: m.dash_llm_requests_of({ user: e.key }),
         barColor: tagMarkColor('violet'),
         ...listRow(e),
       })}
     />
     {#if !workspacePinned}
     <BreakdownPanel
-      title="Top Workspaces"
-      action="Manage"
+      title={m.dash_llm_top_workspaces()}
+      action={m.dash_manage()}
       actionHref="/workspaces"
       {loading}
-      emptyMessage="No model requests in this period"
+      emptyMessage={m.dash_no_model_requests()}
       skeletonCount={5}
       items={workspaceBreakdown}
       limit={5}
@@ -530,18 +540,18 @@
       getRow={(e) => ({
         label: e.key,
         href: e.workspace_id ? `/workspaces/${e.workspace_id}` : undefined,
-        title: `Open the workspace ${e.key}`,
+        title: m.dash_llm_open_workspace({ name: e.key }),
         barColor: tagMarkColor('indigo'),
         ...listRow(e),
       })}
     />
     {/if}
     <BreakdownPanel
-      title="Top Clients"
-      action="Registry"
+      title={m.dash_llm_top_clients()}
+      action={m.dash_llm_registry()}
       actionHref="/clients?tab=detection"
       {loading}
-      emptyMessage="No model requests in this period"
+      emptyMessage={m.dash_no_model_requests()}
       skeletonCount={5}
       items={appBreakdown}
       limit={5}
@@ -551,18 +561,18 @@
       getRow={(e) => ({
         label: appName(appRegistry, e.key) || e.key,
         href: drillLink(e.drill_down),
-        title: `Requests from ${appName(appRegistry, e.key) || e.key}`,
+        title: m.dash_llm_requests_from({ client: appName(appRegistry, e.key) || e.key }),
         barColor: tagMarkColor('teal'),
         ...listRow(e),
       })}
     />
     <BreakdownPanel
-      title="Top Servers"
-      subtitle="Requests that reached a server"
-      action="All servers"
+      title={m.dash_llm_top_servers()}
+      subtitle={m.dash_llm_top_servers_sub()}
+      action={m.dash_llm_all_servers()}
       actionHref="/dashboard/servers"
       {loading}
-      emptyMessage="No model requests in this period"
+      emptyMessage={m.dash_no_model_requests()}
       skeletonCount={5}
       items={serverBreakdown}
       limit={5}
@@ -573,25 +583,18 @@
         label: e.key,
         // The server's own dashboard, addressed by id like every server page.
         href: e.server_id ? `/dashboard/servers/${e.server_id}` : undefined,
-        title: `Open the dashboard of ${e.key}`,
+        title: m.dash_llm_open_server({ name: e.key }),
         barColor: tagMarkColor('orange'),
         ...listRow(e),
       })}
     />
 
-    <!-- Every failed request, by what became of it and by its cause. -->
-    <FailurePanel
-      shares={errorAnalytics?.failures ?? []}
-      {loading}
-      period={consoleScope.periodDays}
-      href={(d) => drillLink(d)}
-    />
     <BreakdownPanel
-      title="Causes of failed requests"
-      action="All failed"
+      title={m.dash_llm_causes()}
+      action={m.dash_llm_all_failed()}
       actionHref={errorAnalytics ? drillLink(errorAnalytics.drill_down) : undefined}
       {loading}
-      emptyMessage="No failed requests in this period"
+      emptyMessage={m.dash_llm_no_failed()}
       items={errorAnalytics?.by_category ?? []}
       limit={5}
       period={consoleScope.periodDays}
@@ -605,15 +608,22 @@
         barColor: errorCategoryColor(c.category),
       })}
     />
+    <!-- Every failed request, by what became of it and by its cause. -->
+    <FailurePanel
+      shares={errorAnalytics?.failures ?? []}
+      {loading}
+      period={consoleScope.periodDays}
+      href={(d) => drillLink(d)}
+    />
   </RankedLists>
 
   <!-- Response cache — shown only once an alias binds a cache preset. -->
   {#if cacheActive && cache}
-    <div class="mb-6">
+    <div class="mb-4">
       <BreakdownPanel
-        title="Response Cache"
+        title={m.dash_llm_cache()}
         subtitle={cacheSubtitle}
-        action="Configure"
+        action={m.dash_llm_configure()}
         actionHref="/settings?tab=cache"
         items={cache.aliases}
         period={consoleScope.periodDays}
@@ -628,10 +638,10 @@
               : a.savings.net_saved < 0
                 ? 'var(--error)'
                 : 'var(--success)',
-          sub: a.mode === 'observe' ? 'would save' : 'net saved',
+          sub: a.mode === 'observe' ? m.dash_llm_would_save() : m.dash_llm_net_saved(),
           meta: cacheRowMeta(a),
           href: drillLink(a.drill_down),
-          title: `View audit log for ${a.alias}`,
+          title: m.dash_llm_view_audit({ alias: a.alias }),
           mono: true,
           barColor: a.mode === 'observe' ? 'var(--text-tertiary)' : 'var(--success)',
         })}
@@ -641,13 +651,13 @@
             <span
               class="text-xs font-mono px-1.5 py-0.5 rounded-full border"
               style="color: var(--warning); border-color: var(--warning);"
-              title="Semantic matching fell back to exact for these requests. Raise the embedding timeout or check the embedding provider."
-            >{formatCount(cacheDegraded)} semantic degraded</span>
+              title={m.dash_llm_degraded_hint()}
+            >{m.dash_llm_degraded({ count: formatCount(cacheDegraded) })}</span>
           {/if}
           <span
             class="text-xs font-mono px-1.5 py-0.5 rounded-full border"
             style="color: {cacheNetColor}; border-color: {cacheNetColor};"
-          >{cache ? cacheMoney(cache.savings, (s) => s.net_saved) : formatCost(0, accountingCurrency())} net saved</span>
+          >{m.dash_llm_amount_net({ amount: cache ? cacheMoney(cache.savings, (s) => s.net_saved) : formatCost(0, accountingCurrency()) })}</span>
         {/snippet}
       </BreakdownPanel>
     </div>

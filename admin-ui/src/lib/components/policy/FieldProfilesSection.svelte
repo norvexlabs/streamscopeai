@@ -1,8 +1,11 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import type { components } from '#lib/generated/api-types.js';
   import { adminApi } from '#lib/api-client.js';
-  import { extractError, fetchAllPages } from '#lib/api-helpers.js';
+  import { extractError, fetchAllPages, restoredText } from '#lib/api-helpers.js';
+  import { formatDecimal, formatNumber } from '#lib/formatters.js';
   import FieldProfileEditModal from '#lib/components/FieldProfileEditModal.svelte';
   import Modal from '#lib/components/Modal.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
@@ -57,7 +60,7 @@
     try {
       const { data, error: err } = await adminApi.GET('/api/v1/admin/tool-field-profiles/discover', {});
       if (err) {
-        profilesError = extractError(err, 'Discovery failed');
+        profilesError = extractError(err, m.field_profile_discovery_failed());
         discoveredFields = [];
       } else if (data) {
         discoveredFields = data.fields;
@@ -102,7 +105,7 @@
   }
 
   function handleProfileSaved(_saved: FieldProfile) {
-    profileFlash(editingProfile?.id ? 'Profile updated.' : 'Profile created.');
+    profileFlash(editingProfile?.id ? m.field_profile_updated() : m.field_profile_created());
     void loadFieldProfiles();
     if (showDiscoveryPanel) void loadDiscoveredFields();
   }
@@ -113,12 +116,12 @@
       params: { path: { id: deletingProfile.id ?? '' } },
     });
     if (err) {
-      profilesError = extractError(err, 'Failed to delete profile');
+      profilesError = extractError(err, m.field_profile_delete_failed());
       deletingProfile = null;
       return;
     }
     deletingProfile = null;
-    profileFlash('Profile deleted.');
+    profileFlash(m.field_profile_deleted());
     await loadFieldProfiles();
   }
 
@@ -128,10 +131,10 @@
     profileResetRunning = false;
     profileResetModalOpen = false;
     if (err) {
-      profilesError = extractError(err, 'Reset failed');
+      profilesError = extractError(err, m.tool_rule_reset_failed());
       return;
     }
-    profileFlash(data?.message ?? 'Builtin profiles restored.');
+    profileFlash(restoredText(data) ?? m.field_profile_restored());
     await loadFieldProfiles();
   }
 
@@ -158,9 +161,7 @@
 </script>
 
 <p class="text-sm text-(--text-secondary)">
-  Field profiles attach a normaliser (shell / url / sql / path / patch / raw) to a
-  <code class="px-1 rounded-sm bg-(--bg-card) text-xs">(tool, field)</code> pair so risk rules match against the canonical
-  form. Built-in profiles ship for major coding agents and the most-used MCP servers; add custom entries for in-house tools.
+  <RichText text={m.field_profile_intro()} codeClass="px-1 rounded-sm bg-(--bg-card) text-xs" />
 </p>
 
 <FormError message={profilesError} />
@@ -169,21 +170,21 @@
 <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
   <div class="flex flex-wrap items-center gap-2">
     <div class="w-64">
-      <TextInput type="search" bind:value={profileFilterQ} placeholder="Search id / pattern / field…" aria-label="Search field profiles" />
+      <TextInput type="search" bind:value={profileFilterQ} placeholder={m.field_profile_search_placeholder()} aria-label={m.field_profile_search()} />
     </div>
     <div>
-      <SelectInput bind:value={profileFilterNorm} fluid={false} aria-label="Normaliser">
-        <option value="">All normalisers</option>
-        <option value="shell">shell</option>
+      <SelectInput bind:value={profileFilterNorm} fluid={false} aria-label={m.field_profile_normaliser()}>
+        <option value="">{m.field_profile_all_normalisers()}</option>
+        <option value="shell">{/* i18n-ok: the normaliser's own name */ 'shell'}</option>
         <option value="url">url</option>
-        <option value="sql">sql</option>
-        <option value="path">path</option>
-        <option value="patch">patch</option>
-        <option value="raw">raw</option>
+        <option value="sql">{/* i18n-ok: the normaliser's own name */ 'sql'}</option>
+        <option value="path">{/* i18n-ok: the normaliser's own name */ 'path'}</option>
+        <option value="patch">{/* i18n-ok: the normaliser's own name */ 'patch'}</option>
+        <option value="raw">{/* i18n-ok: the normaliser's own name */ 'raw'}</option>
       </SelectInput>
     </div>
     <div class="flex items-center gap-1 bg-(--bg-card) border border-(--border) rounded-lg p-0.5">
-      {#each [['all', 'All'], ['builtin', 'Built-in'], ['custom', 'Custom']] as [key, label]}
+      {#each [['all', m.common_all()], ['builtin', m.field_profile_filter_builtin()], ['custom', m.field_profile_filter_custom()]] as [key, label]}
         <button onclick={() => profileFilterSource = key as typeof profileFilterSource}
           class="px-3 py-1 text-xs rounded-sm {profileFilterSource === key ? 'bg-(--accent)/15 text-(--accent)' : 'text-(--text-secondary) hover:text-(--text-primary)'} transition-colors">
           {label}
@@ -195,15 +196,15 @@
     <button onclick={() => { showDiscoveryPanel = !showDiscoveryPanel; if (showDiscoveryPanel && discoveredFields.length === 0) void loadDiscoveredFields(); }}
       aria-expanded={showDiscoveryPanel}
       class="px-3 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors">
-      {showDiscoveryPanel ? 'Hide' : 'Discover from traffic'}
+      {showDiscoveryPanel ? m.field_profile_hide() : m.field_profile_discover()}
     </button>
     <button onclick={() => profileResetModalOpen = true}
       class="px-3 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors">
-      Reset built-ins
+      {m.field_profile_reset_button()}
     </button>
     <button onclick={() => openCreateProfile()}
       class="btn-primary px-3">
-      + New profile
+      {m.profile_new_button()}
     </button>
   </div>
 </div>
@@ -211,13 +212,13 @@
 {#if showDiscoveryPanel}
   <div class="border border-(--border) rounded-lg p-3 mb-4 bg-(--bg-card)">
     <div class="flex items-center justify-between mb-2">
-      <div class="text-xs uppercase tracking-wider text-(--text-secondary) font-medium">Recently-seen tool fields</div>
-      <button onclick={() => void loadDiscoveredFields()} class="text-xs text-(--accent) hover:underline">Refresh</button>
+      <div class="text-xs uppercase tracking-wider text-(--text-secondary) font-medium">{m.field_profile_seen_title()}</div>
+      <button onclick={() => void loadDiscoveredFields()} class="text-xs text-(--accent) hover:underline">{m.field_profile_refresh()}</button>
     </div>
     {#if discoveryLoading}
-      <div class="py-4 text-center text-xs text-(--text-secondary)">Scanning audit traces…</div>
+      <div class="py-4 text-center text-xs text-(--text-secondary)">{m.field_profile_scanning()}</div>
     {:else if discoveredFields.length === 0}
-      <div class="py-4 text-center text-xs text-(--text-secondary)">No tool fields seen in the recent audit window.</div>
+      <div class="py-4 text-center text-xs text-(--text-secondary)">{m.field_profile_none_seen()}</div>
     {:else}
       <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
         {#each discoveredFields as f}
@@ -228,14 +229,14 @@
                 <span class="ml-1 px-1.5 py-0.5 rounded-sm bg-(--tag-violet-bg) text-(--tag-violet-text)">mcp:{f.mcp_server}</span>
               {/if}
               {#if f.suggested_tool_id}
-                <span class="ml-1 px-1.5 py-0.5 rounded-sm bg-(--tag-teal-bg) text-(--tag-teal-text)" title="Suggested by {f.suggestion_source ?? 'classifier'} — confidence {f.suggestion_confidence ?? 0}">
+                <span class="ml-1 px-1.5 py-0.5 rounded-sm bg-(--tag-teal-bg) text-(--tag-teal-text)" title={m.field_profile_suggested_by({ source: f.suggestion_source ?? m.field_profile_classifier(), confidence: formatDecimal(f.suggestion_confidence ?? 0, 2) })}>
                   → {f.suggested_tool_id}
                 </span>
               {/if}
-              <div class="text-(--text-secondary)">seen in {f.occurrences} tool def{f.occurrences === 1 ? '' : 's'}</div>
+              <div class="text-(--text-secondary)">{f.occurrences === 1 ? m.field_profile_seen_one() : m.field_profile_seen_other({ count: formatNumber(f.occurrences) })}</div>
             </div>
             {#if f.already_covered}
-              <span class="text-(--success)">covered</span>
+              <span class="text-(--success)">{m.field_profile_covered()}</span>
             {:else}
               <button class="px-2 py-1 text-xs bg-(--accent)/15 text-(--accent) rounded-sm hover:bg-(--accent)/30"
                 onclick={() => openCreateProfile({
@@ -243,7 +244,7 @@
                   field: f.field,
                   suggested_tool_id: f.suggested_tool_id,
                   mcp_server: f.mcp_server,
-                })}>Register</button>
+                })}>{m.field_profile_register()}</button>
             {/if}
           </div>
         {/each}
@@ -255,7 +256,7 @@
 {#if profilesLoading && fieldProfiles.length === 0}
   <Skeleton variant="row" />
 {:else if filteredProfiles.length === 0}
-  <div class="text-center py-12 text-(--text-secondary)">No profiles match the current filters.</div>
+  <div class="text-center py-12 text-(--text-secondary)">{m.field_profile_none_match()}</div>
 {:else}
   <div class="space-y-2">
     {#each filteredProfiles as p}
@@ -266,38 +267,38 @@
               <span class="text-xs font-mono px-1.5 py-0.5 rounded-sm bg-(--tag-teal-bg) text-(--tag-teal-text)">{p.tool_id ?? '--'}</span>
               <span class="font-mono text-sm text-(--text-primary)">{p.tool_pattern}</span>
               <span class="text-(--text-secondary)">·</span>
-              <span class="font-mono text-xs text-(--text-secondary)">arg.{p.field}</span>
+              <span class="font-mono text-xs text-(--text-secondary)">{/* i18n-ok: as a rule writes it */ `arg.${p.field}`}</span>
               {#if p.wire_field && p.wire_field !== p.field}
-                <span class="text-[10px] font-mono text-(--text-secondary)">(wire: {p.wire_field})</span>
+                <span class="text-[10px] font-mono text-(--text-secondary)">{m.field_profile_wire_note({ field: p.wire_field })}</span>
               {/if}
               <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium uppercase text-(--text-secondary) bg-(--bg-elevated) border border-(--border)">{p.normalizer}</span>
               {#if p.mcp_server}
                 <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--tag-violet-text) bg-(--tag-violet-bg)">mcp:{p.mcp_server}</span>
               {:else if p.app_filter}
-                <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--tag-blue-text) bg-(--tag-blue-bg)">app:{p.app_filter}</span>
+                <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--tag-blue-text) bg-(--tag-blue-bg)">{m.tool_rule_app_chip({ filter: p.app_filter })}</span>
               {:else}
-                <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--text-secondary) bg-(--bg-elevated) border border-(--border)">generic</span>
+                <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--text-secondary) bg-(--bg-elevated) border border-(--border)">{m.field_profile_chip_generic()}</span>
               {/if}
               {#if p.is_builtin}
-                <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--tag-blue-text) bg-(--tag-blue-bg)">builtin</span>
+                <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--tag-blue-text) bg-(--tag-blue-bg)">{m.field_profile_chip_builtin()}</span>
               {:else}
-                <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--warning) bg-(--warning-bg) border border-(--warning-border)">custom</span>
+                <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium text-(--warning) bg-(--warning-bg) border border-(--warning-border)">{m.field_profile_chip_custom()}</span>
               {/if}
-              <span class="text-[10px] text-(--text-secondary)">priority {p.priority}</span>
+              <span class="text-[10px] text-(--text-secondary)">{m.field_profile_priority({ priority: p.priority ?? '' })}</span>
             </div>
             {#if p.description}
               <div class="text-[11px] text-(--text-secondary) mt-1 line-clamp-2">{p.description}</div>
             {/if}
             {#if p.source}
-              <div class="text-[10px] text-(--text-secondary) mt-0.5">source: {p.source}</div>
+              <div class="text-[10px] text-(--text-secondary) mt-0.5">{m.field_profile_source_note({ source: p.source })}</div>
             {/if}
           </div>
           <div class="flex items-center gap-1 shrink-0">
-            <button onclick={() => openEditProfile(p)} aria-label="Edit"
+            <button onclick={() => openEditProfile(p)} aria-label={m.common_edit()}
               class="p-1 rounded-sm hover:bg-(--bg-elevated) text-(--text-secondary) hover:text-(--accent) transition-colors">
               <Icon name="pencil" size="sm" tone="neutral" />
             </button>
-            <button onclick={() => deletingProfile = p} aria-label="Delete"
+            <button onclick={() => deletingProfile = p} aria-label={m.common_delete()}
               class="p-1 rounded-sm hover:bg-(--error-bg) text-(--text-secondary) hover:text-(--error) transition-colors">
               <Icon name="trash" size="sm" tone="error" />
             </button>
@@ -315,40 +316,40 @@
   onsaved={handleProfileSaved}
 />
 
-<Modal open={!!deletingProfile} title="Delete field profile" onclose={() => deletingProfile = null}>
+<Modal open={!!deletingProfile} title={m.field_profile_delete_title()} onclose={() => deletingProfile = null}>
   <div class="py-2 space-y-3 text-sm">
-    <p>Delete profile <strong>{deletingProfile?.tool_pattern}.{deletingProfile?.field}</strong>?</p>
+    <p>{m.field_profile_delete_ask()} <strong>{deletingProfile?.tool_pattern}.{deletingProfile?.field}</strong></p>
     {#if deletingProfile?.is_builtin}
-      <FormError severity="warning" message={'Built-in profile — deleting it marks it as removed so startup sync won\'t resurrect it. Restore via "Reset built-ins".'} />
+      <FormError severity="warning" message={m.field_profile_delete_builtin()} />
     {/if}
-    <p class="text-xs text-(--text-secondary)">Rules referencing <code>arg.{deletingProfile?.field}</code> on matching tools will fall back to raw (un-normalised) matching.</p>
+    <p class="text-xs text-(--text-secondary)"><RichText text={m.field_profile_delete_effect({ field: `\`arg.${deletingProfile?.field}\`` })} /></p>
   </div>
   {#snippet footer()}
     <div class="flex items-center justify-end gap-2">
       <button type="button" onclick={() => deletingProfile = null}
-        class="px-4 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors">Cancel</button>
+        class="px-4 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors">{m.common_cancel()}</button>
       <button type="button" onclick={confirmProfileDelete}
-        class="px-4 py-2 bg-(--error)/90 text-(--error-fg) text-sm rounded-lg hover:bg-(--error) transition-colors">Delete</button>
+        class="px-4 py-2 bg-(--error)/90 text-(--error-fg) text-sm rounded-lg hover:bg-(--error) transition-colors">{m.common_delete()}</button>
     </div>
   {/snippet}
 </Modal>
 
-<Modal open={profileResetModalOpen} title="Reset built-in profiles" onclose={() => profileResetModalOpen = false}>
+<Modal open={profileResetModalOpen} title={m.field_profile_reset_title()} onclose={() => profileResetModalOpen = false}>
   <div class="py-2 space-y-3 text-sm">
-    <p>Restore every built-in field profile from the shipped seeds and clear the deleted-built-ins list.</p>
+    <p>{m.field_profile_reset_body()}</p>
     <ul class="list-disc pl-5 text-(--text-secondary) space-y-1 text-xs">
-      <li>Custom profiles are preserved.</li>
-      <li>Edits to built-in profiles will be overwritten with the shipped version.</li>
-      <li>Built-in profiles you previously deleted will reappear.</li>
+      <li>{m.field_profile_reset_keeps()}</li>
+      <li>{m.field_profile_reset_overwrites()}</li>
+      <li>{m.field_profile_reset_returns()}</li>
     </ul>
   </div>
   {#snippet footer()}
     <div class="flex items-center justify-end gap-2">
       <button type="button" onclick={() => profileResetModalOpen = false}
-        class="px-4 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors">Cancel</button>
+        class="px-4 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors">{m.common_cancel()}</button>
       <button type="button" disabled={profileResetRunning} onclick={runProfileReset}
         class="btn-primary">
-        {profileResetRunning ? 'Restoring…' : 'Restore'}
+        {profileResetRunning ? m.field_profile_restoring() : m.field_profile_restore()}
       </button>
     </div>
   {/snippet}

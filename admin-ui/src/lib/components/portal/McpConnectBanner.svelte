@@ -19,7 +19,7 @@
 
 {#if servers.length > 0}
   <div data-testid="mcp-connect-banner" data-count={count}>
-    <Callout severity="warning" title={m.portal_mcp_banner_title({ count })}>
+    <Callout severity="warning" title={count === 1 ? m.portal_mcp_banner_title_one() : m.portal_mcp_banner_title_other({ count })}>
       {m.portal_mcp_banner_body({ names: servers.map((s) => s.name).join(', ') })}
       {#snippet action()}
         <a

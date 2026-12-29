@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { formatAge, formatAmount, formatDateTime, formatTimeAgo, formatCost, formatKeyLabel, formatPrice, formatShare, formatSpend, formatTimeSpan, formatCount,
+import { formatAge, formatAmount, formatBytes, formatDateTime, formatDecimal, formatDuration, formatNumber, formatPercent, formatUtcMonthDay, withUnit, formatTimeAgo, formatCost, formatKeyLabel, formatPrice, formatShare, formatSpend, formatTimeSpan, formatCount,
   formatRate, formatTokens } from '#lib/formatters.js';
 import { setAccountingCurrency } from '#lib/currency.svelte.js';
+import { overwriteGetLocale } from '#lib/paraglide/runtime.js';
 
 /**
  * The money formatters are the last step between a figure the gateway billed
@@ -11,9 +12,9 @@ import { setAccountingCurrency } from '#lib/currency.svelte.js';
  * indistinguishable from an unknown one — so the boundaries are asserted on
  * BOTH sides here rather than at a single happy value.
  *
- * Locale is left at the default (`en`) throughout: these assertions are about
- * the banding and the sign, not about `Intl` output, and pinning a locale-
- * formatted string would test the runtime's CLDR data instead of this module.
+ * Locale is left at the default (`en`) but in the last block, which holds what
+ * this module itself writes in French: the comma, the units, the symbol after
+ * the amount.
  */
 
 describe('formatCost', () => {
@@ -287,5 +288,65 @@ describe('formatDateTime', () => {
 		expect(formatDateTime(new Date(2026, 0, 2, 9, 5).toISOString(), now)).not.toContain('2026');
 		expect(formatDateTime(new Date(2025, 11, 31, 9, 5).toISOString(), now)).toContain('2025');
 		expect(formatDateTime(null, now)).toBe('--');
+	});
+});
+
+describe('units and counts in English', () => {
+	it('keep the figure and its unit together', () => {
+		expect([0, 320, 2400, 90_000].map(formatDuration)).toEqual(['0ms', '320ms', '2.4s', '1.5min']);
+		expect([256, 1229, 4.5 * 1024 ** 2, 1.1 * 1024 ** 3].map(formatBytes)).toEqual(['256B', '1.2KB', '4.5MB', '1.1GB']);
+		expect([formatPercent(12.5), formatPercent(40, 0), formatDecimal(0.25, 2), withUnit(5, 'h')]).toEqual(['12.5%', '40%', '0.25', '5h']);
+	});
+
+	it('state a count in full, whatever its size', () => {
+		expect([0, 999, 1_234_567].map(formatNumber)).toEqual(['0', '999', '1,234,567']);
+		expect([formatNumber(null), formatNumber(undefined)]).toEqual(['--', '--']);
+	});
+});
+
+describe('formatUtcMonthDay', () => {
+	it('names the UTC day of both ends of a period, whatever the time zone', () => {
+		expect(['2026-12-01T00:00:00.000Z', '2026-12-07T23:59:59.999Z'].map(formatUtcMonthDay)).toEqual(['Dec 1', 'Dec 7']);
+	});
+});
+
+describe('in French', () => {
+	beforeEach(() => {
+		setAccountingCurrency('EUR');
+		overwriteGetLocale(() => 'fr');
+	});
+	afterEach(() => overwriteGetLocale(() => 'en'));
+
+	it('a duration has a decimal comma and a no-break space before its unit', () => {
+		expect([0, 320, 2400, 90_000].map(formatDuration)).toEqual(['0\u00a0ms', '320\u00a0ms', '2,4\u00a0s', '1,5\u00a0min']);
+	});
+
+	it('a count is scaled by k, M and Md', () => {
+		expect([842, 12_400, 1_200_000, 1_200_000_000].map(formatTokens)).toEqual(['842', '12,4\u00a0k', '1,2\u00a0M', '1,2\u00a0Md']);
+		expect([42, 12_400, 3_500_000, 2_000_000_000].map(formatCount)).toEqual(['42', '12,4\u00a0k', '3,5\u00a0M', '2,0\u00a0Md']);
+		expect([23.535, 25_400].map(formatRate)).toEqual(['23,5', '25,4\u00a0k']);
+	});
+
+	it('a count in full is grouped by spaces, never by commas', () => {
+		// Which space is the runtime's to say (U+202F today).
+		expect(formatNumber(1_234_567)).toMatch(/^1\s234\s567$/);
+		expect(formatNumber(999)).toBe('999');
+		expect(formatNumber(null)).toBe('--');
+	});
+
+	it('a size is in octets', () => {
+		expect([256, 1229, 4.5 * 1024 ** 2, 1.1 * 1024 ** 3].map(formatBytes)).toEqual(['256\u00a0o', '1,2\u00a0Ko', '4,5\u00a0Mo', '1,1\u00a0Go']);
+	});
+
+	it('a share has a no-break space before its sign', () => {
+		expect([formatShare(1, 8), formatShare(1, 10_000), formatShare(0, 0)]).toEqual(['12,5\u00a0%', '<\u00a00,1\u00a0%', '--']);
+		expect(formatPercent(40, 0)).toBe('40\u00a0%');
+	});
+
+	it('money has its symbol after the amount', () => {
+		expect([formatCost(12.5), formatCost(12.5, 'USD'), formatCost(12.5, 'CHF')]).toEqual(['12,50\u00a0€', '12,50\u00a0$', '12,50\u00a0CHF']);
+		expect([formatCost(0), formatCost(0.001), formatCost(-3.47)]).toEqual(['0,00\u00a0€', '<\u00a00,01\u00a0€', '-3,47\u00a0€']);
+		expect([1200, 12_000, 1_200_000].map((n) => formatCost(n))).toEqual(['1,2\u00a0k€', '12\u00a0k€', '1,2\u00a0M€']);
+		expect([formatAmount(-12.5), formatPrice(0.006), formatPrice(0.15), formatPrice(2.5)]).toEqual(['-12,50\u00a0€', '0,0060\u00a0€', '0,150\u00a0€', '2,50\u00a0€']);
 	});
 });

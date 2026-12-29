@@ -5,6 +5,7 @@
    * the code server-side; every step submits through SvelteKit form
    * actions — no client-side state, no JS required.
    */
+  import RichText from '#lib/components/RichText.svelte';
   import ConsentShell from '#lib/components/portal/ConsentShell.svelte';
   import ConsentError from '#lib/components/portal/ConsentError.svelte';
   import { m } from '#lib/paraglide/messages.js';
@@ -23,8 +24,7 @@
         {m.portal_cli_device_approved_message()}
       </div>
       <p class="text-xs text-(--text-secondary) text-center">
-        {m.portal_cli_device_approved_footer_before()}
-        <code class="font-mono">ssai logout</code>{m.portal_cli_device_approved_footer_after()}
+        <RichText text={m.portal_cli_device_approved_footer()} />
       </p>
     </div>
   {:else if form?.decided === 'denied'}
@@ -50,7 +50,7 @@
       </div>
 
       <p class="text-xs text-(--text-secondary)">
-        {m.portal_cli_device_warning_before()} <code class="font-mono">ssai login</code> {m.portal_cli_device_warning_after()}
+        <RichText text={m.portal_cli_device_warning()} />
       </p>
 
       <form method="POST" action="?/approve">
@@ -81,8 +81,7 @@
       {/if}
       {#if data.slug}
         <p class="text-sm text-(--text-primary) leading-snug">
-          {m.portal_cli_device_enter_code_before()}
-          <code class="font-mono">ssai login --device</code>.
+          <RichText text={m.portal_cli_device_enter_code()} />
         </p>
         <form method="POST" action="?/preview" class="space-y-3">
           <input

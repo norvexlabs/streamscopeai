@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
+  import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
@@ -41,18 +43,18 @@
 
   /** Staan's markets, as its API lists them; '' sends none (Staan's default). */
   const STAAN_MARKETS: { value: StaanMarket; label: string }[] = [
-    { value: 'fr-fr', label: 'France (French)' },
-    { value: 'de-de', label: 'Germany (German)' },
-    { value: 'en-us', label: 'United States (English)' },
-    { value: 'en-gb', label: 'United Kingdom (English)' },
-    { value: 'en-fr', label: 'France (English)' },
-    { value: 'en-ca', label: 'Canada (English)' },
-    { value: 'en-au', label: 'Australia (English)' },
-    { value: 'en-in', label: 'India (English)' },
-    { value: 'en-ie', label: 'Ireland (English)' },
-    { value: 'en-nz', label: 'New Zealand (English)' },
-    { value: 'en-sg', label: 'Singapore (English)' },
-    { value: 'en-za', label: 'South Africa (English)' },
+    { value: 'fr-fr', label: m.mcp_web_market_fr_fr() },
+    { value: 'de-de', label: m.mcp_web_market_de_de() },
+    { value: 'en-us', label: m.mcp_web_market_en_us() },
+    { value: 'en-gb', label: m.mcp_web_market_en_gb() },
+    { value: 'en-fr', label: m.mcp_web_market_en_fr() },
+    { value: 'en-ca', label: m.mcp_web_market_en_ca() },
+    { value: 'en-au', label: m.mcp_web_market_en_au() },
+    { value: 'en-in', label: m.mcp_web_market_en_in() },
+    { value: 'en-ie', label: m.mcp_web_market_en_ie() },
+    { value: 'en-nz', label: m.mcp_web_market_en_nz() },
+    { value: 'en-sg', label: m.mcp_web_market_en_sg() },
+    { value: 'en-za', label: m.mcp_web_market_en_za() },
   ];
 
   // Form state — `backend`/`endpoint`/`market` are typed strings here
@@ -114,7 +116,7 @@
     loading = true;
     const { data, error: err } = await adminApi.GET('/api/v1/admin/settings/web');
     if (err) {
-      toast.error('Failed to load web settings', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
+      toast.error(m.mcp_web_load_failed(), { body: extractError(err), code: extractErrorCode(err) ?? undefined });
     } else if (data) {
       applySettings(data);
       hasCredential = data.has_credential;
@@ -136,11 +138,11 @@
     const { data, error: err } = await adminApi.PATCH('/api/v1/admin/settings/web', { body: { destination_lists: next } });
     savingAttachments = false;
     if (err) {
-      toast.error('Failed to save the destination lists', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
+      toast.error(m.mcp_web_lists_save_failed(), { body: extractError(err), code: extractErrorCode(err) ?? undefined });
       return;
     }
     if (data) attachments = data.destination_lists.map((d) => ({ list_id: d.list_id, mode: d.mode }));
-    toast.success('Web destination lists saved');
+    toast.success(m.mcp_web_lists_saved());
   }
 
   function buildBody(): components['schemas']['UpdateWebSettingsRequest'] {
@@ -178,7 +180,7 @@
     );
     saving = false;
     if (err) {
-      toast.error('Failed to save settings', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
+      toast.error(m.mcp_web_save_failed(), { body: extractError(err), code: extractErrorCode(err) ?? undefined });
       return;
     }
     if (data) {
@@ -187,7 +189,7 @@
       credentialDraft = '';
       rotateCredential = false;
     }
-    toast.success('Web-search settings saved');
+    toast.success(m.mcp_web_saved());
   }
 
   async function runTestSearch() {
@@ -202,7 +204,7 @@
     );
     testRunning = false;
     if (err) {
-      testError = extractError(err, 'Test search failed');
+      testError = extractError(err, m.mcp_web_test_failed());
       return;
     }
     if (data) {
@@ -226,15 +228,12 @@
   {:else}
     <!-- Backend selection -->
     <div class="card p-5">
-      <h3 class="text-sm font-semibold text-(--text-primary)">Search Backend</h3>
+      <h3 class="text-sm font-semibold text-(--text-primary)">{m.mcp_web_backend_title()}</h3>
       <p class="text-xs text-(--text-secondary) mb-3">
-        Pick a search provider for the built-in <code class="font-mono bg-(--bg-primary) px-1 py-0.5 rounded-sm text-xs">/mcp/web</code> tools.
-        SearXNG is your own instance and needs no key; Staan is a European search API that needs one. Page fetch
-        (<code class="font-mono bg-(--bg-primary) px-1 py-0.5 rounded-sm text-xs">web_fetch</code>) needs no provider and is served to every
-        workspace granted the web server — withhold that grant to keep a workspace off the web.
+        <RichText text={m.mcp_web_backend_help()} codeClass="font-mono bg-(--bg-primary) px-1 py-0.5 rounded-sm text-xs" />
       </p>
       <label class="block">
-        <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">Backend</span>
+        <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">{m.mcp_web_backend()}</span>
         <SelectInput
           bind:value={backend}
           class="mt-1"
@@ -245,35 +244,34 @@
             }
           }}
         >
-          <option value="">None — page fetch only</option>
-          <option value="searxng">SearXNG (self-hosted, free)</option>
-          <option value="staan">Staan (European search API, needs a key)</option>
+          <option value="">{m.mcp_web_backend_none()}</option>
+          <option value="searxng">{m.mcp_web_backend_searxng()}</option>
+          <option value="staan">{m.mcp_web_backend_staan()}</option>
         </SelectInput>
       </label>
 
       {#if backend === 'searxng'}
         <p class="text-xs text-(--text-secondary) mt-2">
-          A SearXNG instance with its JSON API on — set the endpoint below.
+          {m.mcp_web_searxng_help()}
         </p>
       {/if}
 
       {#if storedBackend === 'staan' && backend !== 'staan' && hasCredential}
         <p class="text-xs text-(--warning-text) mt-2">
-          Saving removes the stored Staan key: selecting Staan again will ask for it.
+          {m.mcp_web_staan_key_removed()}
         </p>
       {/if}
 
       {#if backend === 'staan'}
         <p class="text-xs text-(--text-secondary) mt-2">
-          Queries are sent to Staan's API with the key below; each search returns up to 10 results.
-          Choosing another backend and saving removes the key; selecting Staan again asks for it.
+          {m.mcp_web_staan_help()}
         </p>
         <label class="block mt-3">
-          <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">Market</span>
+          <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">{m.mcp_web_market()}</span>
           <SelectInput bind:value={market} class="mt-1">
-            <option value="">Staan's default — or the language a model asks for</option>
-            {#each STAAN_MARKETS as m (m.value)}
-              <option value={m.value}>{m.label} · {m.value}</option>
+            <option value="">{m.mcp_web_market_default()}</option>
+            {#each STAAN_MARKETS as option (option.value)}
+              <option value={option.value}>{option.label} · {option.value}</option>
             {/each}
           </SelectInput>
         </label>
@@ -282,7 +280,7 @@
       {#if backend === 'searxng'}
         <label class="block mt-3">
           <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">
-            Endpoint URL (required)
+            {m.mcp_web_endpoint_required()}
           </span>
           <input
             type="url"
@@ -298,25 +296,25 @@
     <!-- Credential -->
     {#if backend && backend !== 'searxng'}
       <div class="card p-5">
-        <h3 class="text-sm font-semibold text-(--text-primary)">Credential</h3>
+        <h3 class="text-sm font-semibold text-(--text-primary)">{m.mcp_web_credential()}</h3>
         <p class="text-xs text-(--text-secondary) mb-3">
-          Your Staan API key. Encrypted at rest with AES-256-GCM (HKDF-SHA256 from <code>ENCRYPTION_KEY</code>); never echoed back.
+          <RichText text={m.mcp_web_credential_help()} codeClass="" />
         </p>
         {#if hasCredential && !rotateCredential && !enteringStaan}
           <div class="flex items-center gap-3">
             <span class="inline-flex items-center gap-1.5 px-2.5 py-1 bg-(--success-bg) text-(--success-text) border border-(--success-border) rounded-md text-xs font-medium">
-              ✓ Credential configured
+              {m.mcp_web_credential_configured()}
             </span>
             <button
               type="button"
               onclick={() => { rotateCredential = true; credentialDraft = ''; }}
               class="px-3 py-1.5 text-xs font-medium text-(--accent) hover:underline"
-            >Replace key</button>
+            >{m.mcp_web_key_replace()}</button>
           </div>
         {:else}
           <label class="block">
             <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">
-              {hasCredential ? 'New key' : 'Key'}
+              {hasCredential ? m.mcp_web_key_new() : m.common_key()}
             </span>
             <input
               type="password"
@@ -331,7 +329,7 @@
               type="button"
               onclick={() => { rotateCredential = false; credentialDraft = ''; }}
               class="mt-2 px-3 py-1.5 text-xs font-medium text-(--text-secondary) hover:underline"
-            >Keep the stored key</button>
+            >{m.mcp_web_key_keep()}</button>
           {/if}
         {/if}
       </div>
@@ -339,42 +337,42 @@
 
     <!-- Result limits -->
     <div class="card p-5">
-      <h3 class="text-sm font-semibold text-(--text-primary) mb-3">Result Limits</h3>
+      <h3 class="text-sm font-semibold text-(--text-primary) mb-3">{m.mcp_web_limits_title()}</h3>
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         <NumberSetting
-          label="Default Max Results"
-          description="Hits returned when the caller doesn't specify (hard cap 50)"
+          label={m.mcp_web_max_results()}
+          description={m.mcp_web_max_results_help()}
           bind:value={maxResults}
           min={1}
           max={50}
         />
         <NumberSetting
-          label="Fetch Max Bytes"
-          description="Largest single response the built-in fetcher will read"
+          label={m.mcp_web_fetch_max_bytes()}
+          description={m.mcp_web_fetch_max_bytes_help()}
           bind:value={fetchMaxBytes}
           min={1024}
-          unit="bytes"
+          unit={m.mcp_unit_bytes()}
         />
         <NumberSetting
-          label="Fetch Max Content"
-          description="Most characters of a page one fetch hands the model; a cut page says so"
+          label={m.mcp_web_fetch_max_content()}
+          description={m.mcp_web_fetch_max_content_help()}
           bind:value={fetchMaxContentChars}
           min={1000}
-          unit="chars"
+          unit={m.mcp_unit_chars()}
         />
         <NumberSetting
-          label="Audit Provider Response Max"
-          description="Cap for `web_audit.provider_response`; oversized → Stripped marker"
-          help="Bounds what we keep on the audit row from each upstream search/fetch response. When a payload exceeds this, the audit stores a `Stripped` marker (size_bytes + reason: 'oversized') instead of the body — the search itself still completes, only the audit copy is truncated."
+          label={m.mcp_web_audit_max()}
+          description={m.mcp_web_audit_max_desc()}
+          help={m.mcp_web_audit_max_help()}
           bind:value={auditProviderResponseMaxKb}
           min={1}
-          unit="KB"
+          unit={m.mcp_unit_kb()}
         />
         <label class="block">
-          <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">Fetch Provider</span>
-          <span class="block text-xs text-(--text-secondary) mt-0.5 normal-case tracking-normal">Where `web_fetch` extracts content from</span>
+          <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">{m.mcp_web_fetch_provider()}</span>
+          <span class="block text-xs text-(--text-secondary) mt-0.5 normal-case tracking-normal">{m.mcp_web_fetch_provider_help()}</span>
           <SelectInput bind:value={fetchProvider} class="mt-1.5">
-            <option value="builtin">Built-in (page text, SSRF-guarded)</option>
+            <option value="builtin">{m.mcp_web_fetch_builtin()}</option>
           </SelectInput>
         </label>
       </div>
@@ -382,15 +380,14 @@
 
     <!-- Destination lists -->
     <div class="card p-5">
-      <h3 class="text-sm font-semibold text-(--text-primary)">Destination Lists</h3>
+      <h3 class="text-sm font-semibold text-(--text-primary)">{m.mcp_web_lists_title()}</h3>
       <p class="text-xs text-(--text-secondary) mb-3">
-        Applied to every URL the Web tool considers (search hits and fetch targets). With a list attached as allow, only
-        what an allowed list names passes; a blocked list always wins. Saved as soon as you change it.
+        {m.mcp_web_lists_help()}
       </p>
       <AttachmentsEditor
         {lists}
         value={attachments}
-        emptyText="Nothing attached: every public site passes."
+        emptyText={m.mcp_web_lists_empty()}
         disabled={savingAttachments}
         onchange={saveAttachments}
       />
@@ -398,39 +395,39 @@
 
     <!-- Substitution agent loop -->
     <div class="card p-5">
-      <h3 class="text-sm font-semibold text-(--text-primary)">Substitution Agent Loop</h3>
+      <h3 class="text-sm font-semibold text-(--text-primary)">{m.mcp_web_loop_title()}</h3>
       <p class="text-xs text-(--text-secondary) mb-3">
-        Caps for the gateway-managed substitution loop that intercepts client tool definitions and routes them through the built-in backend.
+        {m.mcp_web_loop_help()}
       </p>
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         <NumberSetting
-          label="Max Iterations"
-          description="Substitution rounds before forwarding the upstream's last response unmodified."
-          help="One round = one LLM turn whose tool_calls trigger backend dispatch + a follow-up LLM turn. After this many rounds the agent stops intercepting and the last upstream response is forwarded verbatim — the audit row carries a `substitution_iteration_cap_hit` badge so operators can spot loops."
+          label={m.mcp_web_max_iterations()}
+          description={m.mcp_web_max_iterations_desc()}
+          help={m.mcp_web_max_iterations_help()}
           bind:value={substitutionMaxIterations}
           min={1}
           max={20}
         />
         <NumberSetting
-          label="Max Parallel Dispatches"
-          description="Concurrent backend calls within a single round."
+          label={m.mcp_web_max_parallel()}
+          description={m.mcp_web_max_parallel_desc()}
           bind:value={substitutionMaxParallel}
           min={1}
           max={64}
         />
         <NumberSetting
-          label="Round Buffer Cap"
-          description="Total bytes of buffered SSE events per round."
+          label={m.mcp_web_round_buffer()}
+          description={m.mcp_web_round_buffer_desc()}
           bind:value={substitutionRoundMaxBytes}
           min={64 * 1024}
-          unit="bytes"
+          unit={m.mcp_unit_bytes()}
         />
         <NumberSetting
-          label="History Cap"
-          description="Cumulative DomainRequest body size across rounds."
+          label={m.mcp_web_history()}
+          description={m.mcp_web_history_desc()}
           bind:value={substitutionHistoryMaxBytes}
           min={64 * 1024}
-          unit="bytes"
+          unit={m.mcp_unit_bytes()}
         />
       </div>
     </div>
@@ -442,22 +439,22 @@
         disabled={saving}
         class="btn-primary"
       >
-        {saving ? 'Saving…' : 'Save Settings'}
+        {saving ? m.common_saving() : m.mcp_web_save()}
       </button>
     </div>
 
     <!-- Test panel -->
     <div class="card p-5">
-      <h3 class="text-sm font-semibold text-(--text-primary)">Test Search</h3>
+      <h3 class="text-sm font-semibold text-(--text-primary)">{m.mcp_web_test_title()}</h3>
       <p class="text-xs text-(--text-secondary) mb-3">
-        Dispatch one search through the configured backend. The audit row lands in <code class="font-mono bg-(--bg-primary) px-1 py-0.5 rounded-sm text-xs">web_audit</code> with <code>surface = "admin_test"</code>.
+        <RichText text={m.mcp_web_test_help()} codeClass="font-mono bg-(--bg-primary) px-1 py-0.5 rounded-sm text-xs" />
       </p>
       <div class="flex items-center gap-2">
         <input
           type="text"
           bind:value={testQuery}
-          placeholder="example query"
-          aria-label="Test search query"
+          placeholder={m.mcp_web_test_placeholder()}
+          aria-label={m.mcp_web_test_query()}
           disabled={testRunning || backend === ''}
           onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter') runTestSearch(); }}
           class="flex-1 min-w-0 px-2.5 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-sm text-(--text-primary) focus:outline-hidden focus:border-(--accent) transition-colors disabled:opacity-50"
@@ -466,11 +463,11 @@
           onclick={runTestSearch}
           disabled={testRunning || backend === '' || testQuery.trim().length === 0}
           class="btn-primary"
-        >{testRunning ? 'Searching…' : 'Run Test'}</button>
+        >{testRunning ? m.mcp_web_searching() : m.mcp_web_run_test()}</button>
       </div>
 
       {#if backend === ''}
-        <p class="text-xs text-(--text-secondary) mt-2">Pick a backend above to enable Test Search.</p>
+        <p class="text-xs text-(--text-secondary) mt-2">{m.mcp_web_test_pick_backend()}</p>
       {/if}
 
       <FormError message={testError} class="mt-3" />
@@ -478,11 +475,11 @@
       {#if testResult}
         <div class="mt-3">
           <div class="flex items-center gap-2 text-xs text-(--text-secondary) mb-2">
-            <span>Backend: <code class="font-mono text-(--text-primary)">{testResult.backend}</code></span>
+            <span>{m.mcp_web_result_backend()} <code class="font-mono text-(--text-primary)">{testResult.backend}</code></span>
             <span>·</span>
-            <span>Hits: <span class="text-(--text-primary)">{testResult.hits.length}</span></span>
+            <span>{m.mcp_web_result_hits()} <span class="text-(--text-primary)">{testResult.hits.length}</span></span>
             <span>·</span>
-            <span>Filtered: <span class="text-(--text-primary)">{testResult.total_filtered}</span></span>
+            <span>{m.mcp_web_result_filtered()} <span class="text-(--text-primary)">{testResult.total_filtered}</span></span>
             {#if testRequestId}
               <span>·</span>
               <span>request_id: <code class="font-mono text-(--text-primary)">…{testRequestId.slice(-8)}</code></span>
@@ -498,7 +495,7 @@
                 {/if}
               </li>
             {:else}
-              <li class="text-xs text-(--text-secondary)">No hits returned.</li>
+              <li class="text-xs text-(--text-secondary)">{m.mcp_web_no_hits()}</li>
             {/each}
           </ul>
         </div>

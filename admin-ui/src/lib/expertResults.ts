@@ -2,8 +2,10 @@
  * What the experts that give a score answered about finished sessions, as the
  * console words it.
  */
+import { m } from '#lib/paraglide/messages.js';
 import type { components } from '#lib/generated/api-types.js';
 import { scoreText, type ResultBadge } from './detectorResults.js';
+import { formatPercent } from './formatters.js';
 
 type Schemas = components['schemas'];
 export type SessionAnswer = Schemas['SessionAnswer'];
@@ -11,10 +13,10 @@ type AnswerStatus = Schemas['AnswerStatus'];
 
 /** What a list can be narrowed to, each with its words. `checked` is any answer. */
 export const RESULT_IS: Record<Schemas['ExpertResultIs'], string> = {
-	flagged: 'Problem found',
-	clean: 'Clean',
-	checked: 'Checked (problem or clean)',
-	not_checked: 'Could not check',
+	get flagged() { return m.detector_result_found(); },
+	get clean() { return m.detector_result_clean(); },
+	get checked() { return m.detector_result_checked(); },
+	get not_checked() { return m.detector_result_not_checked(); },
 };
 export const RESULT_FILTERS = Object.keys(RESULT_IS) as Schemas['ExpertResultIs'][];
 
@@ -32,7 +34,7 @@ export type ExpertFigures = {
 /** The share of what was read that is a problem; what could not be read says
  *  nothing of either. */
 export function flaggedShare(counts: { checked: number; flagged: number }): string {
-	return counts.checked === 0 ? '--' : `${Math.round((counts.flagged / counts.checked) * 100)}%`;
+	return counts.checked === 0 ? '--' : formatPercent((counts.flagged / counts.checked) * 100, 0);
 }
 
 /** The figures of an expert over every wording it had. A session read in part and
@@ -45,22 +47,22 @@ export function sessionFigures(wordings: readonly Schemas['WordingSummary'][]): 
 }
 
 export const STATUSES: Record<AnswerStatus, ResultBadge> = {
-	flagged: { label: 'Problem', color: 'amber', hint: 'An answer that is a problem reached its limit.' },
-	clean: { label: 'Clean', color: 'teal', hint: 'The session was read whole, and no problem reached its limit.' },
-	partly_read: { label: 'Partly read', color: 'neutral', hint: 'Nothing was found in the part that was read. The rest was not read.' },
-	not_judged: { label: 'Could not check', color: 'neutral', hint: 'There is no answer about this session.' },
-	waiting: { label: 'Waiting', color: 'neutral', hint: 'There is no answer yet. The expert asks again in the next cycles.' },
+	flagged: { get label() { return m.detector_result_problem(); }, color: 'amber', get hint() { return m.expert_result_problem_hint(); } },
+	clean: { get label() { return m.detector_result_clean(); }, color: 'teal', get hint() { return m.expert_result_clean_hint(); } },
+	partly_read: { get label() { return m.expert_result_partly_read(); }, color: 'neutral', get hint() { return m.expert_result_partly_read_hint(); } },
+	not_judged: { get label() { return m.detector_result_not_checked(); }, color: 'neutral', get hint() { return m.expert_result_not_judged_hint(); } },
+	waiting: { get label() { return m.expert_result_waiting(); }, color: 'neutral', get hint() { return m.expert_result_waiting_hint(); } },
 };
 
 const SESSION_CAUSES: Record<Schemas['AnswerCause'], string> = {
-	too_long: 'The session is too long for the model. Send less of it: lower the size in the expert.',
-	rejected: 'The decision model refused the request.',
-	no_answer: 'The decision model answered, but not this question.',
-	timeout: 'No answer came in time.',
-	unreadable: 'What came back is not the answer of a decision model.',
-	failed: 'The decision model failed on this session, or closed the connection.',
-	away: 'The decision model could not be asked.',
-	session: 'What is stored of the session cannot be read.',
+	get too_long() { return m.expert_cause_too_long(); },
+	get rejected() { return m.expert_cause_rejected(); },
+	get no_answer() { return m.expert_cause_no_answer(); },
+	get timeout() { return m.expert_cause_timeout(); },
+	get unreadable() { return m.expert_cause_unreadable(); },
+	get failed() { return m.expert_cause_failed(); },
+	get away() { return m.expert_cause_away(); },
+	get session() { return m.expert_cause_session(); },
 };
 
 /** What an answer says beside its status, as sentences. */
@@ -70,6 +72,6 @@ export function answerDetail(answer: Pick<SessionAnswer, 'cause' | 'answer' | 'p
 	if (answer.cause) parts.push(SESSION_CAUSES[answer.cause]);
 	const share = answer.share_read;
 	// Rounded down: 99.9 % is not "100 %".
-	if (share !== null && share < 1) parts.push(`${Math.floor(share * 100)}% of the session was read.`);
+	if (share !== null && share < 1) parts.push(m.expert_share_read({ share: Math.floor(share * 100) }));
 	return parts.join(' ');
 }

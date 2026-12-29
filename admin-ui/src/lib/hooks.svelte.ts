@@ -201,6 +201,7 @@ export class UrlFilters<K extends string = string> {
 	private defaults: Readonly<Partial<Record<K, string>>>;
 	private ready = $state(false);
 	private gone = false;
+	private leaving = new Set<string>();
 	// Debounce handle so a typing user doesn't trigger one `goto()` per
 	// keystroke (200 ms idle window — long enough to coalesce typing,
 	// short enough to feel instant when the user pauses).
@@ -287,6 +288,13 @@ export class UrlFilters<K extends string = string> {
 		this.values = next;
 	}
 
+	/** Takes parameters that are no filter (the one record a link opens) out of the
+	 *  URL, in the same write as the filters: two writes would undo each other. */
+	forget(...params: string[]) {
+		for (const p of params) this.leaving.add(p);
+		this.flushSoon();
+	}
+
 	/** Project the current values as a plain object — for passing into a fetch. */
 	snapshot(): Record<K, string> {
 		const out = {} as Record<K, string>;
@@ -304,6 +312,8 @@ export class UrlFilters<K extends string = string> {
 		const to = navigating.to;
 		if (to && (navigating.type !== 'goto' || to.url.pathname !== page.url.pathname)) return this.flushSoon();
 		const next = new URLSearchParams(page.url.search);
+		for (const p of this.leaving) next.delete(p);
+		this.leaving.clear();
 		const defaults = this.defaults as Record<string, string | undefined>;
 		for (const k of this.keys) {
 			const v = this.values[k];

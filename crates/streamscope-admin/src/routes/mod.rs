@@ -1926,9 +1926,20 @@ pub struct ActionImpact {
     /// Reset to seed: deleted builtins brought back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deleted_builtins_cleared: Option<usize>,
-    /// Profile reset: content items the profile holds again.
+    /// Profile reset: content items the profile holds again. MCP catalog reset:
+    /// the shipped entries written back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub items_restored: Option<i64>,
+    /// Analysis restart: the experts whose position moved; 0 when the profile
+    /// has nothing to restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub experts_restarted: Option<usize>,
+    /// Retry of failed deliveries: how many wait again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deliveries_retried: Option<u64>,
+    /// Refresh of the identity provider's keys: the signing keys it publishes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signing_keys: Option<usize>,
     /// Model or server delete: curated downstream routes left without a model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orphaned_routes: Option<u32>,
@@ -2038,7 +2049,7 @@ pub const MAX_MERGED_OFFSET: i64 = 10_000;
 pub fn check_merged_offset(offset: i64) -> Result<(), ApiError> {
     if offset > MAX_MERGED_OFFSET {
         return Err(ApiError::bad_request(format!(
-            "offset {offset} is past the deepest page this list answers ({MAX_MERGED_OFFSET}); narrow the window or the filters"
+            "this page is too far in the list (offset {offset}, at most {MAX_MERGED_OFFSET}): choose a shorter period or more filters"
         ))
         .code(ApiErrorCode::PageTooDeep));
     }
@@ -2158,7 +2169,7 @@ pub const FIGURE_SORT_MAX_DAYS: i64 = 31;
 pub fn check_figure_window(start: Option<DateTime<Utc>>, end: Option<DateTime<Utc>>) -> Result<(), ApiError> {
     let refused = || {
         ApiError::bad_request(format!(
-            "an order by figure needs a `start` within {FIGURE_SORT_MAX_DAYS} days of its `end`"
+            "to sort by latency, cost or tokens, choose a period of at most {FIGURE_SORT_MAX_DAYS} days"
         ))
         .code(ApiErrorCode::SortNeedsWindow)
     };
@@ -2296,7 +2307,7 @@ impl std::str::FromStr for BadgeFilter {
             }
         }
         if (filter.with.sandbox && filter.without.sandbox) || filter.with.codes.iter().any(|c| filter.without.codes.contains(c)) {
-            return Err("`badges`: the same badge is asked for and ruled out".to_owned());
+            return Err("`badges`: the same badge is both included and excluded".to_owned());
         }
         Ok(filter)
     }

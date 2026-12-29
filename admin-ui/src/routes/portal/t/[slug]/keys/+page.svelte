@@ -16,6 +16,7 @@
   import Icon from '#lib/components/Icon.svelte';
   import AccessNote from '#lib/components/portal/AccessNote.svelte';
   import Page from '#lib/components/page/Page.svelte';
+  import RichText from '#lib/components/RichText.svelte';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import Modal from '#lib/components/Modal.svelte';
   import CreateKeyForm from '#lib/components/CreateKeyForm.svelte';
@@ -202,7 +203,7 @@
 
 <Page title={m.portal_keys_title()}>
   {#snippet description()}
-    {m.portal_keys_desc_pre()}<code class="font-mono">/v1/*</code>{m.portal_keys_desc_mid()}<code class="font-mono">/mcp/&lt;slug&gt;</code>{m.portal_keys_desc_post()}
+    <RichText text={m.portal_keys_desc()} />
   {/snippet}
 <div>
 
@@ -267,7 +268,7 @@
                   {#if spendVsCap(key.daily_budget, key.daily_spent) || spendVsCap(key.monthly_budget, key.monthly_spent)}
                     <span class="block mt-0.5 text-[10px] text-(--text-secondary) tabular-nums">
                       {#if spendVsCap(key.daily_budget, key.daily_spent)}{m.portal_keys_spend_day()} {spendVsCap(key.daily_budget, key.daily_spent)}{/if}
-                      {#if spendVsCap(key.monthly_budget, key.monthly_spent)} · {m.portal_keys_spend_month()} {spendVsCap(key.monthly_budget, key.monthly_spent)}{/if}
+                      {#if spendVsCap(key.monthly_budget, key.monthly_spent)}{#if spendVsCap(key.daily_budget, key.daily_spent)}{' · '}{/if}{m.portal_keys_spend_month()} {spendVsCap(key.monthly_budget, key.monthly_spent)}{/if}
                     </span>
                   {/if}
                 {/if}

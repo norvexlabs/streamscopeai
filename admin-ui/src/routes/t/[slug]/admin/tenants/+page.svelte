@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import FormError from '#lib/components/forms/FormError.svelte';
   import Modal from '#lib/components/Modal.svelte';
   import Page from '#lib/components/page/Page.svelte';
@@ -20,6 +21,7 @@
 
   let tenants = $state<TenantResponse[]>([]);
   let loading = $state(true);
+  let loadError = $state('');
   let showCreate = $state(false);
   let newName = $state('');
   let newSlug = $state('');
@@ -36,6 +38,9 @@
     try {
       tenants = await fetchAllPages<TenantResponse>((offset, limit) =>
         adminApi.GET('/api/v1/admin/tenants', { params: { query: { offset, limit } } }));
+      loadError = '';
+    } catch (e: unknown) {
+      loadError = extractError(e, m.tenants_load_failed());
     } finally {
       loading = false;
     }
@@ -53,13 +58,13 @@
     // silently skipped the invite, leaving the tenant unreachable.
     const emailTrimmed = newAdminEmail.trim();
     if (!emailTrimmed) {
-      error = 'Admin email is required — needed to generate the tenant invite.';
+      error = m.tenants_email_required();
       creating = false;
       return;
     }
     const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (!emailPattern.test(emailTrimmed)) {
-      error = 'Admin email is invalid.';
+      error = m.tenants_email_invalid();
       creating = false;
       return;
     }
@@ -69,7 +74,7 @@
         body: { name: newName, slug: newSlug },
       });
       if (err || !tenant) {
-        error = extractError(err, 'Failed to create tenant');
+        error = extractError(err, m.tenants_create_failed());
         return;
       }
 
@@ -78,7 +83,7 @@
         body: { role: 'admin', email: emailTrimmed, expires_in_hours: 168 },
       });
       if (invErr || !inv) {
-        error = `Tenant created but invite failed: ${extractError(invErr, 'Unknown error')}`;
+        error = m.tenants_invite_failed({ reason: extractError(invErr, m.common_unknown_error()) });
         await loadTenants();
         return;
       }
@@ -99,27 +104,29 @@
   }
 </script>
 
-<Page title="Tenants">
+<Page title={m.nav_admin_tenants()}>
   {#snippet actions()}
     <button onclick={() => showCreate = true}
       class="btn-primary">
-      + Create Tenant
+      {m.tenants_create_plus()}
     </button>
   {/snippet}
 
   {#if loading}
     <Skeleton variant="row" count={4} />
+  {:else if loadError && tenants.length === 0}
+    <FormError message={loadError} />
   {:else if tenants.length === 0}
-    <EmptyState title="No tenants yet" body="Create a tenant to onboard an organization." />
+    <EmptyState title={m.tenants_empty()} body={m.tenants_empty_body()} />
   {:else}
     <div class="card overflow-hidden">
       <table class="w-full">
         <thead>
           <tr class="border-b border-(--border)">
-            <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">Name</th>
-            <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">Slug</th>
-            <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">Status</th>
-            <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">Created</th>
+            <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">{m.common_name()}</th>
+            <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">{m.tenants_slug()}</th>
+            <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">{m.common_status()}</th>
+            <th class="text-left px-4 py-3 text-xs font-medium text-(--text-secondary) uppercase">{m.common_created()}</th>
           </tr>
         </thead>
         <tbody>
@@ -140,7 +147,7 @@
               <td class="px-4 py-3 text-sm text-(--text-secondary) font-mono">{tenant.slug}</td>
               <td class="px-4 py-3">
                 <span class="px-2 py-0.5 rounded-sm text-xs font-medium {tenant.is_active ? 'bg-(--success-bg) text-(--success)' : 'bg-(--error-bg) text-(--error)'}">
-                  {tenant.is_active ? 'Active' : 'Suspended'}
+                  {tenant.is_active ? m.common_active() : m.tenants_suspended()}
                 </span>
               </td>
               <td class="px-4 py-3 text-sm text-(--text-secondary)">
@@ -156,51 +163,51 @@
 
 {#if createdInviteUrl}
   <div class="card border-(--success)/30 p-4 space-y-2">
-    <p class="text-sm font-medium text-(--success)">Tenant created! Share this invite link with the admin (shown once):</p>
+    <p class="text-sm font-medium text-(--success)">{m.tenants_created_share()}</p>
     <div class="flex items-center gap-2">
       <code class="flex-1 text-xs font-mono text-(--text-primary) bg-(--bg-primary) rounded-sm px-3 py-2 overflow-x-auto">
         {createdInviteUrl}
       </code>
       <CopyTextButton value={createdInviteUrl} />
       <button onclick={() => { createdInviteUrl = ''; }}
-        class="px-3 py-2 rounded-lg border border-(--border) text-(--text-secondary) text-xs">Dismiss</button>
+        class="px-3 py-2 rounded-lg border border-(--border) text-(--text-secondary) text-xs">{m.tenants_dismiss()}</button>
     </div>
   </div>
 {/if}
 
 {#if showCreate}
-  <Modal open={showCreate} title="Create Tenant" onclose={() => showCreate = false}>
+  <Modal open={showCreate} title={m.tenants_create_title()} onclose={() => showCreate = false}>
     <div class="space-y-4">
       <FormError message={error} />
       <div>
-        <label for="tenant-name" class="block text-sm font-medium text-(--text-secondary) mb-1.5">Name</label>
+        <label for="tenant-name" class="block text-sm font-medium text-(--text-secondary) mb-1.5">{m.common_name()}</label>
         <input id="tenant-name" type="text" bind:value={newName} oninput={autoSlug}
           class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border)
                  text-(--text-primary) text-sm
                  focus:outline-hidden focus:border-(--accent)" />
       </div>
       <div>
-        <label for="admin-email" class="block text-sm font-medium text-(--text-secondary) mb-1.5">Admin email <span class="text-(--error)">*</span></label>
+        <label for="admin-email" class="block text-sm font-medium text-(--text-secondary) mb-1.5">{m.tenants_admin_email()} <span class="text-(--error)">*</span></label>
         <input id="admin-email" type="email" required bind:value={newAdminEmail}
           class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border)
                  text-(--text-primary) text-sm
                  focus:outline-hidden focus:border-(--accent)" />
       </div>
       <div>
-        <label for="tenant-slug" class="block text-sm font-medium text-(--text-secondary) mb-1.5">Slug</label>
+        <label for="tenant-slug" class="block text-sm font-medium text-(--text-secondary) mb-1.5">{m.tenants_slug()}</label>
         <input id="tenant-slug" type="text" bind:value={newSlug}
           class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border)
                  text-(--text-primary) text-sm font-mono
                  focus:outline-hidden focus:border-(--accent)" />
-        <p class="text-xs text-(--text-secondary) mt-1">Lowercase letters, numbers, and hyphens. Used in URLs.</p>
+        <p class="text-xs text-(--text-secondary) mt-1">{m.tenants_slug_help()}</p>
       </div>
       <div class="flex justify-end gap-3 pt-2">
         <button onclick={() => showCreate = false}
           class="px-4 py-2 rounded-lg border border-(--border) text-(--text-secondary) text-sm
-                 hover:bg-(--bg-elevated) transition-colors">Cancel</button>
+                 hover:bg-(--bg-elevated) transition-colors">{m.common_cancel()}</button>
         <button onclick={createTenant} disabled={creating || !newName || !newSlug || !newAdminEmail.trim()}
           class="btn-primary">
-          {creating ? 'Creating…' : 'Create'}
+          {creating ? m.common_creating() : m.common_create()}
         </button>
       </div>
     </div>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { callLink, drillLink } from '#lib/drillLinks.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
@@ -89,14 +90,17 @@
   // ── Card derivations ────────────────────────────────────────────────────
   const metricCards = $derived([
     {
-      label: 'Requests',
-      period: `${consoleScope.periodDays}d`,
+      label: m.common_requests(),
+      period: m.period_days({ days: consoleScope.periodDays }),
       value: summary ? formatCount(summary.requests) : '--',
       subtitle: summary
-        ? `${formatCount(summary.searches)} search · ${formatCount(summary.fetches)} fetch`
+        ? m.dash_web_split({ searches: formatCount(summary.searches), fetches: formatCount(summary.fetches) })
         : undefined,
       subtitle2: summary && summary.unique_users > 0
-        ? `${formatCount(summary.unique_users)} ${summary.unique_users === 1 ? 'user' : 'users'} · ${formatCount(summary.unique_hosts)} ${summary.unique_hosts === 1 ? 'host' : 'hosts'}`
+        ? [
+              summary.unique_users === 1 ? m.dash_n_users_one() : m.dash_n_users_other({ count: formatCount(summary.unique_users) }),
+              summary.unique_hosts === 1 ? m.dash_web_hosts_one() : m.dash_web_hosts_other({ count: formatCount(summary.unique_hosts) }),
+            ].join(' · ')
         : undefined,
       icon: 'requests' as const,
       trendValue: summary?.requests,
@@ -114,21 +118,21 @@
       totalRequests: summary?.requests ?? 0,
       errorCount: summary?.errors ?? 0,
       slowCount: summary?.slow_count ?? 0,
-      slowLabel: 'slow (>10s)',
+      slowLabel: m.dash_web_slow(),
       periodDays: consoleScope.periodDays,
       previous: summary?.previous && { requests: summary.previous.calls, errors: summary.previous.errors },
     }),
     {
       // The value slot holds the figure; what it counts lives in the label.
-      label: 'Blocked',
-      period: `${consoleScope.periodDays}d`,
+      label: m.common_blocked(),
+      period: m.period_days({ days: consoleScope.periodDays }),
       value: summary ? formatCount(summary.blocked) : '--',
       subtitle: summary
-        ? `${formatCount(summary.domain_filter_denies)} URL rules · ${formatCount(summary.ssrf_blocks)} private IP`
+        ? m.dash_web_blocked_split({ rules: formatCount(summary.domain_filter_denies), private: formatCount(summary.ssrf_blocks) })
         : undefined,
       // The two named parts can overlap on one call and are not all of them:
       // schemes, rate limits and emptied result lists are blocked too.
-      subtitle2: summary && summary.blocked > 0 ? 'among other reasons' : undefined,
+      subtitle2: summary && summary.blocked > 0 ? m.dash_web_blocked_other() : undefined,
       icon: 'filtered' as const,
       valueColor: summary && summary.blocked > 0 ? 'var(--warning)' : 'var(--text-primary)',
       href: drillLink(summary?.blocked_drill_down),
@@ -139,12 +143,12 @@
 </script>
 
 <DashboardScaffold
-  title="Web"
-  subtitle="Where agents go on the web, what fails, and what is blocked"
+  title={m.browse_kind_web()}
+  subtitle={m.dash_web_subtitle()}
   {error}
 >
   <!-- ── 4 KPI tiles — the "model card on top" strip ─────────────────────── -->
-  <MetricGrid class="mb-6">
+  <MetricGrid class="mb-4">
     {#each metricCards as card}
       <MetricCard {...card} loading={loading && summary == null} />
     {/each}
@@ -152,8 +156,8 @@
 
   <RankedLists sortOptions={CALL_SORTS} {sortBy} onSort={sortLists}>
     <BreakdownPanel
-      title="Top Hosts"
-      subtitle="Pages fetched"
+      title={m.dash_web_top_hosts()}
+      subtitle={m.dash_web_top_hosts_sub()}
       {loading}
       items={topHosts?.items ?? []}
       period={consoleScope.periodDays}
@@ -162,7 +166,7 @@
       getRow={(x) => {
         const row = callRow(figures(x), sortBy);
         return {
-          label: x.key || '(blank)',
+          label: x.key || m.dash_web_blank(),
           mono: true,
           barColor: tagMarkColor(operationColor('fetch')),
           ...callLink(x, sortBy, x.key),
@@ -173,14 +177,14 @@
     >
       {#snippet emptySlot()}
         <EmptyState
-          title="No fetches in this window"
-          body="Nothing called the fetch tool during the selected period."
+          title={m.dash_web_no_fetch()}
+          body={m.dash_web_no_fetch_body()}
         />
       {/snippet}
     </BreakdownPanel>
     <BreakdownPanel
-      title="Top Queries"
-      subtitle="Searches made"
+      title={m.dash_web_top_queries()}
+      subtitle={m.dash_web_top_queries_sub()}
       {loading}
       items={topQueries?.items ?? []}
       period={consoleScope.periodDays}
@@ -189,25 +193,25 @@
       getRow={(x) => {
         const row = callRow(figures(x), sortBy);
         return {
-          label: `"${x.key}"`,
+          label: m.dash_web_quoted({ text: x.key }),
           mono: true,
           barColor: tagMarkColor(operationColor('search')),
           ...callLink(x, sortBy, x.key),
           value: row.value,
-          meta: [...row.meta, { text: x.avg_result_count != null ? `${x.avg_result_count.toFixed(0)} results on average` : '' }],
+          meta: [...row.meta, { text: x.avg_result_count != null ? m.dash_web_avg_results({ count: formatCount(Math.round(x.avg_result_count)) }) : '' }],
         };
       }}
     >
       {#snippet emptySlot()}
         <EmptyState
-          title="No searches in this window"
-          body="Nothing called the search tool during the selected period."
+          title={m.dash_web_no_search()}
+          body={m.dash_web_no_search_body()}
         />
       {/snippet}
     </BreakdownPanel>
     <BreakdownPanel
-      title="Top Users"
-      subtitle="Who searched and fetched"
+      title={m.dash_top_users()}
+      subtitle={m.dash_web_users_sub()}
       {loading}
       items={topUsers?.items ?? []}
       period={consoleScope.periodDays}
@@ -227,8 +231,8 @@
     >
       {#snippet emptySlot()}
         <EmptyState
-          title="No user-attributed web activity"
-          body="No web calls in this window carried a resolved user."
+          title={m.dash_web_no_user()}
+          body={m.dash_web_no_user_body()}
         />
       {/snippet}
     </BreakdownPanel>

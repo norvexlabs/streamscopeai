@@ -27,7 +27,7 @@ import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 DEFAULT_INDEX = "metrics-prometheus.collector-*,metricbeat-*"
-UPDATABLE = ("name", "tags", "schedule", "params")
+UPDATABLE = ("name", "tags", "schedule", "params", "alert_delay")
 ACTION_FIELDS = ("group", "id", "params", "frequency", "uuid", "alerts_filter", "use_alert_data_for_template")
 
 

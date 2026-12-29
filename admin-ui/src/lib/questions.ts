@@ -4,6 +4,8 @@
  * each value again.
  */
 import type { components } from '#lib/generated/api-types.js';
+import { formatDecimal } from '#lib/formatters.js';
+import { m } from '#lib/paraglide/messages.js';
 
 type Schemas = components['schemas'];
 type Answers = Schemas['Answers'];
@@ -11,9 +13,9 @@ export type AnswerType = Answers['type'];
 
 /** The three kinds of question, each with when to use it. */
 export const ANSWER_TYPES: readonly { value: AnswerType; label: string; help: (noun: string) => string }[] = [
-	{ value: 'noul', label: 'Yes / No', help: (noun) => `Several can be true: make one ${noun} for each.` },
-	{ value: 'choice', label: 'A list', help: () => 'Only one is true: billing, legal or medical.' },
-	{ value: 'score', label: 'A scale', help: () => 'From low to high: public, internal, secret.' },
+	{ value: 'noul', get label() { return m.question_type_yes_no(); }, help: (noun) => m.question_type_yes_no_help({ noun }) },
+	{ value: 'choice', get label() { return m.question_type_list(); }, help: () => m.question_type_list_help() },
+	{ value: 'score', get label() { return m.question_type_scale(); }, help: () => m.question_type_scale_help() },
 ];
 
 /** The fewest and the most answers of a type that lists them. */
@@ -79,7 +81,9 @@ export function typed(limit: number): number {
 export function isLimit(limit: number | undefined): limit is number {
 	return limit !== undefined && limit > 0 && limit <= 1;
 }
-export const LIMIT_RULE = 'A limit is over 0 and at most 1';
+export function limitRule(): string {
+	return m.question_limit_rule();
+}
 
 function rowOf(text: string, description: string, from: number | null | undefined): AnswerRow {
 	return { text, description, problem: from != null, from: from == null ? FIRST_FROM : typed(from) };
@@ -124,20 +128,20 @@ export function questionBody(form: QuestionForm): Schemas['QuestionBody'] {
 /** Why the question cannot be asked, or `null`. */
 export function questionProblem(form: QuestionForm): string | null {
 	const instructions = form.instructions.trim();
-	if (!instructions) return 'Write the question';
+	if (!instructions) return m.question_problem_empty();
 	const rows = form.answer === 'choice' ? form.options : form.answer === 'score' ? form.levels : [];
 	if (rows.length > 0) {
 		const texts = rows.map((r) => r.text.trim());
-		if (texts.includes('') || new Set(texts).size !== texts.length) return 'Each answer needs a text of its own';
+		if (texts.includes('') || new Set(texts).size !== texts.length) return m.question_problem_same();
 		const problems = rows.filter((r) => r.problem).length;
-		if (problems === 0) return 'Tick “Problem?” for at least one answer';
-		if (problems === rows.length) return 'Leave at least one answer that is not a problem';
+		if (problems === 0) return m.question_problem_none();
+		if (problems === rows.length) return m.question_problem_all();
 	}
 	const described = form.answer === 'choice' ? rows.map((r) => r.description.trim()) : [];
 	const chars = [instructions, ...rows.map((r) => r.text.trim()), ...described].reduce((sum, text) => sum + [...text].length, 0);
-	if (chars > MAX_CHARS) return 'Shorten the question: with its answers it is over 2,000 characters';
+	if (chars > MAX_CHARS) return m.question_problem_long();
 	const limits = form.answer === 'noul' ? [form.yesFrom] : rows.filter((r) => r.problem).map((r) => r.from);
-	return limits.every(isLimit) ? null : LIMIT_RULE;
+	return limits.every(isLimit) ? null : limitRule();
 }
 
 /** The answers that are a problem, each with its limit: "“legal” from 0.45 or
@@ -146,8 +150,9 @@ export function problemAnswers(question: Pick<Stored, 'answer'>): string {
 	const { answer } = question;
 	if (!answer) return '';
 	const of: [string, number | null | undefined][] =
-		answer.type === 'noul' ? [['yes', answer.problem_from]]
+		answer.type === 'noul' ? [[m.question_yes(), answer.problem_from]]
 		: answer.type === 'choice' ? answer.options.map((o) => [o.name, o.problem_from])
 		: answer.levels.map((l) => [l.text.split(':')[0], l.problem_from]);
-	return of.flatMap(([text, from]) => (from == null ? [] : [`“${text}” from ${from.toFixed(2)}`])).join(' or ');
+	const texts = of.flatMap(([text, from]) => (from == null ? [] : [m.question_answer_from({ answer: text, from: formatDecimal(from, 2) })]));
+	return texts.length === 0 ? '' : texts.reduce((first, next) => m.question_answers_or({ first, next }));
 }

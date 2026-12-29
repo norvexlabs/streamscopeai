@@ -168,7 +168,7 @@ pub fn evaluate(ctx: &AccessContext) -> Decision {
             } else {
                 Decision::Deny {
                     code: ApiErrorCode::ReadOnlyAccount,
-                    reason: "read-only account: mutating requests are not permitted",
+                    reason: "your account is read-only: it cannot change anything",
                 }
             }
         }

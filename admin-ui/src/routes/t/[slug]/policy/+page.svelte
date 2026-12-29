@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import TabbedPage from '#lib/components/page/TabbedPage.svelte';
   import { useTabState } from '#lib/hooks.svelte.js';
   import FieldProfilesSection from '#lib/components/policy/FieldProfilesSection.svelte';
@@ -10,11 +11,11 @@
 </script>
 
 <TabbedPage
-  title="Tool Policy"
-  subtitle="Tool-call rules and field-redaction profiles applied across LLM and MCP traffic. Per-workspace rule overrides live on each workspace."
+  title={m.tool_policy_title()}
+  subtitle={m.tool_policy_subtitle()}
   tabs={[
-    { id: 'profiles', label: 'Profiles' },
-    { id: 'field-profiles', label: 'Field Profiles' },
+    { id: 'profiles', label: m.common_profiles() },
+    { id: 'field-profiles', label: m.tool_policy_tab_fields() },
   ]}
   activeTab={policyTab.current}
   onTabChange={(t: PolicyTab) => (policyTab.current = t)}

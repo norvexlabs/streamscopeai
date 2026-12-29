@@ -207,7 +207,7 @@ pub async fn list_tool_field_profiles(
         None => None,
         Some(kind) => Some(
             serde_json::from_value::<Normalizer>(serde_json::Value::String(kind.to_string())).map_err(|_| {
-                ApiError::bad_request(format!("unknown normalizer `{kind}`"))
+                ApiError::bad_request(format!("there is no normalizer named `{kind}`"))
                     .code(ApiErrorCode::ToolFieldProfileNormalizerInvalid)
             })?,
         ),
@@ -320,7 +320,7 @@ pub async fn create_tool_field_profile(
         .unwrap_or_else(|| format!("TFP-{}", uuid::Uuid::new_v4()));
     if !is_valid_profile_id(&id) {
         return Err(ApiError::bad_request(format!(
-            "field profile id must be 1..={MAX_PROFILE_ID_LEN} chars of [A-Za-z0-9._-]"
+            "field profile id must be 1 to {MAX_PROFILE_ID_LEN} letters, digits, '.', '_' or '-'"
         ))
         .code(ApiErrorCode::ToolFieldProfileIdInvalid));
     }
@@ -1018,34 +1018,33 @@ fn map_validate(result: Result<(), FieldProfileValidationError>) -> Result<(), A
         }
         Err(FieldProfileValidationError::InvalidFieldChar { ch }) => Err(ApiError::bad_request(
             format!(
-                "field must be a plain identifier (got non-alphanumeric/underscore char {ch:?}); \
-                 do not include the rule-side `arg.` prefix"
+                "field must contain only letters, digits and '_', not {ch:?}. Write it without the \
+                 `arg.` prefix that rules use"
             ),
         )
         .code(ApiErrorCode::ToolFieldProfileInvalid)),
         Err(FieldProfileValidationError::EmptyToolId) => Err(ApiError::bad_request(
-            "tool_id must not be empty — pick a canonical concept id (e.g. `read_file`, `shell_exec`)",
+            "tool_id must not be empty: say what the tool does, for example `read_file` or `shell_exec`",
         )
         .code(ApiErrorCode::ToolFieldProfileInvalid)),
         Err(FieldProfileValidationError::InvalidToolIdChar { ch }) => Err(ApiError::bad_request(
             format!(
-                "tool_id must use only [A-Za-z0-9_] chars (got {ch:?}); use `_` instead of `.` or `-`"
+                "tool_id must contain only letters, digits and '_', not {ch:?}: use `_` in place of `.` or `-`"
             ),
         )
         .code(ApiErrorCode::ToolFieldProfileInvalid)),
         Err(FieldProfileValidationError::AppFilterMcpServerExclusive) => Err(ApiError::bad_request(
-            "app_filter and mcp_server are mutually exclusive — a profile is either app-scoped \
-             or mcp-server-scoped, never both",
+            "app_filter and mcp_server cannot be used together: a profile is for an app or for an \
+             MCP server",
         )
         .code(ApiErrorCode::ToolFieldProfileAppMcpExclusive)),
         Err(FieldProfileValidationError::ServerTypeScopeExclusive) => Err(ApiError::bad_request(
-            "server_type is mutually exclusive with app_filter and mcp_server — a profile is \
-             either server-type-scoped, mcp-server-scoped, app-scoped, or generic, never a \
-             combination",
+            "server_type cannot be used together with app_filter or mcp_server: keep only one of \
+             them",
         )
         .code(ApiErrorCode::ToolFieldProfileServerTypeExclusive)),
         Err(FieldProfileValidationError::EmptyScopeFilter { field }) => Err(ApiError::bad_request(
-            format!("{field} must not be empty or whitespace-only — use null to clear instead"),
+            format!("{field} must not be empty: use null to clear it"),
         )
         .code(ApiErrorCode::ToolFieldProfileInvalid)),
     }

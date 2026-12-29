@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   // Destination lists: named sets of network destinations that a consumer
   // attaches as allow or block — the developers' sandbox (Governance →
   // Portal & clients) and the built-in Web tool (Gateways → MCP → Web).
@@ -8,6 +9,7 @@
   import { toast } from '#lib/toast.svelte.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
   import { entriesFromText, useLabel } from '#lib/destinationAttachments.js';
+  import RichText from '#lib/components/RichText.svelte';
   import Page from '#lib/components/page/Page.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
@@ -38,12 +40,20 @@
     return l.used_by.filter((u) => u.consumer === 'preset').length;
   }
 
+  function deleteText(l: DestinationList): string {
+    const said = [l.seeded ? m.destinations_delete_seeded({ name: l.name }) : m.destinations_delete_own({ name: l.name })];
+    if (!l.seeded && l.handle) said.push(m.destinations_delete_handle({ handle: l.handle }));
+    const presets = presetUses(l);
+    if (presets > 0) said.push(presets === 1 ? m.destinations_delete_presets_one() : m.destinations_delete_presets_other({ count: presets }));
+    return said.join(' ');
+  }
+
   async function load() {
     loading = true;
     const { data, error } = await adminApi.GET('/api/v1/admin/destination-lists', { params: { query: { limit: 500 } } });
     loading = false;
     if (error) {
-      toast.error('Failed to load destination lists', { body: extractError(error), code: extractErrorCode(error) ?? undefined });
+      toast.error(m.destinations_load_failed(), { body: extractError(error), code: extractErrorCode(error) ?? undefined });
       return;
     }
     lists = data?.items ?? [];
@@ -85,7 +95,7 @@
     }
     form.markClean();
     editing = { open: false, id: null };
-    toast.success('Destination list saved');
+    toast.success(m.destinations_saved());
     await load();
   }
 
@@ -95,20 +105,20 @@
     if (!l) return;
     const { error } = await adminApi.DELETE('/api/v1/admin/destination-lists/{id}', { params: { path: { id: l.id } } });
     if (error) {
-      toast.error('Failed to delete the list', { body: extractError(error), code: extractErrorCode(error) ?? undefined });
+      toast.error(m.destinations_delete_failed(), { body: extractError(error), code: extractErrorCode(error) ?? undefined });
       return;
     }
-    toast.success(`Deleted ${l.name}`);
+    toast.success(m.destinations_deleted({ name: l.name }));
     await load();
   }
 
   async function reset(l: DestinationList) {
     const { error } = await adminApi.POST('/api/v1/admin/destination-lists/{id}/actions/reset', { params: { path: { id: l.id } } });
     if (error) {
-      toast.error('Failed to reset the list', { body: extractError(error), code: extractErrorCode(error) ?? undefined });
+      toast.error(m.destinations_reset_failed(), { body: extractError(error), code: extractErrorCode(error) ?? undefined });
       return;
     }
-    toast.success(`${l.name} restored from the seed`);
+    toast.success(m.destinations_restored({ name: l.name }));
     await load();
   }
 
@@ -116,10 +126,10 @@
     confirmResetAll = false;
     const { error } = await adminApi.POST('/api/v1/admin/destination-lists/actions/reset');
     if (error) {
-      toast.error('Failed to restore the seeded lists', { body: extractError(error), code: extractErrorCode(error) ?? undefined });
+      toast.error(m.destinations_restore_failed(), { body: extractError(error), code: extractErrorCode(error) ?? undefined });
       return;
     }
-    toast.success('Seeded lists restored');
+    toast.success(m.destinations_all_restored());
     await load();
   }
 
@@ -127,19 +137,19 @@
 </script>
 
 <Page
-  title="Destinations"
-  subtitle="Named sets of network destinations. The developers' sandbox and the Web tool each attach lists, as allow or block. Not the platform's egress list: a list never opens what the gateway itself may reach."
+  title={m.destinations_title()}
+  subtitle={m.destinations_subtitle()}
 >
   {#snippet actions()}
     <div class="flex items-center gap-2">
       <button
         onclick={() => (confirmResetAll = true)}
         class="px-3 py-1.5 text-xs border border-(--border) text-(--text-secondary) hover:text-(--text-primary) rounded-lg transition-colors"
-      >Restore seeded lists…</button>
+      >{m.destinations_restore_button()}</button>
       <button
         onclick={openCreate}
         class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors"
-      >+ Add list</button>
+      >{m.destinations_add()}</button>
     </div>
   {/snippet}
 
@@ -151,7 +161,7 @@
         {/each}
       </div>
     {:else if lists.length === 0}
-      <EmptyState title="No destination lists" body="Add a list, or restore the seeded ones." />
+      <EmptyState title={m.destinations_empty()} body={m.destinations_empty_body()} />
     {:else}
       <div class="divide-y divide-(--border)">
         {#each lists as l (l.id)}
@@ -160,14 +170,14 @@
               <div class="flex items-center gap-2">
                 <span class="text-sm font-medium text-(--text-primary) truncate">{l.name}</span>
                 {#if l.handle}
-                  <code class="text-[11px] font-mono text-(--text-tertiary)" title="The name network profiles use for this list">{l.handle}</code>
+                  <code class="text-[11px] font-mono text-(--text-tertiary)" title={m.destinations_handle_tip()}>{l.handle}</code>
                 {/if}
                 {#if l.seeded && l.is_builtin}
-                  <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--bg-primary) text-(--text-secondary) border border-(--border)">built-in</span>
+                  <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--bg-primary) text-(--text-secondary) border border-(--border)">{m.destinations_built_in()}</span>
                 {:else if l.seeded}
-                  <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--info-bg) text-(--info-text) border border-(--info-border)">edited</span>
+                  <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--info-bg) text-(--info-text) border border-(--info-border)">{m.destinations_edited()}</span>
                 {/if}
-                <span class="text-xs text-(--text-tertiary)">{l.entries.length} entr{l.entries.length === 1 ? 'y' : 'ies'}</span>
+                <span class="text-xs text-(--text-tertiary)">{l.entries.length === 1 ? m.destinations_entries_one() : m.destinations_entries_other({ count: l.entries.length })}</span>
                 {#each l.used_by as u, i (i)}
                   <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--bg-primary) text-(--text-secondary) border border-(--border)">{useLabel(u, profileNames)}</span>
                 {/each}
@@ -177,11 +187,11 @@
               {/if}
             </div>
             <div class="flex items-center gap-3 shrink-0">
-              <button onclick={() => openEdit(l)} class="text-xs text-(--accent) hover:underline">Edit</button>
+              <button onclick={() => openEdit(l)} class="text-xs text-(--accent) hover:underline">{m.common_edit()}</button>
               {#if l.seeded && !l.is_builtin}
-                <button onclick={() => reset(l)} class="text-xs text-(--text-secondary) hover:text-(--text-primary) hover:underline" title="Restore the seeded version">Reset</button>
+                <button onclick={() => reset(l)} class="text-xs text-(--text-secondary) hover:text-(--text-primary) hover:underline" title={m.destinations_reset_tip()}>{m.common_reset()}</button>
               {/if}
-              <button onclick={() => (confirmDelete = l)} class="text-xs text-(--error) hover:underline">Delete</button>
+              <button onclick={() => (confirmDelete = l)} class="text-xs text-(--error) hover:underline">{m.common_delete()}</button>
             </div>
           </div>
         {/each}
@@ -192,62 +202,49 @@
 
 <FormModal
   open={editing.open}
-  title={editing.id ? 'Edit destination list' : 'New destination list'}
+  title={editing.id ? m.destinations_edit_title() : m.destinations_new_title()}
   {form}
   {saving}
   error={formError}
-  saveLabel={editing.id ? 'Save changes' : 'Create list'}
+  saveLabel={editing.id ? m.common_save_changes() : m.destinations_create()}
   saveDisabled={draft.name.trim().length === 0}
-  saveDisabledHint="A list needs a name"
+  saveDisabledHint={m.destinations_name_hint()}
   onclose={closeEdit}
   onsave={save}
 >
   <div class="space-y-3">
-    <label class="block text-xs text-(--text-secondary)">Name
-      <TextInput bind:value={draft.name} oninput={form.markDirty} placeholder="Internal services" class="mt-1" />
+    <label class="block text-xs text-(--text-secondary)">{m.common_name()}
+      <TextInput bind:value={draft.name} oninput={form.markDirty} placeholder={m.destinations_name_example()} class="mt-1" />
     </label>
-    <label class="block text-xs text-(--text-secondary)">Description
+    <label class="block text-xs text-(--text-secondary)">{m.common_description()}
       <TextInput bind:value={draft.description} oninput={form.markDirty} class="mt-1" />
     </label>
     {#if editing.id}
-      <p class="text-xs text-(--text-secondary)">Handle <code class="font-mono text-(--text-primary)">{draft.handle || '—'}</code>
-        — the name network profiles use for this list. It never changes.</p>
+      <p class="text-xs text-(--text-secondary)">{m.destinations_handle()} <code class="font-mono text-(--text-primary)">{draft.handle || '—'}</code>
+        {m.destinations_handle_fixed()}</p>
     {:else}
-      <label class="block text-xs text-(--text-secondary)">Handle (optional)
+      <label class="block text-xs text-(--text-secondary)">{m.destinations_handle_optional()}
+        <!-- i18n-ok: an identifier -->
         <TextInput bind:value={draft.handle} oninput={form.markDirty} mono placeholder="internal-services" class="mt-1" />
-        <span class="block mt-1 text-(--text-tertiary)">The name developers' and preset network profiles use for this list:
-          lowercase letters, digits and <code class="font-mono">-</code>. Empty: made from the name. It never changes.</span>
+        <span class="block mt-1 text-(--text-tertiary)"><RichText text={m.destinations_handle_help()} /></span>
       </label>
     {/if}
-    <label class="block text-xs text-(--text-secondary)">Entries, one per line
-      <TextArea bind:value={draft.entries} oninput={form.markDirty} mono rows={10} class="mt-1"
-        placeholder={'git.corp.example:443,22\n*.corp.example\n10.20.0.0/16:5000'} />
+    <label class="block text-xs text-(--text-secondary)">{m.destinations_entries_label()}
+      <!-- i18n-ok: host names and addresses -->
+      <TextArea placeholder={'git.corp.example:443,22\n*.corp.example\n10.20.0.0/16:5000'}
+        bind:value={draft.entries} oninput={form.markDirty} mono rows={10} class="mt-1" />
     </label>
     <p class="text-xs text-(--text-tertiary)">
-      An entry is a host name, <code class="font-mono">*.suffix</code> (names under it, never the suffix itself), an IP
-      address, a CIDR prefix or <code class="font-mono">@internet</code> (every public address, nothing private), then
-      optionally <code class="font-mono">:</code> and ports (<code class="font-mono">443,8000-8100</code>; 443 when
-      absent). The cloud metadata address is never reachable. The Web tool does not take a list holding
-      <code class="font-mono">@internet</code>.
+      <RichText text={m.destinations_entries_help()} />
     </p>
   </div>
 </FormModal>
 
 <ConfirmDialog
   open={confirmDelete !== null}
-  title="Delete destination list"
-  message={confirmDelete
-    ? (confirmDelete.seeded
-        ? `Delete "${confirmDelete.name}"? It came from the seed, so it is hidden rather than destroyed; "Restore seeded lists" brings it back. It is detached everywhere.`
-        : `Delete "${confirmDelete.name}"? It is removed permanently and detached everywhere.` +
-          (confirmDelete.handle
-            ? ` A list created later with the handle "${confirmDelete.handle}" is the one developers' own network profiles naming it then reach.`
-            : '')) +
-      (presetUses(confirmDelete) > 0
-        ? ` ${presetUses(confirmDelete)} network preset${presetUses(confirmDelete) === 1 ? '' : 's'} name it, and no longer allow or block it.`
-        : '')
-    : ''}
-  confirmLabel="Delete"
+  title={m.destinations_delete_title()}
+  message={confirmDelete ? deleteText(confirmDelete) : ''}
+  confirmLabel={m.common_delete()}
   destructive
   onconfirm={performDelete}
   oncancel={() => (confirmDelete = null)}
@@ -255,9 +252,9 @@
 
 <ConfirmDialog
   open={confirmResetAll}
-  title="Restore seeded lists"
-  message="Every seeded list goes back to the seed's version, edited and deleted ones included. Lists you created are kept."
-  confirmLabel="Restore"
+  title={m.destinations_restore_title()}
+  message={m.destinations_restore_body()}
+  confirmLabel={m.destinations_restore()}
   onconfirm={resetAll}
   oncancel={() => (confirmResetAll = false)}
 />

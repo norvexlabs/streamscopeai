@@ -1,3 +1,4 @@
+import { m } from '#lib/paraglide/messages.js';
 import type { TagColor } from '#lib/components/TagBadge.svelte';
 
 /** How an expert's input or output type is shown: a chip colour, a short
@@ -5,16 +6,16 @@ import type { TagColor } from '#lib/components/TagBadge.svelte';
 export type ExpertTypeInfo = { color: TagColor; label: string; hint: string };
 
 const INPUT_TYPES: Record<string, ExpertTypeInfo> = {
-  session: { color: 'teal', label: 'one session', hint: 'Reads each conversation on its own, turn by turn.' },
+  session: { color: 'teal', get label() { return m.expert_input_session(); }, get hint() { return m.expert_input_session_hint(); } },
   session_cluster: {
     color: 'cyan',
-    label: 'related sessions',
-    hint: 'Reads clusters of sessions from the same key and app in overlapping time windows.',
+    get label() { return m.expert_input_cluster(); },
+    get hint() { return m.expert_input_cluster_hint(); },
   },
   session_question: {
     color: 'teal',
-    label: 'finished session',
-    hint: 'Asks a decision model one question about each finished session.',
+    get label() { return m.expert_input_finished(); },
+    get hint() { return m.expert_input_finished_hint(); },
   },
 };
 
@@ -25,11 +26,11 @@ const QUESTION_TYPES = ['session_question'];
 export const PROMPT_INPUT_TYPES: readonly string[] = Object.keys(INPUT_TYPES).filter((t) => !QUESTION_TYPES.includes(t));
 
 const OUTPUT_TYPES: Record<string, ExpertTypeInfo> = {
-  alert: { color: 'amber', label: 'alerts', hint: 'Flags a session minor or major for human review.' },
+  alert: { color: 'amber', get label() { return m.expert_output_alerts(); }, get hint() { return m.expert_output_alerts_hint(); } },
   session_label: {
     color: 'indigo',
-    label: 'session links',
-    hint: 'Links a child session to the session that started it.',
+    get label() { return m.expert_output_links(); },
+    get hint() { return m.expert_output_links_hint(); },
   },
 };
 

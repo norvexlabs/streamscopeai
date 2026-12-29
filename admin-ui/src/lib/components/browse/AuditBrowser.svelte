@@ -5,6 +5,7 @@
   // (console: user + workspaces; portal: Me/Team + a teammate in a team view),
   // and the period default. Every kind (LLM, MCP, A2A, web) lists as one card
   // per row, a link to that request's own page (`RequestView`).
+  import { beforeNavigate } from '$app/navigation';
   import { page } from '$app/state';
   import type { AuditLogRow, AuditKind } from '#lib/api-types.js';
   import type { AuditFilterQuery, AuditOptions, BrowsePlane } from '#lib/browse/planes.js';
@@ -19,6 +20,7 @@
   import { useRefreshView } from '#lib/loadView.svelte.js';
   import { setPortalWorkspace, setSelfScoped } from '#lib/selfScoped.js';
   import { searchTooShort, MIN_SEARCH_CHARS } from '#lib/browse/search.js';
+  import { CACHE_MODE_WORDS, CACHE_WORDS, filterChips, MEDIA_WORDS, type FilterChip } from '#lib/browse/filterChips.js';
   import { auditFilterFields, AUDIT_CACHE_FILTERS, AUDIT_CACHE_MODES, MODEL_KINDS } from '#lib/browse/auditFilters.js';
   import { activityOfRow, requestHref } from '#lib/deeplinks.js';
   import { pageHidden } from '#lib/portalPages.svelte.js';
@@ -29,6 +31,7 @@
   import Pagination from '#lib/components/Pagination.svelte';
   import AuditRowCard from '#lib/components/audit/AuditRowCard.svelte';
   import FilterBar from '#lib/components/filter/FilterBar.svelte';
+  import RequestPanel from '#lib/components/browse/RequestPanel.svelte';
   import FilterField from '#lib/components/filter/FilterField.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import AppFilter from '#lib/components/filter/AppFilter.svelte';
@@ -172,7 +175,14 @@
     loading = true;
     const gen = ++loadGen;
     try {
-      const { data, error: err } = await p.listAudit(query(), scope);
+      const q = query();
+      asked = {
+        // The window, the kind, the search and whose rows stand in the bar.
+        sent: { ...q, user_id: scope.user_id, jti: scope.jti, key_id: scope.key_id },
+        kind: filterKind,
+        surfaces: badgeSurfaces,
+      };
+      const { data, error: err } = await p.listAudit(q, scope);
       if (gen !== loadGen) return;
       if (err) {
         toast.error(extractError(err));
@@ -191,44 +201,6 @@
 
   function handleFilterKeydown(e: KeyboardEvent) {
     if (e.key === 'Enter') void applyFilters();
-  }
-
-  /** A cache filter value, as the bar names it. */
-  function cacheFilterLabel(value: (typeof AUDIT_CACHE_FILTERS)[number]): string {
-    switch (value) {
-      case 'not_hit': return m.browse_cache_not_hit();
-      case 'looked_up': return m.browse_cache_looked_up();
-    }
-  }
-
-  /** A cache mode, as the bar names it. */
-  function cacheModeLabel(value: (typeof AUDIT_CACHE_MODES)[number]): string {
-    switch (value) {
-      case 'exact': return m.browse_cache_mode_exact();
-      case 'semantic': return m.browse_cache_mode_semantic();
-      case 'observe': return m.browse_cache_mode_observe();
-    }
-  }
-
-  /** A media filter value a dashboard figure links, as the bar names it. */
-  function mediaFilterLabel(value: string): string {
-    const labels: Record<string, () => string> = {
-      embeddings: m.browse_media_embeddings,
-      image_generation: m.browse_media_image_generation,
-      image_edit: m.browse_media_image_edit,
-      image_variation: m.browse_media_image_variation,
-      image_input: m.browse_media_image_input,
-      image_output: m.browse_media_image_output,
-      audio_speech: m.browse_media_audio_speech,
-      audio_transcription: m.browse_media_audio_transcription,
-      audio_translation: m.browse_media_audio_translation,
-      audio_input: m.browse_media_audio_input,
-      video_generation: m.browse_media_video_generation,
-      video_input: m.browse_media_video_input,
-      document_input: m.browse_media_document_input,
-      unknown: m.browse_media_unknown,
-    };
-    return Object.hasOwn(labels, value) ? labels[value]() : value;
   }
 
   // The exact filters a dashboard's link sets, each shown from when it is
@@ -284,15 +256,43 @@
     pager.reset();
     void loadLogs();
   }
+
+  // What the rows shown were asked with, whatever stands in the fields now.
+  let asked = $state.raw<{ sent: Record<string, unknown>; kind: AuditKind; surfaces: readonly BadgeSurface[] }>({ sent: {}, kind: 'all', surfaces: [] });
+  const chips = $derived(filterChips(asked.sent, options, asked.kind, asked.surfaces));
+
+  /** What the bar itself holds, besides the kind and the period. */
+  const BAR = ['search', 'user_email', 'workspace_ids'] as const;
+
+  // A link followed from the panel leads elsewhere, or to this list narrowed.
+  beforeNavigate(() => {
+    shownId = null;
+  });
+
+  function dropFilter(chip: FilterChip) {
+    for (const key of chip.keys) filters.values[key] = '';
+    void applyFilters();
+  }
+
+  let shownId = $state<string | null>(null);
+  /** A plain click reads the request beside the list; any other click on the
+   *  link (a new tab, a new window) is the browser's. */
+  function readBeside(e: MouseEvent) {
+    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    const id = (e.target as Element).closest('a[data-cover]')?.closest<HTMLElement>('[data-request-id]')?.dataset.requestId;
+    if (!id) return;
+    e.preventDefault();
+    shownId = id;
+  }
 </script>
 
 <Page title={head.title} subtitle={head.subtitle}>
-  <!-- Kind → common filters → the selected kind's own filters → Clear. A
-       kind's own filters are hidden under `all`: narrow by kind first. -->
-  <FilterBar>
+  <!-- In the bar: the kind and what every kind has. In the box: the rest, then
+       the selected kind's own, hidden under `all`: narrow by kind first. -->
+  <FilterBar active={chips} onremove={dropFilter} onclear={clearFilters} dirty={BAR.some((k) => !!filters.values[k])}>
     <FilterField label={m.browse_filter_kind()} class="min-w-30">
       <SelectInput bind:value={filters.values.kind} onchange={changeKind}>
-        <option value="all">{m.browse_kind_all()}</option>
+        <option value="all">{m.browse_kind_every()}</option>
         <option value="llm">LLM</option>
         <option value="decision">{m.browse_kind_decision()}</option>
         <!-- Both together, set by a figure over every model call: listed while set. -->
@@ -306,11 +306,30 @@
     </FilterField>
     {#if !contentHidden}
       <FilterField label={m.browse_filter_search()} class="flex-1 min-w-40">
-        <TextInput bind:value={filters.values.search} onkeydown={handleFilterKeydown} placeholder={m.browse_search_placeholder()} />
+        <TextInput bind:value={filters.values.search} onkeydown={handleFilterKeydown} placeholder={m.browse_search_placeholder()} aria-label={m.browse_filter_search()} />
       </FilterField>
     {/if}
     <ScopeFilters {plane} {filters} {userFilter} onchange={applyFilters} onteam={changeTeam} />
     <div class="pb-px"><PeriodSelector selected={period.value} onchange={period.change} /></div>
+    {#snippet more()}
+    <FilterField label={m.browse_sort()} class="min-w-32.5">
+      <SelectInput
+        bind:value={filters.values.sort}
+        onchange={applyFilters}
+        disabled={sorts.length === 0 || searching || !sortWindow}
+        title={searching
+          ? m.browse_sort_with_search()
+          : sorts.length === 0
+            ? m.browse_sort_pick_kind()
+            : !sortWindow
+              ? m.browse_sort_needs_window({ days: FIGURE_SORT_MAX_DAYS })
+              : undefined}>
+        <option value="">{m.browse_sort_newest()}</option>
+        {#each sorts as sort (sort)}
+          <option value={sort}>{sortLabel[sort]()}</option>
+        {/each}
+      </SelectInput>
+    </FilterField>
     <AppFilter bind:value={filters.values.app_id} apps={options.apps} onapply={applyFilters} />
     <!-- One app, set by a dashboard's per-app link: shown only while set. -->
     {#if exactShown.includes('app')}
@@ -370,24 +389,6 @@
         </SelectInput>
       </FilterField>
     {/if}
-    <FilterField label={m.browse_sort()} class="min-w-32.5">
-      <SelectInput
-        bind:value={filters.values.sort}
-        onchange={applyFilters}
-        disabled={sorts.length === 0 || searching || !sortWindow}
-        title={searching
-          ? m.browse_sort_with_search()
-          : sorts.length === 0
-            ? m.browse_sort_pick_kind()
-            : !sortWindow
-              ? m.browse_sort_needs_window({ days: FIGURE_SORT_MAX_DAYS })
-              : undefined}>
-        <option value="">{m.browse_sort_newest()}</option>
-        {#each sorts as sort (sort)}
-          <option value={sort}>{sortLabel[sort]()}</option>
-        {/each}
-      </SelectInput>
-    </FilterField>
 
     {#if MODEL_KINDS.includes(filterKind)}
       <FilterField label={m.browse_filter_model()} class="min-w-30">
@@ -421,7 +422,7 @@
           <SelectInput bind:value={filters.values.cache} onchange={applyFilters} data-testid="filter-cache">
             <option value="">{m.browse_all()}</option>
             {#each AUDIT_CACHE_FILTERS as c (c)}
-              <option value={c}>{cacheFilterLabel(c)}</option>
+              <option value={c}>{CACHE_WORDS[c]()}</option>
             {/each}
           </SelectInput>
         </FilterField>
@@ -431,7 +432,7 @@
           <SelectInput bind:value={filters.values.cache_mode} onchange={applyFilters} data-testid="filter-cache-mode">
             <option value="">{m.browse_all()}</option>
             {#each AUDIT_CACHE_MODES as c (c)}
-              <option value={c}>{cacheModeLabel(c)}</option>
+              <option value={c}>{CACHE_MODE_WORDS[c]()}</option>
             {/each}
           </SelectInput>
         </FilterField>
@@ -448,6 +449,7 @@
         <SelectInput bind:value={filters.values.api_version} onchange={applyFilters}>
           <option value="">{m.browse_filter_protocol_all()}</option>
           <option value="chat_completions">Chat Completions</option>
+          <!-- i18n-ok: the protocol's name -->
           <option value="responses">Responses</option>
           <option value="anthropic_messages">Anthropic Messages</option>
           <option value="google_gemini">Google Gemini</option>
@@ -466,7 +468,7 @@
             <!-- A narrower value a dashboard figure links (an endpoint, a chat
                  request's media): listed while set, so the bar says it. -->
             {#if filters.values.media_type && !['_any', 'image', 'audio', 'embedding', 'video', 'document'].includes(filters.values.media_type)}
-              <option value={filters.values.media_type}>{mediaFilterLabel(filters.values.media_type)}</option>
+              <option value={filters.values.media_type}>{MEDIA_WORDS[filters.values.media_type]?.() ?? filters.values.media_type}</option>
             {/if}
           </SelectInput>
         </FilterField>
@@ -579,12 +581,7 @@
       {/if}
     {/if}
 
-    <button
-      onclick={clearFilters}
-      class="px-3 py-1.5 border border-(--border) rounded-lg text-(--text-secondary) text-sm hover:text-(--text-primary) transition-colors"
-    >
-      {m.browse_clear()}
-    </button>
+    {/snippet}
   </FilterBar>
   {#if shortSearch}
     <p class="-mt-3 text-xs text-(--warning)">{m.browse_search_too_short({ min: MIN_SEARCH_CHARS })}</p>
@@ -599,7 +596,8 @@
     </div>
   {:else}
     <!-- One card per row, every kind; the kind chip only when kinds mix. -->
-    <div class="card overflow-hidden">
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <div class="card overflow-hidden" onclickcapture={readBeside}>
       {#each logs as row (row.request_id)}
         <AuditRowCard
           {row}
@@ -627,3 +625,14 @@
     <Pagination state={pager} onchange={loadLogs} itemsShown={logs.length} />
   {/if}
 </Page>
+
+<RequestPanel
+  {plane}
+  bind:id={shownId}
+  ids={logs.map((r) => r.request_id)}
+  {options}
+  workspaceId={filters.values.workspace_id || undefined}
+  hrefOf={(id) => scopeHref(slug, page.url.pathname, requestHref(id, filters.values.workspace_id))}
+  exploreOf={activityHidden ? undefined : exploreHref}
+  onfilteruser={userFilter ? filterByUser : undefined}
+/>

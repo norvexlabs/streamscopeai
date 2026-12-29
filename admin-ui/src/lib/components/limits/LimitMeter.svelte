@@ -4,6 +4,7 @@
   // a limit with no cap shows only what was used. A `used` of null is use the
   // viewer may not see (other people's spend): the cap alone is shown.
   import Meter from '#lib/components/Meter.svelte';
+  import { formatPercent } from '#lib/formatters.js';
   import { m } from '#lib/paraglide/messages.js';
   import { meterRatio, meterTone } from '#lib/limits.js';
 
@@ -28,15 +29,15 @@
 
 <div class="space-y-1 min-w-0">
   <div class="flex items-baseline justify-between gap-2 text-xs">
-    <span class="text-(--text-secondary) truncate">
-      {label}{#if note}<span class="text-[10px]"> · {note}</span>{/if}
+    <span class="text-(--text-secondary) min-w-0">
+      {label}{#if note}<span class="text-[10px]">{' · '}{note}</span>{/if}
     </span>
-    <span class="font-mono text-(--text-primary) whitespace-nowrap">
+    <span class="tabular-nums text-(--text-primary) whitespace-nowrap">
       {#if used == null}
         {#if cap != null && cap > 0}{m.limits_cap_use_hidden({ cap: fmt(cap) })}{/if}
       {:else if cap != null && cap > 0}
         {m.limits_used_of({ used: fmt(used), cap: fmt(cap) })}
-        {#if ratio != null}<span class="text-(--text-secondary)"> · {Math.round(ratio * 100)}%</span>{/if}
+        {#if ratio != null}<span class="text-(--text-secondary)">{' · '}{formatPercent(Math.round(ratio * 100), 0)}</span>{/if}
       {:else}
         {fmt(used)} · {m.limits_state_unlimited()}
       {/if}

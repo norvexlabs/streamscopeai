@@ -200,17 +200,17 @@ pub(crate) fn choice_unsupported(message: &'static str) -> ApiError {
 /// client.
 fn start_choice_allowed(kind: ProfileKind, standalone: bool, content: &StartContent) -> Result<(), ApiError> {
     if kind.always_one_whole_profile() && !standalone {
-        return Err(choice_unsupported("a profile of this kind is Standalone: it cannot layer on the Default"));
+        return Err(choice_unsupported("a profile of this kind is always Standalone: it cannot be Layered on the Default"));
     }
     if kind == ProfileKind::ClientAccess && matches!(content, StartContent::Blank) {
-        return Err(choice_unsupported("a client-access profile starts from a copy of another or from the seed"));
+        return Err(choice_unsupported("a client-access profile cannot start empty: copy another profile, or start from the built-in one"));
     }
     Ok(())
 }
 
 fn only_layered_follows() -> ApiError {
     ApiError::bad_request(
-        "only a Layered tool profile can follow the Default — the Default and a Standalone profile run in their own mode",
+        "only a Layered tool profile can follow the mode of the Default: choose a mode for this profile",
     )
     .code(ApiErrorCode::SettingInvalid)
 }
@@ -873,7 +873,7 @@ pub async fn update_profile(
         let cleared = model.as_deref().is_none_or(|m| m.trim().is_empty());
         if is_default && cleared {
             return Err(ApiError::bad_request(
-                "the Default expert profile's model cannot be cleared — it is the base other profiles inherit",
+                "the Default expert profile must have a model, because other profiles use it: choose another model",
             )
             .code(ApiErrorCode::SettingInvalid));
         }

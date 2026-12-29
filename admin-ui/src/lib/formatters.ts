@@ -22,26 +22,70 @@ const LOCALE_TAGS: Record<string, string> = {
 };
 
 /** The Intl locale tag for the active UI locale. */
-function localeTag(): string {
+export function localeTag(): string {
   const loc = getLocale();
   return LOCALE_TAGS[loc] ?? loc;
 }
 
-/** Format milliseconds to human-readable duration: 320ms, 2.4s, 1.5min */
-export function formatDuration(ms: number | null | undefined): string {
-  if (ms === null || ms === undefined) return '--';
-  if (ms === 0) return '0ms';
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
-  return `${(ms / 60_000).toFixed(1)}min`;
+/** How a language writes a scaled figure: the decimal mark, what stands
+ *  between a figure and its unit, and the short names of the scales. */
+interface NumberStyle {
+  decimal: string;
+  gap: string;
+  thousand: string;
+  million: string;
+  billion: string;
+  byte: string;
+  /** The currency symbol follows the amount: `12,50 €`. */
+  symbolAfter: boolean;
 }
 
-/** Format token count: 842, 12.4K, 1.2M */
+const ENGLISH: NumberStyle = { decimal: '.', gap: '', thousand: 'K', million: 'M', billion: 'B', byte: 'B', symbolAfter: false };
+const NUMBER_STYLES: Record<string, NumberStyle> = {
+  en: ENGLISH,
+  fr: { decimal: ',', gap: '\u00a0', thousand: 'k', million: 'M', billion: 'Md', byte: 'o', symbolAfter: true },
+};
+
+function numberStyle(): NumberStyle {
+  return NUMBER_STYLES[getLocale()] ?? ENGLISH;
+}
+
+/** A number written with `.` as its decimal mark, with the language's own. */
+export function localMark(figure: string): string {
+  return figure.replace('.', numberStyle().decimal);
+}
+
+/** A figure with a fixed count of decimals: 2.40 (en), 2,40 (fr). */
+export function formatDecimal(n: number, digits: number): string {
+  return localMark(n.toFixed(digits));
+}
+
+/** A formatted figure and its unit: 5s (en), 5 s with a no-break space (fr). */
+export function withUnit(figure: string | number, unit: string): string {
+  return `${figure}${numberStyle().gap}${unit}`;
+}
+
+/** A percentage already worked out: 12.5% (en), 12,5 % (fr). */
+export function formatPercent(pct: number, digits = 1): string {
+  return withUnit(formatDecimal(pct, digits), '%');
+}
+
+/** Format milliseconds to human-readable duration: 320ms, 2.4s, 1.5min (en);
+ *  320 ms, 2,4 s, 1,5 min (fr) */
+export function formatDuration(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return '--';
+  if (ms === 0) return withUnit(0, 'ms');
+  if (ms < 1000) return withUnit(Math.round(ms), 'ms');
+  if (ms < 60_000) return withUnit(formatDecimal(ms / 1000, 1), 's');
+  return withUnit(formatDecimal(ms / 60_000, 1), 'min');
+}
+
+/** Format token count: 842, 12.4K, 1.2M (en); 12,4 k, 1,2 M, 1,2 Md (fr) */
 export function formatTokens(n: number | null | undefined): string {
   if (n === null || n === undefined) return '--';
-  if (n >= 999_950_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  if (n >= 999_950_000) return withUnit(formatDecimal(n / 1_000_000_000, 1), numberStyle().billion);
+  if (n >= 1_000_000) return withUnit(formatDecimal(n / 1_000_000, 1), numberStyle().million);
+  if (n >= 1_000) return withUnit(formatDecimal(n / 1_000, 1), numberStyle().thousand);
   return n.toLocaleString(localeTag());
 }
 
@@ -85,9 +129,13 @@ function currencySymbol(code: string | null | undefined): string {
   return symbol;
 }
 
-/** Join a symbol to an already-formatted magnitude. An alphabetic symbol is a
- *  bare code (`CHF 12.50`); a glyph sits flush against the digits (`$12.50`). */
-function withSymbol(symbol: string, magnitude: string): string {
+/** Join a symbol to a magnitude, written with `.` as its decimal mark, and to
+ *  the `scale` it is abbreviated by. In English an alphabetic symbol is a bare
+ *  code (`CHF 12.50`) and a glyph sits flush against the digits (`$12.50`,
+ *  `$1.2K`); in French the symbol follows (`12,50 $`, `1,2 k$`). */
+function withSymbol(symbol: string, figure: string, scale = ''): string {
+  if (numberStyle().symbolAfter) return withUnit(localMark(figure), scale + symbol);
+  const magnitude = localMark(figure) + scale;
   return /^[A-Za-z]{2,}$/.test(symbol) ? `${symbol} ${magnitude}` : `${symbol}${magnitude}`;
 }
 
@@ -107,12 +155,12 @@ export function formatCost(cost: number | null | undefined, currency?: string | 
   if (cost === 0) return withSymbol(s, '0.00');
   const sign = cost < 0 ? '-' : '';
   const n = Math.abs(cost);
-  if (n < 0.01) return `${sign}<${withSymbol(s, '0.01')}`;
+  if (n < 0.01) return `${sign}<${numberStyle().gap}${withSymbol(s, '0.01')}`;
   // 999.995 rounds to 1000.00, which belongs to the next band.
   if (n < 999.995) return sign + withSymbol(s, n.toFixed(2));
-  if (n < 10_000) return sign + withSymbol(s, (n / 1_000).toFixed(1) + 'K');
-  if (n < 999_500) return sign + withSymbol(s, (n / 1_000).toFixed(0) + 'K');
-  return sign + withSymbol(s, (n / 1_000_000).toFixed(1) + 'M');
+  if (n < 10_000) return sign + withSymbol(s, (n / 1_000).toFixed(1), numberStyle().thousand);
+  if (n < 999_500) return sign + withSymbol(s, (n / 1_000).toFixed(0), numberStyle().thousand);
+  return sign + withSymbol(s, (n / 1_000_000).toFixed(1), numberStyle().million);
 }
 
 /** Format an exact monetary amount — always two decimals, never abbreviated
@@ -159,13 +207,14 @@ export function formatSpendList(spend: readonly Spend[] | null | undefined): str
   return m.spend_mixed_short();
 }
 
-/** Format byte count: 256B, 1.2KB, 4.5MB, 1.1GB */
+/** Format byte count: 256B, 1.2KB, 4.5MB, 1.1GB (en); 256 o, 1,2 Ko (fr) */
 export function formatBytes(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined) return '--';
-  if (bytes < 1024) return `${bytes}B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)}GB`;
+  const { byte } = numberStyle();
+  if (bytes < 1024) return withUnit(bytes, byte);
+  if (bytes < 1024 * 1024) return withUnit(formatDecimal(bytes / 1024, 1), `K${byte}`);
+  if (bytes < 1024 * 1024 * 1024) return withUnit(formatDecimal(bytes / (1024 * 1024), 1), `M${byte}`);
+  return withUnit(formatDecimal(bytes / (1024 * 1024 * 1024), 1), `G${byte}`);
 }
 
 /** How a key is named wherever it is listed: its name, else its prefix
@@ -177,9 +226,15 @@ export function formatKeyLabel(name: string | null | undefined, prefix: string |
 /** Format a count with auto-scaling: 42, 1.2K, 3.5M */
 export function formatCount(n: number | null | undefined): string {
   if (n === null || n === undefined) return '--';
-  if (n >= 999_950_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 10_000) return `${(n / 1_000).toFixed(1)}K`;
+  if (n >= 999_950_000) return withUnit(formatDecimal(n / 1_000_000_000, 1), numberStyle().billion);
+  if (n >= 1_000_000) return withUnit(formatDecimal(n / 1_000_000, 1), numberStyle().million);
+  if (n >= 10_000) return withUnit(formatDecimal(n / 1_000, 1), numberStyle().thousand);
+  return n.toLocaleString(localeTag());
+}
+
+/** A count in full, with the separators of the interface's language: 1,234,567. */
+export function formatNumber(n: number | null | undefined): string {
+  if (n === null || n === undefined) return '--';
   return n.toLocaleString(localeTag());
 }
 
@@ -195,8 +250,8 @@ export function formatRate(n: number | null | undefined): string {
 export function formatShare(part: number, total: number): string {
   if (!(total > 0)) return '--';
   const pct = (part / total) * 100;
-  if (pct > 0 && pct < 0.1) return '<0.1%';
-  return `${pct.toFixed(1)}%`;
+  if (pct > 0 && pct < 0.1) return `<${numberStyle().gap}${formatPercent(0.1)}`;
+  return formatPercent(pct);
 }
 
 /** A timestamp's signed distance from now (negative = past) as one rounded
@@ -266,6 +321,11 @@ export function formatUtcWeekday(dateStr: string): string {
   return new Date(dateStr).toLocaleDateString(localeTag(), { weekday: 'short', timeZone: 'UTC' });
 }
 
+/** The UTC day of an instant, without its year: "Nov 9" (en), "9 nov." (fr). */
+export function formatUtcMonthDay(dateStr: string): string {
+  return new Date(dateStr).toLocaleDateString(localeTag(), { month: 'short', day: 'numeric', timeZone: 'UTC' });
+}
+
 /** A day bucket that starts at 00:00 UTC, as "Mon, Nov 9" in the UI locale. */
 export function formatUtcDay(dateStr: string): string {
   return new Date(dateStr).toLocaleDateString(localeTag(), {
@@ -327,20 +387,20 @@ export function formatPrice(price: number | null | undefined, currency?: string 
   return withSymbol(s, price.toFixed(2));
 }
 
-/** Human-readable labels for finish_reason values */
-const FINISH_REASON_LABELS: Record<string, string> = {
-  stop: 'Completed',
-  length: 'Truncated',
-  tool_calls: 'Tool Call',
-  content_filter: 'Filtered',
-  error: 'Error',
-  paused: 'Paused',
-};
+/** Human-readable labels for finish_reason values, as the filter names them. */
+const FINISH_REASON_LABELS = new Map<string, () => string>([
+  ['stop', m.browse_finish_stop],
+  ['length', m.browse_finish_length],
+  ['tool_calls', m.browse_finish_tool_calls],
+  ['content_filter', m.browse_finish_content_filter],
+  ['error', m.browse_finish_error],
+  ['paused', m.browse_finish_paused],
+]);
 
 /** Map raw finish_reason to human-readable display label */
 export function formatFinishReason(reason: string | null | undefined): string {
   if (!reason) return '--';
-  return FINISH_REASON_LABELS[reason] || reason;
+  return FINISH_REASON_LABELS.get(reason)?.() ?? reason;
 }
 
 /** CSS color for finish_reason status indicators */
@@ -372,10 +432,21 @@ export function appName(registry: { get(key: string): { name?: string } | undefi
   return registry.get(id)?.name || id;
 }
 
+const TASK_STATE_LABELS = new Map<string, () => string>([
+  ['TASK_STATE_SUBMITTED', m.task_state_submitted],
+  ['TASK_STATE_WORKING', m.task_state_working],
+  ['TASK_STATE_COMPLETED', m.task_state_completed],
+  ['TASK_STATE_FAILED', m.task_state_failed],
+  ['TASK_STATE_CANCELED', m.task_state_canceled],
+  ['TASK_STATE_REJECTED', m.task_state_rejected],
+  ['TASK_STATE_INPUT_REQUIRED', m.task_state_input_required],
+  ['TASK_STATE_AUTH_REQUIRED', m.task_state_auth_required],
+]);
+
 /** A2A task state (`TASK_STATE_INPUT_REQUIRED`) → display form
- * (`input required`). Unrecognized values pass through unchanged so a
+ * (`input required`). An unrecognized value keeps its own words, so a
  * newer protocol state is still shown rather than blanked. */
 export function formatTaskState(state: string | null | undefined): string {
   if (!state) return '';
-  return state.replace(/^TASK_STATE_/, '').toLowerCase().replace(/_/g, ' ');
+  return TASK_STATE_LABELS.get(state)?.() ?? state.replace(/^TASK_STATE_/, '').toLowerCase().replace(/_/g, ' ');
 }

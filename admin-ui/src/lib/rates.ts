@@ -9,8 +9,9 @@
  *     which bills a floor of zero *and* flags the request. It does not fall
  *     through to the catalog, and it is not the same as a rate of `0` (free).
  */
-import { formatPrice } from '#lib/formatters.js';
+import { formatPrice, localMark } from '#lib/formatters.js';
 import type { components } from '#lib/generated/api-types.js';
+import { m } from '#lib/paraglide/messages.js';
 
 export type Rates = components['schemas']['Rates'];
 export type Rate = components['schemas']['Rate'];
@@ -43,37 +44,37 @@ export interface RateUnitGroup {
  */
 export const RATE_UNIT_GROUPS: RateUnitGroup[] = [
   {
-    label: 'Per 1M tokens',
+    get label() { return m.llm_rate_per_1m_tokens(); },
     scale: 'per_million',
     units: [
-      { key: 'input_token', label: 'Input' },
-      { key: 'output_token', label: 'Output' },
-      { key: 'cache_write_token', label: 'Cache write' },
-      { key: 'cache_write_1h_token', label: 'Cache write (1 hour)' },
-      { key: 'cache_read_token', label: 'Cache read' },
-      { key: 'audio_input_token', label: 'Audio input' },
-      { key: 'audio_output_token', label: 'Audio output' },
+      { key: 'input_token', get label() { return m.llm_rate_input(); } },
+      { key: 'output_token', get label() { return m.llm_rate_output(); } },
+      { key: 'cache_write_token', get label() { return m.llm_rate_cache_write(); } },
+      { key: 'cache_write_1h_token', get label() { return m.llm_rate_cache_write_1h(); } },
+      { key: 'cache_read_token', get label() { return m.llm_rate_cache_read(); } },
+      { key: 'audio_input_token', get label() { return m.llm_rate_audio_input(); } },
+      { key: 'audio_output_token', get label() { return m.llm_rate_audio_output(); } },
     ],
   },
   {
     // Its own group rather than another row above: the rate is quoted per
     // million like a token rate, but what is counted is not a token, and a
     // character price sitting under a "tokens" heading reads as a typo.
-    label: 'Per 1M characters',
+    get label() { return m.llm_rate_per_1m_characters(); },
     scale: 'per_million',
     // "Input characters", not "Input text": this label also names the line in an
     // audit row's per-unit breakdown, beside "Input" and "Output" tokens, where
     // anything less explicit reads as a second name for the token count.
-    units: [{ key: 'input_character', label: 'Input characters' }],
+    units: [{ key: 'input_character', get label() { return m.llm_rate_input_characters(); } }],
   },
   {
-    label: 'Per unit',
+    get label() { return m.llm_rate_per_unit(); },
     scale: 'per_unit',
     units: [
-      { key: 'image_output', label: 'Per image' },
-      { key: 'audio_second', label: 'Per audio second' },
-      { key: 'video_second', label: 'Per video second' },
-      { key: 'web_search_request', label: 'Per web search' },
+      { key: 'image_output', get label() { return m.llm_rate_per_image(); } },
+      { key: 'audio_second', get label() { return m.llm_rate_per_audio_second(); } },
+      { key: 'video_second', get label() { return m.llm_rate_per_video_second(); } },
+      { key: 'web_search_request', get label() { return m.llm_rate_per_web_search(); } },
     ],
   },
 ];
@@ -86,8 +87,8 @@ export const RATE_UNIT_GROUPS: RateUnitGroup[] = [
  * billed at the standard price, as a floor, and flagged unpriced.
  */
 export const RATE_MODIFIERS: RateUnit[] = [
-  { key: 'speed_fast', label: 'Fast mode' },
-  { key: 'inference_geo_us', label: 'US-only inference' },
+  { key: 'speed_fast', get label() { return m.llm_rate_fast_mode(); } },
+  { key: 'inference_geo_us', get label() { return m.llm_rate_us_only(); } },
 ];
 
 /** Flat list of every known unit, in group order. */
@@ -168,8 +169,8 @@ function rateEntries(rates: Rates | null | undefined): [string, Rate][] {
 
 /** Compact threshold label for a tier boundary: 128000 → "128K". */
 export function formatThreshold(above: number): string {
-  if (above >= 1_000_000) return `${+(above / 1_000_000).toFixed(2)}M`;
-  if (above >= 1_000) return `${+(above / 1_000).toFixed(2)}K`;
+  if (above >= 1_000_000) return `${localMark(String(+(above / 1_000_000).toFixed(2)))}M`;
+  if (above >= 1_000) return `${localMark(String(+(above / 1_000).toFixed(2)))}K`;
   return String(above);
 }
 

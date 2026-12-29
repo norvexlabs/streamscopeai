@@ -1,6 +1,8 @@
 <script lang="ts">
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
-  import { untrack } from 'svelte';
+  import RichText from '#lib/components/RichText.svelte';
+  import { onMount, untrack } from 'svelte';
   import { portalApi } from '#lib/portal-client.js';
   import { extractError, extractErrorCode, fetchAllPages } from '#lib/api-helpers.js';
   import { portalScope, resolvePortalWorkspace } from '#lib/scope.svelte.js';
@@ -58,6 +60,16 @@
   type PortalWorkspace = components['schemas']['PortalWorkspaceInfo'];
   type QuickstartKey = components['schemas']['QuickstartKey'];
   type McpServerWarning = components['schemas']['McpServerWarning'];
+
+  /** What the workspace lacks before a client can be set up. */
+  function missingAccess(missing: components['schemas']['MissingAccess'] | null | undefined): string {
+    switch (missing) {
+      case 'llm':         return m.portal_qs_missing_llm();
+      case 'mcp':         return m.portal_qs_missing_mcp();
+      case 'llm_and_mcp': return m.portal_qs_missing_both();
+      default:            return m.portal_qs_client_incompatible();
+    }
+  }
 
   /** Why a selected MCP server is not in the render as selected (left out, or
    *  written on though selected off), in the reader's language;
@@ -837,6 +849,12 @@
       !rendered.template.body.includes(API_KEY_SENTINEL) &&
       !rendered.companions.some((c) => c.body.includes(API_KEY_SENTINEL))
   );
+
+  // The install command shown first is the one of the machine in use, known in the browser alone.
+  let os = $state<'unix' | 'windows'>('unix');
+  onMount(() => {
+    if (navigator.userAgent.includes('Windows')) os = 'windows';
+  });
 </script>
 
 {#snippet workspaceLine()}
@@ -910,7 +928,7 @@
 {/snippet}
 
 <div class="space-y-1">
-  <h1 class="text-2xl font-bold text-(--text-primary)">{m.portal_qs_heading()}</h1>
+  <h1 class="text-xl font-bold text-(--text-primary)">{m.portal_qs_heading()}</h1>
   <p class="text-sm text-(--text-secondary)">
     {wizardOffered ? m.portal_qs_intro() : m.portal_qs_intro_cli()}
   </p>
@@ -934,26 +952,22 @@
 {/if}
 
 {#if setupTab === 'cli' || !wizardOffered}
-  <div class="mt-6 space-y-6 max-w-3xl" data-testid="cli-setup-panel">
+  <div class="steps mt-6 max-w-3xl" data-testid="cli-setup-panel">
     <p class="text-sm text-(--text-secondary)">
-      {m.portal_qs_cli_intro_pre()} <span class="font-mono text-(--text-primary)">ssai</span> {m.portal_qs_cli_intro_post()}<!-- i18n-ok: CLI command name -->
+      <RichText text={m.portal_qs_cli_intro()} codeClass="font-mono text-(--text-primary)" />
     </p>
 
-    <div class="space-y-2">
+    <div class="step space-y-2">
       <h2 class="text-sm font-semibold text-(--text-primary)">{m.portal_qs_cli_step_install()}</h2>
-      <CodeSnippet
-        body={cliInstallCmd}
-        format="shell"
-        instructions={m.portal_qs_cli_install_instructions()}
-      />
-      <CodeSnippet
-        body={cliInstallPs}
-        format="shell"
-        instructions={m.portal_qs_cli_install_windows_instructions()}
-      />
+      <SegmentedControl label={m.portal_qs_cli_system()} options={[{ value: 'unix', label: 'macOS, Linux, FreeBSD' }, { value: 'windows', label: 'Windows' }]} bind:value={os} /> <!-- i18n-ok: names of systems -->
+      {#if os === 'unix'}
+        <CodeSnippet body={cliInstallCmd} format="shell" instructions={m.portal_qs_cli_install_instructions()} />
+      {:else}
+        <CodeSnippet body={cliInstallPs} format="shell" instructions={m.portal_qs_cli_install_windows_instructions()} />
+      {/if}
     </div>
 
-    <div class="space-y-2">
+    <div class="step space-y-2">
       <h2 class="text-sm font-semibold text-(--text-primary)">{m.portal_qs_cli_step_login()}</h2>
       <CodeSnippet
         body={`ssai login ${cliPortalUrl}`}
@@ -962,7 +976,7 @@
       />
     </div>
 
-    <div class="space-y-2">
+    <div class="step space-y-2">
       <h2 class="text-sm font-semibold text-(--text-primary)">{m.portal_qs_cli_step_provision()}</h2>
       <CodeSnippet
         body={'ssai provision'}
@@ -971,7 +985,7 @@
       />
     </div>
 
-    <div class="space-y-2">
+    <div class="step space-y-2">
       <h2 class="text-sm font-semibold text-(--text-primary)">{m.portal_qs_cli_step_run()}</h2>
       <CodeSnippet
         body={'ssai run <client>'}
@@ -981,10 +995,10 @@
       <SandboxRunHelp />
     </div>
 
-    <div class="space-y-2">
+    <div class="mt-6 space-y-2">
       <h2 class="text-sm font-semibold text-(--text-primary)">{m.portal_qs_cli_step_ci()}</h2>
       <p class="text-xs text-(--text-secondary)">
-        {m.portal_qs_cli_ci_pre()} <span class="font-mono">--key-ttl</span>{m.portal_qs_cli_ci_post()}<!-- i18n-ok: CLI flag name -->
+        <RichText text={m.portal_qs_cli_ci()} />
       </p>
       <CodeSnippet body={cliCiRecipe} format="shell" />
     </div>
@@ -992,7 +1006,7 @@
 {:else}
 
 {#if loading}
-  <div class="mt-6 text-sm text-(--text-secondary)">{m.portal_qs_loading()}</div>
+  <div class="mt-6"><Skeleton /></div>
 {:else if loadError}
   <div class="mt-6 flex items-center gap-3 text-sm text-(--error)" role="alert">
     <span>{loadError}</span>
@@ -1033,7 +1047,7 @@
 
   <!-- Step: pick client -->
   {#if step === 'client' && clientsLoading}
-    <div class="text-sm text-(--text-secondary)">{m.portal_qs_loading()}</div>
+    <Skeleton />
   {:else if step === 'client' && clients.length === 0}
     <div data-testid="qs-no-clients"><AccessNote text={m.portal_note_clients()} kind="client" workspaceId={portalScope.activeWorkspace} /></div>
   {:else if step === 'client'}
@@ -1043,7 +1057,7 @@
           type="button"
           class="rounded-lg border border-(--border) bg-(--bg-card) hover:border-(--accent) p-4 text-left transition disabled:opacity-50 disabled:cursor-not-allowed"
           disabled={!c.compatible}
-          title={c.compatible ? '' : (c.incompatibility_reason ?? m.portal_qs_client_incompatible())}
+          title={c.compatible ? '' : missingAccess(c.missing_access)}
           onclick={() => pickClient(c)}
         >
           <div class="text-sm font-semibold text-(--text-primary)">{c.label}</div>
@@ -1154,7 +1168,7 @@
           </SelectInput>
           {#if selectedIsByok}
             <span class="block mt-1 opacity-70">
-              {m.portal_qs_byok_help_pre()} <code class="font-mono">vk-</code> {m.portal_qs_byok_help_post()}
+              <RichText text={m.portal_qs_byok_help()} />
             </span>
           {:else}
             <span class="block mt-1 opacity-70">
@@ -1453,8 +1467,10 @@
         {/if}
         {#if rendered.minted_keys.length > 0}
           <div class="rounded-sm border border-(--success-border) bg-(--success-bg) px-3 py-2 text-xs text-(--success-text)">
-            {m.portal_qs_minted_pre({ count: rendered.minted_keys.length, names: rendered.minted_keys.map((k) => k.name).join(', ') })}
-            {m.portal_qs_minted_clipboard_pre()} <strong>{m.portal_qs_copy_with_key()}</strong>{m.portal_qs_minted_clipboard_post()}
+            {rendered.minted_keys.length === 1
+              ? m.portal_qs_minted_one({ name: rendered.minted_keys[0].name })
+              : m.portal_qs_minted_other({ count: rendered.minted_keys.length, names: rendered.minted_keys.map((k) => k.name).join(', ') })}
+            <RichText text={m.portal_qs_minted_clipboard()} />
           </div>
           {#if renderedLocalFill.length > 0}
             <div class="rounded-sm border border-(--border) bg-(--bg-secondary) px-3 py-2 text-xs text-(--text-secondary)" data-testid="qs-own-values">
@@ -1463,9 +1479,7 @@
           {/if}
         {:else if !renderedLocalOnly}
           <div class="rounded-sm border border-(--border) bg-(--bg-secondary) px-3 py-2 text-xs text-(--text-secondary)">
-            {m.portal_qs_placeholder_pre()}
-            <code class="font-mono">&lt;paste-…&gt;</code>
-            {m.portal_qs_placeholder_post()}
+            <RichText text={m.portal_qs_placeholder()} />
             {#if renderedLocalFill.length > 0}
               <span data-testid="qs-own-values">{m.portal_qs_placeholder_own_values_also({ names: renderedLocalFill.join(', ') })}</span>
             {/if}
@@ -1530,3 +1544,8 @@
   {/if}
 {/if}
 {/if}
+
+<style>
+  .step { position: relative; margin-top: 1.25rem; padding: 0 0 0.25rem 1.5rem; border-left: 1px solid var(--border); }
+  .step::before { content: ''; position: absolute; left: -5px; top: 0.35rem; width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px var(--bg-primary); }
+</style>

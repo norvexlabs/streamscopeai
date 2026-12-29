@@ -1,10 +1,11 @@
 <script lang="ts">
   import type { KeyListItem } from '#lib/api-types.js';
-  import { formatTimeAgo, formatSpend, type Spend } from '#lib/formatters.js';
+  import { formatNumber, formatTimeAgo, formatSpend, type Spend } from '#lib/formatters.js';
   import { budgetSummary } from '#lib/keyBudget.js';
   import { keyKindLabel, keyOriginLabel, scopeLabel } from '#lib/keyScopes.js';
   import Icon from '#lib/components/Icon.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
+  import { m } from '#lib/paraglide/messages.js';
 
   interface Props {
     key_data: KeyListItem;
@@ -27,9 +28,9 @@
   const isExpired = $derived(key_data.expires_at && new Date(key_data.expires_at) < new Date());
 
   const status = $derived.by(() => {
-    if (isRevoked) return 'Revoked';
-    if (isExpired) return 'Expired';
-    return 'Active';
+    if (isRevoked) return m.portal_keys_status_revoked();
+    if (isExpired) return m.portal_keys_status_expired();
+    return m.portal_keys_status_active();
   });
 
   const daysRemaining = $derived.by(() => {
@@ -39,10 +40,10 @@
   });
 
   const expiryText = $derived.by(() => {
-    if (!key_data.expires_at) return 'Never expires';
-    if (isExpired) return 'Expired';
-    if (daysRemaining !== null && daysRemaining <= 0) return 'Expired';
-    return `Expires in ${daysRemaining}d`;
+    if (!key_data.expires_at) return m.key_never_expires();
+    if (isExpired) return m.portal_keys_status_expired();
+    if (daysRemaining !== null && daysRemaining <= 0) return m.portal_keys_status_expired();
+    return m.key_expires_in_days({ days: daysRemaining ?? 0 });
   });
 
   const expiryColor = $derived.by(() => {
@@ -77,7 +78,7 @@
       </span>
     {/if}
     <span class="ml-auto text-[10px] font-medium px-1.5 py-0.5 rounded-full shrink-0
-      {status === 'Active'
+      {!isRevoked && !isExpired
         ? 'bg-(--success)/10 text-(--success) border border-(--success)'
         : 'bg-(--error)/10 text-(--error) border border-(--error)'}">
       {status}
@@ -87,19 +88,19 @@
   <!-- Row 2: Usage stats + expiry -->
   <div class="flex items-center gap-3 mt-1.5 text-[10px] text-(--text-secondary)">
     {#if usage}
-      <span class="font-mono tabular-nums">{usage.total_requests} reqs</span>
+      <span class="font-mono tabular-nums">{usage.total_requests === 1 ? m.key_requests_one() : m.key_requests_other({ count: formatNumber(usage.total_requests) })}</span>
       <span class="opacity-40">&middot;</span>
       <span class="font-mono tabular-nums">{formatSpend(usage.spend)}</span>
       <span class="opacity-40">&middot;</span>
       <span>
         {#if usage.last_used_at}
-          Last used: {formatTimeAgo(usage.last_used_at)}
+          {m.key_last_used({ when: formatTimeAgo(usage.last_used_at) })}
         {:else}
-          Never used
+          {m.key_never_used()}
         {/if}
       </span>
     {:else}
-      <span>No usage data</span>
+      <span>{m.key_no_usage()}</span>
     {/if}
     <span class="opacity-40">&middot;</span>
     <span class={expiryColor}>{expiryText}</span>
@@ -109,7 +110,7 @@
         <Icon name="cost" size="sm" tone={budgetAlertOnly ? 'warning' : 'neutral'} />
         <span class="tabular-nums">{budgetText}</span>
         {#if budgetAlertOnly}
-          <span class="text-(--warning)">(alert only)</span>
+          <span class="text-(--warning)">({m.budget_alert_only_note()})</span>
         {/if}
       </span>
     {/if}
@@ -119,13 +120,13 @@
 
   {#if key_data.maker_left}
     <p class="mt-1.5 text-xs text-(--warning)" data-testid="key-maker-left">
-      The person who made this key saw its value, and no longer has the role to make it.
+      {m.key_maker_left()}
       {#if builtIn}
-        Rotate it from Auth → Service Accounts.
+        {m.key_maker_left_built_in()}
       {:else if onRotate}
-        Rotate or revoke it.
+        {m.key_maker_left_rotate()}
       {:else}
-        Revoke it. Its user can make a new one in the portal.
+        {m.key_maker_left_revoke()}
       {/if}
     </p>
   {/if}
@@ -138,7 +139,7 @@
           onclick={() => onEditBudget?.(key_data)}
           class="text-xs px-2 py-1 rounded-sm text-(--text-secondary) hover:bg-(--bg-secondary) hover:text-(--text-primary) transition-colors"
         >
-          Edit budget
+          {m.key_edit_budget()}
         </button>
       {/if}
       {#if onRotate}
@@ -146,14 +147,14 @@
           onclick={() => onRotate?.(key_data)}
           class="text-xs px-2 py-1 rounded-sm text-(--text-secondary) hover:bg-(--bg-secondary) hover:text-(--text-primary) transition-colors"
         >
-          Rotate
+          {m.svc_acct_rotate()}
         </button>
       {/if}
       <button
         onclick={() => onRevoke(key_data)}
         class="text-xs px-2 py-1 rounded-sm text-(--error) hover:bg-(--error-bg) transition-colors"
       >
-        Revoke
+        {m.common_revoke()}
       </button>
     </div>
   {/if}

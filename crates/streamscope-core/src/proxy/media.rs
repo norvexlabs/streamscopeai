@@ -49,6 +49,14 @@ pub enum MediaEndpoint {
 }
 
 impl MediaEndpoint {
+    /// What a call to it is counted as in the provider metrics.
+    fn operation(self) -> super::provider_call::Operation {
+        match self {
+            Self::Embeddings => super::provider_call::Operation::Embeddings,
+            _ => super::provider_call::Operation::GenerateContent,
+        }
+    }
+
     /// Parse endpoint from the request path suffix.
     ///
     /// Accepts paths like `/v1/embeddings` or `/fwd/{key}/v1/embeddings`.
@@ -1754,6 +1762,8 @@ async fn media_handler_inner(
     // not. A set — the breaker reorder can interleave one route's replicas
     // with another route's.
     let mut settled_slots: Vec<usize> = Vec::new();
+    // The attempt sent last: the one that answered, once the loop is over.
+    let mut sent = super::provider_call::Sent::after(std::time::Duration::ZERO, endpoint.operation(), false);
     for (i, target) in all_targets.iter().enumerate() {
         if settled_slots.contains(&target.route_slot) {
             continue;
@@ -1801,6 +1811,7 @@ async fn media_handler_inner(
             fwd_auth.as_ref()
         };
 
+        sent = super::provider_call::Sent::after(std::time::Duration::ZERO, endpoint.operation(), auth_override.is_some());
         // Sent from here: should the client leave, the row names this attempt.
         row.in_flight = Some(target);
         match state.http_client.forward_media_with_retry_tracked(
@@ -1828,7 +1839,7 @@ async fn media_handler_inner(
                     ctx.user.tenant_id,
                     target,
                     &e,
-                    std::time::Duration::ZERO,
+                    sent,
                     &mut row.ctx.attempted,
                     &mut row.ctx.attempts,
                 ) {
@@ -1905,6 +1916,10 @@ async fn media_handler_inner(
             // row as what the client was answered. Like a model answer that
             // could not be read, nothing is charged.
             super::outcome::report(super::outcome::Reason::UpstreamError);
+            state.proxy_stats.record_provider_call(&sent.ended(
+                super::outcome::ProviderLabel::of(&actual_target.provider),
+                super::provider_call::CallEnd::Failed(super::provider_call::CallError::OTHER),
+            ));
             let e = AppError::Internal(format!("failed to read upstream media response: {e}"));
             row.in_flight = None;
             row.ctx.attempted = super::AttemptedUpstream::sent_to(&actual_target);
@@ -1918,6 +1933,11 @@ async fn media_handler_inner(
     // the request's row is that one.
     row.in_flight = None;
     drop(row);
+    // /metrics: the call is over with its last byte.
+    let provider = super::outcome::ProviderLabel::of(&actual_target.provider);
+    state
+        .proxy_stats
+        .record_provider_call(&sent.ended(provider, super::provider_call::CallEnd::of_status(upstream_status.as_u16(), sent.callers_credential)));
     // What the answer states, for billing and the audit: the body, or a
     // streamed answer's final result event. The client is sent the body.
     let result_bytes = media_result(endpoint, &resp_bytes);
@@ -2188,6 +2208,10 @@ async fn media_handler_inner(
             record.prompt_tokens = count(crate::pricing::Unit::InputToken);
             record.completion_tokens = count(crate::pricing::Unit::OutputToken);
         }
+        if endpoint != MediaEndpoint::Embeddings {
+            let counted = [crate::pricing::Unit::InputToken, crate::pricing::Unit::OutputToken].map(|u| measured.get(u));
+            state.proxy_stats.record_provider_tokens(endpoint.operation(), provider, counted);
+        }
         let charge = media_charge(&actual_target.pricing, endpoint, measured, &body_bytes, &content_type, &ctx.config.pricing);
         charge.stamp(&mut record);
         tokens = charge.tokens;
@@ -2195,7 +2219,6 @@ async fn media_handler_inner(
 
     // /metrics: media requests carry the upstream's actual status
     // (record.status_code is only set on failure), relayed to the client.
-    state.proxy_stats.record_upstream_duration(super::outcome::ProviderLabel::of(&record.provider), latency_total_ms);
     super::outcome::report(super::outcome::Reason::of_upstream_status(upstream_status.as_u16()));
     // The limits move before the row is sent, since the send may wait for
     // room and a caller gone then must not take the charge with it.
@@ -2902,8 +2925,8 @@ async fn catchall_handler_inner(
         );
     }
 
-    // /metrics: same single-completion-point rule as the JSON media path.
-    state.proxy_stats.record_upstream_duration(super::outcome::ProviderLabel::of(&record.provider), latency_total_ms);
+    // /metrics: the request's outcome alone. A path the gateway does not know
+    // names no model operation, so its call is not among the timed ones.
     super::outcome::report(super::outcome::Reason::of_upstream_status(upstream_status.as_u16()));
     // This is the row.
     row.in_flight = None;

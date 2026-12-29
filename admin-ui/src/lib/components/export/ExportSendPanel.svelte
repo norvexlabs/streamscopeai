@@ -1,10 +1,12 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   /**
    * The sends by hand a session's export profile offers: one line per
    * destination, with what is sent there and how the last send stands. The
    * session goes as a delivery, followed until the product took it or it failed;
    * a single request is sent in the call itself.
    */
+  import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import { SvelteMap } from 'svelte/reactivity';
@@ -47,7 +49,7 @@
     if (data) {
       list = data.destinations;
       error = '';
-    } else if (!list) error = extractError(err, 'The products could not be read');
+    } else if (!list) error = extractError(err, m.export_products_unread());
     now = Date.now();
     clearTimeout(timer);
     if (lookAgain(list ?? [], clicks, now)) timer = setTimeout(() => void load(id), LOOK_AGAIN_MS);
@@ -75,9 +77,9 @@
     sending = null;
     if (closed || id !== sessionId) return;
     if (err) {
-      ended.set(offer.destination_id, { tone: 'bad', text: extractError(err, 'It could not be sent') });
+      ended.set(offer.destination_id, { tone: 'bad', text: extractError(err, m.export_send_failed()) });
     } else if (what === 'request') {
-      ended.set(offer.destination_id, { tone: 'good', text: `${offer.name} received the request` });
+      ended.set(offer.destination_id, { tone: 'good', text: m.export_received({ name: offer.name }) });
     } else {
       clicks.set(offer.destination_id, { at: Date.now(), sentBefore: offer.sent_at ?? null });
       await load(id);
@@ -96,13 +98,12 @@
 </script>
 
 <div class="border-t border-(--border) pt-4 space-y-2" data-testid="export-send-panel">
-  <h3 class="text-sm font-medium text-(--text-primary)">Send to a product</h3>
+  <h3 class="text-sm font-medium text-(--text-primary)">{m.export_send_title()}</h3>
   {#if list === null && !error}
     <Skeleton variant="row" count={1} />
   {:else if list?.length === 0}
     <p class="text-xs text-(--text-secondary)">
-      The export profile of this session's workspace offers no send by hand.
-      <a href={thref(slug, '/export')} class="text-(--accent) hover:underline">Add a rule “by hand”</a> to offer one.
+      <RichText text={m.export_no_manual()} links={{ export: thref(slug, '/export') }} />
     </p>
   {:else}
     {#each list ?? [] as o (o.destination_id)}
@@ -115,7 +116,7 @@
           </span>
           <span class="block text-xs {COLOUR[s?.tone ?? 'plain']}" role="status" data-testid="export-send-status">
             {#if s}
-              {s.text}{#if s.follow}. <a href={thref(slug, '/export?tab=deliveries')} class="text-(--accent) hover:underline">See the deliveries</a>{/if}
+              {s.text}{#if s.follow}. <a href={thref(slug, '/export?tab=deliveries')} class="text-(--accent) hover:underline">{m.export_see_deliveries()}</a>{/if}
             {/if}
           </span>
         </div>
@@ -124,7 +125,7 @@
           onclick={() => sendTo(o)}
           disabled={sending !== null}
           class="shrink-0 rounded-lg border border-(--border) px-3 py-1.5 text-xs text-(--text-primary) hover:bg-(--bg-elevated) disabled:opacity-50"
-        >{sending === o.destination_id ? 'Sending…' : 'Send'}</button>
+        >{sending === o.destination_id ? m.export_sending() : m.export_send()}</button>
       </div>
     {/each}
   {/if}

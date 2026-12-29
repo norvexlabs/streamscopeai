@@ -177,6 +177,9 @@ describe('sparkPoints', () => {
     expect(sparkPoints([4], true)).toMatchObject({ settled: [{ i: 0, v: 4 }], filling: [] });
     expect(sparkPoints([1, 2], false).filling).toEqual([]);
   });
+  it('keeps a bucket without a reading as a gap, never a zero', () => {
+    expect(sparkPoints([1, null, 0], false).settled.map((p) => p.v)).toEqual([1, null, 0]);
+  });
 });
 
 it('axis_labels_drop_their_zeros_only_when_every_tick_is_round', () => {

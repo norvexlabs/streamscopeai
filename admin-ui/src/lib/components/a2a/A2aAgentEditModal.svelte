@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
@@ -116,41 +117,41 @@
   }
 </script>
 
-<Modal {open} title={editing ? 'Edit A2A Agent' : 'Register A2A Agent'} {onclose} onCloseRequest={dirty.confirmDiscard}>
+<Modal {open} title={editing ? m.a2a_edit_title() : m.a2a_new_title()} {onclose} onCloseRequest={dirty.confirmDiscard}>
   <FormError message={formError} class="mb-3" />
   <div class="space-y-4">
-    <FormField label="Name">
-      <TextInput bind:value={form.name} placeholder="Recipe Agent" />
+    <FormField label={m.common_name()}>
+      <TextInput bind:value={form.name} placeholder={m.a2a_name_placeholder()} />
     </FormField>
-    <FormField label="Slug" help="Mount handle — the agent becomes reachable at /a2a/<slug>. Globally unique.">
-      <TextInput bind:value={form.slug} placeholder="recipes" mono />
+    <FormField label={m.a2a_slug()} help={m.a2a_slug_help()}>
+      <TextInput bind:value={form.slug} placeholder={'recipes' /* i18n-ok: an example slug */} mono />
     </FormField>
     <FormField
-      label="Agent card URL"
-      help="The upstream card location (usually https://<agent-host>/.well-known/agent-card.json). Fetched and validated on save; the JSON-RPC 1.0 endpoint is derived from it."
+      label={m.a2a_card_url()}
+      help={m.a2a_card_url_help()}
     >
       <TextInput bind:value={form.card_url} placeholder="https://agent.example.com/.well-known/agent-card.json" mono />
     </FormField>
-    <FormField label="Description">
-      <TextInput bind:value={form.description} placeholder="Optional" />
+    <FormField label={m.common_description()}>
+      <TextInput bind:value={form.description} placeholder={m.common_optional()} />
     </FormField>
-    <FormField label="Upstream auth">
+    <FormField label={m.a2a_auth()}>
       <SelectInput bind:value={form.auth_mode}>
-        <option value="no_auth">No auth</option>
-        <option value="service_account">Service account (stored credential)</option>
+        <option value="no_auth">{m.mcp_auth_none()}</option>
+        <option value="service_account">{m.a2a_auth_service()}</option>
       </SelectInput>
     </FormField>
     {#if form.auth_mode === 'service_account'}
       <FormField
-        label="Credential"
+        label={m.mcp_web_credential()}
         help={editing?.has_credential
-          ? 'Leave blank to keep the stored credential; enter a value to rotate it.'
-          : 'Sent to the upstream agent on every call. Encrypted at rest, never shown again.'}
+          ? m.a2a_credential_keep()
+          : m.a2a_credential_help()}
       >
-        <TextInput bind:value={form.credential} type="password" placeholder={editing?.has_credential ? '(unchanged)' : ''} mono />
+        <TextInput bind:value={form.credential} type="password" placeholder={editing?.has_credential ? m.a2a_credential_unchanged() : ''} mono />
       </FormField>
-      <FormField label="Credential header" help="Leave blank for Authorization: Bearer; set a header name (e.g. X-Api-Key) to send the credential there instead.">
-        <TextInput bind:value={form.credential_header} placeholder="Authorization: Bearer (default)" mono />
+      <FormField label={m.a2a_credential_header()} help={m.a2a_credential_header_help()}>
+        <TextInput bind:value={form.credential_header} placeholder={m.a2a_credential_header_default()} mono />
       </FormField>
     {/if}
   </div>
@@ -160,12 +161,12 @@
       <button
         onclick={async () => { if (await dirty.confirmDiscard()) onclose(); }}
         class="px-4 py-1.5 text-sm rounded-lg border border-(--border) text-(--text-primary) hover:bg-(--bg-primary)"
-      >Cancel</button>
+      >{m.common_cancel()}</button>
       <button
         onclick={save}
         disabled={saving || !form.name || !form.slug || !form.card_url}
         class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50"
-      >{saving ? 'Saving…' : editing ? 'Save' : 'Register'}</button>
+      >{saving ? m.common_saving() : editing ? m.common_save() : m.a2a_register()}</button>
     </div>
   {/snippet}
 </Modal>
@@ -175,10 +176,10 @@
      the form is dirty, trapping the operator in the modal. -->
 <ConfirmDialog
   open={dirty.confirmOpen}
-  title="Discard changes?"
-  message="You have unsaved edits. Discard them?"
-  confirmLabel="Discard"
-  cancelLabel="Keep editing"
+  title={m.common_discard_title()}
+  message={m.common_discard_body()}
+  confirmLabel={m.common_discard()}
+  cancelLabel={m.common_keep_editing()}
   destructive
   onconfirm={dirty.acceptDiscard}
   oncancel={dirty.rejectDiscard}

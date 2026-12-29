@@ -2,6 +2,7 @@
   import Modal from './Modal.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { renderMarkdown } from '#lib/markdown.js';
+  import { m } from '#lib/paraglide/messages.js';
 
   const STORAGE_KEY = 'streamscope_last_seen_version';
   const APP_VERSION = __APP_VERSION__;
@@ -36,7 +37,7 @@
 
 <Modal
   open={showModal}
-  title="What's New in v{APP_VERSION}"
+  title={m.changelog_title({ version: APP_VERSION })}
   onclose={dismiss}
   maxWidth="max-w-xl"
   autoFocus={gotItButton}
@@ -51,7 +52,7 @@
         onclick={dismiss}
         class="px-4 py-2 bg-(--accent) text-(--accent-fg) rounded-lg hover:bg-(--accent-hover) text-sm font-medium"
       >
-        Got it
+        {m.changelog_got_it()}
       </button>
     </div>
   {/snippet}

@@ -13,6 +13,7 @@
 </script>
 
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   import SourceBadge, { type FieldSource } from '#lib/components/SourceBadge.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
 
@@ -35,7 +36,7 @@
   } = $props();
 
   const inheritText = $derived(
-    inheritedOn === true ? 'Inherit (on)' : inheritedOn === false ? 'Inherit (off)' : 'Inherit',
+    inheritedOn === true ? m.llm_cap_inherit_on() : inheritedOn === false ? m.llm_cap_inherit_off() : m.limits_state_inherit(),
   );
 </script>
 
@@ -46,8 +47,8 @@
   </span>
   <SelectInput bind:value class="mt-1">
     <option value="">{inheritText}</option>
-    <option value="true">On</option>
-    <option value="false">Off</option>
+    <option value="true">{m.common_on()}</option>
+    <option value="false">{m.common_off()}</option>
   </SelectInput>
   {#if hint}<span class="mt-1 block text-[11px] text-(--text-tertiary)">{hint}</span>{/if}
 </label>

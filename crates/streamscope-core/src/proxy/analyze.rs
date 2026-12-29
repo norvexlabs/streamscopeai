@@ -514,6 +514,8 @@ fn passthrough_meta_base(
         content: None,
         request_memory: None,
         request_started_at: Instant::now(),
+        // Another gateway forwarded it: no call of this one's to time.
+        calls: Default::default(),
         estimated_input_tokens: 0,
         // Another gateway forwarded it and reports what was used.
         chargeable_input_tokens: 0,

@@ -1,4 +1,5 @@
 import { redirect } from '@sveltejs/kit';
+import { m } from '#lib/paraglide/messages.js';
 import type { RequestHandler } from './$types';
 import { completeLogin, type Plane } from '#lib/server/oidc-client.js';
 import { loginPath } from '#lib/oidc-urls.js';
@@ -38,11 +39,11 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
     // refusal is still the more useful thing to say — and to log.
     if (providerError) {
       console.warn(`OIDC provider refused a sign-in with no login state: ${providerError}`);
-      return new Response('The identity provider refused the sign-in — start again from the login page.', {
+      return new Response(m.oidc_err_refused(), {
         status: 400,
       });
     }
-    return new Response('OIDC session expired — please try again', { status: 400 });
+    return new Response(m.oidc_err_expired(), { status: 400 });
   }
 
   let flowToken: string;
@@ -64,7 +65,7 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
         ? parsed.return_to
         : undefined;
   } catch {
-    return new Response('Invalid OIDC session', { status: 400 });
+    return new Response(m.oidc_err_invalid(), { status: 400 });
   }
 
   // Every failure lands back on the login page it started from, named by a

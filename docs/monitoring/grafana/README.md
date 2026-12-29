@@ -1,53 +1,26 @@
-# Grafana dashboards
+# Grafana dashboard
 
-Three dashboards for the Prometheus metrics the gateway and the admin API publish on their metrics
-listener, charting what the Kibana dashboards beside them chart:
+`streamscope.json` is one dashboard for the gateway and the admin API. It answers one question first:
+does something need attention?
 
-- **Streamscope AI — Essential** (`streamscope-overview.json`): does anything need action now? Eight
-  tiles across every gateway and admin API replica, each green, amber or red from its limit alone,
-  with the limit written inside the tile. A tile turns red at a critical alert's limit (from the
-  published Prometheus rules); amber is an early sign below it. The tiles apply none of the alerts'
-  `for:` holds or short windows, so a tile can turn red a little before its alert fires:
+- **The list at the top** has the alerts that fire now. It reads them from Prometheus, so load
+  [the alert rules](../prometheus/README.md) there first: without them, the list is always empty.
+- **The twelve tiles** show a figure, its limit, and **OK**, **Warning** or **Critical**. A plain tile is
+  healthy. Amber means "look today", red means "act now". The limit of a tile is the limit of its alert.
+  Select a tile to open the chart that says why.
+- **The charts below** show why. They are in rows: Gateway, Providers, Capacity, Audit and
+  configuration, Tools and guardrail, Control plane, Database and background jobs, Resources. A red
+  dashed line is the limit of an alert. It appears when the figure comes near it.
 
-  | Tile | Green | Amber | Red |
-  |---|---|---|---|
-  | Gateways reporting | 1 or more | | 0 |
-  | Server errors we cause (1h): 5xx the gateway caused, of all requests | under 0.1 % | 0.1 % (the budget) | 1.44 % (14.4× the budget over the last hour: the fast-burn alert's limit) |
-  | Requests slowed by the gateway (1h): overhead over 65.536 ms | under 1 % | 1 % (the budget) | 14.4 % (14.4× the budget) |
-  | Audit records lost (10m) | 0 | | above 0 |
-  | Audit buffer (fullest replica, of its ceiling) | under 80 % | 80 % | 95 % |
-  | Config age (oldest replica; one that has not synced since it started counts from its start) | under 2 min | 2 min | 5 min |
-  | Control plane: degraded, and admin API replicas reporting | OK, 1 or more | | degraded, or none reporting |
-  | Database waits timed out (10m) | 0 | above 0 (its alert is a warning) | |
-
-  Below them, two graphs give the context: requests by result (OK, client error, provider error,
-  gateway error) and latency (gateway overhead p99 beside time to first token p95). The two
-  error-budget tiles read recording rules of the published Prometheus rules
-  (`streamscope:gateway_availability_errors:ratio_rate1h`, `streamscope:gateway_overhead_slow:ratio_rate1h`),
-  so **load the rules** (on Kubernetes, the chart's `metrics.prometheusRule.enabled`): without them those
-  two tiles read No data. An hour without a request reads "no traffic". Essential has no Service or Replica control: it always reads
-  the whole fleet.
-- **Streamscope AI — Gateway** (`streamscope-gateway.json`): every gateway metric, in six rows by the
-  question they answer — Traffic & errors (open), then Latency & queueing, Providers, Audit & sync,
-  Tools and Resources (collapsed: click a row to open it). Each subsystem in a row is introduced by
-  its name and what it measures. Traffic & errors includes **Failures by kind**, the failed requests
-  in five kinds of reason: access, limits & load, request refused, provider, other.
-- **Streamscope AI — Control plane** (`streamscope-control-plane.json`): every admin API metric, one
-  row per subsystem.
-
-A tile coloured green, amber or red states a status; a plain count is shown in the neutral text
-colour. Series colours follow their meaning (5xx and gateway failures red, upstream orange, served
-green) on every dashboard.
-
-Each has a **Data source** control and links to the other two; Gateway and Control plane also have
-a **Service** (`job`) and a **Replica** (`instance`) control. The metric catalog the dashboards are built from is [`../metrics.json`](../metrics.json).
+Each panel has a description: put the pointer on its **i**. A chart that shows only failures says
+"none" when there is nothing to show.
 
 **Minimum version:** Grafana 10.4.
 
 ## Scrape the metrics
 
-Scrape **every replica's own metrics address**, the gateway and the admin API as two jobs: the
-Service control lists the jobs that report the services' build information.
+Scrape **every replica at its own metrics address**. Use one job for the gateway and one job for the
+admin API:
 
 ```yaml
 scrape_configs:
@@ -63,23 +36,32 @@ scrape_configs:
 
 On Kubernetes, the chart's `metrics.serviceMonitor.enabled` does this for the Prometheus Operator.
 
-## Import the dashboards
+`/metrics` has everything the dashboard and the alerts read. There is a second page,
+`/metrics/debug`, for support. Do not scrape it every day.
 
-**Dashboards → New → Import**, upload each JSON file, and pick the Prometheus data source. Or
-provision them from a directory (a dashboard provider whose `path` holds the three files). On
-Kubernetes, the chart's `metrics.grafanaDashboards.enabled` renders them as ConfigMaps for Grafana's
-dashboard sidecar (the label it watches is `metrics.grafanaDashboards.labels`, by default
-`grafana_dashboard: "1"`).
+## Import the dashboard
 
-## Regenerating
+1. In Grafana, open **Dashboards → New → Import**.
+2. Upload `streamscope.json`.
+3. Choose your Prometheus data source at the top of the dashboard.
 
-The JSON is generated from the catalog; do not edit it by hand. From the repository root:
+Or provision it from a directory. On Kubernetes, the chart's `metrics.grafanaDashboards.enabled`
+renders it as a ConfigMap for Grafana's dashboard sidecar. The label that the sidecar watches is
+`metrics.grafanaDashboards.labels` (by default `grafana_dashboard: "1"`).
+
+At the top of the dashboard, **Service** and **Replica** limit every panel to the replicas that you
+choose. Leave them on **All** to read the tiles: with one service only, the tiles of the other one
+have no data.
+
+## Change the dashboard
+
+Do not edit the JSON file. The panels are defined in [`../panels.py`](../panels.py), once for
+Grafana, Kibana and Zabbix. From the repository root:
 
 ```sh
-python3 -I docs/monitoring/grafana/generate.py          # rewrite the dashboards and the chart's copies
-python3 -I docs/monitoring/grafana/generate.py --check  # exit 1 if any is out of date
+python3 -I docs/monitoring/grafana/generate.py          # write the dashboard and the chart's copy
+python3 -I docs/monitoring/grafana/generate.py --check  # exit 1 if one is out of date
 ```
 
-The generator refuses a query that reads a series, a label or a label value the catalog does not
-declare, a catalog family charted nowhere without a stated reason, a gateway category on no row of
-the Gateway dashboard, and an outcome reason in no kind of **Failures by kind**.
+The generator refuses a query that reads a metric, a label or a label value that the
+[metric catalog](../metrics.json) does not have.

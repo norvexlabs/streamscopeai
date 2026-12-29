@@ -14,7 +14,7 @@
   import BudgetModeToggle from '#lib/components/BudgetModeToggle.svelte';
   import LimitField from './LimitField.svelte';
   import { decodeLimit, encodeLimit, exceedsPool, isValidLimit, type LimitState } from '#lib/limits.js';
-  import { formatAmount, formatTokens } from '#lib/formatters.js';
+  import { formatAmount, formatNumber, formatTokens } from '#lib/formatters.js';
 
   type Exception = components['schemas']['UserRateLimitOverride'];
   type Defaults = components['schemas']['MemberLimitDefaults'];
@@ -106,19 +106,19 @@
   });
 
   const money = (n: number) => formatAmount(n, currency);
-  const count = (n: number) => n.toLocaleString();
+  const count = (n: number) => formatNumber(n);
   const inheritLabel = (v: number | null | undefined, fmt: (n: number) => string) => (v != null && v > 0 ? fmt(v) : null);
 
   // Any field of this exception that would let the member past the pool — the
   // pool still applies.
   const abovePool = $derived.by(() => {
     const parts: string[] = [];
-    if (pool.rpm != null && exceedsPool(rpm, pool.rpm)) parts.push(`${count(pool.rpm)} ${m.limits_rpm_short()}`);
-    if (pool.rpmMcp != null && exceedsPool(rpmMcp, pool.rpmMcp)) parts.push(`${count(pool.rpmMcp)} ${m.limits_rpm_mcp_short()}`);
-    if (pool.rpmA2a != null && exceedsPool(rpmA2a, pool.rpmA2a)) parts.push(`${count(pool.rpmA2a)} ${m.limits_rpm_a2a_short()}`);
-    if (pool.tpm != null && exceedsPool(tpm, pool.tpm)) parts.push(`${formatTokens(pool.tpm)} ${m.limits_tpm_short()}`);
-    if (pool.daily != null && exceedsPool(daily, pool.daily)) parts.push(`${money(pool.daily)} ${m.limits_daily_short()}`);
-    if (pool.monthly != null && exceedsPool(monthly, pool.monthly)) parts.push(`${money(pool.monthly)} ${m.limits_monthly_short()}`);
+    if (pool.rpm != null && exceedsPool(rpm, pool.rpm)) parts.push(`${m.limits_rpm_short()} ${count(pool.rpm)}`);
+    if (pool.rpmMcp != null && exceedsPool(rpmMcp, pool.rpmMcp)) parts.push(`${m.limits_rpm_mcp_short()} ${count(pool.rpmMcp)}`);
+    if (pool.rpmA2a != null && exceedsPool(rpmA2a, pool.rpmA2a)) parts.push(`${m.limits_rpm_a2a_short()} ${count(pool.rpmA2a)}`);
+    if (pool.tpm != null && exceedsPool(tpm, pool.tpm)) parts.push(`${m.limits_tpm_short()} ${formatTokens(pool.tpm)}`);
+    if (pool.daily != null && exceedsPool(daily, pool.daily)) parts.push(`${m.limits_daily_short()} ${money(pool.daily)}`);
+    if (pool.monthly != null && exceedsPool(monthly, pool.monthly)) parts.push(`${m.limits_monthly_short()} ${money(pool.monthly)}`);
     return parts.join(', ');
   });
 

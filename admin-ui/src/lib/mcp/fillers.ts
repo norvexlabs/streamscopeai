@@ -3,21 +3,22 @@
  * surface (the header editor, the adopt dialog, the upstream card), and the
  * state of each input as the administrator sees it.
  */
+import { m } from '#lib/paraglide/messages.js';
 import type { Filler, Remote } from './headerInputs';
 import { declaredInputs, remoteFillers } from './headerInputs';
 
 /** The filler's name. */
 export const FILLER_NAME: Record<Filler, string> = {
-  admin: 'Administrator',
-  user: 'Each user',
-  client: 'The client',
+  get admin() { return m.mcp_filler_admin(); },
+  get user() { return m.mcp_filler_user(); },
+  get client() { return m.mcp_filler_client(); },
 };
 
 /** What choosing the filler means, in one line. */
 export const FILLER_HELP: Record<Filler, string> = {
-  admin: 'Set here and shared by everyone; users never see it.',
-  user: "Each user enters it in the portal's MCP Sign-ins page.",
-  client: 'Sent by the client on each request; never stored.',
+  get admin() { return m.mcp_filler_admin_help(); },
+  get user() { return m.mcp_filler_user_help(); },
+  get client() { return m.mcp_filler_client_help(); },
 };
 
 /**

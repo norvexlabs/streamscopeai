@@ -46,7 +46,7 @@
     </DetailField>
     <DetailField label={m.browse_detail_time()} value={formatDateTime(row.timestamp)} />
     <RunField {row} />
-    <DetailField label={m.browse_filter_surface()} value={row.surface === 'substitution' ? 'substitution' : '/mcp/web'} />
+    <DetailField label={m.browse_filter_surface()} value={row.surface === 'substitution' ? m.browse_filter_surface_substitution() : row.surface === 'admin_test' ? m.browse_filter_surface_admin_test() : 'MCP (/mcp/web)'} />
     {#if row.user_email}
       <DetailField label={m.browse_detail_user()}>
         {#if onfilteruser}

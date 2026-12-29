@@ -40,6 +40,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+
+use super::outcome::ProviderLabel;
 use serde::{Deserialize, Serialize};
 
 /// A breaker health transition worth surfacing to operators. Emitted by the
@@ -210,6 +212,9 @@ enum State {
 
 struct Entry {
     state: State,
+    /// The provider of the target that failed last: what an open breaker is
+    /// reported under.
+    provider: ProviderLabel,
     /// When a request last tried the target (an outcome recorded, or a trial
     /// claimed): an open breaker nothing tries any more — a server removed, a
     /// route moved — changes state never, and [`CircuitBreaker::stats`] counts
@@ -262,11 +267,11 @@ pub struct CircuitBreaker {
 /// What the breakers hold now and every transition they made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BreakerStats {
-    /// Targets out of rotation, cooling down (a target whose cooldown has
-    /// elapsed stays here until a request claims its trial).
-    pub open: u64,
-    /// Targets with a trial request claimed.
-    pub half_open: u64,
+    /// Targets out of rotation by [`ProviderLabel`], in
+    /// `catalog::BREAKER_STATES` order: cooling down (a target whose cooldown
+    /// has elapsed stays here until a request claims its trial), and with a
+    /// trial request claimed.
+    pub out: [[u64; 2]; ProviderLabel::COUNT],
     /// Cumulative: opened, closed, trial_failed.
     pub transitions: [u64; 3],
 }
@@ -297,17 +302,17 @@ impl CircuitBreaker {
     /// (and touches it) — so a breaker still on a live route is never left
     /// out, while one nothing tries any more drops out.
     pub fn stats(&self) -> BreakerStats {
-        let (mut open, mut half_open) = (0, 0);
+        let mut out = [[0; 2]; ProviderLabel::COUNT];
         let now = Instant::now();
         let window = ROUTES_TO_WINDOW.max(self.cooldown);
         for e in self.entries.iter().filter(|e| now.duration_since(e.touched) <= window) {
             match e.state {
                 State::Closed { .. } => {}
-                State::Open { .. } => open += 1,
-                State::HalfOpen { .. } => half_open += 1,
+                State::Open { .. } => out[e.provider.index()][0] += 1,
+                State::HalfOpen { .. } => out[e.provider.index()][1] += 1,
             }
         }
-        BreakerStats { open, half_open, transitions: self.transitions.each_ref().map(|t| t.load(Ordering::Relaxed)) }
+        BreakerStats { out, transitions: self.transitions.each_ref().map(|t| t.load(Ordering::Relaxed)) }
     }
 
     fn count(&self, transition: usize) {
@@ -505,7 +510,11 @@ impl CircuitBreaker {
         let mut e = self
             .entries
             .entry(key.to_string())
-            .or_insert_with(|| Entry { state: State::Closed { consecutive_failures: 0 }, touched: Instant::now() });
+            .or_insert_with(|| Entry {
+                state: State::Closed { consecutive_failures: 0 },
+                provider: ProviderLabel::OTHER,
+                touched: Instant::now(),
+            });
         e.touched = Instant::now();
         match e.state {
             State::Closed { consecutive_failures } => {
@@ -526,7 +535,7 @@ impl CircuitBreaker {
     /// the `failure_threshold`-th consecutive failure. A failed half-open trial
     /// reopens the *same* episode silently (returns `None`). Returns
     /// `Some(Opened)` only on the Closed→Open edge.
-    pub fn record_failure(&self, key: &str) -> Option<Transition> {
+    pub fn record_failure(&self, key: &str, provider: ProviderLabel) -> Option<Transition> {
         if !self.enabled {
             return None;
         }
@@ -534,8 +543,9 @@ impl CircuitBreaker {
         let mut e = self
             .entries
             .entry(key.to_string())
-            .or_insert_with(|| Entry { state: State::Closed { consecutive_failures: 0 }, touched: now });
+            .or_insert_with(|| Entry { state: State::Closed { consecutive_failures: 0 }, provider, touched: now });
         e.touched = now;
+        e.provider = provider;
         match e.state {
             State::Closed { consecutive_failures } => {
                 let n = consecutive_failures + 1;
@@ -591,6 +601,14 @@ mod tests {
 
     const COOLDOWN: Duration = Duration::from_secs(30);
 
+    const P: ProviderLabel = ProviderLabel::OTHER;
+
+    /// `(open, half_open, transitions)` over every provider.
+    fn figures(b: &CircuitBreaker) -> (u64, u64, [u64; 3]) {
+        let s = b.stats();
+        (s.out.iter().map(|o| o[0]).sum(), s.out.iter().map(|o| o[1]).sum(), s.transitions)
+    }
+
     fn breaker() -> CircuitBreaker {
         CircuitBreaker::new(true, 3, COOLDOWN)
     }
@@ -611,7 +629,7 @@ mod tests {
         b.note_reached("forgotten", t, forgotten, "http://f");
         b.note_reached("open-idle", t, open_idle, "http://o");
         for _ in 0..3 {
-            b.record_failure("open-idle");
+            b.record_failure("open-idle", P);
         }
         std::thread::sleep(Duration::from_millis(30));
         b.note_reached("reached", t, reached, "http://new");
@@ -627,7 +645,7 @@ mod tests {
         );
         // Tripped while routing there: stated once, and out.
         for _ in 0..3 {
-            b.record_failure("reached");
+            b.record_failure("reached", P);
         }
         let states = b.endpoint_states(Duration::from_secs(60));
         assert_eq!(
@@ -657,7 +675,7 @@ mod tests {
         b.note_reached(&key, t, e, "http://e");
         assert_eq!(stated(&b), [BreakerState::Closed]);
         for _ in 0..3 {
-            b.record_failure(&key);
+            b.record_failure(&key, P);
         }
         assert_eq!(stated(&b), [BreakerState::Open]);
         b.backdate(&key, COOLDOWN);
@@ -665,7 +683,7 @@ mod tests {
         assert_eq!(stated(&b), [BreakerState::HalfOpen]);
         assert!(BreakerState::HalfOpen.holds_out() && BreakerState::Open.holds_out());
         assert!(!BreakerState::Closed.holds_out());
-        b.record_failure(&key);
+        b.record_failure(&key, P);
         assert_eq!(stated(&b), [BreakerState::Open], "a failed trial opens it again");
         b.backdate(&key, COOLDOWN);
         b.order_targets(std::slice::from_ref(&key));
@@ -686,7 +704,7 @@ mod tests {
         b.note_passed_through(&key, t1, url);
         b.note_passed_through(&key, t1, url);
         b.note_passed_through(&key, t2, url);
-        b.record_failure(&key);
+        b.record_failure(&key, P);
         let mut states = b.endpoint_states(Duration::from_secs(60));
         states.sort_by_key(|s| s.tenant_id);
         let mut want = [t1, t2].map(|tenant_id| EndpointState {
@@ -712,7 +730,7 @@ mod tests {
         b.note_passed_through("old", t, a);
         b.note_passed_through(&target_key(None, a), t, a);
         b.note_passed_through(&target_key(None, c), t, c);
-        b.record_failure(&target_key(None, c));
+        b.record_failure(&target_key(None, c), P);
         let mut states = b.endpoint_states(Duration::from_secs(60));
         states.sort_by(|x, y| x.url.cmp(&y.url));
         let state = |url: &str, breaker| EndpointState { tenant_id: t, endpoint_id: None, url: url.into(), breaker };
@@ -731,7 +749,7 @@ mod tests {
         let t = uuid::Uuid::new_v4();
         let e = uuid::Uuid::new_v4();
         b.note_reached("e", t, e, "http://e");
-        b.record_failure("e");
+        b.record_failure("e", P);
         std::thread::sleep(Duration::from_millis(30));
         let states = b.endpoint_states(Duration::from_millis(20));
         assert_eq!(states.iter().map(|s| (s.endpoint_id, s.breaker)).collect::<Vec<_>>(), [(Some(e), BreakerState::Open)]);
@@ -742,7 +760,7 @@ mod tests {
         // No cooldown: the tripped key is immediately eligible for its trial.
         let b = CircuitBreaker::new(true, 3, Duration::ZERO);
         for _ in 0..3 {
-            b.record_failure("down");
+            b.record_failure("down", P);
         }
         let keys = vec!["down".to_string(), "up".to_string()];
         assert_eq!(b.healthy_first(&keys), vec![1, 0]);
@@ -753,10 +771,10 @@ mod tests {
     #[test]
     fn trips_open_after_threshold_consecutive_failures() {
         let b = breaker();
-        assert_eq!(b.record_failure("s1"), None);
-        assert_eq!(b.record_failure("s1"), None);
+        assert_eq!(b.record_failure("s1", P), None);
+        assert_eq!(b.record_failure("s1", P), None);
         assert_matches!(
-            b.record_failure("s1"),
+            b.record_failure("s1", P),
             Some(Transition::Opened { .. })
         );
     }
@@ -764,14 +782,14 @@ mod tests {
     #[test]
     fn reachable_resets_the_failure_streak() {
         let b = breaker();
-        b.record_failure("s1");
-        b.record_failure("s1");
+        b.record_failure("s1", P);
+        b.record_failure("s1", P);
         assert_eq!(b.record_reachable("s1"), None); // reset, still Closed
         // Streak reset: two more failures must not yet trip.
-        assert_eq!(b.record_failure("s1"), None);
-        assert_eq!(b.record_failure("s1"), None);
+        assert_eq!(b.record_failure("s1", P), None);
+        assert_eq!(b.record_failure("s1", P), None);
         assert_matches!(
-            b.record_failure("s1"),
+            b.record_failure("s1", P),
             Some(Transition::Opened { .. })
         );
     }
@@ -780,7 +798,7 @@ mod tests {
     fn open_target_is_pushed_to_the_back_while_cooling() {
         let b = breaker();
         for _ in 0..3 {
-            b.record_failure("a");
+            b.record_failure("a", P);
         }
         // [a=open-cooling, b=healthy] → healthy first, open last.
         let order = b.order_targets(&["a".into(), "b".into()]);
@@ -791,7 +809,7 @@ mod tests {
     fn cooldown_promotes_a_single_half_open_trial_to_the_front() {
         let b = breaker();
         for _ in 0..3 {
-            b.record_failure("a");
+            b.record_failure("a", P);
         }
         b.backdate("a", COOLDOWN); // cooldown now elapsed
         // a is trial-eligible → claimed → front, ahead of healthy b.
@@ -806,7 +824,7 @@ mod tests {
     fn half_open_trial_success_recovers_the_route() {
         let b = breaker();
         for _ in 0..3 {
-            b.record_failure("a");
+            b.record_failure("a", P);
         }
         b.backdate("a", COOLDOWN);
         b.order_targets(&["a".into()]); // claim the trial
@@ -822,12 +840,12 @@ mod tests {
     fn half_open_trial_failure_reopens_same_episode_without_a_new_event() {
         let b = breaker();
         for _ in 0..3 {
-            b.record_failure("a");
+            b.record_failure("a", P);
         }
         b.backdate("a", COOLDOWN);
         b.order_targets(&["a".into()]); // claim trial → HalfOpen
         // Trial fails: reopen, no new `Opened` event.
-        assert_eq!(b.record_failure("a"), None);
+        assert_eq!(b.record_failure("a", P), None);
         // Still recoverable later under the same episode.
         b.backdate("a", COOLDOWN);
         b.order_targets(&["a".into()]);
@@ -843,16 +861,16 @@ mod tests {
     fn an_open_breaker_nothing_tries_any_more_is_not_counted() {
         let b = breaker();
         for _ in 0..3 {
-            b.record_failure("a");
+            b.record_failure("a", P);
         }
-        assert_eq!(b.stats().open, 1);
+        assert_eq!(figures(&b).0, 1);
         if let Some(mut e) = b.entries.get_mut("a") {
             e.touched = Instant::now().checked_sub(ROUTES_TO_WINDOW + Duration::from_secs(1)).unwrap_or(e.touched);
         }
-        assert_eq!(b.stats().open, 0, "untried past the window");
+        assert_eq!(figures(&b).0, 0, "untried past the window");
         assert_eq!(b.stats().transitions, [1, 0, 0], "its transitions stay counted");
-        b.record_failure("a");
-        assert_eq!(b.stats().open, 1, "tried again: counted again");
+        b.record_failure("a", P);
+        assert_eq!(figures(&b).0, 1, "tried again: counted again");
     }
 
     /// A cooldown longer than the routing window keeps a breaker counted for
@@ -861,7 +879,7 @@ mod tests {
     fn a_breaker_cooling_down_longer_than_the_window_stays_counted() {
         let cooldown = ROUTES_TO_WINDOW * 2;
         let b = CircuitBreaker::new(true, 1, cooldown);
-        b.record_failure("a");
+        b.record_failure("a", P);
         let backdate = |by: Duration| {
             if let Some(mut e) = b.entries.get_mut("a") {
                 e.touched = Instant::now().checked_sub(by).unwrap_or(e.touched);
@@ -869,9 +887,23 @@ mod tests {
         };
         backdate(ROUTES_TO_WINDOW + Duration::from_secs(1));
         assert_eq!(b.order_targets(&["a".into(), "b".into()]), vec![1, 0], "skipped while cooling");
-        assert_eq!(b.stats().open, 1, "still within its cooldown");
+        assert_eq!(figures(&b).0, 1, "still within its cooldown");
         backdate(cooldown + Duration::from_secs(1));
-        assert_eq!(b.stats().open, 0, "untried past its cooldown too");
+        assert_eq!(figures(&b).0, 0, "untried past its cooldown too");
+    }
+
+    /// An open breaker is reported under the provider of its target.
+    #[test]
+    fn a_breaker_is_counted_under_its_provider() {
+        let b = CircuitBreaker::new(true, 1, COOLDOWN);
+        let (openai, groq) = (ProviderLabel::of("openai"), ProviderLabel::of("groq"));
+        b.record_failure("a", openai);
+        b.record_failure("b", groq);
+        b.record_failure("c", groq);
+        b.backdate("b", COOLDOWN);
+        b.order_targets(&["b".into()]);
+        let out = b.stats().out;
+        assert_eq!((out[openai.index()], out[groq.index()]), ([1, 0], [1, 1]));
     }
 
     /// The states and transitions the metrics read follow the breaker through
@@ -879,20 +911,20 @@ mod tests {
     #[test]
     fn the_stats_follow_an_outage_through_every_state() {
         let b = breaker();
-        b.record_failure("a");
-        b.record_failure("a");
+        b.record_failure("a", P);
+        b.record_failure("a", P);
         assert_eq!(b.stats(), BreakerStats::default(), "two failures under the threshold open nothing");
-        b.record_failure("a");
-        assert_eq!(b.stats(), BreakerStats { open: 1, half_open: 0, transitions: [1, 0, 0] });
+        b.record_failure("a", P);
+        assert_eq!(figures(&b), (1, 0, [1, 0, 0]));
         b.backdate("a", COOLDOWN);
         b.order_targets(&["a".into()]);
-        assert_eq!(b.stats(), BreakerStats { open: 0, half_open: 1, transitions: [1, 0, 0] });
-        b.record_failure("a");
-        assert_eq!(b.stats(), BreakerStats { open: 1, half_open: 0, transitions: [1, 0, 1] });
+        assert_eq!(figures(&b), (0, 1, [1, 0, 0]));
+        b.record_failure("a", P);
+        assert_eq!(figures(&b), (1, 0, [1, 0, 1]));
         b.backdate("a", COOLDOWN);
         b.order_targets(&["a".into()]);
         b.record_reachable("a");
-        assert_eq!(b.stats(), BreakerStats { open: 0, half_open: 0, transitions: [1, 1, 1] });
+        assert_eq!(figures(&b), (0, 0, [1, 1, 1]));
         b.record_reachable("a");
         assert_eq!(b.stats().transitions, [1, 1, 1], "a reachable closed breaker makes no transition");
     }
@@ -904,7 +936,7 @@ mod tests {
         // re-promoted so the server can still recover — otherwise it strands Down.
         let b = breaker();
         for _ in 0..3 {
-            b.record_failure("a");
+            b.record_failure("a", P);
         }
         b.backdate("a", COOLDOWN);
         b.order_targets(&["a".into()]); // claim trial → HalfOpen, never resolved
@@ -919,9 +951,9 @@ mod tests {
     #[test]
     fn down_up_share_one_episode_epoch() {
         let b = breaker();
-        b.record_failure("a");
-        b.record_failure("a");
-        let opened = b.record_failure("a");
+        b.record_failure("a", P);
+        b.record_failure("a", P);
+        let opened = b.record_failure("a", P);
         let Some(Transition::Opened { episode_epoch: e_open }) = opened else {
             panic!("expected Opened, got {opened:?}");
         };
@@ -938,10 +970,10 @@ mod tests {
     fn all_down_keeps_original_order_fail_open() {
         let b = breaker();
         for _ in 0..3 {
-            b.record_failure("a");
+            b.record_failure("a", P);
         }
         for _ in 0..3 {
-            b.record_failure("b");
+            b.record_failure("b", P);
         }
         // Both cooling → both Down → original order preserved, nothing dropped.
         assert_eq!(b.order_targets(&["a".into(), "b".into()]), vec![0, 1]);
@@ -951,7 +983,7 @@ mod tests {
     fn disabled_is_identity_and_records_nothing() {
         let b = CircuitBreaker::new(false, 3, COOLDOWN);
         for _ in 0..10 {
-            assert_eq!(b.record_failure("a"), None);
+            assert_eq!(b.record_failure("a", P), None);
         }
         assert_eq!(b.record_reachable("a"), None);
         assert_eq!(b.order_targets(&["a".into(), "b".into()]), vec![0, 1]);
@@ -968,7 +1000,7 @@ mod tests {
         // can tell "eligible after the cooldown" from "eligible immediately".
         let b = breaker();
         for _ in 0..3 {
-            b.record_failure("a");
+            b.record_failure("a", P);
         }
         b.backdate("a", HALF_COOLDOWN);
         assert_eq!(b.peek("a", Instant::now()), Slot::Down);
@@ -986,7 +1018,7 @@ mod tests {
         // server that is already being probed.
         let b = breaker();
         for _ in 0..3 {
-            b.record_failure("a");
+            b.record_failure("a", P);
         }
         b.backdate("a", COOLDOWN);
         assert!(b.try_claim_trial("a", Instant::now())); // → HalfOpen
@@ -1037,9 +1069,9 @@ mod tests {
         // which a constant satisfies. Admin dedups an outage episode by this
         // value across restarts, so it has to be a real timestamp.
         let b = breaker();
-        b.record_failure("a");
-        b.record_failure("a");
-        let Some(Transition::Opened { episode_epoch }) = b.record_failure("a") else {
+        b.record_failure("a", P);
+        b.record_failure("a", P);
+        let Some(Transition::Opened { episode_epoch }) = b.record_failure("a", P) else {
             panic!("expected Opened");
         };
         // Any moment after 2023-11-14, i.e. long before this code existed.

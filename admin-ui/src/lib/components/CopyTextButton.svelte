@@ -40,7 +40,7 @@
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => (copied = false), 1500);
     } catch {
-      toast.error('Could not copy', { body: 'Clipboard access denied.' });
+      toast.error(m.copy_failed(), { body: m.copy_failed_body() });
     }
   }
 </script>
